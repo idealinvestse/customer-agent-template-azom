@@ -30,6 +30,17 @@ from ecom_ops.wp_ops.tools.workspace_io import (
 )
 
 
+def _live_preview_disabled_output(site_id: str) -> ToolOutput:
+    err = error_payload("LivePreviewDisabled")
+    err["hint"] = (
+        "Live-förhandsvisning och live-HTML-hämtning är avstängda "
+        "(kräver AZOM_USE_MOCK=0 och AZOM_WP_LIVE_PREVIEW=1 i processmiljön). "
+        "Använd wp_list_products/wp_get_product eller wp_list_pages/wp_get_page för metadata, "
+        "eller skapa en fristående page_draft i wr-*-arbetsyta."
+    )
+    return ToolOutput(err, site_id)
+
+
 def supported_kwargs(fn: Any, extra: dict[str, Any]) -> dict[str, Any]:
     try:
         sig = inspect.signature(fn)
@@ -135,7 +146,7 @@ def handle_fetch_page_html(tools: Any, ctx: ToolContext, arguments: dict[str, An
         return denied_out
     assert site_obj is not None
     if not live_preview_enabled():
-        return ToolOutput(error_payload("LivePreviewDisabled"), site_id)
+        return _live_preview_disabled_output(site_id)
     raw_path = arguments.get("path", "/")
     if raw_path is not None and not isinstance(raw_path, str):
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
@@ -270,7 +281,7 @@ def handle_inspect_element(tools: Any, ctx: ToolContext, arguments: dict[str, An
         return denied_out
     assert site_obj is not None
     if not live_preview_enabled():
-        return ToolOutput(error_payload("LivePreviewDisabled"), site_id)
+        return _live_preview_disabled_output(site_id)
 
     raw_path = arguments.get("path")
     raw_selector = arguments.get("selector")
@@ -480,7 +491,10 @@ def handle_preview_page(tools: Any, ctx: ToolContext, arguments: dict[str, Any])
             **supported_kwargs(ops.live_preview, live_kwargs),
         )
         if not res.ok:
-            return tools._file_result(res, site_id)
+            out = tools._file_result(res, site_id)
+            if out.data.get("error_class") == "LivePreviewDisabled" and "hint" not in out.data:
+                return _live_preview_disabled_output(site_id)
+            return out
         pdata = dict(res.data or {})
         effective_path = str(pdata.get("path") or clean_path)
         preview_path_val, preview_url_val, preview_html_ready = resolve_sandbox_preview_meta(
@@ -535,7 +549,7 @@ def handle_preview_page(tools: Any, ctx: ToolContext, arguments: dict[str, Any])
         return denied_out
     assert site_obj is not None
     if not live_preview_enabled():
-        return ToolOutput(error_payload("LivePreviewDisabled"), site_id)
+        return _live_preview_disabled_output(site_id)
     artifact_dir = Path(tools.service.data_dir) / "wp_workspaces" / site_id / f"pv-{secrets.token_hex(6)}" / "artifacts"
     try:
         fetched = fetch_live_html(site_obj, clean_path)

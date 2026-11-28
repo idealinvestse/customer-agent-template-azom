@@ -64,7 +64,15 @@ PAGE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,80}$")
 PAGE_DRAFT_MAX_HTML_BYTES = 48 * 1024
 PAGE_DRAFT_MAX_CSS_BYTES = 24 * 1024
 RECOVERY_ERROR_CLASSES = frozenset(
-    {"SiteRequired", "InvalidToolArguments", "InvalidSearch", "FileMissing", "InvalidPreviewPath"}
+    {
+        "SiteRequired",
+        "InvalidToolArguments",
+        "InvalidSearch",
+        "FileMissing",
+        "InvalidPreviewPath",
+        "LivePreviewDisabled",
+        "ShopIntelLiveDisabled",
+    }
 )
 PREVIEW_FOCUS_SECTIONS = ("top", "header", "hero", "main", "footer", "bottom")
 SCAFFOLD_ONLY_FILES = frozenset({"style.css", "functions.php", "screenshot.png", "readme.txt"})

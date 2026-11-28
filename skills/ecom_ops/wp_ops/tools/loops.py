@@ -81,6 +81,41 @@ _BRIDGE_READ_TOOLS: frozenset[str] = frozenset(
         "wp_seo_audit",
     }
 )
+_DRIFT_EXTRA_TOOLS: frozenset[str] = frozenset(
+    {
+        "wp_shop_intel_run",
+        "wp_shop_intel_status",
+        "wp_shop_intel_query",
+        "wp_shop_intel_security_audit",
+    }
+)
+_CATALOG_DOM_PROMOTE_TOOLS: frozenset[str] = frozenset(
+    {
+        "wp_list_products",
+        "wp_get_product",
+        "wp_list_pages",
+        "wp_get_page",
+        "wp_inspect_element",
+        "wp_fetch_page_html",
+    }
+)
+_CLARIFY_TAG_ANY_RE = re.compile(r"(?is)</?clarify\b")
+_PROMISE_NEXT_ACTION_RE = re.compile(
+    r"(?i)\b(?:"
+    r"jag\s+(?:kontrollerar|h[äa]mtar|kollar|letar|inspekterar|öppnar|skapar|f[öo]rbereder|"
+    r"unders[öo]ker|ska\s+(?:kontrollera|h[äa]mta|kolla|öppna|skapa|rendera))|"
+    r"innan\s+jag\s+(?:öppnar|skapar|patchar|ändrar|renderar)|"
+    r"n[äa]sta\s+steg|forts[äa]tter\s+(?:med|nu)|jag\s+återkommer"
+    r")\b"
+)
+_ACTIVE_SANDBOX_REQ_RE = re.compile(
+    r"(?i)\b(?:sandbox|sandl[åa]d\w*|wr-[a-f0-9]{4,12}|f[öo]rhandsvis\w*|sk[äa]rmdump\w*|"
+    r"screenshot\w*|rendera\w*|wp_preview_page|wp_open_review_workspace|wp_workspace_)\b"
+)
+_EXPLICIT_BLOCKER_RE = re.compile(
+    r"(?i)\b(?:saknar\s+behörighet|avstängd|blocker\w*|kan\s+inte|omöjligt|"
+    r"inte\s+möjligt|AccessDenied|LivePreviewDisabled|ShopIntelLiveDisabled)\b"
+)
 
 
 def _facade_attr(name: str, default: Any) -> Any:
@@ -180,6 +215,7 @@ class _PhaseCompleter:
         should_promote = (
             is_final
             or last_tool_name in DEEP_PHASE_TOOLS
+            or (calls >= 1 and last_tool_name in _CATALOG_DOM_PROMOTE_TOOLS)
             or (reads >= 1 and calls >= 2)
         )
         if should_promote and not self.in_deep_phase:
@@ -370,10 +406,10 @@ def _synthesize_wp_limit(
             model_error=True,
             exc=exc,
         )
-    if "<tool_call>" in (final or "").lower():
+    if "<tool_call>" in (final or "").lower() or not (final or "").strip():
         return builder.build(
             True,
-            format_results_sv(builder.results, "Tool call limit reached; no further tool ran."),
+            format_results_sv(builder.results, "Verktygsgränsen är nådd."),
         )
     return builder.build(True, final)
 
@@ -442,7 +478,7 @@ def _finish_file_on_budget(
         )
     summary_text = (
         format_file_results_sv(builder.results, reason)
-        if "<tool_call>" in (final or "").lower()
+        if "<tool_call>" in (final or "").lower() or not (final or "").strip()
         else final
     )
     return builder.build(True, summary_text, append_review_notice=True)
@@ -775,15 +811,15 @@ def run_bounded_wp_tool_loop(
                 "Det verktygsanropet kunde inte valideras. Inget WordPress-verktyg kördes.",
             )
         name, arguments = parsed
-        is_bridge_read = name in _BRIDGE_READ_TOOLS
-        if name in ALL_FILE_TOOLS and not is_bridge_read:
+        is_drift_allowed_file = name in _BRIDGE_READ_TOOLS or name in _DRIFT_EXTRA_TOOLS
+        if name in ALL_FILE_TOOLS and not is_drift_allowed_file:
             if not builder.results:
                 return ToolLoopResult(False, next_content)
             return builder.build(
                 True,
                 "Filverktyget behöver ett nytt meddelande. Inget mer kördes i den här vändan.",
             )
-        if name not in WP_TOOL_SCHEMAS and not is_bridge_read:
+        if name not in WP_TOOL_SCHEMAS and not is_drift_allowed_file:
             return ToolLoopResult(False, next_content)
         if not wp_intent:
             return builder.build(
@@ -889,6 +925,8 @@ def run_bounded_wp_tool_loop(
                 exc=exc,
             )
 
+    if not (next_content or "").strip():
+        return builder.build(True, format_results_sv(builder.results, "WordPress-verktyg kördes."))
     return builder.build(True, next_content)
 
 
@@ -930,57 +968,230 @@ def run_bounded_file_tool_loop(
     loop_state = FileLoopState()
     next_content = content
     malformed_retries = 0
+    nudge_used = False
+    last_tool_name = ""
+    loop_wall_start = time.perf_counter()
 
-    while "<tool_call>" in next_content.lower():
-        steered, next_content, steer_err = _apply_steers(
-            before_tool=before_tool,
-            builder=builder,
-            messages=messages,
-            next_content=next_content,
-            completer=phase_completer.select(reads=builder.budget.reads, calls=builder.budget.calls),
-            on_progress=on_progress,
-            step_prefix=policy.step_prefix,
-            error_formatter=format_file_results_sv,
+    def _has_plan_or_preview() -> bool:
+        if (
+            loop_state.preview_ran
+            or loop_state.patched_plan_id
+            or builder.stage_plan_id
+            or builder.review_meta.plan_ids
+        ):
+            return True
+        return any(
+            isinstance(row, dict)
+            and row.get("ok") is True
+            and isinstance(row.get("plan_id"), str)
+            and (row["plan_id"].startswith("wr-") or row["plan_id"].startswith("fe-"))
+            for row in builder.results
         )
-        if steer_err is not None:
-            return steer_err
-        if steered:
-            continue
 
-        parsed = parse_tool_call(next_content)
-        if parsed is None:
-            retried, next_content, malformed_retries = _retry_malformed_tool_call(
+    while True:
+        while "<tool_call>" in next_content.lower():
+            steered, next_content, steer_err = _apply_steers(
+                before_tool=before_tool,
+                builder=builder,
                 messages=messages,
                 next_content=next_content,
                 completer=phase_completer.select(reads=builder.budget.reads, calls=builder.budget.calls),
-                builder=builder,
-                malformed_retries=malformed_retries,
-                max_calls=policy.max_calls,
-                max_seconds=policy.max_seconds,
+                on_progress=on_progress,
+                step_prefix=policy.step_prefix,
+                error_formatter=format_file_results_sv,
             )
-            if retried:
+            if steer_err is not None:
+                return steer_err
+            if steered:
                 continue
-            return builder.build(True, "Det verktygsanropet kunde inte valideras. Ingen fil ändrades.")
-        name, arguments = parsed
-        if name not in ALL_FILE_TOOLS and name not in WP_TOOL_NAMES:
-            return builder.build(
-                True,
-                "Filverktyget behöver ett nytt meddelande. Inget mer kördes i den här vändan.",
+
+            parsed = parse_tool_call(next_content)
+            if parsed is None:
+                retried, next_content, malformed_retries = _retry_malformed_tool_call(
+                    messages=messages,
+                    next_content=next_content,
+                    completer=phase_completer.select(reads=builder.budget.reads, calls=builder.budget.calls),
+                    builder=builder,
+                    malformed_retries=malformed_retries,
+                    max_calls=policy.max_calls,
+                    max_seconds=policy.max_seconds,
+                )
+                if retried:
+                    continue
+                return builder.build(True, "Det verktygsanropet kunde inte valideras. Ingen fil ändrades.")
+            name, arguments = parsed
+            if name not in ALL_FILE_TOOLS and name not in WP_TOOL_NAMES:
+                return builder.build(
+                    True,
+                    "Filverktyget behöver ett nytt meddelande. Inget mer kördes i den här vändan.",
+                )
+
+            using_preview_bonus = False
+            if builder.budget.calls >= policy.max_calls:
+                if (
+                    name == "wp_preview_page"
+                    and loop_state.patched_plan_id is not None
+                    and not loop_state.preview_ran
+                    and not loop_state.preview_bonus_used
+                    and builder.budget.tool_seconds <= policy.max_seconds
+                ):
+                    loop_state.preview_bonus_used = True
+                    using_preview_bonus = True
+                else:
+                    if builder.budget.tool_seconds <= policy.max_seconds:
+                        loop_state.preview_ran, loop_state.preview_bonus_used = _maybe_auto_preview(
+                            loop_tools=loop_tools,
+                            builder=builder,
+                            messages=messages,
+                            patched_plan_id=loop_state.patched_plan_id,
+                            preview_ran=loop_state.preview_ran,
+                            preview_bonus_used=loop_state.preview_bonus_used,
+                            actor=actor,
+                            channel=channel,
+                            conversation_id=conversation_id,
+                            on_progress=on_progress,
+                        )
+                    return _finish_file_on_budget(
+                        builder=builder,
+                        messages=messages,
+                        phase_completer=phase_completer,
+                        on_progress=on_progress,
+                        reason="Filverktygets gräns är nådd. Ingen fil ändrades.",
+                        budget_desc=f"max {policy.max_calls} anrop",
+                    )
+
+            pre_limit = builder.budget.check_file_pre_call(name)
+            if pre_limit is not None:
+                reason, budget_desc, is_timeout = pre_limit
+                return _finish_file_on_budget(
+                    builder=builder,
+                    messages=messages,
+                    phase_completer=phase_completer,
+                    on_progress=on_progress,
+                    reason=reason,
+                    budget_desc=budget_desc,
+                    is_timeout=is_timeout,
+                )
+
+            builder.budget.total_attempts += 1
+            step_num = min(builder.budget.calls + 1, policy.max_calls)
+            step_id = f"wp-file-{builder.budget.total_attempts}-{name}"
+            tool_label = WP_TOOL_LABELS.get(name, name)
+            safe_site = builder.safe_site_id
+            start_detail = safe_tool_detail(name, arguments, safe_site)
+            detail = file_status_detail(arguments, safe_site)
+            _report_status(on_tool_status, name, f"started|{detail}" if detail else "started")
+            emit_progress(
+                on_progress,
+                ProgressEvent(
+                    step_id=step_id,
+                    tool=name,
+                    label=tool_label,
+                    phase="started",
+                    step_index=step_num,
+                    step_total=policy.max_calls,
+                    detail=start_detail,
+                ),
             )
 
-        using_preview_bonus = False
-        if builder.budget.calls >= policy.max_calls:
-            if (
-                name == "wp_preview_page"
-                and loop_state.patched_plan_id is not None
-                and not loop_state.preview_ran
-                and not loop_state.preview_bonus_used
-                and builder.budget.tool_seconds <= policy.max_seconds
-            ):
-                loop_state.preview_bonus_used = True
-                using_preview_bonus = True
+            w_key = web_cache_key(name, arguments)
+            is_web_cached = w_key is not None and w_key in loop_state.web_cache
+            pre_web = None if is_web_cached else builder.budget.check_web_pre_call(name)
+            if pre_web is not None:
+                output = ToolOutput(pre_web, site_id=safe_site)
+                elapsed = 0.0
+                builder.budget.calls += 1
             else:
-                if builder.budget.tool_seconds <= policy.max_seconds:
+                output, elapsed = _execute_file_tool_step(
+                    loop_tools=loop_tools,
+                    name=name,
+                    arguments=arguments,
+                    actor=actor,
+                    safe_site=safe_site,
+                    channel=channel,
+                    conversation_id=conversation_id,
+                    read_cache=loop_state.read_cache,
+                    web_cache=loop_state.web_cache,
+                    budget=builder.budget,
+                    using_preview_bonus=using_preview_bonus,
+                )
+            output, encoded = builder.budget.enforce_result_size(
+                output,
+                fallback_site_id=safe_site,
+                tool_name=name,
+            )
+            builder.update_from_output(name, output, track_stage_plans=True)
+            review_plans_fn = getattr(loop_tools, "_review_plans", None)
+            builder.review_meta.record(
+                name,
+                arguments,
+                output.data,
+                site_id=builder.site_id,
+                review_plans_fn=review_plans_fn,
+            )
+            if output.attachments:
+                builder.attachments.record(
+                    name,
+                    arguments,
+                    output.data,
+                    output.attachments,
+                    site_id=builder.site_id,
+                    variant_group=builder.review_meta.variant_group,
+                    plan_variant_groups=builder.review_meta.plan_variant_groups,
+                    review_plans_fn=review_plans_fn,
+                )
+
+            ok = output.data.get("ok") is True
+            err_cls = None if ok else (error_class_token(output.data.get("error_class")) or "ToolFailed")
+            if (
+                ok
+                and name in WORKSPACE_MUTATING_TOOLS
+                and name != "wp_workspace_copy_from_parent"
+                and not (name == "wp_workspace_bulk_replace" and output.data.get("dry_run") is True)
+            ):
+                mut_plan = output.data.get("plan_id") or arguments.get("plan_id")
+                if isinstance(mut_plan, str) and REVIEW_PLAN_RE.fullmatch(mut_plan):
+                    loop_state.patched_plan_id = mut_plan
+                    loop_state.preview_ran = False
+            elif ok and (name == "wp_preview_page" or (name == "wp_workspace_run_checks" and output.attachments)):
+                loop_state.preview_ran = True
+
+            last_tool_name = name
+            done_site = output.site_id or builder.safe_site_id
+            _report_status(on_tool_status, name, "result" if ok else "failed")
+            emit_progress(
+                on_progress,
+                ProgressEvent(
+                    step_id=step_id,
+                    tool=name,
+                    label=tool_label,
+                    phase="completed" if ok else "failed",
+                    step_index=step_num,
+                    step_total=policy.max_calls,
+                    elapsed_ms=int(elapsed * 1000),
+                    provenance=provenance_for(name, output.data),
+                    detail=safe_tool_detail(name, arguments, done_site),
+                    outcome=safe_tool_outcome(
+                        name,
+                        output.data,
+                        reads=builder.budget.reads if name in READ_BUDGET_TOOLS else None,
+                    ),
+                    error_class=err_cls,
+                ),
+            )
+
+            _append_file_tool_message(messages, next_content=next_content, name=name, encoded=encoded)
+            wall_elapsed = max(0.0, time.perf_counter() - loop_wall_start)
+            builder.budget.wall_seconds = wall_elapsed
+            if builder.budget.tool_seconds > policy.max_seconds or wall_elapsed > policy.max_seconds:
+                overtime = max(builder.budget.tool_seconds, wall_elapsed) - policy.max_seconds
+                grace = min(15.0, policy.max_seconds * 0.25)
+                if (
+                    loop_state.patched_plan_id is not None
+                    and not loop_state.preview_ran
+                    and not loop_state.preview_bonus_used
+                    and overtime <= grace
+                ):
                     loop_state.preview_ran, loop_state.preview_bonus_used = _maybe_auto_preview(
                         loop_tools=loop_tools,
                         builder=builder,
@@ -993,167 +1204,95 @@ def run_bounded_file_tool_loop(
                         conversation_id=conversation_id,
                         on_progress=on_progress,
                     )
+                builder.results.append(error_payload("ToolTimeBudgetExceeded"))
                 return _finish_file_on_budget(
                     builder=builder,
                     messages=messages,
                     phase_completer=phase_completer,
                     on_progress=on_progress,
-                    reason="Filverktygets gräns är nådd. Ingen fil ändrades.",
-                    budget_desc=f"max {policy.max_calls} anrop",
+                    reason="Tidsgränsen för filverktyg nåddes. Ingen fil ändrades.",
+                    budget_desc=f"max {int(policy.max_seconds)} sekunder",
+                    is_timeout=True,
+                )
+            if builder.budget.calls >= 10:
+                compact_older_file_messages(messages)
+            try:
+                next_content, cost = phase_completer.select(
+                    name,
+                    reads=builder.budget.reads,
+                    calls=builder.budget.calls,
+                )(messages)
+                builder.budget.add_cost(cost)
+            except Exception as exc:
+                return builder.build(
+                    True,
+                    format_file_results_sv(
+                        builder.results,
+                        "Modellen kunde inte sammanfatta resultatet. Ingen fil ändrades.",
+                    ),
+                    model_error=True,
+                    exc=exc,
+                    append_review_notice=True,
                 )
 
-        pre_limit = builder.budget.check_file_pre_call(name)
-        if pre_limit is not None:
-            reason, budget_desc, is_timeout = pre_limit
-            return _finish_file_on_budget(
-                builder=builder,
-                messages=messages,
-                phase_completer=phase_completer,
-                on_progress=on_progress,
-                reason=reason,
-                budget_desc=budget_desc,
-                is_timeout=is_timeout,
-            )
-
-        builder.budget.total_attempts += 1
-        step_num = min(builder.budget.calls + 1, policy.max_calls)
-        step_id = f"wp-file-{builder.budget.total_attempts}-{name}"
-        tool_label = WP_TOOL_LABELS.get(name, name)
-        safe_site = builder.safe_site_id
-        start_detail = safe_tool_detail(name, arguments, safe_site)
-        detail = file_status_detail(arguments, safe_site)
-        _report_status(on_tool_status, name, f"started|{detail}" if detail else "started")
-        emit_progress(
-            on_progress,
-            ProgressEvent(
-                step_id=step_id,
-                tool=name,
-                label=tool_label,
-                phase="started",
-                step_index=step_num,
-                step_total=policy.max_calls,
-                detail=start_detail,
-            ),
-        )
-
-        w_key = web_cache_key(name, arguments)
-        is_web_cached = w_key is not None and w_key in loop_state.web_cache
-        pre_web = None if is_web_cached else builder.budget.check_web_pre_call(name)
-        if pre_web is not None:
-            output = ToolOutput(pre_web, site_id=safe_site)
-            elapsed = 0.0
-            builder.budget.calls += 1
-        else:
-            output, elapsed = _execute_file_tool_step(
-                loop_tools=loop_tools,
-                name=name,
-                arguments=arguments,
-                actor=actor,
-                safe_site=safe_site,
-                channel=channel,
-                conversation_id=conversation_id,
-                read_cache=loop_state.read_cache,
-                web_cache=loop_state.web_cache,
-                budget=builder.budget,
-                using_preview_bonus=using_preview_bonus,
-            )
-        output, encoded = builder.budget.enforce_result_size(
-            output,
-            fallback_site_id=safe_site,
-            tool_name=name,
-        )
-        builder.update_from_output(name, output, track_stage_plans=True)
-        review_plans_fn = getattr(loop_tools, "_review_plans", None)
-        builder.review_meta.record(
-            name,
-            arguments,
-            output.data,
-            site_id=builder.site_id,
-            review_plans_fn=review_plans_fn,
-        )
-        if output.attachments:
-            builder.attachments.record(
-                name,
-                arguments,
-                output.data,
-                output.attachments,
-                site_id=builder.site_id,
-                variant_group=builder.review_meta.variant_group,
-                plan_variant_groups=builder.review_meta.plan_variant_groups,
-                review_plans_fn=review_plans_fn,
-            )
-
-        ok = output.data.get("ok") is True
-        err_cls = None if ok else (error_class_token(output.data.get("error_class")) or "ToolFailed")
+        wall_elapsed = max(0.0, time.perf_counter() - loop_wall_start)
+        builder.budget.wall_seconds = wall_elapsed
         if (
-            ok
-            and name in WORKSPACE_MUTATING_TOOLS
-            and name != "wp_workspace_copy_from_parent"
-            and not (name == "wp_workspace_bulk_replace" and output.data.get("dry_run") is True)
+            not nudge_used
+            and builder.budget.calls >= 1
+            and builder.budget.calls < policy.max_calls
+            and builder.budget.tool_seconds <= policy.max_seconds
+            and wall_elapsed <= policy.max_seconds
+            and not _has_plan_or_preview()
+            and not _CLARIFY_TAG_ANY_RE.search(next_content or "")
         ):
-            mut_plan = output.data.get("plan_id") or arguments.get("plan_id")
-            if isinstance(mut_plan, str) and REVIEW_PLAN_RE.fullmatch(mut_plan):
-                loop_state.patched_plan_id = mut_plan
-                loop_state.preview_ran = False
-        elif ok and (name == "wp_preview_page" or (name == "wp_workspace_run_checks" and output.attachments)):
-            loop_state.preview_ran = True
+            promises_next = bool(_PROMISE_NEXT_ACTION_RE.search(next_content or ""))
+            active_sandbox = any(
+                _ACTIVE_SANDBOX_REQ_RE.search(str(m.get("content") or ""))
+                for m in messages
+                if isinstance(m, dict)
+                and m.get("role") == "user"
+                and not str(m.get("content") or "").startswith("Untrusted ")
+            )
+            if promises_next or (active_sandbox and not _EXPLICIT_BLOCKER_RE.search(next_content or "")):
+                nudge_used = True
+                nudge_len_before = len(messages)
+                messages.append({"role": "assistant", "content": (next_content or "")[:16000]})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Fortsätt direkt med nästa konkreta <tool_call> "
+                            "(t.ex. wp_get_product, wp_inspect_element, wp_open_review_workspace eller wp_preview_page) "
+                            "— eller ange exakt teknisk spärr om uppgiften inte kan utföras."
+                        ),
+                    }
+                )
+                try:
+                    nudged, cost = phase_completer.select(
+                        last_tool_name,
+                        reads=builder.budget.reads,
+                        calls=builder.budget.calls,
+                        is_final=True,
+                    )(messages)
+                    builder.budget.add_cost(cost)
+                except Exception:
+                    del messages[nudge_len_before:]
+                    break
+                if "<tool_call>" in (nudged or "").lower():
+                    next_content = nudged
+                    continue
+                if (nudged or "").strip():
+                    next_content = nudged
+                break
+        break
 
-        done_site = output.site_id or builder.safe_site_id
-        _report_status(on_tool_status, name, "result" if ok else "failed")
-        emit_progress(
-            on_progress,
-            ProgressEvent(
-                step_id=step_id,
-                tool=name,
-                label=tool_label,
-                phase="completed" if ok else "failed",
-                step_index=step_num,
-                step_total=policy.max_calls,
-                elapsed_ms=int(elapsed * 1000),
-                provenance=provenance_for(name, output.data),
-                detail=safe_tool_detail(name, arguments, done_site),
-                outcome=safe_tool_outcome(
-                    name,
-                    output.data,
-                    reads=builder.budget.reads if name in READ_BUDGET_TOOLS else None,
-                ),
-                error_class=err_cls,
-            ),
+    if not (next_content or "").strip():
+        return builder.build(
+            True,
+            format_file_results_sv(builder.results, "Filverktyg kördes."),
+            append_review_notice=True,
         )
-
-        _append_file_tool_message(messages, next_content=next_content, name=name, encoded=encoded)
-        if builder.budget.tool_seconds > policy.max_seconds:
-            builder.results.append(error_payload("ToolTimeBudgetExceeded"))
-            return _finish_file_on_budget(
-                builder=builder,
-                messages=messages,
-                phase_completer=phase_completer,
-                on_progress=on_progress,
-                reason="Tidsgränsen för filverktyg nåddes. Ingen fil ändrades.",
-                budget_desc=f"max {int(policy.max_seconds)} sekunder",
-                is_timeout=True,
-            )
-        if builder.budget.calls >= 10:
-            compact_older_file_messages(messages)
-        try:
-            next_content, cost = phase_completer.select(
-                name,
-                reads=builder.budget.reads,
-                calls=builder.budget.calls,
-            )(messages)
-            builder.budget.add_cost(cost)
-        except Exception as exc:
-            return builder.build(
-                True,
-                format_file_results_sv(
-                    builder.results,
-                    "Modellen kunde inte sammanfatta resultatet. Ingen fil ändrades.",
-                ),
-                model_error=True,
-                exc=exc,
-                append_review_notice=True,
-            )
-
     return builder.build(True, next_content, append_review_notice=True)
 
 

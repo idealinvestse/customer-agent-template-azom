@@ -185,6 +185,74 @@ class LoopPolicy:
     step_prefix: str = "wp"
 
 
+_BULKY_LIST_FIELDS = ("products", "pages", "items", "matches", "entries")
+_BULKY_TEXT_FIELDS = ("html", "outer_html", "excerpt")
+_BULKY_ITEM_TEXT_FIELDS = ("description", "short_description", "content", "excerpt", "html", "outer_html")
+
+
+def _encode_json_bytes(data: dict[str, Any]) -> tuple[str, int]:
+    encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    return encoded, len(encoded.encode("utf-8"))
+
+
+def _compact_oversized_payload(
+    data: dict[str, Any], max_allowed: int
+) -> tuple[dict[str, Any], str, int] | None:
+    """Compact known bulky list/text fields when an ``ok=True`` payload exceeds ``max_allowed``."""
+    if data.get("ok") is not True:
+        return None
+    present_text = [k for k in _BULKY_TEXT_FIELDS if isinstance(data.get(k), str) and data.get(k)]
+    present_lists = [k for k in _BULKY_LIST_FIELDS if isinstance(data.get(k), list) and data.get(k)]
+    if not present_text and not present_lists:
+        return None
+
+    compacted = dict(data)
+    compacted["truncated"] = True
+
+    for cap in (1500, 600, 200, 0):
+        if not present_text:
+            break
+        for field_name in present_text:
+            raw_val = str(data.get(field_name) or "")
+            compacted[field_name] = (
+                (raw_val[:cap] + "…") if cap > 0 and len(raw_val) > cap else ("" if cap == 0 else raw_val)
+            )
+        encoded, size = _encode_json_bytes(compacted)
+        if size <= max_allowed:
+            return compacted, encoded, size
+
+    if present_lists:
+        for field_name in present_lists:
+            rows = []
+            for item in data[field_name]:
+                if isinstance(item, dict):
+                    row = dict(item)
+                    for tk in _BULKY_ITEM_TEXT_FIELDS:
+                        if isinstance(row.get(tk), str) and len(row[tk]) > 160:
+                            row[tk] = row[tk][:160] + "…"
+                    rows.append(row)
+                else:
+                    rows.append(item)
+            compacted[field_name] = rows
+        encoded, size = _encode_json_bytes(compacted)
+        if size <= max_allowed:
+            return compacted, encoded, size
+
+        max_len = max(len(compacted[f]) for f in present_lists)
+        keep = max_len
+        while keep > 0:
+            next_keep = max(1, keep // 2) if keep > 1 else 0
+            if next_keep == keep:
+                next_keep = 0
+            keep = next_keep
+            for field_name in present_lists:
+                compacted[field_name] = compacted[field_name][:keep]
+            encoded, size = _encode_json_bytes(compacted)
+            if size <= max_allowed:
+                return compacted, encoded, size
+    return None
+
+
 @dataclass
 class LoopBudget:
     """Mutable call, byte, time, recovery, cost, and steer accounting for one loop run."""
@@ -200,6 +268,7 @@ class LoopBudget:
     total_attempts: int = 0
     total_bytes: int = 0
     tool_seconds: float = 0.0
+    wall_seconds: float = 0.0
     followup_cost: float = 0.0
     steer_count: int = 0
 
@@ -338,15 +407,25 @@ class LoopBudget:
         tool_name: str | None = None,
     ) -> tuple[ToolOutput, str]:
         """Enforce per-result, per-tool, and cumulative UTF-8 byte caps, returning (output, encoded_json)."""
-        encoded = json.dumps(output.data, ensure_ascii=False, separators=(",", ":"))
-        size = len(encoded.encode("utf-8"))
+        encoded, size = _encode_json_bytes(output.data)
         max_allowed = self.policy.max_result_bytes
         if tool_name in TOOL_RESULT_BYTE_CAPS:
             max_allowed = min(max_allowed, TOOL_RESULT_BYTE_CAPS[tool_name])
         if size > max_allowed:
-            output = ToolOutput(error_payload("ToolResultTooLarge"), site_id=output.site_id)
-            encoded = json.dumps(output.data, separators=(",", ":"))
-            size = len(encoded.encode("utf-8"))
+            compacted = _compact_oversized_payload(output.data, max_allowed)
+            if compacted is not None:
+                compacted_data, encoded, size = compacted
+                output = ToolOutput(
+                    compacted_data,
+                    site_id=output.site_id,
+                    operation_ids=output.operation_ids,
+                    attachments=output.attachments,
+                    review_stage_plan_id=output.review_stage_plan_id,
+                )
+            else:
+                output = ToolOutput(error_payload("ToolResultTooLarge"), site_id=output.site_id)
+                encoded = json.dumps(output.data, separators=(",", ":"))
+                size = len(encoded.encode("utf-8"))
         if self.total_bytes + size > self.policy.max_total_bytes:
             output = ToolOutput(error_payload("ToolResultBudgetExceeded"), site_id=fallback_site_id)
             encoded = json.dumps(output.data, separators=(",", ":"))
@@ -464,9 +543,27 @@ class ReviewMetaTracker:
         args: dict[str, Any],
         data: dict[str, Any],
     ) -> None:
+        matched_list_product: dict[str, Any] | None = None
+        if tool_name == "wp_list_products" and isinstance(data.get("products"), list):
+            items = [row for row in data["products"] if isinstance(row, dict)]
+            if len(items) == 1:
+                matched_list_product = items[0]
+            elif len(items) > 1 and isinstance(args.get("search"), str) and args["search"].strip():
+                search_tok = args["search"].strip().lower()
+                exact_matches = [
+                    row
+                    for row in items
+                    if str(row.get("id") or "").strip() == search_tok
+                    or (str(row.get("sku") or "").strip().lower() == search_tok and search_tok != "")
+                ]
+                if len(exact_matches) == 1:
+                    matched_list_product = exact_matches[0]
+
         raw_prod = data.get("product_id") or args.get("product_id")
         if raw_prod is None and isinstance(data.get("product"), dict):
             raw_prod = data["product"].get("id")
+        if raw_prod is None and matched_list_product is not None:
+            raw_prod = matched_list_product.get("id")
         if type(raw_prod) is int and raw_prod > 0:
             self.product_id = raw_prod
         elif isinstance(raw_prod, str) and PRODUCT_ID_RE.fullmatch(raw_prod.strip()):
@@ -475,6 +572,13 @@ class ReviewMetaTracker:
         candidate_path = None
         if tool_name in {"wp_preview_page", "wp_inspect_element", "wp_fetch_page_html"}:
             candidate_path = data.get("path")
+        if not candidate_path and tool_name == "wp_get_product":
+            if isinstance(data.get("product"), dict):
+                candidate_path = data["product"].get("path")
+            if not candidate_path:
+                candidate_path = args.get("path")
+        if not candidate_path and matched_list_product is not None:
+            candidate_path = matched_list_product.get("path")
         if not candidate_path:
             candidate_path = data.get("preview_path") or args.get("product_path")
         if (
@@ -551,12 +655,12 @@ class ReviewMetaTracker:
             }
 
     def build(self, *, site_id: str | None, attachments: list[str]) -> dict[str, Any] | None:
-        if not self.plan_ids:
+        if not (self.plan_ids or self.product_id or self.preview_path or self.page_draft):
             return None
         meta_out: dict[str, Any] = {
             "site_id": site_id if isinstance(site_id, str) else None,
             "plan_ids": list(self.plan_ids[-10:]),
-            "latest_plan_id": self.latest_plan_id or self.plan_ids[-1],
+            "latest_plan_id": self.latest_plan_id or (self.plan_ids[-1] if self.plan_ids else None),
             "variant_group": self.variant_group,
             "product_id": self.product_id,
             "preview_path": self.preview_path,
