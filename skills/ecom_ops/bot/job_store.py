@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -364,11 +364,13 @@ class TelegramJobStore:
         try:
             with self._ro_connection() as ro_conn:
                 if ro_conn is not None:
-                    return ro_conn.execute(sql, params).fetchall()
+                    with closing(ro_conn.execute(sql, params)) as cur:
+                        return cur.fetchall()
         except sqlite3.Error:
             pass
         with self._connection() as conn:
-            return conn.execute(sql, params).fetchall()
+            with closing(conn.execute(sql, params)) as cur:
+                return cur.fetchall()
 
     def _chmod_db_files(self) -> None:
         for candidate in (self.path, Path(f"{self.path}-wal"), Path(f"{self.path}-shm")):

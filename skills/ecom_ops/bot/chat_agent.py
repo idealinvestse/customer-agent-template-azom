@@ -200,10 +200,10 @@ RESEARCH_INTENT_RE = re.compile(
     re.I,
 )
 _CONTROL_TAG_BLOCK_RE = re.compile(
-    r"<\s*(tool_call|clarify)\b[^>]*>.*?<\s*/\s*\1\s*>",
+    r"<\s*(tool_calls?|clarify)\b[^>]*>.*?<\s*/\s*\1\s*>",
     re.I | re.S,
 )
-_CONTROL_TAG_STRIP_RE = re.compile(r"<\s*/?\s*(?:tool_call|clarify)\b[^>]*>", re.I)
+_CONTROL_TAG_STRIP_RE = re.compile(r"<\s*/?\s*(?:tool_calls?|clarify)\b[^>]*>", re.I)
 
 
 def web_search_available() -> bool:
@@ -305,8 +305,8 @@ ASSISTANT_ESCALATE_HINT_RE = re.compile(
 SYSTEM_PROMPT, _SYSTEM_PROMPT_VERSION = _build_system_prompt(mode="chat_wp_file")
 
 
-_STREAM_CONTROL_TAG_PUSH_RE = re.compile(r"<\s*/?\s*(?:tool_call|clarify)(?=[\s>/])", re.I)
-_STREAM_CONTROL_TAG_ANY_RE = re.compile(r"<\s*/?\s*(?:tool_call|clarify)\b", re.I)
+_STREAM_CONTROL_TAG_PUSH_RE = re.compile(r"<\s*/?\s*(?:tool_calls?|clarify)(?=[\s>/])", re.I)
+_STREAM_CONTROL_TAG_ANY_RE = re.compile(r"<\s*/?\s*(?:tool_calls?|clarify)\b", re.I)
 _STREAM_PREAMBLE_TOKENS = (
     "quicklich",
     "commentary",
@@ -323,7 +323,7 @@ _STREAM_PREAMBLE_TAIL_RE = re.compile(
 class _SafeTextStream:
     """Stream natural text while withholding tool-call, bare JSON, preamble, and clarify markers."""
 
-    _MARKER_NAMES = ("tool_call", "clarify")
+    _MARKER_NAMES = ("tool_calls", "tool_call", "clarify")
 
     def __init__(
         self,
@@ -368,45 +368,81 @@ class _SafeTextStream:
         return 0
 
     @staticmethod
-    def _could_be_bare_tool_json_prefix(tail: str) -> bool:
-        if not tail.startswith("{") or len(tail) > 512:
-            return False
-        after = tail[1:].lstrip()
+    def _inspect_bare_tool_json(tail: str) -> str:
+        """Classify ``tail`` (starting at ``{`` or ``[``) as ``'confirmed'``, ``'prefix'``, or ``'no'``."""
+        obj_tail = tail
+        if obj_tail.startswith("["):
+            inner = obj_tail[1:].lstrip()
+            if not inner:
+                return "prefix" if len(tail) <= 512 else "no"
+            if not inner.startswith("{"):
+                return "no"
+            obj_tail = inner
+        if not obj_tail.startswith("{"):
+            return "no"
+        after = obj_tail[1:].lstrip()
         if not after:
-            return True
+            return "prefix" if len(tail) <= 512 else "no"
         if after[0] != '"':
-            return False
-        # Still inside first key before closing quote
+            return "no"
         second_quote = after.find('"', 1)
         if second_quote < 0:
-            return '"name"'.startswith(after)
+            return "prefix" if (len(tail) <= 512 and '"name"'.startswith(after)) else "no"
         first_key = after[1:second_quote]
         if first_key != "name":
-            return False
+            return "no"
         rest = after[second_quote + 1 :].lstrip()
         if not rest:
-            return True
+            return "prefix" if len(tail) <= 512 else "no"
         if rest[0] != ":":
-            return False
+            return "no"
         val = rest[1:].lstrip()
         if not val:
-            return True
+            return "prefix" if len(tail) <= 512 else "no"
         if val[0] != '"':
-            return False
+            return "no"
         val_end = val.find('"', 1)
         known = known_tool_names()
         if val_end < 0:
+            if len(tail) > 512:
+                return "no"
             name_prefix = val[1:]
-            return any(tool.startswith(name_prefix) for tool in known)
+            return "prefix" if any(tool.startswith(name_prefix) for tool in known) else "no"
         tool_name = val[1:val_end].strip()
-        return tool_name in known
+        return "confirmed" if tool_name in known else "no"
+
+    @classmethod
+    def _confirmed_tool_json_start(cls, combined: str) -> int | None:
+        n = len(combined)
+        pos = 0
+        while pos < n:
+            brace = combined.find("{", pos)
+            bracket = combined.find("[", pos)
+            if brace < 0 and bracket < 0:
+                return None
+            if brace < 0:
+                idx = bracket
+            elif bracket < 0:
+                idx = brace
+            else:
+                idx = min(brace, bracket)
+            if cls._inspect_bare_tool_json(combined[idx:]) == "confirmed":
+                before = combined[:idx]
+                fence_open = re.search(r"```(?:json)?[ \t]*\r?\n?[ \t]*$", before, re.I)
+                return fence_open.start() if fence_open else idx
+            pos = idx + 1
+        return None
+
+    @classmethod
+    def _could_be_bare_tool_json_prefix(cls, tail: str) -> bool:
+        return cls._inspect_bare_tool_json(tail) in {"prefix", "confirmed"}
 
     @classmethod
     def _pending_hold_index(cls, combined: str) -> int:
         n = len(combined)
         hold = n
 
-        # 1. Partial <tool_call / <clarify tag
+        # 1. Partial <tool_call / <tool_calls / <clarify tag
         lt_hold = cls._trailing_partial_len(combined)
         if lt_hold:
             hold = min(hold, n - lt_hold)
@@ -420,31 +456,41 @@ class _SafeTextStream:
         if last_bt >= 0 and (n - last_bt) <= 560:
             fence_tail = combined[last_bt + 3 :]
             if "```" not in fence_tail:
-                if "\n" not in fence_tail and "{" not in fence_tail:
+                if "\n" not in fence_tail and "{" not in fence_tail and "[" not in fence_tail:
                     hdr = fence_tail.strip().lower()
                     if not hdr or "json".startswith(hdr):
                         hold = min(hold, last_bt)
                 else:
-                    hdr_before = fence_tail.split("{", 1)[0].strip().lower()
+                    brace_pos = fence_tail.find("{")
+                    bracket_pos = fence_tail.find("[")
+                    cands = [p for p in (brace_pos, bracket_pos) if p >= 0]
+                    json_pos = min(cands) if cands else -1
+                    hdr_before = (fence_tail[:json_pos] if json_pos >= 0 else fence_tail).strip().lower()
                     if hdr_before in {"", "json"}:
-                        if "{" not in fence_tail:
+                        if json_pos < 0:
                             if len(fence_tail) <= 16:
                                 hold = min(hold, last_bt)
                         else:
-                            brace_part = fence_tail[fence_tail.index("{") :]
-                            if cls._could_be_bare_tool_json_prefix(brace_part):
+                            if cls._could_be_bare_tool_json_prefix(fence_tail[json_pos:]):
                                 hold = min(hold, last_bt)
 
-        # 3. Partial bare {"name": "<known_tool>"...} object
+        # 3. Partial bare {"name": "<known_tool>"...} or [{"name": "<known_tool>"...}
         scan_from = max(0, n - 512)
         while scan_from < n:
             brace = combined.find("{", scan_from)
+            bracket = combined.find("[", scan_from)
+            if brace < 0 and bracket < 0:
+                break
             if brace < 0:
+                start = bracket
+            elif bracket < 0:
+                start = brace
+            else:
+                start = min(brace, bracket)
+            if cls._could_be_bare_tool_json_prefix(combined[start:]):
+                hold = min(hold, start)
                 break
-            if cls._could_be_bare_tool_json_prefix(combined[brace:]):
-                hold = min(hold, brace)
-                break
-            scan_from = brace + 1
+            scan_from = start + 1
 
         # 4. Channel preamble line (e.g. "quicklich\n" before tool JSON or <clarify>)
         trimmed_right = combined.rstrip(" \t\r\n")
@@ -482,6 +528,7 @@ class _SafeTextStream:
         combined = self.pending + delta
         hit = _STREAM_CONTROL_TAG_PUSH_RE.search(combined)
         spans = _iter_tool_json_spans(combined)
+        confirmed_start = self._confirmed_tool_json_start(combined)
         cut_pos: int | None = None
         if hit is not None:
             cut_pos = hit.start()
@@ -489,6 +536,9 @@ class _SafeTextStream:
             span_start = spans[0][0]
             if cut_pos is None or span_start < cut_pos:
                 cut_pos = span_start
+        if confirmed_start is not None:
+            if cut_pos is None or confirmed_start < cut_pos:
+                cut_pos = confirmed_start
         if cut_pos is not None:
             self._emit(self._strip_trailing_preamble(combined[:cut_pos]))
             self.pending = ""
@@ -3836,7 +3886,7 @@ def run_chat(
         read_only_only=pre_clarify_pending,
     )
     fast_native_tools = wp_turn.resolve_fast_read_native_tools()
-    non_wp_native_tools = wp_turn.resolve_non_wp_read_native_tools()
+    non_wp_native_tools = wp_turn.resolve_non_wp_read_native_tools(include_fast_reads=True)
 
     def _complete_stream(
         prompt_messages: list[dict[str, str]],
@@ -4348,6 +4398,24 @@ def run_chat(
     usage_mode = str(session.get("usage") or "off").lower()
     if usage_mode in {"cost", "full", "tokens", "on"}:
         reply = f"{reply}\n\n— usage ~${cost:.4f}"
+
+    if (
+        clarify_round <= MAX_CLARIFY_ROUNDS
+        and not clarification_confirmed
+        and pref.pending_action is None
+        and not file_stage_plan_id
+        and not review_stage_plan_id
+    ):
+        pass
+    if (
+        isinstance(wp_ops_context, dict)
+        and "pre_clarify_snapshot" in wp_ops_context
+        and (clarification_confirmed or wp_state.site_switch or wp_state.is_new_page_request)
+        and not pre_clarify_pending
+    ):
+        wp_ops_context = {
+            k: v for k, v in wp_ops_context.items() if k != "pre_clarify_snapshot"
+        }
 
     base = _base(
         soft_escalate_nudge=soft_nudge or soft_extra,

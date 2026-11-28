@@ -472,18 +472,27 @@ def handle_build_sample_data(tools: Any, ctx: ToolContext, arguments: dict[str, 
     if raw_currency is not None and (not isinstance(raw_currency, str) or len(raw_currency) > 8):
         return _invalid_sample_args("Ogiltig currency. Ange en valutakod på max 8 tecken (t.ex. SEK, NOK, DKK).")
 
+    def _safe_future_output(fut: Any) -> ToolOutput:
+        try:
+            return fut.result()
+        except Exception:
+            return ToolOutput(error_payload("ToolFailed"), site_id=site_id)
+
     products: list[dict[str, Any]] = []
     live_calls = False
     if product_ids:
         if len(product_ids) == 1:
-            pid_results = [tools._get_product(site_id, {"product_id": product_ids[0]}, actor=ctx.actor)]
+            try:
+                pid_results = [tools._get_product(site_id, {"product_id": product_ids[0]}, actor=ctx.actor)]
+            except Exception:
+                pid_results = [ToolOutput(error_payload("ToolFailed"), site_id=site_id)]
         else:
             with ThreadPoolExecutor(max_workers=4) as executor:
                 futs = [
                     executor.submit(tools._get_product, site_id, {"product_id": pid}, actor=ctx.actor)
                     for pid in product_ids
                 ]
-                pid_results = [fut.result() for fut in futs]
+                pid_results = [_safe_future_output(fut) for fut in futs]
         for res in pid_results:
             if res.data.get("ok") is True and isinstance(res.data.get("product"), dict):
                 products.append(res.data["product"])
@@ -544,14 +553,17 @@ def handle_build_sample_data(tools: Any, ctx: ToolContext, arguments: dict[str, 
             for offset in range(0, len(pending_lookups), 4):
                 chunk = pending_lookups[offset : offset + 4]
                 if len(chunk) == 1:
-                    chunk_results = [tools._get_product(site_id, chunk[0][1], actor=ctx.actor)]
+                    try:
+                        chunk_results = [tools._get_product(site_id, chunk[0][1], actor=ctx.actor)]
+                    except Exception:
+                        chunk_results = [ToolOutput(error_payload("ToolFailed"), site_id=site_id)]
                 else:
                     with ThreadPoolExecutor(max_workers=4) as executor:
                         futs = [
                             executor.submit(tools._get_product, site_id, arg, actor=ctx.actor)
                             for _orig, arg in chunk
                         ]
-                        chunk_results = [fut.result() for fut in futs]
+                        chunk_results = [_safe_future_output(fut) for fut in futs]
                 for (orig_row, _arg), det in zip(chunk, chunk_results, strict=True):
                     row_out = orig_row
                     if det.data.get("ok") is True and isinstance(det.data.get("product"), dict):
@@ -602,13 +614,16 @@ def handle_build_sample_data(tools: Any, ctx: ToolContext, arguments: dict[str, 
         for offset in range(0, len(search_terms), 4):
             chunk_terms = search_terms[offset : offset + 4]
             if len(chunk_terms) == 1:
-                term_results = [
-                    tools._list_pages(
-                        site_id,
-                        {"search": chunk_terms[0], "post_type": "page", "per_page": 6},
-                        actor=ctx.actor,
-                    )
-                ]
+                try:
+                    term_results = [
+                        tools._list_pages(
+                            site_id,
+                            {"search": chunk_terms[0], "post_type": "page", "per_page": 6},
+                            actor=ctx.actor,
+                        )
+                    ]
+                except Exception:
+                    term_results = [ToolOutput(error_payload("ToolFailed"), site_id=site_id)]
             else:
                 with ThreadPoolExecutor(max_workers=4) as executor:
                     futs = [
@@ -620,7 +635,7 @@ def handle_build_sample_data(tools: Any, ctx: ToolContext, arguments: dict[str, 
                         )
                         for term in chunk_terms
                     ]
-                    term_results = [fut.result() for fut in futs]
+                    term_results = [_safe_future_output(fut) for fut in futs]
             for pages_out in term_results:
                 _collect_pages(pages_out)
                 if len(guides) >= 4:

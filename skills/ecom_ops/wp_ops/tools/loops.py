@@ -179,9 +179,14 @@ def _build_progress_event(event_cls: type[Any], **kwargs: Any) -> Any:
     return event_cls(**filtered)
 
 
+_TAGGED_DIRECTIVE_START_RE = re.compile(
+    r"(?is)<tool_calls?\b[^>]*>.*?</tool_calls?>|<tool_calls?\b[^>]*>\s*(?:```|\{|\[)"
+)
+
+
 def _has_tool_directive(text: str, *, allowed_names: AbstractSet[str]) -> bool:
     raw = text or ""
-    if "<tool_call" in raw.lower():
+    if _TAGGED_DIRECTIVE_START_RE.search(raw):
         return True
     return bool(parse_tool_calls(raw, allowed_names=allowed_names, allow_bare=True, max_calls=1))
 
@@ -918,6 +923,7 @@ def run_bounded_wp_tool_loop(
     on_tool_status: Callable[[str, str], None] | None = None,
     on_progress: ProgressCallback | None = None,
     before_tool: Callable[[], list[str]] | None = None,
+    read_only_only: bool = False,
 ) -> ToolLoopResult:
     """Execute at most three exact named tool calls (or parallel read batches), with bounded results."""
     content = initial_content or ""
@@ -939,6 +945,7 @@ def run_bounded_wp_tool_loop(
     )
     next_content = content
     malformed_retries = 0
+    clarify_rejections = 0
     loop_wall_start = time.perf_counter()
 
     while _has_tool_directive(next_content, allowed_names=_ALL_WP_TOOL_NAMES):
@@ -989,12 +996,89 @@ def run_bounded_wp_tool_loop(
                 "Filverktyget behöver ett nytt meddelande. Inget mer kördes i den här vändan.",
             )
         if name not in WP_TOOL_SCHEMAS and not is_drift_allowed_file:
-            return ToolLoopResult(False, next_content)
+            if not builder.results:
+                return ToolLoopResult(False, next_content)
+            return builder.build(
+                True,
+                format_results_sv(builder.results, "WordPress-verktyg kördes."),
+            )
         if not wp_intent:
             return builder.build(
                 True,
                 "Jag kör bara WordPress-verktyg när du frågar om en registrerad sajts drift.",
             )
+        if read_only_only and name not in PARALLEL_SAFE_TOOLS:
+            clarify_rejections += 1
+            step_num = min(builder.budget.calls + 1, policy.max_calls)
+            step_id = f"wp-{step_num}-{name}"
+            tool_label = WP_TOOL_LABELS.get(name, name)
+            _report_status(on_tool_status, name, "started")
+            emit_progress(
+                on_progress,
+                _build_progress_event(
+                    ProgressEvent,
+                    step_id=step_id,
+                    tool=name,
+                    label=tool_label,
+                    phase="started",
+                    step_index=step_num,
+                    step_total=policy.max_calls,
+                    detail=safe_tool_detail(name, arguments, builder.site_id),
+                ),
+            )
+            err = error_payload("ClarificationRequired", site_id=builder.site_id)
+            err["blocked_tool"] = name
+            err["hint"] = (
+                f"Verktyget {name} är skrivande/muterande och är blockerat före <clarify>-bekräftelse. "
+                "Endast skrivskyddad inspektion (PARALLEL_SAFE_TOOLS) är tillåten före <clarify>; "
+                "stanna eller be användaren bekräfta via <clarify>."
+            )
+            output = ToolOutput(err, site_id=builder.site_id)
+            output, encoded = builder.budget.enforce_result_size(
+                output, fallback_site_id=builder.site_id
+            )
+            builder.results.append(output.data)
+            _report_status(on_tool_status, name, "failed")
+            emit_progress(
+                on_progress,
+                _build_progress_event(
+                    ProgressEvent,
+                    step_id=step_id,
+                    tool=name,
+                    label=tool_label,
+                    phase="failed",
+                    step_index=step_num,
+                    step_total=policy.max_calls,
+                    elapsed_ms=0,
+                    provenance=provenance_for(name, output.data),
+                    detail=safe_tool_detail(name, arguments, builder.site_id),
+                    outcome=safe_tool_outcome(name, output.data),
+                    error_class="ClarificationRequired",
+                ),
+            )
+            _append_wp_tool_message(messages, next_content=next_content, name=name, encoded=encoded)
+            if clarify_rejections >= 4:
+                return builder.build(
+                    True,
+                    format_results_sv(
+                        builder.results,
+                        "Bekräftelse via <clarify> krävs innan skrivande verktyg kan användas.",
+                    ),
+                )
+            try:
+                next_content, cost = complete(messages)
+                builder.budget.add_cost(cost)
+            except Exception as exc:
+                return builder.build(
+                    True,
+                    format_results_sv(
+                        builder.results,
+                        "Modellen kunde inte sammanfatta resultatet.",
+                    ),
+                    model_error=True,
+                    exc=exc,
+                )
+            continue
         if builder.budget.calls >= policy.max_calls:
             return _synthesize_wp_limit(builder, messages, complete_final or complete)
 

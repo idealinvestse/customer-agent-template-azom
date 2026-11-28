@@ -64,14 +64,14 @@ VALID_CATEGORIES = frozenset(
 _VALID_CATEGORIES = VALID_CATEGORIES
 _OPTION_ID_RE = re.compile(r"^[a-z0-9_-]{1,12}$")
 
-_TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>.*?</tool_call>", re.I | re.S)
-_TOOL_CALL_TAG_RE = re.compile(r"</?tool_call>", re.I)
+_TOOL_CALL_BLOCK_RE = re.compile(r"<(tool_calls?)>.*?</\1>", re.I | re.S)
+_TOOL_CALL_TAG_RE = re.compile(r"</?tool_calls?>", re.I)
 _CHANNEL_PREAMBLE_LINE_RE = re.compile(
     r"^(?:quicklich|commentary|analysis|assistant(?:commentary)?|to=[a-z0-9_.:-]+)\s*$",
     re.I,
 )
 _CHANNEL_PREAMBLE_INLINE_RE = re.compile(
-    r"(?i)(?:^|\n)[ \t]*(?:quicklich|commentary|analysis|assistant(?:commentary)?|to=[a-z0-9_.:-]+)[ \t\r\n]*(?=$|(?:\{|<\s*(?:tool_call|clarify)\b|```))",
+    r"(?i)(?:^|\n)[ \t]*(?:quicklich|commentary|analysis|assistant(?:commentary)?|to=[a-z0-9_.:-]+)[ \t\r\n]*(?=$|(?:\{|\[|<\s*(?:tool_calls?|clarify)\b|```))",
 )
 _BARE_CHAT_TOOL_NAMES: frozenset[str] = frozenset(
     {
@@ -123,7 +123,7 @@ def _iter_tool_json_spans(
     *,
     allowed_names: frozenset[str] | None = None,
 ) -> list[tuple[int, int, str, dict[str, Any]]]:
-    """Locate bare or fenced JSON tool-call objects whose ``name`` is a registered tool."""
+    """Locate bare or fenced JSON tool-call objects/arrays whose ``name`` is a registered tool."""
     raw = text or ""
     if not raw or "{" not in raw:
         return []
@@ -132,43 +132,70 @@ def _iter_tool_json_spans(
     spans: list[tuple[int, int, str, dict[str, Any]]] = []
     idx = 0
     n = len(raw)
+
+    def _valid_item(obj: Any) -> tuple[str, dict[str, Any]] | None:
+        if not isinstance(obj, dict) or not isinstance(obj.get("name"), str):
+            return None
+        tool_name = obj["name"].strip()
+        has_args = "arguments" in obj
+        args = obj.get("arguments", {})
+        if (
+            tool_name in known
+            and isinstance(args, dict)
+            and (has_args or set(obj.keys()) <= {"name", "arguments"})
+        ):
+            return tool_name, dict(args)
+        return None
+
     while idx < n:
         brace = raw.find("{", idx)
-        if brace < 0:
+        bracket = raw.find("[", idx)
+        if brace < 0 and bracket < 0:
             break
+        if brace < 0:
+            start = bracket
+        elif bracket < 0:
+            start = brace
+        else:
+            start = min(brace, bracket)
         try:
-            payload, end_rel = decoder.raw_decode(raw[brace:])
+            payload, end_rel = decoder.raw_decode(raw[start:])
         except (json.JSONDecodeError, ValueError):
-            idx = brace + 1
+            idx = start + 1
             continue
-        end = brace + end_rel
-        if isinstance(payload, dict) and isinstance(payload.get("name"), str):
-            tool_name = payload["name"].strip()
-            has_args = "arguments" in payload
-            args = payload.get("arguments", {})
-            if (
-                tool_name in known
-                and isinstance(args, dict)
-                and (has_args or set(payload.keys()) <= {"name", "arguments"})
-            ):
-                span_start = brace
-                span_end = end
-                # Expand to include an enclosing ```json ... ``` fence (or unclosed opening fence at EOF/stream tail).
-                before = raw[:brace]
-                fence_open = re.search(r"```(?:json)?[ \t]*\r?\n?[ \t]*$", before, re.I)
-                if fence_open:
-                    after = raw[end:]
-                    fence_close = re.match(r"[ \t]*\r?\n?[ \t]*```", after)
-                    if fence_close:
-                        span_start = fence_open.start()
-                        span_end = end + fence_close.end()
-                    elif not after.strip():
-                        span_start = fence_open.start()
-                        span_end = len(raw)
-                spans.append((span_start, span_end, tool_name, dict(args)))
-                idx = span_end
-                continue
-        idx = brace + 1
+        end = start + end_rel
+        valid_items: list[tuple[str, dict[str, Any]]] = []
+        if isinstance(payload, list) and payload:
+            for elem in payload:
+                parsed = _valid_item(elem)
+                if parsed is None:
+                    valid_items = []
+                    break
+                valid_items.append(parsed)
+        elif isinstance(payload, dict):
+            parsed = _valid_item(payload)
+            if parsed is not None:
+                valid_items.append(parsed)
+        if valid_items:
+            span_start = start
+            span_end = end
+            # Expand to include an enclosing ```json ... ``` fence (or unclosed opening fence at EOF/stream tail).
+            before = raw[:start]
+            fence_open = re.search(r"```(?:json)?[ \t]*\r?\n?[ \t]*$", before, re.I)
+            if fence_open:
+                after = raw[end:]
+                fence_close = re.match(r"[ \t]*\r?\n?[ \t]*```", after)
+                if fence_close:
+                    span_start = fence_open.start()
+                    span_end = end + fence_close.end()
+                elif not after.strip():
+                    span_start = fence_open.start()
+                    span_end = len(raw)
+            for tool_name, args in valid_items:
+                spans.append((span_start, span_end, tool_name, args))
+            idx = span_end
+            continue
+        idx = start + 1
     return spans
 
 
@@ -177,7 +204,7 @@ def extract_bare_tool_calls(
     *,
     allowed_names: frozenset[str] | None = None,
 ) -> list[tuple[str, dict[str, Any]]]:
-    """Extract all ``<tool_call>``, fenced, and bare JSON calls for registered tools."""
+    """Extract all ``<tool_call>`` / ``<tool_calls>``, fenced, and bare JSON calls."""
     raw = text or ""
     if not raw:
         return []
@@ -185,26 +212,31 @@ def extract_bare_tool_calls(
     decoder = json.JSONDecoder()
     found: list[tuple[int, str, dict[str, Any]]] = []
     covered: list[tuple[int, int]] = []
-    for match in re.finditer(r"(?is)<tool_call\b[^>]*>(.*?)</tool_call>", raw):
-        inner = match.group(1)
-        if re.search(r"<tool_call\b", inner, re.I):
+    for match in re.finditer(r"(?is)<(tool_calls?)\b[^>]*>(.*?)</\1>", raw):
+        inner = match.group(2)
+        if re.search(r"<tool_calls?\b", inner, re.I):
             inner = inner[inner.lower().rfind("<tool_call") :]
             inner = inner[inner.find(">") + 1 :] if ">" in inner else inner
         block = inner.strip()
         block = _FENCE_START_RE.sub("", block)
         block = _FENCE_END_RE.sub("", block).strip()
-        if not block.startswith("{"):
+        if not block or block[0] not in "{[":
             continue
         try:
             payload, _ = decoder.raw_decode(block, idx=0)
         except (json.JSONDecodeError, ValueError):
             continue
-        if not isinstance(payload, dict) or not isinstance(payload.get("name"), str):
-            continue
-        tool_name = payload["name"].strip()
-        args = payload.get("arguments", {})
-        if tool_name in known and isinstance(args, dict):
-            found.append((match.start(), tool_name, dict(args)))
+        items = payload if isinstance(payload, list) else [payload]
+        matched_any = False
+        for item in items:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                continue
+            tool_name = item["name"].strip()
+            args = item.get("arguments", {})
+            if tool_name in known and isinstance(args, dict):
+                found.append((match.start(), tool_name, dict(args)))
+                matched_any = True
+        if matched_any:
             covered.append((match.start(), match.end()))
 
     for span_start, span_end, tool_name, args in _iter_tool_json_spans(raw, allowed_names=known):

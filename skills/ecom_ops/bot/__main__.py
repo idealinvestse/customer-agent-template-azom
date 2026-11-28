@@ -2473,7 +2473,8 @@ def main() -> int:
         recovered = store.recover_after_restart()
         print(
             "Telegram jobs recovered: "
-            f"queued={recovered['queued']} reconciliation={recovered['reconciliation']}"
+            f"queued={recovered['queued']} reconciliation={recovered['reconciliation']}",
+            flush=True,
         )
         legacy_path = Path(os.environ.get("AZOM_DATA_DIR", ".azom-data")) / "telegram_state.json"
         handler = _call_supported(
@@ -2520,7 +2521,7 @@ def main() -> int:
         research_pool = ensure_research_worker_started(data_dir=store.path.parent)
     except Exception as exc:
         print(f"Research worker start skipped ({type(exc).__name__})", file=sys.stderr)
-    print(f"Telegram poller started with {worker_count} background workers")
+    print(f"Telegram poller started with {worker_count} background workers", flush=True)
     _service_pending_controls(token, handler, store)
     last_maintenance = 0.0
     last_ops_gc = time.monotonic()
@@ -2540,6 +2541,7 @@ def main() -> int:
                     "getUpdates",
                     offset=store.update_offset(),
                     timeout=50,
+                    _http_timeout=65,
                 )
                 if stopped.is_set():
                     break
@@ -2614,7 +2616,10 @@ def main() -> int:
                             )
                 _service_pending_controls(token, handler, store)
                 _sync_research_updates(token, handler, store)
-            except urllib.error.URLError as exc:
+            except TimeoutError as exc:
+                print(_format_poll_error("Telegram poll timeout", exc), file=sys.stderr)
+                stopped.wait(0.5)
+            except (urllib.error.URLError, ConnectionError) as exc:
                 print(_format_poll_error("Telegram network error", exc), file=sys.stderr)
                 _record_poller_error("telegram_poller", exc, label="network_error")
                 stopped.wait(3)

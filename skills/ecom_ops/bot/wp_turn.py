@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from ecom_ops.bot import wp_session
-from ecom_ops.bot.change_clarifier import CLARIFY_PROTOCOL_GUIDE
+from ecom_ops.bot.change_clarifier import CLARIFY_PROTOCOL_GUIDE, known_tool_names
 from ecom_ops.bot.dialog_actions import parse_order_status_intent
 from ecom_ops.bot.progress_events import (
     ProgressCallback,
@@ -453,25 +453,28 @@ def resolve_fast_read_native_tools() -> list[dict[str, Any]] | None:
     return [dict(item) for item in _FAST_READ_TOOL_SCHEMAS]
 
 
-def resolve_non_wp_read_native_tools() -> list[dict[str, Any]] | None:
-    """Return web/research native schemas for ``_run_non_wp_read_loop`` when enabled."""
-    if not native_tools_enabled() or not web_search_available():
+def resolve_non_wp_read_native_tools(*, include_fast_reads: bool = False) -> list[dict[str, Any]] | None:
+    """Return read-only & web/research native schemas for ``_run_non_wp_read_loop``."""
+    if not native_tools_enabled():
         return None
-    from ecom_ops.research.tools import RESEARCH_TOOL_NAMES, RESEARCH_TOOL_SCHEMAS
-
     out: list[dict[str, Any]] = []
-    for name in RESEARCH_TOOL_NAMES:
-        spec = RESEARCH_TOOL_SCHEMAS.get(name)
-        if not isinstance(spec, dict):
-            continue
-        out.append(
-            {
-                "type": "function",
-                "name": str(spec.get("name") or name),
-                "description": str(spec.get("description") or ""),
-                "parameters": dict(spec.get("parameters") or {}),
-            }
-        )
+    if web_search_available():
+        from ecom_ops.research.tools import RESEARCH_TOOL_NAMES, RESEARCH_TOOL_SCHEMAS
+
+        for name in RESEARCH_TOOL_NAMES:
+            spec = RESEARCH_TOOL_SCHEMAS.get(name)
+            if not isinstance(spec, dict):
+                continue
+            out.append(
+                {
+                    "type": "function",
+                    "name": str(spec.get("name") or name),
+                    "description": str(spec.get("description") or ""),
+                    "parameters": dict(spec.get("parameters") or {}),
+                }
+            )
+    if include_fast_reads:
+        out.extend(dict(item) for item in _FAST_READ_TOOL_SCHEMAS)
     return out or None
 
 
@@ -482,7 +485,7 @@ def merge_native_tool_calls(content: str, last_result: Any | None) -> str:
     raw_calls = getattr(last_result, "tool_calls", None)
     if not isinstance(raw_calls, list) or not raw_calls:
         return content
-    if parse_tool_calls(content or "", allow_bare=True):
+    if parse_tool_calls(content or "", allowed_names=known_tool_names(), allow_bare=True):
         return content
     xml = format_tool_calls_xml(raw_calls)
     if not xml:
@@ -1050,7 +1053,12 @@ def append_wp_context_blocks(tool_block: str, state: WpTurnState) -> str:
                 "utan att läsa om samma filer eller produkter i onödan."
             )
             tool_block = f"{tool_block}\n\n{ckpt_note}".strip()
-    if state.has_wp_site_context and isinstance(state.wp_ops_context, dict):
+    if (
+        state.has_wp_site_context
+        and isinstance(state.wp_ops_context, dict)
+        and not state.site_switch
+        and not state.is_new_page_request
+    ):
         snap = _validate_pre_clarify_snapshot(
             state.wp_ops_context.get("pre_clarify_snapshot"),
             site_id=state.site_id,
@@ -1462,16 +1470,16 @@ def dispatch_wp_tool_loop(
         or state.has_wp_site_context
         or state.active_wp_review_out is not None
     )
-    if (
-        called_tool
-        in {
-            "web_search",
-            "web_fetch_extract",
-            "web_research_start",
-            "web_research_status",
-            "web_research_get",
-        }
-        and not wp_turn_active
+    _non_wp_only_tools = {
+        "web_search",
+        "web_fetch_extract",
+        "web_research_start",
+        "web_research_status",
+        "web_research_get",
+    }
+    if not wp_turn_active and (
+        called_tool in _non_wp_only_tools
+        or (called_tool and called_tool not in TOOL_REGISTRY)
     ):
         return WpLoopOutcome(
             handled=False,
@@ -1560,12 +1568,14 @@ def dispatch_wp_tool_loop(
             "before_tool": before_tool,
         }
         if accepts_kwarg(run_wp_loop_fn, "complete_final"):
+            final_extra_tools = {"tools": []} if accepts_kwarg(complete_stream, "tools") else {}
             wp_loop_kwargs["complete_final"] = lambda followup_messages: _silent_complete(
                 followup_messages,
                 timeout=30,
                 max_tokens=wp_tokens,
                 temperature=0.15,
                 profile_id="chat_general",
+                **final_extra_tools,
             )
         if read_only_only and accepts_kwarg(run_wp_loop_fn, "read_only_only"):
             wp_loop_kwargs["read_only_only"] = True

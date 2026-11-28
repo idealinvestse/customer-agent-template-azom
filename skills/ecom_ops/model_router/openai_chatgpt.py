@@ -1022,7 +1022,35 @@ class OpenAIChatGPTOAuthRoute:
         usage: dict[str, Any] = {}
         saw_delta = False
         pending_calls: dict[str, dict[str, Any]] = {}
+        index_to_key: dict[int, str] = {}
         completed_calls: list[dict[str, Any]] = []
+
+        def _fc_slot(
+            event_obj: dict[str, Any],
+            item_obj: dict[str, Any] | None = None,
+        ) -> str:
+            out_idx = event_obj.get("output_index")
+            has_idx = isinstance(out_idx, int) and not isinstance(out_idx, bool)
+            if isinstance(item_obj, dict):
+                raw_id = item_obj.get("id") or item_obj.get("call_id")
+                if raw_id:
+                    slot = str(raw_id)
+                    if has_idx:
+                        index_to_key[int(out_idx)] = slot
+                    return slot
+                if has_idx:
+                    return index_to_key.setdefault(int(out_idx), f"idx:{int(out_idx)}")
+                return str(len(pending_calls))
+            raw_ev_id = event_obj.get("item_id") or event_obj.get("call_id")
+            if raw_ev_id:
+                slot = str(raw_ev_id)
+                if has_idx:
+                    index_to_key.setdefault(int(out_idx), slot)
+                return slot
+            if has_idx:
+                return index_to_key.setdefault(int(out_idx), f"idx:{int(out_idx)}")
+            return ""
+
         try:
             for raw_line in response.iter_lines(decode_unicode=True):
                 if hard_deadline is not None and time.monotonic() > hard_deadline:
@@ -1069,24 +1097,14 @@ class OpenAIChatGPTOAuthRoute:
                 elif event_type == "response.output_item.added":
                     item = event.get("item")
                     if isinstance(item, dict) and item.get("type") == "function_call":
-                        key = str(
-                            item.get("id")
-                            or item.get("call_id")
-                            or event.get("output_index")
-                            or len(pending_calls)
-                        )
+                        key = _fc_slot(event, item)
                         pending_calls[key] = {
                             "id": str(item.get("call_id") or item.get("id") or "").strip(),
                             "name": str(item.get("name") or "").strip(),
                             "arguments": str(item.get("arguments") or ""),
                         }
                 elif event_type == "response.function_call_arguments.delta":
-                    key = str(
-                        event.get("item_id")
-                        or event.get("call_id")
-                        or event.get("output_index")
-                        or ""
-                    )
+                    key = _fc_slot(event)
                     if key:
                         entry = pending_calls.setdefault(
                             key,
@@ -1096,12 +1114,7 @@ class OpenAIChatGPTOAuthRoute:
                         if isinstance(delta, str):
                             entry["arguments"] += delta
                 elif event_type == "response.function_call_arguments.done":
-                    key = str(
-                        event.get("item_id")
-                        or event.get("call_id")
-                        or event.get("output_index")
-                        or ""
-                    )
+                    key = _fc_slot(event)
                     if key:
                         entry = pending_calls.setdefault(
                             key,
@@ -1109,21 +1122,25 @@ class OpenAIChatGPTOAuthRoute:
                         )
                         if event.get("name"):
                             entry["name"] = str(event["name"]).strip()
-                        if isinstance(event.get("arguments"), str):
+                        if isinstance(event.get("arguments"), str) and event["arguments"]:
                             entry["arguments"] = event["arguments"]
                 elif event_type == "response.output_item.done":
                     item = event.get("item")
                     if isinstance(item, dict) and item.get("type") == "function_call":
-                        key = str(
-                            item.get("id")
-                            or item.get("call_id")
-                            or event.get("output_index")
-                            or len(pending_calls)
+                        key = _fc_slot(event, item)
+                        prev_entry = pending_calls.get(key) or {}
+                        item_call_id = str(item.get("call_id") or item.get("id") or "").strip()
+                        item_name = str(item.get("name") or "").strip()
+                        item_args = item.get("arguments")
+                        merged_args = (
+                            item_args
+                            if item_args not in (None, "")
+                            else prev_entry.get("arguments", "")
                         )
                         pending_calls[key] = {
-                            "id": str(item.get("call_id") or item.get("id") or "").strip(),
-                            "name": str(item.get("name") or "").strip(),
-                            "arguments": item.get("arguments") if item.get("arguments") is not None else "",
+                            "id": item_call_id or str(prev_entry.get("id") or "").strip(),
+                            "name": item_name or str(prev_entry.get("name") or "").strip(),
+                            "arguments": merged_args,
                         }
                 elif event_type == "response.completed":
                     response_obj = event.get("response") or {}

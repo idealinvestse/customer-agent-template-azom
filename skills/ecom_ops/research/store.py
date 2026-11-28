@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -569,11 +569,13 @@ class ResearchStore:
         try:
             with self._ro_connection() as ro_conn:
                 if ro_conn is not None:
-                    return ro_conn.execute(sql, params).fetchall()
+                    with closing(ro_conn.execute(sql, params)) as cur:
+                        return cur.fetchall()
         except sqlite3.Error:
             pass
         with self._connection() as conn:
-            return conn.execute(sql, params).fetchall()
+            with closing(conn.execute(sql, params)) as cur:
+                return cur.fetchall()
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -955,18 +957,22 @@ class ResearchStore:
         try:
             with self._ro_connection() as ro_conn:
                 if ro_conn is not None:
-                    has_queued = ro_conn.execute(
-                        "SELECT 1 FROM research_jobs WHERE status='queued' AND cancel_requested=0 LIMIT 1"
-                    ).fetchone()
-                    has_expired = (
-                        None
-                        if has_queued is not None
-                        else ro_conn.execute(
-                            f"SELECT 1 FROM research_jobs WHERE status IN ({active_marks}) "
-                            "AND (lease_expires_at IS NULL OR lease_expires_at <= ?) LIMIT 1",
-                            (*_ACTIVE_STATUSES, now),
-                        ).fetchone()
-                    )
+                    with closing(
+                        ro_conn.execute(
+                            "SELECT 1 FROM research_jobs WHERE status='queued' AND cancel_requested=0 LIMIT 1"
+                        )
+                    ) as cur_q:
+                        has_queued = cur_q.fetchone()
+                    has_expired = None
+                    if has_queued is None:
+                        with closing(
+                            ro_conn.execute(
+                                f"SELECT 1 FROM research_jobs WHERE status IN ({active_marks}) "
+                                "AND (lease_expires_at IS NULL OR lease_expires_at <= ?) LIMIT 1",
+                                (*_ACTIVE_STATUSES, now),
+                            )
+                        ) as cur_e:
+                            has_expired = cur_e.fetchone()
                     if has_queued is None and has_expired is None:
                         return None
         except sqlite3.Error:

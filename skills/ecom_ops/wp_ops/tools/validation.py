@@ -97,10 +97,8 @@ def parse_tool_calls(
     text = content or ""
     decoder = json.JSONDecoder()
     calls: list[tuple[str, dict[str, Any]]] = []
-    saw_tagged = False
 
     for match in _TAGGED_CALL_RE.finditer(text):
-        saw_tagged = True
         is_multi = match.group(1) is not None
         inner = match.group(1) if is_multi else match.group(2)
         if not is_multi and re.search(r"<tool_call>", inner, re.I):
@@ -123,7 +121,7 @@ def parse_tool_calls(
                 if len(calls) >= max_calls:
                     return calls
 
-    if calls or saw_tagged or not allow_bare or not allowed_names:
+    if calls or not allow_bare or not allowed_names:
         return calls
 
     pos = 0
@@ -219,7 +217,7 @@ def result_token(value: Any) -> str:
 
 
 _SHORT_TEXT_STRIP_RE = re.compile(
-    r"(?i)[\x00-\x1f\x7f]|</?(?:tool_call|clarify)\b[^>]*>|<<<(?:END_)?UNTRUSTED_[^>\r\n]{0,120}>>>|<<<(?:END_)?UNTRUSTED_"
+    r"(?i)[\x00-\x1f\x7f]|</?(?:tool_calls?|clarify)\b[^>]*>|<<<(?:END_)?UNTRUSTED_[^>\r\n]{0,120}>>>|<<<(?:END_)?UNTRUSTED_"
 )
 
 

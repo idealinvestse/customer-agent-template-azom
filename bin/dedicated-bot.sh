@@ -35,5 +35,6 @@ else
   exit 1
 fi
 
+export PYTHONUNBUFFERED=1
 echo "Bot startad – engagement fokus (conversation state)"
 exec "$PY" -m ecom_ops.bot
