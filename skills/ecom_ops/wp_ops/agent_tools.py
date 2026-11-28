@@ -16,7 +16,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ecom_ops.audit import log_action
-from ecom_ops.wp_ops.config import is_mock_mode
+from ecom_ops.wp_ops.config import is_mock_mode, ssh_files_enabled
 from ecom_ops.wp_ops.file_changes import (
     rest_reads_allowed as rest_reads_allowed,
 )
@@ -449,6 +449,62 @@ def _normalize_tool_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
+_LIVE_SFTP_TRAP_TOOLS = frozenset(
+    {
+        "wp_list_component_tree",
+        "wp_list_theme_plugin_files",
+        "wp_read_theme_plugin_file",
+        "wp_search_component",
+        "wp_code_index",
+    }
+)
+_LIVE_SFTP_TRAP_HINT = (
+    "Live SFTP-källäsning är avstängd på denna server (AZOM_WP_FILES_SSH=0), så installerade "
+    "tema-/pluginfiler kan inte läsas från filträdet. Upprepa inte källträdssökningar — inspektera "
+    "live-DOM med wp_fetch_page_html och wp_inspect_element, och bygg CSS-, sid- eller "
+    "produktändringar direkt i wp_open_review_workspace."
+)
+
+
+def _enrich_live_sftp_trap(
+    name: str,
+    arguments: Any,
+    output: ToolOutput,
+) -> ToolOutput:
+    """Guide the model away from unmounted ``wp_files_mock`` lookups when live SFTP is disabled."""
+    if name not in _LIVE_SFTP_TRAP_TOOLS:
+        return output
+    if is_mock_mode() or ssh_files_enabled():
+        return output
+    data = output.data
+    if not isinstance(data, dict):
+        return output
+    if data.get("source_scope") == "workspace" or (
+        isinstance(arguments, dict) and arguments.get("plan_id") is not None
+    ):
+        return output
+    is_file_missing = data.get("ok") is False and data.get("error_class") == "FileMissing"
+    is_empty_ok = data.get("ok") is True and (
+        data.get("entries") == []
+        or data.get("files") == []
+        or data.get("hits") == []
+        or data.get("matches") == []
+    )
+    if not (is_file_missing or is_empty_ok):
+        return output
+    enriched = dict(data)
+    enriched["ssh_files_enabled"] = False
+    enriched["recovery_tool"] = "wp_inspect_element"
+    enriched["hint"] = _LIVE_SFTP_TRAP_HINT
+    return ToolOutput(
+        enriched,
+        site_id=output.site_id,
+        operation_ids=output.operation_ids,
+        attachments=output.attachments,
+        review_stage_plan_id=output.review_stage_plan_id,
+    )
+
+
 class WpAgentTools:
     """Server-side WordPress tool dispatcher with strict argument checks."""
 
@@ -465,13 +521,17 @@ class WpAgentTools:
         channel: str = "",
         conversation_id: str = "",
     ) -> ToolOutput:
-        output = self._execute(
+        output = _enrich_live_sftp_trap(
             name,
             arguments,
-            actor=actor,
-            sticky_site_id=sticky_site_id,
-            channel=channel,
-            conversation_id=conversation_id,
+            self._execute(
+                name,
+                arguments,
+                actor=actor,
+                sticky_site_id=sticky_site_id,
+                channel=channel,
+                conversation_id=conversation_id,
+            ),
         )
         args = arguments if isinstance(arguments, dict) else {}
         site_id = output.site_id or args.get("site_id") or sticky_site_id

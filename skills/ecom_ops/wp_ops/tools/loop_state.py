@@ -443,7 +443,13 @@ class FileLoopState:
     web_cache: dict[tuple[Any, ...], ToolOutput] = field(default_factory=dict)
     patched_plan_id: str | None = None
     preview_ran: bool = False
+    checks_ran: bool = False
     preview_bonus_used: bool = False
+    completed_tools: list[str] = field(default_factory=list)
+
+    def record_completed(self, name: str) -> None:
+        if name and name not in self.completed_tools:
+            self.completed_tools.append(name)
 
 
 @dataclass
@@ -812,10 +818,16 @@ class LoopResultBuilder:
     attachments: AttachmentTracker = field(default_factory=AttachmentTracker)
     review_meta: ReviewMetaTracker = field(default_factory=ReviewMetaTracker)
     include_file_fields: bool = False
+    stop_reason: str | None = None
+    completed_tools: list[str] = field(default_factory=list)
 
     @property
     def safe_site_id(self) -> str | None:
         return self.site_id if isinstance(self.site_id, str) else None
+
+    def record_completed_tool(self, name: str) -> None:
+        if name and name not in self.completed_tools:
+            self.completed_tools.append(name)
 
     def update_from_output(
         self,
@@ -825,6 +837,8 @@ class LoopResultBuilder:
         track_stage_plans: bool = False,
     ) -> None:
         self.results.append(output.data)
+        if output.data.get("ok") is True:
+            self.record_completed_tool(name)
         if track_stage_plans:
             chosen = stage_plan_id(output.data)
             if chosen:
@@ -853,10 +867,13 @@ class LoopResultBuilder:
         model_error: bool = False,
         exc: Exception | None = None,
         append_review_notice: bool = False,
+        stop_reason: str | None = None,
     ) -> ToolLoopResult:
         final_content = with_review_notice(content, self.results) if append_review_notice else content
         err_cls = type(exc).__name__ if exc is not None else None
         err_code = (str(getattr(exc, "code", "") or "") or None) if exc is not None else None
+        resolved_stop_reason = stop_reason if stop_reason is not None else self.stop_reason
+        completed = tuple(self.completed_tools)
         if not self.include_file_fields:
             return ToolLoopResult(
                 handled,
@@ -870,6 +887,8 @@ class LoopResultBuilder:
                 model_error,
                 model_error_class=err_cls,
                 model_error_code=err_code,
+                stop_reason=resolved_stop_reason,
+                completed_tools=completed,
             )
         return ToolLoopResult(
             handled,
@@ -890,6 +909,8 @@ class LoopResultBuilder:
                 site_id=self.site_id,
                 attachments=self.attachments.attachments,
             ),
+            stop_reason=resolved_stop_reason,
+            completed_tools=completed,
         )
 
 

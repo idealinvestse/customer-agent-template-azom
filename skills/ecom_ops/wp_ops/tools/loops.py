@@ -542,6 +542,30 @@ def _synthesize_wp_limit(
     return builder.build(True, final)
 
 
+_RESUME_CUE_LINE = "Skriv Fortsätt så tar jag vid direkt från utförda steg."
+
+
+def _has_resumable_progress(builder: LoopResultBuilder) -> bool:
+    if builder.completed_tools or builder.stage_plan_id or builder.review_meta.plan_ids:
+        return True
+    return any(
+        isinstance(row, dict)
+        and row.get("ok") is True
+        and isinstance(row.get("plan_id"), str)
+        and (row["plan_id"].startswith("wr-") or row["plan_id"].startswith("fe-"))
+        for row in builder.results
+    )
+
+
+def _with_resume_cue(text: str, builder: LoopResultBuilder) -> str:
+    if not _has_resumable_progress(builder):
+        return text
+    if _RESUME_CUE_LINE in text:
+        return text
+    stripped = (text or "").rstrip()
+    return f"{stripped}\n\n{_RESUME_CUE_LINE}" if stripped else _RESUME_CUE_LINE
+
+
 def _finish_file_on_budget(
     *,
     builder: LoopResultBuilder,
@@ -554,6 +578,7 @@ def _finish_file_on_budget(
 ) -> ToolLoopResult:
     from ecom_ops.bot.progress_events import ProgressEvent, emit_progress
 
+    stop_reason = "time_budget" if is_timeout else "call_budget"
     if is_timeout:
         emit_progress(
             on_progress,
@@ -599,17 +624,23 @@ def _finish_file_on_budget(
     except Exception as exc:
         return builder.build(
             True,
-            format_file_results_sv(builder.results, reason),
+            _with_resume_cue(format_file_results_sv(builder.results, reason), builder),
             model_error=True,
             exc=exc,
             append_review_notice=True,
+            stop_reason=stop_reason,
         )
     summary_text = (
         format_file_results_sv(builder.results, reason)
         if _has_tool_directive(final or "", allowed_names=_ALL_WP_TOOL_NAMES) or not (final or "").strip()
         else final
     )
-    return builder.build(True, summary_text, append_review_notice=True)
+    return builder.build(
+        True,
+        _with_resume_cue(summary_text, builder),
+        append_review_notice=True,
+        stop_reason=stop_reason,
+    )
 
 
 def _maybe_auto_preview(
@@ -712,6 +743,7 @@ def _maybe_auto_preview(
     pv_ok = pv_out.data.get("ok") is True
     if pv_ok:
         preview_ran = True
+        builder.record_completed_tool("wp_preview_page")
     builder.results.append(pv_out.data)
     review_plans_fn = getattr(loop_tools, "_review_plans", None)
     builder.review_meta.record(
@@ -1251,17 +1283,19 @@ def run_bounded_file_tool_loop(
         policy.max_wall_seconds if policy.max_wall_seconds is not None else policy.max_seconds
     )
     max_nudges = int(_facade_attr("FILE_LOOP_MAX_CONTINUATION_NUDGES", FILE_LOOP_MAX_CONTINUATION_NUDGES))
+    loop_state = FileLoopState()
     builder = LoopResultBuilder(
         budget=LoopBudget(policy=policy),
         site_id=memory.get("site_id"),
         operation_ids=list(memory.get("operation_ids", [])),
         include_file_fields=True,
+        completed_tools=loop_state.completed_tools,
     )
     phase_completer = _PhaseCompleter(complete, complete_deep, on_phase_change)
-    loop_state = FileLoopState()
     next_content = content
     malformed_retries = 0
     nudge_count = 0
+    verify_nudge_sent = False
     last_tool_name = ""
     prev_streak_tool = ""
     same_tool_streak = 0
@@ -1309,6 +1343,8 @@ def run_bounded_file_tool_loop(
                 review_plans_fn=review_plans_fn,
             )
         ok_flag = output.data.get("ok") is True
+        if ok_flag:
+            loop_state.record_completed(cname)
         if (
             ok_flag
             and cname in WORKSPACE_MUTATING_TOOLS
@@ -1319,9 +1355,12 @@ def run_bounded_file_tool_loop(
             if isinstance(mut_plan, str) and REVIEW_PLAN_RE.fullmatch(mut_plan):
                 loop_state.patched_plan_id = mut_plan
                 loop_state.preview_ran = False
-        elif ok_flag and (
-            cname == "wp_preview_page" or (cname == "wp_workspace_run_checks" and output.attachments)
-        ):
+                loop_state.checks_ran = False
+        elif ok_flag and cname == "wp_workspace_run_checks":
+            loop_state.checks_ran = True
+            if output.attachments:
+                loop_state.preview_ran = True
+        elif ok_flag and cname == "wp_preview_page":
             loop_state.preview_ran = True
         last_tool_name = cname
 
@@ -1887,6 +1926,71 @@ def run_bounded_file_tool_loop(
 
         wall_elapsed = max(0.0, time.perf_counter() - loop_wall_start)
         builder.budget.wall_seconds = wall_elapsed
+        if (
+            loop_state.patched_plan_id is not None
+            and not loop_state.preview_ran
+            and not loop_state.checks_ran
+            and not read_only_only
+            and not _CLARIFY_TAG_ANY_RE.search(next_content or "")
+        ):
+            if (
+                not verify_nudge_sent
+                and nudge_count < max_nudges
+                and builder.budget.calls < policy.max_calls
+                and builder.budget.tool_seconds <= policy.max_seconds
+                and wall_elapsed <= effective_wall_max
+                and not _EXPLICIT_BLOCKER_RE.search(next_content or "")
+            ):
+                verify_nudge_sent = True
+                nudge_count += 1
+                nudge_len_before = len(messages)
+                messages.append({"role": "assistant", "content": (next_content or "")[:16000]})
+                verify_prompt = (
+                    f"Du har ändrat arbetsytan {loop_state.patched_plan_id} men ännu inte verifierat den. "
+                    f"Kör wp_preview_page (plan_id='{loop_state.patched_plan_id}') eller "
+                    f"wp_workspace_run_checks (plan_id='{loop_state.patched_plan_id}') som <tool_call> "
+                    "innan du avslutar."
+                )
+                messages.append({"role": "user", "content": verify_prompt})
+                try:
+                    nudged, cost = phase_completer.select(
+                        last_tool_name,
+                        reads=builder.budget.reads,
+                        calls=builder.budget.calls,
+                        is_final=True,
+                    )(messages)
+                    builder.budget.add_cost(cost)
+                except Exception:
+                    del messages[nudge_len_before:]
+                    nudged = ""
+                if _has_tool_directive(nudged or "", allowed_names=_ALL_WP_TOOL_NAMES):
+                    next_content = nudged
+                    continue
+                if (nudged or "").strip():
+                    next_content = nudged
+
+            wall_elapsed = max(0.0, time.perf_counter() - loop_wall_start)
+            builder.budget.wall_seconds = wall_elapsed
+            if (
+                not loop_state.preview_ran
+                and not loop_state.checks_ran
+                and not loop_state.preview_bonus_used
+                and builder.budget.tool_seconds <= policy.max_seconds
+                and wall_elapsed <= effective_wall_max
+            ):
+                loop_state.preview_ran, loop_state.preview_bonus_used = _maybe_auto_preview(
+                    loop_tools=loop_tools,
+                    builder=builder,
+                    messages=messages,
+                    patched_plan_id=loop_state.patched_plan_id,
+                    preview_ran=loop_state.preview_ran,
+                    preview_bonus_used=loop_state.preview_bonus_used,
+                    actor=actor,
+                    channel=channel,
+                    conversation_id=conversation_id,
+                    on_progress=on_progress,
+                )
+            break
         if (
             nudge_count < max_nudges
             and builder.budget.calls >= 1

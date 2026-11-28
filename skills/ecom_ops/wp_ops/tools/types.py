@@ -135,6 +135,8 @@ class ToolLoopResult:
     model_error_class: str | None = None
     model_error_code: str | None = None
     active_review_meta: dict[str, Any] | None = None
+    stop_reason: str | None = None
+    completed_tools: tuple[str, ...] = ()
 
 
 __all__ = [
