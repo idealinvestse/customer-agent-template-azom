@@ -47,6 +47,7 @@ from ecom_ops.bot.wp_session import (
     valid_pending_wp_task,
     validate_chat_image_paths,
 )
+from ecom_ops.model_router.base import format_tool_calls_xml, native_tools_enabled
 from ecom_ops.prompts import get_prompt
 from ecom_ops.rbac import Permission, resolve_actor
 from ecom_ops.shop_intel import SHOP_INTEL_INTENT_RE, build_tailored_context
@@ -62,6 +63,7 @@ from ecom_ops.wp_ops.agent_tools import (
 )
 from ecom_ops.wp_ops.page_review_intent import is_page_review
 from ecom_ops.wp_ops.registry import resolve_site_id_from_text
+from ecom_ops.wp_ops.tools import registry as _wp_registry
 from ecom_ops.wp_ops.tools.registry import (
     TOOL_CAPABILITIES,
     TOOL_REGISTRY,
@@ -167,6 +169,8 @@ def build_system_prompt(
     *,
     mode: str = "chat_core",
     include_web_research: bool = False,
+    read_only_only: bool = False,
+    focus_capabilities: tuple[str, ...] | list[str] | None = None,
 ) -> tuple[str, str]:
     """Compose the editable prompt with fixed runtime policy and optional WP tool guide."""
     if mode == "chat_wp_file":
@@ -174,6 +178,11 @@ def build_system_prompt(
             configured_prompt, version = get_prompt("wp_coder")
         except KeyError:
             configured_prompt, version = get_prompt("chat")
+        extra_guide_kwargs: dict[str, Any] = {}
+        if read_only_only and accepts_kwarg(render_wp_tool_guide, "read_only_only"):
+            extra_guide_kwargs["read_only_only"] = True
+        if focus_capabilities and accepts_kwarg(render_wp_tool_guide, "focus_capabilities"):
+            extra_guide_kwargs["focus_capabilities"] = tuple(focus_capabilities)
         try:
             from ecom_ops.integrations.wp_live_preview import live_preview_enabled
             from ecom_ops.shop_intel.config import shop_intel_live_enabled
@@ -185,9 +194,13 @@ def build_system_prompt(
                 shop_intel_live=shop_intel_live_enabled(),
                 live_preview=live_preview_enabled(),
                 wporg_live=wporg_intel_live_enabled(),
+                **extra_guide_kwargs,
             )
         except Exception:
-            guide = render_wp_tool_guide(web_available=web_search_available())
+            guide = render_wp_tool_guide(
+                web_available=web_search_available(),
+                **extra_guide_kwargs,
+            )
         sections = [configured_prompt.strip(), CHAT_RUNTIME_POLICY, guide]
     elif mode == "chat_wp_drift":
         configured_prompt, version = get_prompt("chat")
@@ -200,6 +213,258 @@ def build_system_prompt(
 
         sections.append(WEB_RESEARCH_TOOL_GUIDE)
     return "\n\n".join(section for section in sections if section), version
+
+
+_FAST_READ_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
+    {
+        "type": "function",
+        "name": "lookup_order",
+        "description": "Read-only lookup of one WooCommerce order by order_id.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "order_id": {"type": "string"},
+                "domain": {"type": "string"},
+            },
+            "required": ["order_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "list_recent_orders",
+        "description": "List recent WooCommerce orders.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer"},
+                "offset": {"type": "integer"},
+                "domain": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "list_products",
+        "description": "List or search WooCommerce products.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "search": {"type": "string"},
+                "limit": {"type": "integer"},
+                "domain": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "show_product",
+        "description": "Show details for one WooCommerce product.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "product_id": {"type": "integer"},
+                "domain": {"type": "string"},
+            },
+            "required": ["product_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "list_pages",
+        "description": "List WordPress pages.",
+        "parameters": {
+            "type": "object",
+            "properties": {"search": {"type": "string"}, "domain": {"type": "string"}},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "show_page",
+        "description": "Show one WordPress page.",
+        "parameters": {
+            "type": "object",
+            "properties": {"page_id": {"type": "integer"}, "domain": {"type": "string"}},
+            "required": ["page_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "list_posts",
+        "description": "List WordPress posts.",
+        "parameters": {
+            "type": "object",
+            "properties": {"search": {"type": "string"}, "domain": {"type": "string"}},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "show_post",
+        "description": "Show one WordPress post.",
+        "parameters": {
+            "type": "object",
+            "properties": {"post_id": {"type": "integer"}, "domain": {"type": "string"}},
+            "required": ["post_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "show_site",
+        "description": "Show WordPress site title and tagline.",
+        "parameters": {
+            "type": "object",
+            "properties": {"domain": {"type": "string"}},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "list_themes",
+        "description": "List installed WordPress themes.",
+        "parameters": {
+            "type": "object",
+            "properties": {"domain": {"type": "string"}},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "list_plugins",
+        "description": "List installed WordPress plugins.",
+        "parameters": {
+            "type": "object",
+            "properties": {"domain": {"type": "string"}},
+            "additionalProperties": False,
+        },
+    },
+)
+
+_NON_READ_ONLY_WP_PREFIXES = (
+    "wp_plan_",
+    "wp_seo_plan_",
+    "wp_seo_batch_",
+    "wp_seo_autopilot",
+    "wp_open_review_workspace",
+    "wp_workspace_fork",
+    "wp_workspace_attach_",
+    "wp_propose_",
+    "wp_apply_",
+    "wp_deploy_",
+    "wp_request_",
+    "wp_rollback_",
+    "wp_verify_",
+    "wp_validate_",
+)
+
+
+def resolve_focus_capabilities(
+    state: WpTurnState,
+    *,
+    user_message: str = "",
+    read_only_only: bool = False,
+) -> tuple[str, ...] | None:
+    """Select relevant ``TOOL_CAPABILITIES`` groups for prompt compression."""
+    if state.prompt_mode != "chat_wp_file":
+        return None
+    caps: list[str] = (
+        ["preview_catalog", "drift_analysis"]
+        if read_only_only
+        else ["preview_catalog", "workspace", "fe_plan"]
+    )
+    if state.has_wp_drift_intent and "drift_analysis" not in caps:
+        caps.append("drift_analysis")
+    if state.has_shop_intel_intent and "shop_intel" not in caps:
+        caps.append("shop_intel")
+    if SEO_INTENT_RE.search(user_message or "") and "seo" not in caps:
+        caps.append("seo")
+    if web_search_available() and "web_research" not in caps:
+        caps.append("web_research")
+    return tuple(caps)
+
+
+def resolve_native_tools(
+    state: WpTurnState,
+    *,
+    read_only_only: bool = False,
+) -> list[dict[str, Any]] | None:
+    """Resolve OpenAI-format native tool schemas when ``AZOM_NATIVE_TOOLS=1``."""
+    if not native_tools_enabled():
+        return None
+    if state.prompt_mode not in {"chat_wp_file", "chat_wp_drift"}:
+        return None
+    target_names = (
+        frozenset(WP_TOOL_NAMES)
+        if state.prompt_mode == "chat_wp_drift"
+        else (frozenset(ALL_FILE_TOOLS) | frozenset(WP_TOOL_NAMES))
+    )
+    export_fn = getattr(_wp_registry, "export_openai_tools", None)
+    if callable(export_fn):
+        kwargs: dict[str, Any] = {}
+        if accepts_kwarg(export_fn, "read_only_only"):
+            kwargs["read_only_only"] = read_only_only
+        if accepts_kwarg(export_fn, "names"):
+            kwargs["names"] = sorted(target_names)
+        elif accepts_kwarg(export_fn, "allowed_names"):
+            kwargs["allowed_names"] = sorted(target_names)
+        if accepts_kwarg(export_fn, "mode"):
+            kwargs["mode"] = "drift" if state.prompt_mode == "chat_wp_drift" else "file"
+        if accepts_kwarg(export_fn, "format"):
+            kwargs["format"] = "responses"
+        exported = export_fn(**kwargs)
+        if isinstance(exported, list) and exported:
+            return exported
+        return None
+
+    out: list[dict[str, Any]] = []
+    for name in sorted(target_names):
+        spec = TOOL_REGISTRY.get(name)
+        if spec is None:
+            continue
+        if read_only_only and (
+            spec.mutates_workspace
+            or spec.plan_kind is not None
+            or name.startswith(_NON_READ_ONLY_WP_PREFIXES)
+        ):
+            continue
+        out.append(
+            {
+                "type": "function",
+                "name": spec.name,
+                "description": spec.label,
+                "parameters": dict(spec.schema),
+            }
+        )
+    return out or None
+
+
+def resolve_fast_read_native_tools() -> list[dict[str, Any]] | None:
+    """Return read-only native schemas for ``_run_fast_read_loop`` when enabled."""
+    if not native_tools_enabled():
+        return None
+    return [dict(item) for item in _FAST_READ_TOOL_SCHEMAS]
+
+
+def merge_native_tool_calls(content: str, last_result: Any | None) -> str:
+    """Append native ``ModelResult.tool_calls`` as ``<tool_call>`` tags if not already in ``content``."""
+    if last_result is None:
+        return content
+    raw_calls = getattr(last_result, "tool_calls", None)
+    if not isinstance(raw_calls, list) or not raw_calls:
+        return content
+    if parse_tool_calls(content or "", allow_bare=True):
+        return content
+    xml = format_tool_calls_xml(raw_calls)
+    if not xml:
+        return content
+    text = (content or "").strip()
+    return f"{text}\n{xml}" if text else xml
 
 
 def format_wp_capabilities_lines() -> str:
@@ -887,6 +1152,8 @@ def dispatch_wp_tool_loop(
     provenance: str,
     on_progress: ProgressCallback | None = None,
     on_phase_change: Callable[[dict[str, Any]], None] | None = None,
+    read_only_only: bool = False,
+    tool_calls: list[dict[str, Any]] | None = None,
 ) -> WpLoopOutcome:
     """Dispatch initial model output through the bounded WP or file tool loop.
 
@@ -918,6 +1185,14 @@ def dispatch_wp_tool_loop(
     attachments: tuple[str, ...] = ()
     last_research_id: str | None = None
 
+    if tool_calls and not parse_tool_calls(
+        content or "",
+        allowed_names=frozenset(TOOL_REGISTRY.keys()),
+        allow_bare=True,
+    ):
+        xml = format_tool_calls_xml(tool_calls)
+        if xml:
+            content = f"{content.strip()}\n{xml}" if (content or "").strip() else xml
     called_tool = _tool_name_from_any(content)
     wp_turn_active = (
         state.prompt_mode in {"chat_wp_file", "chat_wp_drift"}
@@ -976,6 +1251,8 @@ def dispatch_wp_tool_loop(
         }
         if accepts_kwarg(run_file_loop_fn, "allow_wp_first"):
             file_loop_kwargs["allow_wp_first"] = state.prompt_mode == "chat_wp_file"
+        if read_only_only and accepts_kwarg(run_file_loop_fn, "read_only_only"):
+            file_loop_kwargs["read_only_only"] = True
         if accepts_kwarg(run_file_loop_fn, "complete_deep"):
             file_loop_kwargs["complete_deep"] = lambda followup_messages: _silent_complete(
                 followup_messages,
@@ -1027,6 +1304,8 @@ def dispatch_wp_tool_loop(
                 temperature=0.15,
                 profile_id="chat_general",
             )
+        if read_only_only and accepts_kwarg(run_wp_loop_fn, "read_only_only"):
+            wp_loop_kwargs["read_only_only"] = True
         if on_phase_change is not None and accepts_kwarg(run_wp_loop_fn, "on_phase_change"):
             wp_loop_kwargs["on_phase_change"] = on_phase_change
         if on_progress is not None and accepts_kwarg(run_wp_loop_fn, "on_progress"):

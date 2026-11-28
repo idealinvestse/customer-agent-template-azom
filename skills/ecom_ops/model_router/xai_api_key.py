@@ -15,7 +15,11 @@ from ecom_ops.model_router.base import (
     ModelRequest,
     ModelResult,
     RouteCapabilities,
+    extract_chat_message_tool_calls,
     format_chat_completions_messages,
+    format_tool_calls_xml,
+    normalize_chat_tools,
+    tee_chat_completion_sse_tool_calls,
 )
 from ecom_ops.model_router.base import emit_phase as _emit_phase
 from ecom_ops.model_router.errors import (
@@ -76,6 +80,7 @@ class XaiApiKeyRoute:
         supports_vision=True,
         cost_kind="estimated_external",
         subject_to_openrouter_cap=False,
+        supports_tools=True,
     )
 
     def _model(self) -> str:
@@ -129,6 +134,12 @@ class XaiApiKeyRoute:
             payload["stream_options"] = {"include_usage": True}
         if request.response_format:
             payload["response_format"] = request.response_format
+        if request.tools:
+            norm_tools = normalize_chat_tools(request.tools)
+            if norm_tools:
+                payload["tools"] = norm_tools
+                if request.tool_choice is not None:
+                    payload["tool_choice"] = request.tool_choice
         _emit_phase(
             request,
             {"phase": "waiting", "route_id": self.route_id, "model": model},
@@ -169,6 +180,7 @@ class XaiApiKeyRoute:
             code = "unknown_model" if status in {400, 404} else f"http_{status}"
             raise ModelUnavailableError(f"xAI API request rejected ({status})", code=code)
 
+        tool_calls: list[dict[str, Any]] = []
         try:
             if streaming:
                 delta_cb = request.on_text_delta
@@ -195,7 +207,10 @@ class XaiApiKeyRoute:
 
                     delta_cb = _wrapped_delta
                 content, usage = read_chat_completion_sse(
-                    response.iter_lines(decode_unicode=True),
+                    tee_chat_completion_sse_tool_calls(
+                        response.iter_lines(decode_unicode=True),
+                        tool_calls,
+                    ),
                     on_text_delta=delta_cb,
                     hard_deadline=hard_deadline,
                     timeout_error_factory=lambda: ModelUnavailableError(
@@ -209,7 +224,9 @@ class XaiApiKeyRoute:
                 choices = data.get("choices") or []
                 if not choices:
                     raise ModelUnavailableError("xAI API response missing choices")
-                content = str((choices[0].get("message") or {}).get("content") or "").strip()
+                msg_obj = choices[0].get("message") or {}
+                content = str(msg_obj.get("content") or "").strip()
+                tool_calls = extract_chat_message_tool_calls(msg_obj)
                 usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
         except ModelUnavailableError:
             raise
@@ -219,8 +236,10 @@ class XaiApiKeyRoute:
             raise ModelUnavailableError("xAI API response was not JSON") from exc
         finally:
             response.close()
-        if not content:
+        if not content and not tool_calls:
             raise ModelUnavailableError("xAI API returned no content")
+        if not content and tool_calls:
+            content = format_tool_calls_xml(tool_calls)
 
         prompt_tokens = int(usage.get("prompt_tokens") or 0)
         completion_tokens = int(usage.get("completion_tokens") or 0)
@@ -259,4 +278,5 @@ class XaiApiKeyRoute:
             usage_known=bool(usage),
             raw_usage=dict(usage) if usage else None,
             estimated_external_cost_usd=est_external,
+            tool_calls=tool_calls,
         )
