@@ -2893,12 +2893,29 @@ def _run_non_wp_read_loop(
             )
         return accepted
 
+    def _call_synth(
+        synth_msgs: list[dict[str, Any]],
+        *,
+        allow_tools: bool = True,
+    ) -> tuple[str, float]:
+        prev_res = get_last_result()
+        if _accepts_kwarg(complete_synth, "tools"):
+            native_tools = wp_turn.resolve_non_wp_read_native_tools() if allow_tools else []
+            text_out, added = complete_synth(synth_msgs, tools=native_tools)
+        else:
+            text_out, added = complete_synth(synth_msgs)
+        if native_tools_enabled():
+            cur_res = get_last_result()
+            if cur_res is not None and cur_res is not prev_res:
+                text_out = wp_turn.merge_native_tool_calls(text_out, cur_res)
+        return text_out, added
+
     def _synthesize_final(reason_hint: str) -> tuple[str, float, int | None, str | None]:
         nonlocal total_cost
         messages.append({"role": "system", "content": reason_hint})
         _poll_steers()
         try:
-            synth_text, added = complete_synth(messages)
+            synth_text, added = _call_synth(messages, allow_tools=False)
             total_cost += added
         except Exception:
             return _format_non_wp_tool_fallback(tool_outputs), total_cost, shown, started_research_id
@@ -2941,7 +2958,7 @@ def _run_non_wp_read_loop(
                 messages.append({"role": "assistant", "content": _strip_control_tags(loop_content)[:4000]})
                 messages.extend({"role": "user", "content": s} for s in steers)
                 try:
-                    loop_content, added = complete_synth(messages)
+                    loop_content, added = _call_synth(messages)
                     total_cost += added
                 except Exception:
                     if tool_outputs:
@@ -3096,7 +3113,7 @@ def _run_non_wp_read_loop(
                 )
 
             try:
-                loop_content, added = complete_synth(messages)
+                loop_content, added = _call_synth(messages)
                 total_cost += added
             except Exception:
                 return _format_non_wp_tool_fallback(tool_outputs), total_cost, shown, started_research_id
@@ -3136,7 +3153,7 @@ def _run_non_wp_read_loop(
             messages.append({"role": "assistant", "content": _strip_control_tags(loop_content)[:4000]})
             messages.extend({"role": "user", "content": s} for s in steers)
             try:
-                loop_content, added = complete_synth(messages)
+                loop_content, added = _call_synth(messages)
                 total_cost += added
             except Exception:
                 if tool_outputs:
@@ -3287,7 +3304,7 @@ def _run_non_wp_read_loop(
             )
 
         try:
-            loop_content, added = complete_synth(messages)
+            loop_content, added = _call_synth(messages)
             total_cost += added
         except Exception:
             return _format_non_wp_tool_fallback(tool_outputs), total_cost, shown, started_research_id
@@ -3819,6 +3836,7 @@ def run_chat(
         read_only_only=pre_clarify_pending,
     )
     fast_native_tools = wp_turn.resolve_fast_read_native_tools()
+    non_wp_native_tools = wp_turn.resolve_non_wp_read_native_tools()
 
     def _complete_stream(
         prompt_messages: list[dict[str, str]],
@@ -3850,7 +3868,11 @@ def run_chat(
         eff = reasoning_effort if reasoning_effort is not None else _think_effort(session)
         extra_eff = {"reasoning_effort": eff} if eff and _accepts_kwarg(chat_completion, "reasoning_effort") else {}
         extra_ht = {"hard_timeout": hard_timeout} if hard_timeout and _accepts_kwarg(chat_completion, "hard_timeout") else {}
-        resolved_tools = tools if tools is not None else wp_native_tools
+        resolved_tools = (
+            tools
+            if tools is not None
+            else (wp_native_tools if wp_native_tools is not None else non_wp_native_tools)
+        )
         extra_tools = (
             {"tools": resolved_tools}
             if resolved_tools and _accepts_kwarg(chat_completion, "tools")
@@ -4185,10 +4207,11 @@ def run_chat(
                 content, loop_cost, loop_shown, loop_research_id = _run_non_wp_read_loop(
                     initial_content=content,
                     messages=messages,
-                    complete_synth=lambda synth_msgs: _complete_stream(
+                    complete_synth=lambda synth_msgs, *, tools=non_wp_native_tools: _complete_stream(
                         synth_msgs,
                         max_tokens=initial_max_tokens,
                         profile_id=default_profile_id,
+                        tools=tools,
                     ),
                     domain=pref.sticky_market or sticky_market,
                     offset=listed_offset,

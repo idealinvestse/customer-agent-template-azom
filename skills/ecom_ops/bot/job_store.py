@@ -274,29 +274,99 @@ class TelegramJobStore:
         finally:
             conn.close()
 
+    def _close_thread_ro_conn(self) -> None:
+        conn = getattr(self._thread_local, "ro_conn", None)
+        self._thread_local.ro_conn = None
+        self._thread_local.ro_stat = None
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    def close(self) -> None:
+        """Close any thread-local cached read-only SQLite connection."""
+        self._close_thread_ro_conn()
+
+    @contextmanager
+    def daemon_read_session(self) -> Iterator[None]:
+        """Opt-in thread-local read-only connection caching for long-lived daemon loops."""
+        depth = int(getattr(self._thread_local, "ro_session_depth", 0) or 0)
+        self._thread_local.ro_session_depth = depth + 1
+        try:
+            yield
+        finally:
+            new_depth = max(0, int(getattr(self._thread_local, "ro_session_depth", 1) or 1) - 1)
+            self._thread_local.ro_session_depth = new_depth
+            if new_depth == 0:
+                self._close_thread_ro_conn()
+
+    @contextmanager
+    def _ro_connection(self) -> Iterator[sqlite3.Connection | None]:
+        if not self.path.is_file():
+            yield None
+            return
+        try:
+            st = self.path.stat()
+            stat_sig: tuple[int, int] | None = (st.st_dev, st.st_ino)
+        except OSError:
+            yield None
+            return
+
+        in_session = int(getattr(self._thread_local, "ro_session_depth", 0) or 0) > 0
+        ro_uri = f"{self.path.resolve().as_uri()}?mode=ro"
+        if in_session:
+            ro_conn = getattr(self._thread_local, "ro_conn", None)
+            cached_stat = getattr(self._thread_local, "ro_stat", None)
+            if ro_conn is not None and cached_stat != stat_sig:
+                self._close_thread_ro_conn()
+                ro_conn = None
+            if ro_conn is None:
+                try:
+                    ro_conn = sqlite3.connect(
+                        ro_uri,
+                        uri=True,
+                        timeout=5.0,
+                        isolation_level=None,
+                    )
+                    ro_conn.row_factory = sqlite3.Row
+                    self._thread_local.ro_conn = ro_conn
+                    self._thread_local.ro_stat = stat_sig
+                except sqlite3.Error:
+                    ro_conn = None
+            try:
+                yield ro_conn
+            except sqlite3.Error:
+                self._close_thread_ro_conn()
+                raise
+            return
+
+        try:
+            ro_conn = sqlite3.connect(
+                ro_uri,
+                uri=True,
+                timeout=5.0,
+                isolation_level=None,
+            )
+            ro_conn.row_factory = sqlite3.Row
+        except sqlite3.Error:
+            yield None
+            return
+        try:
+            yield ro_conn
+        finally:
+            ro_conn.close()
+
     def _read_only_query(
         self, sql: str, params: tuple[Any, ...] = ()
     ) -> list[sqlite3.Row]:
         """Run a read-only SELECT via ``mode=ro`` URI to avoid idle WAL/SHM writes."""
-        if self.path.is_file():
-            ro_uri = f"{self.path.resolve().as_uri()}?mode=ro"
-            try:
-                ro_conn = sqlite3.connect(
-                    ro_uri,
-                    uri=True,
-                    timeout=5.0,
-                    isolation_level=None,
-                )
-            except sqlite3.Error:
-                ro_conn = None
-            if ro_conn is not None:
-                try:
-                    ro_conn.row_factory = sqlite3.Row
+        try:
+            with self._ro_connection() as ro_conn:
+                if ro_conn is not None:
                     return ro_conn.execute(sql, params).fetchall()
-                except sqlite3.Error:
-                    pass
-                finally:
-                    ro_conn.close()
+        except sqlite3.Error:
+            pass
         with self._connection() as conn:
             return conn.execute(sql, params).fetchall()
 
@@ -1132,13 +1202,13 @@ class TelegramJobStore:
         now = _now()
         with self._work_cond:
             epoch_before = self._work_epoch
+        has_queued = self._read_only_query(
+            "SELECT 1 FROM bot_jobs WHERE state='queued' LIMIT 1"
+        )
+        if not has_queued:
+            self._thread_local.last_empty_epoch = epoch_before
+            return None
         with self._connection() as conn:
-            has_queued = conn.execute(
-                "SELECT 1 FROM bot_jobs WHERE state='queued' LIMIT 1"
-            ).fetchone()
-            if has_queued is None:
-                self._thread_local.last_empty_epoch = epoch_before
-                return None
             self._begin(conn)
             row = conn.execute(
                 "SELECT q.* FROM bot_jobs q WHERE q.state='queued' "
