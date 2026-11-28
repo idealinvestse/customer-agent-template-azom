@@ -66,6 +66,207 @@ _OPTION_ID_RE = re.compile(r"^[a-z0-9_-]{1,12}$")
 
 _TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>.*?</tool_call>", re.I | re.S)
 _TOOL_CALL_TAG_RE = re.compile(r"</?tool_call>", re.I)
+_CHANNEL_PREAMBLE_LINE_RE = re.compile(
+    r"^(?:quicklich|commentary|analysis|assistant(?:commentary)?|to=[a-z0-9_.:-]+)\s*$",
+    re.I,
+)
+_CHANNEL_PREAMBLE_INLINE_RE = re.compile(
+    r"(?i)(?:^|\n)[ \t]*(?:quicklich|commentary|analysis|assistant(?:commentary)?|to=[a-z0-9_.:-]+)[ \t\r\n]*(?=$|(?:\{|<\s*(?:tool_call|clarify)\b|```))",
+)
+_BARE_CHAT_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "lookup_order",
+        "list_recent_orders",
+        "list_products",
+        "show_product",
+        "list_pages",
+        "show_page",
+        "list_posts",
+        "show_post",
+        "show_site",
+        "list_themes",
+        "list_plugins",
+        "propose_product_update",
+        "propose_page_update",
+        "propose_post_update",
+        "propose_site_update",
+        "propose_plugin_status",
+        "web_search",
+        "web_fetch_extract",
+        "web_research_start",
+        "web_research_status",
+        "web_research_get",
+    }
+)
+
+
+def known_tool_names() -> frozenset[str]:
+    """Return all registered chat, research, and WP tool names."""
+    names = set(_BARE_CHAT_TOOL_NAMES)
+    try:
+        from ecom_ops.research.tools import RESEARCH_TOOL_NAMES
+
+        names.update(RESEARCH_TOOL_NAMES)
+    except Exception:
+        pass
+    try:
+        from ecom_ops.wp_ops.tools.registry import TOOL_REGISTRY
+
+        names.update(TOOL_REGISTRY.keys())
+    except Exception:
+        pass
+    return frozenset(names)
+
+
+def _iter_tool_json_spans(
+    text: str,
+    *,
+    allowed_names: frozenset[str] | None = None,
+) -> list[tuple[int, int, str, dict[str, Any]]]:
+    """Locate bare or fenced JSON tool-call objects whose ``name`` is a registered tool."""
+    raw = text or ""
+    if not raw or "{" not in raw:
+        return []
+    known = allowed_names if allowed_names is not None else known_tool_names()
+    decoder = json.JSONDecoder()
+    spans: list[tuple[int, int, str, dict[str, Any]]] = []
+    idx = 0
+    n = len(raw)
+    while idx < n:
+        brace = raw.find("{", idx)
+        if brace < 0:
+            break
+        try:
+            payload, end_rel = decoder.raw_decode(raw[brace:])
+        except (json.JSONDecodeError, ValueError):
+            idx = brace + 1
+            continue
+        end = brace + end_rel
+        if isinstance(payload, dict) and isinstance(payload.get("name"), str):
+            tool_name = payload["name"].strip()
+            has_args = "arguments" in payload
+            args = payload.get("arguments", {})
+            if (
+                tool_name in known
+                and isinstance(args, dict)
+                and (has_args or set(payload.keys()) <= {"name", "arguments"})
+            ):
+                span_start = brace
+                span_end = end
+                # Expand to include an enclosing ```json ... ``` fence (or unclosed opening fence at EOF/stream tail).
+                before = raw[:brace]
+                fence_open = re.search(r"```(?:json)?[ \t]*\r?\n?[ \t]*$", before, re.I)
+                if fence_open:
+                    after = raw[end:]
+                    fence_close = re.match(r"[ \t]*\r?\n?[ \t]*```", after)
+                    if fence_close:
+                        span_start = fence_open.start()
+                        span_end = end + fence_close.end()
+                    elif not after.strip():
+                        span_start = fence_open.start()
+                        span_end = len(raw)
+                spans.append((span_start, span_end, tool_name, dict(args)))
+                idx = span_end
+                continue
+        idx = brace + 1
+    return spans
+
+
+def extract_bare_tool_calls(
+    text: str,
+    *,
+    allowed_names: frozenset[str] | None = None,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Extract all ``<tool_call>``, fenced, and bare JSON calls for registered tools."""
+    raw = text or ""
+    if not raw:
+        return []
+    known = allowed_names if allowed_names is not None else known_tool_names()
+    decoder = json.JSONDecoder()
+    found: list[tuple[int, str, dict[str, Any]]] = []
+    covered: list[tuple[int, int]] = []
+    for match in re.finditer(r"(?is)<tool_call\b[^>]*>(.*?)</tool_call>", raw):
+        inner = match.group(1)
+        if re.search(r"<tool_call\b", inner, re.I):
+            inner = inner[inner.lower().rfind("<tool_call") :]
+            inner = inner[inner.find(">") + 1 :] if ">" in inner else inner
+        block = inner.strip()
+        block = _FENCE_START_RE.sub("", block)
+        block = _FENCE_END_RE.sub("", block).strip()
+        if not block.startswith("{"):
+            continue
+        try:
+            payload, _ = decoder.raw_decode(block, idx=0)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(payload, dict) or not isinstance(payload.get("name"), str):
+            continue
+        tool_name = payload["name"].strip()
+        args = payload.get("arguments", {})
+        if tool_name in known and isinstance(args, dict):
+            found.append((match.start(), tool_name, dict(args)))
+            covered.append((match.start(), match.end()))
+
+    for span_start, span_end, tool_name, args in _iter_tool_json_spans(raw, allowed_names=known):
+        if any(c_start <= span_start and span_end <= c_end for c_start, c_end in covered):
+            continue
+        found.append((span_start, tool_name, args))
+
+    found.sort(key=lambda item: item[0])
+    return [(name, args) for _pos, name, args in found]
+
+
+def has_tool_call_artifact(
+    text: str,
+    *,
+    allowed_names: frozenset[str] | None = None,
+) -> bool:
+    """Return True if ``text`` contains ``<tool_call>`` or bare/fenced registered tool JSON."""
+    raw = text or ""
+    if not raw:
+        return False
+    if _TOOL_CALL_TAG_RE.search(raw):
+        return True
+    return bool(_iter_tool_json_spans(raw, allowed_names=allowed_names))
+
+
+def strip_tool_call_artifacts(
+    text: str,
+    *,
+    allowed_names: frozenset[str] | None = None,
+) -> str:
+    """Remove ``<tool_call>`` blocks, bare/fenced tool JSON, and channel preambles."""
+    raw = str(text or "")
+    if not raw:
+        return ""
+    cleaned = _TOOL_CALL_BLOCK_RE.sub("", raw)
+    cleaned = _TOOL_CALL_TAG_RE.sub("", cleaned)
+    spans = _iter_tool_json_spans(cleaned, allowed_names=allowed_names)
+    had_tool_or_clarify = bool(spans) or (cleaned != raw) or bool(_CLARIFY_TAG_ANY_RE.search(raw))
+    if spans:
+        parts: list[str] = []
+        cursor = 0
+        for s_start, s_end, _name, _args in spans:
+            prefix = cleaned[cursor:s_start]
+            # Strip trailing inline channel preamble immediately before the JSON block.
+            prefix = re.sub(
+                r"(?i)(?:^|\n)[ \t]*(?:quicklich|commentary|analysis|assistant(?:commentary)?|to=[a-z0-9_.:-]+)[ \t]*$",
+                "",
+                prefix,
+            )
+            parts.append(prefix)
+            cursor = s_end
+        parts.append(cleaned[cursor:])
+        cleaned = "".join(parts)
+    if had_tool_or_clarify:
+        cleaned = _CHANNEL_PREAMBLE_INLINE_RE.sub("", cleaned)
+        lines = [
+            ln
+            for ln in cleaned.splitlines()
+            if not _CHANNEL_PREAMBLE_LINE_RE.match(ln.strip())
+        ]
+        cleaned = "\n".join(lines)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
 _AUTH_SECRET_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}")
 _KEY_SECRET_RE = re.compile(
     r"\b(?:"
@@ -141,13 +342,12 @@ def _repair_mojibake(text: str) -> str:
 
 
 def _scrub_text(value: Any, *, max_len: int, single_line: bool = False) -> str:
-    """Scrub tool-call tags, secret tokens, and control chars, then cap length."""
+    """Scrub tool-call tags, bare tool JSON, secret tokens, and control chars, then cap length."""
     raw = str(value or "")
     if not raw:
         return ""
     raw = _repair_mojibake(raw)
-    cleaned = _TOOL_CALL_BLOCK_RE.sub("", raw)
-    cleaned = _TOOL_CALL_TAG_RE.sub("", cleaned)
+    cleaned = strip_tool_call_artifacts(raw)
     cleaned = _CLARIFY_BLOCK_RE.sub("", cleaned)
     cleaned = _CLARIFY_TAG_ANY_RE.sub("", cleaned)
     cleaned = _AUTH_SECRET_RE.sub(r"\1 [REDACTED]", cleaned)
@@ -465,12 +665,13 @@ def has_clarify_tag(text: str) -> bool:
 
 
 def strip_clarify_tags(text: str) -> str:
-    """Remove ``<clarify>...</clarify>`` blocks and stray clarify tags cleanly."""
+    """Remove ``<clarify>...</clarify>`` blocks, tool-call JSON/preambles, and stray tags."""
     raw = text or ""
     if not raw:
         return ""
     cleaned = _CLARIFY_BLOCK_RE.sub("", raw)
     cleaned = _CLARIFY_TAG_ANY_RE.sub("", cleaned)
+    cleaned = strip_tool_call_artifacts(cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip()
 
@@ -491,6 +692,11 @@ def parse_clarify_block(
         inner = block_match.group(1).strip()
         inner = _FENCE_START_RE.sub("", inner)
         inner = _FENCE_END_RE.sub("", inner).strip()
+        inner = re.sub(
+            r"(?i)^(?:quicklich|commentary|analysis|assistant(?:commentary)?|to=[a-z0-9_.:-]+)\s*",
+            "",
+            inner,
+        ).strip()
         rematch = _CLARIFY_RE.search(f"<clarify>{inner}</clarify>")
         if not rematch:
             return None

@@ -6,6 +6,7 @@ import re
 from typing import Any
 from urllib.parse import urlsplit
 
+from ecom_ops.wp_ops.config import is_mock_mode
 from ecom_ops.wp_ops.playbooks import PLAYBOOK_TOPICS
 from ecom_ops.wp_ops.review_knowledge import TEMPLATE_CONTEXTS
 from ecom_ops.wp_ops.tools.registry import (
@@ -192,7 +193,9 @@ def provenance_for(name: str, data: dict[str, Any] | None) -> str:
         return "live"
     if payload.get("ssh") is True or payload.get("source") == "sftp":
         return "live·sftp"
-    if name in WORKSPACE_TOOLS or name == "wp_open_review_workspace":
+    if payload.get("ok") is False and not is_mock_mode():
+        return ""
+    if name in WORKSPACE_TOOLS or name in {"wp_open_review_workspace", "wp_list_workspaces"}:
         return "arbetsyta"
     return "mock"
 
@@ -272,11 +275,17 @@ def review_notice(results: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+_REL_WP_MD_LINK_RE = re.compile(r"\[([^\]\r\n]+)\]\((/wp/[^)\s]+)\)")
+
+
 def with_review_notice(content: str, results: list[dict[str, Any]]) -> str:
+    cleaned = _REL_WP_MD_LINK_RE.sub(r"\1", content or "")
     notice = review_notice(results)
     if not notice:
-        return content
-    return f"{content.rstrip()}\n{notice}"
+        return cleaned
+    if not cleaned.strip():
+        return notice
+    return f"{cleaned.rstrip()}\n\n{notice}"
 
 
 def format_file_results_sv(results: list[dict[str, Any]], reason: str) -> str:

@@ -13,12 +13,16 @@ Centralizes:
 from __future__ import annotations
 
 import inspect
+import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from ecom_ops.bot.change_clarifier import CLARIFY_PROTOCOL_GUIDE
+from ecom_ops.bot.change_clarifier import (
+    CLARIFY_PROTOCOL_GUIDE,
+    extract_bare_tool_calls,
+)
 from ecom_ops.bot.dialog_actions import parse_order_status_intent
 from ecom_ops.bot.progress_events import (
     ProgressCallback,
@@ -63,10 +67,12 @@ from ecom_ops.wp_ops.page_review_intent import is_page_review
 from ecom_ops.wp_ops.registry import resolve_site_id_from_text
 from ecom_ops.wp_ops.tools.registry import (
     TOOL_CAPABILITIES,
+    TOOL_REGISTRY,
     WP_TOOL_LABELS,
     WP_TOOL_SHORT_LABELS,
 )
 from ecom_ops.wp_ops.tools.types import FILE_PLAN_RE, RESEARCH_ID_RE, REVIEW_PLAN_RE
+from ecom_ops.wp_ops.tools.validation import parse_tool_call
 
 VISION_SYSTEM_GUIDE = (
     "Bifogad skärmdump (vision-läge): "
@@ -331,9 +337,46 @@ def format_active_wp_review_block(review: dict[str, Any] | None) -> str:
     )
 
 
+def _parse_wp_tool_call(content: str) -> tuple[str, dict[str, Any]] | None:
+    """Parse ``<tool_call>`` or bare/fenced registered WP tool calls."""
+    raw = content or ""
+    if accepts_kwarg(parse_tool_call, "allow_bare"):
+        parsed = parse_tool_call(raw, allow_bare=True)  # type: ignore[call-arg]
+        if parsed is not None:
+            return parsed
+    else:
+        parsed = parse_tool_call(raw)
+        if parsed is not None:
+            return parsed
+    bare = extract_bare_tool_calls(raw, allowed_names=frozenset(TOOL_REGISTRY.keys()))
+    return bare[0] if bare else None
+
+
+def _tool_name_from_any(content: str) -> str:
+    direct = tool_name_from(content)
+    if direct:
+        return direct
+    parsed = _parse_wp_tool_call(content)
+    return parsed[0] if parsed else ""
+
+
+def _normalize_wp_loop_content(content: str) -> str:
+    """Wrap bare/fenced registered WP tool calls as ``<tool_call>`` for bounded loops."""
+    raw = content or ""
+    if parse_tool_call(raw) is not None:
+        return raw
+    bare = extract_bare_tool_calls(raw, allowed_names=frozenset(TOOL_REGISTRY.keys()))
+    if not bare:
+        return raw
+    return "\n".join(
+        f"<tool_call>{json.dumps({'name': name, 'arguments': args}, ensure_ascii=False)}</tool_call>"
+        for name, args in bare
+    )
+
+
 def use_file_tool_loop(content: str) -> bool:
     """True when a model tool call belongs to WP file/workspace engineering tools."""
-    return tool_name_from(content) in ALL_FILE_TOOLS
+    return _tool_name_from_any(content) in ALL_FILE_TOOLS
 
 
 @dataclass
@@ -880,7 +923,7 @@ def dispatch_wp_tool_loop(
     attachments: tuple[str, ...] = ()
     last_research_id: str | None = None
 
-    called_tool = tool_name_from(content)
+    called_tool = _tool_name_from_any(content)
     wp_turn_active = (
         state.prompt_mode in {"chat_wp_file", "chat_wp_drift"}
         or state.has_wp_site_context
@@ -906,12 +949,23 @@ def dispatch_wp_tool_loop(
             active_wp_review_out=state.active_wp_review_out,
         )
 
+    def _silent_complete(
+        followup_messages: list[dict[str, Any]],
+        **kwargs: Any,
+    ) -> tuple[str, float]:
+        if accepts_kwarg(complete_stream, "suppress_text_delta"):
+            kwargs["suppress_text_delta"] = True
+        elif accepts_kwarg(complete_stream, "on_text_delta"):
+            kwargs["on_text_delta"] = None
+        return complete_stream(followup_messages, **kwargs)
+
+    loop_initial_content = _normalize_wp_loop_content(content)
     use_file_loop = use_file_tool_loop(content) or (
         state.prompt_mode == "chat_wp_file" and called_tool in WP_TOOL_NAMES
     )
     if use_file_loop:
         file_loop_kwargs: dict[str, Any] = {
-            "complete": lambda followup_messages: complete_stream(
+            "complete": lambda followup_messages: _silent_complete(
                 followup_messages,
                 timeout=30,
                 max_tokens=file_tokens,
@@ -928,7 +982,7 @@ def dispatch_wp_tool_loop(
         if accepts_kwarg(run_file_loop_fn, "allow_wp_first"):
             file_loop_kwargs["allow_wp_first"] = state.prompt_mode == "chat_wp_file"
         if accepts_kwarg(run_file_loop_fn, "complete_deep"):
-            file_loop_kwargs["complete_deep"] = lambda followup_messages: complete_stream(
+            file_loop_kwargs["complete_deep"] = lambda followup_messages: _silent_complete(
                 followup_messages,
                 timeout=35,
                 max_tokens=file_tokens,
@@ -945,7 +999,7 @@ def dispatch_wp_tool_loop(
             file_loop_kwargs["on_tool_status"] = lambda name, status: report_wp_tool_status(
                 on_progress, name, status, provenance=provenance
             )
-        wp_loop = run_file_loop_fn(content, messages, **file_loop_kwargs)
+        wp_loop = run_file_loop_fn(loop_initial_content, messages, **file_loop_kwargs)
         if wp_loop.stage_plan_id:
             file_stage_plan_id = wp_loop.stage_plan_id
         found_review_id = getattr(wp_loop, "review_stage_plan_id", None)
@@ -955,7 +1009,7 @@ def dispatch_wp_tool_loop(
             attachments = wp_loop.attachments[:6]
     else:
         wp_loop_kwargs: dict[str, Any] = {
-            "complete": lambda followup_messages: complete_stream(
+            "complete": lambda followup_messages: _silent_complete(
                 followup_messages,
                 timeout=30,
                 max_tokens=wp_tokens,
@@ -971,20 +1025,22 @@ def dispatch_wp_tool_loop(
             "before_tool": before_tool,
         }
         if accepts_kwarg(run_wp_loop_fn, "complete_final"):
-            wp_loop_kwargs["complete_final"] = lambda followup_messages: complete_stream(
+            wp_loop_kwargs["complete_final"] = lambda followup_messages: _silent_complete(
                 followup_messages,
                 timeout=30,
                 max_tokens=wp_tokens,
                 temperature=0.15,
                 profile_id="chat_general",
             )
+        if on_phase_change is not None and accepts_kwarg(run_wp_loop_fn, "on_phase_change"):
+            wp_loop_kwargs["on_phase_change"] = on_phase_change
         if on_progress is not None and accepts_kwarg(run_wp_loop_fn, "on_progress"):
             wp_loop_kwargs["on_progress"] = on_progress
         elif on_progress is not None:
             wp_loop_kwargs["on_tool_status"] = lambda name, status: report_wp_tool_status(
                 on_progress, name, status, provenance=provenance
             )
-        wp_loop = run_wp_loop_fn(content, messages, **wp_loop_kwargs)
+        wp_loop = run_wp_loop_fn(loop_initial_content, messages, **wp_loop_kwargs)
 
     if not wp_loop.handled:
         return WpLoopOutcome(
