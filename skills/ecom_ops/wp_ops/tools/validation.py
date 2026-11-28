@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Set as AbstractSet
 from datetime import UTC, datetime
 from typing import Any
 
@@ -56,33 +57,123 @@ def utf8_window(encoded: bytes, offset: int, limit: int) -> tuple[str, int | Non
 
 
 _CODE_FENCE_RE = re.compile(r"^```(?:[A-Za-z0-9_-]+)?\s*(.*?)\s*```$", re.S)
+_TAGGED_CALL_RE = re.compile(
+    r"(?is)<tool_calls>(.*?)</tool_calls>|<tool_call>(.*?)</tool_call>"
+)
 
 
-def parse_tool_call(content: str) -> tuple[str, dict[str, Any]] | None:
-    """Parse the first valid ``<tool_call>{...}</tool_call>`` JSON directive from model output."""
+def _extract_valid_call(
+    payload: Any,
+    *,
+    allowed_names: AbstractSet[str] | None = None,
+    require_allowed: bool = False,
+    require_explicit_arguments: bool = False,
+) -> tuple[str, dict[str, Any]] | None:
+    if not isinstance(payload, dict):
+        return None
+    name = payload.get("name")
+    if not isinstance(name, str) or not name:
+        return None
+    if require_allowed and (allowed_names is None or name not in allowed_names):
+        return None
+    if require_explicit_arguments and "arguments" not in payload:
+        return None
+    arguments = payload.get("arguments", {})
+    if not isinstance(arguments, dict):
+        return None
+    return name, arguments
+
+
+def parse_tool_calls(
+    content: str,
+    *,
+    allowed_names: AbstractSet[str] | None = None,
+    allow_bare: bool = False,
+    max_calls: int = 4,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Parse up to ``max_calls`` tool directives from tagged or bare/fenced JSON output."""
+    if max_calls < 1:
+        return []
     text = content or ""
     decoder = json.JSONDecoder()
-    for match in re.finditer(r"(?is)<tool_call>(.*?)</tool_call>", text):
-        inner = match.group(1)
-        if re.search(r"<tool_call>", inner, re.I):
+    calls: list[tuple[str, dict[str, Any]]] = []
+    saw_tagged = False
+
+    for match in _TAGGED_CALL_RE.finditer(text):
+        saw_tagged = True
+        is_multi = match.group(1) is not None
+        inner = match.group(1) if is_multi else match.group(2)
+        if not is_multi and re.search(r"<tool_call>", inner, re.I):
             inner = inner[inner.lower().rfind("<tool_call>") + len("<tool_call>") :]
         block = inner.strip()
         fence_match = _CODE_FENCE_RE.fullmatch(block)
         if fence_match:
             block = fence_match.group(1).strip()
-        if not block.startswith("{"):
+        if not block or block[0] not in "{[":
             continue
         try:
             payload, _ = decoder.raw_decode(block, idx=0)
         except json.JSONDecodeError:
             continue
-        if not isinstance(payload, dict) or not isinstance(payload.get("name"), str):
+        items = payload if isinstance(payload, list) else [payload]
+        for item in items:
+            parsed = _extract_valid_call(item, allowed_names=allowed_names, require_allowed=False)
+            if parsed is not None:
+                calls.append(parsed)
+                if len(calls) >= max_calls:
+                    return calls
+
+    if calls or saw_tagged or not allow_bare or not allowed_names:
+        return calls
+
+    pos = 0
+    length = len(text)
+    while pos < length and len(calls) < max_calls:
+        brace_idx = text.find("{", pos)
+        bracket_idx = text.find("[", pos)
+        if brace_idx == -1 and bracket_idx == -1:
+            break
+        if brace_idx == -1:
+            start = bracket_idx
+        elif bracket_idx == -1:
+            start = brace_idx
+        else:
+            start = min(brace_idx, bracket_idx)
+        try:
+            payload, end_idx = decoder.raw_decode(text, idx=start)
+        except json.JSONDecodeError:
+            pos = start + 1
             continue
-        arguments = payload.get("arguments", {})
-        if not isinstance(arguments, dict):
-            continue
-        return payload["name"], arguments
-    return None
+        pos = max(end_idx, start + 1)
+        items = payload if isinstance(payload, list) else [payload]
+        for item in items:
+            parsed = _extract_valid_call(
+                item,
+                allowed_names=allowed_names,
+                require_allowed=True,
+                require_explicit_arguments=True,
+            )
+            if parsed is not None:
+                calls.append(parsed)
+                if len(calls) >= max_calls:
+                    return calls
+    return calls
+
+
+def parse_tool_call(
+    content: str,
+    *,
+    allowed_names: AbstractSet[str] | None = None,
+    allow_bare: bool = False,
+) -> tuple[str, dict[str, Any]] | None:
+    """Parse the first valid tool-call JSON directive from model output."""
+    calls = parse_tool_calls(
+        content,
+        allowed_names=allowed_names,
+        allow_bare=allow_bare,
+        max_calls=1,
+    )
+    return calls[0] if calls else None
 
 
 def error_payload(error_class: str, *, site_id: str | None = None) -> dict[str, Any]:
@@ -272,6 +363,7 @@ __all__ = [
     "optional_str_arg",
     "parse_line_range",
     "parse_tool_call",
+    "parse_tool_calls",
     "payload_digest",
     "result_token",
     "safe_failure",

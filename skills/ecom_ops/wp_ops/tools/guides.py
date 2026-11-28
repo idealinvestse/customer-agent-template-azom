@@ -17,8 +17,8 @@ from ecom_ops.wp_ops.tools.types import (
 )
 
 WP_DRIFT_TOOL_GUIDE = (
-    "WordPress-drift besvaras med exakt ett namngivet verktygsanrop per steg: "
-    '<tool_call>{"name":"...","arguments":{...}}</tool_call>. Invänta alltid resultatet. '
+    "WordPress-drift besvaras med ett verktyg (<tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call>) "
+    "eller 2–4 parallella läsverktyg (<tool_calls>[...]</tool_calls>). Invänta alltid resultatet. "
     "När frågan kräver sajt-, fil-, arbetsyt- eller koddata: svara direkt med <tool_call>...</tool_call> "
     "utan att först skriva att du kan kontrollera eller läsa det.\n"
     f"Driftloop (max {WP_TOOL_MAX_CALLS} anrop, {int(WP_TOOL_MAX_SECONDS)}s, "
@@ -39,9 +39,8 @@ WP_DRIFT_TOOL_GUIDE = (
 )
 
 WP_TOOL_GUIDE = (
-    "WordPress-drift och filarbete besvaras med exakt ett namngivet verktygsanrop per steg: "
-    '<tool_call>{"name":"...","arguments":{...}}</tool_call>. Invänta svar. '
-    "Vid behov av sajt-, fil-, arbetsyte- eller koddata: svara direkt med <tool_call> utan förtext.\n"
+    "WordPress-drift & filarbete: svara med <tool_call>{\"name\":\"...\",\"arguments\":{...}}</tool_call>, "
+    "eller batcha 2–4 oberoende läsningar parallellt med <tool_calls>[...]</tool_calls>; invänta svar, utan förtext.\n"
     f"1. Drift & status (driftloop: max {WP_TOOL_MAX_CALLS} anrop, {int(WP_TOOL_MAX_SECONDS)}s, "
     f"{WP_TOOL_MAX_RESULT_BYTES} B/svar, {WP_TOOL_MAX_TOTAL_BYTES} B totalt; även i fil-loopen):\n"
     "- wp_list_sites() / wp_site_status / wp_backup_status / wp_security_findings / wp_list_open_operations\n"

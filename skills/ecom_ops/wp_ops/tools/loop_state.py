@@ -182,6 +182,7 @@ class LoopPolicy:
     max_web_seconds: float | None = None
     min_web_remaining_seconds: float = 0.0
     max_recovery_retries: int = 0
+    max_wall_seconds: float | None = None
     step_prefix: str = "wp"
 
 

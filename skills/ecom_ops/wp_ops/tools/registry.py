@@ -44,6 +44,7 @@ class ToolSpec:
     web_fetch_budget: bool = False
     deep_phase: bool = False
     untrusted_output: bool = False
+    parallel_safe: bool = False
     capability_group: Literal[
         "drift_analysis",
         "workspace",
@@ -154,6 +155,7 @@ def register_tool(
     web_fetch_budget: bool = False,
     deep_phase: bool = False,
     untrusted_output: bool = False,
+    parallel_safe: bool = False,
     capability_group: Literal[
         "drift_analysis",
         "workspace",
@@ -192,6 +194,7 @@ def register_tool(
             web_fetch_budget=web_fetch_budget,
             deep_phase=deep_phase,
             untrusted_output=untrusted_output,
+            parallel_safe=parallel_safe,
             capability_group=capability_group,
         )
         return fn
@@ -227,6 +230,60 @@ if "wp_component_intel" in TOOL_REGISTRY and not TOOL_REGISTRY["wp_component_int
         TOOL_REGISTRY["wp_component_intel"],
         untrusted_output=True,
     )
+
+_PARALLEL_SAFE_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "wp_list_sites",
+        "wp_site_status",
+        "wp_backup_status",
+        "wp_security_findings",
+        "wp_list_open_operations",
+        "wp_read_theme_plugin_file",
+        "wp_component_context",
+        "wp_list_components",
+        "wp_theme_overview",
+        "wp_plugin_overview",
+        "wp_list_component_tree",
+        "wp_search_component",
+        "wp_code_index",
+        "wp_template_hierarchy",
+        "wc_template_overrides_audit",
+        "wp_component_intel",
+        "wp_playbook",
+        "wp_list_workspaces",
+        "wp_workspace_list_files",
+        "wp_workspace_read_file",
+        "wp_workspace_diff",
+        "wp_workspace_status",
+        "wp_workspace_static_checks",
+        "wp_fetch_page_html",
+        "wp_inspect_element",
+        "wp_list_products",
+        "wp_get_product",
+        "wp_list_pages",
+        "wp_get_page",
+        "wp_build_sample_data",
+        "web_search",
+        "web_fetch_extract",
+        "web_research_status",
+        "web_research_get",
+        "wp_bridge_health",
+        "wp_list_translations",
+        "wp_change_history",
+        "wp_plugin_inventory",
+        "wp_mu_plugins_and_dropins",
+        "wp_plugin_diagnostics",
+        "wp_seo_audit",
+        "wp_seo_drift_digest",
+        "wp_shop_intel_status",
+        "wp_shop_intel_query",
+        "wp_shop_intel_security_audit",
+    }
+)
+for _ps_name in _PARALLEL_SAFE_TOOL_NAMES:
+    _ps_spec = TOOL_REGISTRY.get(_ps_name)
+    if _ps_spec is not None and not _ps_spec.parallel_safe:
+        TOOL_REGISTRY[_ps_name] = replace(_ps_spec, parallel_safe=True)
 
 WP_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     spec.name: spec.schema for spec in TOOL_REGISTRY.values() if spec.in_wp_schemas
@@ -271,6 +328,9 @@ UNTRUSTED_OUTPUT_TOOLS: frozenset[str] = frozenset(
 DEEP_PHASE_TOOLS: frozenset[str] = frozenset(
     spec.name for spec in TOOL_REGISTRY.values() if spec.deep_phase
 )
+PARALLEL_SAFE_TOOLS: frozenset[str] = frozenset(
+    spec.name for spec in TOOL_REGISTRY.values() if spec.parallel_safe
+)
 WP_TOOL_LABELS: dict[str, str] = {spec.name: spec.label for spec in TOOL_REGISTRY.values()}
 WP_TOOL_SHORT_LABELS: dict[str, str] = {spec.name: spec.short_label for spec in TOOL_REGISTRY.values()}
 
@@ -295,6 +355,7 @@ __all__ = [
     "FILE_TOOL_NAMES",
     "FILE_TOOL_SCHEMAS",
     "OutcomeFn",
+    "PARALLEL_SAFE_TOOLS",
     "READ_BUDGET_TOOLS",
     "SEARCH_BUDGET_TOOLS",
     "TOOL_CAPABILITIES",
