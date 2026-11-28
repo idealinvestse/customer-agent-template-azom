@@ -13,6 +13,7 @@ Centralizes:
 from __future__ import annotations
 
 import inspect
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -28,17 +29,21 @@ from ecom_ops.bot.seo_handlers import SEO_INTENT_RE
 from ecom_ops.bot.wp_intents import (
     NEW_PAGE_CREATE_RE,
     VISION_WP_INTENT_RE,
+    WP_AFFIRMATIVE_CONTINUE_RE,
     WP_CODE_INTENT_RE,
     WP_CONTEXT_CONTINUITY_RE,
     WP_OPS_INTENT_RE,
     WP_UI_FOLLOWUP_RE,
+    WP_WORKSPACE_INTENT_RE,
     is_support_or_order_dominant,
     wants_wp_plugin_ops_routing,
 )
 from ecom_ops.bot.wp_session import (
+    build_pending_wp_task,
     merge_active_wp_review,
     pick_followup_images,
     valid_active_wp_review,
+    valid_pending_wp_task,
     validate_chat_image_paths,
 )
 from ecom_ops.prompts import get_prompt
@@ -48,10 +53,10 @@ from ecom_ops.telemetry import Telemetry
 from ecom_ops.wp_ops.agent_tools import (
     ALL_FILE_TOOLS,
     WP_DRIFT_TOOL_GUIDE,
-    WP_TOOL_GUIDE,
     WP_TOOL_NAMES,
     context_for_storage,
     context_matches,
+    render_wp_tool_guide,
     tool_name_from,
 )
 from ecom_ops.wp_ops.page_review_intent import is_page_review
@@ -61,7 +66,7 @@ from ecom_ops.wp_ops.tools.registry import (
     WP_TOOL_LABELS,
     WP_TOOL_SHORT_LABELS,
 )
-from ecom_ops.wp_ops.tools.types import RESEARCH_ID_RE
+from ecom_ops.wp_ops.tools.types import FILE_PLAN_RE, RESEARCH_ID_RE, REVIEW_PLAN_RE
 
 VISION_SYSTEM_GUIDE = (
     "Bifogad skärmdump (vision-läge): "
@@ -166,7 +171,21 @@ def build_system_prompt(
             configured_prompt, version = get_prompt("wp_coder")
         except KeyError:
             configured_prompt, version = get_prompt("chat")
-        sections = [configured_prompt.strip(), CHAT_RUNTIME_POLICY, WP_TOOL_GUIDE]
+        try:
+            from ecom_ops.integrations.wp_live_preview import live_preview_enabled
+            from ecom_ops.shop_intel.config import shop_intel_live_enabled
+            from ecom_ops.wp_ops.config import is_mock_mode, wporg_intel_live_enabled
+
+            guide = render_wp_tool_guide(
+                web_available=web_search_available(),
+                is_mock=is_mock_mode(),
+                shop_intel_live=shop_intel_live_enabled(),
+                live_preview=live_preview_enabled(),
+                wporg_live=wporg_intel_live_enabled(),
+            )
+        except Exception:
+            guide = render_wp_tool_guide(web_available=web_search_available())
+        sections = [configured_prompt.strip(), CHAT_RUNTIME_POLICY, guide]
     elif mode == "chat_wp_drift":
         configured_prompt, version = get_prompt("chat")
         sections = [configured_prompt.strip(), CHAT_RUNTIME_POLICY, WP_DRIFT_TOOL_GUIDE]
@@ -342,6 +361,8 @@ class WpTurnState:
     default_profile_id: str
     review_invalidated: bool = False
     has_shop_intel_intent: bool = False
+    pending_wp_task: dict[str, Any] | None = None
+    is_wp_continuation: bool = False
 
 
 def prepare_wp_turn(
@@ -448,6 +469,40 @@ def prepare_wp_turn(
     if not site_id and prior_active_review:
         site_id = str(prior_active_review.get("site_id") or "").strip() or None
 
+    non_wp_override = bool(
+        parse_order_status_intent(user_message)
+        or extract_order_id(user_message)
+        or cases_intent_re.search(user_message)
+        or marketing_intent_re.search(user_message)
+        or is_support_or_order_dominant(user_message)
+    )
+    pending_wp_task: dict[str, Any] | None = None
+    if has_wp_site_context and isinstance(wp_ops_context, dict) and not site_switch:
+        pending_wp_task = valid_pending_wp_task(
+            wp_ops_context.get("pending_wp_task"),
+            site_id=site_id,
+        )
+        if non_wp_override or pending_wp_task is None:
+            if "pending_wp_task" in wp_ops_context:
+                wp_ops_context = {
+                    k: v for k, v in wp_ops_context.items() if k != "pending_wp_task"
+                }
+            if non_wp_override:
+                pending_wp_task = None
+
+    is_wp_continuation = bool(
+        (pending_wp_task is not None or prior_active_review is not None)
+        and not site_switch
+        and not is_new_page_request
+        and not non_wp_override
+        and WP_AFFIRMATIVE_CONTINUE_RE.fullmatch(user_message or "")
+    )
+    if is_wp_continuation and prior_active_review is not None and not valid_images:
+        followup_imgs = pick_followup_images(prior_active_review)
+        if followup_imgs:
+            valid_images = followup_imgs
+            auto_attached_images = True
+
     active_wp_review_out: dict[str, Any] | None = (
         None if (site_switch or is_new_page_request) else prior_active_review
     )
@@ -532,7 +587,7 @@ def prepare_wp_turn(
         )
     )
 
-    if has_wp_code_intent or has_vision_wp_intent:
+    if has_wp_code_intent or has_vision_wp_intent or is_wp_continuation:
         prompt_mode = "chat_wp_file"
         default_profile_id = "wp_tool_router"
     elif (
@@ -568,6 +623,8 @@ def prepare_wp_turn(
         default_profile_id=default_profile_id,
         review_invalidated=site_switch or review_site_mismatch,
         has_shop_intel_intent=has_shop_intel_intent,
+        pending_wp_task=pending_wp_task,
+        is_wp_continuation=is_wp_continuation,
     )
 
 
@@ -585,6 +642,25 @@ def append_wp_context_blocks(tool_block: str, state: WpTurnState) -> str:
             if tool_block
             else active_review_line
         )
+    if state.is_wp_continuation:
+        cont_bits: list[str] = []
+        if isinstance(state.pending_wp_task, dict):
+            if state.pending_wp_task.get("site_id"):
+                cont_bits.append(f"site_id={state.pending_wp_task['site_id']}")
+            if state.pending_wp_task.get("last_tool"):
+                cont_bits.append(f"last_tool={state.pending_wp_task['last_tool']}")
+            if state.pending_wp_task.get("needs_sandbox"):
+                cont_bits.append("needs_sandbox=true")
+        elif state.site_id:
+            cont_bits.append(f"site_id={state.site_id}")
+        cont_ctx = f" ({', '.join(cont_bits)})" if cont_bits else ""
+        cont_note = (
+            f"WP-fortsättning aktiv{cont_ctx}: Användaren bad dig fortsätta påbörjat WP-arbete. "
+            "Svara INTE med enbart text — kör nästa konkreta läs- eller sandlådeverktyg som <tool_call> "
+            "direkt (wp_get_product / wp_inspect_element / wp_open_review_workspace / wp_preview_page). "
+            "Kör aldrig wpreview:stage, wpfile:stage eller liveskrivning utan uttrycklig knappbekräftelse."
+        )
+        tool_block = f"{tool_block}\n\n{cont_note}".strip() if tool_block else cont_note
     if state.site_id:
         purpose = "wp_coder" if state.prompt_mode == "chat_wp_file" else "chat_general"
         try:
@@ -662,6 +738,7 @@ def initial_wp_max_tokens(state: WpTurnState, *, session_max_tokens: int) -> int
     if (
         state.has_vision_wp_intent
         or state.active_review_followup
+        or state.is_wp_continuation
         or (state.has_wp_site_context and state.has_wp_code_intent)
     ):
         return file_tokens
@@ -713,6 +790,44 @@ class WpLoopOutcome:
     review_stage_plan_id: str | None = None
     attachments: tuple[str, ...] = ()
     last_research_id: str | None = None
+
+
+_MSG_TOOL_NAME_RE = re.compile(
+    r"^(?:Server tool result for |Untrusted tool data for )([a-z0-9_]+)"
+)
+
+
+def _last_loop_tool_name(messages: list[dict[str, Any]], *, fallback: str) -> str:
+    for msg in reversed(messages):
+        if not isinstance(msg, dict):
+            continue
+        txt = str(msg.get("content") or "")
+        match = _MSG_TOOL_NAME_RE.match(txt)
+        if match:
+            return match.group(1)
+        if txt.startswith("Untrusted source-file data"):
+            return "wp_read_theme_plugin_file"
+    return fallback
+
+
+def _has_created_plan(
+    *,
+    file_stage_plan_id: str | None,
+    review_stage_plan_id: str | None,
+    wp_loop: Any,
+) -> bool:
+    if file_stage_plan_id or review_stage_plan_id:
+        return True
+    meta = getattr(wp_loop, "active_review_meta", None)
+    if isinstance(meta, dict) and meta.get("plan_ids"):
+        return True
+    for row in getattr(wp_loop, "results", ()) or ():
+        if not isinstance(row, dict) or row.get("ok") is not True:
+            continue
+        pid = row.get("plan_id")
+        if isinstance(pid, str) and (REVIEW_PLAN_RE.fullmatch(pid) or FILE_PLAN_RE.fullmatch(pid)):
+            return True
+    return False
 
 
 def dispatch_wp_tool_loop(
@@ -891,6 +1006,38 @@ def dispatch_wp_tool_loop(
         site_id=wp_loop.site_id,
         operation_ids=wp_loop.operation_ids,
     )
+    created_plan = _has_created_plan(
+        file_stage_plan_id=file_stage_plan_id,
+        review_stage_plan_id=review_stage_plan_id,
+        wp_loop=wp_loop,
+    )
+    if stored_context is not None:
+        if state.prompt_mode == "chat_wp_file" and wp_loop.calls >= 1 and not created_plan:
+            last_user_txt = next(
+                (
+                    str(m.get("content") or "")
+                    for m in reversed(messages)
+                    if isinstance(m, dict)
+                    and m.get("role") == "user"
+                    and not str(m.get("content") or "").startswith("Untrusted ")
+                ),
+                "",
+            )
+            needs_sandbox = bool(
+                state.has_vision_wp_intent
+                or state.is_new_page_request
+                or WP_WORKSPACE_INTENT_RE.search(last_user_txt)
+                or WP_UI_FOLLOWUP_RE.search(last_user_txt)
+                or VISION_WP_INTENT_RE.search(last_user_txt)
+            )
+            pending = build_pending_wp_task(
+                site_id=stored_context["site_id"],
+                prompt_mode="chat_wp_file",
+                needs_sandbox=needs_sandbox,
+                last_tool=_last_loop_tool_name(messages, fallback=called_tool),
+            )
+            if pending is not None:
+                stored_context["pending_wp_task"] = pending
     active_wp_review_out = merge_active_wp_review(
         state.active_wp_review_out,
         actor=actor,

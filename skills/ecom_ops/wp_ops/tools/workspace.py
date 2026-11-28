@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from ecom_ops.rbac import Permission, resolve_actor
+from ecom_ops.wp_ops.config import is_mock_mode, ssh_files_enabled
 from ecom_ops.wp_ops.credentials import redact_secret_text
 from ecom_ops.wp_ops.file_changes import _MAX_BYTES, sensitive_relative
 from ecom_ops.wp_ops.files import (
@@ -97,6 +98,42 @@ def workspace_parent_slug(tools: Any, site_id: str, plan_id: str, *, actor: str)
     return known_parent_slug(tools, site_id, actor)
 
 
+_SSH_HINT_ERROR_CLASSES = frozenset(
+    {
+        "FileMissing",
+        "ComponentMissing",
+        "ThirdPartyPluginRefused",
+        "SshIdentityMissing",
+        "SshHostKeyMissing",
+        "TransportFailed",
+    }
+)
+
+
+def _ssh_disabled_live_note() -> str:
+    return (
+        "Live SFTP-filläsning är avstängd (AZOM_WP_FILES_SSH=0), så tema-/pluginfiler "
+        "kan inte hämtas från servern. Använd wp_workspace_page_draft, wp_workspace_product_edit, "
+        "wp_workspace_scaffold eller wp_workspace_create_file i arbetsytan, eller be Oscar aktivera "
+        "AZOM_WP_FILES_SSH=1."
+    )
+
+
+def _with_ssh_disabled_hint(out: ToolOutput, *, site_id: str | None = None) -> ToolOutput:
+    if is_mock_mode() or ssh_files_enabled():
+        return out
+    if out.data.get("ok") is True:
+        return out
+    if out.data.get("error_class") not in _SSH_HINT_ERROR_CLASSES:
+        return out
+    if "hint" in out.data:
+        return out
+    data = dict(out.data)
+    data["ssh_disabled"] = True
+    data["hint"] = _ssh_disabled_live_note()
+    return ToolOutput(data, site_id=out.site_id or site_id)
+
+
 def enrich_workspace_missing(
     tools: Any,
     out: ToolOutput,
@@ -131,6 +168,9 @@ def enrich_workspace_missing(
             f"(nuvarande filer: {', '.join(ws_files) or 'inga'}). "
             "Lista filer med wp_workspace_list_files eller skapa filen med wp_workspace_create_file."
         )
+    if not is_mock_mode() and not ssh_files_enabled():
+        data["ssh_disabled"] = True
+        data["hint"] = f"{data['hint']} {_ssh_disabled_live_note()}"
     return ToolOutput(data, site_id=out.site_id)
 
 
@@ -335,7 +375,7 @@ def _propose_file_common(tools: Any, ctx: ToolContext, arguments: dict[str, Any]
         proposed = tools.service.propose_file_diff(
             site_id, kind, slug, relative, new_text, base, summary, actor=ctx.actor, parent_slug=parent
         )
-    return tools._file_result(proposed, site_id)
+    return _with_ssh_disabled_hint(tools._file_result(proposed, site_id), site_id=site_id)
 
 
 @register_tool(
@@ -648,7 +688,17 @@ def handle_open_review_workspace(tools: Any, ctx: ToolContext, arguments: dict[s
                             f"wp_search_component(site_id='{site_id}', kind='theme', slug='{parent_slug}', query=...) "
                             f"utan plan_id och kopiera in filen med wp_workspace_copy_from_parent(plan_id='{opened_pid}', path=...) före patch."
                         )
-    out = tools._file_result(WpOpsResult(opened.ok, opened.message, data), site_id)
+            if not is_mock_mode() and not ssh_files_enabled() and (
+                data.get("error_class") == "ComponentMissing" or not ws_files
+            ):
+                data["ssh_disabled"] = True
+                existing_hint = str(data.get("hint") or "").strip()
+                ssh_note = _ssh_disabled_live_note()
+                data["hint"] = f"{existing_hint} {ssh_note}".strip() if existing_hint else ssh_note
+    out = _with_ssh_disabled_hint(
+        tools._file_result(WpOpsResult(opened.ok, opened.message, data), site_id),
+        site_id=site_id,
+    )
     if not out.data.get("ok") and kind == "theme" and slug and "hint" not in out.data:
         enriched = dict(out.data)
         enriched["hint"] = (
@@ -888,7 +938,7 @@ def handle_workspace_diff(tools: Any, ctx: ToolContext, arguments: dict[str, Any
 
     res = ops.workspace_diff(site_id, plan_id, rel_path, actor=ctx.actor)
     if not res.ok:
-        return tools._file_result(res, site_id)
+        return _with_ssh_disabled_hint(tools._file_result(res, site_id), site_id=site_id)
     data = dict(res.data or {})
     raw_diff = data.pop("diff", "")
     if isinstance(raw_diff, str):
@@ -1312,8 +1362,11 @@ def handle_workspace_copy_from_parent(
             + (f" '{parent}'" if parent else "")
             + ". Använd wp_search_component eller wp_list_component_tree på föräldratemat för att hitta rätt sökväg."
         )
+        if not is_mock_mode() and not ssh_files_enabled():
+            data["ssh_disabled"] = True
+            data["hint"] = f"{data['hint']} {_ssh_disabled_live_note()}"
         return ToolOutput(data, site_id=out.site_id)
-    return out
+    return _with_ssh_disabled_hint(out, site_id=site_id)
 
 
 @register_tool(
@@ -1380,9 +1433,12 @@ def handle_workspace_copy_woo_template(
     except PathRejected:
         return ToolOutput(error_payload("PathRejected"), site_id)
     except TransportError as exc:
-        return tools._file_result(
-            editor._fail(exc.error_class, "WooCommerce template read failed.", ssh=editor._ssh(site_obj)),
-            site_id,
+        return _with_ssh_disabled_hint(
+            tools._file_result(
+                editor._fail(exc.error_class, "WooCommerce template read failed.", ssh=editor._ssh(site_obj)),
+                site_id,
+            ),
+            site_id=site_id,
         )
 
     dest_rel = f"woocommerce/{clean_tpl}"
@@ -1524,7 +1580,7 @@ def handle_workspace_run_checks(tools: Any, ctx: ToolContext, arguments: dict[st
     plan_id = str(arguments["plan_id"])
     res = ops.run_checks(site_id, plan_id, actor=ctx.actor)
     if not res.ok:
-        return tools._file_result(res, site_id)
+        return _with_ssh_disabled_hint(tools._file_result(res, site_id), site_id=site_id)
     cdata = dict(res.data or {})
     site_obj = tools._site_model(site_id)
     plan_row = ops.get(plan_id, site_id=site_id)

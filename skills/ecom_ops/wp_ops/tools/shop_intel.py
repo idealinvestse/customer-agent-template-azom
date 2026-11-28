@@ -78,6 +78,13 @@ def _shop_intel_error(raw_err_cls: Any, default_cls: str, site_id: str) -> ToolO
     err = error_payload(cls_tok)
     if cls_tok == "AccessDenied":
         err["status"] = "denied"
+    elif cls_tok == "ShopIntelLiveDisabled":
+        err["recovery_tool"] = "wp_shop_intel_query"
+        err["hint"] = (
+            "Live Shop Intelligence är avstängd (kräver AZOM_SHOP_INTEL_LIVE_ENABLED=1 i processmiljön). "
+            "Använd wp_shop_intel_status, wp_shop_intel_query eller wp_shop_intel_security_audit "
+            "för att läsa senast sparade snapshot/dossier."
+        )
     return ToolOutput(err, site_id=site_id)
 
 

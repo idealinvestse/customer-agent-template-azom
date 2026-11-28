@@ -917,8 +917,11 @@ def build_clarification_prompt_hint(
     if has_wp_site_context or site_id or assessment.category in {"wp_visual", "wp_code"}:
         site_note = f" (aktiv sajt: {site_id})" if site_id else ""
         lines.append(
-            f"WP-kontext finns{site_note}: du får göra läsningar vid behov, men fråga med "
-            "<clarify>{...}</clarify> innan du öppnar arbetsyta eller föreslår ändringar. "
+            f"WP-kontext finns{site_note}: vid behov får du först köra skrivskyddade uppslag "
+            "(t.ex. wp_list_products, wp_get_product, wp_list_pages, wp_get_page, wp_inspect_element, wp_fetch_page_html) "
+            "som <tool_call> för att identifiera exakt mål innan du svarar med <clarify>{...}</clarify> "
+            "(blanda aldrig <tool_call> inuti <clarify>-JSON). "
+            "Öppna ingen arbetsyta (wr-*) och föreslå inga ändringar före förtydligande. "
             "Behåll kända site_id, plan_id, path och focus_selector i target_summary och action_hint."
         )
     if round_num >= MAX_CLARIFY_ROUNDS:
@@ -934,6 +937,13 @@ def build_clarification_prompt_hint(
     return "\n".join(lines)
 
 
+_WP_SANDBOX_CLARIFY_RE = re.compile(
+    r"(?i)\b(?:sandbox|sandl[åa]d\w*|wr-[a-f0-9]{4,12}|wp_preview_page|wp_open_review_workspace|"
+    r"wp_workspace_\w+|f[öo]rhandsvis\w*|produkt(?:sida\w*)?|tacksid\w*|landningssid\w*|kampanjsid\w*|"
+    r"k[öo]pknapp\w*|css|tema\w*|plugin\w*|sida(?:n)?|layout\w*|rubrik\w*|knapp\w*)\b"
+)
+
+
 def build_clarified_request_message(
     original_request: str,
     picks: list[dict[str, Any]],
@@ -945,6 +955,7 @@ def build_clarified_request_message(
     """Assemble clarified user intent context for subsequent model/handler turns."""
     orig = _scrub_text(original_request, max_len=1000, single_line=False)
     lines = [f"Ursprunglig begäran: {orig or '(saknas)'}"]
+    pick_texts: list[str] = []
     if picks:
         lines.append("Valda förtydliganden:")
         for idx, pick in enumerate(picks, start=1):
@@ -953,6 +964,7 @@ def build_clarified_request_message(
             label = _scrub_text(pick.get("label") or pick.get("id") or f"Val {idx}", max_len=60, single_line=True)
             summary = _scrub_text(pick.get("summary") or "", max_len=240, single_line=True)
             hint = _scrub_text(pick.get("action_hint") or "", max_len=300, single_line=True)
+            pick_texts.extend((label, summary, hint))
             item = f"- {label}"
             if summary and summary != label:
                 item += f": {summary}"
@@ -963,11 +975,21 @@ def build_clarified_request_message(
     if clean_note:
         lines.append(f"Användarens tillägg: {clean_note}")
     is_research = str(dialog_kind or "change").strip().lower() == "research"
+    combined_wp_text = " ".join(part for part in (orig, clean_note, *pick_texts) if part)
+    is_wp_sandbox = (not is_research) and bool(_WP_SANDBOX_CLARIFY_RE.search(combined_wp_text))
     if confirmed:
         if is_research:
             lines.append(
                 "Status: Användaren har bekräftat research-uppdraget. Starta read-only "
                 "research enligt specifikation (ändrar aldrig butik eller filer)."
+            )
+        elif is_wp_sandbox:
+            lines.append(
+                "Status: Användaren har bekräftat inriktningen. Utför hela WP-kedjan i denna vända: "
+                "läs/inspektera målobjektet (t.ex. wp_get_product / wp_inspect_element), öppna eller forka "
+                "isolerad wr-*-arbetsyta (wp_open_review_workspace / wp_workspace_fork), gör ändringen i "
+                "sandlådan och rendera med wp_preview_page (inklusive preview_url). "
+                "Kör aldrig wpreview:stage, wpfile:stage eller liveskrivning utan knappbekräftelse."
             )
         else:
             lines.append(
@@ -980,6 +1002,13 @@ def build_clarified_request_message(
             lines.append(
                 "Status: Användaren har valt ett research-steg. Fortsätt med fokuserad "
                 "kravställning om något fortfarande saknas, eller presentera mode='confirm'."
+            )
+        elif is_wp_sandbox:
+            lines.append(
+                "Status: Användaren har valt ett WP-spår. Om något avgörande fortfarande saknas, skicka "
+                "ett fokuserat mode='confirm' <clarify>; annars utför hela kedjan direkt i denna vända "
+                "(läs/inspektera -> wr-*-arbetsyta -> ändring i sandlådan -> wp_preview_page med preview_url; "
+                "utför aldrig tysta liveskrivningar)."
             )
         else:
             lines.append(

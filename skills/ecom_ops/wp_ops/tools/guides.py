@@ -29,6 +29,7 @@ WP_DRIFT_TOOL_GUIDE = (
     "- wp_bridge_health(site_id?) / wp_list_translations(site_id?, post_id?) / wp_change_history(site_id?, limit?, category?)\n"
     "- wp_plugin_inventory(site_id?, include_updates?, include_wporg?) / wp_mu_plugins_and_dropins(site_id?)\n"
     "- wp_seo_audit(site_id?, scope?: site|technical|page|product|media|links|cannibalization|gsc|parity|deep_crawl)\n"
+    "- wp_shop_intel_status(site_id?) / wp_shop_intel_query(site_id?, domain?, query?) / wp_shop_intel_security_audit(site_id?) / wp_shop_intel_run(site_id?, mode?, domains?)\n"
     "- wp_prepare_update_plan(site_id?, component_filter?: [core|plugins|themes])\n"
     "- wp_prepare_restore_plan(site_id?, backup_id: bk-12hex)\n"
     "Behövs renderad HTML eller skärmdump: använd wp_fetch_page_html / wp_preview_page i fil-loopen.\n"
@@ -94,4 +95,68 @@ WP_TOOL_GUIDE = (
     f"({FILE_LOOP_MAX_RESULT_BYTES // 1024} KiB/svar, {FILE_LOOP_MAX_TOTAL_BYTES // 1024} KiB totalt)."
 )
 
-__all__ = ["WP_DRIFT_TOOL_GUIDE", "WP_TOOL_GUIDE"]
+_WEBRESEARCH_GUIDE_LINE = (
+    "- Webb/research (noll-PII): web_search, web_fetch_extract, web_research_start/status/get, "
+    "wp_workspace_attach_research(plan_id, research_id).\n"
+)
+
+
+def render_wp_tool_guide(
+    *,
+    web_available: bool = True,
+    is_mock: bool | None = None,
+    shop_intel_live: bool | None = None,
+    live_preview: bool | None = None,
+    wporg_live: bool | None = None,
+) -> str:
+    """Render ``WP_TOOL_GUIDE`` conditioned on web-research and live-gate flags."""
+    guide = WP_TOOL_GUIDE
+    if not web_available:
+        guide = guide.replace(_WEBRESEARCH_GUIDE_LINE, "")
+
+    if is_mock is None:
+        try:
+            from ecom_ops.wp_ops.config import is_mock_mode
+
+            is_mock = is_mock_mode()
+        except Exception:
+            is_mock = True
+
+    if is_mock:
+        return guide
+
+    if shop_intel_live is None:
+        try:
+            from ecom_ops.shop_intel.config import shop_intel_live_enabled
+
+            shop_intel_live = shop_intel_live_enabled()
+        except Exception:
+            shop_intel_live = False
+    if live_preview is None:
+        try:
+            from ecom_ops.runtime_env import env_flag
+
+            live_preview = env_flag("AZOM_WP_LIVE_PREVIEW") and not is_mock
+        except Exception:
+            live_preview = False
+    if wporg_live is None:
+        try:
+            from ecom_ops.wp_ops.config import wporg_intel_live_enabled
+
+            wporg_live = wporg_intel_live_enabled()
+        except Exception:
+            wporg_live = False
+
+    disabled: list[str] = []
+    if not shop_intel_live:
+        disabled.append("AZOM_SHOP_INTEL_LIVE_ENABLED=0")
+    if not live_preview:
+        disabled.append("AZOM_WP_LIVE_PREVIEW=0")
+    if not wporg_live:
+        disabled.append("AZOM_WPORG_INTEL=0")
+    if disabled:
+        guide = f"{guide}\nLive av: {', '.join(disabled)}."
+    return guide
+
+
+__all__ = ["WP_DRIFT_TOOL_GUIDE", "WP_TOOL_GUIDE", "render_wp_tool_guide"]

@@ -22,6 +22,65 @@ SITE_ID_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 MAX_REVIEW_HASH_CACHE = 24
 MAX_REVIEW_RESEARCH_IDS = 10
 ACTIVE_WP_REVIEW_TTL_SECONDS = 12 * 60 * 60
+PENDING_WP_TASK_TTL_SECONDS = 2 * 60 * 60
+
+
+def build_pending_wp_task(
+    *,
+    site_id: str,
+    prompt_mode: str = "chat_wp_file",
+    needs_sandbox: bool = False,
+    last_tool: str = "",
+) -> dict[str, Any] | None:
+    """Build a bounded ``pending_wp_task`` dict for ``wp_ops_context`` storage."""
+    clean_site = str(site_id or "").strip()
+    if not clean_site or not SITE_ID_TOKEN_RE.fullmatch(clean_site):
+        return None
+    clean_mode = str(prompt_mode or "chat_wp_file").strip()[:32] or "chat_wp_file"
+    clean_tool = str(last_tool or "").strip()[:64]
+    return {
+        "site_id": clean_site,
+        "prompt_mode": clean_mode,
+        "needs_sandbox": bool(needs_sandbox),
+        "last_tool": clean_tool,
+        "updated_at": datetime.now(UTC).isoformat(),
+    }
+
+
+def valid_pending_wp_task(
+    task: Any,
+    *,
+    site_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Validate shape, site match, and 2h TTL of ``wp_ops_context['pending_wp_task']``."""
+    if not isinstance(task, dict):
+        return None
+    t_site = str(task.get("site_id") or "").strip()
+    if not t_site or not SITE_ID_TOKEN_RE.fullmatch(t_site):
+        return None
+    if site_id and t_site != site_id:
+        return None
+    prompt_mode = str(task.get("prompt_mode") or "").strip()[:32]
+    if prompt_mode != "chat_wp_file":
+        return None
+    updated_raw = task.get("updated_at")
+    if not isinstance(updated_raw, str) or not updated_raw.strip():
+        return None
+    try:
+        updated_at = datetime.fromisoformat(updated_raw)
+        if updated_at.tzinfo is None:
+            updated_at = updated_at.replace(tzinfo=UTC)
+        if (datetime.now(UTC) - updated_at).total_seconds() > PENDING_WP_TASK_TTL_SECONDS:
+            return None
+    except ValueError:
+        return None
+    return {
+        "site_id": t_site,
+        "prompt_mode": prompt_mode,
+        "needs_sandbox": bool(task.get("needs_sandbox")),
+        "last_tool": str(task.get("last_tool") or "").strip()[:64],
+        "updated_at": updated_raw,
+    }
 
 
 def _normalize_research_ids(*sources: Any, limit: int = MAX_REVIEW_RESEARCH_IDS) -> list[str]:
@@ -433,8 +492,10 @@ __all__ = [
     "ACTIVE_WP_REVIEW_TTL_SECONDS",
     "FILE_PLAN_ID_RE",
     "MAX_REVIEW_HASH_CACHE",
+    "PENDING_WP_TASK_TTL_SECONDS",
     "REVIEW_PLAN_ID_RE",
     "SITE_ID_TOKEN_RE",
+    "build_pending_wp_task",
     "drop_review_hash",
     "is_allowed_chat_image_path",
     "merge_active_wp_review",
@@ -443,6 +504,7 @@ __all__ = [
     "prune_review_hashes",
     "resolve_pinned_hashes",
     "valid_active_wp_review",
+    "valid_pending_wp_task",
     "validate_chat_image_paths",
     "with_review_hashes",
 ]

@@ -83,6 +83,9 @@ from ecom_ops.wp_ops.tools.guides import (
 from ecom_ops.wp_ops.tools.guides import (
     WP_TOOL_GUIDE as WP_TOOL_GUIDE,
 )
+from ecom_ops.wp_ops.tools.guides import (
+    render_wp_tool_guide as render_wp_tool_guide,
+)
 from ecom_ops.wp_ops.tools.html_parse import (
     extract_html_by_selector,
     strip_html_plain,
@@ -452,8 +455,16 @@ class WpAgentTools:
                 conversation_id=conversation_id,
             )
         allowed = set(spec.schema.get("properties", {}))
-        if set(arguments) - allowed:
-            return ToolOutput(_error("InvalidToolArguments"))
+        unexpected = sorted(set(arguments) - allowed)
+        if unexpected:
+            err = _error("InvalidToolArguments")
+            err["unexpected_arguments"] = unexpected
+            err["allowed_arguments"] = sorted(allowed)
+            err["hint"] = (
+                f"Okända argument för {name}: {', '.join(unexpected)}. "
+                f"Tillåtna argument: {', '.join(sorted(allowed)) or 'inga'}."
+            )
+            return ToolOutput(err)
         if not spec.requires_site:
             ctx = ToolContext(
                 actor=actor,
