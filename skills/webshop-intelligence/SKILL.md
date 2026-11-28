@@ -71,7 +71,7 @@ See `docs/WP_SKILL_GUARDRAILS.md` for shared loop caps, untrusted-data rules, an
 
 ## How agents use `wp_shop_intel_*` tools & tailored context (`VALID_PURPOSES`)
 
-Use `wp_shop_intel_*` read-only tools (inside bounded WP/chat tool loops) to inspect the latest dossier, query specific domain facts, review `sid-*` diffs, or inspect `sif-*` security findings without triggering redundant live crawls:
+Use `wp_shop_intel_*` read-only tools (inside bounded WP/chat tool loops via `<tool_call>` or 2–4 parallel `PARALLEL_SAFE_TOOLS` reads in `<tool_calls>[...]</tool_calls>`, alongside `wp_list_products`, `wp_fetch_page_html(selector=...)`, and `wp_build_sample_data`) to inspect the latest dossier, query specific domain facts, review `sid-*` diffs, or inspect `sif-*` security findings without triggering redundant live crawls. Pre-clarify turns enforce `read_only_only` (rejecting mutating/run calls with `ClarificationRequired` and zero `calls` debit until `<clarify>` confirmation); always follow `hint` / `recovery_tool` (e.g. `ShopIntelLiveDisabled`, `InvalidToolArguments`, or short 1–3 keyword `wp_list_products` hints):
 
 | `purpose` (`VALID_PURPOSES`) | Default budget (chars) | Primary consumer & domains prioritized |
 |------------------------------|------------------------|----------------------------------------|

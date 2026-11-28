@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import sys
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any
 
@@ -474,8 +475,16 @@ def handle_build_sample_data(tools: Any, ctx: ToolContext, arguments: dict[str, 
     products: list[dict[str, Any]] = []
     live_calls = False
     if product_ids:
-        for pid in product_ids:
-            res = tools._get_product(site_id, {"product_id": pid}, actor=ctx.actor)
+        if len(product_ids) == 1:
+            pid_results = [tools._get_product(site_id, {"product_id": product_ids[0]}, actor=ctx.actor)]
+        else:
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                futs = [
+                    executor.submit(tools._get_product, site_id, {"product_id": pid}, actor=ctx.actor)
+                    for pid in product_ids
+                ]
+                pid_results = [fut.result() for fut in futs]
+        for res in pid_results:
             if res.data.get("ok") is True and isinstance(res.data.get("product"), dict):
                 products.append(res.data["product"])
                 if res.data.get("live_calls"):
@@ -509,39 +518,66 @@ def handle_build_sample_data(tools: Any, ctx: ToolContext, arguments: dict[str, 
             return (has_img and has_price, has_img, has_price)
 
         pool.sort(key=_product_rank, reverse=True)
+        needed = raw_count - len(products)
         enriched: list[dict[str, Any]] = []
-        detail_lookups = 0
         max_lookups = max(raw_count * 3, 6)
+        pending_lookups: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        complete_count = 0
         for row in pool:
-            if (not row.get("image_url") or not row.get("price")) and detail_lookups < max_lookups:
-                lookup_arg: dict[str, Any] = {}
-                if row.get("id"):
-                    lookup_arg["product_id"] = row["id"]
-                elif row.get("path"):
-                    lookup_arg["path"] = row["path"]
-                if lookup_arg:
-                    detail_lookups += 1
-                    det = tools._get_product(site_id, lookup_arg, actor=ctx.actor)
+            if _product_rank(row)[0]:
+                enriched.append(row)
+                complete_count += 1
+                if complete_count >= needed:
+                    break
+                continue
+            lookup_arg: dict[str, Any] = {}
+            if row.get("id"):
+                lookup_arg["product_id"] = row["id"]
+            elif row.get("path"):
+                lookup_arg["path"] = row["path"]
+            if lookup_arg and len(pending_lookups) < max_lookups:
+                pending_lookups.append((row, lookup_arg))
+            else:
+                enriched.append(row)
+
+        if complete_count < needed and pending_lookups:
+            for offset in range(0, len(pending_lookups), 4):
+                chunk = pending_lookups[offset : offset + 4]
+                if len(chunk) == 1:
+                    chunk_results = [tools._get_product(site_id, chunk[0][1], actor=ctx.actor)]
+                else:
+                    with ThreadPoolExecutor(max_workers=4) as executor:
+                        futs = [
+                            executor.submit(tools._get_product, site_id, arg, actor=ctx.actor)
+                            for _orig, arg in chunk
+                        ]
+                        chunk_results = [fut.result() for fut in futs]
+                for (orig_row, _arg), det in zip(chunk, chunk_results, strict=True):
+                    row_out = orig_row
                     if det.data.get("ok") is True and isinstance(det.data.get("product"), dict):
-                        row = det.data["product"]
-            enriched.append(row)
-            if len([r for r in enriched if _product_rank(r)[0]]) >= (raw_count - len(products)):
-                break
+                        row_out = det.data["product"]
+                        if det.data.get("live_calls"):
+                            live_calls = True
+                    enriched.append(row_out)
+                    if _product_rank(row_out)[0]:
+                        complete_count += 1
+                if complete_count >= needed:
+                    break
 
         enriched.sort(key=_product_rank, reverse=True)
-        needed = raw_count - len(products)
         products.extend(enriched[:needed])
 
     guides: list[dict[str, Any]] = []
     search_terms = [guide_search] if guide_search else ["guide", "setup", "hjelp", "hjälp", "faq"]
     seen_guide_paths: set[str] = set()
-    for term in search_terms:
-        if len(guides) >= 4:
-            break
-        pages_out = tools._list_pages(site_id, {"search": term, "post_type": "page", "per_page": 6}, actor=ctx.actor)
+
+    def _collect_pages(pages_out: ToolOutput) -> None:
+        nonlocal live_calls
         if pages_out.data.get("live_calls"):
             live_calls = True
         for page_row in pages_out.data.get("pages") or []:
+            if len(guides) >= 4:
+                break
             if not isinstance(page_row, dict):
                 continue
             ppath = str(page_row.get("path") or "")
@@ -557,10 +593,40 @@ def handle_build_sample_data(tools: Any, ctx: ToolContext, arguments: dict[str, 
                     "excerpt": page_row.get("excerpt") or "",
                 }
             )
+
+    if len(search_terms) == 1:
+        _collect_pages(
+            tools._list_pages(site_id, {"search": search_terms[0], "post_type": "page", "per_page": 6}, actor=ctx.actor)
+        )
+    else:
+        for offset in range(0, len(search_terms), 4):
+            chunk_terms = search_terms[offset : offset + 4]
+            if len(chunk_terms) == 1:
+                term_results = [
+                    tools._list_pages(
+                        site_id,
+                        {"search": chunk_terms[0], "post_type": "page", "per_page": 6},
+                        actor=ctx.actor,
+                    )
+                ]
+            else:
+                with ThreadPoolExecutor(max_workers=4) as executor:
+                    futs = [
+                        executor.submit(
+                            tools._list_pages,
+                            site_id,
+                            {"search": term, "post_type": "page", "per_page": 6},
+                            actor=ctx.actor,
+                        )
+                        for term in chunk_terms
+                    ]
+                    term_results = [fut.result() for fut in futs]
+            for pages_out in term_results:
+                _collect_pages(pages_out)
+                if len(guides) >= 4:
+                    break
             if len(guides) >= 4:
                 break
-        if guide_search:
-            break
 
     detected_currency = (
         str(raw_currency or "").strip().upper()

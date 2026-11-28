@@ -396,6 +396,59 @@ def _audit_details(
     return details
 
 
+_RAW_CONTENT_ARG_KEYS = frozenset(
+    {
+        "badge_text",
+        "body_html",
+        "button_text",
+        "changes",
+        "content",
+        "css",
+        "description",
+        "diff",
+        "html",
+        "new_text",
+        "old_text",
+        "page_css",
+        "patch",
+        "query",
+        "replacement",
+        "search",
+        "short_description",
+        "summary",
+        "title",
+    }
+)
+
+
+def _strip_outer_backticks(value: str) -> str:
+    trimmed = value.strip()
+    if len(trimmed) >= 2 and trimmed.startswith("`") and trimmed.endswith("`"):
+        return trimmed.strip("`").strip()
+    return value
+
+
+def _normalize_tool_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
+    """Strip ``None`` values and accidental markdown backtick wrappers around keys/scalar args."""
+    cleaned: dict[str, Any] = {}
+    for raw_key, raw_val in arguments.items():
+        if isinstance(raw_key, str):
+            norm_key = raw_key.strip().strip("`").strip() or raw_key
+        else:
+            norm_key = raw_key
+        if raw_val is None:
+            continue
+        val: Any = raw_val
+        if isinstance(norm_key, str) and norm_key not in _RAW_CONTENT_ARG_KEYS:
+            if isinstance(val, str):
+                val = _strip_outer_backticks(val)
+            elif isinstance(val, list):
+                val = [_strip_outer_backticks(item) if isinstance(item, str) else item for item in val]
+        if norm_key not in cleaned:
+            cleaned[norm_key] = val
+    return cleaned
+
+
 class WpAgentTools:
     """Server-side WordPress tool dispatcher with strict argument checks."""
 
@@ -446,6 +499,56 @@ class WpAgentTools:
             return ToolOutput(_error("AuditUnavailable"), output.site_id)
         return output
 
+    def _invalid_tool_args(
+        self,
+        name: str,
+        schema: dict[str, Any],
+        *,
+        unexpected: list[str] | None = None,
+        missing: list[str] | None = None,
+        hint: str | None = None,
+    ) -> ToolOutput:
+        sorted_allowed = sorted(schema.get("properties", {}))
+        required_list = list(schema.get("required", []))
+        err = _error("InvalidToolArguments")
+        err["allowed_arguments"] = sorted_allowed
+        if required_list:
+            err["required_arguments"] = required_list
+        hints: list[str] = []
+        if unexpected:
+            err["unexpected_arguments"] = unexpected
+            hints.append(f"Okända argument för {name}: {', '.join(unexpected)}.")
+        if missing:
+            err["missing_arguments"] = missing
+            hints.append(f"Saknade obligatoriska argument för {name}: {', '.join(missing)}.")
+        if hint:
+            hints.append(hint)
+        if unexpected or missing:
+            hints.append(f"Tillåtna argument: {', '.join(sorted_allowed) or 'inga'}.")
+        if hints:
+            err["hint"] = " ".join(hints)
+        return ToolOutput(err)
+
+    def _validate_and_normalize_args(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        schema: dict[str, Any],
+    ) -> tuple[dict[str, Any] | None, ToolOutput | None]:
+        cleaned_args = _normalize_tool_arguments(arguments)
+        allowed_keys = set(schema.get("properties", {}))
+        unexpected = sorted(set(cleaned_args) - allowed_keys)
+        required_list = list(schema.get("required", []))
+        missing = [key for key in required_list if key not in cleaned_args]
+        if unexpected or missing:
+            return None, self._invalid_tool_args(
+                name,
+                schema,
+                unexpected=unexpected or None,
+                missing=missing or None,
+            )
+        return cleaned_args, None
+
     def _execute(
         self,
         name: str,
@@ -470,17 +573,10 @@ class WpAgentTools:
                 channel=channel,
                 conversation_id=conversation_id,
             )
-        allowed = set(spec.schema.get("properties", {}))
-        unexpected = sorted(set(arguments) - allowed)
-        if unexpected:
-            err = _error("InvalidToolArguments")
-            err["unexpected_arguments"] = unexpected
-            err["allowed_arguments"] = sorted(allowed)
-            err["hint"] = (
-                f"Okända argument för {name}: {', '.join(unexpected)}. "
-                f"Tillåtna argument: {', '.join(sorted(allowed)) or 'inga'}."
-            )
-            return ToolOutput(err)
+        cleaned_args, invalid_out = self._validate_and_normalize_args(name, arguments, spec.schema)
+        if invalid_out is not None:
+            return invalid_out
+        assert cleaned_args is not None
         if not spec.requires_site:
             ctx = ToolContext(
                 actor=actor,
@@ -488,9 +584,9 @@ class WpAgentTools:
                 channel=channel,
                 conversation_id=conversation_id,
             )
-            return spec.handler(self, ctx, arguments)
+            return spec.handler(self, ctx, cleaned_args)
 
-        site_id = arguments.get("site_id", sticky_site_id)
+        site_id = cleaned_args.get("site_id", sticky_site_id)
         if site_id is None:
             site_id = self._resolve_single_live_site(actor)
         if not isinstance(site_id, str) or not _SITE_ID.fullmatch(site_id):
@@ -510,7 +606,7 @@ class WpAgentTools:
             channel=channel,
             conversation_id=conversation_id,
         )
-        return spec.handler(self, ctx, arguments, site_result=site_result, site_record=site_record)
+        return spec.handler(self, ctx, cleaned_args, site_result=site_result, site_record=site_record)
 
     def _execute_file(
         self,
@@ -526,52 +622,18 @@ class WpAgentTools:
         if spec is None or not spec.in_file_schemas:
             return ToolOutput(_error("InvalidToolRequest"))
         schema = spec.schema
-
-        allowed_keys = set(schema.get("properties", {}))
-
-        def _invalid_args(
-            *,
-            unexpected: list[str] | None = None,
-            missing: list[str] | None = None,
-            hint: str | None = None,
-        ) -> ToolOutput:
-            err = _error("InvalidToolArguments")
-            err["allowed_arguments"] = sorted(allowed_keys)
-            if schema.get("required"):
-                err["required_arguments"] = list(schema.get("required", []))
-            hints: list[str] = []
-            if unexpected:
-                err["unexpected_arguments"] = unexpected
-                hints.append(f"Okända argument: {', '.join(unexpected)}.")
-            if missing:
-                err["missing_arguments"] = missing
-                hints.append(f"Saknade obligatoriska argument: {', '.join(missing)}.")
-            if hint:
-                hints.append(hint)
-            if hints:
-                err["hint"] = " ".join(hints)
-            return ToolOutput(err)
-
-        unexpected = sorted(set(arguments) - allowed_keys)
-        if unexpected:
-            return _invalid_args(unexpected=unexpected)
-        required_keys = set(schema.get("required", []))
-        cleaned_args = {
-            key: value
-            for key, value in arguments.items()
-            if not (value is None and key not in required_keys)
-        }
-        missing = [key for key in schema.get("required", []) if key not in cleaned_args]
-        if missing:
-            return _invalid_args(missing=missing)
+        cleaned_args, invalid_out = self._validate_and_normalize_args(name, arguments, schema)
+        if invalid_out is not None:
+            return invalid_out
+        assert cleaned_args is not None
         if "plan_id" in cleaned_args:
             plan_id = cleaned_args.get("plan_id")
             expected_plan = _FILE_PLAN if spec.plan_kind == "fe" else _REVIEW_PLAN
             if not isinstance(plan_id, str):
-                return _invalid_args(hint="plan_id måste vara en textsträng.")
+                return self._invalid_tool_args(name, schema, hint="plan_id måste vara en textsträng.")
             cleaned_pid = plan_id.strip().strip("`")
             if not expected_plan.fullmatch(cleaned_pid):
-                return _invalid_args(hint="Ogiltigt plan_id-format.")
+                return self._invalid_tool_args(name, schema, hint="Ogiltigt plan_id-format.")
             cleaned_args["plan_id"] = cleaned_pid
 
         if not spec.requires_site:

@@ -1229,6 +1229,7 @@ def run_bounded_file_tool_loop(
     on_progress: ProgressCallback | None = None,
     before_tool: Callable[[], list[str]] | None = None,
     allow_wp_first: bool = False,
+    read_only_only: bool = False,
 ) -> ToolLoopResult:
     """Run file, workspace, and WP read tools (with parallel batching) in one bounded turn."""
     content = initial_content or ""
@@ -1266,6 +1267,7 @@ def run_bounded_file_tool_loop(
     same_tool_streak = 0
     last_strategy_hint = ""
     step_retries: dict[int, int] = {}
+    clarify_rejections = 0
     loop_wall_start = time.perf_counter()
 
     def _has_plan_or_preview() -> bool:
@@ -1377,6 +1379,90 @@ def run_bounded_file_tool_loop(
                     True,
                     "Filverktyget behöver ett nytt meddelande. Inget mer kördes i den här vändan.",
                 )
+
+            if read_only_only and name not in PARALLEL_SAFE_TOOLS:
+                clarify_rejections += 1
+                builder.budget.total_attempts += 1
+                step_num = min(builder.budget.calls + 1, policy.max_calls)
+                step_id = f"wp-file-step-{step_num}"
+                tool_label = WP_TOOL_LABELS.get(name, name)
+                safe_site = builder.safe_site_id
+                start_detail = safe_tool_detail(name, arguments, safe_site)
+                _report_status(on_tool_status, name, "started")
+                emit_progress(
+                    on_progress,
+                    _build_progress_event(
+                        ProgressEvent,
+                        step_id=step_id,
+                        tool=name,
+                        label=tool_label,
+                        phase="started",
+                        step_index=step_num,
+                        step_total=policy.max_calls,
+                        detail=start_detail,
+                    ),
+                )
+                err = error_payload("ClarificationRequired")
+                err["blocked_tool"] = name
+                err["hint"] = (
+                    f"Verktyget {name} är skrivande/muterande och är blockerat före <clarify>-bekräftelse. "
+                    "Endast skrivskyddad inspektion (PARALLEL_SAFE_TOOLS) är tillåten före <clarify>; "
+                    "stanna eller be användaren bekräfta via <clarify>."
+                )
+                output = ToolOutput(err, site_id=safe_site)
+                output, encoded = builder.budget.enforce_result_size(
+                    output,
+                    fallback_site_id=safe_site,
+                    tool_name=name,
+                )
+                _record_post_tool(name, arguments, output)
+                _report_status(on_tool_status, name, "failed")
+                emit_progress(
+                    on_progress,
+                    _build_progress_event(
+                        ProgressEvent,
+                        step_id=step_id,
+                        tool=name,
+                        label=tool_label,
+                        phase="failed",
+                        step_index=step_num,
+                        step_total=policy.max_calls,
+                        elapsed_ms=0,
+                        provenance=provenance_for(name, output.data),
+                        detail=safe_tool_detail(name, arguments, safe_site),
+                        outcome=safe_tool_outcome(name, output.data),
+                        error_class="ClarificationRequired",
+                    ),
+                )
+                _append_file_tool_message(messages, next_content=next_content, name=name, encoded=encoded)
+                if clarify_rejections >= 4:
+                    return builder.build(
+                        True,
+                        format_file_results_sv(
+                            builder.results,
+                            "Bekräftelse via <clarify> krävs innan skrivande verktyg kan användas.",
+                        ),
+                        append_review_notice=True,
+                    )
+                try:
+                    next_content, cost = phase_completer.select(
+                        last_tool_name,
+                        reads=builder.budget.reads,
+                        calls=builder.budget.calls,
+                    )(messages)
+                    builder.budget.add_cost(cost)
+                except Exception as exc:
+                    return builder.build(
+                        True,
+                        format_file_results_sv(
+                            builder.results,
+                            "Modellen kunde inte sammanfatta resultatet. Ingen fil ändrades.",
+                        ),
+                        model_error=True,
+                        exc=exc,
+                        append_review_notice=True,
+                    )
+                continue
 
             using_preview_bonus = False
             if builder.budget.calls >= policy.max_calls:
@@ -1827,9 +1913,13 @@ def run_bounded_file_tool_loop(
                 nudge_count += 1
                 nudge_len_before = len(messages)
                 messages.append({"role": "assistant", "content": (next_content or "")[:16000]})
+                nudge_examples = (
+                    "wp_get_product, wp_inspect_element eller <clarify>"
+                    if read_only_only
+                    else "wp_get_product, wp_inspect_element, wp_open_review_workspace eller wp_preview_page"
+                )
                 nudge_prompt = (
-                    "Fortsätt direkt med nästa konkreta <tool_call> "
-                    "(t.ex. wp_get_product, wp_inspect_element, wp_open_review_workspace eller wp_preview_page) "
+                    f"Fortsätt direkt med nästa konkreta <tool_call> (t.ex. {nudge_examples}) "
                     "— eller ange exakt teknisk spärr om uppgiften inte kan utföras."
                 )
                 if last_strategy_hint:

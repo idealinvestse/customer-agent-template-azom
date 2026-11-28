@@ -544,6 +544,15 @@ def _get_product_outcome(data: dict[str, Any], _reads: int | None) -> str:
     return "produktdetaljer hämtade"
 
 
+def _long_search_empty_hint(search: str, all_tokens: list[str]) -> str | None:
+    if search and (len(all_tokens) >= 3 or len(search) > 30):
+        return (
+            "Inga produkter matchade den långa sökningen. "
+            "Prova kortare 1–3 nyckelord i search eller filtrera per category."
+        )
+    return None
+
+
 @register_tool(
     name="wp_list_products",
     group="file",
@@ -573,8 +582,17 @@ def handle_list_products(tools: Any, ctx: ToolContext, arguments: dict[str, Any]
     assert site_obj is not None
 
     raw_search = arguments.get("search", "")
-    if raw_search is not None and (not isinstance(raw_search, str) or len(raw_search) > 80):
-        return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+    if raw_search is not None and not isinstance(raw_search, str):
+        err = error_payload("InvalidToolArguments")
+        err["hint"] = "search måste vara en kort textsträng (1–3 nyckelord, max 80 tecken) eller category-filtrering."
+        return ToolOutput(err, site_id)
+    if isinstance(raw_search, str) and len(raw_search) > 80:
+        err = error_payload("InvalidToolArguments")
+        err["hint"] = (
+            "search är längre än 80 tecken. Använd en kortare sökning med 1–3 nyckelord "
+            "(t.ex. 'toyota corolla') eller filtrera per category."
+        )
+        return ToolOutput(err, site_id)
     search = (raw_search or "").strip()
 
     raw_limit = arguments.get("limit", 15)
@@ -605,6 +623,10 @@ def handle_list_products(tools: Any, ctx: ToolContext, arguments: dict[str, Any]
         }
         if used_fallback and fallback_query:
             payload["search_fallback_query"] = fallback_query
+        if not items:
+            empty_hint = _long_search_empty_hint(search, all_tokens)
+            if empty_hint:
+                payload["hint"] = empty_hint
         return ToolOutput(payload, site_id=site_id)
 
     woo = tools._try_woo_client_read(site_obj)
@@ -697,18 +719,20 @@ def handle_list_products(tools: Any, ctx: ToolContext, arguments: dict[str, Any]
         if collected:
             break
     items = list(collected.values())[:limit]
-    return ToolOutput(
-        {
-            "ok": True,
-            "status": "listed",
-            "site_id": site_id,
-            "source": "live_html" if items else "unavailable",
-            "count": len(items),
-            "products": items,
-            "live_calls": True,
-        },
-        site_id=site_id,
-    )
+    fallback_payload: dict[str, Any] = {
+        "ok": True,
+        "status": "listed",
+        "site_id": site_id,
+        "source": "live_html" if items else "unavailable",
+        "count": len(items),
+        "products": items,
+        "live_calls": True,
+    }
+    if not items:
+        empty_hint = _long_search_empty_hint(search, all_tokens)
+        if empty_hint:
+            fallback_payload["hint"] = empty_hint
+    return ToolOutput(fallback_payload, site_id=site_id)
 
 
 def _lookup_live_product_rest(

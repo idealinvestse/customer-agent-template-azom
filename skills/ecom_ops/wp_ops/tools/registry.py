@@ -8,8 +8,9 @@ and chat capabilities is impossible.
 
 from __future__ import annotations
 
+import copy
 import importlib
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -347,6 +348,37 @@ TOOL_CAPABILITIES: dict[str, tuple[str, ...]] = {
     )
 }
 
+def export_openai_tools(
+    names: Sequence[str] | None = None,
+    *,
+    read_only_only: bool = False,
+) -> list[dict[str, Any]]:
+    """Export ``TOOL_REGISTRY`` entries as OpenAI Responses/Chat-compatible function schemas."""
+    if names is None:
+        specs = list(TOOL_REGISTRY.values())
+    else:
+        specs = []
+        seen: set[str] = set()
+        for raw_name in names:
+            if raw_name in seen:
+                continue
+            spec = TOOL_REGISTRY.get(raw_name)
+            if spec is not None:
+                seen.add(raw_name)
+                specs.append(spec)
+    if read_only_only:
+        specs = [spec for spec in specs if spec.parallel_safe]
+    return [
+        {
+            "type": "function",
+            "name": spec.name,
+            "description": spec.label,
+            "parameters": copy.deepcopy(spec.schema),
+        }
+        for spec in specs
+    ]
+
+
 __all__ = [
     "ALL_FILE_TOOLS",
     "DEEP_PHASE_TOOLS",
@@ -372,6 +404,7 @@ __all__ = [
     "WP_TOOL_SHORT_LABELS",
     "count_outcome",
     "default_outcome",
+    "export_openai_tools",
     "plan_id_outcome",
     "read_budget_outcome",
     "register_tool",
