@@ -27,7 +27,6 @@ from ecom_ops.bot.change_clarifier import (
     build_clarification_prompt_hint,
     build_fallback_clarification,
     detect_change_ambiguity,
-    extract_bare_tool_calls,
     has_clarify_tag,
     has_tool_call_artifact,
     known_tool_names,
@@ -96,7 +95,7 @@ from ecom_ops.wp_ops.agent_tools import (
     run_bounded_file_tool_loop,
     run_bounded_wp_tool_loop,
 )
-from ecom_ops.wp_ops.tools.validation import parse_tool_call
+from ecom_ops.wp_ops.tools.validation import parse_tool_call, parse_tool_calls
 
 # Compatibility re-exports backed by wp_session & wp_turn (canonical registry).
 _ACTIVE_WP_REVIEW_TTL_SECONDS = wp_session.ACTIVE_WP_REVIEW_TTL_SECONDS
@@ -592,27 +591,21 @@ def _strip_control_tags(text: str) -> str:
 
 def _parse_model_tool_call(content: str) -> tuple[str, dict[str, Any]] | None:
     """Parse a tagged, fenced, or bare registered tool call from model output."""
-    raw = content or ""
-    if _accepts_kwarg(parse_tool_call, "allow_bare"):
-        parsed = parse_tool_call(raw, allow_bare=True)  # type: ignore[call-arg]
-        if parsed is not None:
-            return parsed
-    else:
-        parsed = parse_tool_call(raw)
-        if parsed is not None:
-            return parsed
-    bare = extract_bare_tool_calls(raw)
-    return bare[0] if bare else None
+    return parse_tool_call(
+        content or "",
+        allowed_names=known_tool_names(),
+        allow_bare=True,
+    )
 
 
 def _parse_all_model_tool_calls(content: str) -> list[tuple[str, dict[str, Any]]]:
-    """Extract all tagged, fenced, and bare registered tool calls in order."""
-    raw = content or ""
-    calls = extract_bare_tool_calls(raw)
-    if calls:
-        return calls
-    single = _parse_model_tool_call(raw)
-    return [single] if single is not None else []
+    """Extract up to 8 tagged, fenced, or bare registered tool calls in order."""
+    return parse_tool_calls(
+        content or "",
+        allowed_names=known_tool_names(),
+        allow_bare=True,
+        max_calls=8,
+    )
 
 
 def _inspect_research_tool_outcome(name: str, text: str) -> tuple[bool, str, str | None]:

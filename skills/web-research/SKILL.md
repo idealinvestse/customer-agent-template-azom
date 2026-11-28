@@ -2,7 +2,7 @@
 name: web-research
 description: >
   Universal autonomous web search and asynchronous Deep Research for AzomOps-Agent.
-  Defines the 5 universal research tools, 12 goal- and ambition-adaptive profiles
+  Defines the 5 universal research tools, 13 goal- and ambition-adaptive profiles
   (failover, ensemble, staged), 4-mode autonomy rubric, source evaluation & [S#]
   citation verification, outbound PII/taint firewall, DNS-pinned HTTPS SSRF guard,
   multi-provider router, and strict HITL/RBAC boundaries.
@@ -27,7 +27,7 @@ Registered in `skills/ecom_ops/research/tools.py` and `skills/ecom_ops/wp_ops/to
 | `web_research_status` | `WEB_SEARCH` | Inspect progress, current round, query/fetch counters, and `evidence_status` for a `res-<12hex>` job. |
 | `web_research_get` | `WEB_SEARCH` | Read scrubbed, nonce-framed sections (`summary`, `findings`, `recommendations`, `gaps`, `conflicts`, `citations`, `markdown`, `all`) of a completed or partial brief. Capped at **8 KiB** (`8192` B). |
 
-## Twelve goal- & ambition-adaptive profiles (`config/research.yaml`, [`research-profiles`](../research-profiles/SKILL.md))
+## Thirteen goal- & ambition-adaptive profiles (`config/research.yaml`, [`research-profiles`](../research-profiles/SKILL.md))
 
 Each profile combines search engines (`failover`, `ensemble` via `SearchRouter.search_multi()`, or `staged` per-round `round_providers`) and extraction tools (`snippet_only`, `direct`, `parallel_extract_first`, or `hybrid`). Use `recommend_profile(goal, ambition=...)` or `python -m ecom_ops --mock research profiles` to pick the best starting point.
 
@@ -40,6 +40,7 @@ Each profile combines search engines (`failover`, `ensemble` via `SearchRouter.s
 | `marketing_intel` | `standard` · `ensemble` · `direct` | Google Ads/GA4/Consent Mode v2, seasonality, waste terms | `SE`, `NO`, `DK`, `en` | 365 d | `triangulated_market` |
 | `product_spec_deep` | `standard` · `ensemble` · `parallel_extract_first` | CarPlay/Android Auto/CAN-bus specs & OEM fitment | `en`, `SE` | 730 d | `authoritative_primary` |
 | `seo_content_radar` | `standard` · `ensemble` · `direct` | Nordic search intent, FAQ clusters, schema & copy gaps | `SE`, `NO`, `DK` | 365 d | `triangulated_market` |
+| `seo_vendor_vetting` | `standard` · `staged` · `direct` | Nordic SEO link-vendor vetting & anti-PBN screening | `SE`, `NO`, `DK` | 365 d | `triangulated_market` |
 | `competitor_market` | `deep` · `staged` · `hybrid` | Nordic e-commerce positioning, pricing, USP, warranty norms | `SE`, `NO`, `DK` | 365 d | `triangulated_market` |
 | `regulatory_compliance` | `deep` · `staged` · `direct` | Nordic/EU consumer law, GDPR, IMY, Lovdata & CE/RoHS | `SE`, `NO`, `DK` | 180 d | `strict_factual` |
 | `conversion_teardown` | `deep` · `staged` · `parallel_extract_first` | Deep CRO audit combining Exa UX studies & store extract | `en`, `SE`, `NO`, `DK` | 540 d | `inspiration_and_heuristics` |

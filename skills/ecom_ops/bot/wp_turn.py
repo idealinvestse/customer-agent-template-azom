@@ -19,10 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from ecom_ops.bot.change_clarifier import (
-    CLARIFY_PROTOCOL_GUIDE,
-    extract_bare_tool_calls,
-)
+from ecom_ops.bot.change_clarifier import CLARIFY_PROTOCOL_GUIDE
 from ecom_ops.bot.dialog_actions import parse_order_status_intent
 from ecom_ops.bot.progress_events import (
     ProgressCallback,
@@ -72,7 +69,7 @@ from ecom_ops.wp_ops.tools.registry import (
     WP_TOOL_SHORT_LABELS,
 )
 from ecom_ops.wp_ops.tools.types import FILE_PLAN_RE, RESEARCH_ID_RE, REVIEW_PLAN_RE
-from ecom_ops.wp_ops.tools.validation import parse_tool_call
+from ecom_ops.wp_ops.tools.validation import parse_tool_call, parse_tool_calls
 
 VISION_SYSTEM_GUIDE = (
     "Bifogad skärmdump (vision-läge): "
@@ -338,18 +335,12 @@ def format_active_wp_review_block(review: dict[str, Any] | None) -> str:
 
 
 def _parse_wp_tool_call(content: str) -> tuple[str, dict[str, Any]] | None:
-    """Parse ``<tool_call>`` or bare/fenced registered WP tool calls."""
-    raw = content or ""
-    if accepts_kwarg(parse_tool_call, "allow_bare"):
-        parsed = parse_tool_call(raw, allow_bare=True)  # type: ignore[call-arg]
-        if parsed is not None:
-            return parsed
-    else:
-        parsed = parse_tool_call(raw)
-        if parsed is not None:
-            return parsed
-    bare = extract_bare_tool_calls(raw, allowed_names=frozenset(TOOL_REGISTRY.keys()))
-    return bare[0] if bare else None
+    """Parse ``<tool_call>``, ``<tool_calls>``, or bare/fenced registered WP tool calls."""
+    return parse_tool_call(
+        content or "",
+        allowed_names=frozenset(TOOL_REGISTRY.keys()),
+        allow_bare=True,
+    )
 
 
 def _tool_name_from_any(content: str) -> str:
@@ -365,7 +356,11 @@ def _normalize_wp_loop_content(content: str) -> str:
     raw = content or ""
     if parse_tool_call(raw) is not None:
         return raw
-    bare = extract_bare_tool_calls(raw, allowed_names=frozenset(TOOL_REGISTRY.keys()))
+    bare = parse_tool_calls(
+        raw,
+        allowed_names=frozenset(TOOL_REGISTRY.keys()),
+        allow_bare=True,
+    )
     if not bare:
         return raw
     return "\n".join(

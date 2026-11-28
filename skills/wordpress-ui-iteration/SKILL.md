@@ -19,16 +19,18 @@ version: "3.0.0"
 ## 1. Visual intake and DOM/CSS grounding
 
 1. **Extract clues from annotated screenshots:** Read visible product titles, SKU, button labels, URLs, circled regions, and arrows from the attached image and resolve the registered `site_id` (`/wp use <site-id>` or `wp_list_sites`).
-2. **Ground in real rendered DOM and computed styles before patching:**
+2. **Ground in real rendered DOM and computed styles before patching (use parallel read batching):**
+   - Batch 2–4 independent `parallel_safe` read calls in one turn with `<tool_calls>[...]</tool_calls>` (for example `wp_list_products` + `wp_theme_overview` + `wp_inspect_element` + `wp_fetch_page_html`) to cut roundtrip latency.
    - Call `wp_inspect_element(site_id=..., path=..., selector=..., text=..., plan_id=...)` to capture bounded `outer_html` (≤ 3 KB), `bounding_box`, `computed_styles` (`display`, `padding`, `margin`, `width`, `height`, `backgroundImage`, `backgroundPosition`, `backgroundSize`, `backgroundRepeat`, `fontSize`, `color`, `border`, `borderRadius`), `pseudo_before` / `pseudo_after`, bounded `matched_rules`, and `health_checks` (`background_icon_overlap_risk`, `broken_images`, `horizontal_overflow`, `small_tap_target`, `warnings`).
-   - Call `wp_fetch_page_html(site_id=..., path=..., selector=..., include_styles=...)` when you need targeted rendered HTML/styles from a **public** page.
+   - Call `wp_fetch_page_html(site_id=..., path=..., selector=..., include_styles=...)` when you need targeted rendered HTML/styles from a **public** page (if an exact CSS selector returns no match, use the returned `suggested_selectors` landmark candidates or `wp_inspect_element`).
 3. **Public-page URL boundary:** `wp_fetch_page_html` and live-overlay `wp_preview_page` only fetch **public** existing site paths (checkout, cart, and account paths such as `/cart`, `/checkout`, `/my-account`, `/handlekurv`, `/kasse`, `/min-konto` are blocked). **Never** pass a local dashboard review URL (`/wp/<site_id>/reviews/wr-.../preview`) to `wp_fetch_page_html` — use `wp_inspect_element(plan_id=...)` or `wp_workspace_read_file(plan_id=...)` to inspect a sandbox preview or workspace file. For net-new pages (`work/page_draft.json`), `wp_preview_page` and `wp_inspect_element` automatically run in standalone live-shell mode (`preview_kind="standalone_page"`).
 
 ## 2. Iterative continuation and multi-variant proposals
 
 1. **Continue on top of active `wr-*` work:** When an active `wr-*` workspace already exists in the conversation, inspect it first (`wp_workspace_status`, `wp_workspace_diff`, `wp_workspace_read_file(plan_id=...)`) instead of opening a fresh workspace from an empty skeleton.
-2. **Fork and group variants without clobbering siblings:**
-   - Use `wp_workspace_fork(plan_id=..., summary=..., variant_group=...)` (or `wp_open_review_workspace(..., base_plan_id=..., variant_group=...)`) to branch follow-up refinements on top of existing edits. `wp_workspace_fork` automatically inherits linked `research_ids` and sibling `research/` snapshots.
+2. **Fork and group variants without clobbering siblings (isolate fresh tasks):**
+   - For a **brand-new task**, call `wp_open_review_workspace` **without** `base_plan_id` so it starts from a clean theme/plugin snapshot (`copy_page_draft=False` is also the default on `wp_open_review_workspace` so prior `page_draft.json` / `preview_path` state is not inherited unexpectedly).
+   - Use `wp_workspace_fork(plan_id=..., summary=..., variant_group=...)` (which preserves `page_draft.json` and `research_ids`, or pass `base_plan_id` / `copy_page_draft=True` explicitly) only to branch follow-up refinements or comparable variants of the **same** change.
    - Pass a shared non-empty `variant_group` when producing 2–3 comparable sandbox proposals so `ReviewPlans.open()` does **not** auto-supersede sibling proposals.
 3. **Autonomous UX & docs inspiration (`skills/web-research/SKILL.md`):**
    - Ground in local DOM/theme data first; choose the lightest web tool needed: `web_search` (`profile="design_inspiration"` for thank-you/landing UX patterns or `profile="technical_docs"` for Woo/CSS specs) for quick references, `web_fetch_extract` (with `focus_question`) for deep inspection of one specific public HTTPS URL, or non-blocking `web_research_start` (`res-*`, never polled inline in a loop) for multi-source CRO/UX synthesis, or read/link a prior `res-*` brief with `web_research_get` + `wp_workspace_attach_research` (stored outside `work/` so `work_sha256` and staging HITL stay unchanged).
