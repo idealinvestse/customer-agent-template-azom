@@ -474,6 +474,7 @@ class CaseService:
         limit_per_mailbox: int = 20,
         actor: Actor | str | None = None,
         use_mock: bool | None = None,
+        skip_if_unconfigured: bool = False,
     ) -> IngestResult:
         from ecom_ops.cases.ingest import run_poll
 
@@ -482,6 +483,7 @@ class CaseService:
             limit_per_mailbox=limit_per_mailbox,
             actor=actor,
             use_mock=use_mock,
+            skip_if_unconfigured=skip_if_unconfigured,
         )
 
     def _maybe_escalate(self, case: Case, support: Any) -> Case:

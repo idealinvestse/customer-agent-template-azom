@@ -116,8 +116,12 @@ def readiness_from_last_poll() -> dict[str, Any]:
         detail = f"partial poll failure ({errors} mailbox error(s))"
     elif (not last_ok) and errors > 0:
         detail = f"last poll failed ({errors} error(s))"
+    elif (not last_ok) and errors == 0 and marker.get("detail"):
+        detail = str(marker.get("detail"))
     elif stale:
         detail = "poll stale or missing"
+    elif not last_ok:
+        detail = "last poll failed"
     return {
         "ok": ready,
         "stale": stale,

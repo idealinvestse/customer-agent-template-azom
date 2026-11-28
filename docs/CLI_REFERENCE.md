@@ -13,7 +13,7 @@
 | `python -m ecom_ops …` | Main CLI (`skills/ecom_ops/cli.py`) |
 | `python -m ecom_ops.bot` | Telegram long-poll bot (separate process) |
 | `./bin/ecom-automation.sh …` | Thin wrapper around CLI for automation |
-| `./bin/cases-poll.sh` | One-shot cases poll |
+| `./bin/cases-poll.sh` | One-shot cases poll (passes `--skip-if-unconfigured` when `AZOM_USE_MOCK != 1` and `AZOM_CASES_POLL_STRICT != 1`) |
 | `./bin/dedicated-bot.sh` | Bot launcher |
 | `./bin/start-dashboard.sh` | Flask dashboard (not this CLI) |
 
@@ -169,8 +169,11 @@ Thread-preserving reply behavior matters for real mail; see [`MAIL_PROVIDERS.md`
 ### `cases`
 
 ```bash
-python -m ecom_ops --mock cases poll [--limit 20]
+python -m ecom_ops --mock cases poll [--limit 20] [--skip-if-unconfigured]
 # ingest mailboxes → create/update cases; partial errors escalate
+# --skip-if-unconfigured (live mode only): if enabled mailboxes have no configured credentials,
+# skips without escalating and writes last_case_poll.json (ok=false, detail="mail_unconfigured") so /ready stays 503
+# ./bin/cases-poll.sh adds --skip-if-unconfigured automatically when AZOM_USE_MOCK!=1 unless AZOM_CASES_POLL_STRICT=1
 
 python -m ecom_ops --mock --null-send cases poll
 # same poll + FU9 shadow observations; customer mail refused while null-send on

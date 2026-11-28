@@ -568,6 +568,13 @@ class ResearchStore:
                 conn.execute(
                     "ALTER TABLE research_jobs ADD COLUMN estimated_search_usd REAL NOT NULL DEFAULT 0.0"
                 )
+            # Clean up any legacy orphaned child rows left by pre-FK or external writes.
+            conn.execute(
+                "DELETE FROM research_events WHERE job_id NOT IN (SELECT id FROM research_jobs)"
+            )
+            conn.execute(
+                "DELETE FROM research_steers WHERE job_id NOT IN (SELECT id FROM research_jobs)"
+            )
         _chmod_sqlite_files(self.path)
 
     @staticmethod
@@ -621,7 +628,9 @@ class ResearchStore:
         round_num: int = 0,
         provenance: str = "live",
         created_at: float | None = None,
-    ) -> int:
+    ) -> int | None:
+        if not conn.execute("SELECT 1 FROM research_jobs WHERE id=?", (job_id,)).fetchone():
+            return None
         ts = float(created_at) if created_at is not None else _now()
         seq = int(
             conn.execute(
@@ -630,21 +639,24 @@ class ResearchStore:
             ).fetchone()[0]
         )
         clean_msg = sanitize_untrusted_text(message, max_chars=240)
-        conn.execute(
-            """
-            INSERT INTO research_events(job_id, seq, phase, round_num, message, provenance, created_at)
-            VALUES(?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                job_id,
-                seq,
-                str(phase or "info")[:40],
-                max(0, int(round_num)),
-                clean_msg,
-                str(provenance or "live")[:24],
-                ts,
-            ),
-        )
+        try:
+            conn.execute(
+                """
+                INSERT INTO research_events(job_id, seq, phase, round_num, message, provenance, created_at)
+                VALUES(?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    seq,
+                    str(phase or "info")[:40],
+                    max(0, int(round_num)),
+                    clean_msg,
+                    str(provenance or "live")[:24],
+                    ts,
+                ),
+            )
+        except sqlite3.IntegrityError:
+            return None
         return seq
 
     def enqueue_job(
@@ -1180,8 +1192,8 @@ class ResearchStore:
         message: str,
         round_num: int = 0,
         provenance: str = "live",
-    ) -> int:
-        """Append a sequential event to ``research_events`` and return its ``seq``."""
+    ) -> int | None:
+        """Append a sequential event to ``research_events`` and return its ``seq`` (or ``None`` if parent job missing)."""
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             seq = self._insert_event(

@@ -7,7 +7,11 @@ from email.utils import parseaddr
 from typing import Any
 
 from ecom_ops.actions.support import extract_order_id
-from ecom_ops.cases.mailboxes import MailboxConfig, enabled_mailboxes
+from ecom_ops.cases.mailboxes import (
+    MailboxConfig,
+    enabled_mailboxes,
+    mailbox_credentials_configured,
+)
 from ecom_ops.cases.results import IngestResult
 from ecom_ops.cases.store import Case
 from ecom_ops.integrations.mail import MailClient, MailMessage, client_from_env
@@ -15,6 +19,7 @@ from ecom_ops.json_logging import configure_json_logging
 from ecom_ops.order_context import resolve_order_context, woo_domain_from_market
 from ecom_ops.profile import load_profile
 from ecom_ops.rbac import AccessDenied, Actor, Permission, require_permission, resolve_actor
+from ecom_ops.runtime_env import env_flag
 from ecom_ops.security import validate_site
 
 _log = logging.getLogger("ecom_ops.cases")
@@ -26,6 +31,7 @@ def run_poll(
     limit_per_mailbox: int = 20,
     actor: Any = None,
     use_mock: bool | None = None,
+    skip_if_unconfigured: bool = False,
 ) -> IngestResult:
     """Poll enabled mailboxes and ingest inbound mail. Never sends."""
     configure_json_logging()
@@ -71,6 +77,33 @@ def run_poll(
             errors=1,
             escalated=True,
             ticket_id=ticket.id,
+        )
+
+    effective_mock = (
+        env_flag("AZOM_USE_MOCK", default=False)
+        if use_mock is None
+        else bool(use_mock)
+    )
+    if (
+        skip_if_unconfigured
+        and not effective_mock
+        and mailboxes
+        and not any(mailbox_credentials_configured(mb) for mb in mailboxes)
+    ):
+        try:
+            from ecom_ops.ops_status import write_last_case_poll
+
+            write_last_case_poll(
+                ok=False,
+                errors=0,
+                created=0,
+                extra={"detail": "mail_unconfigured", "skipped_unconfigured": True},
+            )
+        except Exception:
+            pass
+        return IngestResult(
+            ok=True,
+            message="Skipped case poll: mail credentials not configured yet",
         )
 
     try:
