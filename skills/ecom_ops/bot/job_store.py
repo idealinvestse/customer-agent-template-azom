@@ -274,6 +274,32 @@ class TelegramJobStore:
         finally:
             conn.close()
 
+    def _read_only_query(
+        self, sql: str, params: tuple[Any, ...] = ()
+    ) -> list[sqlite3.Row]:
+        """Run a read-only SELECT via ``mode=ro`` URI to avoid idle WAL/SHM writes."""
+        if self.path.is_file():
+            ro_uri = f"{self.path.resolve().as_uri()}?mode=ro"
+            try:
+                ro_conn = sqlite3.connect(
+                    ro_uri,
+                    uri=True,
+                    timeout=5.0,
+                    isolation_level=None,
+                )
+            except sqlite3.Error:
+                ro_conn = None
+            if ro_conn is not None:
+                try:
+                    ro_conn.row_factory = sqlite3.Row
+                    return ro_conn.execute(sql, params).fetchall()
+                except sqlite3.Error:
+                    pass
+                finally:
+                    ro_conn.close()
+        with self._connection() as conn:
+            return conn.execute(sql, params).fetchall()
+
     def _chmod_db_files(self) -> None:
         for candidate in (self.path, Path(f"{self.path}-wal"), Path(f"{self.path}-shm")):
             try:
@@ -1267,11 +1293,10 @@ class TelegramJobStore:
         return [dict(row) for row in rows]
 
     def pending_reconciliation(self) -> list[dict[str, Any]]:
-        with self._connection() as conn:
-            rows = conn.execute(
-                "SELECT job_id,chat_id FROM bot_jobs WHERE state='needs_reconciliation' "
-                "AND reconciliation_notified_at IS NULL ORDER BY updated_at LIMIT 100"
-            ).fetchall()
+        rows = self._read_only_query(
+            "SELECT job_id,chat_id FROM bot_jobs WHERE state='needs_reconciliation' "
+            "AND reconciliation_notified_at IS NULL ORDER BY updated_at LIMIT 100"
+        )
         return [dict(row) for row in rows]
 
     def mark_reconciliation_notified(self, job_id: str) -> None:
@@ -2027,24 +2052,22 @@ class TelegramJobStore:
 
     def undelivered_results(self, *, limit: int = 50) -> list[dict[str, Any]]:
         now = _now()
-        with self._connection() as conn:
-            rows = conn.execute(
-                "SELECT * FROM bot_jobs WHERE state IN "
-                "('completed','failed','cancelled','needs_reconciliation') "
-                "AND result_json IS NOT NULL AND delivery_state='pending' "
-                "AND next_delivery_at<=? "
-                "ORDER BY completed_at LIMIT ?",
-                (now, max(1, min(int(limit), 100))),
-            ).fetchall()
+        rows = self._read_only_query(
+            "SELECT * FROM bot_jobs WHERE state IN "
+            "('completed','failed','cancelled','needs_reconciliation') "
+            "AND result_json IS NOT NULL AND delivery_state='pending' "
+            "AND next_delivery_at<=? "
+            "ORDER BY completed_at LIMIT ?",
+            (now, max(1, min(int(limit), 100))),
+        )
         return [job for row in rows if (job := self._job(row)) is not None]
 
     def pending_controls(self, *, limit: int = 50) -> list[dict[str, Any]]:
-        with self._connection() as conn:
-            rows = conn.execute(
-                "SELECT update_id,payload_json FROM telegram_inbox "
-                "WHERE state='control' ORDER BY update_id LIMIT ?",
-                (max(1, min(int(limit), 100)),),
-            ).fetchall()
+        rows = self._read_only_query(
+            "SELECT update_id,payload_json FROM telegram_inbox "
+            "WHERE state='control' ORDER BY update_id LIMIT ?",
+            (max(1, min(int(limit), 100)),),
+        )
         return [
             item
             for row in rows

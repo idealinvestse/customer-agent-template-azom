@@ -77,6 +77,7 @@ from ecom_ops.bot.wp_turn import (
 )
 from ecom_ops.llm import DEFAULT_MODEL, chat_completion, get_last_result, openrouter_cap_usd
 from ecom_ops.model_router import get_model_router
+from ecom_ops.model_router.base import native_tools_enabled
 from ecom_ops.model_router.errors import ModelRouteError, ModelUnavailableError
 from ecom_ops.order_context import format_order_context_block
 from ecom_ops.rbac import resolve_actor
@@ -2337,7 +2338,7 @@ def _run_fast_read_loop(
     on_stream_clear: Callable[[], None] | None = None,
     on_checkpoint: Callable[[], list[str]] | None = None,
 ) -> tuple[str, float, int | None]:
-    """Ask the fast model for one read at a time, then run that read."""
+    """Ask the fast model for one or more parallel reads, then run them."""
     calls = 0
     cost = 0.0
     content = ""
@@ -2345,6 +2346,7 @@ def _run_fast_read_loop(
     cursor = offset
     clear_stream = on_stream_clear or on_text_reset
     steer_seq = 0
+    batch_seq = 0
 
     def _poll_checkpoint() -> None:
         nonlocal steer_seq
@@ -2430,8 +2432,8 @@ def _run_fast_read_loop(
             raise
         round_elapsed_ms = int(round((time.monotonic() - round_t0) * 1000))
         cost += added
-        parsed = _parse_model_tool_call(content or "")
-        if not parsed:
+        parsed_calls = _parse_all_model_tool_calls(content or "")
+        if not parsed_calls:
             emit_progress(
                 on_progress,
                 ProgressEvent(
@@ -2457,7 +2459,183 @@ def _run_fast_read_loop(
             if not (content or "").strip() and tool_bits:
                 return _format_tools_human(tool_bits), cost, shown
             return content, cost, shown
-        raw_name, args = parsed
+
+        if (
+            len(parsed_calls) > 1
+            and all(str(n or "").strip() in _READ_LOOP_TOOLS for n, _a in parsed_calls)
+        ):
+            if calls >= _READ_LOOP_MAX_CALLS:
+                emit_progress(
+                    on_progress,
+                    ProgressEvent(
+                        step_id="read-loop-max-calls",
+                        tool="read_loop",
+                        label="Verktygsrunda",
+                        phase="info",
+                        outcome="stannade efter 5 läsningar",
+                        legacy_text=(
+                            "Verktygsrundan stannade efter 5 läsningar. "
+                            "Hämtade resultat behålls."
+                        ),
+                    ),
+                )
+                text = (
+                    _format_tools_human(tool_bits)
+                    if tool_bits
+                    else (
+                        _strip_control_tags(content or "").strip()
+                        or "Det anropet kördes inte. Säg vad du vill se. Ändringar väntar på bekräftelse."
+                    )
+                )
+                return text, cost, shown
+
+            batch_calls = parsed_calls[: _READ_LOOP_MAX_CALLS - calls]
+            if len(batch_calls) > 1:
+                _poll_checkpoint()
+                batch_seq += 1
+                batch_id = f"fast-batch-{batch_seq}"
+                batch_size = len(batch_calls)
+                prov = _provenance()
+                step_meta: list[tuple[str, str, str, int, str | None, float]] = []
+                for idx, (raw_n, raw_a) in enumerate(batch_calls, start=1):
+                    tname = str(raw_n or "").strip()
+                    tlabel = _MODEL_TOOL_LABELS.get(tname, tname)
+                    order_id = ""
+                    detail = ""
+                    if tname == "lookup_order":
+                        raw_id = raw_a.get("order_id")
+                        if raw_id is None:
+                            raw_id = raw_a.get("id")
+                        order_id = str(raw_id or "").strip()
+                        if order_id.isdigit():
+                            detail = f" för order {order_id}"
+                    event_detail = f"order {order_id}" if order_id.isdigit() else None
+                    step_idx = calls + idx
+                    sid = f"read-loop-tool-{step_idx}-{tname}"
+                    emit_progress(
+                        on_progress,
+                        ProgressEvent(
+                            step_id=sid,
+                            tool=tname,
+                            label=tlabel,
+                            phase="started",
+                            step_index=step_idx,
+                            step_total=_READ_LOOP_MAX_CALLS,
+                            provenance=prov,
+                            detail=event_detail,
+                            batch_id=batch_id,
+                            batch_size=batch_size,
+                            legacy_text=(
+                                f"Modellen bad om {tlabel}{detail} "
+                                f"({step_idx}/{_READ_LOOP_MAX_CALLS})."
+                            ),
+                        ),
+                    )
+                    step_meta.append((sid, tname, tlabel, step_idx, event_detail, time.monotonic()))
+
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    futures = [
+                        pool.submit(
+                            _fulfill_model_tool_call,
+                            json.dumps(
+                                {"name": str(raw_n or "").strip(), "arguments": raw_a},
+                                ensure_ascii=False,
+                            ),
+                            domain=domain,
+                            offset=cursor,
+                        )
+                        for raw_n, raw_a in batch_calls
+                    ]
+                    batch_results: list[tuple[tuple[str, int | None] | None, Exception | None]] = []
+                    for fut in futures:
+                        try:
+                            batch_results.append((fut.result(), None))
+                        except Exception as exc:
+                            batch_results.append((None, exc))
+
+                calls += batch_size
+                batch_tool_msgs: list[dict[str, str]] = []
+                for (sid, tname, tlabel, step_idx, event_detail, t0), (fulfilled, exc) in zip(
+                    step_meta, batch_results, strict=True
+                ):
+                    tool_elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+                    if exc is not None or not fulfilled:
+                        emit_progress(
+                            on_progress,
+                            ProgressEvent(
+                                step_id=sid,
+                                tool=tname,
+                                label=tlabel,
+                                phase="failed",
+                                step_index=step_idx,
+                                step_total=_READ_LOOP_MAX_CALLS,
+                                elapsed_ms=tool_elapsed_ms,
+                                provenance=prov,
+                                detail=event_detail,
+                                outcome="kunde inte hämtas",
+                                error_class=type(exc).__name__ if exc is not None else "tool_unavailable",
+                                batch_id=batch_id,
+                                batch_size=batch_size,
+                                legacy_text=f"{tlabel}: resultatet kunde inte hämtas.",
+                            ),
+                        )
+                        continue
+                    body, next_shown = fulfilled
+                    tool_bits.append((tname, body))
+                    if next_shown is not None:
+                        shown = next_shown
+                        cursor = next_shown
+                    ok, outcome = _inspect_tool_outcome(tname, str(body))
+                    if tname == "lookup_order" and event_detail:
+                        state_lbl = "Woo svarade" if ok else "Woo svarade inte"
+                        legacy_done = f"Order {event_detail.split()[-1]}: {state_lbl}."
+                    else:
+                        legacy_done = (
+                            f"{tlabel}: resultat mottaget ({step_idx}/{_READ_LOOP_MAX_CALLS})."
+                        )
+                    emit_progress(
+                        on_progress,
+                        ProgressEvent(
+                            step_id=sid,
+                            tool=tname,
+                            label=tlabel,
+                            phase="completed" if ok else "failed",
+                            step_index=step_idx,
+                            step_total=_READ_LOOP_MAX_CALLS,
+                            elapsed_ms=tool_elapsed_ms,
+                            provenance=prov,
+                            detail=event_detail,
+                            outcome=outcome,
+                            error_class=None if ok else "soft_error",
+                            batch_id=batch_id,
+                            batch_size=batch_size,
+                            legacy_text=legacy_done,
+                        ),
+                    )
+                    batch_tool_msgs.append(
+                        {"role": "system", "content": f"Tool result [{tname}]:\n{body}"}
+                    )
+
+                if not batch_tool_msgs:
+                    text = (
+                        _format_tools_human(tool_bits)
+                        if tool_bits
+                        else (
+                            _strip_control_tags(content or "").strip()
+                            or "Det anropet kördes inte. Säg vad du vill se. Ändringar väntar på bekräftelse."
+                        )
+                    )
+                    return text, cost, shown
+                if clear_stream:
+                    try:
+                        clear_stream()
+                    except Exception:
+                        pass
+                messages.append({"role": "assistant", "content": (content or "")[:4000]})
+                messages.extend(batch_tool_msgs)
+                continue
+
+        raw_name, args = parsed_calls[0]
         name = str(raw_name or "").strip()
         if name not in _READ_LOOP_TOOLS:
             if name not in RESEARCH_TOOL_NAMES:
@@ -3561,18 +3739,21 @@ def run_chat(
                 tool_block = (
                     f"{tool_block}\n\n{ctx_note}".strip() if tool_block else ctx_note
                 )
+    pre_clarify_pending = bool(
+        not clarification_context_clean
+        and pref.pending_action is None
+        and assessment.is_change_request
+        and assessment.is_ambiguous
+        and not clarification_confirmed
+        and clarify_round <= MAX_CLARIFY_ROUNDS
+    )
     if clarification_context_clean:
         tool_block = (
             f"{tool_block}\n\n{clarification_context_clean}".strip()
             if tool_block
             else clarification_context_clean
         )
-    elif (
-        assessment.is_change_request
-        and assessment.is_ambiguous
-        and not clarification_confirmed
-        and clarify_round <= MAX_CLARIFY_ROUNDS
-    ):
+    elif pre_clarify_pending:
         clarify_hint = build_clarification_prompt_hint(
             assessment,
             has_wp_site_context=has_wp_site_context or bool(site_id),
@@ -3633,6 +3814,11 @@ def run_chat(
 
     prompt_mode = wp_state.prompt_mode
     default_profile_id = wp_state.default_profile_id
+    wp_native_tools = wp_turn.resolve_native_tools(
+        wp_state,
+        read_only_only=pre_clarify_pending,
+    )
+    fast_native_tools = wp_turn.resolve_fast_read_native_tools()
 
     def _complete_stream(
         prompt_messages: list[dict[str, str]],
@@ -3644,6 +3830,7 @@ def run_chat(
         hard_timeout: int | None = None,
         profile_id: str | None = None,
         suppress_text_delta: bool = False,
+        tools: list[dict[str, Any]] | None = None,
     ) -> tuple[str, float]:
         chosen_profile = profile_id or default_profile_id
         chosen_max = (
@@ -3663,8 +3850,15 @@ def run_chat(
         eff = reasoning_effort if reasoning_effort is not None else _think_effort(session)
         extra_eff = {"reasoning_effort": eff} if eff and _accepts_kwarg(chat_completion, "reasoning_effort") else {}
         extra_ht = {"hard_timeout": hard_timeout} if hard_timeout and _accepts_kwarg(chat_completion, "hard_timeout") else {}
+        resolved_tools = tools if tools is not None else wp_native_tools
+        extra_tools = (
+            {"tools": resolved_tools}
+            if resolved_tools and _accepts_kwarg(chat_completion, "tools")
+            else {}
+        )
         use_stream = bool(on_text_delta) and not suppress_text_delta
         stream = _SafeTextStream(on_text_delta, on_text_reset, clear_stream) if use_stream else None
+        prev_res = get_last_result()
         content, cost = chat_completion(
             prompt_messages,
             model=model,
@@ -3679,14 +3873,29 @@ def run_chat(
             on_text_reset=stream.reset if stream is not None else None,
             **extra_eff,
             **extra_ht,
+            **extra_tools,
             **_profile_kwargs(chosen_profile, pin=session_pin),
             **_phase_kwargs(),
         )
         if stream is not None:
             stream.finish(content)
+        if native_tools_enabled():
+            cur_res = get_last_result()
+            if cur_res is not None and cur_res is not prev_res:
+                content = wp_turn.merge_native_tool_calls(content, cur_res)
         return content, cost
 
-    system_prompt, prompt_version = _build_system_prompt(mode=prompt_mode)
+    focus_caps = wp_turn.resolve_focus_capabilities(
+        wp_state,
+        user_message=user_message,
+        read_only_only=pre_clarify_pending,
+    )
+    prompt_kwargs: dict[str, Any] = {"mode": prompt_mode}
+    if pre_clarify_pending and _accepts_kwarg(_build_system_prompt, "read_only_only"):
+        prompt_kwargs["read_only_only"] = True
+    if focus_caps and _accepts_kwarg(_build_system_prompt, "focus_capabilities"):
+        prompt_kwargs["focus_capabilities"] = focus_caps
+    system_prompt, prompt_version = _build_system_prompt(**prompt_kwargs)
     if web_search_available() and prompt_mode in {"chat_core", "chat_wp_drift", "chat_wp_file"}:
         system_prompt = f"{system_prompt}\n\n{WEB_RESEARCH_TOOL_GUIDE}"
     if prompt_mode == "chat_wp_file":
@@ -3715,6 +3924,12 @@ def run_chat(
     def _complete_fast(prompt_messages: list[dict[str, str]]) -> tuple[str, float]:
         fast_model = _FAST_TOOL_MODEL if _xai_round() else model
         stream = _SafeTextStream(on_text_delta, on_text_reset, clear_stream)
+        extra_fast_tools = (
+            {"tools": fast_native_tools}
+            if fast_native_tools and _accepts_kwarg(chat_completion, "tools")
+            else {}
+        )
+        prev_res = get_last_result()
         content, added = chat_completion(
             prompt_messages,
             model=fast_model,
@@ -3729,10 +3944,15 @@ def run_chat(
             on_text_reset=stream.reset if on_text_delta else None,
             reasoning_effort=_FAST_TOOL_EFFORT if _xai_round() else (_think_effort(session) or "low"),
             hard_timeout=_TOOL_ROUND_HARD if _xai_round() else None,
+            **extra_fast_tools,
             **_profile_kwargs("chat_fast_tools", pin=session_pin),
             **_phase_kwargs(),
         )
         stream.finish(content)
+        if native_tools_enabled():
+            cur_res = get_last_result()
+            if cur_res is not None and cur_res is not prev_res:
+                content = wp_turn.merge_native_tool_calls(content, cur_res)
         return content, added
 
     use_read_loop = (
@@ -3902,6 +4122,11 @@ def run_chat(
                 _safe_clear_stream()
             return values
 
+        extra_wp_dispatch = (
+            {"read_only_only": pre_clarify_pending}
+            if pre_clarify_pending and _accepts_kwarg(dispatch_wp_tool_loop, "read_only_only")
+            else {}
+        )
         wp_loop = dispatch_wp_tool_loop(
             content=content,
             messages=messages,
@@ -3920,6 +4145,7 @@ def run_chat(
             provenance=_provenance(),
             on_progress=on_progress,
             on_phase_change=on_phase_change,
+            **extra_wp_dispatch,
         )
         if wp_loop.file_stage_plan_id:
             file_stage_plan_id = wp_loop.file_stage_plan_id

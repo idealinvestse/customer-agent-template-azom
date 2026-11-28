@@ -855,6 +855,38 @@ class ResearchStore:
         lease_until = now + max(1, int(lease_s))
         active_marks = ",".join("?" for _ in _ACTIVE_STATUSES)
 
+        if self.path.is_file():
+            ro_uri = f"{self.path.resolve().as_uri()}?mode=ro"
+            try:
+                ro_conn = sqlite3.connect(
+                    ro_uri,
+                    uri=True,
+                    timeout=5.0,
+                    isolation_level=None,
+                )
+            except sqlite3.Error:
+                ro_conn = None
+            if ro_conn is not None:
+                try:
+                    has_queued = ro_conn.execute(
+                        "SELECT 1 FROM research_jobs WHERE status='queued' AND cancel_requested=0 LIMIT 1"
+                    ).fetchone()
+                    has_expired = (
+                        None
+                        if has_queued is not None
+                        else ro_conn.execute(
+                            f"SELECT 1 FROM research_jobs WHERE status IN ({active_marks}) "
+                            "AND (lease_expires_at IS NULL OR lease_expires_at <= ?) LIMIT 1",
+                            (*_ACTIVE_STATUSES, now),
+                        ).fetchone()
+                    )
+                    if has_queued is None and has_expired is None:
+                        return None
+                except sqlite3.Error:
+                    pass
+                finally:
+                    ro_conn.close()
+
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             self._recover_expired_leases_in_tx(conn, now)

@@ -384,7 +384,13 @@ class ModelRouter:
         _emit_phase(request, {"phase": "starting", "route_id": norm_rid})
         started = time.monotonic()
         ttft_holder: dict[str, int | None] = {"ttft_ms": None}
-        wrapped = self._wrap_ttft(request, started, ttft_holder)
+        caps = self._route_capabilities(route)
+        eff_req = (
+            replace(request, tools=None, tool_choice=None)
+            if request.tools and not caps.supports_tools
+            else request
+        )
+        wrapped = self._wrap_ttft(eff_req, started, ttft_holder)
         try:
             raw_res = route.complete(wrapped, telemetry=tel)
         except ModelRouteError as exc:
@@ -454,6 +460,8 @@ class ModelRouter:
                 else None
             ),
             provider_params=slot.provider_params or request.provider_params,
+            tools=request.tools if caps.supports_tools else None,
+            tool_choice=request.tool_choice if (caps.supports_tools and request.tools) else None,
         )
         return self.complete_route(
             slot.route_id,
@@ -533,6 +541,8 @@ class ModelRouter:
                 profile_id=profile_id,
                 slot_id=slot.slot_id,
                 provider_params=slot.provider_params or request.provider_params,
+                tools=request.tools if caps.supports_tools else None,
+                tool_choice=request.tool_choice if (caps.supports_tools and request.tools) else None,
             )
             return slot_req, chosen_model
 
@@ -773,7 +783,13 @@ class ModelRouter:
             attempts += 1
             started = time.monotonic()
             ttft_holder: dict[str, int | None] = {"ttft_ms": None}
-            wrapped = self._wrap_ttft(request, started, ttft_holder)
+            caps = self._route_capabilities(route)
+            eff_req = (
+                replace(request, tools=None, tool_choice=None)
+                if request.tools and not caps.supports_tools
+                else request
+            )
+            wrapped = self._wrap_ttft(eff_req, started, ttft_holder)
             _emit_phase(request, {"phase": "starting", "route_id": route_id})
             try:
                 raw_res = route.complete(wrapped, telemetry=tel)
