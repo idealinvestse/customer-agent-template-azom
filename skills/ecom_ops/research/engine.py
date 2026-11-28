@@ -1025,6 +1025,40 @@ class ResearchEngine:
             fresh = self.store.get_job(job_id)
             return bool(fresh and fresh.cancel_requested)
 
+        def _fallback_terminal_job(
+            *,
+            status: str,
+            error_class: str,
+            error_message: str,
+        ) -> ResearchJob:
+            from ecom_ops.runtime_health import record_runtime_error
+
+            store_path = getattr(self.store, "path", None)
+            err_data_dir = store_path.parent if isinstance(store_path, Path) else None
+            record_runtime_error(
+                "research_engine",
+                error_class,
+                detail=f"complete_job returned None for {job_id}: {error_message}",
+                data_dir=err_data_dir,
+            )
+            return ResearchJob(
+                research_id=job.research_id,
+                actor=job.actor,
+                status=status,
+                spec=job.spec,
+                target_ref=job.target_ref,
+                visibility=job.visibility,
+                channel=job.channel,
+                peer_id=job.peer_id,
+                current_round=rounds_completed,
+                queries_used=queries_used,
+                fetches_used=fetches_used,
+                llm_calls_used=llm_calls_used,
+                estimated_search_usd=estimated_search_usd,
+                error_class=error_class,
+                error_message=error_message,
+            )
+
         def _finalize_cancelled() -> ResearchJob:
             cancelled_job = self.store.complete_job(
                 job_id,
@@ -1038,7 +1072,12 @@ class ResearchEngine:
                 error_message="Cancelled by user request",
                 worker_id=worker_id,
             )
-            assert cancelled_job is not None
+            if cancelled_job is None:
+                cancelled_job = _fallback_terminal_job(
+                    status="cancelled",
+                    error_class="cancelled",
+                    error_message="Cancelled by user request",
+                )
             _emit("cancelled", rounds_completed, "Research avbruten", step_phase="failed", record_db=False)
             return cancelled_job
 
@@ -1686,7 +1725,12 @@ class ResearchEngine:
                 error_message=stop_error_message,
                 worker_id=worker_id,
             )
-            assert final_job is not None
+            if final_job is None:
+                final_job = _fallback_terminal_job(
+                    status=final_status,
+                    error_class=stop_error_code or "missing_job",
+                    error_message=stop_error_message or "Research job missing during completion",
+                )
             if final_job.status == "cancelled":
                 _emit("cancelled", rounds_completed, "Research avbruten", step_phase="failed", record_db=False)
                 return final_job
@@ -1733,7 +1777,12 @@ class ResearchEngine:
                 error_message=err_msg,
                 worker_id=worker_id,
             )
-            assert failed_job is not None
+            if failed_job is None:
+                failed_job = _fallback_terminal_job(
+                    status="failed",
+                    error_class="SearchPolicyError",
+                    error_message=err_msg,
+                )
             _emit("failed", rounds_completed, err_msg, step_phase="failed", error_class="SearchPolicyError", record_db=False)
             return failed_job
         except Exception as exc:
@@ -1750,7 +1799,12 @@ class ResearchEngine:
                 error_message=err_msg,
                 worker_id=worker_id,
             )
-            assert failed_job is not None
+            if failed_job is None:
+                failed_job = _fallback_terminal_job(
+                    status="failed",
+                    error_class=type(exc).__name__,
+                    error_message=err_msg,
+                )
             _emit("failed", rounds_completed, err_msg, step_phase="failed", error_class=type(exc).__name__, record_db=False)
             return failed_job
 

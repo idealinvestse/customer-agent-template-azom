@@ -80,6 +80,8 @@ def runtime_status() -> dict[str, Any]:
 
 def health_probe() -> dict[str, Any]:
     """Lightweight health checks for onboarding wizard."""
+    from ecom_ops.runtime_env import env_flag
+
     checks: list[dict[str, Any]] = []
     runtime = runtime_status()
 
@@ -91,20 +93,32 @@ def health_probe() -> dict[str, Any]:
         }
     )
 
-    try:
-        from ecom_ops.actions.ssh_ops import SSHOpsService
-
-        results = SSHOpsService().health(actor="jonatan")
-        ssh_ok = all(r.ok for r in results)
+    if not runtime.get("mock_mode") and (
+        not _secret_present("SSH_HOST")
+        or not env_flag("AZOM_SSH_READ_ENABLED", default=False)
+    ):
         checks.append(
             {
                 "name": "ssh_health",
-                "ok": ssh_ok,
-                "detail": f"{sum(1 for r in results if r.ok)}/{len(results)} commands ok",
+                "ok": False,
+                "detail": "SSH read ej aktiverad / SSH_HOST saknas",
             }
         )
-    except Exception as exc:
-        checks.append({"name": "ssh_health", "ok": False, "detail": _safe_error(exc)})
+    else:
+        try:
+            from ecom_ops.actions.ssh_ops import SSHOpsService
+
+            results = SSHOpsService().health(actor="jonatan")
+            ssh_ok = all(r.ok for r in results)
+            checks.append(
+                {
+                    "name": "ssh_health",
+                    "ok": ssh_ok,
+                    "detail": f"{sum(1 for r in results if r.ok)}/{len(results)} commands ok",
+                }
+            )
+        except Exception as exc:
+            checks.append({"name": "ssh_health", "ok": False, "detail": _safe_error(exc)})
 
     try:
         from ecom_ops.integrations.mail import client_from_env
