@@ -19,6 +19,7 @@ import socket
 import threading
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -165,45 +166,48 @@ class ResearchWorkerPool:
 
     def _worker_loop(self) -> None:
         thread_worker_id = f"{self.worker_id}-{threading.get_ident()}"
-        while not self._stop.is_set():
-            try:
-                max_conc = load_research_config().budgets.max_concurrent_jobs
-                job = self.store.claim_next(
-                    thread_worker_id,
-                    lease_s=self.lease_s,
-                    max_concurrent=max_conc,
-                )
-            except Exception as exc:
-                log.warning("Research claim_next error: %s", type(exc).__name__)
-                job = None
-
-            if job is None:
-                self._wakeup.wait(timeout=self.poll_interval_s)
-                self._wakeup.clear()
-                continue
-
-            try:
-                self._run_claimed_job(job, thread_worker_id)
-            except Exception as exc:
-                log.warning(
-                    "Research worker unhandled error (%s): %s",
-                    getattr(job, "research_id", "?"),
-                    type(exc).__name__,
-                )
+        session_fn = getattr(self.store, "daemon_read_session", None)
+        session_ctx = session_fn() if callable(session_fn) else nullcontext()
+        with session_ctx:
+            while not self._stop.is_set():
                 try:
-                    from ecom_ops.runtime_health import record_runtime_error
-
-                    store_path = getattr(self.store, "path", None)
-                    err_data_dir = store_path.parent if isinstance(store_path, Path) else None
-                    record_runtime_error(
-                        "research_worker",
-                        type(exc).__name__,
-                        detail=f"Unhandled error in job {getattr(job, 'research_id', '?')}: {exc}",
-                        data_dir=err_data_dir,
+                    max_conc = load_research_config().budgets.max_concurrent_jobs
+                    job = self.store.claim_next(
+                        thread_worker_id,
+                        lease_s=self.lease_s,
+                        max_concurrent=max_conc,
                     )
-                except Exception:
-                    pass
-                self._stop.wait(timeout=min(0.5, self.poll_interval_s))
+                except Exception as exc:
+                    log.warning("Research claim_next error: %s", type(exc).__name__)
+                    job = None
+
+                if job is None:
+                    self._wakeup.wait(timeout=self.poll_interval_s)
+                    self._wakeup.clear()
+                    continue
+
+                try:
+                    self._run_claimed_job(job, thread_worker_id)
+                except Exception as exc:
+                    log.warning(
+                        "Research worker unhandled error (%s): %s",
+                        getattr(job, "research_id", "?"),
+                        type(exc).__name__,
+                    )
+                    try:
+                        from ecom_ops.runtime_health import record_runtime_error
+
+                        store_path = getattr(self.store, "path", None)
+                        err_data_dir = store_path.parent if isinstance(store_path, Path) else None
+                        record_runtime_error(
+                            "research_worker",
+                            type(exc).__name__,
+                            detail=f"Unhandled error in job {getattr(job, 'research_id', '?')}: {exc}",
+                            data_dir=err_data_dir,
+                        )
+                    except Exception:
+                        pass
+                    self._stop.wait(timeout=min(0.5, self.poll_interval_s))
 
     def drain_pending_sync(self, *, max_jobs: int = 20) -> int:
         """Synchronously claim and run up to ``max_jobs`` queued jobs (for tests/CLI)."""

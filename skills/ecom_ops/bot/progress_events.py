@@ -660,3 +660,58 @@ class LiveStatusBoard:
             lines.append(self.terminal_line)
 
         return clip_utf16("\n".join(lines), self.MAX_UTF16)
+
+    def compact_phase_summary(self) -> str:
+        """Render a concise single-line phase summary for ``/status`` and event logs."""
+        if self.terminal_line:
+            return sanitize_status_fragment(self.terminal_line, max_len=160)
+        if self.step_order:
+            last_sid = self.step_order[-1]
+            ev = self.events_by_id.get(last_sid)
+            if ev is not None:
+                prefix = ""
+                if ev.step_index is not None and ev.step_total is not None and ev.step_total > 0:
+                    prefix = f"[{ev.step_index}/{ev.step_total}] "
+                elif ev.step_index is not None:
+                    prefix = f"[#{ev.step_index}] "
+
+                label = ev.label
+                if ev.phase in RESEARCH_PHASE_LABELS and (
+                    not label
+                    or label == "Steg"
+                    or label == ev.phase
+                    or label == ev.phase.removeprefix("research:")
+                ):
+                    label = RESEARCH_PHASE_LABELS[ev.phase]
+
+                batch_prefix = ""
+                if ev.batch_id:
+                    group_count = sum(
+                        1 for cand in self.events_by_id.values() if cand.batch_id == ev.batch_id
+                    )
+                    bsize = max(group_count, ev.batch_size or 0)
+                    if bsize > 1:
+                        batch_prefix = f"⚡ Parallellt ({bsize}) · "
+
+                meta_parts: list[str] = []
+                if ev.detail:
+                    meta_parts.append(ev.detail)
+                if ev.provenance:
+                    meta_parts.append(ev.provenance)
+                if ev.retry_count > 0:
+                    meta_parts.append(f"↻{ev.retry_count}")
+                meta = f" ({' · '.join(meta_parts)})" if meta_parts else ""
+                if ev.phase in {"route_switch", "steer"} and ev.outcome and not meta_parts:
+                    meta = f" ({ev.outcome})"
+                elif ev.phase == "failed" and ev.error_class and not ev.detail:
+                    meta = f" ({' · '.join([ev.error_class, *meta_parts])})"
+                return sanitize_status_fragment(f"{prefix}{batch_prefix}{label}{meta}", max_len=160)
+            line = self.steps_by_id.get(last_sid, "")
+            if line:
+                return sanitize_status_fragment(line, max_len=160)
+        if self.model_phase:
+            phase_label = _MODEL_PHASE_LABELS.get(self.model_phase, "Bearbetar")
+            route_bits = [b for b in (self.model_route, self.model_name) if b]
+            route_str = f" ({' · '.join(route_bits)})" if route_bits else ""
+            return sanitize_status_fragment(f"💭 {phase_label}{route_str}", max_len=160)
+        return "⏳ Tar hand om din fråga…"
