@@ -179,6 +179,7 @@ class ReviewPlans:
         verified_plugin: VerifiedPlugin | None = None,
         variant_group: str = "",
         base_plan_id: str = "",
+        copy_page_draft: bool = False,
     ) -> WpOpsResult:
         if base_plan_id and str(base_plan_id).strip():
             return self.fork(
@@ -187,6 +188,7 @@ class ReviewPlans:
                 actor=actor,
                 summary=summary,
                 variant_group=variant_group,
+                copy_page_draft=copy_page_draft,
             )
         denied = self._need(actor, Permission.WP_OPS_OPERATE, action="wp_review_open")
         if denied is not None:
@@ -276,6 +278,7 @@ class ReviewPlans:
         actor: str,
         summary: str = "",
         variant_group: str = "",
+        copy_page_draft: bool = True,
     ) -> WpOpsResult:
         """Clone an existing workspace's ``base/``, ``work/``, and ``origin/`` into a new ``wr-*``."""
         denied = self._need(actor, Permission.WP_OPS_OPERATE, action="wp_review_fork")
@@ -314,6 +317,13 @@ class ReviewPlans:
         work_files = iter_files(src_root / "work")
         origin_files = iter_files(src_root / "origin") if (src_root / "origin").is_dir() else []
 
+        src_has_page_draft = isinstance(source.get("page_draft"), dict) or (
+            preview_coordinator._load_page_draft(src_root / "work") is not None
+        )
+        if not copy_page_draft:
+            base_files = [(rel, raw) for rel, raw in base_files if rel != "page_draft.json"]
+            work_files = [(rel, raw) for rel, raw in work_files if rel != "page_draft.json"]
+
         clean_vg = clean_vg_req or str(source.get("variant_group") or "")
         clean_summary = str(summary or source.get("summary") or "")[:200]
         plan_id = new_plan_id()
@@ -334,9 +344,19 @@ class ReviewPlans:
 
         slug = str(source.get("slug") or "")
         source_research_ids = normalize_research_ids(source.get("research_ids"))
-        source_page_draft = source.get("page_draft")
-        if not isinstance(source_page_draft, dict):
-            source_page_draft = preview_coordinator._load_page_draft(root / "work")
+        source_page_draft: dict[str, Any] | None = None
+        if copy_page_draft:
+            raw_pd = source.get("page_draft")
+            if isinstance(raw_pd, dict):
+                source_page_draft = raw_pd
+            else:
+                source_page_draft = preview_coordinator._load_page_draft(root / "work")
+        raw_preview_path = str(source.get("preview_path") or "")
+        inherited_preview_path = (
+            ""
+            if (not copy_page_draft and (src_has_page_draft or "/reviews/" in raw_preview_path))
+            else raw_preview_path
+        )
         plan = self._new_plan_record(
             plan_id=plan_id,
             site=site,
@@ -350,7 +370,7 @@ class ReviewPlans:
             summary=clean_summary,
             variant_group=clean_vg,
             forked_from=source_plan_id,
-            preview_path=str(source.get("preview_path") or ""),
+            preview_path=inherited_preview_path,
             focus_selector=str(source.get("focus_selector") or ""),
             page_draft=source_page_draft if isinstance(source_page_draft, dict) else None,
             research_ids=source_research_ids,

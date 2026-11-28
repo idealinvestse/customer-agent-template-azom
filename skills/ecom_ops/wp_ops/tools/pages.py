@@ -114,6 +114,7 @@ def _sample_data_outcome(data: dict[str, Any], _reads: int | None) -> str:
     in_file_schemas=True,
     in_extra_file_tools=True,
     untrusted_output=True,
+    parallel_safe=True,
     capability_group="preview_catalog",
 )
 def handle_list_pages(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -280,6 +281,7 @@ def handle_list_pages(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -
     in_file_schemas=True,
     in_extra_file_tools=True,
     untrusted_output=True,
+    parallel_safe=True,
     capability_group="preview_catalog",
 )
 def handle_get_page(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -423,6 +425,7 @@ def handle_get_page(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> 
     in_extra_file_tools=True,
     deep_phase=True,
     untrusted_output=True,
+    parallel_safe=True,
     capability_group="preview_catalog",
 )
 def handle_build_sample_data(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:

@@ -16,6 +16,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ecom_ops.audit import log_action
+from ecom_ops.wp_ops.config import is_mock_mode
 from ecom_ops.wp_ops.file_changes import (
     rest_reads_allowed as rest_reads_allowed,
 )
@@ -168,6 +169,9 @@ from ecom_ops.wp_ops.tools.registry import (
     FILE_TOOL_SCHEMAS as FILE_TOOL_SCHEMAS,
 )
 from ecom_ops.wp_ops.tools.registry import (
+    PARALLEL_SAFE_TOOLS as PARALLEL_SAFE_TOOLS,
+)
+from ecom_ops.wp_ops.tools.registry import (
     READ_BUDGET_TOOLS as _READ_BUDGET_TOOLS,  # noqa: F401
 )
 from ecom_ops.wp_ops.tools.registry import (
@@ -208,6 +212,9 @@ from ecom_ops.wp_ops.tools.types import (
     FILE_LOOP_MAX_CALLS as FILE_LOOP_MAX_CALLS,
 )
 from ecom_ops.wp_ops.tools.types import (
+    FILE_LOOP_MAX_CONTINUATION_NUDGES as FILE_LOOP_MAX_CONTINUATION_NUDGES,
+)
+from ecom_ops.wp_ops.tools.types import (
     FILE_LOOP_MAX_READS as FILE_LOOP_MAX_READS,
 )
 from ecom_ops.wp_ops.tools.types import (
@@ -224,6 +231,9 @@ from ecom_ops.wp_ops.tools.types import (
 )
 from ecom_ops.wp_ops.tools.types import (
     FILE_LOOP_MAX_TOTAL_BYTES as FILE_LOOP_MAX_TOTAL_BYTES,
+)
+from ecom_ops.wp_ops.tools.types import (
+    FILE_LOOP_MAX_WALL_SECONDS as FILE_LOOP_MAX_WALL_SECONDS,
 )
 from ecom_ops.wp_ops.tools.types import (
     FILE_LOOP_MAX_WEB_FETCHES as FILE_LOOP_MAX_WEB_FETCHES,
@@ -283,6 +293,9 @@ from ecom_ops.wp_ops.tools.types import (
     WP_TOOL_MAX_TOTAL_BYTES as WP_TOOL_MAX_TOTAL_BYTES,
 )
 from ecom_ops.wp_ops.tools.types import (
+    WP_TOOL_MAX_WALL_SECONDS as WP_TOOL_MAX_WALL_SECONDS,
+)
+from ecom_ops.wp_ops.tools.types import (
     ToolContext,
     ToolOutput,
 )
@@ -302,6 +315,9 @@ from ecom_ops.wp_ops.tools.validation import (
 )
 from ecom_ops.wp_ops.tools.validation import (
     _utf8_window as _utf8_window,  # noqa: F401
+)
+from ecom_ops.wp_ops.tools.validation import (
+    parse_tool_calls as parse_tool_calls,
 )
 from ecom_ops.wp_ops.tools.workspace import (
     read_workspace_text_files,
@@ -475,6 +491,8 @@ class WpAgentTools:
             return spec.handler(self, ctx, arguments)
 
         site_id = arguments.get("site_id", sticky_site_id)
+        if site_id is None:
+            site_id = self._resolve_single_live_site(actor)
         if not isinstance(site_id, str) or not _SITE_ID.fullmatch(site_id):
             return self._site_required_error(actor)
 
@@ -566,6 +584,8 @@ class WpAgentTools:
             return spec.handler(self, ctx, cleaned_args)
 
         site_id = cleaned_args.get("site_id", sticky_site_id)
+        if site_id is None:
+            site_id = self._resolve_single_live_site(actor)
         if not isinstance(site_id, str) or not _SITE_ID.fullmatch(site_id):
             return self._site_required_error(actor)
         ctx = ToolContext(
@@ -590,6 +610,24 @@ class WpAgentTools:
         except Exception:
             return None
         return site_by_id(sites, site_id)
+
+    def _resolve_single_live_site(self, actor: str) -> str | None:
+        if is_mock_mode():
+            return None
+        try:
+            listed = self.service.list_sites(actor=actor)
+        except Exception:
+            return None
+        if not listed.ok or not isinstance(listed.data, dict):
+            return None
+        ids = [
+            str(row["id"])
+            for row in listed.data.get("sites") or []
+            if isinstance(row, dict)
+            and isinstance(row.get("id"), str)
+            and _SITE_ID.fullmatch(row["id"])
+        ]
+        return ids[0] if len(ids) == 1 else None
 
     def _site_required_error(self, actor: str) -> ToolOutput:
         err = _error("SiteRequired")

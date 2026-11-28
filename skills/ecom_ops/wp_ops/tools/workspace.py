@@ -540,6 +540,7 @@ def _fork_workspace_impl(
     *,
     actor: str,
     ops: Any,
+    copy_page_draft: bool = True,
 ) -> ToolOutput:
     summary = arguments.get("summary", "")
     variant_group = arguments.get("variant_group", "")
@@ -550,7 +551,14 @@ def _fork_workspace_impl(
     clean_vg = variant_group.strip().lower()
     if clean_vg and VARIANT_GROUP_RE.fullmatch(clean_vg) is None:
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
-    forked = ops.fork(site_id, plan_id, actor=actor, summary=summary, variant_group=clean_vg)
+    fork_kwargs: dict[str, Any] = {
+        "actor": actor,
+        "summary": summary,
+        "variant_group": clean_vg,
+    }
+    if not copy_page_draft:
+        fork_kwargs["copy_page_draft"] = False
+    forked = ops.fork(site_id, plan_id, **fork_kwargs)
     data = dict(forked.data or {})
     data["executed"] = False
     data["live_calls"] = False
@@ -576,6 +584,7 @@ def _fork_workspace_impl(
             "summary": {"type": "string"},
             "variant_group": {"type": "string"},
             "base_plan_id": {"type": "string"},
+            "copy_page_draft": {"type": "boolean"},
         },
         "required": ["kind"],
         "additionalProperties": False,
@@ -589,11 +598,14 @@ def _fork_workspace_impl(
 )
 def handle_open_review_workspace(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
     site_id = arguments.get("site_id", ctx.sticky_site_id)
+    if site_id is None and callable(getattr(tools, "_resolve_single_live_site", None)):
+        site_id = tools._resolve_single_live_site(ctx.actor)
     kind = arguments.get("kind")
     slug = arguments.get("slug", "")
     summary = arguments.get("summary", "")
     variant_group = arguments.get("variant_group", "")
     base_plan_id = arguments.get("base_plan_id", "")
+    copy_page_draft = arguments.get("copy_page_draft", False)
     def _invalid_open_args(hint: str) -> ToolOutput:
         err = error_payload("InvalidToolArguments")
         err["allowed_kinds"] = ["theme", "plugin", "mu_plugin"]
@@ -602,6 +614,8 @@ def handle_open_review_workspace(tools: Any, ctx: ToolContext, arguments: dict[s
 
     if not isinstance(site_id, str) or not SITE_ID_RE.fullmatch(site_id):
         return tools._site_required_error(ctx.actor)
+    if type(copy_page_draft) is not bool:
+        return _invalid_open_args("Ogiltig copy_page_draft. Ange true eller false.")
     if kind not in {"theme", "plugin", "mu_plugin"}:
         return _invalid_open_args(
             "Ogiltig kind. Använd kind='theme' (även för ny sida / page_draft; "
@@ -642,7 +656,13 @@ def handle_open_review_workspace(tools: Any, ctx: ToolContext, arguments: dict[s
     ops = tools._review_plans()
     if clean_base:
         return _fork_workspace_impl(
-            tools, site_id, clean_base, {"summary": summary, "variant_group": clean_vg}, actor=ctx.actor, ops=ops
+            tools,
+            site_id,
+            clean_base,
+            {"summary": summary, "variant_group": clean_vg},
+            actor=ctx.actor,
+            ops=ops,
+            copy_page_draft=copy_page_draft,
         )
     v_theme = verified_theme_pair(tools, site_id, ctx.actor, slug) if kind == "theme" else None
     plugin_target = slug
@@ -723,6 +743,7 @@ def handle_open_review_workspace(tools: Any, ctx: ToolContext, arguments: dict[s
     in_file_schemas=True,
     in_extra_file_tools=True,
     requires_site=False,
+    parallel_safe=True,
     capability_group="workspace",
 )
 def handle_list_workspaces(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -796,6 +817,7 @@ def handle_workspace_fork(tools: Any, ctx: ToolContext, arguments: dict[str, Any
     in_extra_file_tools=True,
     plan_kind="wr",
     workspace_tool=True,
+    parallel_safe=True,
     capability_group="workspace",
 )
 def handle_workspace_list_files(tools: Any, ctx: ToolContext, arguments: dict[str, Any], *, ops: Any) -> ToolOutput:
@@ -839,6 +861,7 @@ def handle_workspace_list_files(tools: Any, ctx: ToolContext, arguments: dict[st
     read_budget=True,
     deep_phase=True,
     untrusted_output=True,
+    parallel_safe=True,
     capability_group="workspace",
 )
 def handle_workspace_read_file(tools: Any, ctx: ToolContext, arguments: dict[str, Any], *, ops: Any) -> ToolOutput:
@@ -912,6 +935,7 @@ def handle_workspace_read_file(tools: Any, ctx: ToolContext, arguments: dict[str
     read_budget=True,
     deep_phase=True,
     untrusted_output=True,
+    parallel_safe=True,
     capability_group="workspace",
 )
 def handle_workspace_diff(tools: Any, ctx: ToolContext, arguments: dict[str, Any], *, ops: Any) -> ToolOutput:
@@ -1469,6 +1493,7 @@ def handle_workspace_copy_woo_template(
     in_core_file_tools=True,
     plan_kind="wr",
     workspace_tool=True,
+    parallel_safe=True,
     capability_group="workspace",
 )
 def handle_workspace_status(tools: Any, ctx: ToolContext, arguments: dict[str, Any], *, ops: Any) -> ToolOutput:
@@ -1496,6 +1521,7 @@ def handle_workspace_status(tools: Any, ctx: ToolContext, arguments: dict[str, A
     in_extra_file_tools=True,
     plan_kind="wr",
     workspace_tool=True,
+    parallel_safe=True,
     capability_group="workspace",
 )
 def handle_workspace_static_checks(tools: Any, ctx: ToolContext, arguments: dict[str, Any], *, ops: Any) -> ToolOutput:
