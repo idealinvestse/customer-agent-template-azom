@@ -90,6 +90,7 @@ from ecom_ops.wp_ops.agent_tools import (
     run_bounded_file_tool_loop,
     run_bounded_wp_tool_loop,
 )
+from ecom_ops.wp_ops.tools.validation import parse_tool_call
 
 # Compatibility re-exports backed by wp_session & wp_turn (canonical registry).
 _ACTIVE_WP_REVIEW_TTL_SECONDS = wp_session.ACTIVE_WP_REVIEW_TTL_SECONDS
@@ -1359,17 +1360,11 @@ def _fulfill_model_tool_call(
     on_enqueue: Callable[[Any], None] | None = None,
 ) -> tuple[str, int | None] | None:
     """Run a model-written read or research tool. Never return the protocol or a write."""
-    match = _TOOL_CALL_RE.search(content or "")
-    if not match:
+    parsed_call = parse_tool_call(content or "")
+    if parsed_call is None:
         return None
-    try:
-        payload = json.loads(match.group(1))
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(payload, dict):
-        return None
-    args = payload.get("arguments") if isinstance(payload.get("arguments"), dict) else {}
-    name = str(payload.get("name") or "").strip()
+    raw_name, args = parsed_call
+    name = str(raw_name or "").strip()
     if name in RESEARCH_TOOL_NAMES:
         res = _research_tools.execute_research_tool(
             name,
@@ -2271,7 +2266,7 @@ def _run_fast_read_loop(
             raise
         round_elapsed_ms = int(round((time.monotonic() - round_t0) * 1000))
         cost += added
-        parsed = _TOOL_CALL_RE.search(content or "")
+        parsed = parse_tool_call(content or "")
         if not parsed:
             emit_progress(
                 on_progress,
@@ -2285,21 +2280,28 @@ def _run_fast_read_loop(
                     outcome="svar klart",
                 ),
             )
+            if "<tool_call>" in (content or "").lower():
+                clean_content = _strip_control_tags(content or "").strip()
+                if clean_content:
+                    return clean_content, cost, shown
+                if tool_bits:
+                    return _format_tools_human(tool_bits), cost, shown
+                return (
+                    "Det anropet kördes inte. Säg vad du vill se. "
+                    "Ändringar väntar på bekräftelse."
+                ), cost, shown
             if not (content or "").strip() and tool_bits:
                 return _format_tools_human(tool_bits), cost, shown
             return content, cost, shown
-        try:
-            payload = json.loads(parsed.group(1))
-        except json.JSONDecodeError:
-            payload = None
-        name = str(payload.get("name") or "") if isinstance(payload, dict) else ""
-        args = {}
-        if isinstance(payload, dict) and isinstance(payload.get("arguments"), dict):
-            args = payload["arguments"]
+        raw_name, args = parsed
+        name = str(raw_name or "").strip()
         if name not in _READ_LOOP_TOOLS:
-            fulfilled = _fulfill_model_tool_call(content, domain=domain, offset=cursor)
-            if fulfilled and fulfilled[0]:
-                return fulfilled[0], cost, shown
+            if name not in RESEARCH_TOOL_NAMES:
+                fulfilled = _fulfill_model_tool_call(content, domain=domain, offset=cursor)
+                if fulfilled and fulfilled[0] and not fulfilled[0].lstrip().startswith("{"):
+                    return fulfilled[0], cost, shown
+            if tool_bits:
+                return _format_tools_human(tool_bits), cost, shown
             return (
                 "Det anropet kördes inte. Säg vad du vill se. "
                 "Ändringar väntar på bekräftelse."
@@ -2319,7 +2321,14 @@ def _run_fast_read_loop(
                     ),
                 ),
             )
-            text = _format_tools_human(tool_bits) if tool_bits else content
+            text = (
+                _format_tools_human(tool_bits)
+                if tool_bits
+                else (
+                    _strip_control_tags(content or "").strip()
+                    or "Det anropet kördes inte. Säg vad du vill se. Ändringar väntar på bekräftelse."
+                )
+            )
             return text, cost, shown
         _poll_checkpoint()
         calls += 1
@@ -2373,7 +2382,14 @@ def _run_fast_read_loop(
                     ),
                 ),
             )
-            text = _format_tools_human(tool_bits) if tool_bits else content
+            text = (
+                _format_tools_human(tool_bits)
+                if tool_bits
+                else (
+                    _strip_control_tags(content or "").strip()
+                    or "Det anropet kördes inte. Säg vad du vill se. Ändringar väntar på bekräftelse."
+                )
+            )
             return text, cost, shown
         body, next_shown = fulfilled
         tool_bits.append((name, body))
@@ -2543,7 +2559,7 @@ def _run_non_wp_read_loop(
         except Exception:
             return _format_non_wp_tool_fallback(tool_outputs), total_cost, shown, started_research_id
         clean_synth = _strip_control_tags(synth_text or "").strip()
-        if not clean_synth or _TOOL_CALL_RE.search(synth_text or ""):
+        if not clean_synth or parse_tool_call(synth_text or "") is not None:
             return (
                 clean_synth or _format_non_wp_tool_fallback(tool_outputs),
                 total_cost,
@@ -2553,8 +2569,8 @@ def _run_non_wp_read_loop(
         return clean_synth, total_cost, shown, started_research_id
 
     while True:
-        tool_match = _TOOL_CALL_RE.search(loop_content or "")
-        if not tool_match:
+        parsed_call = parse_tool_call(loop_content or "")
+        if not parsed_call:
             if "<tool_call>" in (loop_content or "").lower():
                 clean_fallback = _strip_control_tags(loop_content).strip()
                 if tool_outputs:
@@ -2571,13 +2587,9 @@ def _run_non_wp_read_loop(
                 ), total_cost, shown, started_research_id
             return loop_content, total_cost, shown, started_research_id
 
-        tool_name = ""
-        try:
-            tool_payload = json.loads(tool_match.group(1))
-            if isinstance(tool_payload, dict):
-                tool_name = str(tool_payload.get("name") or "").strip()
-        except (json.JSONDecodeError, TypeError):
-            tool_name = ""
+        raw_tool_name, parsed_args = parsed_call
+        tool_name = str(raw_tool_name or "").strip()
+        tool_payload = {"name": tool_name, "arguments": parsed_args}
 
         if tool_name not in allowed_tools:
             if not tool_outputs:
@@ -3288,7 +3300,7 @@ def run_chat(
     def _complete_stream(
         prompt_messages: list[dict[str, str]],
         *,
-        timeout: int = 30,
+        timeout: int | None = None,
         max_tokens: int | None = None,
         temperature: float | None = None,
         reasoning_effort: str | None = None,
@@ -3296,9 +3308,20 @@ def run_chat(
         profile_id: str | None = None,
     ) -> tuple[str, float]:
         chosen_profile = profile_id or default_profile_id
-        chosen_max = max_tokens if max_tokens is not None else _max_tokens(session)
-        if channel == "messenger" and chosen_profile == "chat_general" and max_tokens is None:
-            chosen_max = min(chosen_max, 650)
+        chosen_max = (
+            max_tokens
+            if max_tokens is not None
+            else (
+                int(session["max_tokens"])
+                if session.get("max_tokens")
+                else (650 if channel == "messenger" and chosen_profile == "chat_general" else None)
+            )
+        )
+        chosen_temp = (
+            temperature
+            if temperature is not None
+            else (_think_temperature(session) if session.get("think") else None)
+        )
         eff = reasoning_effort if reasoning_effort is not None else _think_effort(session)
         extra_eff = {"reasoning_effort": eff} if eff and _accepts_kwarg(chat_completion, "reasoning_effort") else {}
         extra_ht = {"hard_timeout": hard_timeout} if hard_timeout and _accepts_kwarg(chat_completion, "hard_timeout") else {}
@@ -3308,7 +3331,7 @@ def run_chat(
             model=model,
             route_id=route_id,
             max_tokens=chosen_max,
-            temperature=temperature if temperature is not None else _think_temperature(session),
+            temperature=chosen_temp,
             timeout=timeout,
             telemetry=tel,
             site=site,
@@ -3415,6 +3438,9 @@ def run_chat(
                 cost_usd=0.0,
                 meta={"error": type(exc).__name__, "error_code": exc.code, "profile_id": "chat_fast_tools"},
             )
+            clarify_res = _fallback_clarify_result()
+            if clarify_res is not None:
+                return clarify_res
             text = _no_llm_text(
                 "error",
                 tools_suffix=_SUMMARY_MISSING if tool_bits else "",
@@ -3467,6 +3493,9 @@ def run_chat(
                     "profile_id": default_profile_id,
                 },
             )
+            clarify_res = _fallback_clarify_result()
+            if clarify_res is not None:
+                return clarify_res
             text = _no_llm_text(
                 "error",
                 tools_suffix="\n\n(LLM nere — visar verktygsdata.)",
@@ -3516,6 +3545,9 @@ def run_chat(
                         "profile_id": default_profile_id,
                     },
                 )
+                clarify_res = _fallback_clarify_result()
+                if clarify_res is not None:
+                    return clarify_res
                 text = _no_llm_text("error", tools_suffix="\n\n(LLM nere - visar verktygsdata.)")
                 return ChatResult(
                     text=text,
@@ -3612,6 +3644,9 @@ def run_chat(
                         "profile_id": default_profile_id,
                     },
                 )
+                clarify_res = _fallback_clarify_result()
+                if clarify_res is not None:
+                    return clarify_res
                 text = _no_llm_text("error", tools_suffix="\n\n(LLM nere — visar verktygsdata.)")
                 return ChatResult(
                     text=text,

@@ -30,6 +30,7 @@ from ecom_ops.bot.chat_agent import (
     CAPABILITIES_RE,
     CASES_INTENT_RE,
     FALLBACK_BUDGET,
+    FALLBACK_ERROR,
     FALLBACK_NO_KEY,
     MARKETING_INTENT_RE,
     OPS_INTENT_RE,
@@ -1008,26 +1009,16 @@ class BotHandler:
                 return self._handle_cancel_command(chat_id, cancel_args)
             return self._bind_actions_in_reply(chat_id, as_reply(oc))
 
-        # Attach any pending screenshot(s) from the prior photo-only message and clear once consumed.
+        # Attach any pending screenshot(s) from the prior photo-only message;
+        # cleared in _run_llm_chat only after run_chat completes without error.
         state = self.store.get(chat_id)
         session_dict = dict((state or {}).get("session") or {})
-        had_pending_images = bool(session_dict.get("pending_image_paths"))
         pending_images = _normalize_inbound_image_paths(
             session_dict.get("pending_image_paths")
         )
         effective_images = _normalize_inbound_image_paths(
             [*pending_images, *incoming_images]
         )
-        if had_pending_images:
-            self._update_session_atomic(
-                chat_id,
-                pop_session_keys=("pending_image_paths",),
-            )
-            if isinstance(state, dict) and isinstance(state.get("session"), dict):
-                state = dict(state)
-                cleaned_session = dict(state["session"])
-                cleaned_session.pop("pending_image_paths", None)
-                state["session"] = cleaned_session
 
         # Continue multi-turn flows (confirm writes, escalate, order id prompt)
         if state and state.get("flow"):
@@ -2721,7 +2712,7 @@ class BotHandler:
             prior_picks=picks,
             image_paths=image_paths,
         )
-        if reply.actions is None and reply.text in {FALLBACK_NO_KEY, FALLBACK_BUDGET}:
+        if reply.actions is None and reply.text in {FALLBACK_NO_KEY, FALLBACK_BUDGET, FALLBACK_ERROR}:
             read_prompt = _OFFLINE_READ_OPTION_PROMPTS.get(picked_option_id)
             if read_prompt:
                 return self._run_llm_chat(
@@ -2807,14 +2798,14 @@ class BotHandler:
             channel=self.channel,
             conversation_id=conversation_id,
         )
-        if "pending_image_paths" in session:
-            session.pop("pending_image_paths", None)
-            pop_session_keys.append("pending_image_paths")
+        had_pending_images = "pending_image_paths" in session
+        chat_session = dict(session)
+        chat_session.pop("pending_image_paths", None)
         history = list(prev.get("messages") or [])
         prior_digest = str(prev.get("tool_digest") or "")
         chat_kwargs: dict[str, Any] = {
             "history": history,
-            "session": session,
+            "session": chat_session,
             "prior_digest": prior_digest,
             "sticky_order_id": session.get("last_order_id"),
             "sticky_case_id8": session.get("last_case_id8"),
@@ -2843,6 +2834,11 @@ class BotHandler:
         if image_paths and _accepts_kwarg(run_chat, "image_paths"):
             chat_kwargs["image_paths"] = list(image_paths)
         result = run_chat(message, **chat_kwargs)
+        is_fallback_error = (getattr(result, "text", None) or "") == FALLBACK_ERROR
+        if had_pending_images and not is_fallback_error:
+            session.pop("pending_image_paths", None)
+            if "pending_image_paths" not in pop_session_keys:
+                pop_session_keys.append("pending_image_paths")
 
         review_plan_id = getattr(result, "review_stage_plan_id", None)
         review_plan_row: dict[str, Any] | None = None

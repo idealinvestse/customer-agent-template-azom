@@ -435,19 +435,23 @@ def _send_attachments(
     *,
     reply_to_message_id: int | None = None,
     rate_limiter: PerChatRateLimiter | None = None,
-) -> None:
+) -> tuple[int, int]:
     if not attachments:
-        return
+        return 0, 0
     try:
         validated = safe_workspace_attachments(attachments)
-    except Exception:
-        return
+    except Exception as exc:
+        _record_poller_error("telegram_attachments", exc, label="validate_attachments")
+        return 0, 0
     reply_to = _valid_message_id(reply_to_message_id)
     limiter = rate_limiter if rate_limiter is not None else _DEFAULT_RATE_LIMITER
+    sent = 0
+    attempted = 0
     for index, item in enumerate(validated):
         photo_path = Path(item)
         if photo_path.suffix.lower() != ".png" or not photo_path.is_file():
             continue
+        attempted += 1
         try:
             _call_supported(
                 _send_photo,
@@ -458,12 +462,16 @@ def _send_attachments(
                 reply_to_message_id=reply_to if index == 0 else None,
                 rate_limiter=limiter,
             )
+            sent += 1
         except TelegramApiError as exc:
             if exc.status_code == 429 and exc.retry_after:
                 limiter.record_retry_after(chat_id, exc.retry_after)
+            _record_poller_error("telegram_attachments", exc, label="send_photo")
             continue
-        except Exception:
+        except Exception as exc:
+            _record_poller_error("telegram_attachments", exc, label="send_photo")
             continue
+    return sent, attempted
 
 
 def _send_reply(
@@ -490,13 +498,25 @@ def _send_reply(
             params["reply_markup"] = reply.reply_markup
         call_telegram_api(_api, token, "sendMessage", **params)
     if reply.attachments:
-        _send_attachments(
+        sent_count, attempted_count = _send_attachments(
             token,
             chat_id,
             reply.attachments,
             reply_to_message_id=reply_to,
             rate_limiter=_DEFAULT_RATE_LIMITER,
         )
+        if attempted_count > 0 and sent_count == 0:
+            try:
+                call_telegram_api(
+                    _api,
+                    token,
+                    "sendMessage",
+                    chat_id=chat_id,
+                    text="⚠️ Skärmdumpen kunde inte skickas via Telegram (se dashboarden).",
+                    _http_timeout=10,
+                )
+            except Exception as exc:
+                _record_poller_error("telegram_attachments", exc, label="send_failure_notice")
 
 
 def _utf16_length(text: str) -> int:
@@ -619,7 +639,7 @@ class _LiveTelegramTurn:
                 _api,
                 self.token,
                 method,
-                _http_timeout=4,
+                _http_timeout=10,
                 **params,
             )
         except TelegramApiError as exc:
@@ -630,7 +650,8 @@ class _LiveTelegramTurn:
             ):
                 return {"ok": False, "missing_message": True}
             return {}
-        except Exception:
+        except Exception as exc:
+            _record_poller_error("telegram_live_turn", exc, label=f"safe_api:{method}")
             return {}
 
         if isinstance(result, dict) and result.get("ok"):
@@ -1028,13 +1049,21 @@ class _LiveTelegramTurn:
                 canonical_chunks, reply_markup=reply.reply_markup
             )
             if synced and reply.attachments:
-                _send_attachments(
+                sent_count, attempted_count = _send_attachments(
                     self.token,
                     self.chat_id,
                     reply.attachments,
                     reply_to_message_id=self.reply_to_message_id,
                     rate_limiter=self.rate_limiter,
                 )
+                if attempted_count > 0 and sent_count == 0:
+                    notice = "\n\n⚠️ Skärmdumpen kunde inte skickas via Telegram (se dashboarden)."
+                    updated_chunks = _telegram_safe_chunks(
+                        f"{reply.text}{notice}", limit=self._CHUNK_LIMIT
+                    )
+                    self._sync_answer_chunks(
+                        updated_chunks, reply_markup=reply.reply_markup
+                    )
             return synced
 
     def fail(self, *, error_class: str | None = None) -> None:
@@ -1491,7 +1520,7 @@ def _worker(token: str, handler: BotHandler, store: TelegramJobStore, stopped: t
         try:
             job = store.claim_next(lease_seconds=JOB_LEASE_SECONDS)
             if job is None:
-                stopped.wait(0.25)
+                store.wait_for_work(timeout=2.0, stop_event=stopped)
                 continue
             _process_job(token, handler, store, job, stopped=stopped)
         except Exception as exc:
@@ -2427,6 +2456,7 @@ def main() -> int:
     def request_shutdown(_signum, _frame) -> None:
         shutdown_requested.set()
         stopped.set()
+        store.notify_work()
 
     signal.signal(signal.SIGTERM, request_shutdown)
     signal.signal(signal.SIGINT, request_shutdown)
@@ -2547,6 +2577,7 @@ def main() -> int:
                             _record_poller_error("telegram_poller", maint_exc, label="maintenance")
     finally:
         stopped.set()
+        store.notify_work()
         if research_pool is not None:
             try:
                 research_pool.stop(timeout=2.0)
