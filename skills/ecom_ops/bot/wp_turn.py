@@ -1611,15 +1611,10 @@ def dispatch_wp_tool_loop(
             review_stage_plan_id=review_stage_plan_id,
             file_stage_plan_id=file_stage_plan_id,
         )
-        has_completed_preview_or_stage = bool(
-            file_stage_plan_id
-            or review_stage_plan_id
-            or (created_plan and bool(attachments))
-        )
         if (
             state.prompt_mode == "chat_wp_file"
             and wp_loop.calls >= 1
-            and (not has_completed_preview_or_stage or bool(discovered["stop_reason"]))
+            and (not created_plan or bool(discovered["stop_reason"]))
         ):
             last_user_txt = next(
                 (
