@@ -7,6 +7,7 @@ import os
 import re
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -22,13 +23,18 @@ from ecom_ops.bot.catalog import (
 from ecom_ops.bot.change_clarifier import (
     MAX_CLARIFY_ROUNDS,
     ClarificationProposal,
+    _iter_tool_json_spans,
     build_clarification_prompt_hint,
     build_fallback_clarification,
     detect_change_ambiguity,
+    extract_bare_tool_calls,
     has_clarify_tag,
+    has_tool_call_artifact,
+    known_tool_names,
     parse_clarify_block,
     render_clarification_message,
     strip_clarify_tags,
+    strip_tool_call_artifacts,
 )
 from ecom_ops.bot.dialog_actions import (
     PendingAction,
@@ -301,10 +307,21 @@ SYSTEM_PROMPT, _SYSTEM_PROMPT_VERSION = _build_system_prompt(mode="chat_wp_file"
 
 _STREAM_CONTROL_TAG_PUSH_RE = re.compile(r"<\s*/?\s*(?:tool_call|clarify)(?=[\s>/])", re.I)
 _STREAM_CONTROL_TAG_ANY_RE = re.compile(r"<\s*/?\s*(?:tool_call|clarify)\b", re.I)
+_STREAM_PREAMBLE_TOKENS = (
+    "quicklich",
+    "commentary",
+    "analysis",
+    "assistantcommentary",
+    "assistant",
+)
+_STREAM_PREAMBLE_TO_RE = re.compile(r"^to=[a-z0-9_.:-]*$", re.I)
+_STREAM_PREAMBLE_TAIL_RE = re.compile(
+    r"(?i)(?:^|(?<=\n))[ \t]*(?:quicklich|commentary|analysis|assistant(?:commentary)?|to=[a-z0-9_.:-]+)[ \t\r\n]*$"
+)
 
 
 class _SafeTextStream:
-    """Stream natural text while withholding model tool-call and clarify protocol markers."""
+    """Stream natural text while withholding tool-call, bare JSON, preamble, and clarify markers."""
 
     _MARKER_NAMES = ("tool_call", "clarify")
 
@@ -330,6 +347,10 @@ class _SafeTextStream:
         except Exception:
             pass
 
+    @staticmethod
+    def _strip_trailing_preamble(prefix: str) -> str:
+        return _STREAM_PREAMBLE_TAIL_RE.sub("", prefix or "")
+
     @classmethod
     def _trailing_partial_len(cls, combined: str) -> int:
         last_lt = combined.rfind("<")
@@ -346,20 +367,137 @@ class _SafeTextStream:
             return len(tail)
         return 0
 
+    @staticmethod
+    def _could_be_bare_tool_json_prefix(tail: str) -> bool:
+        if not tail.startswith("{") or len(tail) > 512:
+            return False
+        after = tail[1:].lstrip()
+        if not after:
+            return True
+        if after[0] != '"':
+            return False
+        # Still inside first key before closing quote
+        second_quote = after.find('"', 1)
+        if second_quote < 0:
+            return '"name"'.startswith(after)
+        first_key = after[1:second_quote]
+        if first_key != "name":
+            return False
+        rest = after[second_quote + 1 :].lstrip()
+        if not rest:
+            return True
+        if rest[0] != ":":
+            return False
+        val = rest[1:].lstrip()
+        if not val:
+            return True
+        if val[0] != '"':
+            return False
+        val_end = val.find('"', 1)
+        known = known_tool_names()
+        if val_end < 0:
+            name_prefix = val[1:]
+            return any(tool.startswith(name_prefix) for tool in known)
+        tool_name = val[1:val_end].strip()
+        return tool_name in known
+
+    @classmethod
+    def _pending_hold_index(cls, combined: str) -> int:
+        n = len(combined)
+        hold = n
+
+        # 1. Partial <tool_call / <clarify tag
+        lt_hold = cls._trailing_partial_len(combined)
+        if lt_hold:
+            hold = min(hold, n - lt_hold)
+
+        # 2. Partial ```json fenced tool call (or trailing 1-2 backticks)
+        if combined.endswith("``"):
+            hold = min(hold, n - 2)
+        elif combined.endswith("`"):
+            hold = min(hold, n - 1)
+        last_bt = combined.rfind("```")
+        if last_bt >= 0 and (n - last_bt) <= 560:
+            fence_tail = combined[last_bt + 3 :]
+            if "```" not in fence_tail:
+                if "\n" not in fence_tail and "{" not in fence_tail:
+                    hdr = fence_tail.strip().lower()
+                    if not hdr or "json".startswith(hdr):
+                        hold = min(hold, last_bt)
+                else:
+                    hdr_before = fence_tail.split("{", 1)[0].strip().lower()
+                    if hdr_before in {"", "json"}:
+                        if "{" not in fence_tail:
+                            if len(fence_tail) <= 16:
+                                hold = min(hold, last_bt)
+                        else:
+                            brace_part = fence_tail[fence_tail.index("{") :]
+                            if cls._could_be_bare_tool_json_prefix(brace_part):
+                                hold = min(hold, last_bt)
+
+        # 3. Partial bare {"name": "<known_tool>"...} object
+        scan_from = max(0, n - 512)
+        while scan_from < n:
+            brace = combined.find("{", scan_from)
+            if brace < 0:
+                break
+            if cls._could_be_bare_tool_json_prefix(combined[brace:]):
+                hold = min(hold, brace)
+                break
+            scan_from = brace + 1
+
+        # 4. Channel preamble line (e.g. "quicklich\n" before tool JSON or <clarify>)
+        trimmed_right = combined.rstrip(" \t\r\n")
+        line_start = trimmed_right.rfind("\n") + 1 if trimmed_right else 0
+        line_body = combined[line_start:]
+        stripped_line = line_body.lstrip(" \t")
+        if stripped_line and len(stripped_line) <= 48:
+            parts = stripped_line.split(None, 1)
+            if parts:
+                tok = parts[0].lower()
+                if len(parts) == 1 and len(stripped_line) == len(parts[0]):
+                    if any(p.startswith(tok) for p in _STREAM_PREAMBLE_TOKENS) or _STREAM_PREAMBLE_TO_RE.fullmatch(tok):
+                        hold = min(hold, line_start)
+                elif any(tok == p for p in _STREAM_PREAMBLE_TOKENS) or (
+                    tok.startswith("to=") and _STREAM_PREAMBLE_TO_RE.fullmatch(tok)
+                ):
+                    rest_after = stripped_line[len(parts[0]) :].lstrip(" \t\r\n")
+                    if not rest_after:
+                        hold = min(hold, line_start)
+                    else:
+                        rest_idx = n - len(rest_after)
+                        if rest_idx >= hold:
+                            hold = min(hold, line_start)
+
+        if hold < n:
+            preamble_m = _STREAM_PREAMBLE_TAIL_RE.search(combined[:hold])
+            if preamble_m is not None:
+                hold = min(hold, preamble_m.start())
+
+        return hold
+
     def push(self, delta: str) -> None:
         if self.blocked or not delta:
             return
         combined = self.pending + delta
         hit = _STREAM_CONTROL_TAG_PUSH_RE.search(combined)
+        spans = _iter_tool_json_spans(combined)
+        cut_pos: int | None = None
         if hit is not None:
-            self._emit(combined[: hit.start()])
+            cut_pos = hit.start()
+        if spans:
+            span_start = spans[0][0]
+            if cut_pos is None or span_start < cut_pos:
+                cut_pos = span_start
+        if cut_pos is not None:
+            self._emit(self._strip_trailing_preamble(combined[:cut_pos]))
             self.pending = ""
             self.blocked = True
             return
-        hold = self._trailing_partial_len(combined)
-        if hold:
-            self._emit(combined[:-hold])
-            self.pending = combined[-hold:]
+        hold_idx = self._pending_hold_index(combined)
+        if hold_idx < len(combined):
+            self._emit(combined[:hold_idx])
+            self.pending = combined[hold_idx:]
         else:
             self._emit(combined)
             self.pending = ""
@@ -368,6 +506,8 @@ class _SafeTextStream:
         if (
             _STREAM_CONTROL_TAG_ANY_RE.search(content or "") is not None
             or _STREAM_CONTROL_TAG_ANY_RE.search(self.pending) is not None
+            or has_tool_call_artifact(content or "")
+            or has_tool_call_artifact(self.pending)
         ):
             self.pending = ""
             self.blocked = True
@@ -441,12 +581,38 @@ _SOFT_ERROR_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 
 def _strip_control_tags(text: str) -> str:
-    """Remove any leaked ``<tool_call>`` or ``<clarify>`` protocol blocks and tags."""
+    """Remove any leaked ``<tool_call>`` or ``<clarify>`` blocks, bare tool JSON, and tags."""
     raw = str(text or "")
     if not raw:
         return ""
     cleaned = _CONTROL_TAG_BLOCK_RE.sub("", raw)
-    return _CONTROL_TAG_STRIP_RE.sub("", cleaned)
+    cleaned = _CONTROL_TAG_STRIP_RE.sub("", cleaned)
+    return strip_tool_call_artifacts(cleaned)
+
+
+def _parse_model_tool_call(content: str) -> tuple[str, dict[str, Any]] | None:
+    """Parse a tagged, fenced, or bare registered tool call from model output."""
+    raw = content or ""
+    if _accepts_kwarg(parse_tool_call, "allow_bare"):
+        parsed = parse_tool_call(raw, allow_bare=True)  # type: ignore[call-arg]
+        if parsed is not None:
+            return parsed
+    else:
+        parsed = parse_tool_call(raw)
+        if parsed is not None:
+            return parsed
+    bare = extract_bare_tool_calls(raw)
+    return bare[0] if bare else None
+
+
+def _parse_all_model_tool_calls(content: str) -> list[tuple[str, dict[str, Any]]]:
+    """Extract all tagged, fenced, and bare registered tool calls in order."""
+    raw = content or ""
+    calls = extract_bare_tool_calls(raw)
+    if calls:
+        return calls
+    single = _parse_model_tool_call(raw)
+    return [single] if single is not None else []
 
 
 def _inspect_research_tool_outcome(name: str, text: str) -> tuple[bool, str, str | None]:
@@ -894,9 +1060,14 @@ def _clip_history_for_profile(
     for item in sliced:
         role = str(item.get("role") or "user")
         content = str(item.get("content") or "")
-        if role == "assistant" and len(content) > max_assistant_chars:
-            half = max(100, (max_assistant_chars - 24) // 2)
-            content = f"{content[:half]}\n...[kortad]...\n{content[-half:]}"
+        if role == "assistant":
+            if has_tool_call_artifact(content) or "<clarify" in content.lower():
+                content = _strip_control_tags(content)
+                if not content.strip():
+                    continue
+            if len(content) > max_assistant_chars:
+                half = max(100, (max_assistant_chars - 24) // 2)
+                content = f"{content[:half]}\n...[kortad]...\n{content[-half:]}"
         prepared.append({"role": role, "content": content})
     kept: list[dict[str, str]] = []
     total = 0
@@ -1360,7 +1531,7 @@ def _fulfill_model_tool_call(
     on_enqueue: Callable[[Any], None] | None = None,
 ) -> tuple[str, int | None] | None:
     """Run a model-written read or research tool. Never return the protocol or a write."""
-    parsed_call = parse_tool_call(content or "")
+    parsed_call = _parse_model_tool_call(content or "")
     if parsed_call is None:
         return None
     raw_name, args = parsed_call
@@ -2266,7 +2437,7 @@ def _run_fast_read_loop(
             raise
         round_elapsed_ms = int(round((time.monotonic() - round_t0) * 1000))
         cost += added
-        parsed = parse_tool_call(content or "")
+        parsed = _parse_model_tool_call(content or "")
         if not parsed:
             emit_progress(
                 on_progress,
@@ -2280,7 +2451,7 @@ def _run_fast_read_loop(
                     outcome="svar klart",
                 ),
             )
-            if "<tool_call>" in (content or "").lower():
+            if has_tool_call_artifact(content or ""):
                 clean_content = _strip_control_tags(content or "").strip()
                 if clean_content:
                     return clean_content, cost, shown
@@ -2519,9 +2690,11 @@ def _run_non_wp_read_loop(
     cursor = offset
     web_calls = 0
     fetch_calls = 0
+    batch_seq = 0
     tool_outputs: list[tuple[str, str]] = []
     started_research_id: str | None = None
     allowed_tools = frozenset(RESEARCH_TOOL_NAMES) | _READ_LOOP_TOOLS
+    parallel_safe_tools = allowed_tools - {"web_research_start"}
 
     def _safe_clear() -> None:
         if clear_stream:
@@ -2559,7 +2732,7 @@ def _run_non_wp_read_loop(
         except Exception:
             return _format_non_wp_tool_fallback(tool_outputs), total_cost, shown, started_research_id
         clean_synth = _strip_control_tags(synth_text or "").strip()
-        if not clean_synth or parse_tool_call(synth_text or "") is not None:
+        if not clean_synth or _parse_model_tool_call(synth_text or "") is not None:
             return (
                 clean_synth or _format_non_wp_tool_fallback(tool_outputs),
                 total_cost,
@@ -2569,9 +2742,9 @@ def _run_non_wp_read_loop(
         return clean_synth, total_cost, shown, started_research_id
 
     while True:
-        parsed_call = parse_tool_call(loop_content or "")
-        if not parsed_call:
-            if "<tool_call>" in (loop_content or "").lower():
+        parsed_calls = _parse_all_model_tool_calls(loop_content or "")
+        if not parsed_calls:
+            if has_tool_call_artifact(loop_content or ""):
                 clean_fallback = _strip_control_tags(loop_content).strip()
                 if tool_outputs:
                     return (
@@ -2587,7 +2760,178 @@ def _run_non_wp_read_loop(
                 ), total_cost, shown, started_research_id
             return loop_content, total_cost, shown, started_research_id
 
-        raw_tool_name, parsed_args = parsed_call
+        if (
+            len(parsed_calls) > 1
+            and all(str(n or "").strip() in parallel_safe_tools for n, _a in parsed_calls)
+        ):
+            _safe_clear()
+            steers = _poll_steers()
+            if steers:
+                messages.append({"role": "assistant", "content": _strip_control_tags(loop_content)[:4000]})
+                messages.extend({"role": "user", "content": s} for s in steers)
+                try:
+                    loop_content, added = complete_synth(messages)
+                    total_cost += added
+                except Exception:
+                    if tool_outputs:
+                        return _format_non_wp_tool_fallback(tool_outputs), total_cost, shown, started_research_id
+                    raise
+                continue
+
+            elapsed = time.monotonic() - started_at
+            if elapsed >= max_seconds:
+                return _synthesize_final(
+                    f"Tidsgränsen ({int(max_seconds)}s) är nådd. "
+                    "Sammanfatta hämtade resultat tydligt på svenska enligt SOUL.md med källor och utan fler <tool_call>."
+                )
+
+            batch_calls: list[tuple[str, dict[str, Any]]] = []
+            for raw_n, raw_a in parsed_calls:
+                tname = str(raw_n or "").strip()
+                is_fetch = tname == "web_fetch_extract"
+                if is_fetch and fetch_calls >= max_fetches:
+                    continue
+                if not is_fetch and web_calls >= max_web_calls:
+                    continue
+                if is_fetch:
+                    fetch_calls += 1
+                else:
+                    web_calls += 1
+                batch_calls.append((tname, raw_a))
+
+            if not batch_calls:
+                return _synthesize_final(
+                    "Verktygsgränsen är nådd. "
+                    "Sammanfatta hämtade resultat tydligt på svenska enligt SOUL.md med källor och utan fler <tool_call>."
+                )
+
+            batch_seq += 1
+            batch_id = f"nonwp-batch-{batch_seq}"
+            batch_size = len(batch_calls)
+            prov = _provenance()
+            peer_id = _peer_id_from_conversation(channel, conversation_id)
+            step_meta: list[tuple[str, str, str, float]] = []
+            base_idx = web_calls + fetch_calls - batch_size
+            for idx, (tname, _targs) in enumerate(batch_calls, start=1):
+                tlabel = _MODEL_TOOL_LABELS.get(tname, tname)
+                sid = f"model-tool-{base_idx + idx}-{tname or 'call'}"
+                emit_progress(
+                    on_progress,
+                    ProgressEvent(
+                        step_id=sid,
+                        tool=tname or "tool",
+                        label=tlabel,
+                        phase="started",
+                        step_index=base_idx + idx,
+                        provenance=prov,
+                        batch_id=batch_id,
+                        batch_size=batch_size,
+                        legacy_text=f"🔧 {tlabel} pågår…",
+                    ),
+                )
+                step_meta.append((sid, tname, tlabel, time.monotonic()))
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                futures = [
+                    pool.submit(
+                        _fulfill_model_tool_call,
+                        json.dumps({"name": tname, "arguments": targs}, ensure_ascii=False),
+                        domain=domain,
+                        offset=cursor,
+                        actor=actor,
+                        channel=channel,
+                        peer_id=peer_id,
+                        taint=taint,
+                        on_enqueue=on_enqueue,
+                    )
+                    for tname, targs in batch_calls
+                ]
+                batch_results: list[tuple[tuple[str, int | None] | None, Exception | None]] = []
+                for fut in futures:
+                    try:
+                        batch_results.append((fut.result(), None))
+                    except Exception as exc:
+                        batch_results.append((None, exc))
+
+            wrapped_msgs: list[dict[str, str]] = []
+            for (sid, tname, tlabel, t0), (fulfilled, exc) in zip(step_meta, batch_results, strict=True):
+                tool_elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+                if exc is not None or not fulfilled:
+                    emit_progress(
+                        on_progress,
+                        ProgressEvent(
+                            step_id=sid,
+                            tool=tname or "tool",
+                            label=tlabel,
+                            phase="failed",
+                            elapsed_ms=tool_elapsed_ms,
+                            provenance=prov,
+                            outcome="resultat kunde inte hämtas",
+                            error_class=type(exc).__name__ if exc is not None else "tool_unavailable",
+                            batch_id=batch_id,
+                            batch_size=batch_size,
+                            legacy_text=f"⚠️ {tlabel}: resultat kunde inte hämtas",
+                        ),
+                    )
+                    continue
+                body_out, next_shown = fulfilled
+                if next_shown is not None:
+                    shown = next_shown
+                    cursor = next_shown
+                tool_outputs.append((tname, body_out))
+                if tname in RESEARCH_TOOL_NAMES:
+                    ok, outcome, prov_override = _inspect_research_tool_outcome(tname, str(body_out))
+                    eff_prov = prov_override or prov
+                else:
+                    ok, outcome = _inspect_tool_outcome(tname or "tool", str(body_out))
+                    eff_prov = prov
+                emit_progress(
+                    on_progress,
+                    ProgressEvent(
+                        step_id=sid,
+                        tool=tname or "tool",
+                        label=tlabel,
+                        phase="completed" if ok else "failed",
+                        elapsed_ms=tool_elapsed_ms,
+                        provenance=eff_prov,
+                        outcome=outcome,
+                        error_class=None if ok else "soft_error",
+                        batch_id=batch_id,
+                        batch_size=batch_size,
+                        legacy_text=f"✓ {tlabel}: {outcome}" if ok else f"⚠️ {tlabel}: {outcome}",
+                    ),
+                )
+                wrapped_msgs.append({"role": "user", "content": _wrap_non_wp_tool_for_llm(tname, body_out)})
+
+            if not wrapped_msgs:
+                if tool_outputs:
+                    return _format_non_wp_tool_fallback(tool_outputs), total_cost, shown, started_research_id
+                return (
+                    "Verktygsanropen kunde inte köras. Kontrollera parametrarna och försök igen."
+                ), total_cost, shown, started_research_id
+
+            cleaned_assistant = _strip_control_tags(loop_content)[:4000]
+            if cleaned_assistant:
+                messages.append({"role": "assistant", "content": cleaned_assistant})
+            messages.extend(wrapped_msgs)
+
+            round_steers = _poll_steers()
+            if round_steers:
+                messages.extend({"role": "user", "content": s} for s in round_steers)
+
+            if len(batch_calls) < len(parsed_calls) or (time.monotonic() - started_at) >= max_seconds:
+                return _synthesize_final(
+                    "Sammanfatta hämtade resultat tydligt på svenska enligt SOUL.md med källor och utan fler <tool_call>."
+                )
+
+            try:
+                loop_content, added = complete_synth(messages)
+                total_cost += added
+            except Exception:
+                return _format_non_wp_tool_fallback(tool_outputs), total_cost, shown, started_research_id
+            continue
+
+        raw_tool_name, parsed_args = parsed_calls[0]
         tool_name = str(raw_tool_name or "").strip()
         tool_payload = {"name": tool_name, "arguments": parsed_args}
 
@@ -3306,6 +3650,7 @@ def run_chat(
         reasoning_effort: str | None = None,
         hard_timeout: int | None = None,
         profile_id: str | None = None,
+        suppress_text_delta: bool = False,
     ) -> tuple[str, float]:
         chosen_profile = profile_id or default_profile_id
         chosen_max = (
@@ -3325,7 +3670,8 @@ def run_chat(
         eff = reasoning_effort if reasoning_effort is not None else _think_effort(session)
         extra_eff = {"reasoning_effort": eff} if eff and _accepts_kwarg(chat_completion, "reasoning_effort") else {}
         extra_ht = {"hard_timeout": hard_timeout} if hard_timeout and _accepts_kwarg(chat_completion, "hard_timeout") else {}
-        stream = _SafeTextStream(on_text_delta, on_text_reset, clear_stream)
+        use_stream = bool(on_text_delta) and not suppress_text_delta
+        stream = _SafeTextStream(on_text_delta, on_text_reset, clear_stream) if use_stream else None
         content, cost = chat_completion(
             prompt_messages,
             model=model,
@@ -3336,14 +3682,15 @@ def run_chat(
             telemetry=tel,
             site=site,
             actor=actor,
-            on_text_delta=stream.push if on_text_delta else None,
-            on_text_reset=stream.reset if on_text_delta else None,
+            on_text_delta=stream.push if stream is not None else None,
+            on_text_reset=stream.reset if stream is not None else None,
             **extra_eff,
             **extra_ht,
             **_profile_kwargs(chosen_profile, pin=session_pin),
             **_phase_kwargs(),
         )
-        stream.finish(content)
+        if stream is not None:
+            stream.finish(content)
         return content, cost
 
     system_prompt, prompt_version = _build_system_prompt(mode=prompt_mode)
@@ -3594,7 +3941,9 @@ def run_chat(
             wp_res_id = getattr(wp_loop, "last_research_id", None)
             if wp_res_id:
                 last_research_id = str(wp_res_id).strip().lower()
-        elif "<tool_call>" in (content or "").lower():
+        elif _parse_model_tool_call(content or "") is not None or has_tool_call_artifact(
+            content or ""
+        ):
             taint_order = str(pref.sticky_order_id or sticky_order_id or "").strip()
             taint_case = str(pref.sticky_case_id8 or sticky_case_id8 or "").strip()
             taint_ctx = (

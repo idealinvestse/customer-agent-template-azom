@@ -95,8 +95,28 @@ class ProgressEvent:
     outcome: str | None = None
     error_class: str | None = None
     legacy_text: str | None = None
+    retry_count: int = 0
+    batch_id: str | None = None
+    batch_size: int | None = None
 
     def sanitized(self) -> ProgressEvent:
+        try:
+            retry_val = max(0, min(99, int(self.retry_count or 0)))
+        except (TypeError, ValueError):
+            retry_val = 0
+        batch_id_val = (
+            sanitize_status_fragment(self.batch_id, max_len=48) or None
+            if self.batch_id
+            else None
+        )
+        batch_size_val: int | None = None
+        if self.batch_size is not None:
+            try:
+                parsed_bs = int(self.batch_size)
+                if parsed_bs >= 1:
+                    batch_size_val = min(99, parsed_bs)
+            except (TypeError, ValueError):
+                batch_size_val = None
         return replace(
             self,
             step_id=sanitize_status_fragment(self.step_id, max_len=80) or "step",
@@ -128,6 +148,9 @@ class ProgressEvent:
                 if self.legacy_text
                 else None
             ),
+            retry_count=retry_val,
+            batch_id=batch_id_val,
+            batch_size=batch_size_val,
         )
 
 
@@ -230,6 +253,8 @@ def format_progress_line(event: ProgressEvent) -> str:
     elif ev.step_index is not None:
         step_prefix = f"[#{ev.step_index}] "
 
+    retry_tag = f" ↻{ev.retry_count}" if ev.retry_count > 0 else ""
+
     meta_parts: list[str] = []
     if ev.detail:
         meta_parts.append(ev.detail)
@@ -243,21 +268,21 @@ def format_progress_line(event: ProgressEvent) -> str:
 
     if ev.phase in {"started", "running"} or ev.phase in RESEARCH_PHASE_LABELS:
         tail = ev.outcome or "pågår…"
-        return f"{icon} {step_prefix}{label}{meta} — {tail}{dur}"
+        return f"{icon} {step_prefix}{label}{retry_tag}{meta} — {tail}{dur}"
     if ev.phase == "failed":
         err = f" ({ev.error_class})" if ev.error_class else ""
         tail = ev.outcome or f"misslyckades{err}"
         if err and ev.error_class not in tail:
             tail = f"{tail}{err}"
-        return f"{icon} {step_prefix}{label}{meta} — {tail}{dur}"
+        return f"{icon} {step_prefix}{label}{retry_tag}{meta} — {tail}{dur}"
     if ev.phase == "skipped":
         tail = ev.outcome or "ej körd"
-        return f"{icon} {step_prefix}{label}{meta} — {tail}{dur}"
+        return f"{icon} {step_prefix}{label}{retry_tag}{meta} — {tail}{dur}"
     if ev.phase in {"steer", "route_switch", "info"}:
         tail = f": {ev.outcome}" if ev.outcome else ""
-        return f"{icon} {step_prefix}{label}{meta}{tail}{dur}"
+        return f"{icon} {step_prefix}{label}{retry_tag}{meta}{tail}{dur}"
     tail = ev.outcome or "resultat mottaget"
-    return f"{icon} {step_prefix}{label}{meta} — {tail}{dur}"
+    return f"{icon} {step_prefix}{label}{retry_tag}{meta} — {tail}{dur}"
 
 
 def mark_event_consumer(fn: Callable[[Any], None]) -> Callable[[Any], None]:
@@ -321,6 +346,7 @@ class LiveStatusBoard:
         self.started_at = started_at if started_at is not None else time.monotonic()
         self.step_order: list[str] = []
         self.steps_by_id: dict[str, str] = {}
+        self.events_by_id: dict[str, ProgressEvent] = {}
         self.raw_lines: list[str] = ["⏳ Tar hand om din fråga…"]
         self.model_phase: str = ""
         self.model_route: str = ""
@@ -329,6 +355,7 @@ class LiveStatusBoard:
         self.hard_timeout_s: int | None = None
         self.steer_count: int = 0
         self.terminal_line: str = ""
+        self.finished_ok: bool | None = None
 
     def record(self, item: ProgressEvent | str, *, now: float | None = None) -> str:
         """Record a structured event (in-place by step_id) or plain progress string."""
@@ -341,6 +368,7 @@ class LiveStatusBoard:
             if ev.step_id not in self.steps_by_id:
                 self.step_order.append(ev.step_id)
             self.steps_by_id[ev.step_id] = line
+            self.events_by_id[ev.step_id] = ev
             if not self.raw_lines or self.raw_lines[-1] != line:
                 self.raw_lines.append(line)
             # Clear active model phase banner once a concrete tool step starts after it
@@ -453,16 +481,119 @@ class LiveStatusBoard:
         self.model_phase = ""
         self.model_phase_started_at = None
         if cancelled:
+            self.finished_ok = False
             self.terminal_line = f"🛑 Avbrutet efter {total_dur}"
             self.raw_lines.append("🛑 Arbetet avbröts")
         elif not ok:
+            self.finished_ok = False
             err = f" ({sanitize_status_fragment(error_class, max_len=50)})" if error_class else ""
             self.terminal_line = f"⚠️ Arbetet avbröts av ett fel{err} · {total_dur}"
             self.raw_lines.append("⚠️ Arbetet avbröts av ett tekniskt fel")
         else:
-            route_note = f" · {self.model_route}" if self.model_route else ""
-            self.terminal_line = f"✓ Svar klart · {total_dur}{route_note}"
+            self.finished_ok = True
+            total_steps = len(self.step_order)
+            batch_count = len(
+                {ev.batch_id for ev in self.events_by_id.values() if ev.batch_id}
+            )
+            total_retries = sum(ev.retry_count for ev in self.events_by_id.values())
+            summary_parts = ["✓ Svar klart"]
+            if total_steps > 0:
+                summary_parts.append(f"{total_steps} steg")
+            if batch_count > 0:
+                summary_parts.append(f"{batch_count} parallell")
+            if total_retries > 0:
+                summary_parts.append(f"↻{total_retries}")
+            if total_dur:
+                summary_parts.append(total_dur)
+            if self.model_route:
+                summary_parts.append(self.model_route)
+            self.terminal_line = " · ".join(summary_parts)
             self.raw_lines.append("✓ Svar klart")
+
+    def _is_important_finished_step(self, sid: str) -> bool:
+        ev = self.events_by_id.get(sid)
+        line = self.steps_by_id.get(sid, "")
+        if ev is not None:
+            if ev.phase in {"failed", "steer", "route_switch"}:
+                return True
+            if ev.tool in {
+                "wp_preview_page",
+                "wp_open_review_workspace",
+                "wp_workspace_fork",
+                "wp_propose_file_edit",
+                "wp_workspace_page_draft",
+            }:
+                return True
+        low = line.lower()
+        return any(
+            marker in low
+            for marker in ("⚠️", "🛑", "wr-", "fe-", "förhandsvis", "preview", "sandlåda")
+        )
+
+    def _select_finished_step_ids(self) -> tuple[list[str], int]:
+        """Select up to 6 key steps for a compact finished card (warnings/previews + recent)."""
+        total = len(self.step_order)
+        if total <= 6:
+            return list(self.step_order), 0
+        important = {sid for sid in self.step_order if self._is_important_finished_step(sid)}
+        tail_budget = max(2, 6 - min(len(important), 4))
+        tail = set(self.step_order[-tail_budget:])
+        keep_set = important | tail
+        # Preserve original order and keep total compact (<= 6 unless all are important)
+        ordered = [sid for sid in self.step_order if sid in keep_set]
+        if len(ordered) > 6:
+            # Prefer important steps first, then latest tail steps
+            imp_ordered = [sid for sid in self.step_order if sid in important]
+            if len(imp_ordered) >= 6:
+                ordered = imp_ordered[-6:]
+            else:
+                needed = 6 - len(imp_ordered)
+                tail_only = [sid for sid in self.step_order if sid not in important][-needed:]
+                final_set = set(imp_ordered) | set(tail_only)
+                ordered = [sid for sid in self.step_order if sid in final_set]
+        return ordered, max(0, total - len(ordered))
+
+    def _render_step_ids(self, step_ids: list[str]) -> list[str]:
+        """Render step lines, grouping concurrent ``batch_id`` steps under a tree header."""
+        batch_counts: dict[str, int] = {}
+        for sid in step_ids:
+            ev = self.events_by_id.get(sid)
+            if ev is not None and ev.batch_id:
+                batch_counts[ev.batch_id] = batch_counts.get(ev.batch_id, 0) + 1
+
+        out: list[str] = []
+        emitted_batches: set[str] = set()
+        for sid in step_ids:
+            ev = self.events_by_id.get(sid)
+            bid = ev.batch_id if ev is not None else None
+            is_batch = bool(
+                bid
+                and (
+                    batch_counts.get(bid, 0) > 1
+                    or (ev is not None and (ev.batch_size or 0) > 1)
+                )
+            )
+            if not is_batch or bid is None:
+                out.append(self.steps_by_id[sid])
+                continue
+            if bid in emitted_batches:
+                continue
+            emitted_batches.add(bid)
+            group_sids = [
+                cand
+                for cand in step_ids
+                if self.events_by_id.get(cand) is not None
+                and self.events_by_id[cand].batch_id == bid
+            ]
+            declared_size = max(
+                (self.events_by_id[g].batch_size or 0) for g in group_sids
+            )
+            display_size = max(len(group_sids), declared_size)
+            out.append(f"⚡ Parallellt ({display_size} verktyg)")
+            for idx, gsid in enumerate(group_sids):
+                branch = "└─" if idx == len(group_sids) - 1 else "├─"
+                out.append(f"{branch} {self.steps_by_id[gsid]}")
+        return out
 
     def render(self, *, now: float | None = None) -> str:
         """Render the complete live status card within Telegram's UTF-16 budget."""
@@ -485,14 +616,16 @@ class LiveStatusBoard:
         if self.title:
             lines.append(f"Uppgift: {self.title}")
 
-        # Steps (keep most recent MAX_VISIBLE_STEPS, preserving earliest context indicator if truncated)
-        visible_ids = self.step_order[-self.MAX_VISIBLE_STEPS :]
-        hidden = len(self.step_order) - len(visible_ids)
+        # Steps: compact finished card for successful long runs (>6 steps), else trailing window
+        if self.terminal_line and self.finished_ok is True and len(self.step_order) > 6:
+            visible_ids, hidden = self._select_finished_step_ids()
+        else:
+            visible_ids = self.step_order[-self.MAX_VISIBLE_STEPS :]
+            hidden = len(self.step_order) - len(visible_ids)
         if hidden > 0:
             lines.append(f"… ({hidden} tidigare steg klara)")
         if visible_ids:
-            for sid in visible_ids:
-                lines.append(self.steps_by_id[sid])
+            lines.extend(self._render_step_ids(visible_ids))
         elif not self.terminal_line:
             lines.append("⏳ Tar hand om din fråga…")
 

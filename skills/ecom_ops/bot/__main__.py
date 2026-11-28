@@ -27,6 +27,7 @@ from ecom_ops.bot.job_store import (
 )
 from ecom_ops.bot.openclaw_commands import TELEGRAM_MENU_COMMANDS
 from ecom_ops.bot.progress_events import (
+    RESEARCH_PHASE_LABELS,
     LiveStatusBoard,
     ProgressEvent,
     format_progress_line,
@@ -757,6 +758,7 @@ class _LiveTelegramTurn:
         self.status_message_id = self._message_id(result)
         self.last_status_edit = now
         if self.status_message_id is not None:
+            self.timer.cancel()
             self._last_rendered_status = text
             self.rate_limiter.record_edit(self.chat_id)
             self._persist_ids()
@@ -766,6 +768,11 @@ class _LiveTelegramTurn:
     def _refresh_status(self, *, force: bool = False) -> None:
         now = time.monotonic()
         if self.status_message_id is None:
+            if self.answer_message_ids:
+                if self._flush_timer is not None:
+                    self._flush_timer.cancel()
+                    self._flush_timer = None
+                return
             if not force:
                 if now - self.started_at < getattr(self, "status_delay", self._STATUS_DELAY):
                     return
@@ -825,7 +832,16 @@ class _LiveTelegramTurn:
                 line = self.board.record(item)
                 if line and (not self.status_lines or self.status_lines[-1] != line):
                     self.status_lines.append(line)
-                self._refresh_status()
+                immediate = (
+                    self.status_message_id is None
+                    and not self.answer_message_ids
+                    and item.tool != "model_router"
+                    and (
+                        item.phase in {"started", "running"}
+                        or item.phase in RESEARCH_PHASE_LABELS
+                    )
+                )
+                self._refresh_status(force=immediate)
             return
         value = " ".join(str(item or "").split())[: self._STATUS_CLIP]
         if not value:
