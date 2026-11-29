@@ -188,7 +188,7 @@ tar -czf "$TARBALL" \
 
 # --- 3) Retention: drop backup dirs older than KEEP days ---
 log "Pruning backups older than ${KEEP} days"
-find "$BACKUP_DIR" -maxdepth 1 -type d -name '20*' -mtime +${KEEP} -exec rm -rf {} + 2>/dev/null || true
+find "$BACKUP_DIR" -maxdepth 1 -type d -name '20*' -mtime "+${KEEP}" -exec rm -rf {} + 2>/dev/null || true
 
 # --- 4) Manifest ---
 {
