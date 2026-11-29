@@ -526,7 +526,13 @@ def test_stub_checks_are_not_passed_and_do_not_open_preview(monkeypatch, tmp_pat
     files = [("functions.php", "<?php\n")]
     results = run_catalog("theme", files, "low")
     assert suite_status("theme", files, "low", results) == "checks_incomplete"
-    assert all(row["status"] != "passed" for row in results if row["job"] != "woo_static")
+    for row in results:
+        if row["job"] == "php_lint" and row["status"] == "passed":
+            assert row["executed"] is True
+            assert row["simulated"] is False
+            assert row["exit_code"] == 0
+        elif row["job"] != "woo_static":
+            assert row["status"] != "passed"
     browser = run_job("browser_smoke", "theme", [("style.css", "body{}")], "low")
     assert browser["status"] == "unavailable"
     assert browser["availability"] == "unavailable"

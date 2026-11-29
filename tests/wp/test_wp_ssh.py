@@ -261,8 +261,9 @@ def test_sftp_refuses_bad_login_before_a_socket(tmp_path, monkeypatch):
         reader.list_dir(themes)
     assert missing_identity.value.error_class == "SshIdentityMissing"
     key_path = tmp_path / "ssh-keys" / "stage"
-    key_path.parent.mkdir(parents=True)
+    key_path.parent.mkdir(mode=0o700, parents=True)
     key_path.write_text("not-a-key\n", encoding="utf-8")
+    key_path.chmod(0o600)
     with pytest.raises(TransportError) as rejected:
         reader.list_dir(themes)
     assert rejected.value.error_class == "SshIdentityRejected"
@@ -327,8 +328,9 @@ def test_host_key_is_compared_before_authentication(tmp_path, monkeypatch):
 
     private = paramiko.RSAKey.generate(2048)
     key_path = tmp_path / "ssh-keys" / "stage"
-    key_path.parent.mkdir(parents=True)
+    key_path.parent.mkdir(mode=0o700, parents=True)
     private.write_private_key_file(str(key_path))
+    key_path.chmod(0o600)
     public = f"{private.get_name()} {private.get_base64()}"
     monkeypatch.setattr("ecom_ops.integrations.wp_files_ssh.socket.create_connection", connect)
     monkeypatch.setattr("ecom_ops.integrations.wp_files_ssh.paramiko.Transport", FakeTransport)
