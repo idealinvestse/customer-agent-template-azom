@@ -56,6 +56,8 @@ För äldre knappcallbacks (`order:set:*`, `cases:approve:*`, `product:desc:*`) 
 
 ### Live-status och strömmande svar
 
+Vid en bekräftad WordPress-uppgift visar statuskortet vilket steg som pågår, genomförda verktygssteg och **Omtag** med nästa steg. Ett modellsvar som bara säger ”jag börjar” räknas inte som arbete. För en ny sida skiljer Dawg mellan sparat `wr-*`-utkast och en renderad förhandsvisning av samma utkast. Om körningen stannar visas **WordPress-uppgiften är inte klar**. Skriv **fortsätt** i samma chatt för att använda den sparade kontrollpunkten (giltig i två timmar); det betyder inte att något körs i bakgrunden efter delsvar. Inget publiceras eller godkänns av ett omtag.
+
 Längre textturer, slash-kommandon och godkända åtgärder visar ett strukturerat, flimmerfritt och bubbelordnat live-statuskort (`ProgressEvent` → `LiveStatusBoard`) och vid fritext även ett separat svarutkast:
 
 1. **Bubbelordning och direkt verktygsstatus:** Statuskortet skapas direkt (utan 1,5 s väntetid) så snart ett konkret verktygs- eller researchsteg startar, medan enbart `model_router`-händelser respekterar statusfördröjningen. Om ett svarutkast redan har skickats (`answer_message_ids`) skapas aldrig något nytt statuskort nedanför svarsbubblan. Statuskortet svarar på användarens ursprungsmeddelande (`reply_to_message_id` + `allow_sending_without_reply`).

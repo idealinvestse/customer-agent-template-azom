@@ -439,9 +439,9 @@ def test_bot_handler_multi_round_pick_double_click_and_go(env_setup, monkeypatch
 
     # Confirm via clarify:go -> passes clarification_confirmed=True
     r3 = bot.handle_callback(100, go_cb)
-    assert "Bekräftat" in r3.text
+    assert "kunde inte verifieras som klar" in r3.text
     assert r3.actions is None
-    assert len(calls) == 3
+    assert len(calls) == 4  # confirmation plus one bounded replan
     assert "bekräftat inriktningen" in str(calls[2]["messages"]).lower()
     state3 = cstore.get(100)
     assert state3 is None or state3.get("flow") is None
@@ -449,7 +449,7 @@ def test_bot_handler_multi_round_pick_double_click_and_go(env_setup, monkeypatch
     # Double-click on clarify:go is also rejected
     dup_go = bot.handle_callback(100, go_cb)
     assert "redan hanterat eller utgånget" in dup_go.text.lower()
-    assert len(calls) == 3
+    assert len(calls) == 4
 
 
 def test_bot_handler_clarify_other_and_cancel_and_max_rounds(env_setup, monkeypatch):
@@ -496,7 +496,8 @@ def test_bot_handler_clarify_other_and_cancel_and_max_rounds(env_setup, monkeypa
     # Pick on round 3 -> next_round=4 > MAX_CLARIFY_ROUNDS -> confirmed, raw <clarify> stripped!
     r5 = bot.handle_callback(100, pick3)
     assert "<clarify>" not in r5.text.lower()
-    assert "Fortsätter nu." in r5.text
+    assert "kunde inte verifieras som klar" in r5.text
+    assert "Fortsätter nu." not in r5.text
     assert r5.actions is None
 
 
@@ -1104,7 +1105,7 @@ def test_explicit_site_hint_injected_on_domain_mention(env_setup, monkeypatch):
         actor="oscar",
         clarification_confirmed=True,
     )
-    assert "mock-shop" in res.text
+    assert res.wp_ops_context["pending_wp_task"]["site_id"] == "mock-shop"
     assert seen_profiles[0] == "wp_tool_router"
     sys_text = "\n".join(
         str(m.get("content") or "") for m in seen_messages if m.get("role") == "system"
@@ -1227,10 +1228,11 @@ def test_swedish_new_page_requests_route_to_chat_wp_file(env_setup, monkeypatch)
         "designa en thankyou sida på azom.no",
         "bygg en ny kampanjsida med exempelprodukter",
     ):
+        count = len(seen_profiles)
         res = run_chat(prompt, actor="oscar", clarification_confirmed=True)
-        assert "sandbox" in res.text.lower()
-
-    assert seen_profiles == ["wp_tool_router", "wp_tool_router"]
+        assert "Inget sparat sidutkast" in res.text
+        assert seen_profiles[count] == "wp_tool_router"
+        assert len(seen_profiles) == count + 2
 
 
 def test_clarify_other_long_note_preserves_closing_bracket_dedups_and_survives_picks(
@@ -1296,7 +1298,7 @@ def test_clarify_other_long_note_preserves_closing_bracket_dedups_and_survives_p
         if str(btn.payload).startswith("clarify:pick:")
     )
     r3 = bot.handle_callback(100, pick2_cb)
-    assert "sandbox" in r3.text.lower()
+    assert "Inget sparat sidutkast" in r3.text
     sys_r3 = "\n".join(
         str(m.get("content") or "") for m in calls[-1] if m.get("role") == "system"
     )

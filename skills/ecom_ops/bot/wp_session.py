@@ -23,7 +23,7 @@ RESEARCH_ID_RE = re.compile(r"^res-[0-9a-f]{12}$")
 SITE_ID_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 SAFE_TOOL_NAME_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
-_VALID_STOP_REASONS = frozenset({"time_budget", "call_budget", "incomplete", ""})
+_VALID_STOP_REASONS = frozenset({"time_budget", "call_budget", "incomplete", "cancelled", ""})
 MAX_PENDING_COMPLETED_TOOLS = 12
 MAX_REVIEW_HASH_CACHE = 24
 MAX_REVIEW_RESEARCH_IDS = 10
@@ -132,6 +132,8 @@ def build_pending_wp_task(
     preview_path: str | None = None,
     focus_selector: str | None = None,
     stop_reason: str | None = None,
+    page_preview_required: bool = False,
+    draft_plan_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Build a bounded ``pending_wp_task`` dict for ``wp_ops_context`` storage."""
     clean_site = str(site_id or "").strip()
@@ -150,6 +152,8 @@ def build_pending_wp_task(
         "preview_path": _normalize_preview_path(preview_path),
         "focus_selector": _normalize_focus_selector(focus_selector),
         "stop_reason": _normalize_stop_reason(stop_reason),
+        "page_preview_required": page_preview_required,
+        "draft_plan_id": _normalize_wp_plan_id(draft_plan_id),
         "updated_at": datetime.now(UTC).isoformat(),
     }
 
@@ -184,6 +188,8 @@ def valid_pending_wp_task(
         "preview_path": _normalize_preview_path(task.get("preview_path")),
         "focus_selector": _normalize_focus_selector(task.get("focus_selector")),
         "stop_reason": _normalize_stop_reason(task.get("stop_reason")),
+        "page_preview_required": task.get("page_preview_required") is True,
+        "draft_plan_id": _normalize_wp_plan_id(task.get("draft_plan_id")),
         "updated_at": updated_raw,
     }
 

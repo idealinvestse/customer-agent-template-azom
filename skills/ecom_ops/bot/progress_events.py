@@ -365,7 +365,10 @@ class LiveStatusBoard:
             if ev.phase == "steer":
                 self.steer_count += 1
             line = format_progress_line(ev)
-            if ev.step_id not in self.steps_by_id:
+            if ev.tool == "wp_loop_controller" and ev.step_id in self.steps_by_id:
+                self.step_order.remove(ev.step_id)
+                self.step_order.append(ev.step_id)
+            elif ev.step_id not in self.steps_by_id:
                 self.step_order.append(ev.step_id)
             self.steps_by_id[ev.step_id] = line
             self.events_by_id[ev.step_id] = ev
@@ -489,6 +492,10 @@ class LiveStatusBoard:
             err = f" ({sanitize_status_fragment(error_class, max_len=50)})" if error_class else ""
             self.terminal_line = f"⚠️ Arbetet avbröts av ett fel{err} · {total_dur}"
             self.raw_lines.append("⚠️ Arbetet avbröts av ett tekniskt fel")
+        elif (controller := self.events_by_id.get("wp-file-controller")) is not None and controller.phase == "failed":
+            self.finished_ok = False
+            self.terminal_line = f"⚠️ WordPress-uppgiften är inte klar · {total_dur}"
+            self.raw_lines.append(self.terminal_line)
         else:
             self.finished_ok = True
             total_steps = len(self.step_order)
@@ -517,6 +524,7 @@ class LiveStatusBoard:
             if ev.phase in {"failed", "steer", "route_switch"}:
                 return True
             if ev.tool in {
+                "wp_loop_controller",
                 "wp_preview_page",
                 "wp_open_review_workspace",
                 "wp_workspace_fork",
@@ -701,7 +709,7 @@ class LiveStatusBoard:
                 if ev.retry_count > 0:
                     meta_parts.append(f"↻{ev.retry_count}")
                 meta = f" ({' · '.join(meta_parts)})" if meta_parts else ""
-                if ev.phase in {"route_switch", "steer"} and ev.outcome and not meta_parts:
+                if (ev.phase in {"route_switch", "steer"} or ev.tool == "wp_loop_controller") and ev.outcome and not meta_parts:
                     meta = f" ({ev.outcome})"
                 elif ev.phase == "failed" and ev.error_class and not ev.detail:
                     meta = f" ({' · '.join([ev.error_class, *meta_parts])})"

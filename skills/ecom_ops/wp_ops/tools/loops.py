@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 from ecom_ops.rbac import resolve_actor
 from ecom_ops.wp_ops.tools.context import valid_context
+from ecom_ops.wp_ops.tools.loop_controller import WpLoopController
 from ecom_ops.wp_ops.tools.loop_state import (
     FileLoopState,
     LoopBudget,
@@ -1346,6 +1347,10 @@ def run_bounded_file_tool_loop(
     before_tool: Callable[[], list[str]] | None = None,
     allow_wp_first: bool = False,
     read_only_only: bool = False,
+    require_action: bool = False,
+    require_page_preview: bool = False,
+    prior_draft_plan: str | None = None,
+    allow_clarification: bool = True,
 ) -> ToolLoopResult:
     """Run file, workspace, and WP read tools (with parallel batching) in one bounded turn."""
     content = initial_content or ""
@@ -1356,7 +1361,9 @@ def run_bounded_file_tool_loop(
         max_calls=4,
     )
     allowed_first = _ALL_WP_TOOL_NAMES if allow_wp_first else ALL_FILE_TOOLS
-    if not parsed_first_list or parsed_first_list[0][0] not in allowed_first:
+    require_action = require_action and not read_only_only
+    require_page_preview = require_page_preview and require_action
+    if not require_action and (not parsed_first_list or parsed_first_list[0][0] not in allowed_first):
         return ToolLoopResult(False, content)
     from ecom_ops.bot.progress_events import ProgressEvent, emit_progress
 
@@ -1367,6 +1374,14 @@ def run_bounded_file_tool_loop(
         policy.max_wall_seconds if policy.max_wall_seconds is not None else policy.max_seconds
     )
     max_nudges = int(_facade_attr("FILE_LOOP_MAX_CONTINUATION_NUDGES", FILE_LOOP_MAX_CONTINUATION_NUDGES))
+    controller = WpLoopController(on_progress, max_nudges, require_page_preview)
+    if require_page_preview and prior_draft_plan and REVIEW_PLAN_RE.fullmatch(prior_draft_plan):
+        controller.draft_plan = prior_draft_plan
+        controller.draft_site = memory.get("site_id")
+    if require_action and not memory.get("site_id"):
+        resolve_single_site = getattr(loop_tools, "_resolve_single_live_site", None)
+        if callable(resolve_single_site):
+            memory["site_id"] = resolve_single_site(actor)
     loop_state = FileLoopState()
     builder = LoopResultBuilder(
         budget=LoopBudget(policy=policy),
@@ -1374,11 +1389,11 @@ def run_bounded_file_tool_loop(
         operation_ids=list(memory.get("operation_ids", [])),
         include_file_fields=True,
         completed_tools=loop_state.completed_tools,
+        draft_plan_id=controller.draft_plan,
     )
     phase_completer = _PhaseCompleter(complete, complete_deep, on_phase_change)
     next_content = content
     malformed_retries = 0
-    nudge_count = 0
     verify_nudge_sent = False
     last_tool_name = ""
     prev_streak_tool = ""
@@ -1387,6 +1402,29 @@ def run_bounded_file_tool_loop(
     step_retries: dict[int, int] = {}
     clarify_rejections = 0
     loop_wall_start = time.perf_counter()
+    if require_action:
+        controller.status("running", "WordPress-uppgift påbörjad", f"Nästa: {controller.next_step}")
+
+    def _partial(stop_reason: str, reason: str | None = None, exc: Exception | None = None) -> ToolLoopResult:
+        if controller.draft_site:
+            builder.site_id = controller.draft_site
+        elif not builder.site_id and stop_reason != "cancelled":
+            reason = "Ange vilken WordPress-sajt uppgiften gäller." + (f" {reason}" if reason else "")
+        text = controller.partial(reason)
+        return builder.build(
+            True, format_file_results_sv(builder.results, text),
+            append_review_notice=True, stop_reason=stop_reason, model_error=exc is not None, exc=exc,
+        )
+
+    def _wall_elapsed() -> float:
+        return max(0.0, time.perf_counter() - loop_wall_start)
+
+    def _can_clarify(text: str) -> bool:
+        if not allow_clarification or not _CLARIFY_TAG_ANY_RE.search(text or ""):
+            return False
+        from ecom_ops.bot.change_clarifier import parse_clarify_block
+
+        return parse_clarify_block(text, original_request="") is not None
 
     def _has_plan_or_preview() -> bool:
         if (
@@ -1403,6 +1441,35 @@ def run_bounded_file_tool_loop(
             and (row["plan_id"].startswith("wr-") or row["plan_id"].startswith("fe-"))
             for row in builder.results
         )
+
+    def _record_evidence(cname: str, output: ToolOutput) -> None:
+        controller.observe(
+            cname, output.data, site=output.site_id,
+            has_render=bool(output.attachments) or output.data.get("preview_html_ready") is True,
+        )
+        builder.draft_plan_id = controller.draft_plan
+
+    def _steer_at_checkpoint() -> tuple[bool, str, ToolLoopResult | None]:
+        from ecom_ops.bot.chat_agent import ChatCancelled
+
+        try:
+            steered, revised, error = _apply_steers(
+                before_tool=before_tool,
+                builder=builder,
+                messages=messages,
+                next_content=next_content,
+                completer=phase_completer.select(reads=builder.budget.reads, calls=builder.budget.calls),
+                on_progress=on_progress,
+                step_prefix=policy.step_prefix,
+                error_formatter=format_file_results_sv,
+            )
+        except ChatCancelled:
+            if not require_action:
+                raise
+            return False, next_content, _partial("cancelled", "Arbetet avbröts vid en kontrollpunkt.")
+        if error is not None and require_action:
+            error = _partial("incomplete", "Modellen kunde inte väga in följdfrågan.")
+        return steered, revised, error
 
     def _record_post_tool(cname: str, cargs: dict[str, Any], output: ToolOutput) -> None:
         nonlocal last_tool_name, prev_streak_tool, same_tool_streak, last_strategy_hint
@@ -1460,17 +1527,12 @@ def run_bounded_file_tool_loop(
             last_strategy_hint = ""
 
     while True:
-        while _has_tool_directive(next_content, allowed_names=_ALL_WP_TOOL_NAMES):
-            steered, next_content, steer_err = _apply_steers(
-                before_tool=before_tool,
-                builder=builder,
-                messages=messages,
-                next_content=next_content,
-                completer=phase_completer.select(reads=builder.budget.reads, calls=builder.budget.calls),
-                on_progress=on_progress,
-                step_prefix=policy.step_prefix,
-                error_formatter=format_file_results_sv,
-            )
+        while _has_tool_directive(next_content, allowed_names=_ALL_WP_TOOL_NAMES) and not (
+            require_action and _CLARIFY_TAG_ANY_RE.search(next_content or "")
+        ):
+            if require_action and _wall_elapsed() >= effective_wall_max:
+                return _partial("time_budget", "Tidsgränsen är nådd.")
+            steered, next_content, steer_err = _steer_at_checkpoint()
             if steer_err is not None:
                 return steer_err
             if steered:
@@ -1494,6 +1556,8 @@ def run_bounded_file_tool_loop(
                 )
                 if retried:
                     continue
+                if require_action:
+                    return _partial("incomplete", "Verktygsanropet gick inte att tolka.")
                 return builder.build(True, "Det verktygsanropet kunde inte valideras. Ingen fil ändrades.")
 
             name, arguments = parsed_calls[0]
@@ -1589,6 +1653,8 @@ def run_bounded_file_tool_loop(
 
             using_preview_bonus = False
             if builder.budget.calls >= policy.max_calls:
+                if require_action:
+                    return _partial("call_budget", "Verktygsgränsen är nådd.")
                 if (
                     name == "wp_preview_page"
                     and loop_state.patched_plan_id is not None
@@ -1624,6 +1690,8 @@ def run_bounded_file_tool_loop(
             pre_limit = builder.budget.check_file_pre_call(name)
             if pre_limit is not None:
                 reason, budget_desc, is_timeout = pre_limit
+                if require_action:
+                    return _partial("time_budget" if is_timeout else "call_budget", f"Budgetgräns: {budget_desc}.")
                 return _finish_file_on_budget(
                     builder=builder,
                     messages=messages,
@@ -1633,6 +1701,11 @@ def run_bounded_file_tool_loop(
                     budget_desc=budget_desc,
                     is_timeout=is_timeout,
                 )
+
+            if require_page_preview and prior_draft_plan and name not in PARALLEL_SAFE_TOOLS and not (
+                name == "wp_preview_page" and arguments.get("plan_id") == prior_draft_plan
+            ):
+                return _partial("incomplete", "En fortsättning verifierar först det redan sparade utkastet.")
 
             remaining_calls = max(0, policy.max_calls - builder.budget.calls)
             raw_batch = (
@@ -1878,7 +1951,19 @@ def run_bounded_file_tool_loop(
                 w_key = web_cache_key(name, arguments)
                 is_web_cached = w_key is not None and w_key in loop_state.web_cache
                 pre_web = None if is_web_cached else builder.budget.check_web_pre_call(name)
-                if pre_web is not None:
+                spec = TOOL_REGISTRY.get(name)
+                duplicate = require_action and spec is not None and (
+                    spec.mutates_workspace or spec.plan_kind is not None
+                    or name in {"web_research_start", "wp_open_review_workspace"}
+                ) and not controller.allow_mutation(name, safe_site, arguments)
+                if duplicate:
+                    output = ToolOutput({
+                        **error_payload("DuplicateWorkspaceStep", site_id=safe_site),
+                        "hint": "Kontrollera vad som sparades innan du väljer nästa steg. Upprepa inte skrivningen.",
+                    }, site_id=safe_site)
+                    elapsed = 0.0
+                    builder.budget.calls += 1
+                elif pre_web is not None:
                     output = ToolOutput(pre_web, site_id=safe_site)
                     elapsed = 0.0
                     builder.budget.calls += 1
@@ -1896,11 +1981,21 @@ def run_bounded_file_tool_loop(
                         budget=builder.budget,
                         using_preview_bonus=using_preview_bonus,
                     )
+                if require_page_preview:
+                    _record_evidence(name, output)
+                raw_output = output
                 output, encoded = builder.budget.enforce_result_size(
                     output,
                     fallback_site_id=safe_site,
                     tool_name=name,
                 )
+                if controller.preview_verified and output is not raw_output:
+                    # The model payload is capped independently of the verified preview reply.
+                    data = {key: raw_output.data[key] for key in (
+                        "ok", "status", "site_id", "plan_id", "risk", "review_path",
+                        "preview_kind", "preview_path", "preview_url", "preview_html_ready",
+                    ) if key in raw_output.data}
+                    output = ToolOutput(data, site_id=raw_output.site_id, attachments=raw_output.attachments)
                 ok = output.data.get("ok") is True
                 err_cls = None if ok else (error_class_token(output.data.get("error_class")) or "ToolFailed")
                 recovery_stayed = (
@@ -1947,11 +2042,23 @@ def run_bounded_file_tool_loop(
                 if same_tool_streak >= 2 and last_strategy_hint:
                     messages.append({"role": "system", "content": last_strategy_hint})
 
-            wall_elapsed = max(0.0, time.perf_counter() - loop_wall_start)
+            if require_action and before_tool is not None and not controller.preview_verified:
+                steered, next_content, steer_err = _steer_at_checkpoint()
+                if steer_err is not None:
+                    return steer_err
+                if steered:
+                    continue
+
+            if require_page_preview and controller.preview_verified:
+                break
+
+            wall_elapsed = _wall_elapsed()
             builder.budget.wall_seconds = wall_elapsed
             tool_over = builder.budget.tool_seconds - policy.max_seconds
             wall_over = wall_elapsed - effective_wall_max
             if tool_over > 0 or wall_over > 0:
+                if require_action:
+                    return _partial("time_budget", "Tidsgränsen är nådd.")
                 overtime = max(tool_over, wall_over)
                 grace = min(15.0, policy.max_seconds * 0.25)
                 if (
@@ -1997,6 +2104,10 @@ def run_bounded_file_tool_loop(
                 )(messages)
                 builder.budget.add_cost(cost)
             except Exception as exc:
+                if require_action:
+                    if _wall_elapsed() >= effective_wall_max:
+                        return _partial("time_budget", "Tidsgränsen är nådd.", exc)
+                    return _partial("incomplete", "Modellen kunde inte välja nästa steg.", exc)
                 return builder.build(
                     True,
                     format_file_results_sv(
@@ -2010,23 +2121,32 @@ def run_bounded_file_tool_loop(
 
         wall_elapsed = max(0.0, time.perf_counter() - loop_wall_start)
         builder.budget.wall_seconds = wall_elapsed
+        if require_page_preview and controller.preview_verified:
+            controller.status("completed", "Sidutkast och förhandsvisning klara", "Nästa: granska förhandsvisningen.")
+            return builder.build(
+                True,
+                f"Sidutkastet i {controller.draft_plan} har renderats som en fristående förhandsvisning. "
+                "Nästa steg: granska utkastet innan något godkänns. Inget har publicerats.",
+                append_review_notice=True,
+            )
         if (
             loop_state.patched_plan_id is not None
             and not loop_state.preview_ran
             and not loop_state.checks_ran
+            and not require_page_preview
             and not read_only_only
             and not _CLARIFY_TAG_ANY_RE.search(next_content or "")
         ):
             if (
                 not verify_nudge_sent
-                and nudge_count < max_nudges
+                and controller.replans < max_nudges
                 and builder.budget.calls < policy.max_calls
                 and builder.budget.tool_seconds <= policy.max_seconds
                 and wall_elapsed <= effective_wall_max
                 and not _EXPLICIT_BLOCKER_RE.search(next_content or "")
             ):
                 verify_nudge_sent = True
-                nudge_count += 1
+                controller.replan("Kontrollera arbetsytan med en förhandsvisning eller verifiering.")
                 nudge_len_before = len(messages)
                 messages.append({"role": "assistant", "content": (next_content or "")[:16000]})
                 verify_prompt = (
@@ -2076,13 +2196,15 @@ def run_bounded_file_tool_loop(
                 )
             break
         if (
-            nudge_count < max_nudges
-            and builder.budget.calls >= 1
+            controller.replans < max_nudges
+            and (builder.budget.calls >= 1 or require_action)
             and builder.budget.calls < policy.max_calls
             and builder.budget.tool_seconds <= policy.max_seconds
             and wall_elapsed <= effective_wall_max
-            and not _has_plan_or_preview()
-            and not _CLARIFY_TAG_ANY_RE.search(next_content or "")
+            and (require_page_preview or not _has_plan_or_preview())
+            and not (
+                _can_clarify(next_content) if require_action else _CLARIFY_TAG_ANY_RE.search(next_content or "")
+            )
         ):
             promises_next = bool(_PROMISE_NEXT_ACTION_RE.search(next_content or ""))
             active_sandbox = any(
@@ -2095,12 +2217,13 @@ def run_bounded_file_tool_loop(
             has_unblocked_retry = bool(last_strategy_hint) and not _EXPLICIT_BLOCKER_RE.search(
                 next_content or ""
             )
-            if promises_next or has_unblocked_retry or (
+            if (require_page_preview or (require_action and not loop_state.completed_tools)) or promises_next or has_unblocked_retry or (
                 active_sandbox and not _EXPLICIT_BLOCKER_RE.search(next_content or "")
             ):
-                nudge_count += 1
+                controller.replan(controller.next_step if require_page_preview else "Välj nästa konkreta verktygssteg.")
                 nudge_len_before = len(messages)
-                messages.append({"role": "assistant", "content": (next_content or "")[:16000]})
+                if not _CLARIFY_TAG_ANY_RE.search(next_content or ""):
+                    messages.append({"role": "assistant", "content": (next_content or "")[:16000]})
                 nudge_examples = (
                     "wp_get_product, wp_inspect_element eller <clarify>"
                     if read_only_only
@@ -2112,6 +2235,14 @@ def run_bounded_file_tool_loop(
                 )
                 if last_strategy_hint:
                     nudge_prompt = f"{last_strategy_hint}\n{nudge_prompt}"
+                if require_page_preview:
+                    nudge_prompt += (
+                        f" Sidutkastet är redan sparat i {controller.draft_plan}. Kör wp_preview_page "
+                        "för just den arbetsytan; återskapa inte utkastet."
+                        if controller.draft_plan else
+                        " För en ny sida: använd sajtens underlag och syntetiska exempel, "
+                        "öppna en isolerad arbetsyta och spara med wp_workspace_page_draft."
+                    )
                 messages.append({"role": "user", "content": nudge_prompt})
                 try:
                     nudged, cost = phase_completer.select(
@@ -2132,13 +2263,21 @@ def run_bounded_file_tool_loop(
                     next_content = nudged
                     if (
                         changed
-                        and nudge_count < max_nudges
+                        and controller.replans < max_nudges
                         and not _CLARIFY_TAG_ANY_RE.search(nudged or "")
                     ):
                         continue
                 break
         break
 
+    if (require_page_preview or (require_action and (
+        not loop_state.completed_tools or _PROMISE_NEXT_ACTION_RE.search(next_content or "")
+    ))) and not _can_clarify(next_content):
+        if _wall_elapsed() >= effective_wall_max or builder.budget.tool_seconds >= policy.max_seconds:
+            return _partial("time_budget", "Tidsgränsen är nådd.")
+        if builder.budget.calls >= policy.max_calls:
+            return _partial("call_budget", "Verktygsgränsen är nådd.")
+        return _partial("incomplete")
     if not (next_content or "").strip():
         return builder.build(
             True,

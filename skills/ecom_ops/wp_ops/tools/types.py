@@ -137,6 +137,7 @@ class ToolLoopResult:
     active_review_meta: dict[str, Any] | None = None
     stop_reason: str | None = None
     completed_tools: tuple[str, ...] = ()
+    draft_plan_id: str | None = None
 
 
 __all__ = [

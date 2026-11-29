@@ -724,7 +724,9 @@ def prepare_wp_turn(
         conversation_id=conversation_id,
     )
     try:
-        explicit_site_id = resolve_site_id_from_text(user_message)
+        explicit_site_id = resolve_site_id_from_text(user_message) or (
+            resolve_site_id_from_text(clarification_context) if clarification_context else ""
+        )
     except Exception:
         explicit_site_id = ""
     if explicit_site_id:
@@ -734,7 +736,9 @@ def prepare_wp_turn(
         except Exception:
             explicit_site_id = ""
 
-    is_new_page_request = bool(NEW_PAGE_CREATE_RE.search(user_message))
+    is_new_page_request = bool(NEW_PAGE_CREATE_RE.search(user_message) or (
+        clarification_context and NEW_PAGE_CREATE_RE.search(clarification_context)
+    ))
     wp_ctx_site = (
         str(wp_ops_context.get("site_id") or "").strip()
         if has_wp_site_context and isinstance(wp_ops_context, dict)
@@ -917,7 +921,9 @@ def prepare_wp_turn(
         )
     )
 
-    if has_wp_code_intent or has_vision_wp_intent or is_wp_continuation:
+    if has_wp_code_intent or has_vision_wp_intent or is_wp_continuation or (
+        is_new_page_request and bool(site_id) and not support_order_suppress
+    ):
         prompt_mode = "chat_wp_file"
         default_profile_id = "wp_tool_router"
     elif (
@@ -1019,6 +1025,8 @@ def append_wp_context_blocks(tool_block: str, state: WpTurnState) -> str:
                 cont_bits.append("needs_sandbox=true")
             if ptask.get("plan_id"):
                 ckpt_bits.append(f"plan_id={ptask['plan_id']}")
+            if ptask.get("draft_plan_id"):
+                ckpt_bits.append(f"saved_page_draft={ptask['draft_plan_id']}; rendera det, skapa det inte på nytt")
             if ptask.get("product_id"):
                 ckpt_bits.append(f"product_id={ptask['product_id']}")
             if ptask.get("preview_path"):
@@ -1425,6 +1433,8 @@ def dispatch_wp_tool_loop(
     on_phase_change: Callable[[dict[str, Any]], None] | None = None,
     read_only_only: bool = False,
     tool_calls: list[dict[str, Any]] | None = None,
+    require_action: bool = False,
+    allow_clarification: bool = True,
 ) -> WpLoopOutcome:
     """Dispatch initial model output through the bounded WP or file tool loop.
 
@@ -1433,6 +1443,9 @@ def dispatch_wp_tool_loop(
     """
     wp_tokens = max(session_max_tokens, 2048)
     file_tokens = 4096
+    require_action = require_action and state.prompt_mode == "chat_wp_file" and not read_only_only
+    pending = state.pending_wp_task if require_action and state.is_wp_continuation else None
+    require_page_preview = require_action and (state.is_new_page_request or bool(pending and pending.get("page_preview_required")))
 
     loop_context = state.wp_ops_context if state.has_wp_site_context else None
     if loop_context is None and state.site_id:
@@ -1501,7 +1514,7 @@ def dispatch_wp_tool_loop(
         return complete_stream(followup_messages, **kwargs)
 
     loop_initial_content = _normalize_wp_loop_content(content)
-    use_file_loop = use_file_tool_loop(content) or (
+    use_file_loop = require_action or use_file_tool_loop(content) or (
         state.prompt_mode == "chat_wp_file" and called_tool in WP_TOOL_NAMES
     )
     if use_file_loop:
@@ -1522,6 +1535,15 @@ def dispatch_wp_tool_loop(
         }
         if accepts_kwarg(run_file_loop_fn, "allow_wp_first"):
             file_loop_kwargs["allow_wp_first"] = state.prompt_mode == "chat_wp_file"
+        for key, value in {
+            "require_action": require_action,
+            "require_page_preview": require_page_preview,
+            "prior_draft_plan": pending.get("draft_plan_id") if pending else None,
+        }.items():
+            if value and accepts_kwarg(run_file_loop_fn, key):
+                file_loop_kwargs[key] = value
+        if require_action and accepts_kwarg(run_file_loop_fn, "allow_clarification"):
+            file_loop_kwargs["allow_clarification"] = allow_clarification
         if read_only_only and accepts_kwarg(run_file_loop_fn, "read_only_only"):
             file_loop_kwargs["read_only_only"] = True
         if accepts_kwarg(run_file_loop_fn, "complete_deep"):
@@ -1606,7 +1628,7 @@ def dispatch_wp_tool_loop(
         actor=actor,
         channel=channel,
         conversation_id=conversation_id,
-        site_id=wp_loop.site_id,
+        site_id=wp_loop.site_id or (state.site_id if require_action and loop_context else None),
         operation_ids=wp_loop.operation_ids,
     )
     created_plan = _has_created_plan(
@@ -1621,9 +1643,16 @@ def dispatch_wp_tool_loop(
             review_stage_plan_id=review_stage_plan_id,
             file_stage_plan_id=file_stage_plan_id,
         )
+        if pending and pending.get("site_id") == stored_context["site_id"]:
+            discovered["completed_tools"] = list(dict.fromkeys([
+                *(pending.get("completed_tools") or []), *discovered["completed_tools"],
+            ]))
+            for key in ("plan_id", "product_id", "preview_path", "focus_selector"):
+                if not discovered[key]:
+                    discovered[key] = pending.get(key)
         if (
             state.prompt_mode == "chat_wp_file"
-            and wp_loop.calls >= 1
+            and (wp_loop.calls >= 1 or (require_action and bool(discovered["stop_reason"])))
             and (not created_plan or bool(discovered["stop_reason"]))
         ):
             last_user_txt = next(
@@ -1650,6 +1679,9 @@ def dispatch_wp_tool_loop(
                 "needs_sandbox": needs_sandbox,
                 "last_tool": _last_loop_tool_name(messages, fallback=called_tool),
             }
+            if require_page_preview and accepts_kwarg(build_pending_fn, "page_preview_required"):
+                pending_kwargs["page_preview_required"] = True
+                pending_kwargs["draft_plan_id"] = getattr(wp_loop, "draft_plan_id", None)
             for opt_key in (
                 "completed_tools",
                 "plan_id",

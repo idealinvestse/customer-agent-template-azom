@@ -819,6 +819,7 @@ class LoopResultBuilder:
     review_meta: ReviewMetaTracker = field(default_factory=ReviewMetaTracker)
     include_file_fields: bool = False
     stop_reason: str | None = None
+    draft_plan_id: str | None = None
     completed_tools: list[str] = field(default_factory=list)
 
     @property
@@ -911,6 +912,7 @@ class LoopResultBuilder:
             ),
             stop_reason=resolved_stop_reason,
             completed_tools=completed,
+            draft_plan_id=self.draft_plan_id,
         )
 
 

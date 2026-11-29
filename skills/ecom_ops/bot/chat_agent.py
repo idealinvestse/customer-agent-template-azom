@@ -3887,6 +3887,11 @@ def run_chat(
     )
     fast_native_tools = wp_turn.resolve_fast_read_native_tools()
     non_wp_native_tools = wp_turn.resolve_non_wp_read_native_tools(include_fast_reads=True)
+    wp_action_required = not pre_clarify_pending and (
+        (clarification_confirmed and wp_state.prompt_mode == "chat_wp_file")
+        or (wp_state.is_new_page_request and wp_state.prompt_mode == "chat_wp_file")
+        or wp_state.is_wp_continuation
+    )
 
     def _complete_stream(
         prompt_messages: list[dict[str, str]],
@@ -4028,7 +4033,8 @@ def run_chat(
         return content, added
 
     use_read_loop = (
-        not wp_state.clarify_ctx_wp_code
+        not wp_action_required
+        and not wp_state.clarify_ctx_wp_code
         and not wp_state.clarify_ctx_wp_drift
         and not wp_state.active_review_followup
         and _use_read_tool_loop(
@@ -4093,15 +4099,16 @@ def run_chat(
                 ProgressEvent(
                     step_id="model-draft",
                     tool="model_router",
-                    label="Formulerar svar",
+                    label="Väljer första WordPress-steget" if wp_action_required else "Formulerar svar",
                     phase="running",
-                    legacy_text="💭 Formulerar svar…",
+                    legacy_text="Väljer första WordPress-steget…" if wp_action_required else "💭 Formulerar svar…",
                 ),
             )
             content, cost = _complete_stream(
                 messages,
                 max_tokens=initial_max_tokens,
                 profile_id=default_profile_id,
+                suppress_text_delta=wp_action_required,
             )
         except Exception as exc:
             emit_progress(
@@ -4199,6 +4206,13 @@ def run_chat(
             if pre_clarify_pending and _accepts_kwarg(dispatch_wp_tool_loop, "read_only_only")
             else {}
         )
+        if wp_action_required and _accepts_kwarg(dispatch_wp_tool_loop, "require_action"):
+            extra_wp_dispatch["require_action"] = True
+        if wp_action_required and _accepts_kwarg(dispatch_wp_tool_loop, "allow_clarification"):
+            extra_wp_dispatch["allow_clarification"] = (
+                not clarification_confirmed and clarify_round <= MAX_CLARIFY_ROUNDS
+                and pref.pending_action is None
+            )
         wp_loop = dispatch_wp_tool_loop(
             content=content,
             messages=messages,
