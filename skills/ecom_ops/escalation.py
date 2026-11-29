@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
-from enum import Enum
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -19,14 +19,14 @@ from ecom_ops.security import redact_secrets
 logger = logging.getLogger(__name__)
 
 
-class Severity(str, Enum):
+class Severity(StrEnum):
     LOW = "low"
     MEDIUM = "medium"
     HIGH = "high"
     CRITICAL = "critical"
 
 
-class EscalationReason(str, Enum):
+class EscalationReason(StrEnum):
     CRITICAL = "critical"
     CODE_EDIT = "code_edit"
     SSH_UNSAFE = "ssh_unsafe"

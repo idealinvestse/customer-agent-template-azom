@@ -7,11 +7,11 @@ import email
 import email.policy
 import email.utils
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 from typing import Any, Protocol
 
 
-class MailProvider(str, Enum):
+class MailProvider(StrEnum):
     GMAIL = "gmail"
     OUTLOOK = "outlook"
     EXCHANGE_GRAPH = "exchange_graph"
