@@ -283,6 +283,20 @@ WP_CONTEXT_CONTINUITY_RE = re.compile(
     re.I,
 )
 
+WP_AFFIRMATIVE_CONTINUE_RE = re.compile(
+    r"^\s*(?:"
+    r"ok(?:ej|ay|e)?|"
+    r"(?:ja,?\s+)?(?:k[öo]r(?:\s+p[åa])?|forts[äa]tt(?:\s+(?:enligt\s+plan|s[åa]|nu|d[åa]|"
+    r"med\s+(?:det|planen|sandl[åa]dan|f[öo]rhandsvisningen)))?|"
+    r"g[öo]r\s+(?:det|s[åa])|g[åa]\s+vidare)|"
+    r"(?:men\s+)?b[öo]rja(?:\s+(?:jobbet|arbetet))?(?:\s+(?:nu|d[åa](?:d[åa])?))?|"
+    r"japp|absolut|visst|l[åa]ter\s+bra|"
+    r"perfekt(?:\s*,?\s*(?:k[öo]r(?:\s+p[åa])?|forts[äa]tt|g[öo]r\s+det))?|"
+    r"yes(?:\s*,?\s*(?:please|continue|proceed|go\s+ahead))?|continue|proceed|go\s+ahead|sounds\s+good"
+    r")\s*[.!?,…]*\s*$",
+    re.I,
+)
+
 NEW_PAGE_CREATE_RE = re.compile(
     r"\b(?:"
     r"(?:skapa|bygg(?:a)?|designa|create|build)\s+"
@@ -294,7 +308,7 @@ NEW_PAGE_CREATE_RE = re.compile(
     r"(?:helt\s+)?ny(?:tt|a)?\s+(?:[a-zåäö0-9_-]+\s+){0,2}"
     r"(?:sid(?:a|an)|tacksid(?:a|an)|thank[- ]?you(?:\s*sida)?|"
     r"landningssid(?:a|an)|kampanjsid(?:a|an)|undersida|uppsell(?:sid(?:a|an))?|mall(?:en)?|page)|"
-    r"ny\s+(?:sid(?:a|an)|tacksid(?:a|an)|thank[- ]?you(?:\s*sida)?|"
+    r"ny\s+(?:snygg\s+)?(?:sid(?:a|an)|tacksid(?:a|an)|thank[- ]?you(?:\s*sida)?|"
     r"landningssid(?:a|an)|kampanjsid(?:a|an)|undersida)"
     r")\b",
     re.I,
@@ -480,6 +494,7 @@ __all__ = [
     "THEME_FALLTHROUGH_REFUSE_RE",
     "THEME_TOUCH_RE",
     "VISION_WP_INTENT_RE",
+    "WP_AFFIRMATIVE_CONTINUE_RE",
     "WP_CODE_FILE_RE",
     "WP_CODE_FALLTHROUGH_RE",
     "WP_CODE_INTENT_RE",

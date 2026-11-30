@@ -30,6 +30,17 @@ from ecom_ops.wp_ops.tools.workspace_io import (
 )
 
 
+def _live_preview_disabled_output(site_id: str) -> ToolOutput:
+    err = error_payload("LivePreviewDisabled")
+    err["hint"] = (
+        "Live-förhandsvisning och live-HTML-hämtning är avstängda "
+        "(kräver AZOM_USE_MOCK=0 och AZOM_WP_LIVE_PREVIEW=1 i processmiljön). "
+        "Använd wp_list_products/wp_get_product eller wp_list_pages/wp_get_page för metadata, "
+        "eller skapa en fristående page_draft i wr-*-arbetsyta."
+    )
+    return ToolOutput(err, site_id)
+
+
 def supported_kwargs(fn: Any, extra: dict[str, Any]) -> dict[str, Any]:
     try:
         sig = inspect.signature(fn)
@@ -100,6 +111,52 @@ def _preview_page_outcome(data: dict[str, Any], _reads: int | None) -> str:
     return f"{n} skärmdumpar" if n else "förhandsvisning klar"
 
 
+_LANDMARK_TAG_RE = re.compile(r"<([A-Za-z][A-Za-z0-9-]*)\b([^>]*)>", re.S)
+_ID_ATTR_RE = re.compile(r"""\bid\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))""", re.I)
+_CLASS_ATTR_RE = re.compile(r"""\bclass\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))""", re.I)
+_CSS_IDENT_RE = re.compile(r"^[A-Za-z_-][A-Za-z0-9_-]{1,50}$")
+_LANDMARK_TAGS = frozenset(
+    {"header", "nav", "main", "section", "article", "aside", "footer", "form", "button", "h1", "h2"}
+)
+_SKIP_SELECTOR_TAGS = frozenset({"html", "head", "meta", "link", "script", "style", "title", "svg", "path"})
+
+
+def _extract_landmark_selectors(raw_html: str, *, limit: int = 12) -> list[str]:
+    """Extract top landmark/structural CSS selectors (#id, .class) from HTML."""
+    prioritized: list[str] = []
+    secondary: list[str] = []
+    seen: set[str] = set()
+    for match in _LANDMARK_TAG_RE.finditer(raw_html[:200_000]):
+        tag = match.group(1).lower()
+        if tag in _SKIP_SELECTOR_TAGS:
+            continue
+        attrs = match.group(2) or ""
+        is_landmark = tag in _LANDMARK_TAGS
+        target_list = prioritized if is_landmark else secondary
+        id_m = _ID_ATTR_RE.search(attrs)
+        if id_m:
+            raw_id = (id_m.group(1) or id_m.group(2) or id_m.group(3) or "").strip()
+            if _CSS_IDENT_RE.fullmatch(raw_id):
+                sel = f"#{raw_id}"
+                if sel not in seen:
+                    seen.add(sel)
+                    target_list.append(sel)
+        cls_m = _CLASS_ATTR_RE.search(attrs)
+        if cls_m:
+            raw_cls = cls_m.group(1) or cls_m.group(2) or cls_m.group(3) or ""
+            for tok in raw_cls.split()[:4]:
+                clean_tok = tok.strip()
+                if _CSS_IDENT_RE.fullmatch(clean_tok):
+                    sel = f".{clean_tok}"
+                    if sel not in seen:
+                        seen.add(sel)
+                        target_list.append(sel)
+        if len(prioritized) >= limit:
+            break
+    combined = prioritized + secondary
+    return combined[:limit]
+
+
 @register_tool(
     name="wp_fetch_page_html",
     group="file",
@@ -119,6 +176,7 @@ def _preview_page_outcome(data: dict[str, Any], _reads: int | None) -> str:
     in_file_schemas=True,
     in_extra_file_tools=True,
     untrusted_output=True,
+    parallel_safe=True,
     capability_group="preview_catalog",
 )
 def handle_fetch_page_html(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -135,7 +193,7 @@ def handle_fetch_page_html(tools: Any, ctx: ToolContext, arguments: dict[str, An
         return denied_out
     assert site_obj is not None
     if not live_preview_enabled():
-        return ToolOutput(error_payload("LivePreviewDisabled"), site_id)
+        return _live_preview_disabled_output(site_id)
     raw_path = arguments.get("path", "/")
     if raw_path is not None and not isinstance(raw_path, str):
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
@@ -227,6 +285,20 @@ def handle_fetch_page_html(tools: Any, ctx: ToolContext, arguments: dict[str, An
         payload["selector"] = clean_selector
         payload["selector_matched"] = selector_matched
         payload["selector_matches"] = selector_matches
+        if not selector_matched:
+            suggested = _extract_landmark_selectors(raw_html)
+            payload["suggested_selectors"] = suggested
+            if suggested:
+                payload["hint"] = (
+                    f"Selektorn '{clean_selector}' matchade 0 element på {clean_path}. "
+                    f"Prova t.ex. {', '.join(suggested[:5])} eller använd "
+                    f"wp_inspect_element(site_id='{site_id}', path='{clean_path}', selector=...) för renderad DOM/CSS."
+                )
+            else:
+                payload["hint"] = (
+                    f"Selektorn '{clean_selector}' matchade 0 element på {clean_path}. "
+                    f"Använd wp_inspect_element(site_id='{site_id}', path='{clean_path}', selector=...) eller utelämna selector."
+                )
     if include_styles:
         payload["include_styles"] = True
         payload["styles"] = extracted_styles
@@ -254,6 +326,7 @@ def handle_fetch_page_html(tools: Any, ctx: ToolContext, arguments: dict[str, An
     in_extra_file_tools=True,
     deep_phase=True,
     untrusted_output=True,
+    parallel_safe=True,
     capability_group="preview_catalog",
 )
 def handle_inspect_element(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -270,7 +343,7 @@ def handle_inspect_element(tools: Any, ctx: ToolContext, arguments: dict[str, An
         return denied_out
     assert site_obj is not None
     if not live_preview_enabled():
-        return ToolOutput(error_payload("LivePreviewDisabled"), site_id)
+        return _live_preview_disabled_output(site_id)
 
     raw_path = arguments.get("path")
     raw_selector = arguments.get("selector")
@@ -480,7 +553,10 @@ def handle_preview_page(tools: Any, ctx: ToolContext, arguments: dict[str, Any])
             **supported_kwargs(ops.live_preview, live_kwargs),
         )
         if not res.ok:
-            return tools._file_result(res, site_id)
+            out = tools._file_result(res, site_id)
+            if out.data.get("error_class") == "LivePreviewDisabled" and "hint" not in out.data:
+                return _live_preview_disabled_output(site_id)
+            return out
         pdata = dict(res.data or {})
         effective_path = str(pdata.get("path") or clean_path)
         preview_path_val, preview_url_val, preview_html_ready = resolve_sandbox_preview_meta(
@@ -535,7 +611,7 @@ def handle_preview_page(tools: Any, ctx: ToolContext, arguments: dict[str, Any])
         return denied_out
     assert site_obj is not None
     if not live_preview_enabled():
-        return ToolOutput(error_payload("LivePreviewDisabled"), site_id)
+        return _live_preview_disabled_output(site_id)
     artifact_dir = Path(tools.service.data_dir) / "wp_workspaces" / site_id / f"pv-{secrets.token_hex(6)}" / "artifacts"
     try:
         fetched = fetch_live_html(site_obj, clean_path)

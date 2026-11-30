@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 from ecom_ops.cases.suggest import is_suggest_approve_eligible
@@ -85,7 +85,7 @@ def resolve_shop_intel_context(
     return None
 
 
-class SupportCategory(str, Enum):
+class SupportCategory(StrEnum):
     ORDER_STATUS = "order_status"
     SHIPPING = "shipping"
     PRODUCT = "product"

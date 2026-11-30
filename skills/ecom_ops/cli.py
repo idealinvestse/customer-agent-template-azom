@@ -366,6 +366,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_cases_poll = cases_sub.add_parser("poll", help="Fetch mailboxes and create cases")
     p_cases_poll.add_argument("--limit", type=int, default=20)
+    p_cases_poll.add_argument(
+        "--skip-if-unconfigured",
+        action="store_true",
+        help="Skip cleanly without escalating when live mail credentials are not configured yet",
+    )
 
     p_cases_list = cases_sub.add_parser("list", help="List cases")
     p_cases_list.add_argument("--status", default="open")
@@ -1400,6 +1405,7 @@ def _run_cli_command(
                 limit_per_mailbox=args.limit,
                 actor=args.actor,
                 use_mock=args.mock or None,
+                skip_if_unconfigured=bool(getattr(args, "skip_if_unconfigured", False)),
             )
             return _print(result)
         if args.cases_command == "list":

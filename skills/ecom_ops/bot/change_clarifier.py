@@ -64,8 +64,241 @@ VALID_CATEGORIES = frozenset(
 _VALID_CATEGORIES = VALID_CATEGORIES
 _OPTION_ID_RE = re.compile(r"^[a-z0-9_-]{1,12}$")
 
-_TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>.*?</tool_call>", re.I | re.S)
-_TOOL_CALL_TAG_RE = re.compile(r"</?tool_call>", re.I)
+_TOOL_CALL_BLOCK_RE = re.compile(r"<(tool_calls?)>.*?</\1>", re.I | re.S)
+_TOOL_CALL_TAG_RE = re.compile(r"</?tool_calls?>", re.I)
+_CHANNEL_PREAMBLE_LINE_RE = re.compile(
+    r"^(?:quicklich|commentary|analysis|assistant(?:commentary)?|to=[a-z0-9_.:-]+)\s*$",
+    re.I,
+)
+_CHANNEL_PREAMBLE_INLINE_RE = re.compile(
+    r"(?i)(?:^|\n)[ \t]*(?:quicklich|commentary|analysis|assistant(?:commentary)?|to=[a-z0-9_.:-]+)[ \t\r\n]*(?=$|(?:\{|\[|<\s*(?:tool_calls?|clarify)\b|```))",
+)
+_BARE_CHAT_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "lookup_order",
+        "list_recent_orders",
+        "list_products",
+        "show_product",
+        "list_pages",
+        "show_page",
+        "list_posts",
+        "show_post",
+        "show_site",
+        "list_themes",
+        "list_plugins",
+        "propose_product_update",
+        "propose_page_update",
+        "propose_post_update",
+        "propose_site_update",
+        "propose_plugin_status",
+        "web_search",
+        "web_fetch_extract",
+        "web_research_start",
+        "web_research_status",
+        "web_research_get",
+    }
+)
+
+
+def known_tool_names() -> frozenset[str]:
+    """Return all registered chat, research, and WP tool names."""
+    names = set(_BARE_CHAT_TOOL_NAMES)
+    try:
+        from ecom_ops.research.tools import RESEARCH_TOOL_NAMES
+
+        names.update(RESEARCH_TOOL_NAMES)
+    except Exception:
+        pass
+    try:
+        from ecom_ops.wp_ops.tools.registry import TOOL_REGISTRY
+
+        names.update(TOOL_REGISTRY.keys())
+    except Exception:
+        pass
+    return frozenset(names)
+
+
+def _iter_tool_json_spans(
+    text: str,
+    *,
+    allowed_names: frozenset[str] | None = None,
+) -> list[tuple[int, int, str, dict[str, Any]]]:
+    """Locate bare or fenced JSON tool-call objects/arrays whose ``name`` is a registered tool."""
+    raw = text or ""
+    if not raw or "{" not in raw:
+        return []
+    known = allowed_names if allowed_names is not None else known_tool_names()
+    decoder = json.JSONDecoder()
+    spans: list[tuple[int, int, str, dict[str, Any]]] = []
+    idx = 0
+    n = len(raw)
+
+    def _valid_item(obj: Any) -> tuple[str, dict[str, Any]] | None:
+        if not isinstance(obj, dict) or not isinstance(obj.get("name"), str):
+            return None
+        tool_name = obj["name"].strip()
+        has_args = "arguments" in obj
+        args = obj.get("arguments", {})
+        if (
+            tool_name in known
+            and isinstance(args, dict)
+            and (has_args or set(obj.keys()) <= {"name", "arguments"})
+        ):
+            return tool_name, dict(args)
+        return None
+
+    while idx < n:
+        brace = raw.find("{", idx)
+        bracket = raw.find("[", idx)
+        if brace < 0 and bracket < 0:
+            break
+        if brace < 0:
+            start = bracket
+        elif bracket < 0:
+            start = brace
+        else:
+            start = min(brace, bracket)
+        try:
+            payload, end_rel = decoder.raw_decode(raw[start:])
+        except (json.JSONDecodeError, ValueError):
+            idx = start + 1
+            continue
+        end = start + end_rel
+        valid_items: list[tuple[str, dict[str, Any]]] = []
+        if isinstance(payload, list) and payload:
+            for elem in payload:
+                parsed = _valid_item(elem)
+                if parsed is None:
+                    valid_items = []
+                    break
+                valid_items.append(parsed)
+        elif isinstance(payload, dict):
+            parsed = _valid_item(payload)
+            if parsed is not None:
+                valid_items.append(parsed)
+        if valid_items:
+            span_start = start
+            span_end = end
+            # Expand to include an enclosing ```json ... ``` fence (or unclosed opening fence at EOF/stream tail).
+            before = raw[:start]
+            fence_open = re.search(r"```(?:json)?[ \t]*\r?\n?[ \t]*$", before, re.I)
+            if fence_open:
+                after = raw[end:]
+                fence_close = re.match(r"[ \t]*\r?\n?[ \t]*```", after)
+                if fence_close:
+                    span_start = fence_open.start()
+                    span_end = end + fence_close.end()
+                elif not after.strip():
+                    span_start = fence_open.start()
+                    span_end = len(raw)
+            for tool_name, args in valid_items:
+                spans.append((span_start, span_end, tool_name, args))
+            idx = span_end
+            continue
+        idx = start + 1
+    return spans
+
+
+def extract_bare_tool_calls(
+    text: str,
+    *,
+    allowed_names: frozenset[str] | None = None,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Extract all ``<tool_call>`` / ``<tool_calls>``, fenced, and bare JSON calls."""
+    raw = text or ""
+    if not raw:
+        return []
+    known = allowed_names if allowed_names is not None else known_tool_names()
+    decoder = json.JSONDecoder()
+    found: list[tuple[int, str, dict[str, Any]]] = []
+    covered: list[tuple[int, int]] = []
+    for match in re.finditer(r"(?is)<(tool_calls?)\b[^>]*>(.*?)</\1>", raw):
+        inner = match.group(2)
+        if re.search(r"<tool_calls?\b", inner, re.I):
+            inner = inner[inner.lower().rfind("<tool_call") :]
+            inner = inner[inner.find(">") + 1 :] if ">" in inner else inner
+        block = inner.strip()
+        block = _FENCE_START_RE.sub("", block)
+        block = _FENCE_END_RE.sub("", block).strip()
+        if not block or block[0] not in "{[":
+            continue
+        try:
+            payload, _ = decoder.raw_decode(block, idx=0)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        items = payload if isinstance(payload, list) else [payload]
+        matched_any = False
+        for item in items:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                continue
+            tool_name = item["name"].strip()
+            args = item.get("arguments", {})
+            if tool_name in known and isinstance(args, dict):
+                found.append((match.start(), tool_name, dict(args)))
+                matched_any = True
+        if matched_any:
+            covered.append((match.start(), match.end()))
+
+    for span_start, span_end, tool_name, args in _iter_tool_json_spans(raw, allowed_names=known):
+        if any(c_start <= span_start and span_end <= c_end for c_start, c_end in covered):
+            continue
+        found.append((span_start, tool_name, args))
+
+    found.sort(key=lambda item: item[0])
+    return [(name, args) for _pos, name, args in found]
+
+
+def has_tool_call_artifact(
+    text: str,
+    *,
+    allowed_names: frozenset[str] | None = None,
+) -> bool:
+    """Return True if ``text`` contains ``<tool_call>`` or bare/fenced registered tool JSON."""
+    raw = text or ""
+    if not raw:
+        return False
+    if _TOOL_CALL_TAG_RE.search(raw):
+        return True
+    return bool(_iter_tool_json_spans(raw, allowed_names=allowed_names))
+
+
+def strip_tool_call_artifacts(
+    text: str,
+    *,
+    allowed_names: frozenset[str] | None = None,
+) -> str:
+    """Remove ``<tool_call>`` blocks, bare/fenced tool JSON, and channel preambles."""
+    raw = str(text or "")
+    if not raw:
+        return ""
+    cleaned = _TOOL_CALL_BLOCK_RE.sub("", raw)
+    cleaned = _TOOL_CALL_TAG_RE.sub("", cleaned)
+    spans = _iter_tool_json_spans(cleaned, allowed_names=allowed_names)
+    had_tool_or_clarify = bool(spans) or (cleaned != raw) or bool(_CLARIFY_TAG_ANY_RE.search(raw))
+    if spans:
+        parts: list[str] = []
+        cursor = 0
+        for s_start, s_end, _name, _args in spans:
+            prefix = cleaned[cursor:s_start]
+            # Strip trailing inline channel preamble immediately before the JSON block.
+            prefix = re.sub(
+                r"(?i)(?:^|\n)[ \t]*(?:quicklich|commentary|analysis|assistant(?:commentary)?|to=[a-z0-9_.:-]+)[ \t]*$",
+                "",
+                prefix,
+            )
+            parts.append(prefix)
+            cursor = s_end
+        parts.append(cleaned[cursor:])
+        cleaned = "".join(parts)
+    if had_tool_or_clarify:
+        cleaned = _CHANNEL_PREAMBLE_INLINE_RE.sub("", cleaned)
+        lines = [
+            ln
+            for ln in cleaned.splitlines()
+            if not _CHANNEL_PREAMBLE_LINE_RE.match(ln.strip())
+        ]
+        cleaned = "\n".join(lines)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
 _AUTH_SECRET_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}")
 _KEY_SECRET_RE = re.compile(
     r"\b(?:"
@@ -141,13 +374,12 @@ def _repair_mojibake(text: str) -> str:
 
 
 def _scrub_text(value: Any, *, max_len: int, single_line: bool = False) -> str:
-    """Scrub tool-call tags, secret tokens, and control chars, then cap length."""
+    """Scrub tool-call tags, bare tool JSON, secret tokens, and control chars, then cap length."""
     raw = str(value or "")
     if not raw:
         return ""
     raw = _repair_mojibake(raw)
-    cleaned = _TOOL_CALL_BLOCK_RE.sub("", raw)
-    cleaned = _TOOL_CALL_TAG_RE.sub("", cleaned)
+    cleaned = strip_tool_call_artifacts(raw)
     cleaned = _CLARIFY_BLOCK_RE.sub("", cleaned)
     cleaned = _CLARIFY_TAG_ANY_RE.sub("", cleaned)
     cleaned = _AUTH_SECRET_RE.sub(r"\1 [REDACTED]", cleaned)
@@ -465,12 +697,13 @@ def has_clarify_tag(text: str) -> bool:
 
 
 def strip_clarify_tags(text: str) -> str:
-    """Remove ``<clarify>...</clarify>`` blocks and stray clarify tags cleanly."""
+    """Remove ``<clarify>...</clarify>`` blocks, tool-call JSON/preambles, and stray tags."""
     raw = text or ""
     if not raw:
         return ""
     cleaned = _CLARIFY_BLOCK_RE.sub("", raw)
     cleaned = _CLARIFY_TAG_ANY_RE.sub("", cleaned)
+    cleaned = strip_tool_call_artifacts(cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip()
 
@@ -491,6 +724,11 @@ def parse_clarify_block(
         inner = block_match.group(1).strip()
         inner = _FENCE_START_RE.sub("", inner)
         inner = _FENCE_END_RE.sub("", inner).strip()
+        inner = re.sub(
+            r"(?i)^(?:quicklich|commentary|analysis|assistant(?:commentary)?|to=[a-z0-9_.:-]+)\s*",
+            "",
+            inner,
+        ).strip()
         rematch = _CLARIFY_RE.search(f"<clarify>{inner}</clarify>")
         if not rematch:
             return None
@@ -917,8 +1155,11 @@ def build_clarification_prompt_hint(
     if has_wp_site_context or site_id or assessment.category in {"wp_visual", "wp_code"}:
         site_note = f" (aktiv sajt: {site_id})" if site_id else ""
         lines.append(
-            f"WP-kontext finns{site_note}: du får göra läsningar vid behov, men fråga med "
-            "<clarify>{...}</clarify> innan du öppnar arbetsyta eller föreslår ändringar. "
+            f"WP-kontext finns{site_note}: vid behov får du först köra skrivskyddade uppslag "
+            "(t.ex. wp_list_products, wp_get_product, wp_list_pages, wp_get_page, wp_inspect_element, wp_fetch_page_html) "
+            "som <tool_call> för att identifiera exakt mål innan du svarar med <clarify>{...}</clarify> "
+            "(blanda aldrig <tool_call> inuti <clarify>-JSON). "
+            "Öppna ingen arbetsyta (wr-*) och föreslå inga ändringar före förtydligande. "
             "Behåll kända site_id, plan_id, path och focus_selector i target_summary och action_hint."
         )
     if round_num >= MAX_CLARIFY_ROUNDS:
@@ -934,6 +1175,13 @@ def build_clarification_prompt_hint(
     return "\n".join(lines)
 
 
+_WP_SANDBOX_CLARIFY_RE = re.compile(
+    r"(?i)\b(?:sandbox|sandl[åa]d\w*|wr-[a-f0-9]{4,12}|wp_preview_page|wp_open_review_workspace|"
+    r"wp_workspace_\w+|f[öo]rhandsvis\w*|produkt(?:sida\w*)?|tacksid\w*|landningssid\w*|kampanjsid\w*|"
+    r"k[öo]pknapp\w*|css|tema\w*|plugin\w*|sida(?:n)?|layout\w*|rubrik\w*|knapp\w*)\b"
+)
+
+
 def build_clarified_request_message(
     original_request: str,
     picks: list[dict[str, Any]],
@@ -945,6 +1193,7 @@ def build_clarified_request_message(
     """Assemble clarified user intent context for subsequent model/handler turns."""
     orig = _scrub_text(original_request, max_len=1000, single_line=False)
     lines = [f"Ursprunglig begäran: {orig or '(saknas)'}"]
+    pick_texts: list[str] = []
     if picks:
         lines.append("Valda förtydliganden:")
         for idx, pick in enumerate(picks, start=1):
@@ -953,6 +1202,7 @@ def build_clarified_request_message(
             label = _scrub_text(pick.get("label") or pick.get("id") or f"Val {idx}", max_len=60, single_line=True)
             summary = _scrub_text(pick.get("summary") or "", max_len=240, single_line=True)
             hint = _scrub_text(pick.get("action_hint") or "", max_len=300, single_line=True)
+            pick_texts.extend((label, summary, hint))
             item = f"- {label}"
             if summary and summary != label:
                 item += f": {summary}"
@@ -963,11 +1213,21 @@ def build_clarified_request_message(
     if clean_note:
         lines.append(f"Användarens tillägg: {clean_note}")
     is_research = str(dialog_kind or "change").strip().lower() == "research"
+    combined_wp_text = " ".join(part for part in (orig, clean_note, *pick_texts) if part)
+    is_wp_sandbox = (not is_research) and bool(_WP_SANDBOX_CLARIFY_RE.search(combined_wp_text))
     if confirmed:
         if is_research:
             lines.append(
                 "Status: Användaren har bekräftat research-uppdraget. Starta read-only "
                 "research enligt specifikation (ändrar aldrig butik eller filer)."
+            )
+        elif is_wp_sandbox:
+            lines.append(
+                "Status: Användaren har bekräftat inriktningen. Utför hela WP-kedjan i denna vända: "
+                "läs/inspektera målobjektet (t.ex. wp_get_product / wp_inspect_element), öppna eller forka "
+                "isolerad wr-*-arbetsyta (wp_open_review_workspace / wp_workspace_fork), gör ändringen i "
+                "sandlådan och rendera med wp_preview_page (inklusive preview_url). "
+                "Kör aldrig wpreview:stage, wpfile:stage eller liveskrivning utan knappbekräftelse."
             )
         else:
             lines.append(
@@ -980,6 +1240,13 @@ def build_clarified_request_message(
             lines.append(
                 "Status: Användaren har valt ett research-steg. Fortsätt med fokuserad "
                 "kravställning om något fortfarande saknas, eller presentera mode='confirm'."
+            )
+        elif is_wp_sandbox:
+            lines.append(
+                "Status: Användaren har valt ett WP-spår. Om något avgörande fortfarande saknas, skicka "
+                "ett fokuserat mode='confirm' <clarify>; annars utför hela kedjan direkt i denna vända "
+                "(läs/inspektera -> wr-*-arbetsyta -> ändring i sandlådan -> wp_preview_page med preview_url; "
+                "utför aldrig tysta liveskrivningar)."
             )
         else:
             lines.append(

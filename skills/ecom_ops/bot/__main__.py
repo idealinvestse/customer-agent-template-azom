@@ -11,6 +11,7 @@ import threading
 import time
 import urllib.error
 import uuid
+from contextlib import ExitStack, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -27,9 +28,9 @@ from ecom_ops.bot.job_store import (
 )
 from ecom_ops.bot.openclaw_commands import TELEGRAM_MENU_COMMANDS
 from ecom_ops.bot.progress_events import (
+    RESEARCH_PHASE_LABELS,
     LiveStatusBoard,
     ProgressEvent,
-    format_progress_line,
     mark_event_consumer,
     progress_event_from_research_event,
     sanitize_status_fragment,
@@ -435,19 +436,23 @@ def _send_attachments(
     *,
     reply_to_message_id: int | None = None,
     rate_limiter: PerChatRateLimiter | None = None,
-) -> None:
+) -> tuple[int, int]:
     if not attachments:
-        return
+        return 0, 0
     try:
         validated = safe_workspace_attachments(attachments)
-    except Exception:
-        return
+    except Exception as exc:
+        _record_poller_error("telegram_attachments", exc, label="validate_attachments")
+        return 0, 0
     reply_to = _valid_message_id(reply_to_message_id)
     limiter = rate_limiter if rate_limiter is not None else _DEFAULT_RATE_LIMITER
+    sent = 0
+    attempted = 0
     for index, item in enumerate(validated):
         photo_path = Path(item)
         if photo_path.suffix.lower() != ".png" or not photo_path.is_file():
             continue
+        attempted += 1
         try:
             _call_supported(
                 _send_photo,
@@ -458,12 +463,16 @@ def _send_attachments(
                 reply_to_message_id=reply_to if index == 0 else None,
                 rate_limiter=limiter,
             )
+            sent += 1
         except TelegramApiError as exc:
             if exc.status_code == 429 and exc.retry_after:
                 limiter.record_retry_after(chat_id, exc.retry_after)
+            _record_poller_error("telegram_attachments", exc, label="send_photo")
             continue
-        except Exception:
+        except Exception as exc:
+            _record_poller_error("telegram_attachments", exc, label="send_photo")
             continue
+    return sent, attempted
 
 
 def _send_reply(
@@ -490,13 +499,25 @@ def _send_reply(
             params["reply_markup"] = reply.reply_markup
         call_telegram_api(_api, token, "sendMessage", **params)
     if reply.attachments:
-        _send_attachments(
+        sent_count, attempted_count = _send_attachments(
             token,
             chat_id,
             reply.attachments,
             reply_to_message_id=reply_to,
             rate_limiter=_DEFAULT_RATE_LIMITER,
         )
+        if attempted_count > 0 and sent_count == 0:
+            try:
+                call_telegram_api(
+                    _api,
+                    token,
+                    "sendMessage",
+                    chat_id=chat_id,
+                    text="⚠️ Skärmdumpen kunde inte skickas via Telegram (se dashboarden).",
+                    _http_timeout=10,
+                )
+            except Exception as exc:
+                _record_poller_error("telegram_attachments", exc, label="send_failure_notice")
 
 
 def _utf16_length(text: str) -> int:
@@ -593,6 +614,8 @@ class _LiveTelegramTurn:
         self.status_message_id = status_message_id
         self.last_status_edit = 0.0
         self._last_rendered_status = ""
+        self._last_recorded_phase = ""
+        self._last_event_at = 0.0
         self._route_switch_reported = False
         self.stream_text = ""
         self.stream_chunks: list[str] = []
@@ -619,7 +642,7 @@ class _LiveTelegramTurn:
                 _api,
                 self.token,
                 method,
-                _http_timeout=4,
+                _http_timeout=10,
                 **params,
             )
         except TelegramApiError as exc:
@@ -630,7 +653,8 @@ class _LiveTelegramTurn:
             ):
                 return {"ok": False, "missing_message": True}
             return {}
-        except Exception:
+        except Exception as exc:
+            _record_poller_error("telegram_live_turn", exc, label=f"safe_api:{method}")
             return {}
 
         if isinstance(result, dict) and result.get("ok"):
@@ -736,6 +760,7 @@ class _LiveTelegramTurn:
         self.status_message_id = self._message_id(result)
         self.last_status_edit = now
         if self.status_message_id is not None:
+            self.timer.cancel()
             self._last_rendered_status = text
             self.rate_limiter.record_edit(self.chat_id)
             self._persist_ids()
@@ -745,6 +770,11 @@ class _LiveTelegramTurn:
     def _refresh_status(self, *, force: bool = False) -> None:
         now = time.monotonic()
         if self.status_message_id is None:
+            if self.answer_message_ids:
+                if self._flush_timer is not None:
+                    self._flush_timer.cancel()
+                    self._flush_timer = None
+                return
             if not force:
                 if now - self.started_at < getattr(self, "status_delay", self._STATUS_DELAY):
                     return
@@ -795,6 +825,22 @@ class _LiveTelegramTurn:
         if not self.finished:
             self._ensure_heartbeat_locked()
 
+    def _record_job_phase_event_locked(self, *, urgent: bool = False) -> None:
+        if self.finished or self.job_store is None or not self.job_id:
+            return
+        summary = self.board.compact_phase_summary()
+        if not summary or summary == self._last_recorded_phase:
+            return
+        now = time.monotonic()
+        if not urgent and self._last_event_at > 0.0 and (now - self._last_event_at) < 1.5:
+            return
+        self._last_recorded_phase = summary
+        self._last_event_at = now
+        try:
+            self.job_store.add_event(self.job_id, "progress", summary)
+        except Exception:
+            pass
+
     @mark_event_consumer
     def on_progress(self, item: ProgressEvent | str) -> None:
         if isinstance(item, ProgressEvent):
@@ -804,7 +850,23 @@ class _LiveTelegramTurn:
                 line = self.board.record(item)
                 if line and (not self.status_lines or self.status_lines[-1] != line):
                     self.status_lines.append(line)
-                self._refresh_status()
+                urgent = (
+                    item.phase in {"failed", "steer", "route_switch"}
+                    or item.retry_count > 0
+                    or bool(item.batch_id)
+                    or len(self.board.step_order) == 1
+                )
+                self._record_job_phase_event_locked(urgent=urgent)
+                immediate = (
+                    self.status_message_id is None
+                    and not self.answer_message_ids
+                    and item.tool != "model_router"
+                    and (
+                        item.phase in {"started", "running"}
+                        or item.phase in RESEARCH_PHASE_LABELS
+                    )
+                )
+                self._refresh_status(force=immediate)
             return
         value = " ".join(str(item or "").split())[: self._STATUS_CLIP]
         if not value:
@@ -815,6 +877,7 @@ class _LiveTelegramTurn:
             if not self.status_lines or self.status_lines[-1] != value:
                 self.status_lines.append(value)
             self.board.record(value)
+            self._record_job_phase_event_locked(urgent=not self._last_recorded_phase)
             self._refresh_status()
 
     def _append_stream_delta(self, delta: str) -> None:
@@ -980,9 +1043,15 @@ class _LiveTelegramTurn:
                 self._route_switch_reported = True
                 if line and (not self.status_lines or self.status_lines[-1] != line):
                     self.status_lines.append(line)
+                self._record_job_phase_event_locked(urgent=True)
             elif phase == "model_fallback" and line:
                 if not self.status_lines or self.status_lines[-1] != line:
                     self.status_lines.append(line)
+                self._record_job_phase_event_locked(urgent=True)
+            elif phase in {"profile_switch", "circuit_skipped"}:
+                self._record_job_phase_event_locked(urgent=True)
+            elif phase in {"starting", "waiting", "reasoning", "streaming", "oauth_refresh"}:
+                self._record_job_phase_event_locked(urgent=False)
             self._refresh_status()
 
     def on_text_reset(self) -> None:
@@ -1028,13 +1097,21 @@ class _LiveTelegramTurn:
                 canonical_chunks, reply_markup=reply.reply_markup
             )
             if synced and reply.attachments:
-                _send_attachments(
+                sent_count, attempted_count = _send_attachments(
                     self.token,
                     self.chat_id,
                     reply.attachments,
                     reply_to_message_id=self.reply_to_message_id,
                     rate_limiter=self.rate_limiter,
                 )
+                if attempted_count > 0 and sent_count == 0:
+                    notice = "\n\n⚠️ Skärmdumpen kunde inte skickas via Telegram (se dashboarden)."
+                    updated_chunks = _telegram_safe_chunks(
+                        f"{reply.text}{notice}", limit=self._CHUNK_LIMIT
+                    )
+                    self._sync_answer_chunks(
+                        updated_chunks, reply_markup=reply.reply_markup
+                    )
             return synced
 
     def fail(self, *, error_class: str | None = None) -> None:
@@ -1280,16 +1357,6 @@ def _process_job(
 
     @mark_event_consumer
     def progress(item: ProgressEvent | str) -> None:
-        if isinstance(item, ProgressEvent):
-            safe_text = format_progress_line(item)[: _LiveTelegramTurn._STATUS_CLIP]
-        else:
-            safe_text = " ".join(str(item or "").split())[: _LiveTelegramTurn._STATUS_CLIP]
-        if not safe_text:
-            return
-        try:
-            store.add_event(job_id, "progress", safe_text)
-        except Exception:
-            pass
         live.on_progress(item)
 
     def checkpoint() -> list[str]:
@@ -1487,17 +1554,20 @@ def _process_job(
 
 
 def _worker(token: str, handler: BotHandler, store: TelegramJobStore, stopped: threading.Event) -> None:
-    while not stopped.is_set():
-        try:
-            job = store.claim_next(lease_seconds=JOB_LEASE_SECONDS)
-            if job is None:
-                stopped.wait(0.25)
-                continue
-            _process_job(token, handler, store, job, stopped=stopped)
-        except Exception as exc:
-            print(f"Telegram worker loop error ({type(exc).__name__})", file=sys.stderr)
-            _record_poller_error("telegram_worker", exc, label="worker_loop")
-            stopped.wait(1)
+    session_fn = getattr(store, "daemon_read_session", None)
+    session_ctx = session_fn() if callable(session_fn) else nullcontext()
+    with session_ctx:
+        while not stopped.is_set():
+            try:
+                job = store.claim_next(lease_seconds=JOB_LEASE_SECONDS)
+                if job is None:
+                    store.wait_for_work(timeout=2.0, stop_event=stopped)
+                    continue
+                _process_job(token, handler, store, job, stopped=stopped)
+            except Exception as exc:
+                print(f"Telegram worker loop error ({type(exc).__name__})", file=sys.stderr)
+                _record_poller_error("telegram_worker", exc, label="worker_loop")
+                stopped.wait(1)
 
 
 def _authorized_control(handler: BotHandler, chat_id: str) -> BotReply | None:
@@ -1682,8 +1752,20 @@ def _format_research_terminal_reply(
 
 def _list_telegram_research_jobs(research_store: Any) -> list[Any]:
     """Fetch active or pending-delivery Telegram research jobs cleanly."""
-    conn_fn = getattr(research_store, "_connection", None)
+    ro_fn = getattr(research_store, "_read_only_query", None)
     row_fn = getattr(research_store, "_row_to_job", None)
+    if callable(ro_fn) and callable(row_fn):
+        marks = ",".join("?" for _ in _RESEARCH_ACTIVE_STATUSES)
+        rows = ro_fn(
+            f"SELECT * FROM research_jobs "
+            f"WHERE channel='telegram' AND peer_id != '' "
+            f"AND (status IN ({marks}) OR delivery_state='pending') "
+            f"ORDER BY updated_at ASC LIMIT 50",
+            tuple(_RESEARCH_ACTIVE_STATUSES),
+        )
+        return [job for r in rows if (job := row_fn(r)) is not None]
+
+    conn_fn = getattr(research_store, "_connection", None)
     if callable(conn_fn) and callable(row_fn):
         marks = ",".join("?" for _ in _RESEARCH_ACTIVE_STATUSES)
         with conn_fn() as conn:
@@ -2183,33 +2265,52 @@ def _delivery_worker(
     *,
     handler: Any | None = None,
 ) -> None:
-    while not stopped.is_set():
-        for item in store.pending_reconciliation():
-            try:
-                _send_reply(
-                    token,
-                    item["chat_id"],
-                    BotReply(
-                        text=(
-                            f"Godkänt jobb {item['job_id'][:8]} kan ha hunnit ändra ett externt system "
-                            "före omstart. Det körs inte om automatiskt; kontrollera utfallet manuellt."
+    session_fn = getattr(store, "daemon_read_session", None)
+    data_dir = _resolve_store_data_dir(store)
+    research_db = data_dir / "research_jobs.sqlite3"
+    research_store: Any | None = None
+    with ExitStack() as stack:
+        if callable(session_fn):
+            stack.enter_context(session_fn())
+        while not stopped.is_set():
+            for item in store.pending_reconciliation():
+                try:
+                    _send_reply(
+                        token,
+                        item["chat_id"],
+                        BotReply(
+                            text=(
+                                f"Godkänt jobb {item['job_id'][:8]} kan ha hunnit ändra ett externt system "
+                                "före omstart. Det körs inte om automatiskt; kontrollera utfallet manuellt."
+                            )
+                        ),
+                    )
+                    store.mark_reconciliation_notified(item["job_id"])
+                except Exception:
+                    pass
+            for job in store.undelivered_results(limit=5):
+                try:
+                    _deliver_job_result(token, store, job)
+                except Exception:
+                    pass
+            if handler is not None and research_db.is_file():
+                try:
+                    if research_store is None:
+                        from ecom_ops.research.store import ResearchStore
+
+                        research_store = ResearchStore(
+                            path=research_db,
+                            artifacts_dir=data_dir / "research_artifacts",
                         )
-                    ),
-                )
-                store.mark_reconciliation_notified(item["job_id"])
-            except Exception:
-                pass
-        for job in store.undelivered_results(limit=5):
-            try:
-                _deliver_job_result(token, store, job)
-            except Exception:
-                pass
-        if handler is not None:
-            try:
-                _sync_research_updates(token, handler, store)
-            except Exception:
-                pass
-        stopped.wait(2)
+                        r_session_fn = getattr(research_store, "daemon_read_session", None)
+                        if callable(r_session_fn):
+                            stack.enter_context(r_session_fn())
+                    _sync_research_updates(
+                        token, handler, store, research_store=research_store
+                    )
+                except Exception:
+                    pass
+            stopped.wait(2)
 
 
 _LEASE_HEARTBEAT_INTERVAL_S = 25.0
@@ -2372,7 +2473,8 @@ def main() -> int:
         recovered = store.recover_after_restart()
         print(
             "Telegram jobs recovered: "
-            f"queued={recovered['queued']} reconciliation={recovered['reconciliation']}"
+            f"queued={recovered['queued']} reconciliation={recovered['reconciliation']}",
+            flush=True,
         )
         legacy_path = Path(os.environ.get("AZOM_DATA_DIR", ".azom-data")) / "telegram_state.json"
         handler = _call_supported(
@@ -2419,7 +2521,7 @@ def main() -> int:
         research_pool = ensure_research_worker_started(data_dir=store.path.parent)
     except Exception as exc:
         print(f"Research worker start skipped ({type(exc).__name__})", file=sys.stderr)
-    print(f"Telegram poller started with {worker_count} background workers")
+    print(f"Telegram poller started with {worker_count} background workers", flush=True)
     _service_pending_controls(token, handler, store)
     last_maintenance = 0.0
     last_ops_gc = time.monotonic()
@@ -2427,6 +2529,7 @@ def main() -> int:
     def request_shutdown(_signum, _frame) -> None:
         shutdown_requested.set()
         stopped.set()
+        store.notify_work()
 
     signal.signal(signal.SIGTERM, request_shutdown)
     signal.signal(signal.SIGINT, request_shutdown)
@@ -2438,6 +2541,7 @@ def main() -> int:
                     "getUpdates",
                     offset=store.update_offset(),
                     timeout=50,
+                    _http_timeout=65,
                 )
                 if stopped.is_set():
                     break
@@ -2512,7 +2616,10 @@ def main() -> int:
                             )
                 _service_pending_controls(token, handler, store)
                 _sync_research_updates(token, handler, store)
-            except urllib.error.URLError as exc:
+            except TimeoutError as exc:
+                print(_format_poll_error("Telegram poll timeout", exc), file=sys.stderr)
+                stopped.wait(0.5)
+            except (urllib.error.URLError, ConnectionError) as exc:
                 print(_format_poll_error("Telegram network error", exc), file=sys.stderr)
                 _record_poller_error("telegram_poller", exc, label="network_error")
                 stopped.wait(3)
@@ -2547,6 +2654,7 @@ def main() -> int:
                             _record_poller_error("telegram_poller", maint_exc, label="maintenance")
     finally:
         stopped.set()
+        store.notify_work()
         if research_pool is not None:
             try:
                 research_pool.stop(timeout=2.0)

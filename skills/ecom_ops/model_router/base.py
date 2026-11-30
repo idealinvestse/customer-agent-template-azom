@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Callable
-from dataclasses import dataclass
+import json
+import os
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -138,6 +140,241 @@ def format_chat_completions_messages(
     return out
 
 
+def native_tools_enabled() -> bool:
+    """Return True when opt-in native structured tool calling (``AZOM_NATIVE_TOOLS=1``) is enabled."""
+    return os.environ.get("AZOM_NATIVE_TOOLS", "0").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _parse_tool_arguments(raw_args: Any) -> dict[str, Any]:
+    """Parse tool-call arguments from a dict or JSON string safely."""
+    if isinstance(raw_args, dict):
+        return dict(raw_args)
+    if isinstance(raw_args, str):
+        text = raw_args.strip()
+        if not text:
+            return {}
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            return {}
+        if isinstance(parsed, dict):
+            return parsed
+    return {}
+
+
+def normalize_responses_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Normalize tool specs into OpenAI Responses API flat function definitions."""
+    out: list[dict[str, Any]] = []
+    for item in tools:
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function") if isinstance(item.get("function"), dict) else item
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        entry: dict[str, Any] = {
+            "type": "function",
+            "name": name,
+            "parameters": (
+                dict(fn["parameters"])
+                if isinstance(fn.get("parameters"), dict)
+                else {"type": "object", "properties": {}}
+            ),
+        }
+        desc = fn.get("description")
+        if isinstance(desc, str) and desc.strip():
+            entry["description"] = desc.strip()
+        if "strict" in fn:
+            entry["strict"] = bool(fn["strict"])
+        out.append(entry)
+    return out
+
+
+def normalize_chat_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Normalize tool specs into OpenAI Chat Completions nested function definitions."""
+    out: list[dict[str, Any]] = []
+    for item in tools:
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function") if isinstance(item.get("function"), dict) else item
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        fn_obj: dict[str, Any] = {
+            "name": name,
+            "parameters": (
+                dict(fn["parameters"])
+                if isinstance(fn.get("parameters"), dict)
+                else {"type": "object", "properties": {}}
+            ),
+        }
+        desc = fn.get("description")
+        if isinstance(desc, str) and desc.strip():
+            fn_obj["description"] = desc.strip()
+        if "strict" in fn:
+            fn_obj["strict"] = bool(fn["strict"])
+        out.append({"type": "function", "function": fn_obj})
+    return out
+
+
+def format_tool_calls_xml(tool_calls: list[dict[str, Any]]) -> str:
+    """Format normalized tool calls as ``<tool_call>`` JSON blocks for loop consumers."""
+    blocks: list[str] = []
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            continue
+        name = str(tc.get("name") or "").strip()
+        if not name:
+            continue
+        args = tc.get("arguments")
+        if not isinstance(args, dict):
+            args = _parse_tool_arguments(args)
+        blocks.append(
+            "<tool_call>"
+            + json.dumps({"name": name, "arguments": args}, ensure_ascii=False)
+            + "</tool_call>"
+        )
+    return "\n".join(blocks)
+
+
+def extract_chat_message_tool_calls(message: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Parse ``message.tool_calls`` from an OpenAI Chat Completions choice."""
+    if not isinstance(message, dict):
+        return []
+    raw_calls = message.get("tool_calls")
+    if not isinstance(raw_calls, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw_calls:
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function") if isinstance(item.get("function"), dict) else item
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        args = _parse_tool_arguments(fn.get("arguments"))
+        out.append(
+            {
+                "id": str(item.get("id") or "").strip(),
+                "name": name,
+                "arguments": args,
+            }
+        )
+    return out
+
+
+def tee_chat_completion_sse_tool_calls(
+    lines: Iterable[str | bytes],
+    out: list[dict[str, Any]],
+) -> Iterator[str | bytes]:
+    """Yield Chat Completions SSE lines unchanged while collecting any streamed ``tool_calls``."""
+    acc: dict[int, dict[str, str]] = {}
+    plain_lines: list[str] = []
+    saw_data = False
+    flushed = False
+
+    def _flush() -> None:
+        nonlocal flushed
+        if flushed:
+            return
+        flushed = True
+        if acc:
+            for slot in sorted(acc):
+                entry = acc[slot]
+                name = entry["name"].strip()
+                if not name:
+                    continue
+                out.append(
+                    {
+                        "id": entry["id"].strip(),
+                        "name": name,
+                        "arguments": _parse_tool_arguments(entry["arguments"]),
+                    }
+                )
+        elif not saw_data and plain_lines and not out:
+            try:
+                data = json.loads("\n".join(plain_lines))
+            except json.JSONDecodeError:
+                data = None
+            if isinstance(data, dict):
+                choices = data.get("choices") or []
+                if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                    out.extend(extract_chat_message_tool_calls(choices[0].get("message")))
+
+    try:
+        for line_value in lines:
+            raw = (
+                line_value.decode("utf-8", errors="replace")
+                if isinstance(line_value, (bytes, bytearray))
+                else str(line_value)
+            ).strip()
+            if raw:
+                if not raw.startswith("data:"):
+                    plain_lines.append(raw)
+                else:
+                    saw_data = True
+                    payload = raw[5:].strip()
+                    if payload == "[DONE]":
+                        _flush()
+                    else:
+                        try:
+                            event = json.loads(payload)
+                        except json.JSONDecodeError:
+                            event = None
+                        if isinstance(event, dict):
+                            choices = event.get("choices") or []
+                            if (
+                                isinstance(choices, list)
+                                and choices
+                                and isinstance(choices[0], dict)
+                            ):
+                                choice = choices[0]
+                                delta = choice.get("delta")
+                                if isinstance(delta, dict) and isinstance(
+                                    delta.get("tool_calls"), list
+                                ):
+                                    for pos, tc in enumerate(delta["tool_calls"]):
+                                        if not isinstance(tc, dict):
+                                            continue
+                                        idx = tc.get("index")
+                                        slot = (
+                                            int(idx)
+                                            if isinstance(idx, int)
+                                            and not isinstance(idx, bool)
+                                            else pos
+                                        )
+                                        entry = acc.setdefault(
+                                            slot, {"id": "", "name": "", "arguments": ""}
+                                        )
+                                        if tc.get("id"):
+                                            entry["id"] = str(tc["id"])
+                                        fn = (
+                                            tc.get("function")
+                                            if isinstance(tc.get("function"), dict)
+                                            else {}
+                                        )
+                                        if fn.get("name"):
+                                            entry["name"] += str(fn["name"])
+                                        if isinstance(fn.get("arguments"), str):
+                                            entry["arguments"] += fn["arguments"]
+                                msg = choice.get("message")
+                                if (
+                                    isinstance(msg, dict)
+                                    and isinstance(msg.get("tool_calls"), list)
+                                    and not acc
+                                ):
+                                    out.extend(extract_chat_message_tool_calls(msg))
+            yield line_value
+        _flush()
+    finally:
+        _flush()
+
+
 @dataclass(frozen=True)
 class RouteCapabilities:
     supports_temperature: bool = True
@@ -147,6 +384,7 @@ class RouteCapabilities:
     supports_vision: bool = False
     cost_kind: str = "estimated"
     subject_to_openrouter_cap: bool = False
+    supports_tools: bool = False
 
 
 @dataclass(frozen=True)
@@ -168,6 +406,8 @@ class ModelRequest:
     slot_id: str | None = None
     response_format: dict[str, Any] | None = None
     provider_params: dict[str, Any] | None = None
+    tools: list[dict[str, Any]] | None = None
+    tool_choice: str | dict[str, Any] | None = None
 
 
 def emit_phase(request: ModelRequest, info: dict[str, Any]) -> None:
@@ -203,6 +443,7 @@ class ModelResult:
     latency_ms: int = 0
     ttft_ms: int | None = None
     estimated_external_cost_usd: float = 0.0
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
 
 
 class ModelRoute(Protocol):

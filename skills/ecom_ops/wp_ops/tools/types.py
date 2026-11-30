@@ -10,15 +10,18 @@ from ecom_ops.wp_ops.models import SITE_ID_RE
 
 WP_TOOL_MAX_CALLS = 3
 WP_TOOL_MAX_SECONDS = 30.0
+WP_TOOL_MAX_WALL_SECONDS = 90.0
 WP_TOOL_MAX_RESULT_BYTES = 4096
 WP_TOOL_MAX_TOTAL_BYTES = 10_240
 WP_TOOL_MAX_AGE_SECONDS = 12 * 60 * 60
 
 FILE_LOOP_MAX_CALLS = 16
 FILE_LOOP_MAX_RECOVERY_RETRIES = 4
+FILE_LOOP_MAX_CONTINUATION_NUDGES = 3
 FILE_LOOP_MAX_READS = 10
 FILE_LOOP_MAX_SEARCHES = 5
 FILE_LOOP_MAX_SECONDS = 60.0
+FILE_LOOP_MAX_WALL_SECONDS = 240.0
 FILE_LOOP_MAX_RESULT_BYTES = 28_672
 FILE_LOOP_MAX_TOTAL_BYTES = 81_920
 
@@ -64,7 +67,15 @@ PAGE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,80}$")
 PAGE_DRAFT_MAX_HTML_BYTES = 48 * 1024
 PAGE_DRAFT_MAX_CSS_BYTES = 24 * 1024
 RECOVERY_ERROR_CLASSES = frozenset(
-    {"SiteRequired", "InvalidToolArguments", "InvalidSearch", "FileMissing", "InvalidPreviewPath"}
+    {
+        "SiteRequired",
+        "InvalidToolArguments",
+        "InvalidSearch",
+        "FileMissing",
+        "InvalidPreviewPath",
+        "LivePreviewDisabled",
+        "ShopIntelLiveDisabled",
+    }
 )
 PREVIEW_FOCUS_SECTIONS = ("top", "header", "hero", "main", "footer", "bottom")
 SCAFFOLD_ONLY_FILES = frozenset({"style.css", "functions.php", "screenshot.png", "readme.txt"})
@@ -124,6 +135,9 @@ class ToolLoopResult:
     model_error_class: str | None = None
     model_error_code: str | None = None
     active_review_meta: dict[str, Any] | None = None
+    stop_reason: str | None = None
+    completed_tools: tuple[str, ...] = ()
+    draft_plan_id: str | None = None
 
 
 __all__ = [
@@ -131,12 +145,14 @@ __all__ = [
     "COMPONENTS",
     "DASHBOARD_REVIEW_PATH_RE",
     "FILE_LOOP_MAX_CALLS",
+    "FILE_LOOP_MAX_CONTINUATION_NUDGES",
     "FILE_LOOP_MAX_READS",
     "FILE_LOOP_MAX_RECOVERY_RETRIES",
     "FILE_LOOP_MAX_RESULT_BYTES",
     "FILE_LOOP_MAX_SEARCHES",
     "FILE_LOOP_MAX_SECONDS",
     "FILE_LOOP_MAX_TOTAL_BYTES",
+    "FILE_LOOP_MAX_WALL_SECONDS",
     "FILE_LOOP_MAX_WEB_FETCHES",
     "FILE_LOOP_MAX_WEB_SEARCHES",
     "FILE_LOOP_MAX_WEB_SECONDS",
@@ -180,4 +196,5 @@ __all__ = [
     "WP_TOOL_MAX_RESULT_BYTES",
     "WP_TOOL_MAX_SECONDS",
     "WP_TOOL_MAX_TOTAL_BYTES",
+    "WP_TOOL_MAX_WALL_SECONDS",
 ]

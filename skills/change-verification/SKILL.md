@@ -18,7 +18,7 @@ version: "3.0.0"
 
 `skills/ecom_ops/bot/change_clarifier.py` supports two `dialog_kind` modes sharing `<clarify>{...}</clarify>` and `clarify:pick|go|other|cancel:{cid}` buttons:
 
-- **`dialog_kind="change"` (default):** Pre-change verification for ambiguous store/WP edits (`wp_visual`, `wp_code`, `page_content`, `product`, `site_settings`, `order`, `general_change`). Option labels allow up to 44 chars; `"confirm"` mode renders `"✅ Stämmer — börja arbeta"`.
+- **`dialog_kind="change"` (default):** Pre-change verification for ambiguous store/WP edits (`wp_visual`, `wp_code`, `page_content`, `product`, `site_settings`, `order`, `seo`, `general_change`). Option labels allow up to 44 chars; `"confirm"` mode renders `"✅ Stämmer — börja arbeta"`.
 - **`dialog_kind="research"` (`kravställningsdialog`):** Pre-research scoping for broad, multi-market, or ambiguous research requests (`research_design`, `research_market`, `research_tech`, `research_general`, mapped to `design_inspiration`, `competitor_market`, `technical_docs`, `deep_general` via `ecom_ops.research.clarifier`). Option labels are capped at **20** chars to fit Messenger Quick Replies; headers render `"🔎 Kravställning inför research"` / `"✅ Bekräfta research-uppdrag"`; footer states `"Research är read-only i bakgrunden och ändrar aldrig butik eller filer."`; `"confirm"` mode renders `"✅ Starta research"` (`clarify:go:{cid}`).
 
 ## When clarification triggers
@@ -83,7 +83,7 @@ When clarifying, emit a single `<clarify>{...}</clarify>` JSON block. The runtim
 ### Field and UX rules
 
 - **`mode`:** `"options"` requires **2–4** options; `"confirm"` allows **0–4** options and presents the confirmation summary before starting work.
-- **`category`:** One of `wp_visual`, `wp_code`, `page_content`, `product`, `site_settings`, `order`, `general_change`.
+- **`category`:** One of `wp_visual`, `wp_code`, `page_content`, `product`, `site_settings`, `order`, `seo`, `general_change`.
 - **Recommended option:** Mark at most **one** option with `"recommended": true`. It is placed **first** and displayed with the `⭐` prefix.
 - **Button layout and callbacks (all ≤ 64 UTF-8 bytes, `cl-[0-9a-f]{12}`):**
   - Option picks: `clarify:pick:{cid}:{opt_id}` (label prefixed with `⭐ ` when recommended).

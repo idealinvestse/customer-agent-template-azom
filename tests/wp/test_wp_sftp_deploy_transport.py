@@ -591,13 +591,15 @@ def test_b1_04_b1_10_b1_11_u1_08_stale_file_kex_pinning_key_reuse_symlinks_and_o
     pem1 = buf1.getvalue()
     # Add extra trailing whitespace / blank lines so raw SHA-256 differs even if stripped differently or with comment lines
     reader_path = stored_key_path(tmp_path, site.id)
-    reader_path.parent.mkdir(parents=True, exist_ok=True)
+    reader_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     reader_path.write_text(pem1, encoding="utf-8")
+    reader_path.chmod(0o600)
 
     deploy_path = tmp_path / "ssh-deploy-keys" / site.id
-    deploy_path.parent.mkdir(parents=True, exist_ok=True)
+    deploy_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Different textual representation (CRLF + trailing newline) of the same private key
     deploy_path.write_bytes(pem1.replace("\n", "\r\n").encode("utf-8"))
+    deploy_path.chmod(0o600)
     with pytest.raises(TransportError) as reuse_exc:
         sftp_tr._load_deploy_key()
     assert reuse_exc.value.error_class == "SshDeployKeyReuseRefused"

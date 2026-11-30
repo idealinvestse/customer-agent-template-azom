@@ -271,6 +271,102 @@ def normalize_product_detail(tools: Any, site_obj: Site, row: dict[str, Any]) ->
     }
 
 
+_GENERIC_PRODUCT_SEARCH_TOKENS: frozenset[str] = frozenset(
+    {
+        "azom",
+        "multimedia",
+        "spiller",
+        "spelare",
+        "bilstereo",
+        "bilradio",
+        "radio",
+        "stereo",
+        "enhet",
+        "skärm",
+        "skarm",
+        "skjerm",
+        "dab",
+        "dab+",
+        "gps",
+        "ips",
+        "hd",
+        "qled",
+        "2din",
+        "1din",
+        "carplay",
+        "android",
+        "auto",
+        "pro",
+        "plus",
+        "max",
+        "universal",
+        "till",
+        "til",
+        "for",
+        "för",
+        "med",
+        "och",
+        "og",
+    }
+)
+
+
+def _tokenize_product_search(search: str) -> list[str]:
+    seen: set[str] = set()
+    tokens: list[str] = []
+    for tok in re.findall(r"[A-Za-z0-9åäöøæÅÄÖØÆ+-]+", str(search or "").lower()):
+        clean = tok.strip("+-")
+        if len(clean) < 2 or clean in seen:
+            continue
+        seen.add(clean)
+        tokens.append(clean)
+    return tokens
+
+
+def _distinctive_search_plan(search: str) -> tuple[str | None, list[str], list[str]]:
+    tokens = _tokenize_product_search(search)
+    if len(tokens) < 3:
+        return None, tokens, tokens
+    distinctive = [t for t in tokens if t not in _GENERIC_PRODUCT_SEARCH_TOKENS]
+    if not distinctive:
+        distinctive = list(tokens)
+    alpha_long = [t for t in distinctive if any(ch.isalpha() for ch in t) and len(t) >= 4]
+    alpha_any = [t for t in distinctive if any(ch.isalpha() for ch in t)]
+    picked = alpha_long[:2] or alpha_any[:2] or distinctive[:2]
+    fallback_query = " ".join(picked).strip()
+    if not fallback_query or fallback_query == search.strip().lower():
+        return None, distinctive, tokens
+    return fallback_query, distinctive, tokens
+
+
+def _rank_product_rows(
+    rows: list[dict[str, Any]],
+    distinctive: list[str],
+    all_tokens: list[str],
+) -> list[dict[str, Any]]:
+    if len(rows) <= 1 or not all_tokens:
+        return rows
+    scored: list[tuple[int, int, int, dict[str, Any]]] = []
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        hay = " ".join(
+            str(part or "")
+            for part in (
+                row.get("name"),
+                row.get("slug"),
+                row.get("path"),
+                row.get("sku"),
+                (row.get("title") or {}).get("rendered") if isinstance(row.get("title"), dict) else "",
+            )
+        ).lower()
+        dist_hits = sum(1 for tok in distinctive if tok in hay)
+        all_hits = sum(1 for tok in all_tokens if tok in hay)
+        scored.append((dist_hits, all_hits, -idx, row))
+    scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    return [item[3] for item in scored]
+
+
 def extract_products_from_html(
     tools: Any,
     site_obj: Site,
@@ -283,8 +379,11 @@ def extract_products_from_html(
     allowed_hosts = tools._allowed_site_hosts(site_host)
 
     needle = search.strip().lower()
+    all_tokens = _tokenize_product_search(search) if needle else []
+    distinctive = [t for t in all_tokens if t not in _GENERIC_PRODUCT_SEARCH_TOKENS] or all_tokens
     candidates = parse_product_links(raw_html)
     seen_paths: dict[str, dict[str, Any]] = {}
+    token_candidates: dict[str, tuple[int, int, dict[str, Any]]] = {}
     for href, label in candidates:
         parsed = urllib.parse.urlparse(href)
         if parsed.scheme and parsed.scheme not in {"http", "https"}:
@@ -307,22 +406,44 @@ def extract_products_from_html(
         clean_label = tools._scrub_bounded(site_obj, label, max_len=160)
         fallback_name = slug.replace("-", " ").replace("_", " ").title()
         name = clean_label if len(clean_label) >= 2 else fallback_name
-        if needle and needle not in name.lower() and needle not in slug and needle not in clean_path.lower():
+        entry = {
+            "id": None,
+            "name": name,
+            "slug": slug,
+            "path": clean_path,
+            "price": "",
+            "sku": "",
+            "status": "publish",
+        }
+        hay = f"{name.lower()} {slug} {clean_path.lower()}"
+        if needle and needle not in hay:
+            if len(all_tokens) >= 2:
+                dist_hits = sum(1 for tok in distinctive if tok in hay)
+                all_hits = sum(1 for tok in all_tokens if tok in hay)
+                if dist_hits >= 1:
+                    prev_tc = token_candidates.get(clean_path)
+                    if prev_tc is None or (dist_hits, all_hits, len(clean_label)) > (
+                        prev_tc[0],
+                        prev_tc[1],
+                        len(prev_tc[2]["name"]),
+                    ):
+                        token_candidates[clean_path] = (dist_hits, all_hits, entry)
             continue
         existing = seen_paths.get(clean_path)
         if existing is None or (len(existing["name"]) < len(clean_label) and len(clean_label) <= 120):
-            seen_paths[clean_path] = {
-                "id": None,
-                "name": name,
-                "slug": slug,
-                "path": clean_path,
-                "price": "",
-                "sku": "",
-                "status": "publish",
-            }
+            seen_paths[clean_path] = entry
         if len(seen_paths) >= limit * 2:
             break
-    return list(seen_paths.values())[:limit]
+    if seen_paths:
+        return list(seen_paths.values())[:limit]
+    if token_candidates:
+        ranked = sorted(
+            token_candidates.values(),
+            key=lambda item: (item[0], item[1]),
+            reverse=True,
+        )
+        return [item[2] for item in ranked[:limit]]
+    return []
 
 
 def extract_product_detail_from_html(
@@ -423,6 +544,15 @@ def _get_product_outcome(data: dict[str, Any], _reads: int | None) -> str:
     return "produktdetaljer hämtade"
 
 
+def _long_search_empty_hint(search: str, all_tokens: list[str]) -> str | None:
+    if search and (len(all_tokens) >= 3 or len(search) > 30):
+        return (
+            "Inga produkter matchade den långa sökningen. "
+            "Prova kortare 1–3 nyckelord i search eller filtrera per category."
+        )
+    return None
+
+
 @register_tool(
     name="wp_list_products",
     group="file",
@@ -441,6 +571,7 @@ def _get_product_outcome(data: dict[str, Any], _reads: int | None) -> str:
     in_file_schemas=True,
     in_extra_file_tools=True,
     untrusted_output=True,
+    parallel_safe=True,
     capability_group="preview_catalog",
 )
 def handle_list_products(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -451,54 +582,81 @@ def handle_list_products(tools: Any, ctx: ToolContext, arguments: dict[str, Any]
     assert site_obj is not None
 
     raw_search = arguments.get("search", "")
-    if raw_search is not None and (not isinstance(raw_search, str) or len(raw_search) > 80):
-        return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+    if raw_search is not None and not isinstance(raw_search, str):
+        err = error_payload("InvalidToolArguments")
+        err["hint"] = "search måste vara en kort textsträng (1–3 nyckelord, max 80 tecken) eller category-filtrering."
+        return ToolOutput(err, site_id)
+    if isinstance(raw_search, str) and len(raw_search) > 80:
+        err = error_payload("InvalidToolArguments")
+        err["hint"] = (
+            "search är längre än 80 tecken. Använd en kortare sökning med 1–3 nyckelord "
+            "(t.ex. 'toyota corolla') eller filtrera per category."
+        )
+        return ToolOutput(err, site_id)
     search = (raw_search or "").strip()
 
     raw_limit = arguments.get("limit", 15)
     if type(raw_limit) is not int or raw_limit < 1 or raw_limit > 30:
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
     limit = raw_limit
+    fallback_query, distinctive_tokens, all_tokens = _distinctive_search_plan(search)
+    retry_limit = max(limit, 20)
 
     if not _rest_reads_allowed():
         client = tools._mock_woo_client()
         rows = client.list_products(per_page=limit, search=search or None)
-        items = [normalize_product_summary(tools, site_obj, row) for row in rows[:limit] if isinstance(row, dict)]
-        return ToolOutput(
-            {
-                "ok": True,
-                "status": "listed",
-                "site_id": site_id,
-                "source": "mock",
-                "count": len(items),
-                "products": items,
-                "live_calls": False,
-            },
-            site_id=site_id,
-        )
+        used_fallback = False
+        if (not isinstance(rows, list) or not rows) and fallback_query:
+            used_fallback = True
+            rows = client.list_products(per_page=retry_limit, search=fallback_query)
+            if isinstance(rows, list) and rows:
+                rows = _rank_product_rows(rows, distinctive_tokens, all_tokens)
+        items = [normalize_product_summary(tools, site_obj, row) for row in (rows or [])[:limit] if isinstance(row, dict)]
+        payload: dict[str, Any] = {
+            "ok": True,
+            "status": "listed",
+            "site_id": site_id,
+            "source": "mock",
+            "count": len(items),
+            "products": items,
+            "live_calls": False,
+        }
+        if used_fallback and fallback_query:
+            payload["search_fallback_query"] = fallback_query
+        if not items:
+            empty_hint = _long_search_empty_hint(search, all_tokens)
+            if empty_hint:
+                payload["hint"] = empty_hint
+        return ToolOutput(payload, site_id=site_id)
 
     woo = tools._try_woo_client_read(site_obj)
     if woo is not None:
         try:
             rows = woo.list_products(per_page=limit, search=search or None)
+            used_fallback = False
+            if (not isinstance(rows, list) or not rows) and fallback_query:
+                used_fallback = True
+                rows = woo.list_products(per_page=retry_limit, search=fallback_query)
+                if isinstance(rows, list) and rows:
+                    rows = _rank_product_rows(rows, distinctive_tokens, all_tokens)
             if isinstance(rows, list) and rows:
                 items = [
                     normalize_product_summary(tools, site_obj, row)
                     for row in rows[:limit]
                     if isinstance(row, dict)
                 ]
-                return ToolOutput(
-                    {
-                        "ok": True,
-                        "status": "listed",
-                        "site_id": site_id,
-                        "source": "woo_rest",
-                        "count": len(items),
-                        "products": items,
-                        "live_calls": True,
-                    },
-                    site_id=site_id,
-                )
+                payload = {
+                    "ok": True,
+                    "status": "listed",
+                    "site_id": site_id,
+                    "source": "woo_rest",
+                    "count": len(items),
+                    "products": items,
+                    "live_calls": True,
+                }
+                if used_fallback and fallback_query:
+                    payload["search_fallback_query"] = fallback_query
+                return ToolOutput(payload, site_id=site_id)
         except Exception:
             pass
 
@@ -512,24 +670,35 @@ def handle_list_products(tools: Any, ctx: ToolContext, arguments: dict[str, Any]
             params={"per_page": limit, "search": search or None},
             use_wp_auth=use_auth,
         )
+        used_fallback = False
+        if (not isinstance(rows, list) or not rows) and fallback_query:
+            used_fallback = True
+            rows = tools._safe_site_get_json(
+                site_obj,
+                endpoint,
+                params={"per_page": retry_limit, "search": fallback_query},
+                use_wp_auth=use_auth,
+            )
+            if isinstance(rows, list) and rows:
+                rows = _rank_product_rows(rows, distinctive_tokens, all_tokens)
         if isinstance(rows, list) and rows:
             items = [
                 normalize_product_summary(tools, site_obj, row)
                 for row in rows[:limit]
                 if isinstance(row, dict)
             ]
-            return ToolOutput(
-                {
-                    "ok": True,
-                    "status": "listed",
-                    "site_id": site_id,
-                    "source": source_name,
-                    "count": len(items),
-                    "products": items,
-                    "live_calls": True,
-                },
-                site_id=site_id,
-            )
+            payload = {
+                "ok": True,
+                "status": "listed",
+                "site_id": site_id,
+                "source": source_name,
+                "count": len(items),
+                "products": items,
+                "live_calls": True,
+            }
+            if used_fallback and fallback_query:
+                payload["search_fallback_query"] = fallback_query
+            return ToolOutput(payload, site_id=site_id)
 
     collected: dict[str, dict[str, Any]] = {}
     for candidate_path in ("/butikk/", "/shop/", "/", "/product-sitemap.xml"):
@@ -550,18 +719,20 @@ def handle_list_products(tools: Any, ctx: ToolContext, arguments: dict[str, Any]
         if collected:
             break
     items = list(collected.values())[:limit]
-    return ToolOutput(
-        {
-            "ok": True,
-            "status": "listed",
-            "site_id": site_id,
-            "source": "live_html" if items else "unavailable",
-            "count": len(items),
-            "products": items,
-            "live_calls": True,
-        },
-        site_id=site_id,
-    )
+    fallback_payload: dict[str, Any] = {
+        "ok": True,
+        "status": "listed",
+        "site_id": site_id,
+        "source": "live_html" if items else "unavailable",
+        "count": len(items),
+        "products": items,
+        "live_calls": True,
+    }
+    if not items:
+        empty_hint = _long_search_empty_hint(search, all_tokens)
+        if empty_hint:
+            fallback_payload["hint"] = empty_hint
+    return ToolOutput(fallback_payload, site_id=site_id)
 
 
 def _lookup_live_product_rest(
@@ -630,6 +801,7 @@ def _lookup_live_product_rest(
     in_file_schemas=True,
     in_extra_file_tools=True,
     untrusted_output=True,
+    parallel_safe=True,
     capability_group="preview_catalog",
 )
 def handle_get_product(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:

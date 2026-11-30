@@ -11,9 +11,8 @@ export AZOM_DATA_DIR="${AZOM_DATA_DIR:-$ROOT/.azom-data}"
 cd "$ROOT"
 
 if [[ -f "$ROOT/.env" ]]; then
-  # shellcheck disable=SC1091
   set -a
-  # shellcheck disable=SC1090
+  # shellcheck source=/dev/null
   source "$ROOT/.env"
   set +a
 fi
@@ -35,5 +34,6 @@ else
   exit 1
 fi
 
+export PYTHONUNBUFFERED=1
 echo "Bot startad – engagement fokus (conversation state)"
 exec "$PY" -m ecom_ops.bot

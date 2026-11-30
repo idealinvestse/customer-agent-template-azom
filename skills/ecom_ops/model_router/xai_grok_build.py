@@ -120,28 +120,51 @@ def _sessions_dir() -> Path:
     return Path.home() / ".grok" / "sessions"
 
 
+def _sessions_dirs() -> list[Path]:
+    candidates: list[Path] = []
+    raw_data_dir = (os.environ.get("AZOM_DATA_DIR") or "").strip()
+    if raw_data_dir:
+        candidates.append(Path(raw_data_dir) / ".grok" / "sessions")
+    else:
+        candidates.append(Path(".azom-data") / ".grok" / "sessions")
+    candidates.append(_sessions_dir())
+    seen: set[str] = set()
+    out: list[Path] = []
+    for base in candidates:
+        try:
+            key = str(base.resolve())
+        except OSError:
+            key = str(base)
+        if key not in seen:
+            seen.add(key)
+            out.append(base)
+    return out
+
+
 def _event_files(work: Path) -> list[Path]:
     """Grok session event logs for this temp cwd. No prompt or chat files."""
-    base = _sessions_dir()
-    if not base.is_dir():
-        return []
     name = work.name
     found: list[Path] = []
-    try:
-        children = list(base.iterdir())
-    except OSError:
-        return []
-    for child in children:
-        if not child.is_dir() or name not in child.name:
+    seen_files: set[Path] = set()
+    for base in _sessions_dirs():
+        if not base.is_dir():
             continue
-        candidates = [child / "events.jsonl"]
         try:
-            candidates.extend(sub / "events.jsonl" for sub in child.iterdir() if sub.is_dir())
+            children = list(base.iterdir())
         except OSError:
             continue
-        for path in candidates:
-            if path.is_file():
-                found.append(path)
+        for child in children:
+            if not child.is_dir() or name not in child.name:
+                continue
+            candidates = [child / "events.jsonl"]
+            try:
+                candidates.extend(sub / "events.jsonl" for sub in child.iterdir() if sub.is_dir())
+            except OSError:
+                continue
+            for path in candidates:
+                if path.is_file() and path not in seen_files:
+                    seen_files.add(path)
+                    found.append(path)
     return found
 
 
@@ -464,23 +487,34 @@ class XaiGrokBuildRoute:
             if now >= hard_at or now >= deadline:
                 _stop_process(process)
                 _read_output(process)
-                raise ModelUnavailableError("Grok Build CLI timed out")
+                timed_out = ModelUnavailableError("Grok Build CLI timed out")
+                timed_out.reason_code = "timeout"  # type: ignore[attr-defined]
+                raise timed_out
             _sleep(_POLL_SECONDS)
 
         stdout, stderr = _read_output(process)
         if process.returncode != 0:
             exit_code = f"exit_{process.returncode}"
             if _stderr_says_unauthenticated(stderr):
-                raise ModelAuthError(
+                auth_err = ModelAuthError(
                     "Grok Build is not authenticated. Run grok login --device-auth",
                     code=exit_code,
                 )
+                auth_err.reason_code = "auth"  # type: ignore[attr-defined]
+                raise auth_err
             if _stderr_says_rate_limited(stderr):
-                raise ModelRateLimitError("Grok Build rate limit reached", code=exit_code)
+                rate_err = ModelRateLimitError(
+                    "Grok Build rate limit reached", code=exit_code
+                )
+                rate_err.reason_code = "rate_limit"  # type: ignore[attr-defined]
+                raise rate_err
             is_unknown = _stderr_says_unknown_model(stderr)
             failed = ModelUnavailableError(
                 "Grok Build CLI failed",
                 code="unknown_model" if is_unknown else exit_code,
+            )
+            failed.reason_code = (  # type: ignore[attr-defined]
+                "unknown_model" if is_unknown else f"cli_error_rc_{process.returncode}"
             )
             if is_unknown:
                 failed.unknown_model = True  # type: ignore[attr-defined]
@@ -545,6 +579,48 @@ class XaiGrokBuildRoute:
                             },
                         )
                         continue
+                    if telemetry is not None:
+                        tel.record(
+                            action="model_xai_grok_build_error",
+                            site=request.site,
+                            units=1,
+                            unit_type="api_calls",
+                            cost_usd=0.0,
+                            case_id=request.case_id,
+                            actor=request.actor,
+                            meta={
+                                "provider": self.provider,
+                                "route_id": self.route_id,
+                                "model": chosen,
+                                "reason_code": str(
+                                    getattr(exc, "reason_code", "")
+                                    or getattr(exc, "code", "")
+                                    or type(exc).__name__
+                                ),
+                            },
+                        )
+                    raise
+                except Exception as exc:
+                    if telemetry is not None:
+                        tel.record(
+                            action="model_xai_grok_build_error",
+                            site=request.site,
+                            units=1,
+                            unit_type="api_calls",
+                            cost_usd=0.0,
+                            case_id=request.case_id,
+                            actor=request.actor,
+                            meta={
+                                "provider": self.provider,
+                                "route_id": self.route_id,
+                                "model": chosen,
+                                "reason_code": str(
+                                    getattr(exc, "reason_code", "")
+                                    or getattr(exc, "code", "")
+                                    or type(exc).__name__
+                                ),
+                            },
+                        )
                     raise
 
             tel.record(

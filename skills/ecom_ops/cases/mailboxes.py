@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -70,3 +71,37 @@ def load_mailboxes(path: Path | None = None) -> list[MailboxConfig]:
 
 def enabled_mailboxes(path: Path | None = None) -> list[MailboxConfig]:
     return [m for m in load_mailboxes(path) if m.enabled]
+
+
+def _env_present(name: str) -> bool:
+    return bool((os.environ.get(name) or "").strip())
+
+
+def mailbox_credentials_configured(mb: MailboxConfig) -> bool:
+    """Return True if non-empty mail env/OAuth credentials exist for ``mb``.
+
+    Never reads, logs, or returns secret values.
+    """
+    provider = (mb.provider or os.environ.get("MAIL_PROVIDER") or "generic_imap").strip().lower()
+    prefix = (mb.env_prefix or "").strip()
+
+    def _has_prefixed(suffix: str, *fallbacks: str) -> bool:
+        keys = ([f"{prefix}{suffix}"] if prefix else []) + list(fallbacks)
+        return any(_env_present(k) for k in keys)
+
+    if provider in {"generic_imap", "outlook"}:
+        return _has_prefixed("IMAP_HOST", "MAIL_IMAP_HOST", "IMAP_HOST")
+    if provider == "gmail":
+        from ecom_ops.oauth.gmail import GmailOAuthStore
+
+        if GmailOAuthStore().has_tokens():
+            return True
+        return _has_prefixed("PASSWORD", "MAIL_PASSWORD")
+    if provider == "exchange_graph":
+        return (
+            _has_prefixed("GRAPH_CLIENT_ID", "GRAPH_CLIENT_ID")
+            and _has_prefixed("GRAPH_TENANT_ID", "GRAPH_TENANT_ID")
+        )
+    if provider == "generic_pop3":
+        return _has_prefixed("POP3_HOST", "MAIL_POP3_HOST", "POP3_HOST")
+    return False

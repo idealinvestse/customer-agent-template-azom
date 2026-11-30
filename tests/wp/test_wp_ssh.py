@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import io
 import json
 import os
 import threading
@@ -19,12 +21,23 @@ from ecom_ops.wp_ops.files import TransportError
 from ecom_ops.wp_ops.models import parse_site
 from ecom_ops.wp_ops.registry import load_sites
 from ecom_ops.wp_ops.service import WpOpsService
+from ecom_ops.wp_ops.ssh_settings import _key_identity_digest
 
 ROOT = Path(__file__).resolve().parents[2]
 MARKER = "AZOM-SSH-KEY-MARKER"
 KEY = f"-----BEGIN OPENSSH PRIVATE KEY-----\n{MARKER}\n-----END OPENSSH PRIVATE KEY-----\n"
 IDENTITY = "C:/keys/azom-ssh-test"
 HOST_KEY = "ssh-ed25519 " + base64.b64encode(b"azom-host-key-bytes").decode("ascii") + " test"
+
+
+def test_key_identity_digest_hashes_public_key_not_file_text():
+    key = paramiko.RSAKey.generate(2048)
+    pem = io.StringIO()
+    key.write_private_key(pem)
+    text = pem.getvalue()
+    expected = hashlib.sha256(key.asbytes()).digest()
+    assert _key_identity_digest(text) == expected
+    assert _key_identity_digest(text.replace("\n", "\r\n").encode()) == expected
 
 
 def _row(site_id: str = "stage") -> dict:
@@ -261,8 +274,9 @@ def test_sftp_refuses_bad_login_before_a_socket(tmp_path, monkeypatch):
         reader.list_dir(themes)
     assert missing_identity.value.error_class == "SshIdentityMissing"
     key_path = tmp_path / "ssh-keys" / "stage"
-    key_path.parent.mkdir(parents=True)
+    key_path.parent.mkdir(mode=0o700, parents=True)
     key_path.write_text("not-a-key\n", encoding="utf-8")
+    key_path.chmod(0o600)
     with pytest.raises(TransportError) as rejected:
         reader.list_dir(themes)
     assert rejected.value.error_class == "SshIdentityRejected"
@@ -327,8 +341,9 @@ def test_host_key_is_compared_before_authentication(tmp_path, monkeypatch):
 
     private = paramiko.RSAKey.generate(2048)
     key_path = tmp_path / "ssh-keys" / "stage"
-    key_path.parent.mkdir(parents=True)
+    key_path.parent.mkdir(mode=0o700, parents=True)
     private.write_private_key_file(str(key_path))
+    key_path.chmod(0o600)
     public = f"{private.get_name()} {private.get_base64()}"
     monkeypatch.setattr("ecom_ops.integrations.wp_files_ssh.socket.create_connection", connect)
     monkeypatch.setattr("ecom_ops.integrations.wp_files_ssh.paramiko.Transport", FakeTransport)

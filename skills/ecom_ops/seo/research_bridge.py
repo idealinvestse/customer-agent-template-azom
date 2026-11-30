@@ -140,11 +140,12 @@ def _extract_serp_gaps_and_angles(
 def _site_taint_context(site_id: str) -> Any:
     """Build ``QueryTaintContext`` with site-bound secrets if the site is registered."""
     from ecom_ops.research.firewall import QueryTaintContext
-    from ecom_ops.wp_ops.registry import site_by_id
+    from ecom_ops.wp_ops.registry import load_sites, site_by_id
     from ecom_ops.wp_ops.tools.scrub import site_bound_secrets
 
     try:
-        site_obj = site_by_id(site_id)
+        sites = load_sites(apply_overlay=False)
+        site_obj = site_by_id(sites, site_id)
     except Exception:
         site_obj = None
     if site_obj is None:

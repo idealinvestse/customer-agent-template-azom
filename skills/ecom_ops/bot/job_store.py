@@ -7,10 +7,11 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import time
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -220,7 +221,47 @@ class TelegramJobStore:
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.owner = f"{os.getpid()}:{uuid.uuid4().hex}"
+        self._work_cond = threading.Condition()
+        self._work_epoch = 0
+        self._thread_local = threading.local()
         self._initialize()
+
+    def notify_work(self) -> None:
+        """Wake any local worker thread waiting on new queued work or steers."""
+        with self._work_cond:
+            self._work_epoch += 1
+            self._work_cond.notify_all()
+
+    def wait_for_work(
+        self,
+        timeout: float = 2.0,
+        stop_event: threading.Event | None = None,
+    ) -> bool:
+        """Wait for queued work or ``stop_event`` up to ``timeout`` seconds."""
+        if stop_event is not None and stop_event.is_set():
+            self._thread_local.last_empty_epoch = None
+            return False
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        last_epoch = getattr(self._thread_local, "last_empty_epoch", None)
+        try:
+            with self._work_cond:
+                if last_epoch is not None and self._work_epoch != last_epoch:
+                    return True
+                start_epoch = self._work_epoch
+                while True:
+                    if stop_event is not None and stop_event.is_set():
+                        return False
+                    if self._work_epoch != start_epoch:
+                        return True
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    slice_wait = (
+                        min(remaining, 0.25) if stop_event is not None else remaining
+                    )
+                    self._work_cond.wait(timeout=slice_wait)
+        finally:
+            self._thread_local.last_empty_epoch = None
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -232,6 +273,104 @@ class TelegramJobStore:
             yield conn
         finally:
             conn.close()
+
+    def _close_thread_ro_conn(self) -> None:
+        conn = getattr(self._thread_local, "ro_conn", None)
+        self._thread_local.ro_conn = None
+        self._thread_local.ro_stat = None
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    def close(self) -> None:
+        """Close any thread-local cached read-only SQLite connection."""
+        self._close_thread_ro_conn()
+
+    @contextmanager
+    def daemon_read_session(self) -> Iterator[None]:
+        """Opt-in thread-local read-only connection caching for long-lived daemon loops."""
+        depth = int(getattr(self._thread_local, "ro_session_depth", 0) or 0)
+        self._thread_local.ro_session_depth = depth + 1
+        try:
+            yield
+        finally:
+            new_depth = max(0, int(getattr(self._thread_local, "ro_session_depth", 1) or 1) - 1)
+            self._thread_local.ro_session_depth = new_depth
+            if new_depth == 0:
+                self._close_thread_ro_conn()
+
+    @contextmanager
+    def _ro_connection(self) -> Iterator[sqlite3.Connection | None]:
+        if not self.path.is_file():
+            yield None
+            return
+        try:
+            st = self.path.stat()
+            stat_sig: tuple[int, int] | None = (st.st_dev, st.st_ino)
+        except OSError:
+            yield None
+            return
+
+        in_session = int(getattr(self._thread_local, "ro_session_depth", 0) or 0) > 0
+        ro_uri = f"{self.path.resolve().as_uri()}?mode=ro"
+        if in_session:
+            ro_conn = getattr(self._thread_local, "ro_conn", None)
+            cached_stat = getattr(self._thread_local, "ro_stat", None)
+            if ro_conn is not None and cached_stat != stat_sig:
+                self._close_thread_ro_conn()
+                ro_conn = None
+            if ro_conn is None:
+                try:
+                    ro_conn = sqlite3.connect(
+                        ro_uri,
+                        uri=True,
+                        timeout=5.0,
+                        isolation_level=None,
+                    )
+                    ro_conn.row_factory = sqlite3.Row
+                    self._thread_local.ro_conn = ro_conn
+                    self._thread_local.ro_stat = stat_sig
+                except sqlite3.Error:
+                    ro_conn = None
+            try:
+                yield ro_conn
+            except sqlite3.Error:
+                self._close_thread_ro_conn()
+                raise
+            return
+
+        try:
+            ro_conn = sqlite3.connect(
+                ro_uri,
+                uri=True,
+                timeout=5.0,
+                isolation_level=None,
+            )
+            ro_conn.row_factory = sqlite3.Row
+        except sqlite3.Error:
+            yield None
+            return
+        try:
+            yield ro_conn
+        finally:
+            ro_conn.close()
+
+    def _read_only_query(
+        self, sql: str, params: tuple[Any, ...] = ()
+    ) -> list[sqlite3.Row]:
+        """Run a read-only SELECT via ``mode=ro`` URI to avoid idle WAL/SHM writes."""
+        try:
+            with self._ro_connection() as ro_conn:
+                if ro_conn is not None:
+                    with closing(ro_conn.execute(sql, params)) as cur:
+                        return cur.fetchall()
+        except sqlite3.Error:
+            pass
+        with self._connection() as conn:
+            with closing(conn.execute(sql, params)) as cur:
+                return cur.fetchall()
 
     def _chmod_db_files(self) -> None:
         for candidate in (self.path, Path(f"{self.path}-wal"), Path(f"{self.path}-shm")):
@@ -489,15 +628,21 @@ class TelegramJobStore:
         {
             "last_order_id",
             "last_case_id8",
+            "last_market",
             "order_list_shown",
             "last_product_id",
             "last_page_id",
             "last_post_id",
             "pending_image_paths",
             "clarify_proposals",
+            "wp_ops_context",
             "active_wp_review",
             "last_research_id",
             "recent_research_ids",
+            "model",
+            "think",
+            "verbose",
+            "usage",
         }
     )
 
@@ -581,6 +726,16 @@ class TelegramJobStore:
             parsed["text"] = "/oauth callback"
         update_id = parsed["update_id"]
         now = _now()
+        research_running: list[dict[str, Any]] = []
+        if (
+            parsed["kind"] == "message"
+            and not parsed.get("image_paths")
+            and not _CONTROL.fullmatch(parsed["text"].strip())
+        ):
+            # Read research_jobs.sqlite3 BEFORE acquiring BEGIN IMMEDIATE on telegram_jobs.sqlite3.
+            research_running = _active_research_jobs_for_steer(
+                self.path.parent, parsed["chat_id"]
+            )
         with self._connection() as conn:
             self._begin(conn)
             existing = conn.execute(
@@ -687,7 +842,6 @@ class TelegramJobStore:
                     for r in running_rows
                 ]
                 parallel = bool(running_jobs)
-                research_running = _active_research_jobs_for_steer(self.path.parent, chat_id)
                 if msg_image_paths:
                     cleaned_text = text
                     kind = "read_turn"
@@ -704,6 +858,8 @@ class TelegramJobStore:
                                 (j for j in research_running if j["job_id"] == decision.target_job_id),
                                 None,
                             )
+                            # Release telegram_jobs.sqlite3 write lock before touching research_jobs.sqlite3.
+                            conn.commit()
                             steer_ok = False
                             if (
                                 r_target is not None
@@ -723,12 +879,14 @@ class TelegramJobStore:
                                 except Exception:
                                     steer_ok = False
                             if steer_ok:
+                                self._begin(conn)
                                 conn.execute(
                                     "UPDATE telegram_inbox SET state='steer',disposition='steer',"
                                     "payload_json=NULL WHERE update_id=?",
                                     (update_id,),
                                 )
                                 conn.commit()
+                                self.notify_work()
                                 return {
                                     "disposition": "steer",
                                     "job_id": decision.target_job_id,
@@ -743,6 +901,7 @@ class TelegramJobStore:
                                 "chat_id": chat_id,
                                 "update_id": update_id,
                             }
+                            self._begin(conn)
                             conn.execute(
                                 "UPDATE telegram_inbox SET state='control',disposition='control',"
                                 "payload_json=? WHERE update_id=?",
@@ -788,6 +947,7 @@ class TelegramJobStore:
                                 (update_id,),
                             )
                             conn.commit()
+                            self.notify_work()
                             return {
                                 "disposition": "steer",
                                 "job_id": decision.target_job_id,
@@ -939,15 +1099,16 @@ class TelegramJobStore:
                 (update_id,),
             )
             conn.commit()
-            return {
-                "disposition": "queued",
-                "job_id": job_id,
-                "task_id": task_id,
-                "chat_id": chat_id,
-                "update_id": update_id,
-                "parallel": parallel,
-                "source_message_id": source_message_id,
-            }
+        self.notify_work()
+        return {
+            "disposition": "queued",
+            "job_id": job_id,
+            "task_id": task_id,
+            "chat_id": chat_id,
+            "update_id": update_id,
+            "parallel": parallel,
+            "source_message_id": source_message_id,
+        }
 
     @staticmethod
     def _insert_job(
@@ -1041,6 +1202,14 @@ class TelegramJobStore:
 
     def claim_next(self, *, lease_seconds: int = JOB_LEASE_SECONDS) -> dict[str, Any] | None:
         now = _now()
+        with self._work_cond:
+            epoch_before = self._work_epoch
+        has_queued = self._read_only_query(
+            "SELECT 1 FROM bot_jobs WHERE state='queued' LIMIT 1"
+        )
+        if not has_queued:
+            self._thread_local.last_empty_epoch = epoch_before
+            return None
         with self._connection() as conn:
             self._begin(conn)
             row = conn.execute(
@@ -1068,6 +1237,7 @@ class TelegramJobStore:
             ).fetchone()
             if row is None:
                 conn.commit()
+                self._thread_local.last_empty_epoch = epoch_before
                 return None
             changed = conn.execute(
                 "UPDATE bot_jobs SET state='running',lease_owner=?,lease_until=?,"
@@ -1076,12 +1246,14 @@ class TelegramJobStore:
             ).rowcount
             if changed != 1:
                 conn.rollback()
+                self._thread_local.last_empty_epoch = epoch_before
                 return None
             self._event(conn, row["job_id"], "started", "Arbetet startade")
             claimed = conn.execute(
                 "SELECT * FROM bot_jobs WHERE job_id=?", (row["job_id"],)
             ).fetchone()
             conn.commit()
+        self._thread_local.last_empty_epoch = None
         return self._job(claimed)
 
     def renew_leases(self, *, lease_seconds: int = JOB_LEASE_SECONDS) -> None:
@@ -1124,6 +1296,8 @@ class TelegramJobStore:
                     )
                 self._event(conn, row["job_id"], "recovered", event)
             conn.commit()
+        if counts["queued"] > 0:
+            self.notify_work()
         return counts
 
     def recover_expired_jobs(self) -> dict[str, int]:
@@ -1158,6 +1332,8 @@ class TelegramJobStore:
                     )
                 self._event(conn, row["job_id"], "lease_recovered", event)
             conn.commit()
+        if counts["queued"] > 0:
+            self.notify_work()
         return counts
 
     def active_job(self, chat_id: str | int) -> dict[str, Any] | None:
@@ -1189,11 +1365,10 @@ class TelegramJobStore:
         return [dict(row) for row in rows]
 
     def pending_reconciliation(self) -> list[dict[str, Any]]:
-        with self._connection() as conn:
-            rows = conn.execute(
-                "SELECT job_id,chat_id FROM bot_jobs WHERE state='needs_reconciliation' "
-                "AND reconciliation_notified_at IS NULL ORDER BY updated_at LIMIT 100"
-            ).fetchall()
+        rows = self._read_only_query(
+            "SELECT job_id,chat_id FROM bot_jobs WHERE state='needs_reconciliation' "
+            "AND reconciliation_notified_at IS NULL ORDER BY updated_at LIMIT 100"
+        )
         return [dict(row) for row in rows]
 
     def mark_reconciliation_notified(self, job_id: str) -> None:
@@ -1545,6 +1720,7 @@ class TelegramJobStore:
                         (source_id,),
                     )
             conn.commit()
+        self.notify_work()
         return queued
 
     def create_proposal(
@@ -1948,24 +2124,22 @@ class TelegramJobStore:
 
     def undelivered_results(self, *, limit: int = 50) -> list[dict[str, Any]]:
         now = _now()
-        with self._connection() as conn:
-            rows = conn.execute(
-                "SELECT * FROM bot_jobs WHERE state IN "
-                "('completed','failed','cancelled','needs_reconciliation') "
-                "AND result_json IS NOT NULL AND delivery_state='pending' "
-                "AND next_delivery_at<=? "
-                "ORDER BY completed_at LIMIT ?",
-                (now, max(1, min(int(limit), 100))),
-            ).fetchall()
+        rows = self._read_only_query(
+            "SELECT * FROM bot_jobs WHERE state IN "
+            "('completed','failed','cancelled','needs_reconciliation') "
+            "AND result_json IS NOT NULL AND delivery_state='pending' "
+            "AND next_delivery_at<=? "
+            "ORDER BY completed_at LIMIT ?",
+            (now, max(1, min(int(limit), 100))),
+        )
         return [job for row in rows if (job := self._job(row)) is not None]
 
     def pending_controls(self, *, limit: int = 50) -> list[dict[str, Any]]:
-        with self._connection() as conn:
-            rows = conn.execute(
-                "SELECT update_id,payload_json FROM telegram_inbox "
-                "WHERE state='control' ORDER BY update_id LIMIT ?",
-                (max(1, min(int(limit), 100)),),
-            ).fetchall()
+        rows = self._read_only_query(
+            "SELECT update_id,payload_json FROM telegram_inbox "
+            "WHERE state='control' ORDER BY update_id LIMIT ?",
+            (max(1, min(int(limit), 100)),),
+        )
         return [
             item
             for row in rows

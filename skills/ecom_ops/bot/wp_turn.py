@@ -13,11 +13,15 @@ Centralizes:
 from __future__ import annotations
 
 import inspect
+import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
-from ecom_ops.bot.change_clarifier import CLARIFY_PROTOCOL_GUIDE
+from ecom_ops.bot import wp_session
+from ecom_ops.bot.change_clarifier import CLARIFY_PROTOCOL_GUIDE, known_tool_names
 from ecom_ops.bot.dialog_actions import parse_order_status_intent
 from ecom_ops.bot.progress_events import (
     ProgressCallback,
@@ -28,19 +32,24 @@ from ecom_ops.bot.seo_handlers import SEO_INTENT_RE
 from ecom_ops.bot.wp_intents import (
     NEW_PAGE_CREATE_RE,
     VISION_WP_INTENT_RE,
+    WP_AFFIRMATIVE_CONTINUE_RE,
     WP_CODE_INTENT_RE,
     WP_CONTEXT_CONTINUITY_RE,
     WP_OPS_INTENT_RE,
     WP_UI_FOLLOWUP_RE,
+    WP_WORKSPACE_INTENT_RE,
     is_support_or_order_dominant,
     wants_wp_plugin_ops_routing,
 )
 from ecom_ops.bot.wp_session import (
+    build_pending_wp_task,
     merge_active_wp_review,
     pick_followup_images,
     valid_active_wp_review,
+    valid_pending_wp_task,
     validate_chat_image_paths,
 )
+from ecom_ops.model_router.base import format_tool_calls_xml, native_tools_enabled
 from ecom_ops.prompts import get_prompt
 from ecom_ops.rbac import Permission, resolve_actor
 from ecom_ops.shop_intel import SHOP_INTEL_INTENT_RE, build_tailored_context
@@ -48,20 +57,23 @@ from ecom_ops.telemetry import Telemetry
 from ecom_ops.wp_ops.agent_tools import (
     ALL_FILE_TOOLS,
     WP_DRIFT_TOOL_GUIDE,
-    WP_TOOL_GUIDE,
     WP_TOOL_NAMES,
     context_for_storage,
     context_matches,
+    render_wp_tool_guide,
     tool_name_from,
 )
 from ecom_ops.wp_ops.page_review_intent import is_page_review
 from ecom_ops.wp_ops.registry import resolve_site_id_from_text
+from ecom_ops.wp_ops.tools import registry as _wp_registry
 from ecom_ops.wp_ops.tools.registry import (
     TOOL_CAPABILITIES,
+    TOOL_REGISTRY,
     WP_TOOL_LABELS,
     WP_TOOL_SHORT_LABELS,
 )
-from ecom_ops.wp_ops.tools.types import RESEARCH_ID_RE
+from ecom_ops.wp_ops.tools.types import FILE_PLAN_RE, RESEARCH_ID_RE, REVIEW_PLAN_RE
+from ecom_ops.wp_ops.tools.validation import parse_tool_call, parse_tool_calls
 
 VISION_SYSTEM_GUIDE = (
     "Bifogad skärmdump (vision-läge): "
@@ -159,6 +171,8 @@ def build_system_prompt(
     *,
     mode: str = "chat_core",
     include_web_research: bool = False,
+    read_only_only: bool = False,
+    focus_capabilities: tuple[str, ...] | list[str] | None = None,
 ) -> tuple[str, str]:
     """Compose the editable prompt with fixed runtime policy and optional WP tool guide."""
     if mode == "chat_wp_file":
@@ -166,7 +180,30 @@ def build_system_prompt(
             configured_prompt, version = get_prompt("wp_coder")
         except KeyError:
             configured_prompt, version = get_prompt("chat")
-        sections = [configured_prompt.strip(), CHAT_RUNTIME_POLICY, WP_TOOL_GUIDE]
+        extra_guide_kwargs: dict[str, Any] = {}
+        if read_only_only and accepts_kwarg(render_wp_tool_guide, "read_only_only"):
+            extra_guide_kwargs["read_only_only"] = True
+        if focus_capabilities and accepts_kwarg(render_wp_tool_guide, "focus_capabilities"):
+            extra_guide_kwargs["focus_capabilities"] = tuple(focus_capabilities)
+        try:
+            from ecom_ops.integrations.wp_live_preview import live_preview_enabled
+            from ecom_ops.shop_intel.config import shop_intel_live_enabled
+            from ecom_ops.wp_ops.config import is_mock_mode, wporg_intel_live_enabled
+
+            guide = render_wp_tool_guide(
+                web_available=web_search_available(),
+                is_mock=is_mock_mode(),
+                shop_intel_live=shop_intel_live_enabled(),
+                live_preview=live_preview_enabled(),
+                wporg_live=wporg_intel_live_enabled(),
+                **extra_guide_kwargs,
+            )
+        except Exception:
+            guide = render_wp_tool_guide(
+                web_available=web_search_available(),
+                **extra_guide_kwargs,
+            )
+        sections = [configured_prompt.strip(), CHAT_RUNTIME_POLICY, guide]
     elif mode == "chat_wp_drift":
         configured_prompt, version = get_prompt("chat")
         sections = [configured_prompt.strip(), CHAT_RUNTIME_POLICY, WP_DRIFT_TOOL_GUIDE]
@@ -178,6 +215,283 @@ def build_system_prompt(
 
         sections.append(WEB_RESEARCH_TOOL_GUIDE)
     return "\n\n".join(section for section in sections if section), version
+
+
+_FAST_READ_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
+    {
+        "type": "function",
+        "name": "lookup_order",
+        "description": "Read-only lookup of one WooCommerce order by order_id.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "order_id": {"type": "string"},
+                "domain": {"type": "string"},
+            },
+            "required": ["order_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "list_recent_orders",
+        "description": "List recent WooCommerce orders.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer"},
+                "offset": {"type": "integer"},
+                "domain": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "list_products",
+        "description": "List or search WooCommerce products.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "search": {"type": "string"},
+                "limit": {"type": "integer"},
+                "domain": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "show_product",
+        "description": "Show details for one WooCommerce product.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "product_id": {"type": "integer"},
+                "domain": {"type": "string"},
+            },
+            "required": ["product_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "list_pages",
+        "description": "List WordPress pages.",
+        "parameters": {
+            "type": "object",
+            "properties": {"search": {"type": "string"}, "domain": {"type": "string"}},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "show_page",
+        "description": "Show one WordPress page.",
+        "parameters": {
+            "type": "object",
+            "properties": {"page_id": {"type": "integer"}, "domain": {"type": "string"}},
+            "required": ["page_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "list_posts",
+        "description": "List WordPress posts.",
+        "parameters": {
+            "type": "object",
+            "properties": {"search": {"type": "string"}, "domain": {"type": "string"}},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "show_post",
+        "description": "Show one WordPress post.",
+        "parameters": {
+            "type": "object",
+            "properties": {"post_id": {"type": "integer"}, "domain": {"type": "string"}},
+            "required": ["post_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "show_site",
+        "description": "Show WordPress site title and tagline.",
+        "parameters": {
+            "type": "object",
+            "properties": {"domain": {"type": "string"}},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "list_themes",
+        "description": "List installed WordPress themes.",
+        "parameters": {
+            "type": "object",
+            "properties": {"domain": {"type": "string"}},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "type": "function",
+        "name": "list_plugins",
+        "description": "List installed WordPress plugins.",
+        "parameters": {
+            "type": "object",
+            "properties": {"domain": {"type": "string"}},
+            "additionalProperties": False,
+        },
+    },
+)
+
+_NON_READ_ONLY_WP_PREFIXES = (
+    "wp_plan_",
+    "wp_seo_plan_",
+    "wp_seo_batch_",
+    "wp_seo_autopilot",
+    "wp_open_review_workspace",
+    "wp_workspace_fork",
+    "wp_workspace_attach_",
+    "wp_propose_",
+    "wp_apply_",
+    "wp_deploy_",
+    "wp_request_",
+    "wp_rollback_",
+    "wp_verify_",
+    "wp_validate_",
+)
+
+
+def resolve_focus_capabilities(
+    state: WpTurnState,
+    *,
+    user_message: str = "",
+    read_only_only: bool = False,
+) -> tuple[str, ...] | None:
+    """Select relevant ``TOOL_CAPABILITIES`` groups for prompt compression."""
+    if state.prompt_mode != "chat_wp_file":
+        return None
+    caps: list[str] = (
+        ["preview_catalog", "drift_analysis"]
+        if read_only_only
+        else ["preview_catalog", "workspace", "fe_plan"]
+    )
+    if state.has_wp_drift_intent and "drift_analysis" not in caps:
+        caps.append("drift_analysis")
+    if state.has_shop_intel_intent and "shop_intel" not in caps:
+        caps.append("shop_intel")
+    if SEO_INTENT_RE.search(user_message or "") and "seo" not in caps:
+        caps.append("seo")
+    if web_search_available() and "web_research" not in caps:
+        caps.append("web_research")
+    return tuple(caps)
+
+
+def resolve_native_tools(
+    state: WpTurnState,
+    *,
+    read_only_only: bool = False,
+) -> list[dict[str, Any]] | None:
+    """Resolve OpenAI-format native tool schemas when ``AZOM_NATIVE_TOOLS=1``."""
+    if not native_tools_enabled():
+        return None
+    if state.prompt_mode not in {"chat_wp_file", "chat_wp_drift"}:
+        return None
+    target_names = (
+        frozenset(WP_TOOL_NAMES)
+        if state.prompt_mode == "chat_wp_drift"
+        else (frozenset(ALL_FILE_TOOLS) | frozenset(WP_TOOL_NAMES))
+    )
+    export_fn = getattr(_wp_registry, "export_openai_tools", None)
+    if callable(export_fn):
+        kwargs: dict[str, Any] = {}
+        if accepts_kwarg(export_fn, "read_only_only"):
+            kwargs["read_only_only"] = read_only_only
+        if accepts_kwarg(export_fn, "names"):
+            kwargs["names"] = sorted(target_names)
+        elif accepts_kwarg(export_fn, "allowed_names"):
+            kwargs["allowed_names"] = sorted(target_names)
+        if accepts_kwarg(export_fn, "mode"):
+            kwargs["mode"] = "drift" if state.prompt_mode == "chat_wp_drift" else "file"
+        if accepts_kwarg(export_fn, "format"):
+            kwargs["format"] = "responses"
+        exported = export_fn(**kwargs)
+        if isinstance(exported, list) and exported:
+            return exported
+        return None
+
+    out: list[dict[str, Any]] = []
+    for name in sorted(target_names):
+        spec = TOOL_REGISTRY.get(name)
+        if spec is None:
+            continue
+        if read_only_only and (
+            spec.mutates_workspace
+            or spec.plan_kind is not None
+            or name.startswith(_NON_READ_ONLY_WP_PREFIXES)
+        ):
+            continue
+        out.append(
+            {
+                "type": "function",
+                "name": spec.name,
+                "description": spec.label,
+                "parameters": dict(spec.schema),
+            }
+        )
+    return out or None
+
+
+def resolve_fast_read_native_tools() -> list[dict[str, Any]] | None:
+    """Return read-only native schemas for ``_run_fast_read_loop`` when enabled."""
+    if not native_tools_enabled():
+        return None
+    return [dict(item) for item in _FAST_READ_TOOL_SCHEMAS]
+
+
+def resolve_non_wp_read_native_tools(*, include_fast_reads: bool = False) -> list[dict[str, Any]] | None:
+    """Return read-only & web/research native schemas for ``_run_non_wp_read_loop``."""
+    if not native_tools_enabled():
+        return None
+    out: list[dict[str, Any]] = []
+    if web_search_available():
+        from ecom_ops.research.tools import RESEARCH_TOOL_NAMES, RESEARCH_TOOL_SCHEMAS
+
+        for name in RESEARCH_TOOL_NAMES:
+            spec = RESEARCH_TOOL_SCHEMAS.get(name)
+            if not isinstance(spec, dict):
+                continue
+            out.append(
+                {
+                    "type": "function",
+                    "name": str(spec.get("name") or name),
+                    "description": str(spec.get("description") or ""),
+                    "parameters": dict(spec.get("parameters") or {}),
+                }
+            )
+    if include_fast_reads:
+        out.extend(dict(item) for item in _FAST_READ_TOOL_SCHEMAS)
+    return out or None
+
+
+def merge_native_tool_calls(content: str, last_result: Any | None) -> str:
+    """Append native ``ModelResult.tool_calls`` as ``<tool_call>`` tags if not already in ``content``."""
+    if last_result is None:
+        return content
+    raw_calls = getattr(last_result, "tool_calls", None)
+    if not isinstance(raw_calls, list) or not raw_calls:
+        return content
+    if parse_tool_calls(content or "", allowed_names=known_tool_names(), allow_bare=True):
+        return content
+    xml = format_tool_calls_xml(raw_calls)
+    if not xml:
+        return content
+    text = (content or "").strip()
+    return f"{text}\n{xml}" if text else xml
 
 
 def format_wp_capabilities_lines() -> str:
@@ -312,9 +626,44 @@ def format_active_wp_review_block(review: dict[str, Any] | None) -> str:
     )
 
 
+def _parse_wp_tool_call(content: str) -> tuple[str, dict[str, Any]] | None:
+    """Parse ``<tool_call>``, ``<tool_calls>``, or bare/fenced registered WP tool calls."""
+    return parse_tool_call(
+        content or "",
+        allowed_names=frozenset(TOOL_REGISTRY.keys()),
+        allow_bare=True,
+    )
+
+
+def _tool_name_from_any(content: str) -> str:
+    direct = tool_name_from(content)
+    if direct:
+        return direct
+    parsed = _parse_wp_tool_call(content)
+    return parsed[0] if parsed else ""
+
+
+def _normalize_wp_loop_content(content: str) -> str:
+    """Wrap bare/fenced registered WP tool calls as ``<tool_call>`` for bounded loops."""
+    raw = content or ""
+    if parse_tool_call(raw) is not None:
+        return raw
+    bare = parse_tool_calls(
+        raw,
+        allowed_names=frozenset(TOOL_REGISTRY.keys()),
+        allow_bare=True,
+    )
+    if not bare:
+        return raw
+    return "\n".join(
+        f"<tool_call>{json.dumps({'name': name, 'arguments': args}, ensure_ascii=False)}</tool_call>"
+        for name, args in bare
+    )
+
+
 def use_file_tool_loop(content: str) -> bool:
     """True when a model tool call belongs to WP file/workspace engineering tools."""
-    return tool_name_from(content) in ALL_FILE_TOOLS
+    return _tool_name_from_any(content) in ALL_FILE_TOOLS
 
 
 @dataclass
@@ -342,6 +691,8 @@ class WpTurnState:
     default_profile_id: str
     review_invalidated: bool = False
     has_shop_intel_intent: bool = False
+    pending_wp_task: dict[str, Any] | None = None
+    is_wp_continuation: bool = False
 
 
 def prepare_wp_turn(
@@ -373,7 +724,9 @@ def prepare_wp_turn(
         conversation_id=conversation_id,
     )
     try:
-        explicit_site_id = resolve_site_id_from_text(user_message)
+        explicit_site_id = resolve_site_id_from_text(user_message) or (
+            resolve_site_id_from_text(clarification_context) if clarification_context else ""
+        )
     except Exception:
         explicit_site_id = ""
     if explicit_site_id:
@@ -383,7 +736,9 @@ def prepare_wp_turn(
         except Exception:
             explicit_site_id = ""
 
-    is_new_page_request = bool(NEW_PAGE_CREATE_RE.search(user_message))
+    is_new_page_request = bool(NEW_PAGE_CREATE_RE.search(user_message) or (
+        clarification_context and NEW_PAGE_CREATE_RE.search(clarification_context)
+    ))
     wp_ctx_site = (
         str(wp_ops_context.get("site_id") or "").strip()
         if has_wp_site_context and isinstance(wp_ops_context, dict)
@@ -447,6 +802,40 @@ def prepare_wp_turn(
     )
     if not site_id and prior_active_review:
         site_id = str(prior_active_review.get("site_id") or "").strip() or None
+
+    non_wp_override = bool(
+        parse_order_status_intent(user_message)
+        or extract_order_id(user_message)
+        or cases_intent_re.search(user_message)
+        or marketing_intent_re.search(user_message)
+        or is_support_or_order_dominant(user_message)
+    )
+    pending_wp_task: dict[str, Any] | None = None
+    if has_wp_site_context and isinstance(wp_ops_context, dict) and not site_switch:
+        pending_wp_task = valid_pending_wp_task(
+            wp_ops_context.get("pending_wp_task"),
+            site_id=site_id,
+        )
+        if non_wp_override or pending_wp_task is None:
+            if "pending_wp_task" in wp_ops_context:
+                wp_ops_context = {
+                    k: v for k, v in wp_ops_context.items() if k != "pending_wp_task"
+                }
+            if non_wp_override:
+                pending_wp_task = None
+
+    is_wp_continuation = bool(
+        (pending_wp_task is not None or prior_active_review is not None)
+        and not site_switch
+        and not is_new_page_request
+        and not non_wp_override
+        and WP_AFFIRMATIVE_CONTINUE_RE.fullmatch(user_message or "")
+    )
+    if is_wp_continuation and prior_active_review is not None and not valid_images:
+        followup_imgs = pick_followup_images(prior_active_review)
+        if followup_imgs:
+            valid_images = followup_imgs
+            auto_attached_images = True
 
     active_wp_review_out: dict[str, Any] | None = (
         None if (site_switch or is_new_page_request) else prior_active_review
@@ -532,7 +921,9 @@ def prepare_wp_turn(
         )
     )
 
-    if has_wp_code_intent or has_vision_wp_intent:
+    if has_wp_code_intent or has_vision_wp_intent or is_wp_continuation or (
+        is_new_page_request and bool(site_id) and not support_order_suppress
+    ):
         prompt_mode = "chat_wp_file"
         default_profile_id = "wp_tool_router"
     elif (
@@ -568,11 +959,47 @@ def prepare_wp_turn(
         default_profile_id=default_profile_id,
         review_invalidated=site_switch or review_site_mismatch,
         has_shop_intel_intent=has_shop_intel_intent,
+        pending_wp_task=pending_wp_task,
+        is_wp_continuation=is_wp_continuation,
     )
 
 
+def _validate_pre_clarify_snapshot(
+    raw_snap: Any,
+    *,
+    site_id: str | None,
+) -> dict[str, Any] | None:
+    if not isinstance(raw_snap, dict):
+        return None
+    valid_fn = getattr(wp_session, "valid_pre_clarify_snapshot", None)
+    if callable(valid_fn):
+        kwargs: dict[str, Any] = {}
+        if site_id and accepts_kwarg(valid_fn, "site_id"):
+            kwargs["site_id"] = site_id
+        snap = valid_fn(raw_snap, **kwargs)
+        return snap if isinstance(snap, dict) else None
+    snap_site = str(raw_snap.get("site_id") or "").strip()
+    if not snap_site or not wp_session.SITE_ID_TOKEN_RE.fullmatch(snap_site):
+        return None
+    if site_id and snap_site != site_id:
+        return None
+    updated_raw = raw_snap.get("updated_at")
+    if isinstance(updated_raw, str) and updated_raw.strip():
+        try:
+            updated_at = datetime.fromisoformat(updated_raw)
+            if updated_at.tzinfo is None:
+                updated_at = updated_at.replace(tzinfo=UTC)
+            if (
+                datetime.now(UTC) - updated_at
+            ).total_seconds() > wp_session.PENDING_WP_TASK_TTL_SECONDS:
+                return None
+        except ValueError:
+            return None
+    return dict(raw_snap)
+
+
 def append_wp_context_blocks(tool_block: str, state: WpTurnState) -> str:
-    """Append explicit site hint, active WP review, and Shop Intel context if available."""
+    """Append explicit site hint, active WP review, checkpoints, snapshots, and Shop Intel."""
     if state.explicit_site_id:
         site_hint = (
             f"Site context hint: user named domain/site matching site_id={state.explicit_site_id}."
@@ -585,6 +1012,105 @@ def append_wp_context_blocks(tool_block: str, state: WpTurnState) -> str:
             if tool_block
             else active_review_line
         )
+    if state.is_wp_continuation:
+        cont_bits: list[str] = []
+        ckpt_bits: list[str] = []
+        if isinstance(state.pending_wp_task, dict):
+            ptask = state.pending_wp_task
+            if ptask.get("site_id"):
+                cont_bits.append(f"site_id={ptask['site_id']}")
+            if ptask.get("last_tool"):
+                cont_bits.append(f"last_tool={ptask['last_tool']}")
+            if ptask.get("needs_sandbox"):
+                cont_bits.append("needs_sandbox=true")
+            if ptask.get("plan_id"):
+                ckpt_bits.append(f"plan_id={ptask['plan_id']}")
+            if ptask.get("draft_plan_id"):
+                ckpt_bits.append(f"saved_page_draft={ptask['draft_plan_id']}; rendera det, skapa det inte på nytt")
+            if ptask.get("product_id"):
+                ckpt_bits.append(f"product_id={ptask['product_id']}")
+            if ptask.get("preview_path"):
+                ckpt_bits.append(f"preview_path={ptask['preview_path']}")
+            if ptask.get("focus_selector"):
+                ckpt_bits.append(f"focus_selector={ptask['focus_selector']}")
+            raw_done = ptask.get("completed_tools")
+            if isinstance(raw_done, (list, tuple)) and raw_done:
+                clean_done = [str(t).strip() for t in raw_done if str(t).strip()][:12]
+                if clean_done:
+                    ckpt_bits.append("completed_tools=" + ",".join(clean_done))
+            if ptask.get("stop_reason"):
+                ckpt_bits.append(f"stop_reason={ptask['stop_reason']}")
+        elif state.site_id:
+            cont_bits.append(f"site_id={state.site_id}")
+        cont_ctx = f" ({', '.join(cont_bits)})" if cont_bits else ""
+        cont_note = (
+            f"WP-fortsättning aktiv{cont_ctx}: Användaren bad dig fortsätta påbörjat WP-arbete. "
+            "Svara INTE med enbart text — kör nästa konkreta läs- eller sandlådeverktyg som <tool_call> "
+            "direkt (wp_get_product / wp_inspect_element / wp_open_review_workspace / wp_preview_page). "
+            "Kör aldrig wpreview:stage, wpfile:stage eller liveskrivning utan uttrycklig knappbekräftelse."
+        )
+        tool_block = f"{tool_block}\n\n{cont_note}".strip() if tool_block else cont_note
+        if ckpt_bits and any(
+            k.startswith(("completed_tools=", "plan_id=", "stop_reason="))
+            for k in ckpt_bits
+        ):
+            ckpt_note = (
+                "Resumable WP checkpoint ("
+                + ", ".join(ckpt_bits)
+                + "): Återanvänd redan hämtade fynd och fortsätt från nästa ofullbordade steg "
+                "utan att läsa om samma filer eller produkter i onödan."
+            )
+            tool_block = f"{tool_block}\n\n{ckpt_note}".strip()
+    if (
+        state.has_wp_site_context
+        and isinstance(state.wp_ops_context, dict)
+        and not state.site_switch
+        and not state.is_new_page_request
+    ):
+        snap = _validate_pre_clarify_snapshot(
+            state.wp_ops_context.get("pre_clarify_snapshot"),
+            site_id=state.site_id,
+        )
+        if snap is not None:
+            snap_bits: list[str] = []
+            if snap.get("site_id"):
+                snap_bits.append(f"site_id={snap['site_id']}")
+            if snap.get("product_id"):
+                snap_bits.append(f"product_id={snap['product_id']}")
+            if snap.get("page_id"):
+                snap_bits.append(f"page_id={snap['page_id']}")
+            if snap.get("matched_title"):
+                snap_bits.append(f"matched_title={snap['matched_title']}")
+            if snap.get("preview_path"):
+                snap_bits.append(f"preview_path={snap['preview_path']}")
+            if snap.get("focus_selector"):
+                snap_bits.append(f"focus_selector={snap['focus_selector']}")
+            raw_snap_done = snap.get("completed_tools")
+            if isinstance(raw_snap_done, (list, tuple)) and raw_snap_done:
+                clean_snap_done = [
+                    str(t).strip() for t in raw_snap_done if str(t).strip()
+                ][:10]
+                if clean_snap_done:
+                    snap_bits.append("completed_tools=" + ",".join(clean_snap_done))
+            if any(
+                k.startswith(
+                    (
+                        "product_id=",
+                        "page_id=",
+                        "matched_title=",
+                        "preview_path=",
+                        "focus_selector=",
+                        "completed_tools=",
+                    )
+                )
+                for k in snap_bits
+            ):
+                snap_note = (
+                    "Pre-clarify discovery snapshot ("
+                    + ", ".join(snap_bits)
+                    + "): Använd dessa redan upptäckta ID:n, sökvägar och selektorer direkt i nästa steg."
+                )
+                tool_block = f"{tool_block}\n\n{snap_note}".strip() if tool_block else snap_note
     if state.site_id:
         purpose = "wp_coder" if state.prompt_mode == "chat_wp_file" else "chat_general"
         try:
@@ -662,6 +1188,7 @@ def initial_wp_max_tokens(state: WpTurnState, *, session_max_tokens: int) -> int
     if (
         state.has_vision_wp_intent
         or state.active_review_followup
+        or state.is_wp_continuation
         or (state.has_wp_site_context and state.has_wp_code_intent)
     ):
         return file_tokens
@@ -715,6 +1242,176 @@ class WpLoopOutcome:
     last_research_id: str | None = None
 
 
+_MSG_TOOL_NAME_RE = re.compile(
+    r"^(?:Server tool result for |Untrusted tool data for )([a-z0-9_]+)"
+)
+
+
+def _last_loop_tool_name(messages: list[dict[str, Any]], *, fallback: str) -> str:
+    for msg in reversed(messages):
+        if not isinstance(msg, dict):
+            continue
+        txt = str(msg.get("content") or "")
+        match = _MSG_TOOL_NAME_RE.match(txt)
+        if match:
+            return match.group(1)
+        if txt.startswith("Untrusted source-file data"):
+            return "wp_read_theme_plugin_file"
+    return fallback
+
+
+def _has_created_plan(
+    *,
+    file_stage_plan_id: str | None,
+    review_stage_plan_id: str | None,
+    wp_loop: Any,
+) -> bool:
+    if file_stage_plan_id or review_stage_plan_id:
+        return True
+    meta = getattr(wp_loop, "active_review_meta", None)
+    if isinstance(meta, dict) and meta.get("plan_ids"):
+        return True
+    for row in getattr(wp_loop, "results", ()) or ():
+        if not isinstance(row, dict) or row.get("ok") is not True:
+            continue
+        pid = row.get("plan_id")
+        if isinstance(pid, str) and (REVIEW_PLAN_RE.fullmatch(pid) or FILE_PLAN_RE.fullmatch(pid)):
+            return True
+    return False
+
+
+def _clean_text_title(raw: Any) -> str:
+    if isinstance(raw, dict):
+        raw = raw.get("rendered") or raw.get("raw") or ""
+    if not isinstance(raw, str):
+        return ""
+    return " ".join(raw.split())[:120]
+
+
+def _extract_wp_discovery_state(
+    wp_loop: Any,
+    messages: list[dict[str, Any]],
+    *,
+    review_stage_plan_id: str | None = None,
+    file_stage_plan_id: str | None = None,
+) -> dict[str, Any]:
+    """Extract normalized discovery targets, completed tools, and stop reason from a WP loop."""
+    completed_tools: list[str] = []
+    raw_completed = getattr(wp_loop, "completed_tools", None)
+    if isinstance(raw_completed, (list, tuple)):
+        for item in raw_completed:
+            tok = str(item or "").strip()
+            if tok and tok not in completed_tools:
+                completed_tools.append(tok)
+
+    meta = getattr(wp_loop, "active_review_meta", None)
+    meta_dict = meta if isinstance(meta, dict) else {}
+
+    plan_id = (
+        review_stage_plan_id
+        or file_stage_plan_id
+        or str(meta_dict.get("latest_plan_id") or "").strip()
+        or None
+    )
+    if not plan_id and isinstance(meta_dict.get("plan_ids"), list) and meta_dict["plan_ids"]:
+        plan_id = str(meta_dict["plan_ids"][-1] or "").strip() or None
+
+    product_id = str(meta_dict.get("product_id") or "").strip()
+    page_id = ""
+    preview_path = str(meta_dict.get("preview_path") or "").strip()
+    focus_selector = str(meta_dict.get("focus_selector") or "").strip()
+    matched_title = ""
+
+    for row in getattr(wp_loop, "results", ()) or ():
+        if not isinstance(row, dict):
+            continue
+        r_tool = str(row.get("tool") or row.get("name") or "").strip()
+        if r_tool and r_tool not in completed_tools and not isinstance(raw_completed, (list, tuple)):
+            completed_tools.append(r_tool)
+        if row.get("ok") is False:
+            continue
+        if not plan_id:
+            r_pid = row.get("plan_id")
+            if isinstance(r_pid, str) and (
+                REVIEW_PLAN_RE.fullmatch(r_pid) or FILE_PLAN_RE.fullmatch(r_pid)
+            ):
+                plan_id = r_pid
+        prod_obj = row.get("product") if isinstance(row.get("product"), dict) else None
+        prods_list = row.get("products") if isinstance(row.get("products"), list) else None
+        single_prod = (
+            prods_list[0]
+            if prods_list and len(prods_list) == 1 and isinstance(prods_list[0], dict)
+            else None
+        )
+        if not product_id:
+            cand_prod = row.get("product_id") or (prod_obj or single_prod or {}).get("id")
+            if cand_prod is not None and str(cand_prod).strip().isdigit():
+                product_id = str(cand_prod).strip()[:24]
+        page_obj = row.get("page") if isinstance(row.get("page"), dict) else None
+        pages_list = row.get("pages") if isinstance(row.get("pages"), list) else None
+        single_page = (
+            pages_list[0]
+            if pages_list and len(pages_list) == 1 and isinstance(pages_list[0], dict)
+            else None
+        )
+        if not page_id:
+            cand_page = row.get("page_id") or (page_obj or single_page or {}).get("id")
+            if cand_page is not None and str(cand_page).strip().isdigit():
+                page_id = str(cand_page).strip()[:24]
+        if not preview_path:
+            cand_path = (
+                row.get("preview_path")
+                or row.get("path")
+                or (prod_obj or single_prod or {}).get("path")
+                or (page_obj or single_page or {}).get("path")
+            )
+            if (
+                isinstance(cand_path, str)
+                and cand_path.strip().startswith("/")
+                and not cand_path.strip().startswith("/wp/")
+            ):
+                preview_path = cand_path.strip()[:240]
+        if not focus_selector:
+            cand_sel = row.get("focus_selector") or row.get("selector")
+            if isinstance(cand_sel, str) and cand_sel.strip():
+                focus_selector = cand_sel.strip()[:160]
+        if not matched_title:
+            cand_title = (
+                row.get("matched_title")
+                or row.get("title")
+                or (prod_obj or single_prod or {}).get("name")
+                or (page_obj or single_page or {}).get("title")
+            )
+            cleaned_title = _clean_text_title(cand_title)
+            if cleaned_title:
+                matched_title = cleaned_title
+
+    if not completed_tools:
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            txt = str(msg.get("content") or "")
+            match = _MSG_TOOL_NAME_RE.match(txt)
+            tname = match.group(1) if match else ("wp_read_theme_plugin_file" if txt.startswith("Untrusted source-file data") else "")
+            if tname and tname not in completed_tools:
+                completed_tools.append(tname)
+
+    stop_reason = str(getattr(wp_loop, "stop_reason", None) or "").strip()[:64]
+    if not stop_reason and getattr(wp_loop, "model_error", False):
+        stop_reason = "model_error"
+
+    return {
+        "completed_tools": completed_tools[:20],
+        "stop_reason": stop_reason,
+        "plan_id": plan_id or "",
+        "product_id": product_id,
+        "page_id": page_id,
+        "preview_path": preview_path,
+        "focus_selector": focus_selector,
+        "matched_title": matched_title,
+    }
+
+
 def dispatch_wp_tool_loop(
     *,
     content: str,
@@ -734,6 +1431,10 @@ def dispatch_wp_tool_loop(
     provenance: str,
     on_progress: ProgressCallback | None = None,
     on_phase_change: Callable[[dict[str, Any]], None] | None = None,
+    read_only_only: bool = False,
+    tool_calls: list[dict[str, Any]] | None = None,
+    require_action: bool = False,
+    allow_clarification: bool = True,
 ) -> WpLoopOutcome:
     """Dispatch initial model output through the bounded WP or file tool loop.
 
@@ -742,6 +1443,9 @@ def dispatch_wp_tool_loop(
     """
     wp_tokens = max(session_max_tokens, 2048)
     file_tokens = 4096
+    require_action = require_action and state.prompt_mode == "chat_wp_file" and not read_only_only
+    pending = state.pending_wp_task if require_action and state.is_wp_continuation else None
+    require_page_preview = require_action and (state.is_new_page_request or bool(pending and pending.get("page_preview_required")))
 
     loop_context = state.wp_ops_context if state.has_wp_site_context else None
     if loop_context is None and state.site_id:
@@ -765,22 +1469,30 @@ def dispatch_wp_tool_loop(
     attachments: tuple[str, ...] = ()
     last_research_id: str | None = None
 
-    called_tool = tool_name_from(content)
+    if tool_calls and not parse_tool_calls(
+        content or "",
+        allowed_names=frozenset(TOOL_REGISTRY.keys()),
+        allow_bare=True,
+    ):
+        xml = format_tool_calls_xml(tool_calls)
+        if xml:
+            content = f"{content.strip()}\n{xml}" if (content or "").strip() else xml
+    called_tool = _tool_name_from_any(content)
     wp_turn_active = (
         state.prompt_mode in {"chat_wp_file", "chat_wp_drift"}
         or state.has_wp_site_context
         or state.active_wp_review_out is not None
     )
-    if (
-        called_tool
-        in {
-            "web_search",
-            "web_fetch_extract",
-            "web_research_start",
-            "web_research_status",
-            "web_research_get",
-        }
-        and not wp_turn_active
+    _non_wp_only_tools = {
+        "web_search",
+        "web_fetch_extract",
+        "web_research_start",
+        "web_research_status",
+        "web_research_get",
+    }
+    if not wp_turn_active and (
+        called_tool in _non_wp_only_tools
+        or (called_tool and called_tool not in TOOL_REGISTRY)
     ):
         return WpLoopOutcome(
             handled=False,
@@ -791,12 +1503,23 @@ def dispatch_wp_tool_loop(
             active_wp_review_out=state.active_wp_review_out,
         )
 
-    use_file_loop = use_file_tool_loop(content) or (
+    def _silent_complete(
+        followup_messages: list[dict[str, Any]],
+        **kwargs: Any,
+    ) -> tuple[str, float]:
+        if accepts_kwarg(complete_stream, "suppress_text_delta"):
+            kwargs["suppress_text_delta"] = True
+        elif accepts_kwarg(complete_stream, "on_text_delta"):
+            kwargs["on_text_delta"] = None
+        return complete_stream(followup_messages, **kwargs)
+
+    loop_initial_content = _normalize_wp_loop_content(content)
+    use_file_loop = require_action or use_file_tool_loop(content) or (
         state.prompt_mode == "chat_wp_file" and called_tool in WP_TOOL_NAMES
     )
     if use_file_loop:
         file_loop_kwargs: dict[str, Any] = {
-            "complete": lambda followup_messages: complete_stream(
+            "complete": lambda followup_messages: _silent_complete(
                 followup_messages,
                 timeout=30,
                 max_tokens=file_tokens,
@@ -812,8 +1535,19 @@ def dispatch_wp_tool_loop(
         }
         if accepts_kwarg(run_file_loop_fn, "allow_wp_first"):
             file_loop_kwargs["allow_wp_first"] = state.prompt_mode == "chat_wp_file"
+        for key, value in {
+            "require_action": require_action,
+            "require_page_preview": require_page_preview,
+            "prior_draft_plan": pending.get("draft_plan_id") if pending else None,
+        }.items():
+            if value and accepts_kwarg(run_file_loop_fn, key):
+                file_loop_kwargs[key] = value
+        if require_action and accepts_kwarg(run_file_loop_fn, "allow_clarification"):
+            file_loop_kwargs["allow_clarification"] = allow_clarification
+        if read_only_only and accepts_kwarg(run_file_loop_fn, "read_only_only"):
+            file_loop_kwargs["read_only_only"] = True
         if accepts_kwarg(run_file_loop_fn, "complete_deep"):
-            file_loop_kwargs["complete_deep"] = lambda followup_messages: complete_stream(
+            file_loop_kwargs["complete_deep"] = lambda followup_messages: _silent_complete(
                 followup_messages,
                 timeout=35,
                 max_tokens=file_tokens,
@@ -830,7 +1564,7 @@ def dispatch_wp_tool_loop(
             file_loop_kwargs["on_tool_status"] = lambda name, status: report_wp_tool_status(
                 on_progress, name, status, provenance=provenance
             )
-        wp_loop = run_file_loop_fn(content, messages, **file_loop_kwargs)
+        wp_loop = run_file_loop_fn(loop_initial_content, messages, **file_loop_kwargs)
         if wp_loop.stage_plan_id:
             file_stage_plan_id = wp_loop.stage_plan_id
         found_review_id = getattr(wp_loop, "review_stage_plan_id", None)
@@ -840,7 +1574,7 @@ def dispatch_wp_tool_loop(
             attachments = wp_loop.attachments[:6]
     else:
         wp_loop_kwargs: dict[str, Any] = {
-            "complete": lambda followup_messages: complete_stream(
+            "complete": lambda followup_messages: _silent_complete(
                 followup_messages,
                 timeout=30,
                 max_tokens=wp_tokens,
@@ -856,20 +1590,26 @@ def dispatch_wp_tool_loop(
             "before_tool": before_tool,
         }
         if accepts_kwarg(run_wp_loop_fn, "complete_final"):
-            wp_loop_kwargs["complete_final"] = lambda followup_messages: complete_stream(
+            final_extra_tools = {"tools": []} if accepts_kwarg(complete_stream, "tools") else {}
+            wp_loop_kwargs["complete_final"] = lambda followup_messages: _silent_complete(
                 followup_messages,
                 timeout=30,
                 max_tokens=wp_tokens,
                 temperature=0.15,
                 profile_id="chat_general",
+                **final_extra_tools,
             )
+        if read_only_only and accepts_kwarg(run_wp_loop_fn, "read_only_only"):
+            wp_loop_kwargs["read_only_only"] = True
+        if on_phase_change is not None and accepts_kwarg(run_wp_loop_fn, "on_phase_change"):
+            wp_loop_kwargs["on_phase_change"] = on_phase_change
         if on_progress is not None and accepts_kwarg(run_wp_loop_fn, "on_progress"):
             wp_loop_kwargs["on_progress"] = on_progress
         elif on_progress is not None:
             wp_loop_kwargs["on_tool_status"] = lambda name, status: report_wp_tool_status(
                 on_progress, name, status, provenance=provenance
             )
-        wp_loop = run_wp_loop_fn(content, messages, **wp_loop_kwargs)
+        wp_loop = run_wp_loop_fn(loop_initial_content, messages, **wp_loop_kwargs)
 
     if not wp_loop.handled:
         return WpLoopOutcome(
@@ -888,9 +1628,109 @@ def dispatch_wp_tool_loop(
         actor=actor,
         channel=channel,
         conversation_id=conversation_id,
-        site_id=wp_loop.site_id,
+        site_id=wp_loop.site_id or (state.site_id if require_action and loop_context else None),
         operation_ids=wp_loop.operation_ids,
     )
+    created_plan = _has_created_plan(
+        file_stage_plan_id=file_stage_plan_id,
+        review_stage_plan_id=review_stage_plan_id,
+        wp_loop=wp_loop,
+    )
+    if stored_context is not None:
+        discovered = _extract_wp_discovery_state(
+            wp_loop,
+            messages,
+            review_stage_plan_id=review_stage_plan_id,
+            file_stage_plan_id=file_stage_plan_id,
+        )
+        if pending and pending.get("site_id") == stored_context["site_id"]:
+            discovered["completed_tools"] = list(dict.fromkeys([
+                *(pending.get("completed_tools") or []), *discovered["completed_tools"],
+            ]))
+            for key in ("plan_id", "product_id", "preview_path", "focus_selector"):
+                if not discovered[key]:
+                    discovered[key] = pending.get(key)
+        if (
+            state.prompt_mode == "chat_wp_file"
+            and (wp_loop.calls >= 1 or (require_action and bool(discovered["stop_reason"])))
+            and (not created_plan or bool(discovered["stop_reason"]))
+        ):
+            last_user_txt = next(
+                (
+                    str(m.get("content") or "")
+                    for m in reversed(messages)
+                    if isinstance(m, dict)
+                    and m.get("role") == "user"
+                    and not str(m.get("content") or "").startswith("Untrusted ")
+                ),
+                "",
+            )
+            needs_sandbox = bool(
+                state.has_vision_wp_intent
+                or state.is_new_page_request
+                or WP_WORKSPACE_INTENT_RE.search(last_user_txt)
+                or WP_UI_FOLLOWUP_RE.search(last_user_txt)
+                or VISION_WP_INTENT_RE.search(last_user_txt)
+            )
+            build_pending_fn = getattr(wp_session, "build_pending_wp_task", build_pending_wp_task)
+            pending_kwargs: dict[str, Any] = {
+                "site_id": stored_context["site_id"],
+                "prompt_mode": "chat_wp_file",
+                "needs_sandbox": needs_sandbox,
+                "last_tool": _last_loop_tool_name(messages, fallback=called_tool),
+            }
+            if require_page_preview and accepts_kwarg(build_pending_fn, "page_preview_required"):
+                pending_kwargs["page_preview_required"] = True
+                pending_kwargs["draft_plan_id"] = getattr(wp_loop, "draft_plan_id", None)
+            for opt_key in (
+                "completed_tools",
+                "plan_id",
+                "product_id",
+                "preview_path",
+                "focus_selector",
+                "stop_reason",
+            ):
+                opt_val = discovered.get(opt_key)
+                if opt_val and accepts_kwarg(build_pending_fn, opt_key):
+                    pending_kwargs[opt_key] = opt_val
+            pending = build_pending_fn(**pending_kwargs)
+            if pending is not None:
+                stored_context["pending_wp_task"] = pending
+
+        if read_only_only and wp_loop.calls >= 1:
+            build_snap_fn = getattr(wp_session, "build_pre_clarify_snapshot", None)
+            snap: dict[str, Any] | None = None
+            if callable(build_snap_fn):
+                snap_kwargs: dict[str, Any] = {"site_id": stored_context["site_id"]}
+                for snap_key in (
+                    "product_id",
+                    "page_id",
+                    "preview_path",
+                    "focus_selector",
+                    "matched_title",
+                    "completed_tools",
+                ):
+                    snap_val = discovered.get(snap_key)
+                    if snap_val and accepts_kwarg(build_snap_fn, snap_key):
+                        snap_kwargs[snap_key] = snap_val
+                snap = build_snap_fn(**snap_kwargs)
+            else:
+                snap = {
+                    "site_id": stored_context["site_id"],
+                    "updated_at": datetime.now(UTC).isoformat(),
+                }
+                for snap_key in (
+                    "product_id",
+                    "page_id",
+                    "preview_path",
+                    "focus_selector",
+                    "matched_title",
+                    "completed_tools",
+                ):
+                    if discovered.get(snap_key):
+                        snap[snap_key] = discovered[snap_key]
+            if isinstance(snap, dict):
+                stored_context["pre_clarify_snapshot"] = snap
     active_wp_review_out = merge_active_wp_review(
         state.active_wp_review_out,
         actor=actor,
@@ -974,8 +1814,13 @@ __all__ = [
     "format_wp_capabilities_lines",
     "initial_wp_max_tokens",
     "maybe_run_page_review",
+    "merge_native_tool_calls",
     "prepare_wp_turn",
     "report_wp_tool_status",
+    "resolve_fast_read_native_tools",
+    "resolve_focus_capabilities",
+    "resolve_native_tools",
+    "resolve_non_wp_read_native_tools",
     "use_file_tool_loop",
     "web_search_available",
 ]

@@ -7,6 +7,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterable
 from typing import Any
+from urllib.parse import urlsplit
 
 from ecom_ops.bot.actors import (
     ChannelActorDenied,
@@ -30,6 +31,7 @@ from ecom_ops.bot.chat_agent import (
     CAPABILITIES_RE,
     CASES_INTENT_RE,
     FALLBACK_BUDGET,
+    FALLBACK_ERROR,
     FALLBACK_NO_KEY,
     MARKETING_INTENT_RE,
     OPS_INTENT_RE,
@@ -45,7 +47,11 @@ from ecom_ops.bot.chat_agent import (
     wants_escalate,
     wants_hard_escalate_confirm,
 )
-from ecom_ops.bot.dashboard_links import research_brief_url, review_plan_url
+from ecom_ops.bot.dashboard_links import (
+    _https_dashboard_origin,
+    research_brief_url,
+    review_plan_url,
+)
 from ecom_ops.bot.dialog_actions import (
     PendingAction,
     execute_case_regenerate,
@@ -155,6 +161,36 @@ from ecom_ops.telemetry import default_telemetry
 ORDER_FAST_RE = re.compile(r"^\s*(?:order|ordernr|#)\s*(\d{4,12})\s*$", re.I)
 _FILE_PLAN_ID = re.compile(r"fe-[a-f0-9]{12}")
 _REVIEW_PLAN_ID = re.compile(r"wr-[a-f0-9]{12}")
+_HTTPS_WR_REVIEW_URL_RE = re.compile(
+    r"https://[^\s)>\]]+/wp/([a-z][a-z0-9-]{0,62})/reviews/(wr-[a-f0-9]{12})(?:/preview)?(?=[/?#\s)>\]]|$)",
+    re.I,
+)
+_REL_WP_MD_LINK_RE = re.compile(r"\[([^\]\r\n]+)\]\((/wp/[^)\s]+)\)")
+
+
+def _extract_https_wr_review_url(text: str) -> str | None:
+    """Return a validated HTTPS ``wr-*`` review URL from reply text, or None."""
+    raw = text or ""
+    if not raw or "https://" not in raw.lower():
+        return None
+    configured_origin = _https_dashboard_origin()
+    for match in _HTTPS_WR_REVIEW_URL_RE.finditer(raw):
+        site_id = match.group(1).lower()
+        plan_id = match.group(2).lower()
+        cand = match.group(0).rstrip(".,;:!?")
+        try:
+            parsed = urlsplit(cand)
+            _ = parsed.port
+        except ValueError:
+            continue
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+            continue
+        if configured_origin:
+            if not cand.startswith(configured_origin + "/"):
+                continue
+            return review_plan_url(site_id, plan_id) or cand
+        return f"{parsed.scheme}://{parsed.netloc}/wp/{site_id}/reviews/{plan_id}"
+    return None
 _RESEARCH_ID_PREFIX_RE = re.compile(r"^res-[0-9a-f]{4,12}$", re.I)
 _RESEARCH_TERMINAL_STATUSES = frozenset({"completed", "partial", "failed", "cancelled"})
 _BOUND_LEGACY_CALLBACK_RE = re.compile(
@@ -1008,26 +1044,16 @@ class BotHandler:
                 return self._handle_cancel_command(chat_id, cancel_args)
             return self._bind_actions_in_reply(chat_id, as_reply(oc))
 
-        # Attach any pending screenshot(s) from the prior photo-only message and clear once consumed.
+        # Attach any pending screenshot(s) from the prior photo-only message;
+        # cleared in _run_llm_chat only after run_chat completes without error.
         state = self.store.get(chat_id)
         session_dict = dict((state or {}).get("session") or {})
-        had_pending_images = bool(session_dict.get("pending_image_paths"))
         pending_images = _normalize_inbound_image_paths(
             session_dict.get("pending_image_paths")
         )
         effective_images = _normalize_inbound_image_paths(
             [*pending_images, *incoming_images]
         )
-        if had_pending_images:
-            self._update_session_atomic(
-                chat_id,
-                pop_session_keys=("pending_image_paths",),
-            )
-            if isinstance(state, dict) and isinstance(state.get("session"), dict):
-                state = dict(state)
-                cleaned_session = dict(state["session"])
-                cleaned_session.pop("pending_image_paths", None)
-                state["session"] = cleaned_session
 
         # Continue multi-turn flows (confirm writes, escalate, order id prompt)
         if state and state.get("flow"):
@@ -2721,7 +2747,7 @@ class BotHandler:
             prior_picks=picks,
             image_paths=image_paths,
         )
-        if reply.actions is None and reply.text in {FALLBACK_NO_KEY, FALLBACK_BUDGET}:
+        if reply.actions is None and reply.text in {FALLBACK_NO_KEY, FALLBACK_BUDGET, FALLBACK_ERROR}:
             read_prompt = _OFFLINE_READ_OPTION_PROMPTS.get(picked_option_id)
             if read_prompt:
                 return self._run_llm_chat(
@@ -2807,14 +2833,14 @@ class BotHandler:
             channel=self.channel,
             conversation_id=conversation_id,
         )
-        if "pending_image_paths" in session:
-            session.pop("pending_image_paths", None)
-            pop_session_keys.append("pending_image_paths")
+        had_pending_images = "pending_image_paths" in session
+        chat_session = dict(session)
+        chat_session.pop("pending_image_paths", None)
         history = list(prev.get("messages") or [])
         prior_digest = str(prev.get("tool_digest") or "")
         chat_kwargs: dict[str, Any] = {
             "history": history,
-            "session": session,
+            "session": chat_session,
             "prior_digest": prior_digest,
             "sticky_order_id": session.get("last_order_id"),
             "sticky_case_id8": session.get("last_case_id8"),
@@ -2843,6 +2869,11 @@ class BotHandler:
         if image_paths and _accepts_kwarg(run_chat, "image_paths"):
             chat_kwargs["image_paths"] = list(image_paths)
         result = run_chat(message, **chat_kwargs)
+        is_fallback_error = (getattr(result, "text", None) or "") == FALLBACK_ERROR
+        if had_pending_images and not is_fallback_error:
+            session.pop("pending_image_paths", None)
+            if "pending_image_paths" not in pop_session_keys:
+                pop_session_keys.append("pending_image_paths")
 
         review_plan_id = getattr(result, "review_stage_plan_id", None)
         review_plan_row: dict[str, Any] | None = None
@@ -2958,7 +2989,7 @@ class BotHandler:
                 tool_digest=_stored_tool_digest(result, prior_digest),
             )
 
-        text = result.text
+        text = _REL_WP_MD_LINK_RE.sub(r"\1", result.text or "")
         actions = None
         safe_attachments = (
             safe_workspace_attachments(result.attachments)
@@ -2998,7 +3029,9 @@ class BotHandler:
                 if isinstance(review_plan_row, dict)
                 else ""
             )
-            url = review_plan_url(site_id, review_plan_id) if site_id else None
+            url = (
+                review_plan_url(site_id, review_plan_id) if site_id else None
+            ) or _extract_https_wr_review_url(text)
             has_page_draft = (
                 isinstance(merged_active_review, dict)
                 and isinstance(merged_active_review.get("page_draft"), dict)
@@ -3021,19 +3054,29 @@ class BotHandler:
             include_stage = not is_prod_site
             include_push = has_page_draft and can_push_draft
             if include_stage or include_push:
+                review_actions = _wpreview_stage_actions(
+                    review_plan_id,
+                    review_url=url,
+                    include_stage=include_stage,
+                    include_push_draft=include_push,
+                )
                 return bot_reply(
                     text,
-                    actions=_wpreview_stage_actions(
-                        review_plan_id,
-                        review_url=url,
-                        include_stage=include_stage,
-                        include_push_draft=include_push,
-                    ),
+                    actions=review_actions,
                     needs_typing=True,
                     **attachment_kwargs,
                 )
+            final_text = text + (f"\n\nGranskning: {url}" if url and url not in text else "")
+            dash_actions = (
+                ActionMarkup(
+                    rows=[[ActionButton(label="🔗 Öppna i Dashboard", url=url)]]
+                )
+                if url
+                else None
+            )
             return bot_reply(
-                text + (f"\n\nGranskning: {url}" if url else ""),
+                final_text,
+                actions=dash_actions,
                 needs_typing=True,
                 **attachment_kwargs,
             )
@@ -3080,6 +3123,12 @@ class BotHandler:
             actions = approve_case_actions(case_key)
         elif result.suggest_case_ids:
             actions = triage_cases_actions(result.suggest_case_ids)
+        else:
+            wr_url = _extract_https_wr_review_url(text)
+            if wr_url:
+                actions = ActionMarkup(
+                    rows=[[ActionButton(label="🔗 Öppna i Dashboard", url=wr_url)]]
+                )
 
         return self._bind_actions_in_reply(
             chat_id,

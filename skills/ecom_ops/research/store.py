@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -476,7 +476,106 @@ class ResearchStore:
             Path(artifacts_dir) if artifacts_dir is not None else (base_dir / "research_artifacts")
         )
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._thread_local = threading.local()
         self._init_db()
+
+    def _close_thread_ro_conn(self) -> None:
+        conn = getattr(self._thread_local, "ro_conn", None)
+        self._thread_local.ro_conn = None
+        self._thread_local.ro_stat = None
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    def close(self) -> None:
+        """Close any thread-local cached read-only SQLite connection."""
+        self._close_thread_ro_conn()
+
+    @contextmanager
+    def daemon_read_session(self) -> Iterator[None]:
+        """Opt-in thread-local read-only connection caching for long-lived daemon loops."""
+        depth = int(getattr(self._thread_local, "ro_session_depth", 0) or 0)
+        self._thread_local.ro_session_depth = depth + 1
+        try:
+            yield
+        finally:
+            new_depth = max(0, int(getattr(self._thread_local, "ro_session_depth", 1) or 1) - 1)
+            self._thread_local.ro_session_depth = new_depth
+            if new_depth == 0:
+                self._close_thread_ro_conn()
+
+    @contextmanager
+    def _ro_connection(self) -> Iterator[sqlite3.Connection | None]:
+        if not self.path.is_file():
+            yield None
+            return
+        try:
+            st = self.path.stat()
+            stat_sig: tuple[int, int] | None = (st.st_dev, st.st_ino)
+        except OSError:
+            yield None
+            return
+
+        in_session = int(getattr(self._thread_local, "ro_session_depth", 0) or 0) > 0
+        ro_uri = f"{self.path.resolve().as_uri()}?mode=ro"
+        if in_session:
+            ro_conn = getattr(self._thread_local, "ro_conn", None)
+            cached_stat = getattr(self._thread_local, "ro_stat", None)
+            if ro_conn is not None and cached_stat != stat_sig:
+                self._close_thread_ro_conn()
+                ro_conn = None
+            if ro_conn is None:
+                try:
+                    ro_conn = sqlite3.connect(
+                        ro_uri,
+                        uri=True,
+                        timeout=5.0,
+                        isolation_level=None,
+                    )
+                    ro_conn.row_factory = sqlite3.Row
+                    self._thread_local.ro_conn = ro_conn
+                    self._thread_local.ro_stat = stat_sig
+                except sqlite3.Error:
+                    ro_conn = None
+            try:
+                yield ro_conn
+            except sqlite3.Error:
+                self._close_thread_ro_conn()
+                raise
+            return
+
+        try:
+            ro_conn = sqlite3.connect(
+                ro_uri,
+                uri=True,
+                timeout=5.0,
+                isolation_level=None,
+            )
+            ro_conn.row_factory = sqlite3.Row
+        except sqlite3.Error:
+            yield None
+            return
+        try:
+            yield ro_conn
+        finally:
+            ro_conn.close()
+
+    def _read_only_query(
+        self, sql: str, params: tuple[Any, ...] = ()
+    ) -> list[sqlite3.Row]:
+        """Run a read-only SELECT via ``mode=ro`` URI to avoid idle WAL/SHM writes."""
+        try:
+            with self._ro_connection() as ro_conn:
+                if ro_conn is not None:
+                    with closing(ro_conn.execute(sql, params)) as cur:
+                        return cur.fetchall()
+        except sqlite3.Error:
+            pass
+        with self._connection() as conn:
+            with closing(conn.execute(sql, params)) as cur:
+                return cur.fetchall()
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -568,6 +667,13 @@ class ResearchStore:
                 conn.execute(
                     "ALTER TABLE research_jobs ADD COLUMN estimated_search_usd REAL NOT NULL DEFAULT 0.0"
                 )
+            # Clean up any legacy orphaned child rows left by pre-FK or external writes.
+            conn.execute(
+                "DELETE FROM research_events WHERE job_id NOT IN (SELECT id FROM research_jobs)"
+            )
+            conn.execute(
+                "DELETE FROM research_steers WHERE job_id NOT IN (SELECT id FROM research_jobs)"
+            )
         _chmod_sqlite_files(self.path)
 
     @staticmethod
@@ -621,7 +727,9 @@ class ResearchStore:
         round_num: int = 0,
         provenance: str = "live",
         created_at: float | None = None,
-    ) -> int:
+    ) -> int | None:
+        if not conn.execute("SELECT 1 FROM research_jobs WHERE id=?", (job_id,)).fetchone():
+            return None
         ts = float(created_at) if created_at is not None else _now()
         seq = int(
             conn.execute(
@@ -630,21 +738,24 @@ class ResearchStore:
             ).fetchone()[0]
         )
         clean_msg = sanitize_untrusted_text(message, max_chars=240)
-        conn.execute(
-            """
-            INSERT INTO research_events(job_id, seq, phase, round_num, message, provenance, created_at)
-            VALUES(?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                job_id,
-                seq,
-                str(phase or "info")[:40],
-                max(0, int(round_num)),
-                clean_msg,
-                str(provenance or "live")[:24],
-                ts,
-            ),
-        )
+        try:
+            conn.execute(
+                """
+                INSERT INTO research_events(job_id, seq, phase, round_num, message, provenance, created_at)
+                VALUES(?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    seq,
+                    str(phase or "info")[:40],
+                    max(0, int(round_num)),
+                    clean_msg,
+                    str(provenance or "live")[:24],
+                    ts,
+                ),
+            )
+        except sqlite3.IntegrityError:
+            return None
         return seq
 
     def enqueue_job(
@@ -842,6 +953,30 @@ class ResearchStore:
         now = _now()
         lease_until = now + max(1, int(lease_s))
         active_marks = ",".join("?" for _ in _ACTIVE_STATUSES)
+
+        try:
+            with self._ro_connection() as ro_conn:
+                if ro_conn is not None:
+                    with closing(
+                        ro_conn.execute(
+                            "SELECT 1 FROM research_jobs WHERE status='queued' AND cancel_requested=0 LIMIT 1"
+                        )
+                    ) as cur_q:
+                        has_queued = cur_q.fetchone()
+                    has_expired = None
+                    if has_queued is None:
+                        with closing(
+                            ro_conn.execute(
+                                f"SELECT 1 FROM research_jobs WHERE status IN ({active_marks}) "
+                                "AND (lease_expires_at IS NULL OR lease_expires_at <= ?) LIMIT 1",
+                                (*_ACTIVE_STATUSES, now),
+                            )
+                        ) as cur_e:
+                            has_expired = cur_e.fetchone()
+                    if has_queued is None and has_expired is None:
+                        return None
+        except sqlite3.Error:
+            pass
 
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1180,8 +1315,8 @@ class ResearchStore:
         message: str,
         round_num: int = 0,
         provenance: str = "live",
-    ) -> int:
-        """Append a sequential event to ``research_events`` and return its ``seq``."""
+    ) -> int | None:
+        """Append a sequential event to ``research_events`` and return its ``seq`` (or ``None`` if parent job missing)."""
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             seq = self._insert_event(

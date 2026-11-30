@@ -19,8 +19,9 @@ def test_ssh_open_batch_opens_single_socket_and_transport(tmp_path, monkeypatch)
 
     private = paramiko.RSAKey.generate(2048)
     key_path = tmp_path / "ssh-keys" / "stage"
-    key_path.parent.mkdir(parents=True)
+    key_path.parent.mkdir(mode=0o700, parents=True)
     private.write_private_key_file(str(key_path))
+    key_path.chmod(0o600)
     host_key = f"{private.get_name()} {private.get_base64()}"
 
     site = replace(

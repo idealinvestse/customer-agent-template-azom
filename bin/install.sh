@@ -18,7 +18,7 @@ fi
 . /etc/os-release
 
 case "${ID:-}:${VERSION_ID:-}" in
-  ubuntu:26*|ubuntu:26.*)
+  ubuntu:26*)
     exec bash "${ROOT}/bin/install-ubuntu26.sh" "$@"
     ;;
   ubuntu:24.04|ubuntu:24.*)

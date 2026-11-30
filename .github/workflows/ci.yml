@@ -37,7 +37,7 @@ jobs:
         env:
           AZOM_USE_MOCK: "1"
           AZOM_CONFIG_DIR: ${{ github.workspace }}/config
-        run: pytest --cov=ecom_ops --cov=infrastructure/dashboard --cov-report=term-missing --cov-fail-under=70
+        run: python -m pytest --cov=ecom_ops --cov=infrastructure/dashboard --cov-report=term-missing --cov-fail-under=70
 
       - name: Smoke spinup script
         run: bash tests/test_spinup.sh

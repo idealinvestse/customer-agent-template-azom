@@ -13,7 +13,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ecom_ops.model_router import get_model_router
-from ecom_ops.model_router.base import ModelRequest, ModelResult
+from ecom_ops.model_router.base import ModelRequest, ModelResult, native_tools_enabled
 from ecom_ops.model_router.errors import ModelRouteError
 from ecom_ops.model_router.openrouter import (
     DEFAULT_MODEL,
@@ -80,6 +80,8 @@ def _complete_request(
     batch_mode: bool = False,
     model_pin: str | None = None,
     validator: Callable[[str], Any] | None = None,
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: str | dict[str, Any] | None = None,
 ) -> ModelResult:
     """Run one router completion and return the full result, including model."""
     router = get_model_router()
@@ -95,6 +97,7 @@ def _complete_request(
         if use_profile
         else (30 if timeout is None else timeout)
     )
+    use_native_tools = bool(tools) and native_tools_enabled()
     request = ModelRequest(
         messages=messages,
         model=model,
@@ -111,6 +114,8 @@ def _complete_request(
         hard_timeout=hard_timeout,
         profile_id=profile_id,
         response_format=response_format,
+        tools=tools if use_native_tools else None,
+        tool_choice=tool_choice if use_native_tools else None,
     )
     if use_profile:
         return router.complete_profile(
@@ -149,6 +154,8 @@ def chat_completion(
     batch_mode: bool = False,
     model_pin: str | None = None,
     validator: Callable[[str], Any] | None = None,
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: str | dict[str, Any] | None = None,
 ) -> tuple[str, float]:
     """Run a chat completion through the configured model router."""
     result = _complete_request(
@@ -172,6 +179,8 @@ def chat_completion(
         batch_mode=batch_mode,
         model_pin=model_pin,
         validator=validator,
+        tools=tools,
+        tool_choice=tool_choice,
     )
     _last_result.set(result)
     _served_model.set(result.model or "")

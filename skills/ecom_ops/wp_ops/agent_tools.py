@@ -16,6 +16,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ecom_ops.audit import log_action
+from ecom_ops.wp_ops.config import is_mock_mode, ssh_files_enabled
 from ecom_ops.wp_ops.file_changes import (
     rest_reads_allowed as rest_reads_allowed,
 )
@@ -82,6 +83,9 @@ from ecom_ops.wp_ops.tools.guides import (
 )
 from ecom_ops.wp_ops.tools.guides import (
     WP_TOOL_GUIDE as WP_TOOL_GUIDE,
+)
+from ecom_ops.wp_ops.tools.guides import (
+    render_wp_tool_guide as render_wp_tool_guide,
 )
 from ecom_ops.wp_ops.tools.html_parse import (
     extract_html_by_selector,
@@ -165,6 +169,9 @@ from ecom_ops.wp_ops.tools.registry import (
     FILE_TOOL_SCHEMAS as FILE_TOOL_SCHEMAS,
 )
 from ecom_ops.wp_ops.tools.registry import (
+    PARALLEL_SAFE_TOOLS as PARALLEL_SAFE_TOOLS,
+)
+from ecom_ops.wp_ops.tools.registry import (
     READ_BUDGET_TOOLS as _READ_BUDGET_TOOLS,  # noqa: F401
 )
 from ecom_ops.wp_ops.tools.registry import (
@@ -205,6 +212,9 @@ from ecom_ops.wp_ops.tools.types import (
     FILE_LOOP_MAX_CALLS as FILE_LOOP_MAX_CALLS,
 )
 from ecom_ops.wp_ops.tools.types import (
+    FILE_LOOP_MAX_CONTINUATION_NUDGES as FILE_LOOP_MAX_CONTINUATION_NUDGES,
+)
+from ecom_ops.wp_ops.tools.types import (
     FILE_LOOP_MAX_READS as FILE_LOOP_MAX_READS,
 )
 from ecom_ops.wp_ops.tools.types import (
@@ -221,6 +231,9 @@ from ecom_ops.wp_ops.tools.types import (
 )
 from ecom_ops.wp_ops.tools.types import (
     FILE_LOOP_MAX_TOTAL_BYTES as FILE_LOOP_MAX_TOTAL_BYTES,
+)
+from ecom_ops.wp_ops.tools.types import (
+    FILE_LOOP_MAX_WALL_SECONDS as FILE_LOOP_MAX_WALL_SECONDS,
 )
 from ecom_ops.wp_ops.tools.types import (
     FILE_LOOP_MAX_WEB_FETCHES as FILE_LOOP_MAX_WEB_FETCHES,
@@ -280,6 +293,9 @@ from ecom_ops.wp_ops.tools.types import (
     WP_TOOL_MAX_TOTAL_BYTES as WP_TOOL_MAX_TOTAL_BYTES,
 )
 from ecom_ops.wp_ops.tools.types import (
+    WP_TOOL_MAX_WALL_SECONDS as WP_TOOL_MAX_WALL_SECONDS,
+)
+from ecom_ops.wp_ops.tools.types import (
     ToolContext,
     ToolOutput,
 )
@@ -299,6 +315,9 @@ from ecom_ops.wp_ops.tools.validation import (
 )
 from ecom_ops.wp_ops.tools.validation import (
     _utf8_window as _utf8_window,  # noqa: F401
+)
+from ecom_ops.wp_ops.tools.validation import (
+    parse_tool_calls as parse_tool_calls,
 )
 from ecom_ops.wp_ops.tools.workspace import (
     read_workspace_text_files,
@@ -377,6 +396,115 @@ def _audit_details(
     return details
 
 
+_RAW_CONTENT_ARG_KEYS = frozenset(
+    {
+        "badge_text",
+        "body_html",
+        "button_text",
+        "changes",
+        "content",
+        "css",
+        "description",
+        "diff",
+        "html",
+        "new_text",
+        "old_text",
+        "page_css",
+        "patch",
+        "query",
+        "replacement",
+        "search",
+        "short_description",
+        "summary",
+        "title",
+    }
+)
+
+
+def _strip_outer_backticks(value: str) -> str:
+    trimmed = value.strip()
+    if len(trimmed) >= 2 and trimmed.startswith("`") and trimmed.endswith("`"):
+        return trimmed.strip("`").strip()
+    return value
+
+
+def _normalize_tool_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
+    """Strip ``None`` values and accidental markdown backtick wrappers around keys/scalar args."""
+    cleaned: dict[str, Any] = {}
+    for raw_key, raw_val in arguments.items():
+        if isinstance(raw_key, str):
+            norm_key = raw_key.strip().strip("`").strip() or raw_key
+        else:
+            norm_key = raw_key
+        if raw_val is None:
+            continue
+        val: Any = raw_val
+        if isinstance(norm_key, str) and norm_key not in _RAW_CONTENT_ARG_KEYS:
+            if isinstance(val, str):
+                val = _strip_outer_backticks(val)
+            elif isinstance(val, list):
+                val = [_strip_outer_backticks(item) if isinstance(item, str) else item for item in val]
+        if norm_key not in cleaned:
+            cleaned[norm_key] = val
+    return cleaned
+
+
+_LIVE_SFTP_TRAP_TOOLS = frozenset(
+    {
+        "wp_list_component_tree",
+        "wp_list_theme_plugin_files",
+        "wp_read_theme_plugin_file",
+        "wp_search_component",
+        "wp_code_index",
+    }
+)
+_LIVE_SFTP_TRAP_HINT = (
+    "Live SFTP-källäsning är avstängd på denna server (AZOM_WP_FILES_SSH=0), så installerade "
+    "tema-/pluginfiler kan inte läsas från filträdet. Upprepa inte källträdssökningar — inspektera "
+    "live-DOM med wp_fetch_page_html och wp_inspect_element, och bygg CSS-, sid- eller "
+    "produktändringar direkt i wp_open_review_workspace."
+)
+
+
+def _enrich_live_sftp_trap(
+    name: str,
+    arguments: Any,
+    output: ToolOutput,
+) -> ToolOutput:
+    """Guide the model away from unmounted ``wp_files_mock`` lookups when live SFTP is disabled."""
+    if name not in _LIVE_SFTP_TRAP_TOOLS:
+        return output
+    if is_mock_mode() or ssh_files_enabled():
+        return output
+    data = output.data
+    if not isinstance(data, dict):
+        return output
+    if data.get("source_scope") == "workspace" or (
+        isinstance(arguments, dict) and arguments.get("plan_id") is not None
+    ):
+        return output
+    is_file_missing = data.get("ok") is False and data.get("error_class") == "FileMissing"
+    is_empty_ok = data.get("ok") is True and (
+        data.get("entries") == []
+        or data.get("files") == []
+        or data.get("hits") == []
+        or data.get("matches") == []
+    )
+    if not (is_file_missing or is_empty_ok):
+        return output
+    enriched = dict(data)
+    enriched["ssh_files_enabled"] = False
+    enriched["recovery_tool"] = "wp_inspect_element"
+    enriched["hint"] = _LIVE_SFTP_TRAP_HINT
+    return ToolOutput(
+        enriched,
+        site_id=output.site_id,
+        operation_ids=output.operation_ids,
+        attachments=output.attachments,
+        review_stage_plan_id=output.review_stage_plan_id,
+    )
+
+
 class WpAgentTools:
     """Server-side WordPress tool dispatcher with strict argument checks."""
 
@@ -393,13 +521,17 @@ class WpAgentTools:
         channel: str = "",
         conversation_id: str = "",
     ) -> ToolOutput:
-        output = self._execute(
+        output = _enrich_live_sftp_trap(
             name,
             arguments,
-            actor=actor,
-            sticky_site_id=sticky_site_id,
-            channel=channel,
-            conversation_id=conversation_id,
+            self._execute(
+                name,
+                arguments,
+                actor=actor,
+                sticky_site_id=sticky_site_id,
+                channel=channel,
+                conversation_id=conversation_id,
+            ),
         )
         args = arguments if isinstance(arguments, dict) else {}
         site_id = output.site_id or args.get("site_id") or sticky_site_id
@@ -427,6 +559,56 @@ class WpAgentTools:
             return ToolOutput(_error("AuditUnavailable"), output.site_id)
         return output
 
+    def _invalid_tool_args(
+        self,
+        name: str,
+        schema: dict[str, Any],
+        *,
+        unexpected: list[str] | None = None,
+        missing: list[str] | None = None,
+        hint: str | None = None,
+    ) -> ToolOutput:
+        sorted_allowed = sorted(schema.get("properties", {}))
+        required_list = list(schema.get("required", []))
+        err = _error("InvalidToolArguments")
+        err["allowed_arguments"] = sorted_allowed
+        if required_list:
+            err["required_arguments"] = required_list
+        hints: list[str] = []
+        if unexpected:
+            err["unexpected_arguments"] = unexpected
+            hints.append(f"Okända argument för {name}: {', '.join(unexpected)}.")
+        if missing:
+            err["missing_arguments"] = missing
+            hints.append(f"Saknade obligatoriska argument för {name}: {', '.join(missing)}.")
+        if hint:
+            hints.append(hint)
+        if unexpected or missing:
+            hints.append(f"Tillåtna argument: {', '.join(sorted_allowed) or 'inga'}.")
+        if hints:
+            err["hint"] = " ".join(hints)
+        return ToolOutput(err)
+
+    def _validate_and_normalize_args(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        schema: dict[str, Any],
+    ) -> tuple[dict[str, Any] | None, ToolOutput | None]:
+        cleaned_args = _normalize_tool_arguments(arguments)
+        allowed_keys = set(schema.get("properties", {}))
+        unexpected = sorted(set(cleaned_args) - allowed_keys)
+        required_list = list(schema.get("required", []))
+        missing = [key for key in required_list if key not in cleaned_args]
+        if unexpected or missing:
+            return None, self._invalid_tool_args(
+                name,
+                schema,
+                unexpected=unexpected or None,
+                missing=missing or None,
+            )
+        return cleaned_args, None
+
     def _execute(
         self,
         name: str,
@@ -451,9 +633,10 @@ class WpAgentTools:
                 channel=channel,
                 conversation_id=conversation_id,
             )
-        allowed = set(spec.schema.get("properties", {}))
-        if set(arguments) - allowed:
-            return ToolOutput(_error("InvalidToolArguments"))
+        cleaned_args, invalid_out = self._validate_and_normalize_args(name, arguments, spec.schema)
+        if invalid_out is not None:
+            return invalid_out
+        assert cleaned_args is not None
         if not spec.requires_site:
             ctx = ToolContext(
                 actor=actor,
@@ -461,9 +644,11 @@ class WpAgentTools:
                 channel=channel,
                 conversation_id=conversation_id,
             )
-            return spec.handler(self, ctx, arguments)
+            return spec.handler(self, ctx, cleaned_args)
 
-        site_id = arguments.get("site_id", sticky_site_id)
+        site_id = cleaned_args.get("site_id", sticky_site_id)
+        if site_id is None:
+            site_id = self._resolve_single_live_site(actor)
         if not isinstance(site_id, str) or not _SITE_ID.fullmatch(site_id):
             return self._site_required_error(actor)
 
@@ -481,7 +666,7 @@ class WpAgentTools:
             channel=channel,
             conversation_id=conversation_id,
         )
-        return spec.handler(self, ctx, arguments, site_result=site_result, site_record=site_record)
+        return spec.handler(self, ctx, cleaned_args, site_result=site_result, site_record=site_record)
 
     def _execute_file(
         self,
@@ -497,52 +682,18 @@ class WpAgentTools:
         if spec is None or not spec.in_file_schemas:
             return ToolOutput(_error("InvalidToolRequest"))
         schema = spec.schema
-
-        allowed_keys = set(schema.get("properties", {}))
-
-        def _invalid_args(
-            *,
-            unexpected: list[str] | None = None,
-            missing: list[str] | None = None,
-            hint: str | None = None,
-        ) -> ToolOutput:
-            err = _error("InvalidToolArguments")
-            err["allowed_arguments"] = sorted(allowed_keys)
-            if schema.get("required"):
-                err["required_arguments"] = list(schema.get("required", []))
-            hints: list[str] = []
-            if unexpected:
-                err["unexpected_arguments"] = unexpected
-                hints.append(f"Okända argument: {', '.join(unexpected)}.")
-            if missing:
-                err["missing_arguments"] = missing
-                hints.append(f"Saknade obligatoriska argument: {', '.join(missing)}.")
-            if hint:
-                hints.append(hint)
-            if hints:
-                err["hint"] = " ".join(hints)
-            return ToolOutput(err)
-
-        unexpected = sorted(set(arguments) - allowed_keys)
-        if unexpected:
-            return _invalid_args(unexpected=unexpected)
-        required_keys = set(schema.get("required", []))
-        cleaned_args = {
-            key: value
-            for key, value in arguments.items()
-            if not (value is None and key not in required_keys)
-        }
-        missing = [key for key in schema.get("required", []) if key not in cleaned_args]
-        if missing:
-            return _invalid_args(missing=missing)
+        cleaned_args, invalid_out = self._validate_and_normalize_args(name, arguments, schema)
+        if invalid_out is not None:
+            return invalid_out
+        assert cleaned_args is not None
         if "plan_id" in cleaned_args:
             plan_id = cleaned_args.get("plan_id")
             expected_plan = _FILE_PLAN if spec.plan_kind == "fe" else _REVIEW_PLAN
             if not isinstance(plan_id, str):
-                return _invalid_args(hint="plan_id måste vara en textsträng.")
+                return self._invalid_tool_args(name, schema, hint="plan_id måste vara en textsträng.")
             cleaned_pid = plan_id.strip().strip("`")
             if not expected_plan.fullmatch(cleaned_pid):
-                return _invalid_args(hint="Ogiltigt plan_id-format.")
+                return self._invalid_tool_args(name, schema, hint="Ogiltigt plan_id-format.")
             cleaned_args["plan_id"] = cleaned_pid
 
         if not spec.requires_site:
@@ -555,6 +706,8 @@ class WpAgentTools:
             return spec.handler(self, ctx, cleaned_args)
 
         site_id = cleaned_args.get("site_id", sticky_site_id)
+        if site_id is None:
+            site_id = self._resolve_single_live_site(actor)
         if not isinstance(site_id, str) or not _SITE_ID.fullmatch(site_id):
             return self._site_required_error(actor)
         ctx = ToolContext(
@@ -579,6 +732,24 @@ class WpAgentTools:
         except Exception:
             return None
         return site_by_id(sites, site_id)
+
+    def _resolve_single_live_site(self, actor: str) -> str | None:
+        if is_mock_mode():
+            return None
+        try:
+            listed = self.service.list_sites(actor=actor)
+        except Exception:
+            return None
+        if not listed.ok or not isinstance(listed.data, dict):
+            return None
+        ids = [
+            str(row["id"])
+            for row in listed.data.get("sites") or []
+            if isinstance(row, dict)
+            and isinstance(row.get("id"), str)
+            and _SITE_ID.fullmatch(row["id"])
+        ]
+        return ids[0] if len(ids) == 1 else None
 
     def _site_required_error(self, actor: str) -> ToolOutput:
         err = _error("SiteRequired")

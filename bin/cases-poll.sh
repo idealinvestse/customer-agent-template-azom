@@ -29,6 +29,20 @@ if [[ "${AZOM_USE_MOCK:-1}" == "1" ]]; then
   MOCK_FLAG=(--mock)
 fi
 
+SKIP_FLAG=()
+if [[ "${AZOM_USE_MOCK:-1}" != "1" ]] && [[ "${AZOM_CASES_POLL_STRICT:-0}" != "1" ]]; then
+  _has_skip=0
+  for _arg in "$@"; do
+    if [[ "$_arg" == "--skip-if-unconfigured" ]]; then
+      _has_skip=1
+      break
+    fi
+  done
+  if [[ "$_has_skip" -eq 0 ]]; then
+    SKIP_FLAG=(--skip-if-unconfigured)
+  fi
+fi
+
 # Profile log only — never auto-enable null-send (Oscar sets AZOM_NULL_SEND in .env).
 _null_raw="$(printf '%s' "${AZOM_NULL_SEND:-}" | tr '[:upper:]' '[:lower:]')"
 _null_label=off
@@ -37,4 +51,4 @@ case "${_null_raw}" in
 esac
 echo "cases-poll: mock=${AZOM_USE_MOCK:-1} null_send=${_null_label}" >&2
 
-exec "$PY" -m ecom_ops "${MOCK_FLAG[@]}" cases poll "$@"
+exec "$PY" -m ecom_ops "${MOCK_FLAG[@]}" cases poll "${SKIP_FLAG[@]}" "$@"

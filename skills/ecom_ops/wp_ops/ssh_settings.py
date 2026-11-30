@@ -236,18 +236,20 @@ def save_ssh(
 
 
 def _key_identity_digest(key_data: bytes | str) -> bytes:
-    """Hash parsed public key bytes when valid, falling back to raw key text SHA-256."""
+    """Hash the parsed public key, or normalized text if it cannot be parsed."""
+    import io
+
+    import paramiko
+
     raw = key_data.encode("utf-8") if isinstance(key_data, str) else key_data
-    text = raw.decode("utf-8", errors="replace").strip()
-    try:
-        import io
-
-        import paramiko
-
-        pkey = paramiko.PKey.from_private_key(io.StringIO(text))
+    text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").strip()
+    for key_type in (paramiko.RSAKey, paramiko.ECDSAKey, paramiko.Ed25519Key):
+        try:
+            pkey = key_type.from_private_key(io.StringIO(text))
+        except (paramiko.SSHException, ValueError):
+            continue
         return hashlib.sha256(pkey.asbytes()).digest()
-    except Exception:
-        return hashlib.sha256(text.encode("utf-8")).digest()
+    return hashlib.sha256(text.encode("utf-8")).digest()
 
 
 def _enforce_user_rotation_key_policy(

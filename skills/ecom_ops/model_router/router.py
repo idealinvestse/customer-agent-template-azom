@@ -289,24 +289,29 @@ class ModelRouter:
         model: str = "",
         latency_ms: int = 0,
         attempt_index: int = 1,
+        tools_supplied: bool = False,
     ) -> None:
         is_rl = isinstance(exc, ModelRateLimitError)
+        meta: dict[str, Any] = {
+            "route_id": route_id,
+            "profile_id": profile_id or "",
+            "slot_id": slot_id or "",
+            "model": model,
+            "error_class": type(exc).__name__,
+            "error_code": getattr(exc, "code", "") or "",
+            "latency_ms": latency_ms,
+            "attempt_index": attempt_index,
+        }
+        if tools_supplied or request.tools is not None:
+            meta["native_tools_used"] = bool(request.tools)
+            meta["tool_call_count"] = 0
         tel.record(
             action="model_route_rate_limited" if is_rl else "model_route_error",
             site=request.site,
             cost_usd=0.0,
             case_id=request.case_id,
             actor=request.actor,
-            meta={
-                "route_id": route_id,
-                "profile_id": profile_id or "",
-                "slot_id": slot_id or "",
-                "model": model,
-                "error_class": type(exc).__name__,
-                "error_code": getattr(exc, "code", "") or "",
-                "latency_ms": latency_ms,
-                "attempt_index": attempt_index,
-            },
+            meta=meta,
         )
 
     def _record_selected(
@@ -316,7 +321,33 @@ class ModelRouter:
         result: ModelResult,
         *,
         selected_route: str,
+        tools_supplied: bool = False,
     ) -> None:
+        meta: dict[str, Any] = {
+            "selected_route": selected_route,
+            "route_id": result.route_id,
+            "provider": result.provider,
+            "model": result.model,
+            "profile_id": result.profile_id or "",
+            "slot_id": result.slot_id or "",
+            "fallback_used": result.fallback_used,
+            "primary_route": result.primary_route,
+            "primary_error_class": result.primary_error_class,
+            "primary_error_code": result.primary_error_code,
+            "attempts_count": result.attempts_count,
+            "latency_ms": result.latency_ms,
+            "ttft_ms": result.ttft_ms,
+            "usage_known": result.usage_known,
+            "prompt_tokens": result.prompt_tokens,
+            "completion_tokens": result.completion_tokens,
+            "total_tokens": result.total_tokens,
+        }
+        if tools_supplied or request.tools is not None:
+            raw_calls = getattr(result, "tool_calls", None)
+            meta["native_tools_used"] = bool(request.tools)
+            meta["tool_call_count"] = (
+                len(raw_calls) if isinstance(raw_calls, (list, tuple)) else 0
+            )
         tel.record(
             action="model_route_selected",
             site=request.site,
@@ -325,25 +356,7 @@ class ModelRouter:
             cost_usd=0.0,
             case_id=request.case_id,
             actor=request.actor,
-            meta={
-                "selected_route": selected_route,
-                "route_id": result.route_id,
-                "provider": result.provider,
-                "model": result.model,
-                "profile_id": result.profile_id or "",
-                "slot_id": result.slot_id or "",
-                "fallback_used": result.fallback_used,
-                "primary_route": result.primary_route,
-                "primary_error_class": result.primary_error_class,
-                "primary_error_code": result.primary_error_code,
-                "attempts_count": result.attempts_count,
-                "latency_ms": result.latency_ms,
-                "ttft_ms": result.ttft_ms,
-                "usage_known": result.usage_known,
-                "prompt_tokens": result.prompt_tokens,
-                "completion_tokens": result.completion_tokens,
-                "total_tokens": result.total_tokens,
-            },
+            meta=meta,
         )
 
     def _wrap_ttft(self, request: ModelRequest, started: float, holder: dict[str, int | None]) -> ModelRequest:
@@ -384,20 +397,27 @@ class ModelRouter:
         _emit_phase(request, {"phase": "starting", "route_id": norm_rid})
         started = time.monotonic()
         ttft_holder: dict[str, int | None] = {"ttft_ms": None}
-        wrapped = self._wrap_ttft(request, started, ttft_holder)
+        caps = self._route_capabilities(route)
+        eff_req = (
+            replace(request, tools=None, tool_choice=None)
+            if request.tools and not caps.supports_tools
+            else request
+        )
+        wrapped = self._wrap_ttft(eff_req, started, ttft_holder)
         try:
             raw_res = route.complete(wrapped, telemetry=tel)
         except ModelRouteError as exc:
             elapsed = int((time.monotonic() - started) * 1000)
             self._record_error(
                 tel,
-                request,
+                eff_req,
                 route_id=norm_rid,
                 exc=exc,
                 profile_id=request.profile_id,
                 slot_id=request.slot_id,
                 model=model_name,
                 latency_ms=elapsed,
+                tools_supplied=(request.tools is not None),
             )
             if not bypass_breaker:
                 circuit_breaker.record_failure(norm_rid, model_name, exc, auth_epoch=auth_epoch)
@@ -418,7 +438,13 @@ class ModelRouter:
             request,
             {"phase": "completed", "route_id": result.route_id, "model": result.model},
         )
-        self._record_selected(tel, request, result, selected_route=norm_rid)
+        self._record_selected(
+            tel,
+            eff_req,
+            result,
+            selected_route=norm_rid,
+            tools_supplied=(request.tools is not None),
+        )
         return result
 
     def complete_slot(
@@ -454,6 +480,8 @@ class ModelRouter:
                 else None
             ),
             provider_params=slot.provider_params or request.provider_params,
+            tools=request.tools if caps.supports_tools else None,
+            tool_choice=request.tool_choice if (caps.supports_tools and request.tools) else None,
         )
         return self.complete_route(
             slot.route_id,
@@ -533,6 +561,8 @@ class ModelRouter:
                 profile_id=profile_id,
                 slot_id=slot.slot_id,
                 provider_params=slot.provider_params or request.provider_params,
+                tools=request.tools if caps.supports_tools else None,
+                tool_choice=request.tool_choice if (caps.supports_tools and request.tools) else None,
             )
             return slot_req, chosen_model
 
@@ -575,6 +605,7 @@ class ModelRouter:
                     model=chosen_model,
                     latency_ms=elapsed,
                     attempt_index=attempts,
+                    tools_supplied=(request.tools is not None),
                 )
                 circuit_breaker.record_failure(
                     norm_rid,
@@ -661,7 +692,13 @@ class ModelRouter:
                     "profile_id": profile_id,
                 },
             )
-            self._record_selected(tel, slot_req, result, selected_route=norm_rid)
+            self._record_selected(
+                tel,
+                slot_req,
+                result,
+                selected_route=norm_rid,
+                tools_supplied=(request.tools is not None),
+            )
             return result
 
         needs_vision = request_has_images(request.messages)
@@ -773,7 +810,13 @@ class ModelRouter:
             attempts += 1
             started = time.monotonic()
             ttft_holder: dict[str, int | None] = {"ttft_ms": None}
-            wrapped = self._wrap_ttft(request, started, ttft_holder)
+            caps = self._route_capabilities(route)
+            eff_req = (
+                replace(request, tools=None, tool_choice=None)
+                if request.tools and not caps.supports_tools
+                else request
+            )
+            wrapped = self._wrap_ttft(eff_req, started, ttft_holder)
             _emit_phase(request, {"phase": "starting", "route_id": route_id})
             try:
                 raw_res = route.complete(wrapped, telemetry=tel)
@@ -798,12 +841,13 @@ class ModelRouter:
                 errors.append(f"{route_id}: {type(exc).__name__}")
                 self._record_error(
                     tel,
-                    request,
+                    eff_req,
                     route_id=route_id,
                     exc=exc,
                     model=model_name,
                     latency_ms=elapsed,
                     attempt_index=attempts,
+                    tools_supplied=(request.tools is not None),
                 )
                 return None
             elapsed = int((time.monotonic() - started) * 1000)
@@ -825,7 +869,13 @@ class ModelRouter:
                 request,
                 {"phase": "completed", "route_id": result.route_id, "model": result.model},
             )
-            self._record_selected(tel, request, result, selected_route=route_id)
+            self._record_selected(
+                tel,
+                eff_req,
+                result,
+                selected_route=route_id,
+                tools_supplied=(request.tools is not None),
+            )
             return result
 
         for idx, route_id in enumerate(ordered):

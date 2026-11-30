@@ -31,7 +31,10 @@ from ecom_ops.model_router.base import (
     ModelRequest,
     ModelResult,
     RouteCapabilities,
+    _parse_tool_arguments,
     encode_image_data_url,
+    format_tool_calls_xml,
+    normalize_responses_tools,
 )
 from ecom_ops.model_router.base import emit_phase as _emit_phase
 from ecom_ops.model_router.errors import (
@@ -313,6 +316,12 @@ def build_responses_payload(request: ModelRequest, model: str) -> dict[str, Any]
             }
         else:
             payload["text"] = {"format": fmt}
+    if request.tools:
+        norm_tools = normalize_responses_tools(request.tools)
+        if norm_tools:
+            payload["tools"] = norm_tools
+            if request.tool_choice is not None:
+                payload["tool_choice"] = request.tool_choice
     return payload
 
 
@@ -412,6 +421,7 @@ class OpenAIChatGPTOAuthRoute:
         supports_vision=True,
         cost_kind="subscription",
         subject_to_openrouter_cap=False,
+        supports_tools=True,
     )
 
     def __init__(self, account_id: str = "default") -> None:
@@ -1004,12 +1014,43 @@ class OpenAIChatGPTOAuthRoute:
         *,
         on_first_delta=None,
         hard_deadline: float | None = None,
+        tool_calls_out: list[dict[str, Any]] | None = None,
     ) -> tuple[str, dict[str, Any]]:
         parts: list[str] = []
         done_text = ""
         completed_text = ""
         usage: dict[str, Any] = {}
         saw_delta = False
+        pending_calls: dict[str, dict[str, Any]] = {}
+        index_to_key: dict[int, str] = {}
+        completed_calls: list[dict[str, Any]] = []
+
+        def _fc_slot(
+            event_obj: dict[str, Any],
+            item_obj: dict[str, Any] | None = None,
+        ) -> str:
+            out_idx = event_obj.get("output_index")
+            has_idx = isinstance(out_idx, int) and not isinstance(out_idx, bool)
+            if isinstance(item_obj, dict):
+                raw_id = item_obj.get("id") or item_obj.get("call_id")
+                if raw_id:
+                    slot = str(raw_id)
+                    if has_idx:
+                        index_to_key[int(out_idx)] = slot
+                    return slot
+                if has_idx:
+                    return index_to_key.setdefault(int(out_idx), f"idx:{int(out_idx)}")
+                return str(len(pending_calls))
+            raw_ev_id = event_obj.get("item_id") or event_obj.get("call_id")
+            if raw_ev_id:
+                slot = str(raw_ev_id)
+                if has_idx:
+                    index_to_key.setdefault(int(out_idx), slot)
+                return slot
+            if has_idx:
+                return index_to_key.setdefault(int(out_idx), f"idx:{int(out_idx)}")
+            return ""
+
         try:
             for raw_line in response.iter_lines(decode_unicode=True):
                 if hard_deadline is not None and time.monotonic() > hard_deadline:
@@ -1053,12 +1094,78 @@ class OpenAIChatGPTOAuthRoute:
                     text = event.get("text")
                     if isinstance(text, str):
                         done_text = text
+                elif event_type == "response.output_item.added":
+                    item = event.get("item")
+                    if isinstance(item, dict) and item.get("type") == "function_call":
+                        key = _fc_slot(event, item)
+                        pending_calls[key] = {
+                            "id": str(item.get("call_id") or item.get("id") or "").strip(),
+                            "name": str(item.get("name") or "").strip(),
+                            "arguments": str(item.get("arguments") or ""),
+                        }
+                elif event_type == "response.function_call_arguments.delta":
+                    key = _fc_slot(event)
+                    if key:
+                        entry = pending_calls.setdefault(
+                            key,
+                            {"id": str(event.get("call_id") or key), "name": "", "arguments": ""},
+                        )
+                        delta = event.get("delta")
+                        if isinstance(delta, str):
+                            entry["arguments"] += delta
+                elif event_type == "response.function_call_arguments.done":
+                    key = _fc_slot(event)
+                    if key:
+                        entry = pending_calls.setdefault(
+                            key,
+                            {"id": str(event.get("call_id") or key), "name": "", "arguments": ""},
+                        )
+                        if event.get("name"):
+                            entry["name"] = str(event["name"]).strip()
+                        if isinstance(event.get("arguments"), str) and event["arguments"]:
+                            entry["arguments"] = event["arguments"]
+                elif event_type == "response.output_item.done":
+                    item = event.get("item")
+                    if isinstance(item, dict) and item.get("type") == "function_call":
+                        key = _fc_slot(event, item)
+                        prev_entry = pending_calls.get(key) or {}
+                        item_call_id = str(item.get("call_id") or item.get("id") or "").strip()
+                        item_name = str(item.get("name") or "").strip()
+                        item_args = item.get("arguments")
+                        merged_args = (
+                            item_args
+                            if item_args not in (None, "")
+                            else prev_entry.get("arguments", "")
+                        )
+                        pending_calls[key] = {
+                            "id": item_call_id or str(prev_entry.get("id") or "").strip(),
+                            "name": item_name or str(prev_entry.get("name") or "").strip(),
+                            "arguments": merged_args,
+                        }
                 elif event_type == "response.completed":
                     response_obj = event.get("response") or {}
                     if isinstance(response_obj, dict):
                         if isinstance(response_obj.get("usage"), dict):
                             usage = response_obj["usage"]
                         completed_text = _completed_output_text(response_obj)
+                        output_items = response_obj.get("output")
+                        if isinstance(output_items, list):
+                            parsed_from_output: list[dict[str, Any]] = []
+                            for item in output_items:
+                                if not isinstance(item, dict) or item.get("type") != "function_call":
+                                    continue
+                                name = str(item.get("name") or "").strip()
+                                if not name:
+                                    continue
+                                parsed_from_output.append(
+                                    {
+                                        "id": str(item.get("call_id") or item.get("id") or "").strip(),
+                                        "name": name,
+                                        "arguments": _parse_tool_arguments(item.get("arguments")),
+                                    }
+                                )
+                            if parsed_from_output:
+                                completed_calls = parsed_from_output
                 elif event_type in {"error", "response.failed"}:
                     resp_obj = event.get("response") if isinstance(event.get("response"), dict) else {}
                     err_obj = event.get("error") if isinstance(event.get("error"), dict) else resp_obj.get("error")
@@ -1080,6 +1187,21 @@ class OpenAIChatGPTOAuthRoute:
             raise ModelUnavailableError("ChatGPT stream interrupted", code="stream_error") from exc
         finally:
             response.close()
+        if tool_calls_out is not None:
+            if completed_calls:
+                tool_calls_out.extend(completed_calls)
+            else:
+                for entry in pending_calls.values():
+                    name = str(entry.get("name") or "").strip()
+                    if not name:
+                        continue
+                    tool_calls_out.append(
+                        {
+                            "id": str(entry.get("id") or "").strip(),
+                            "name": name,
+                            "arguments": _parse_tool_arguments(entry.get("arguments")),
+                        }
+                    )
         return _prefer_output_text("".join(parts), done_text, completed_text), usage
 
     def complete(
@@ -1116,16 +1238,28 @@ class OpenAIChatGPTOAuthRoute:
             if response.status_code == 401:
                 response.close()
                 raise ModelAuthError("ChatGPT Responses rejected the refreshed token")
-        if response.status_code == 400 and "reasoning" in payload:
+        for _ in range(2):
+            if response.status_code != 400:
+                break
             err_code, err_param = _extract_response_error_meta(response)
-            if (
-                err_param == "reasoning"
-                or err_code == "unsupported_parameter"
-                or "reasoning" in err_param
+            drop_keys: tuple[str, ...] = ()
+            if "tools" in payload and (
+                err_param in {"tools", "tool_choice"}
+                or "tools" in err_param
+                or (err_code == "unsupported_parameter" and err_param != "reasoning")
             ):
-                response.close()
-                payload_no_reasoning = {k: v for k, v in payload.items() if k != "reasoning"}
-                response = self._post_responses(access_token, payload_no_reasoning, request.timeout)
+                drop_keys = ("tools", "tool_choice")
+            elif "reasoning" in payload and (
+                err_param == "reasoning"
+                or "reasoning" in err_param
+                or err_code == "unsupported_parameter"
+            ):
+                drop_keys = ("reasoning",)
+            if not drop_keys:
+                break
+            response.close()
+            payload = {k: v for k, v in payload.items() if k not in drop_keys}
+            response = self._post_responses(access_token, payload, request.timeout)
         if response.status_code == 429:
             err_code, _ = _extract_response_error_meta(response)
             retry_raw = getattr(response, "headers", {}).get("Retry-After") if getattr(response, "headers", None) else None
@@ -1164,14 +1298,18 @@ class OpenAIChatGPTOAuthRoute:
             if request.on_phase_change is not None
             else None
         )
+        tool_calls: list[dict[str, Any]] = []
         content, usage = self._read_sse(
             response,
             request.on_text_delta,
             on_first_delta=on_first_delta,
             hard_deadline=hard_deadline,
+            tool_calls_out=tool_calls,
         )
-        if not content:
+        if not content and not tool_calls:
             raise ModelUnavailableError("ChatGPT Responses returned no content")
+        if not content and tool_calls:
+            content = format_tool_calls_xml(tool_calls)
         prompt_tokens, completion_tokens, total_tokens = _usage_ints(usage)
         tel.record(
             action="model_chatgpt_oauth",
@@ -1204,4 +1342,5 @@ class OpenAIChatGPTOAuthRoute:
             cost_usd=0.0,
             usage_known=bool(usage),
             raw_usage=dict(usage) if usage else None,
+            tool_calls=tool_calls,
         )

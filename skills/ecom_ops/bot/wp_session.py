@@ -8,20 +8,244 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from ecom_ops.model_router.base import MAX_MULTIMODAL_IMAGE_BYTES, detect_image_format
 from ecom_ops.wp_ops.agent_tools import context_matches
+from ecom_ops.wp_ops.pii import contains_real_pii
 
 FILE_PLAN_ID_RE = re.compile(r"^fe-[a-f0-9]{12}$")
 REVIEW_PLAN_ID_RE = re.compile(r"^wr-[a-f0-9]{12}$")
 RESEARCH_ID_RE = re.compile(r"^res-[0-9a-f]{12}$")
 SITE_ID_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+SAFE_TOOL_NAME_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_VALID_STOP_REASONS = frozenset({"time_budget", "call_budget", "incomplete", "cancelled", ""})
+MAX_PENDING_COMPLETED_TOOLS = 12
 MAX_REVIEW_HASH_CACHE = 24
 MAX_REVIEW_RESEARCH_IDS = 10
 ACTIVE_WP_REVIEW_TTL_SECONDS = 12 * 60 * 60
+PENDING_WP_TASK_TTL_SECONDS = 2 * 60 * 60
+
+
+def _normalize_completed_tools(tools: Any) -> list[str]:
+    if not isinstance(tools, (list, tuple, set)):
+        try:
+            items = list(tools) if tools is not None else []
+        except TypeError:
+            return []
+    else:
+        items = list(tools)
+    out: list[str] = []
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        norm = item.strip().lower()
+        if SAFE_TOOL_NAME_RE.fullmatch(norm) and norm not in out:
+            out.append(norm)
+    if len(out) > MAX_PENDING_COMPLETED_TOOLS:
+        out = out[-MAX_PENDING_COMPLETED_TOOLS:]
+    return out
+
+
+def _normalize_wp_plan_id(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    norm = raw.strip().lower()
+    if REVIEW_PLAN_ID_RE.fullmatch(norm) or FILE_PLAN_ID_RE.fullmatch(norm):
+        return norm
+    return None
+
+
+def _normalize_short_id(raw: Any, *, max_len: int = 24) -> str | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    clean = _HTML_TAG_RE.sub("", str(raw)).strip()[:max_len]
+    if not clean or "<" in clean or ">" in clean or contains_real_pii(clean):
+        return None
+    return clean
+
+
+def _normalize_preview_path(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    clean = raw.strip()[:240]
+    if not clean or not clean.startswith("/") or "<" in clean or ">" in clean or contains_real_pii(clean):
+        return None
+    return clean
+
+
+def _normalize_focus_selector(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    clean = _HTML_TAG_RE.sub("", raw).strip()[:120]
+    if not clean or "<" in clean or ">" in clean or contains_real_pii(clean):
+        return None
+    return clean
+
+
+def _normalize_matched_title(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    no_tags = _HTML_TAG_RE.sub(" ", raw)
+    clean = " ".join(no_tags.split())[:120]
+    if not clean or "<" in clean or ">" in clean or contains_real_pii(clean):
+        return None
+    return clean
+
+
+def _normalize_stop_reason(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        return None
+    clean = raw.strip().lower()
+    return clean if clean in _VALID_STOP_REASONS else None
+
+
+def _valid_ttl_timestamp(raw: Any, ttl_seconds: int) -> str | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        updated_at = datetime.fromisoformat(raw)
+        if updated_at.tzinfo is None:
+            updated_at = updated_at.replace(tzinfo=UTC)
+        if (datetime.now(UTC) - updated_at).total_seconds() > ttl_seconds:
+            return None
+    except ValueError:
+        return None
+    return raw
+
+
+def build_pending_wp_task(
+    *,
+    site_id: str,
+    prompt_mode: str = "chat_wp_file",
+    needs_sandbox: bool = False,
+    last_tool: str = "",
+    completed_tools: Sequence[str] = (),
+    plan_id: str | None = None,
+    product_id: str | int | None = None,
+    preview_path: str | None = None,
+    focus_selector: str | None = None,
+    stop_reason: str | None = None,
+    page_preview_required: bool = False,
+    draft_plan_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Build a bounded ``pending_wp_task`` dict for ``wp_ops_context`` storage."""
+    clean_site = str(site_id or "").strip()
+    if not clean_site or not SITE_ID_TOKEN_RE.fullmatch(clean_site):
+        return None
+    clean_mode = str(prompt_mode or "chat_wp_file").strip()[:32] or "chat_wp_file"
+    clean_tool = str(last_tool or "").strip()[:64]
+    return {
+        "site_id": clean_site,
+        "prompt_mode": clean_mode,
+        "needs_sandbox": bool(needs_sandbox),
+        "last_tool": clean_tool,
+        "completed_tools": _normalize_completed_tools(completed_tools),
+        "plan_id": _normalize_wp_plan_id(plan_id),
+        "product_id": _normalize_short_id(product_id, max_len=24),
+        "preview_path": _normalize_preview_path(preview_path),
+        "focus_selector": _normalize_focus_selector(focus_selector),
+        "stop_reason": _normalize_stop_reason(stop_reason),
+        "page_preview_required": page_preview_required,
+        "draft_plan_id": _normalize_wp_plan_id(draft_plan_id),
+        "updated_at": datetime.now(UTC).isoformat(),
+    }
+
+
+def valid_pending_wp_task(
+    task: Any,
+    *,
+    site_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Validate shape, site match, and 2h TTL of ``wp_ops_context['pending_wp_task']``."""
+    if not isinstance(task, dict):
+        return None
+    t_site = str(task.get("site_id") or "").strip()
+    if not t_site or not SITE_ID_TOKEN_RE.fullmatch(t_site):
+        return None
+    if site_id and t_site != site_id:
+        return None
+    prompt_mode = str(task.get("prompt_mode") or "").strip()[:32]
+    if prompt_mode != "chat_wp_file":
+        return None
+    updated_raw = _valid_ttl_timestamp(task.get("updated_at"), PENDING_WP_TASK_TTL_SECONDS)
+    if updated_raw is None:
+        return None
+    return {
+        "site_id": t_site,
+        "prompt_mode": prompt_mode,
+        "needs_sandbox": bool(task.get("needs_sandbox")),
+        "last_tool": str(task.get("last_tool") or "").strip()[:64],
+        "completed_tools": _normalize_completed_tools(task.get("completed_tools")),
+        "plan_id": _normalize_wp_plan_id(task.get("plan_id")),
+        "product_id": _normalize_short_id(task.get("product_id"), max_len=24),
+        "preview_path": _normalize_preview_path(task.get("preview_path")),
+        "focus_selector": _normalize_focus_selector(task.get("focus_selector")),
+        "stop_reason": _normalize_stop_reason(task.get("stop_reason")),
+        "page_preview_required": task.get("page_preview_required") is True,
+        "draft_plan_id": _normalize_wp_plan_id(task.get("draft_plan_id")),
+        "updated_at": updated_raw,
+    }
+
+
+def build_pre_clarify_snapshot(
+    *,
+    site_id: str,
+    product_id: str | int | None = None,
+    page_id: str | int | None = None,
+    preview_path: str | None = None,
+    focus_selector: str | None = None,
+    matched_title: str | None = None,
+    completed_tools: Sequence[str] = (),
+) -> dict[str, Any] | None:
+    """Build a zero-HTML, zero-PII pre-clarify discovery snapshot for ``wp_ops_context``."""
+    clean_site = str(site_id or "").strip()
+    if not clean_site or not SITE_ID_TOKEN_RE.fullmatch(clean_site):
+        return None
+    return {
+        "site_id": clean_site,
+        "product_id": _normalize_short_id(product_id, max_len=24),
+        "page_id": _normalize_short_id(page_id, max_len=24),
+        "preview_path": _normalize_preview_path(preview_path),
+        "focus_selector": _normalize_focus_selector(focus_selector),
+        "matched_title": _normalize_matched_title(matched_title),
+        "completed_tools": _normalize_completed_tools(completed_tools),
+        "updated_at": datetime.now(UTC).isoformat(),
+    }
+
+
+def valid_pre_clarify_snapshot(
+    raw: Any,
+    *,
+    site_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Validate shape, site match, 2h TTL, and zero-HTML/PII invariants of a pre-clarify snapshot."""
+    if not isinstance(raw, dict):
+        return None
+    s_site = str(raw.get("site_id") or "").strip()
+    if not s_site or not SITE_ID_TOKEN_RE.fullmatch(s_site):
+        return None
+    if site_id and s_site != site_id:
+        return None
+    updated_raw = _valid_ttl_timestamp(raw.get("updated_at"), PENDING_WP_TASK_TTL_SECONDS)
+    if updated_raw is None:
+        return None
+    return {
+        "site_id": s_site,
+        "product_id": _normalize_short_id(raw.get("product_id"), max_len=24),
+        "page_id": _normalize_short_id(raw.get("page_id"), max_len=24),
+        "preview_path": _normalize_preview_path(raw.get("preview_path")),
+        "focus_selector": _normalize_focus_selector(raw.get("focus_selector")),
+        "matched_title": _normalize_matched_title(raw.get("matched_title")),
+        "completed_tools": _normalize_completed_tools(raw.get("completed_tools")),
+        "updated_at": updated_raw,
+    }
 
 
 def _normalize_research_ids(*sources: Any, limit: int = MAX_REVIEW_RESEARCH_IDS) -> list[str]:
@@ -433,8 +657,11 @@ __all__ = [
     "ACTIVE_WP_REVIEW_TTL_SECONDS",
     "FILE_PLAN_ID_RE",
     "MAX_REVIEW_HASH_CACHE",
+    "PENDING_WP_TASK_TTL_SECONDS",
     "REVIEW_PLAN_ID_RE",
     "SITE_ID_TOKEN_RE",
+    "build_pending_wp_task",
+    "build_pre_clarify_snapshot",
     "drop_review_hash",
     "is_allowed_chat_image_path",
     "merge_active_wp_review",
@@ -443,6 +670,8 @@ __all__ = [
     "prune_review_hashes",
     "resolve_pinned_hashes",
     "valid_active_wp_review",
+    "valid_pending_wp_task",
+    "valid_pre_clarify_snapshot",
     "validate_chat_image_paths",
     "with_review_hashes",
 ]

@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum
 from functools import lru_cache
 
 from ecom_ops.config import RbacConfig, load_app_config
 
 
-class Permission(str, Enum):
+class Permission(StrEnum):
     READ = "read"
     ORDER_STATUS_UPDATE = "order_status_update"
     PRODUCT_DESC_WRITE = "product_desc_write"
