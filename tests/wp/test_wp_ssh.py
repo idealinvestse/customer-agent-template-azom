@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import io
 import json
 import os
 import threading
@@ -19,12 +21,23 @@ from ecom_ops.wp_ops.files import TransportError
 from ecom_ops.wp_ops.models import parse_site
 from ecom_ops.wp_ops.registry import load_sites
 from ecom_ops.wp_ops.service import WpOpsService
+from ecom_ops.wp_ops.ssh_settings import _key_identity_digest
 
 ROOT = Path(__file__).resolve().parents[2]
 MARKER = "AZOM-SSH-KEY-MARKER"
 KEY = f"-----BEGIN OPENSSH PRIVATE KEY-----\n{MARKER}\n-----END OPENSSH PRIVATE KEY-----\n"
 IDENTITY = "C:/keys/azom-ssh-test"
 HOST_KEY = "ssh-ed25519 " + base64.b64encode(b"azom-host-key-bytes").decode("ascii") + " test"
+
+
+def test_key_identity_digest_hashes_public_key_not_file_text():
+    key = paramiko.RSAKey.generate(2048)
+    pem = io.StringIO()
+    key.write_private_key(pem)
+    text = pem.getvalue()
+    expected = hashlib.sha256(key.asbytes()).digest()
+    assert _key_identity_digest(text) == expected
+    assert _key_identity_digest(text.replace("\n", "\r\n").encode()) == expected
 
 
 def _row(site_id: str = "stage") -> dict:

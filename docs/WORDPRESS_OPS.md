@@ -233,6 +233,8 @@ A review workspace uses plan ids `wr-` plus 12 hex digits. Public fields live in
 
 ## SSH settings
 
+Reader and deployer keys must be distinct. The reuse check compares the parsed public key identity, so changing the private key file's line endings does not make it a different key.
+
 The selected site registry provides defaults for `files_root` and `ssh_host`. Oscar can override those, plus the dedicated SSH user, port, the per-site private key, and one public host key, at `GET|POST /wp/<site_id>/ssh`. Submitting the registry root or host again does not pin it. An empty root or host inherits the selected registry only. Live SFTP requires an explicit per-site user ending in `-wp-reader`; it does not inherit the global user or identity key. `SSH_HOST`, `SSH_USER`, and `SSH_IDENTITY_FILE` belong to other SSH integrations and are not the WordPress SFTP host or identity.
 
 A saved root must be an absolute path of at least three segments. It must not sit under `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/proc`, `/sys`, `/dev`, `/root`, `/boot`, `/tmp`, `/run`, `/var/log`, `/var/lib`, `/var/run`, or `/var/spool`. The same check runs when an overlay row is applied and before a file is listed or written. `/var/www/mock-shop` and `/var/www/mock-staging` stay valid.
