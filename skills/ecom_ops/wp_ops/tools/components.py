@@ -572,10 +572,12 @@ def _playbook_outcome(data: dict[str, Any], _reads: int | None) -> str:
         "additionalProperties": False,
     },
     outcome=read_budget_outcome("läsning", fallback="fil läst", with_truncated=True),
-    in_wp_schemas=True,
+    in_wp_schemas=False,
+    in_file_schemas=True,
     in_core_file_tools=True,
     read_budget=True,
     untrusted_output=True,
+    read_only=True,
     capability_group="drift_analysis",
 )
 def handle_read_theme_plugin_file(
@@ -718,6 +720,7 @@ def handle_read_theme_plugin_file(
     outcome=_component_context_outcome,
     in_file_schemas=True,
     in_core_file_tools=True,
+    read_only=True,
     capability_group="drift_analysis",
 )
 def handle_component_context(tools: Any, ctx: ToolContext, _arguments: dict[str, Any]) -> ToolOutput:
@@ -793,6 +796,7 @@ def handle_component_context(tools: Any, ctx: ToolContext, _arguments: dict[str,
     outcome=count_outcome("slugs", "komponenter", "komponenter listade"),
     in_file_schemas=True,
     in_core_file_tools=True,
+    read_only=True,
     capability_group="drift_analysis",
 )
 def handle_list_components(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -825,6 +829,7 @@ def handle_list_components(tools: Any, ctx: ToolContext, arguments: dict[str, An
     outcome=_theme_overview_outcome,
     in_file_schemas=True,
     in_core_file_tools=True,
+    read_only=True,
     capability_group="drift_analysis",
 )
 def handle_theme_overview(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -940,6 +945,8 @@ def handle_theme_overview(tools: Any, ctx: ToolContext, arguments: dict[str, Any
     outcome=_plugin_overview_outcome,
     in_file_schemas=True,
     in_core_file_tools=True,
+    untrusted_output=True,
+    read_only=True,
     capability_group="drift_analysis",
 )
 def handle_plugin_overview(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -1145,6 +1152,7 @@ def handle_plugin_overview(tools: Any, ctx: ToolContext, arguments: dict[str, An
     outcome=count_outcome("entries", "katalogposter", "katalog listad", truncated_suffix=True),
     in_file_schemas=True,
     in_core_file_tools=True,
+    read_only=True,
     capability_group="drift_analysis",
 )
 def handle_list_component_tree(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -1192,6 +1200,7 @@ def handle_list_component_tree(tools: Any, ctx: ToolContext, arguments: dict[str
     in_core_file_tools=True,
     search_budget=True,
     untrusted_output=True,
+    read_only=True,
     capability_group="drift_analysis",
 )
 def handle_search_component(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -1359,6 +1368,7 @@ def handle_search_component(tools: Any, ctx: ToolContext, arguments: dict[str, A
     in_extra_file_tools=True,
     search_budget=True,
     untrusted_output=True,
+    read_only=True,
     capability_group="drift_analysis",
 )
 def handle_code_index(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -1469,6 +1479,7 @@ def handle_code_index(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -
     outcome=_hierarchy_outcome,
     in_file_schemas=True,
     in_extra_file_tools=True,
+    read_only=True,
     capability_group="drift_analysis",
 )
 def handle_template_hierarchy(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -1588,6 +1599,7 @@ def handle_template_hierarchy(tools: Any, ctx: ToolContext, arguments: dict[str,
     in_file_schemas=True,
     in_extra_file_tools=True,
     read_budget=True,
+    read_only=True,
     capability_group="drift_analysis",
 )
 def handle_woo_overrides_audit(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -1655,6 +1667,8 @@ def handle_woo_overrides_audit(tools: Any, ctx: ToolContext, arguments: dict[str
     in_file_schemas=True,
     in_extra_file_tools=True,
     requires_site=False,
+    untrusted_output=True,
+    read_only=True,
     capability_group="drift_analysis",
 )
 def handle_component_intel(_tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -1708,6 +1722,7 @@ def handle_component_intel(_tools: Any, ctx: ToolContext, arguments: dict[str, A
     in_file_schemas=True,
     in_extra_file_tools=True,
     requires_site=False,
+    read_only=True,
     capability_group="drift_analysis",
 )
 def handle_playbook(_tools: Any, _ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:

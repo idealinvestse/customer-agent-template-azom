@@ -13,6 +13,7 @@ import re
 from typing import Any
 
 from ecom_ops.rbac import AccessDenied, Permission, require_permission, resolve_actor
+from ecom_ops.seo.policy import require_seo_propose
 from ecom_ops.wp_ops.credentials import redact_secret_text
 from ecom_ops.wp_ops.tools.registry import plan_id_outcome, register_tool
 from ecom_ops.wp_ops.tools.types import (
@@ -59,6 +60,16 @@ def _require_perm(actor: str, perm: Permission, site_id: str) -> ToolOutput | No
     try:
         actor_obj = resolve_actor(actor)
         require_permission(actor_obj, perm)
+    except AccessDenied:
+        denied = error_payload("AccessDenied")
+        denied["status"] = "denied"
+        return ToolOutput(denied, site_id=site_id)
+    return None
+
+
+def _require_policy(policy_fn: Any, actor: str, site_id: str) -> ToolOutput | None:
+    try:
+        policy_fn(actor)
     except AccessDenied:
         denied = error_payload("AccessDenied")
         denied["status"] = "denied"
@@ -236,10 +247,12 @@ def _autopilot_outcome(data: dict[str, Any], _reads: int | None) -> str:
         "additionalProperties": False,
     },
     outcome=_audit_outcome,
+    in_wp_schemas=True,
     in_file_schemas=True,
     in_extra_file_tools=True,
     deep_phase=False,
     untrusted_output=True,
+    parallel_safe=False,
     capability_group="seo",
 )
 def handle_seo_audit(
@@ -496,16 +509,12 @@ def handle_seo_plan_meta(
     tools: Any, ctx: ToolContext, arguments: dict[str, Any]
 ) -> ToolOutput:
     site_id = str(ctx.site_id)
-    denied = _require_perm(ctx.actor, Permission.WP_OPS_OPERATE, site_id)
+    denied = _require_policy(require_seo_propose, ctx.actor, site_id)
     if denied is not None:
         return denied
     site_obj, site_err = _require_site(tools, site_id, ctx.actor)
     if site_err is not None:
         return site_err
-    if site_obj.environment == "production":
-        denied = _require_perm(ctx.actor, Permission.WP_OPS_ADMIN, site_id)
-        if denied is not None:
-            return denied
 
     fix_type = arguments.get("fix_type")
     target_type = arguments.get("target_type")
@@ -610,16 +619,12 @@ def handle_seo_batch_plan(
     tools: Any, ctx: ToolContext, arguments: dict[str, Any]
 ) -> ToolOutput:
     site_id = str(ctx.site_id)
-    denied = _require_perm(ctx.actor, Permission.WP_OPS_OPERATE, site_id)
+    denied = _require_policy(require_seo_propose, ctx.actor, site_id)
     if denied is not None:
         return denied
     site_obj, site_err = _require_site(tools, site_id, ctx.actor)
     if site_err is not None:
         return site_err
-    if site_obj.environment == "production":
-        denied = _require_perm(ctx.actor, Permission.WP_OPS_ADMIN, site_id)
-        if denied is not None:
-            return denied
 
     audit_id = arguments.get("audit_id")
     if not isinstance(audit_id, str) or not _SEO_AUDIT_ID_RE.fullmatch(audit_id.strip()):
@@ -702,6 +707,7 @@ def handle_seo_batch_plan(
     in_extra_file_tools=True,
     deep_phase=True,
     untrusted_output=True,
+    parallel_safe=True,
     capability_group="seo",
 )
 def handle_seo_drift_digest(
@@ -1123,8 +1129,20 @@ def handle_seo_link_package(
     if mode == "verify":
         if not pkg_id:
             return ToolOutput(error_payload("InvalidToolArguments"), site_id=site_id)
+        svc = _seo_service(tools)
+        store = getattr(svc, "store", None)
+        get_pkg = getattr(store, "get_link_package", None)
+        if callable(get_pkg):
+            existing_pkg = get_pkg(pkg_id)
+            if isinstance(existing_pkg, dict):
+                pkg_site = str(existing_pkg.get("site_id") or "").strip().lower()
+                if pkg_site != site_id.strip().lower():
+                    err = error_payload("SiteMismatch", site_id=site_id)
+                    err["status"] = "denied"
+                    err["message"] = f"Länkpaket {pkg_id} tillhör inte webbplatsen '{site_id}'."
+                    return ToolOutput(err, site_id=site_id)
         try:
-            res = _seo_service(tools).verify_link_package(pkg_id, actor=ctx.actor)
+            res = svc.verify_link_package(pkg_id, actor=ctx.actor)
         except AccessDenied:
             denied_out = error_payload("AccessDenied")
             denied_out["status"] = "denied"
@@ -1358,13 +1376,9 @@ def handle_seo_autopilot(
         return ToolOutput(error_payload("InvalidToolArguments"), site_id=site_id)
 
     if include_batch:
-        denied_op = _require_perm(ctx.actor, Permission.WP_OPS_OPERATE, site_id)
-        if denied_op is not None:
-            return denied_op
-        if site_obj.environment == "production":
-            denied_adm = _require_perm(ctx.actor, Permission.WP_OPS_ADMIN, site_id)
-            if denied_adm is not None:
-                return denied_adm
+        denied_prop = _require_policy(require_seo_propose, ctx.actor, site_id)
+        if denied_prop is not None:
+            return denied_prop
 
     try:
         res = _seo_service(tools).run_seo_autopilot(

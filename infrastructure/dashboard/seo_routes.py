@@ -22,6 +22,13 @@ from flask import (
 from auth import _auth_required, _dashboard_actor
 from ecom_ops.rbac import AccessDenied, Permission
 from ecom_ops.runtime_env import env_flag
+from ecom_ops.seo.policy import (
+    require_link_package_approve,
+    require_link_package_draft,
+    require_seo_apply,
+    require_seo_propose,
+    require_seo_read,
+)
 from support import _dashboard_context, _data_dir, _flash, _fmt_dt, _is_mock
 
 seo_bp = Blueprint("seo", __name__)
@@ -100,47 +107,46 @@ def _seo_service():
     return SeoStudioService(data_dir=_data_dir())
 
 
+def _policy_allows(policy_fn: Any, actor_obj: Any) -> bool:
+    try:
+        policy_fn(actor_obj)
+    except AccessDenied:
+        return False
+    return True
+
+
 def _can_read(actor_obj: Any) -> bool:
-    return bool(
-        actor_obj.has(Permission.WP_OPS_READ) or actor_obj.has(Permission.MARKETING_READ)
-    )
+    return _policy_allows(require_seo_read, actor_obj)
 
 
 def _can_suggest(actor_obj: Any) -> bool:
-    return bool(actor_obj.has(Permission.MARKETING_SUGGEST))
+    return _policy_allows(require_link_package_draft, actor_obj)
 
 
 def _can_propose_fix(actor_obj: Any) -> bool:
-    return bool(
-        actor_obj.has(Permission.MARKETING_SUGGEST)
-        or actor_obj.has(Permission.WP_OPS_OPERATE)
-        or actor_obj.has(Permission.WP_OPS_ADMIN)
-    )
+    return _policy_allows(require_seo_propose, actor_obj)
 
 
 def _can_apply_fix(actor_obj: Any) -> bool:
-    return bool(g.actor.get("is_oscar")) and bool(actor_obj.has(Permission.WP_OPS_ADMIN))
+    return bool(g.actor.get("is_oscar")) and _policy_allows(require_seo_apply, actor_obj)
 
 
 def _can_rollback_batch(actor_obj: Any) -> bool:
     return (
         bool(g.actor.get("is_oscar"))
-        and bool(actor_obj.has(Permission.WP_OPS_ADMIN))
+        and _policy_allows(require_seo_apply, actor_obj)
         and bool(actor_obj.has(Permission.WP_OPS_RESTORE))
     )
 
 
 def _can_approve_links(actor_obj: Any) -> bool:
-    return bool(g.actor.get("is_oscar")) and bool(actor_obj.has(Permission.MARKETING_MUTATE))
+    return bool(g.actor.get("is_oscar")) and _policy_allows(require_link_package_approve, actor_obj)
 
 
 def _can_run_autopilot(actor_obj: Any) -> bool:
-    return bool(
-        actor_obj.has(Permission.WP_OPS_READ)
-        and (
-            actor_obj.has(Permission.MARKETING_SUGGEST)
-            or actor_obj.has(Permission.MARKETING_MUTATE)
-        )
+    return _policy_allows(require_seo_read, actor_obj) and (
+        _policy_allows(require_link_package_draft, actor_obj)
+        or _policy_allows(require_link_package_approve, actor_obj)
     )
 
 
@@ -1608,6 +1614,8 @@ def seo_run_autopilot():
     include_batch_fixes = _parse_bool_flag(
         request.form.get("include_batch_fixes"), default=False
     )
+    if include_batch_fixes and not _can_propose_fix(actor_obj):
+        return Response("Saknar behörighet", 403)
     requested_vendor_id = (
         request.form.get("selected_vendor_id") or request.form.get("vendor_id") or ""
     ).strip().lower()

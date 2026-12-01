@@ -46,6 +46,7 @@ class ToolSpec:
     deep_phase: bool = False
     untrusted_output: bool = False
     parallel_safe: bool = False
+    read_only: bool = False
     capability_group: Literal[
         "drift_analysis",
         "workspace",
@@ -157,6 +158,7 @@ def register_tool(
     deep_phase: bool = False,
     untrusted_output: bool = False,
     parallel_safe: bool = False,
+    read_only: bool = False,
     capability_group: Literal[
         "drift_analysis",
         "workspace",
@@ -196,6 +198,7 @@ def register_tool(
             deep_phase=deep_phase,
             untrusted_output=untrusted_output,
             parallel_safe=parallel_safe,
+            read_only=read_only,
             capability_group=capability_group,
         )
         return fn
@@ -225,12 +228,6 @@ def _load_domain_modules() -> None:
 
 
 _load_domain_modules()
-
-if "wp_component_intel" in TOOL_REGISTRY and not TOOL_REGISTRY["wp_component_intel"].untrusted_output:
-    TOOL_REGISTRY["wp_component_intel"] = replace(
-        TOOL_REGISTRY["wp_component_intel"],
-        untrusted_output=True,
-    )
 
 _PARALLEL_SAFE_TOOL_NAMES: frozenset[str] = frozenset(
     {
@@ -274,7 +271,6 @@ _PARALLEL_SAFE_TOOL_NAMES: frozenset[str] = frozenset(
         "wp_plugin_inventory",
         "wp_mu_plugins_and_dropins",
         "wp_plugin_diagnostics",
-        "wp_seo_audit",
         "wp_seo_drift_digest",
         "wp_shop_intel_status",
         "wp_shop_intel_query",
@@ -285,6 +281,12 @@ for _ps_name in _PARALLEL_SAFE_TOOL_NAMES:
     _ps_spec = TOOL_REGISTRY.get(_ps_name)
     if _ps_spec is not None and not _ps_spec.parallel_safe:
         TOOL_REGISTRY[_ps_name] = replace(_ps_spec, parallel_safe=True)
+
+_READ_ONLY_TOOL_NAMES: frozenset[str] = _PARALLEL_SAFE_TOOL_NAMES
+for _ro_name in _READ_ONLY_TOOL_NAMES:
+    _ro_spec = TOOL_REGISTRY.get(_ro_name)
+    if _ro_spec is not None and not _ro_spec.read_only:
+        TOOL_REGISTRY[_ro_name] = replace(_ro_spec, read_only=True)
 
 WP_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     spec.name: spec.schema for spec in TOOL_REGISTRY.values() if spec.in_wp_schemas
@@ -332,6 +334,9 @@ DEEP_PHASE_TOOLS: frozenset[str] = frozenset(
 PARALLEL_SAFE_TOOLS: frozenset[str] = frozenset(
     spec.name for spec in TOOL_REGISTRY.values() if spec.parallel_safe
 )
+READ_ONLY_TOOLS: frozenset[str] = frozenset(
+    spec.name for spec in TOOL_REGISTRY.values() if spec.read_only
+)
 WP_TOOL_LABELS: dict[str, str] = {spec.name: spec.label for spec in TOOL_REGISTRY.values()}
 WP_TOOL_SHORT_LABELS: dict[str, str] = {spec.name: spec.short_label for spec in TOOL_REGISTRY.values()}
 
@@ -367,7 +372,7 @@ def export_openai_tools(
                 seen.add(raw_name)
                 specs.append(spec)
     if read_only_only:
-        specs = [spec for spec in specs if spec.parallel_safe]
+        specs = [spec for spec in specs if spec.read_only]
     return [
         {
             "type": "function",
@@ -389,6 +394,7 @@ __all__ = [
     "OutcomeFn",
     "PARALLEL_SAFE_TOOLS",
     "READ_BUDGET_TOOLS",
+    "READ_ONLY_TOOLS",
     "SEARCH_BUDGET_TOOLS",
     "TOOL_CAPABILITIES",
     "TOOL_REGISTRY",

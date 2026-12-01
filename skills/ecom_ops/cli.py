@@ -18,6 +18,7 @@ from ecom_ops.actions.support import SupportService
 from ecom_ops.integrations.mail import client_from_env as mail_client_from_env
 from ecom_ops.integrations.woocommerce import client_from_env
 from ecom_ops.profile import load_profile
+from ecom_ops.wp_ops.plugin_policy import AUTOUPDATE_PRESET_CHOICES
 
 
 class _WpCliError:
@@ -632,7 +633,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_wp_plugins_auto.add_argument(
         "--preset",
         default=None,
-        choices=("disable_all", "non_critical_only", "security_only", "custom"),
+        choices=AUTOUPDATE_PRESET_CHOICES,
     )
     p_wp_plugins_auto.add_argument(
         "--changes-json",

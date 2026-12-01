@@ -245,7 +245,7 @@ def require_seo_propose(actor_name: str | Actor) -> Actor:
     ):
         return actor
     raise AccessDenied(
-        f"Actor {actor.name!r} (role={actor.role}) lacks MARKETING_SUGGEST or WP_OPS_OPERATE"
+        f"Actor {actor.name!r} (role={actor.role}) lacks MARKETING_SUGGEST, WP_OPS_OPERATE, or WP_OPS_ADMIN"
     )
 
 

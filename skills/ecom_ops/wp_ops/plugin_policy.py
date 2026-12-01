@@ -29,9 +29,27 @@ SELECTION_MODES: frozenset[str] = frozenset({"single", "selected", "all", "polic
 UPDATE_POLICIES: frozenset[str] = frozenset(
     {"security_only", "patch_only", "minor_safe", "non_critical_only"}
 )
-AUTOUPDATE_PRESETS: frozenset[str] = frozenset(
-    {"all_off", "non_critical_only", "allowlist_only"}
+AUTOUPDATE_PRESET_CHOICES: tuple[str, ...] = (
+    "non_critical_only",
+    "security_only",
+    "disable_all",
+    "all_off",
+    "allowlist_only",
+    "custom",
 )
+AUTOUPDATE_PRESET_ALIASES: dict[str, str] = {"disable_all": "all_off"}
+AUTOUPDATE_PRESETS: frozenset[str] = frozenset(
+    {"all_off", "non_critical_only", "allowlist_only", "security_only", "custom"}
+)
+
+
+def normalize_autoupdate_preset(raw: str | None) -> str:
+    """Normalize an auto-update preset and map aliases (``disable_all`` -> ``all_off``)."""
+    preset = str(raw or "").strip().lower() or "non_critical_only"
+    preset = AUTOUPDATE_PRESET_ALIASES.get(preset, preset)
+    if preset not in AUTOUPDATE_PRESETS:
+        raise ValueError(f"Unsupported auto-update preset: {raw!r}")
+    return preset
 
 _RISK_ORDER: dict[str, int] = {
     "security": 0,
@@ -421,9 +439,7 @@ def validate_autoupdate_policy(site_id: str, raw: dict[str, Any]) -> dict[str, A
     """Validate and normalize an auto-update policy, always protecting ``azom-ops-bridge``."""
     if not isinstance(raw, dict):
         raise ValueError("Policy must be a JSON object.")
-    preset = str(raw.get("preset") or "non_critical_only").strip().lower()
-    if preset not in AUTOUPDATE_PRESETS:
-        raise ValueError(f"Unsupported auto-update preset: {preset!r}")
+    preset = normalize_autoupdate_preset(raw.get("preset"))
 
     allow_raw = raw.get("allow_slugs") or []
     deny_raw = raw.get("deny_slugs") or []
@@ -461,6 +477,16 @@ def validate_autoupdate_policy(site_id: str, raw: dict[str, Any]) -> dict[str, A
     deny_set = set(deny_slugs)
     allow_slugs = [s for s in allow_slugs if s not in deny_set]
 
+    if preset == "custom":
+        changes_raw = raw.get("changes")
+        has_explicit_changes = isinstance(changes_raw, list) and len(changes_raw) > 0
+        if not allow_slugs and not has_explicit_changes:
+            if allow_raw:
+                raise ValueError(
+                    "Preset 'custom' requires at least one eligible slug in allow_slugs or explicit changes (critical plugins require allow_critical=True)."
+                )
+            raise ValueError("Preset 'custom' requires explicit changes or allow_slugs.")
+
     return {
         "site_id": str(site_id),
         "preset": preset,
@@ -480,7 +506,7 @@ def evaluate_autoupdate_drift(
     autoupdate_filters: list[Any] | None = None,
 ) -> dict[str, Any]:
     """Compare live ``auto_update_plugins`` state against declarative site policy."""
-    preset = str(policy.get("preset") or "non_critical_only").strip().lower()
+    preset = normalize_autoupdate_preset(policy.get("preset"))
     allow_set = set(_clean_slug_list(policy.get("allow_slugs")))
     deny_set = set(_clean_slug_list(policy.get("deny_slugs"))) | {BRIDGE_PLUGIN_SLUG}
     allow_critical = bool(policy.get("allow_critical", False))
@@ -513,6 +539,21 @@ def evaluate_autoupdate_drift(
         elif preset == "allowlist_only":
             desired = slug in allow_set
             reason = "allowlist_match" if desired else "not_in_allowlist"
+        elif preset == "custom":
+            desired = slug in allow_set
+            reason = "custom_allowlist_match" if desired else "custom_not_in_allowlist"
+        elif preset == "security_only":
+            has_security = (
+                bool(row.get("security_advisory"))
+                or bool(row.get("security_advisories"))
+                or str(row.get("risk_class") or "").strip().lower() == "security"
+            )
+            desired = has_security
+            reason = (
+                "preset_security_only_advisory"
+                if has_security
+                else "preset_security_only_no_advisory"
+            )
         else:
             desired = not critical or allow_critical
             reason = "preset_non_critical_only"
@@ -540,6 +581,10 @@ def evaluate_autoupdate_drift(
     const_map = dict(constants or {})
     filters_list = list(autoupdate_filters or [])
     override_warnings: list[str] = []
+    if preset == "security_only":
+        override_warnings.append(
+            "WordPress auto_update_plugins styr per-plugin boolean — 'security_only' aktiverar endast plugins med aktiv säkerhetsvarning."
+        )
     if const_map.get("automatic_updater_disabled"):
         override_warnings.append(
             "AUTOMATIC_UPDATER_DISABLED är aktiv i wp-config.php — WordPress kör inte autouppdateringar."
@@ -566,6 +611,8 @@ def evaluate_autoupdate_drift(
 
 __all__ = [
     "AUTOUPDATE_PRESETS",
+    "AUTOUPDATE_PRESET_ALIASES",
+    "AUTOUPDATE_PRESET_CHOICES",
     "BRIDGE_PLUGIN_SLUG",
     "CRITICAL_PLUGIN_SLUGS",
     "SELECTION_MODES",
@@ -575,6 +622,7 @@ __all__ = [
     "evaluate_autoupdate_drift",
     "is_bridge_plugin",
     "is_critical_plugin",
+    "normalize_autoupdate_preset",
     "normalize_plugin_slug",
     "select_plugin_updates",
     "validate_autoupdate_policy",

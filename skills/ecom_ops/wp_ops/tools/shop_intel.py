@@ -288,6 +288,7 @@ def handle_shop_intel_run(
     in_file_schemas=True,
     in_extra_file_tools=True,
     untrusted_output=True,
+    read_only=True,
     capability_group="shop_intel",
 )
 def handle_shop_intel_status(
@@ -357,6 +358,7 @@ def handle_shop_intel_status(
     in_file_schemas=True,
     in_extra_file_tools=True,
     untrusted_output=True,
+    read_only=True,
     capability_group="shop_intel",
 )
 def handle_shop_intel_query(
@@ -451,6 +453,7 @@ def handle_shop_intel_query(
     in_file_schemas=True,
     in_extra_file_tools=True,
     untrusted_output=True,
+    read_only=True,
     capability_group="shop_intel",
 )
 def handle_shop_intel_security_audit(

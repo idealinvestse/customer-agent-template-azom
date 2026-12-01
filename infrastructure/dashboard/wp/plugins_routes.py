@@ -11,11 +11,16 @@ from typing import Any
 from flask import Flask, Response, g, redirect, render_template, request, url_for
 
 from auth import _auth_required
+from ecom_ops.wp_ops.plugin_policy import (
+    AUTOUPDATE_PRESET_CHOICES,
+    normalize_autoupdate_preset,
+)
 from support import _dashboard_context, _flash, _fmt_dt
 
 from .common import (
     CHANGE_ID_RE,
     SITE_ID_RE,
+    can_drill,
     can_read_wp,
     can_restore,
     file_admin,
@@ -294,8 +299,19 @@ def register_plugins_routes(app: Flask) -> None:
     def wp_plugins_plan_update(site_id: str):
         if not SITE_ID_RE.fullmatch(str(site_id or "")):
             return Response("Okänd webbplats", 404)
-        if not _is_oscar_admin():
+        if not can_drill():
             return Response("Saknar behörighet", 403)
+        include_critical = (request.form.get("include_critical") or "") in {"1", "true", "on"}
+        svc = wp_service()
+        actor = g.actor["name"]
+        shown = svc.show_site(site_id, actor=actor)
+        blocked = file_block(site_id, shown)
+        if blocked is not None:
+            return blocked
+        site = (shown.data or {}).get("site") or {}
+        if site.get("environment") == "production" or include_critical:
+            if not _is_oscar_admin():
+                return Response("Saknar behörighet", 403)
         mode = (request.form.get("selection_mode") or "policy").strip().lower()
         if mode not in {"single", "selected", "all", "policy"}:
             mode = "policy"
@@ -309,11 +325,10 @@ def register_plugins_routes(app: Flask) -> None:
             slugs.extend(s.strip() for s in slugs_csv.split(",") if s.strip())
         exclude_csv = (request.form.get("exclude_slugs") or "").strip()
         exclude_slugs = [s.strip() for s in exclude_csv.split(",") if s.strip()] or None
-        include_critical = (request.form.get("include_critical") or "") in {"1", "true", "on"}
 
-        res = wp_service().plan_plugin_updates(
+        res = svc.plan_plugin_updates(
             site_id,
-            actor=g.actor["name"],
+            actor=actor,
             selection_mode=mode,
             slugs=slugs or None,
             policy=policy,
@@ -363,9 +378,14 @@ def register_plugins_routes(app: Flask) -> None:
             return Response("Okänd webbplats", 404)
         if not _is_oscar_admin():
             return Response("Saknar behörighet", 403)
-        preset = (request.form.get("preset") or "non_critical_only").strip().lower()
-        if preset not in {"disable_all", "non_critical_only", "security_only", "custom"}:
-            preset = "non_critical_only"
+        raw_preset = (request.form.get("preset") or "non_critical_only").strip().lower()
+        if raw_preset not in AUTOUPDATE_PRESET_CHOICES:
+            return _redirect_plugins(
+                site_id,
+                ok=False,
+                message=f"Ogiltig auto-uppdateringspreset: {raw_preset}.",
+            )
+        preset = normalize_autoupdate_preset(raw_preset)
         allow_critical = (request.form.get("allow_critical") or "") in {"1", "true", "on"}
         changes: list[dict[str, Any]] | None = None
         raw_changes = (request.form.get("changes_json") or "").strip()

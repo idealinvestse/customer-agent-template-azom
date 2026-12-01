@@ -39,12 +39,12 @@ from ecom_ops.wp_ops.tools.registry import (
     DEEP_PHASE_TOOLS,
     PARALLEL_SAFE_TOOLS,
     READ_BUDGET_TOOLS,
+    READ_ONLY_TOOLS,
     SEARCH_BUDGET_TOOLS,
     TOOL_REGISTRY,
     WORKSPACE_MUTATING_TOOLS,
     WP_TOOL_LABELS,
     WP_TOOL_NAMES,
-    WP_TOOL_SCHEMAS,
 )
 from ecom_ops.wp_ops.tools.types import (
     FILE_LOOP_MAX_CALLS,
@@ -92,14 +92,6 @@ _BRIDGE_READ_TOOLS: frozenset[str] = frozenset(
         "wp_plugin_inventory",
         "wp_mu_plugins_and_dropins",
         "wp_seo_audit",
-    }
-)
-_DRIFT_EXTRA_TOOLS: frozenset[str] = frozenset(
-    {
-        "wp_shop_intel_run",
-        "wp_shop_intel_status",
-        "wp_shop_intel_query",
-        "wp_shop_intel_security_audit",
     }
 )
 _CATALOG_DOM_PROMOTE_TOOLS: frozenset[str] = frozenset(
@@ -163,7 +155,7 @@ def _report_status(on_tool_status: Callable[[str, str], None] | None, name: str,
 
 
 _ALL_WP_TOOL_NAMES: frozenset[str] = ALL_FILE_TOOLS | WP_TOOL_NAMES
-_WP_DRIFT_ALLOWED_TOOLS: frozenset[str] = WP_TOOL_NAMES | _BRIDGE_READ_TOOLS | _DRIFT_EXTRA_TOOLS
+_WP_DRIFT_ALLOWED_TOOLS: frozenset[str] = WP_TOOL_NAMES
 _PROGRESS_FIELD_CACHE: dict[type[Any], frozenset[str]] = {}
 
 
@@ -988,15 +980,14 @@ def run_bounded_wp_tool_loop(
                 "Det verktygsanropet kunde inte valideras. Inget WordPress-verktyg kördes.",
             )
         name, arguments = parsed_calls[0]
-        is_drift_allowed_file = name in _BRIDGE_READ_TOOLS or name in _DRIFT_EXTRA_TOOLS
-        if name in ALL_FILE_TOOLS and not is_drift_allowed_file:
-            if not builder.results:
-                return ToolLoopResult(False, next_content)
-            return builder.build(
-                True,
-                "Filverktyget behöver ett nytt meddelande. Inget mer kördes i den här vändan.",
-            )
-        if name not in WP_TOOL_SCHEMAS and not is_drift_allowed_file:
+        if name not in _WP_DRIFT_ALLOWED_TOOLS:
+            if name in ALL_FILE_TOOLS:
+                if not builder.results:
+                    return ToolLoopResult(False, next_content)
+                return builder.build(
+                    True,
+                    "Filverktyget behöver ett nytt meddelande. Inget mer kördes i den här vändan.",
+                )
             if not builder.results:
                 return ToolLoopResult(False, next_content)
             return builder.build(
@@ -1008,7 +999,7 @@ def run_bounded_wp_tool_loop(
                 True,
                 "Jag kör bara WordPress-verktyg när du frågar om en registrerad sajts drift.",
             )
-        if read_only_only and name not in PARALLEL_SAFE_TOOLS:
+        if read_only_only and name not in READ_ONLY_TOOLS:
             clarify_rejections += 1
             step_num = min(builder.budget.calls + 1, policy.max_calls)
             step_id = f"wp-{step_num}-{name}"
@@ -1031,7 +1022,7 @@ def run_bounded_wp_tool_loop(
             err["blocked_tool"] = name
             err["hint"] = (
                 f"Verktyget {name} är skrivande/muterande och är blockerat före <clarify>-bekräftelse. "
-                "Endast skrivskyddad inspektion (PARALLEL_SAFE_TOOLS) är tillåten före <clarify>; "
+                "Endast skrivskyddad inspektion (READ_ONLY_TOOLS) är tillåten före <clarify>; "
                 "stanna eller be användaren bekräfta via <clarify>."
             )
             output = ToolOutput(err, site_id=builder.site_id)
@@ -1567,7 +1558,7 @@ def run_bounded_file_tool_loop(
                     "Filverktyget behöver ett nytt meddelande. Inget mer kördes i den här vändan.",
                 )
 
-            if read_only_only and name not in PARALLEL_SAFE_TOOLS:
+            if read_only_only and name not in READ_ONLY_TOOLS:
                 clarify_rejections += 1
                 builder.budget.total_attempts += 1
                 step_num = min(builder.budget.calls + 1, policy.max_calls)
@@ -1593,7 +1584,7 @@ def run_bounded_file_tool_loop(
                 err["blocked_tool"] = name
                 err["hint"] = (
                     f"Verktyget {name} är skrivande/muterande och är blockerat före <clarify>-bekräftelse. "
-                    "Endast skrivskyddad inspektion (PARALLEL_SAFE_TOOLS) är tillåten före <clarify>; "
+                    "Endast skrivskyddad inspektion (READ_ONLY_TOOLS) är tillåten före <clarify>; "
                     "stanna eller be användaren bekräfta via <clarify>."
                 )
                 output = ToolOutput(err, site_id=safe_site)
@@ -1702,7 +1693,7 @@ def run_bounded_file_tool_loop(
                     is_timeout=is_timeout,
                 )
 
-            if require_page_preview and prior_draft_plan and name not in PARALLEL_SAFE_TOOLS and not (
+            if require_page_preview and prior_draft_plan and name not in READ_ONLY_TOOLS and not (
                 name == "wp_preview_page" and arguments.get("plan_id") == prior_draft_plan
             ):
                 return _partial("incomplete", "En fortsättning verifierar först det redan sparade utkastet.")

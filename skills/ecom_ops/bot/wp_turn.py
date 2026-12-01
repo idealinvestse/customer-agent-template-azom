@@ -348,24 +348,6 @@ _FAST_READ_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
     },
 )
 
-_NON_READ_ONLY_WP_PREFIXES = (
-    "wp_plan_",
-    "wp_seo_plan_",
-    "wp_seo_batch_",
-    "wp_seo_autopilot",
-    "wp_open_review_workspace",
-    "wp_workspace_fork",
-    "wp_workspace_attach_",
-    "wp_propose_",
-    "wp_apply_",
-    "wp_deploy_",
-    "wp_request_",
-    "wp_rollback_",
-    "wp_verify_",
-    "wp_validate_",
-)
-
-
 def resolve_focus_capabilities(
     state: WpTurnState,
     *,
@@ -429,11 +411,7 @@ def resolve_native_tools(
         spec = TOOL_REGISTRY.get(name)
         if spec is None:
             continue
-        if read_only_only and (
-            spec.mutates_workspace
-            or spec.plan_kind is not None
-            or name.startswith(_NON_READ_ONLY_WP_PREFIXES)
-        ):
+        if read_only_only and not spec.read_only:
             continue
         out.append(
             {

@@ -32,10 +32,8 @@ def test_tool_schema_registration_and_wp_playbook_rbac(
     assert len(EXTRA_FILE_TOOLS) == 53
     assert ALL_FILE_TOOLS == FILE_TOOL_NAMES | EXTRA_FILE_TOOLS
     for name in ALL_FILE_TOOLS:
-        if name == "wp_read_theme_plugin_file":
-            assert name in WP_TOOL_SCHEMAS
-        else:
-            assert name in FILE_TOOL_SCHEMAS
+        assert name in FILE_TOOL_SCHEMAS
+    assert "wp_read_theme_plugin_file" not in WP_TOOL_SCHEMAS
 
     _service, tools = wp_service_tools(mock="1", files_ssh="0", sandbox="0", reset_router=True)
 

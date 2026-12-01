@@ -32,11 +32,13 @@ def _bridge_translations_outcome(data: dict[str, Any], _reads: int | None) -> st
         "additionalProperties": False,
     },
     outcome=status_outcome("bridge-hälsa", default_status="ok"),
+    in_wp_schemas=True,
     in_file_schemas=True,
     in_extra_file_tools=True,
     deep_phase=True,
     capability_group="drift_analysis",
     untrusted_output=True,
+    read_only=True,
 )
 def handle_bridge_health(
     tools: Any, ctx: ToolContext, _arguments: dict[str, Any]
@@ -101,11 +103,13 @@ def handle_bridge_health(
         "additionalProperties": False,
     },
     outcome=_bridge_translations_outcome,
+    in_wp_schemas=True,
     in_file_schemas=True,
     in_extra_file_tools=True,
     deep_phase=True,
     capability_group="drift_analysis",
     untrusted_output=True,
+    read_only=True,
 )
 def handle_list_translations(
     tools: Any, ctx: ToolContext, arguments: dict[str, Any]
@@ -178,11 +182,13 @@ def handle_list_translations(
         "additionalProperties": False,
     },
     outcome=count_outcome("changes", "ändringar", "ändringslogg läst"),
+    in_wp_schemas=True,
     in_file_schemas=True,
     in_extra_file_tools=True,
     deep_phase=True,
     capability_group="drift_analysis",
     untrusted_output=True,
+    read_only=True,
 )
 def handle_change_history(
     tools: Any, ctx: ToolContext, arguments: dict[str, Any]

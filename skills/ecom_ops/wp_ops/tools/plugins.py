@@ -7,6 +7,12 @@ from typing import Any
 
 from ecom_ops.rbac import AccessDenied, Permission, require_permission, resolve_actor
 from ecom_ops.wp_ops.credentials import redact_secret_text
+from ecom_ops.wp_ops.plugin_policy import (
+    AUTOUPDATE_PRESET_CHOICES,
+    SELECTION_MODES,
+    UPDATE_POLICIES,
+    normalize_autoupdate_preset,
+)
 from ecom_ops.wp_ops.tools.registry import (
     plan_id_outcome,
     read_budget_outcome,
@@ -23,9 +29,6 @@ from ecom_ops.wp_ops.tools.validation import error_payload, short_text
 _CHANGE_ID_RE = re.compile(r"^chg-[a-f0-9]{12}$")
 _HOOK_NAME_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,100}$")
 _PLUGIN_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,140}$")
-_UPDATE_MODES = frozenset({"single", "selected", "all", "policy"})
-_UPDATE_POLICIES = frozenset({"security_only", "patch_only", "minor_safe", "non_critical_only"})
-_AUTOUPDATE_PRESETS = frozenset({"disable_all", "non_critical_only", "security_only", "custom"})
 _RECOVERY_ACTIONS = frozenset(
     {"rollback_snapshot", "deactivate", "quarantine_sftp", "restore_from_quarantine"}
 )
@@ -228,6 +231,7 @@ def _sanitize_plan_payload(
         "additionalProperties": False,
     },
     outcome=_plugin_inventory_outcome,
+    in_wp_schemas=True,
     in_file_schemas=True,
     in_extra_file_tools=True,
     untrusted_output=True,
@@ -315,6 +319,7 @@ def handle_plugin_inventory(
         "additionalProperties": False,
     },
     outcome=_mu_dropins_outcome,
+    in_wp_schemas=True,
     in_file_schemas=True,
     in_extra_file_tools=True,
     untrusted_output=True,
@@ -514,9 +519,9 @@ def handle_plan_plugin_updates(
     slugs = arguments.get("slugs")
     exclude_slugs = arguments.get("exclude_slugs")
 
-    if not isinstance(selection_mode, str) or selection_mode not in _UPDATE_MODES:
+    if not isinstance(selection_mode, str) or selection_mode not in SELECTION_MODES:
         return ToolOutput(error_payload("InvalidToolArguments"), site_id=site_id)
-    if not isinstance(policy, str) or policy not in _UPDATE_POLICIES:
+    if not isinstance(policy, str) or policy not in UPDATE_POLICIES:
         return ToolOutput(error_payload("InvalidToolArguments"), site_id=site_id)
     if type(include_critical) is not bool or type(canary) is not bool:
         return ToolOutput(error_payload("InvalidToolArguments"), site_id=site_id)
@@ -572,7 +577,7 @@ def handle_plan_plugin_updates(
             "site_id": {"type": "string", "pattern": SITE_ID_RE.pattern},
             "preset": {
                 "type": "string",
-                "enum": ["disable_all", "non_critical_only", "security_only", "custom"],
+                "enum": list(AUTOUPDATE_PRESET_CHOICES),
             },
             "changes": {
                 "type": "array",
@@ -611,8 +616,9 @@ def handle_plan_plugin_autoupdate(
     preset = arguments.get("preset", "non_critical_only")
     allow_critical = arguments.get("allow_critical", False)
     changes_raw = arguments.get("changes")
-    if not isinstance(preset, str) or preset not in _AUTOUPDATE_PRESETS:
+    if not isinstance(preset, str) or preset.strip().lower() not in AUTOUPDATE_PRESET_CHOICES:
         return ToolOutput(error_payload("InvalidToolArguments"), site_id=site_id)
+    preset = normalize_autoupdate_preset(preset)
     if type(allow_critical) is not bool:
         return ToolOutput(error_payload("InvalidToolArguments"), site_id=site_id)
     changes: list[dict[str, Any]] | None = None

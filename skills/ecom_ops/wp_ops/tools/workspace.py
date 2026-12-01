@@ -744,6 +744,7 @@ def handle_open_review_workspace(tools: Any, ctx: ToolContext, arguments: dict[s
     in_extra_file_tools=True,
     requires_site=False,
     parallel_safe=True,
+    read_only=True,
     capability_group="workspace",
 )
 def handle_list_workspaces(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -818,6 +819,7 @@ def handle_workspace_fork(tools: Any, ctx: ToolContext, arguments: dict[str, Any
     plan_kind="wr",
     workspace_tool=True,
     parallel_safe=True,
+    read_only=True,
     capability_group="workspace",
 )
 def handle_workspace_list_files(tools: Any, ctx: ToolContext, arguments: dict[str, Any], *, ops: Any) -> ToolOutput:
@@ -862,6 +864,7 @@ def handle_workspace_list_files(tools: Any, ctx: ToolContext, arguments: dict[st
     deep_phase=True,
     untrusted_output=True,
     parallel_safe=True,
+    read_only=True,
     capability_group="workspace",
 )
 def handle_workspace_read_file(tools: Any, ctx: ToolContext, arguments: dict[str, Any], *, ops: Any) -> ToolOutput:
@@ -936,6 +939,7 @@ def handle_workspace_read_file(tools: Any, ctx: ToolContext, arguments: dict[str
     deep_phase=True,
     untrusted_output=True,
     parallel_safe=True,
+    read_only=True,
     capability_group="workspace",
 )
 def handle_workspace_diff(tools: Any, ctx: ToolContext, arguments: dict[str, Any], *, ops: Any) -> ToolOutput:
@@ -1494,6 +1498,7 @@ def handle_workspace_copy_woo_template(
     plan_kind="wr",
     workspace_tool=True,
     parallel_safe=True,
+    read_only=True,
     capability_group="workspace",
 )
 def handle_workspace_status(tools: Any, ctx: ToolContext, arguments: dict[str, Any], *, ops: Any) -> ToolOutput:
@@ -1521,7 +1526,9 @@ def handle_workspace_status(tools: Any, ctx: ToolContext, arguments: dict[str, A
     in_extra_file_tools=True,
     plan_kind="wr",
     workspace_tool=True,
+    untrusted_output=True,
     parallel_safe=True,
+    read_only=True,
     capability_group="workspace",
 )
 def handle_workspace_static_checks(tools: Any, ctx: ToolContext, arguments: dict[str, Any], *, ops: Any) -> ToolOutput:
@@ -1599,6 +1606,7 @@ def handle_workspace_static_checks(tools: Any, ctx: ToolContext, arguments: dict
     plan_kind="wr",
     workspace_tool=True,
     deep_phase=True,
+    untrusted_output=True,
     capability_group="workspace",
 )
 def handle_workspace_run_checks(tools: Any, ctx: ToolContext, arguments: dict[str, Any], *, ops: Any) -> ToolOutput:
