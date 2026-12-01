@@ -480,6 +480,7 @@ class ModelRequest:
     provider_params: dict[str, Any] | None = None
     tools: list[dict[str, Any]] | None = None
     tool_choice: str | dict[str, Any] | None = None
+    untrusted_data_isolation: bool = False
 
 
 def emit_phase(request: ModelRequest, info: dict[str, Any]) -> None:

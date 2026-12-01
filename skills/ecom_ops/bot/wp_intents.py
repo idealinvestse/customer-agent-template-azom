@@ -195,13 +195,13 @@ WP_FALLTHROUGH_EXTRA: tuple[str, ...] = (
 # ---------------------------------------------------------------------------
 
 WP_OPS_INTENT_RE = re.compile(
-    r"\b(wordpress|wordpress-sajt|wp[- ]?ops|wp-cli|plugin(?:er|s)?|tema(?:n|t|r)?|"
+    r"\b(wordpress|wordpress-sajt|wp[- ]?ops|wp-cli|plugin(?:er|s)?|till[äa]gg(?:et|en|ens|s)?|tema(?:n|t|r)?|"
     r"theme(?:s)?|backup(?:s)?|säkerhets(?:fynd|skanning|koll)|uppdateringsplan|"
     r"wordpressdrift|wordpress-drift|sajt(?:en|er|erna)?|webbplats(?:en|er)?|"
     r"functions\.php|style\.css|temafil(?:er)?|pluginfil(?:er)?|arbetsyta(?:n)?|hook(?:s|ar)?|"
     r"mu-plugin(?:s)?|mu_plugin(?:s)?|drop-in(?:s)?|object-cache\.php|advanced-cache\.php|"
     r"autouppdater\w*|auto-?update\w*|pluginuppdatering\w*|karant[äa]n\w*|quarantine|"
-    r"wsod|laddningsordning)\b",
+    r"wsod|laddningsordning|plu-[a-f0-9]{4,12}|wp_plugin_\w+|wp_bridge_\w+)\b",
     re.I,
 )
 

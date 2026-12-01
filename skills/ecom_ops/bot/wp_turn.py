@@ -15,7 +15,7 @@ from __future__ import annotations
 import inspect
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -56,7 +56,6 @@ from ecom_ops.shop_intel import SHOP_INTEL_INTENT_RE, build_tailored_context
 from ecom_ops.telemetry import Telemetry
 from ecom_ops.wp_ops.agent_tools import (
     ALL_FILE_TOOLS,
-    WP_DRIFT_TOOL_GUIDE,
     WP_TOOL_NAMES,
     context_for_storage,
     context_matches,
@@ -66,6 +65,7 @@ from ecom_ops.wp_ops.agent_tools import (
 from ecom_ops.wp_ops.page_review_intent import is_page_review
 from ecom_ops.wp_ops.registry import resolve_site_id_from_text
 from ecom_ops.wp_ops.tools import registry as _wp_registry
+from ecom_ops.wp_ops.tools.guides import render_wp_drift_tool_guide
 from ecom_ops.wp_ops.tools.registry import (
     TOOL_CAPABILITIES,
     TOOL_REGISTRY,
@@ -167,14 +167,34 @@ def web_search_available() -> bool:
     return bool(_research_config.web_search_enabled() or _research_config.is_mock_mode())
 
 
+_XML_READ_FALLBACK_SNIPPET = (
+    "Om ett läsresultat saknas, svara bara med exakt ett "
+    '<tool_call>{"name":"lookup_order","arguments":{"order_id":"1001"}}</tool_call> '
+    "(bara när riktigt ordernummer finns, aldrig platshållare som '...'). "
+)
+_NATIVE_READ_FALLBACK_SNIPPET = (
+    "Om ett läsresultat saknas, anropa ett av de tillåtna läsverktygen direkt "
+    "(bara när riktigt ordernummer finns, aldrig platshållare som '...'). "
+)
+
+
+def _policy_for_route(policy: str, *, native_tools_active: bool) -> str:
+    if not native_tools_active:
+        return policy
+    return policy.replace(_XML_READ_FALLBACK_SNIPPET, _NATIVE_READ_FALLBACK_SNIPPET, 1)
+
+
 def build_system_prompt(
     *,
     mode: str = "chat_core",
     include_web_research: bool = False,
     read_only_only: bool = False,
     focus_capabilities: tuple[str, ...] | list[str] | None = None,
+    native_tools_active: bool = False,
+    native_tools: bool = False,
 ) -> tuple[str, str]:
     """Compose the editable prompt with fixed runtime policy and optional WP tool guide."""
+    use_native = bool(native_tools_active or native_tools)
     if mode == "chat_wp_file":
         try:
             configured_prompt, version = get_prompt("wp_coder")
@@ -185,6 +205,8 @@ def build_system_prompt(
             extra_guide_kwargs["read_only_only"] = True
         if focus_capabilities and accepts_kwarg(render_wp_tool_guide, "focus_capabilities"):
             extra_guide_kwargs["focus_capabilities"] = tuple(focus_capabilities)
+        if use_native and accepts_kwarg(render_wp_tool_guide, "native_tools_active"):
+            extra_guide_kwargs["native_tools_active"] = True
         try:
             from ecom_ops.integrations.wp_live_preview import live_preview_enabled
             from ecom_ops.shop_intel.config import shop_intel_live_enabled
@@ -203,13 +225,17 @@ def build_system_prompt(
                 web_available=web_search_available(),
                 **extra_guide_kwargs,
             )
-        sections = [configured_prompt.strip(), CHAT_RUNTIME_POLICY, guide]
+        policy = _policy_for_route(CHAT_RUNTIME_POLICY, native_tools_active=use_native)
+        sections = [configured_prompt.strip(), policy, guide]
     elif mode == "chat_wp_drift":
         configured_prompt, version = get_prompt("chat")
-        sections = [configured_prompt.strip(), CHAT_RUNTIME_POLICY, WP_DRIFT_TOOL_GUIDE]
+        policy = _policy_for_route(CHAT_RUNTIME_POLICY, native_tools_active=use_native)
+        drift_guide = render_wp_drift_tool_guide(native_tools_active=use_native)
+        sections = [configured_prompt.strip(), policy, drift_guide]
     else:
         configured_prompt, version = get_prompt("chat")
-        sections = [configured_prompt.strip(), CHAT_CORE_POLICY]
+        policy = _policy_for_route(CHAT_CORE_POLICY, native_tools_active=use_native)
+        sections = [configured_prompt.strip(), policy]
     if include_web_research and web_search_available():
         from ecom_ops.research.tools import WEB_RESEARCH_TOOL_GUIDE
 
@@ -454,21 +480,92 @@ def resolve_focus_capabilities(
     return tuple(caps)
 
 
+_CORE_WP_NATIVE_TOOLS: frozenset[str] = frozenset({"wp_list_sites", "wp_playbook"})
+_CAPABILITY_ALIASES: dict[str, tuple[str, ...]] = {
+    "drift": ("drift_analysis",),
+    "plugins": ("drift_analysis",),
+    "plugin_ops": ("drift_analysis",),
+    "mu_plugin": ("drift_analysis",),
+    "preview": ("preview_catalog",),
+    "catalog": ("preview_catalog",),
+    "page_builder": ("preview_catalog", "workspace"),
+    "ui": ("preview_catalog",),
+    "code": ("workspace",),
+    "marketing": ("seo",),
+}
+_ROUTE_SUPPORTS_TOOLS_DEFAULTS: dict[str, bool] = {
+    "chatgpt_oauth": True,
+    "openrouter": True,
+    "openrouter_api_key": True,
+    "xai_api_key": True,
+    "xai_grok_build": False,
+}
+
+
+def native_tools_active_for_route(
+    route_id: str | None = None,
+    *,
+    router: Any | None = None,
+    supports_tools: bool | None = None,
+) -> bool:
+    """Return True when ``AZOM_NATIVE_TOOLS=1`` and the active route supports native tools."""
+    if not native_tools_enabled():
+        return False
+    if supports_tools is not None:
+        return bool(supports_tools)
+    eff_route = (route_id or "").strip().lower()
+    if not eff_route and router is not None:
+        pref_fn = getattr(router, "preferred_route_id", None)
+        if callable(pref_fn):
+            try:
+                eff_route = str(pref_fn() or "").strip().lower()
+            except Exception:
+                eff_route = ""
+    if not eff_route:
+        return False
+    if eff_route == "openrouter_api_key":
+        eff_route = "openrouter"
+    if router is not None:
+        route_fn = getattr(router, "_route", None)
+        if callable(route_fn):
+            try:
+                route_obj = route_fn(eff_route)
+                caps = getattr(route_obj, "capabilities", None)
+                if caps is not None and hasattr(caps, "supports_tools"):
+                    return bool(caps.supports_tools)
+            except Exception:
+                pass
+    return bool(_ROUTE_SUPPORTS_TOOLS_DEFAULTS.get(eff_route, False))
+
+
 def resolve_native_tools(
     state: WpTurnState,
     *,
     read_only_only: bool = False,
+    focus_capabilities: Sequence[str] | None = None,
 ) -> list[dict[str, Any]] | None:
     """Resolve OpenAI-format native tool schemas when ``AZOM_NATIVE_TOOLS=1``."""
     if not native_tools_enabled():
         return None
     if state.prompt_mode not in {"chat_wp_file", "chat_wp_drift"}:
         return None
-    target_names = (
+    base_names = (
         frozenset(WP_TOOL_NAMES)
         if state.prompt_mode == "chat_wp_drift"
         else (frozenset(ALL_FILE_TOOLS) | frozenset(WP_TOOL_NAMES))
     )
+    target_names = base_names
+    if focus_capabilities:
+        clean_caps = [str(item).strip().lower() for item in focus_capabilities if str(item).strip()]
+        if clean_caps:
+            focused: set[str] = set(_CORE_WP_NATIVE_TOOLS)
+            for cap in clean_caps:
+                if cap in TOOL_CAPABILITIES:
+                    focused.update(TOOL_CAPABILITIES[cap])
+                elif cap in _CAPABILITY_ALIASES:
+                    for mapped in _CAPABILITY_ALIASES[cap]:
+                        focused.update(TOOL_CAPABILITIES.get(mapped, ()))
+            target_names = base_names & focused
     export_fn = getattr(_wp_registry, "export_openai_tools", None)
     if callable(export_fn):
         kwargs: dict[str, Any] = {}
@@ -1874,6 +1971,7 @@ __all__ = [
     "initial_wp_max_tokens",
     "maybe_run_page_review",
     "merge_native_tool_calls",
+    "native_tools_active_for_route",
     "prepare_wp_turn",
     "report_wp_tool_status",
     "resolve_fast_read_native_tools",

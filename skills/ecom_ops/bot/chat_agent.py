@@ -80,7 +80,7 @@ from ecom_ops.model_router import get_model_router
 from ecom_ops.model_router.base import native_tools_enabled
 from ecom_ops.model_router.errors import ModelRouteError, ModelUnavailableError
 from ecom_ops.order_context import format_order_context_block
-from ecom_ops.rbac import resolve_actor
+from ecom_ops.rbac import AccessDenied, Permission, require_permission, resolve_actor
 from ecom_ops.research import config as _research_config
 from ecom_ops.research import tools as _research_tools
 from ecom_ops.research.firewall import QueryTaintContext
@@ -272,6 +272,68 @@ _DIRECT_SITE = frozenset(
     }
 )
 _SITE_PENDING = frozenset({"post_update", "site_update", "plugin_status"})
+_COMPOUND_OR_ANALYTICAL_RE = re.compile(
+    r"(?:"
+    r"\boch\s+(?:föreslå|analysera|jämför(?:a)?|förbättra|optimera|skapa|ändra|"
+    r"granska|bedöm(?:a)?|skriv(?:a)?|sammanfatta|ta\s+fram|beräkna|kolla)\b"
+    r"|\b(?:jämför(?:a)?|förbättra|analysera|optimera|föreslå|rekommendera|"
+    r"utvärdera|granska|skapa|ändra|seo)\b"
+    r")",
+    re.I,
+)
+_GENERAL_SHOP_INTEL_HINT_RE = re.compile(
+    r"\b(?:"
+    r"butik\w*|webb?shop\w*|e-?handel\w*|store|azom\.(?:se|no|dk|fi)|"
+    r"policy\w*|villkor\w*|k[öo]pvillkor\w*|returregl\w*|integritet\w*|gdpr|cookies?|"
+    r"frakt\w*|leverans\w*|postnord|dhl|schenker|leveranstid\w*|"
+    r"retur\w*|[åa]ngerr[äa]tt\w*|reklamation\w*|byte|byta\s+vara|"
+    r"garanti\w*|"
+    r"produkt\w*|sortiment\w*|katalog\w*|pris(?:er|et|erna)?|lager\w*|sku|"
+    r"carplay|android\s+auto|bilstereo\w*|artikel\w*|"
+    r"betal\w*|kassa\w*|checkout|klarna|swish|vipps|mobilepay|stripe|faktura\w*|"
+    r"sajt\w*|webbplats\w*|hemsid\w*|sid(?:a|an|or|orna)|tema\w*|plugin\w*|till[äa]gg\w*|inl[äa]gg\w*|"
+    r"order\w*|best[äa]llning\w*|kund\w*|[äa]rende\w*|support\w*|case"
+    r")\b",
+    re.I,
+)
+
+
+def _is_compound_or_analytical_query(text: str) -> bool:
+    """True when the query asks for comparison, analysis, suggestions, or multi-step work."""
+    return bool(_COMPOUND_OR_ANALYTICAL_RE.search(text or ""))
+
+
+def _should_inject_general_shop_intel(
+    user_message: str,
+    *,
+    pref: ToolPrefetch,
+    clarification_context: str = "",
+) -> bool:
+    """Inject Shop Intel context in chat_general only for store/policy/catalog/SEO/order turns."""
+    probe = "\n".join(part for part in (user_message, clarification_context) if part)
+    if (
+        SHOP_INTEL_INTENT_RE.search(probe)
+        or SEO_INTENT_RE.search(probe)
+        or SEO_META_EDIT_RE.search(probe)
+        or WP_OPS_INTENT_RE.search(probe)
+        or WP_CODE_INTENT_RE.search(probe)
+        or _GENERAL_SHOP_INTEL_HINT_RE.search(probe)
+    ):
+        return True
+    store_tools = {
+        "lookup_order",
+        "list_recent_orders",
+        "show_case",
+        "list_cases",
+        "list_products",
+        "show_product",
+        "list_pages",
+        "show_page",
+        "list_posts",
+        "show_post",
+        "show_site",
+    }
+    return any(name in store_tools for name, _body in pref.results)
 _MARKET_MENTION_RE = re.compile(
     r"\b(?:azom\.(?P<tld>no|se|dk|fi)|"
     r"(?P<name>norge|norway|sverige|sweden|danmark|denmark|finland))\b",
@@ -925,6 +987,19 @@ _READ_LOOP_TOOLS = frozenset(
         "list_plugins",
     }
 )
+_READ_LOOP_TOOL_PERMISSIONS: dict[str, Permission] = {
+    "lookup_order": Permission.READ,
+    "list_recent_orders": Permission.READ,
+    "list_products": Permission.READ,
+    "show_product": Permission.READ,
+    "list_pages": Permission.READ,
+    "show_page": Permission.READ,
+    "list_posts": Permission.READ,
+    "show_post": Permission.READ,
+    "show_site": Permission.WP_OPS_READ,
+    "list_themes": Permission.WP_OPS_READ,
+    "list_plugins": Permission.WP_OPS_READ,
+}
 _READ_LOOP_MAX_CALLS = 5
 _READ_LOOP_SECONDS = 90.0
 _NON_WP_TOOL_MAX_CALLS = 3
@@ -933,7 +1008,6 @@ _NON_WP_TOOL_MAX_SECONDS = 25.0
 _TOOL_ROUND_IDLE = 20
 _TOOL_ROUND_HARD = 45
 _BATCH_ORDER_CAP = 8
-_FAST_TOOL_MODEL = "grok-4.3"
 _FAST_TOOL_EFFORT = "low"
 _SUMMARY_MISSING = (
     "\n\nSammanfattningen kunde inte skrivas. Hämtade resultat visas ovan."
@@ -1592,6 +1666,13 @@ def _fulfill_model_tool_call(
         )
         safe_res = _sanitize_research_result_dict(res)
         return json.dumps(safe_res, ensure_ascii=False), None
+    req_perm = _READ_LOOP_TOOL_PERMISSIONS.get(name)
+    if req_perm is not None:
+        try:
+            actor_obj = resolve_actor(actor or "agent")
+            require_permission(actor_obj, req_perm)
+        except AccessDenied as exc:
+            return f"Saknar behörighet: {exc}", None
     store = str(args.get("store") or args.get("domain") or "")
     resolved = market_from_text(store) or domain
     if name == "lookup_order":
@@ -1725,12 +1806,12 @@ def tool_ops_snapshot() -> str:
         return f"Ops snapshot failed: {exc}"
 
 
-def tool_marketing_snapshot() -> str:
+def tool_marketing_snapshot(actor: str = "agent") -> str:
     """Read-only Ads+GA4 snapshot for chat (never mutates)."""
     try:
         from ecom_ops.actions.marketing import MarketingService
 
-        result = MarketingService(use_mock=None).snapshot(actor="agent")
+        result = MarketingService(use_mock=None).snapshot(actor=actor or "agent")
         if not result.ok:
             return f"Marketing: {result.message}"
         data = result.data or {}
@@ -1889,6 +1970,7 @@ def gather_tool_results(
     mentioned = market_from_text(text)
     woo_domain = mentioned or sticky_market
     pref.sticky_market = woo_domain
+    compound_or_analytical = _is_compound_or_analytical_query(text)
 
     if has_vision_wp_intent:
         return pref
@@ -1974,7 +2056,31 @@ def gather_tool_results(
                     detail=woo_domain,
                 )
         if site_turn.consumed:
-            return _apply_catalog(pref, site_turn, woo_domain)
+            if compound_or_analytical and site_turn.pending is None:
+                refusal_hit = any(
+                    any(
+                        tok in (body or "").lower()
+                        for tok in (
+                            "raderas inte",
+                            "skapas inte",
+                            "ändras inte",
+                            "temabyte",
+                            "installation, uppdatering",
+                            "självskyddat",
+                        )
+                    )
+                    for _n, body in site_turn.results
+                )
+                if refusal_hit:
+                    return _apply_catalog(pref, site_turn, woo_domain)
+                miss_only = bool(site_turn.results) and all(
+                    (body or "").startswith(("Hittade inget", "Ingen "))
+                    for _n, body in site_turn.results
+                )
+                if not miss_only:
+                    _apply_catalog(pref, site_turn, woo_domain)
+            else:
+                return _apply_catalog(pref, site_turn, woo_domain)
 
     # --- Write rails: propose only (never execute here) ---
     order_intent = parse_order_status_intent(text, fallback_order_id=sticky_order_id)
@@ -2144,7 +2250,15 @@ def gather_tool_results(
                     detail=woo_domain,
                 )
         if read_turn.consumed:
-            return _apply_catalog(pref, read_turn, woo_domain)
+            if compound_or_analytical and read_turn.pending is None:
+                miss_only = bool(read_turn.results) and all(
+                    (body or "").startswith(("Ingen sida matchar", "Hittade ingen"))
+                    for _n, body in read_turn.results
+                )
+                if not miss_only:
+                    _apply_catalog(pref, read_turn, woo_domain)
+            else:
+                return _apply_catalog(pref, read_turn, woo_domain)
 
     # Explicit order id in message
     oid = _extract_order_id(text)
@@ -2231,7 +2345,7 @@ def gather_tool_results(
                 _report_tool(
                     on_progress,
                     "Google Ads/GA4-uppslag",
-                    tool_marketing_snapshot,
+                    lambda: tool_marketing_snapshot(actor=actor or "agent"),
                     tool="marketing_snapshot",
                 ),
             )
@@ -2239,7 +2353,13 @@ def gather_tool_results(
 
     if not is_research_or_web and CAPABILITIES_RE.search(text) and len(pref.results) < 3:
         pref.results.append(("capabilities", tool_capabilities()))
-    elif not is_research_or_web and not is_shop_intel_intent and OPS_INTENT_RE.search(text) and len(pref.results) < 3:
+    elif (
+        not is_research_or_web
+        and not is_shop_intel_intent
+        and not any(n in _DIRECT_CATALOG or n in _DIRECT_SITE for n, _ in pref.results)
+        and OPS_INTENT_RE.search(text)
+        and len(pref.results) < 3
+    ):
         pref.results.append(
             (
                 "ops_snapshot",
@@ -2400,6 +2520,7 @@ def _run_fast_read_loop(
     started_at: float,
     on_stream_clear: Callable[[], None] | None = None,
     on_checkpoint: Callable[[], list[str]] | None = None,
+    actor: str = "agent",
 ) -> tuple[str, float, int | None]:
     """Ask the fast model for one or more parallel reads, then run them."""
     calls = 0
@@ -2596,6 +2717,7 @@ def _run_fast_read_loop(
                     )
                     step_meta.append((sid, tname, tlabel, step_idx, event_detail, time.monotonic()))
 
+                fulfill_extra = {"actor": actor} if _accepts_kwarg(_fulfill_model_tool_call, "actor") else {}
                 with ThreadPoolExecutor(max_workers=4) as pool:
                     futures = [
                         pool.submit(
@@ -2606,6 +2728,7 @@ def _run_fast_read_loop(
                             ),
                             domain=domain,
                             offset=cursor,
+                            **fulfill_extra,
                         )
                         for raw_n, raw_a in batch_calls
                     ]
@@ -2700,7 +2823,10 @@ def _run_fast_read_loop(
         name = str(raw_name or "").strip()
         if name not in _READ_LOOP_TOOLS:
             if name not in RESEARCH_TOOL_NAMES:
-                fulfilled = _fulfill_model_tool_call(content, domain=domain, offset=cursor)
+                fulfill_extra = {"actor": actor} if _accepts_kwarg(_fulfill_model_tool_call, "actor") else {}
+                fulfilled = _fulfill_model_tool_call(
+                    content, domain=domain, offset=cursor, **fulfill_extra
+                )
                 if fulfilled and fulfilled[0] and not fulfilled[0].lstrip().startswith("{"):
                     return fulfilled[0], cost, shown
             if tool_bits:
@@ -2763,7 +2889,8 @@ def _run_fast_read_loop(
             ),
         )
         tool_t0 = time.monotonic()
-        fulfilled = _fulfill_model_tool_call(content, domain=domain, offset=cursor)
+        fulfill_extra = {"actor": actor} if _accepts_kwarg(_fulfill_model_tool_call, "actor") else {}
+        fulfilled = _fulfill_model_tool_call(content, domain=domain, offset=cursor, **fulfill_extra)
         tool_elapsed_ms = int(round((time.monotonic() - tool_t0) * 1000))
         if not fulfilled:
             emit_progress(
@@ -2973,6 +3100,7 @@ def _run_non_wp_read_loop(
     max_web_calls: int = _NON_WP_TOOL_MAX_CALLS,
     max_fetches: int = _NON_WP_TOOL_MAX_FETCHES,
     max_seconds: float = _NON_WP_TOOL_MAX_SECONDS,
+    native_tools_active: bool = False,
 ) -> tuple[str, float, int | None, str | None]:
     """Bounded read-and-synthesize loop for research and non-WP read tools."""
     started_at = time.monotonic()
@@ -2989,6 +3117,8 @@ def _run_non_wp_read_loop(
     started_research_id: str | None = None
     allowed_tools = frozenset(RESEARCH_TOOL_NAMES) | _READ_LOOP_TOOLS
     parallel_safe_tools = allowed_tools - {"web_research_start"}
+    no_more_tools_hint = "utan fler verktygsanrop." if native_tools_active else "utan fler <tool_call>."
+    no_tools_hint = "utan verktygsanrop." if native_tools_active else "utan <tool_call>."
 
     def _safe_clear() -> None:
         if clear_stream:
@@ -3097,7 +3227,7 @@ def _run_non_wp_read_loop(
             if elapsed >= max_seconds:
                 return _synthesize_final(
                     f"Tidsgränsen ({int(max_seconds)}s) är nådd. "
-                    "Sammanfatta hämtade resultat tydligt på svenska enligt SOUL.md med källor och utan fler <tool_call>."
+                    f"Sammanfatta hämtade resultat tydligt på svenska enligt SOUL.md med källor och {no_more_tools_hint}"
                 )
 
             batch_calls: list[tuple[str, dict[str, Any]]] = []
@@ -3122,7 +3252,7 @@ def _run_non_wp_read_loop(
             if not batch_calls:
                 return _synthesize_final(
                     "Verktygsgränsen är nådd. "
-                    "Sammanfatta hämtade resultat tydligt på svenska enligt SOUL.md med källor och utan fler <tool_call>."
+                    f"Sammanfatta hämtade resultat tydligt på svenska enligt SOUL.md med källor och {no_more_tools_hint}"
                 )
 
             batch_seq += 1
@@ -3241,7 +3371,7 @@ def _run_non_wp_read_loop(
 
             if len(batch_calls) < len(parsed_calls) or (time.monotonic() - started_at) >= max_seconds:
                 return _synthesize_final(
-                    "Sammanfatta hämtade resultat tydligt på svenska enligt SOUL.md med källor och utan fler <tool_call>."
+                    f"Sammanfatta hämtade resultat tydligt på svenska enligt SOUL.md med källor och {no_more_tools_hint}"
                 )
 
             try:
@@ -3276,7 +3406,7 @@ def _run_non_wp_read_loop(
                 ), total_cost, shown, started_research_id
             return _synthesize_final(
                 "Endast läs- och research-verktyg är tillåtna i denna vända. "
-                "Sammanfatta hämtade resultat på svenska enligt SOUL.md utan fler <tool_call>."
+                f"Sammanfatta hämtade resultat på svenska enligt SOUL.md {no_more_tools_hint}"
             )
 
         _safe_clear()
@@ -3300,7 +3430,7 @@ def _run_non_wp_read_loop(
             if not req_rid or req_rid == started_research_id.lower():
                 return _synthesize_final(
                     f"Asynkron research {started_research_id} är redan köad i bakgrunden. "
-                    "Polla inte status i samma vända — presentera research-ID och nästa steg för användaren utan <tool_call>."
+                    f"Polla inte status i samma vända — presentera research-ID och nästa steg för användaren {no_tools_hint}"
                 )
 
         is_fetch = tool_name == "web_fetch_extract"
@@ -3337,7 +3467,7 @@ def _run_non_wp_read_loop(
             )
             return _synthesize_final(
                 f"Verktygsgränsen är nådd ({limit_msg}). "
-                "Sammanfatta hämtade resultat tydligt på svenska enligt SOUL.md med källor och utan fler <tool_call>."
+                f"Sammanfatta hämtade resultat tydligt på svenska enligt SOUL.md med källor och {no_more_tools_hint}"
             )
 
         if is_fetch:
@@ -3444,7 +3574,7 @@ def _run_non_wp_read_loop(
         if (time.monotonic() - started_at) >= max_seconds:
             return _synthesize_final(
                 f"Tidsgränsen ({int(max_seconds)}s) är nådd. "
-                "Sammanfatta hämtade resultat på svenska enligt SOUL.md med källor och utan fler <tool_call>."
+                f"Sammanfatta hämtade resultat på svenska enligt SOUL.md med källor och {no_more_tools_hint}"
             )
 
         try:
@@ -3452,6 +3582,65 @@ def _run_non_wp_read_loop(
             total_cost += added
         except Exception:
             return _format_non_wp_tool_fallback(tool_outputs), total_cost, shown, started_research_id
+
+
+def _native_tools_active_for_route(router: Any, route_id: str | None) -> bool:
+    """Return True when AZOM_NATIVE_TOOLS=1 and the active route supports native tools."""
+    helper = getattr(wp_turn, "native_tools_active_for_route", None)
+    if callable(helper):
+        try:
+            return bool(helper(router=router, route_id=route_id))
+        except TypeError:
+            try:
+                return bool(helper(route_id))
+            except Exception:
+                pass
+    if not native_tools_enabled():
+        return False
+    eff_route = (route_id or "").strip()
+    if not eff_route and hasattr(router, "preferred_route_id"):
+        try:
+            eff_route = str(router.preferred_route_id() or "").strip()
+        except Exception:
+            eff_route = ""
+    if not eff_route:
+        return False
+    if hasattr(router, "_route") and hasattr(router, "_route_capabilities"):
+        try:
+            route_obj = router._route(eff_route)
+            caps = router._route_capabilities(route_obj)
+            return bool(getattr(caps, "supports_tools", False))
+        except Exception:
+            pass
+    return eff_route in {"chatgpt_oauth", "openrouter", "openrouter_api_key", "xai_api_key"}
+
+
+def _strip_redundant_xml_tool_instructions(system_prompt: str) -> str:
+    """Replace redundant XML <tool_call>/<tool_calls> syntax instructions when native tools are active."""
+    text = system_prompt
+    text = text.replace(
+        "Om ett läsresultat saknas, svara bara med exakt ett "
+        '<tool_call>{"name":"lookup_order","arguments":{"order_id":"1001"}}</tool_call> '
+        "(bara när riktigt ordernummer finns, aldrig platshållare som '...'). ",
+        "Om ett läsresultat saknas, anropa lookup_order via verktyg "
+        "(bara när riktigt ordernummer finns, aldrig platshållare). ",
+    )
+    text = text.replace(
+        'WordPress-drift besvaras med ett verktyg (<tool_call>{"name":"...","arguments":{...}}</tool_call>) '
+        "eller 2–4 parallella läsverktyg (<tool_calls>[...]</tool_calls>). Invänta alltid resultatet. "
+        "När frågan kräver sajt-, fil-, arbetsyt- eller koddata: svara direkt med <tool_call>...</tool_call> "
+        "utan att först skriva att du kan kontrollera eller läsa det.",
+        "WordPress-drift besvaras med ett verktygsanrop eller 2–4 parallella läsverktyg. "
+        "Invänta alltid resultatet. När frågan kräver sajt-, fil-, arbetsyt- eller koddata: "
+        "anropa verktyget direkt utan att först skriva att du kan kontrollera eller läsa det.",
+    )
+    text = text.replace(
+        'WordPress-drift & filarbete: svara med <tool_call>{"name":"...","arguments":{...}}</tool_call>, '
+        "eller batcha 2–4 oberoende läsningar parallellt med <tool_calls>[...]</tool_calls>; invänta svar, utan förtext.",
+        "WordPress-drift & filarbete: anropa ett verktyg eller batcha 2–4 oberoende läsningar parallellt; "
+        "invänta svar, utan förtext.",
+    )
+    return text
 
 
 def run_chat(
@@ -3733,6 +3922,7 @@ def run_chat(
             **extra,
         }
 
+    compound_or_analytical = _is_compound_or_analytical_query(user_message)
     direct_names = [name for name, _ in tool_bits]
     catalog_pending = (
         pref.pending_action is not None
@@ -3743,6 +3933,7 @@ def run_chat(
         not pref.pending_action
         and direct_names
         and "lookup_order" not in direct_names
+        and not compound_or_analytical
         and (
             "list_recent_orders" in direct_names
             or direct_names == ["capabilities"]
@@ -3880,7 +4071,11 @@ def run_chat(
         ctx_line = "Session context: " + ", ".join(context_bits)
         tool_block = f"{tool_block}\n{ctx_line}".strip() if tool_block else ctx_line
     tool_block = append_wp_context_blocks(tool_block, wp_state)
-    if not wp_state.site_id:
+    if not wp_state.site_id and _should_inject_general_shop_intel(
+        user_message,
+        pref=pref,
+        clarification_context=clarification_context_clean,
+    ):
         default_intel_site = _resolve_default_shop_intel_site(
             market=pref.sticky_market or sticky_market
         )
@@ -3975,9 +4170,17 @@ def run_chat(
 
     prompt_mode = wp_state.prompt_mode
     default_profile_id = wp_state.default_profile_id
+    focus_caps = wp_turn.resolve_focus_capabilities(
+        wp_state,
+        user_message=user_message,
+        read_only_only=pre_clarify_pending,
+    )
+    native_tool_kwargs: dict[str, Any] = {"read_only_only": pre_clarify_pending}
+    if focus_caps and _accepts_kwarg(wp_turn.resolve_native_tools, "focus_capabilities"):
+        native_tool_kwargs["focus_capabilities"] = focus_caps
     wp_native_tools = wp_turn.resolve_native_tools(
         wp_state,
-        read_only_only=pre_clarify_pending,
+        **native_tool_kwargs,
     )
     fast_native_tools = wp_turn.resolve_fast_read_native_tools()
     non_wp_native_tools = wp_turn.resolve_non_wp_read_native_tools(include_fast_reads=True)
@@ -4056,19 +4259,24 @@ def run_chat(
                 content = wp_turn.merge_native_tool_calls(content, cur_res)
         return content, cost
 
-    focus_caps = wp_turn.resolve_focus_capabilities(
-        wp_state,
-        user_message=user_message,
-        read_only_only=pre_clarify_pending,
-    )
+    native_tools_active = _native_tools_active_for_route(router, route_id)
     prompt_kwargs: dict[str, Any] = {"mode": prompt_mode}
     if pre_clarify_pending and _accepts_kwarg(_build_system_prompt, "read_only_only"):
         prompt_kwargs["read_only_only"] = True
     if focus_caps and _accepts_kwarg(_build_system_prompt, "focus_capabilities"):
         prompt_kwargs["focus_capabilities"] = focus_caps
+    if native_tools_active and _accepts_kwarg(_build_system_prompt, "native_tools"):
+        prompt_kwargs["native_tools"] = True
     system_prompt, prompt_version = _build_system_prompt(**prompt_kwargs)
-    if web_search_available() and prompt_mode in {"chat_core", "chat_wp_drift", "chat_wp_file"}:
+    if web_search_available() and prompt_mode in {"chat_core", "chat_wp_drift"}:
         system_prompt = f"{system_prompt}\n\n{WEB_RESEARCH_TOOL_GUIDE}"
+    has_active_tools = bool(
+        wp_native_tools
+        if prompt_mode in {"chat_wp_file", "chat_wp_drift"}
+        else (fast_native_tools or non_wp_native_tools)
+    )
+    if native_tools_active and has_active_tools:
+        system_prompt = _strip_redundant_xml_tool_instructions(system_prompt)
     if prompt_mode == "chat_wp_file":
         clipped_hist = _clip_history_for_profile(hist, max_turns=10, max_chars=6000, max_assistant_chars=1500)
     else:
@@ -4093,7 +4301,6 @@ def run_chat(
         return router.preferred_route_id() in {"xai_grok_build", "xai_api_key"}
 
     def _complete_fast(prompt_messages: list[dict[str, str]]) -> tuple[str, float]:
-        fast_model = _FAST_TOOL_MODEL if _xai_round() else model
         stream = _SafeTextStream(on_text_delta, on_text_reset, clear_stream)
         extra_fast_tools = (
             {"tools": fast_native_tools}
@@ -4103,7 +4310,7 @@ def run_chat(
         prev_res = get_last_result()
         content, added = chat_completion(
             prompt_messages,
-            model=fast_model,
+            model=None,
             route_id=route_id,
             max_tokens=min(_max_tokens(session), 500),
             temperature=0.2,
@@ -4138,8 +4345,6 @@ def run_chat(
             has_vision_wp_intent=wp_state.has_vision_wp_intent or bool(valid_images),
         )
     )
-    if use_read_loop and _xai_round():
-        model = _FAST_TOOL_MODEL
     wp_loop = type("_Wp", (), {"handled": False, "calls": 0})()
     if use_read_loop:
         try:
@@ -4160,6 +4365,7 @@ def run_chat(
                 if on_checkpoint
                 else None,
                 started_at=phase_started,
+                actor=actor,
             )
             if shown is not None:
                 pref.order_list_shown = shown
@@ -4388,6 +4594,7 @@ def run_chat(
                     on_checkpoint=_checkpoint if on_checkpoint else None,
                     taint=taint_ctx,
                     on_enqueue=_on_research_enqueue,
+                    native_tools_active=native_tools_active,
                 )
             except Exception as exc:
                 tel.record(
@@ -4458,9 +4665,11 @@ def run_chat(
         )
 
     last_res = get_last_result()
-    served_model = (last_res.model if last_res else None) or model or ""
+    fallback_model = "" if use_read_loop else (model or "")
+    fallback_profile = "chat_fast_tools" if use_read_loop else default_profile_id
+    served_model = (last_res.model if last_res else None) or fallback_model
     served_route = last_res.route_id if last_res else (route_id or "")
-    served_profile = (last_res.profile_id if last_res else None) or default_profile_id
+    served_profile = (last_res.profile_id if last_res else None) or fallback_profile
     fallback_used = bool(last_res.fallback_used) if last_res else False
 
     tel.record(
