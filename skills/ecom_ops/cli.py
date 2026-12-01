@@ -2959,46 +2959,10 @@ def _run_cli_command(
                 )
                 return _print(res)
             if icmd == "schedule-run":
-                if si_site:
-                    from datetime import UTC, datetime
-
-                    actor_obj = resolve_actor(args.actor)
-                    has_run = (
-                        actor_obj.has(Permission.RESEARCH_RUN)
-                        or actor_obj.has(Permission.WP_OPS_OPERATE)
-                        or actor_obj.has(Permission.WP_OPS_ADMIN)
-                    )
-                    if not (actor_obj.has(Permission.WP_OPS_READ) and has_run):
-                        raise AccessDenied(
-                            f"Actor {actor_obj.name!r} lacks Shop Intel run permission"
-                        )
-                    sched = svc.store.get_schedule(resolved_site)
-                    now_iso = datetime.now(UTC).isoformat()
-                    executed: list[dict[str, Any]] = []
-                    if sched and sched.get("enabled"):
-                        nxt = sched.get("next_run_at")
-                        if not nxt or str(nxt) <= now_iso:
-                            r = svc.run_learning(
-                                resolved_site,
-                                actor=args.actor,
-                                mode=str(sched.get("mode") or "full"),
-                            )
-                            executed.append(
-                                {
-                                    "site_id": resolved_site,
-                                    "ok": bool(r.get("ok")),
-                                    "result": r,
-                                }
-                            )
-                    return _print(
-                        {
-                            "ok": True,
-                            "site_id": resolved_site,
-                            "executed_count": len(executed),
-                            "executed": executed,
-                        }
-                    )
-                res = svc.run_due_schedules(actor=args.actor)
+                res = svc.run_due_schedules(
+                    site_id=resolved_site if si_site else None,
+                    actor=args.actor,
+                )
                 return _print(res)
             if icmd == "schedule-set":
                 res = svc.configure_schedule(

@@ -4,42 +4,37 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
 from ecom_ops.profile import load_profile
-
-SEO_AUDIT_ID_RE = re.compile(r"^seoa-[0-9a-f]{12}$")
-SEO_FIX_ID_RE = re.compile(r"^seom-[0-9a-f]{12}$")
-SEO_BATCH_ID_RE = re.compile(r"^seob-[0-9a-f]{12}$")
-SEO_STRATEGY_ID_RE = re.compile(r"^seos-[0-9a-f]{12}$")
-SEO_CAMPAIGN_ID_RE = re.compile(r"^seoc-[0-9a-f]{12}$")
-SEO_LINK_PKG_ID_RE = re.compile(r"^seol-[0-9a-f]{12}$")
-
-VALID_AUDIT_SCOPES: frozenset[str] = frozenset(
-    {
-        "site",
-        "technical",
-        "page",
-        "product",
-        "media",
-        "links",
-        "cannibalization",
-        "gsc",
-        "parity",
-        "deep_crawl",
-    }
+from ecom_ops.seo.constants import (
+    ALLOWED_LINK_TRANSITIONS,
+    ANCHOR_BUCKETS,
+    LINK_PACKAGE_STATUSES,
+    OSCAR_ONLY_LINK_STATUSES,
+    SEO_AUDIT_ID_RE,
+    SEO_BATCH_ID_RE,
+    SEO_CAMPAIGN_ID_RE,
+    SEO_FIX_ID_RE,
+    SEO_GOAL_RE,
+    SEO_LINK_PKG_ID_RE,
+    SEO_SEVERITY_ORDER,
+    SEO_STRATEGY_ID_RE,
+    VALID_ANCHOR_BUCKETS,
+    VALID_AUDIT_SCOPES,
+    VALID_BATCH_SCOPES,
+    VALID_CAMPAIGN_TYPES,
+    VALID_EXPORT_FORMATS,
+    VALID_FIX_TYPES,
+    VALID_LINK_PACKAGE_MODES,
+    VALID_MARKETS,
+    VALID_META_TARGET_TYPES,
+    VALID_TARGET_TYPES,
+    VALID_VENDOR_GOALS,
 )
-VALID_FIX_TYPES: frozenset[str] = frozenset(
-    {"seo_meta", "media_alt", "product_seo", "page_seo", "schema_jsonld"}
-)
-VALID_TARGET_TYPES: frozenset[str] = frozenset(
-    {"product", "page", "post", "media", "category", "site"}
-)
-VALID_MARKETS: frozenset[str] = frozenset({"no", "se", "dk"})
 
 _MARKET_ALIASES: dict[str, str] = {
     "nb": "no",
@@ -114,25 +109,7 @@ def default_no_auto_purchase_notice() -> str:
         f"Endast manuellt beställningsunderlag — {brand} utför aldrig automatiska köp eller "
         "betalningar hos externa länkleverantörer."
     )
-VALID_CAMPAIGN_TYPES: tuple[str, ...] = (
-    "commercial",
-    "seasonal",
-    "product_launch",
-    "content_hub",
-    "technical_sprint",
-    "category",
-    "informational",
-    "technical",
-)
 
-LINK_PACKAGE_STATUSES: tuple[str, ...] = (
-    "draft",
-    "ready_for_review",
-    "approved_for_manual_order",
-    "ordered_external",
-    "delivered",
-    "cancelled",
-)
 
 GSC_NOT_CONNECTED_NOTE = (
     "Google Search Console (GSC) är inte kopplat ännu — analys, prioritering och "
@@ -420,17 +397,22 @@ class LinkPackageOrder:
 
 
 __all__ = [
+    "ALLOWED_LINK_TRANSITIONS",
+    "ANCHOR_BUCKETS",
     "AnchorMixReport",
     "GSC_NOT_CONNECTED_NOTE",
     "KeywordCluster",
     "LINK_PACKAGE_STATUSES",
     "LinkPackageOrder",
     "LinkTargetSpec",
+    "OSCAR_ONLY_LINK_STATUSES",
     "SEO_AUDIT_ID_RE",
     "SEO_BATCH_ID_RE",
     "SEO_CAMPAIGN_ID_RE",
     "SEO_FIX_ID_RE",
+    "SEO_GOAL_RE",
     "SEO_LINK_PKG_ID_RE",
+    "SEO_SEVERITY_ORDER",
     "SEO_STRATEGY_ID_RE",
     "SeoAuditReport",
     "SeoCampaign",
@@ -438,11 +420,17 @@ __all__ = [
     "SeoFixPlan",
     "SeoIssue",
     "SeoStrategy",
+    "VALID_ANCHOR_BUCKETS",
     "VALID_AUDIT_SCOPES",
+    "VALID_BATCH_SCOPES",
     "VALID_CAMPAIGN_TYPES",
+    "VALID_EXPORT_FORMATS",
     "VALID_FIX_TYPES",
+    "VALID_LINK_PACKAGE_MODES",
     "VALID_MARKETS",
+    "VALID_META_TARGET_TYPES",
     "VALID_TARGET_TYPES",
+    "VALID_VENDOR_GOALS",
     "canonical_sha256",
     "default_gsc_not_connected_note",
     "default_no_auto_purchase_notice",

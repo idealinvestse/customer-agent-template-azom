@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ecom_ops.wp_ops.change_ledger import BATCH_ID_RE, valid_batch_id
 from ecom_ops.wp_ops.tools.registry import count_outcome, register_tool, status_outcome
 from ecom_ops.wp_ops.tools.types import SITE_ID_RE, ToolContext, ToolOutput
 from ecom_ops.wp_ops.tools.validation import error_payload, safe_failure, short_text
@@ -220,6 +221,11 @@ def handle_list_translations(
                 "type": "string",
                 "description": "Valfri kategori att filtrera ändringsloggen på (t.ex. 'seo_meta', 'plugin_update').",
             },
+            "batch_id": {
+                "type": "string",
+                "pattern": BATCH_ID_RE.pattern,
+                "description": "Valfritt batch-ID (t.ex. 'seob-...' eller 'wp-batch-...') för att filtrera ändringsloggen till en specifik batch.",
+            },
         },
         "additionalProperties": False,
     },
@@ -248,7 +254,19 @@ def handle_change_history(
         if not isinstance(raw_cat, str):
             return ToolOutput(error_payload("InvalidToolArguments"), site_id=site_id)
         category = raw_cat.strip()[:48] or None
-    res = tools.service.list_changes(site_id, actor=ctx.actor, category=category, limit=limit)
+    raw_batch = arguments.get("batch_id")
+    batch_id: str | None = None
+    if raw_batch is not None:
+        if not isinstance(raw_batch, str):
+            return ToolOutput(error_payload("InvalidToolArguments"), site_id=site_id)
+        clean_batch = raw_batch.strip()
+        if clean_batch:
+            if not valid_batch_id(clean_batch):
+                return ToolOutput(error_payload("InvalidToolArguments"), site_id=site_id)
+            batch_id = clean_batch
+    res = tools.service.list_changes(
+        site_id, actor=ctx.actor, category=category, batch_id=batch_id, limit=limit
+    )
     if not res.ok:
         return ToolOutput(safe_failure(res), site_id=site_id)
     site_obj = tools._site_model(site_id)
@@ -261,6 +279,7 @@ def handle_change_history(
             {
                 "change_id": cid,
                 "category": short_text(row.get("category"), 32),
+                "batch_id": short_text(row.get("batch_id"), 64),
                 "transport": short_text(row.get("transport"), 24),
                 "actor": short_text(row.get("actor"), 32),
                 "target_ref": tools._scrub_bounded(site_obj, row.get("target_ref") or "", max_len=96),
@@ -271,13 +290,18 @@ def handle_change_history(
                 "dashboard_path": f"/wp/{site_id}/changes/{cid}" if cid else f"/wp/{site_id}/changes",
             }
         )
+    dash_path = (
+        f"/wp/{site_id}/changes?batch_id={batch_id}"
+        if batch_id
+        else f"/wp/{site_id}/changes"
+    )
     return ToolOutput(
         {
             "ok": True,
             "status": "ok",
             "site_id": site_id,
             "changes": rows,
-            "dashboard_path": f"/wp/{site_id}/changes",
+            "dashboard_path": dash_path,
             "live_calls": False,
         },
         site_id=site_id,

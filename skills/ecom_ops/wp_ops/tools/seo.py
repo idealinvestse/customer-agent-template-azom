@@ -14,6 +14,19 @@ from typing import Any
 
 from ecom_ops.rbac import AccessDenied, Permission, require_permission, resolve_actor
 from ecom_ops.research.models import SearchPolicyError
+from ecom_ops.seo.constants import (
+    SEO_AUDIT_ID_RE,
+    SEO_CAMPAIGN_ID_RE,
+    SEO_GOAL_RE,
+    SEO_LINK_PKG_ID_RE,
+    SEO_STRATEGY_ID_RE,
+    VALID_AUDIT_SCOPES,
+    VALID_BATCH_SCOPES,
+    VALID_FIX_TYPES,
+    VALID_LINK_PACKAGE_MODES,
+    VALID_MARKETS,
+    VALID_META_TARGET_TYPES,
+)
 from ecom_ops.seo.policy import require_seo_propose
 from ecom_ops.seo.service import TargetNotFound
 from ecom_ops.wp_ops.credentials import redact_secret_text
@@ -31,30 +44,17 @@ from ecom_ops.wp_ops.tools.validation import (
     short_text,
 )
 
-_SEO_SCOPES = frozenset(
-    {
-        "site",
-        "technical",
-        "page",
-        "product",
-        "media",
-        "links",
-        "cannibalization",
-        "gsc",
-        "parity",
-        "deep_crawl",
-    }
-)
-_SEO_FIX_TYPES = frozenset({"seo_meta", "media_alt", "product_seo", "page_seo", "schema_jsonld"})
-_SEO_TARGET_TYPES = frozenset({"product", "page", "post", "media"})
-_SEO_MARKETS = frozenset({"se", "no", "dk"})
-_SEO_BATCH_SCOPES = frozenset({"all", "media_alt", "seo_meta"})
-_SEO_LINK_MODES = frozenset({"create", "verify", "cumulative", "vendors"})
-_SEO_GOAL_RE = re.compile(r"^[a-z0-9_-]{1,48}$")
-_SEO_AUDIT_ID_RE = re.compile(r"^seoa-[a-f0-9]{12}$")
-_SEO_STRATEGY_ID_RE = re.compile(r"^seos-[a-f0-9]{12}$")
-_SEO_CAMPAIGN_ID_RE = re.compile(r"^seoc-[a-f0-9]{12}$")
-_SEO_LINK_PKG_ID_RE = re.compile(r"^seol-[a-f0-9]{12}$")
+_SEO_SCOPES = VALID_AUDIT_SCOPES
+_SEO_FIX_TYPES = VALID_FIX_TYPES
+_SEO_TARGET_TYPES = VALID_META_TARGET_TYPES
+_SEO_MARKETS = VALID_MARKETS
+_SEO_BATCH_SCOPES = VALID_BATCH_SCOPES
+_SEO_LINK_MODES = VALID_LINK_PACKAGE_MODES
+_SEO_GOAL_RE = SEO_GOAL_RE
+_SEO_AUDIT_ID_RE = SEO_AUDIT_ID_RE
+_SEO_STRATEGY_ID_RE = SEO_STRATEGY_ID_RE
+_SEO_CAMPAIGN_ID_RE = SEO_CAMPAIGN_ID_RE
+_SEO_LINK_PKG_ID_RE = SEO_LINK_PKG_ID_RE
 _TARGET_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,120}$")
 
 

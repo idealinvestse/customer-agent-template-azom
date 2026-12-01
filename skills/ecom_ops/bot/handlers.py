@@ -140,7 +140,7 @@ from ecom_ops.bot.wp_session import (
 )
 from ecom_ops.escalation import EscalationService, default_escalation
 from ecom_ops.integrations.search.errors import SearchConfigError, SearchRouteError
-from ecom_ops.llm import chat_completion, openrouter_cap_usd
+from ecom_ops.llm import chat_completion, get_last_result, openrouter_cap_usd
 from ecom_ops.model_router import get_model_router
 from ecom_ops.rbac import AccessDenied, Actor, Permission, require_permission, resolve_actor
 from ecom_ops.research import get_research_service, recommend_profile
@@ -1000,17 +1000,6 @@ class BotHandler:
             chat_id, raw, on_progress=on_progress
         )
         if oc is not None:
-            cmd_tok = raw.split()[0].split("@", 1)[0].lower() if raw.startswith("/") else ""
-            if isinstance(oc, str) and cmd_tok in {"/help", "/start", "/commands"} and "/shop-intel" not in oc:
-                if cmd_tok == "/commands":
-                    oc = (
-                        f"{oc}\n/shop-intel — Webshop Intelligence & säkerhetsdrift "
-                        "(alias: /store-learn)"
-                    )
-                elif "/seo ·" in oc:
-                    oc = oc.replace("/seo ·", "/seo · /shop-intel ·", 1)
-                else:
-                    oc = f"{oc}\n/shop-intel · /store-learn"
             if oc == "__ORDER_PROMPT__":
                 self._merge_state(
                     chat_id, flow="order_lookup", step="await_id", slots={}
@@ -2868,8 +2857,18 @@ class BotHandler:
             chat_kwargs["clarification_history_label"] = clarification_history_label
         if image_paths and _accepts_kwarg(run_chat, "image_paths"):
             chat_kwargs["image_paths"] = list(image_paths)
+        prev_llm_res = get_last_result()
         result = run_chat(message, **chat_kwargs)
+        curr_llm_res = get_last_result()
         is_fallback_error = (getattr(result, "text", None) or "") == FALLBACK_ERROR
+        llm_fallback_used = not is_fallback_error and bool(
+            getattr(result, "fallback_used", False)
+            or (
+                curr_llm_res is not prev_llm_res
+                and curr_llm_res is not None
+                and getattr(curr_llm_res, "fallback_used", False)
+            )
+        )
         if had_pending_images and not is_fallback_error:
             session.pop("pending_image_paths", None)
             if "pending_image_paths" not in pop_session_keys:
@@ -3000,27 +2999,36 @@ class BotHandler:
             {"attachments": safe_attachments} if safe_attachments else {}
         )
 
+        def _finish_reply(rep: BotReply) -> BotReply:
+            if llm_fallback_used:
+                rep.fallback_used = True  # type: ignore[attr-defined]
+            return rep
+
         if result.offer_escalate:
             if "eskalera" not in text.lower():
                 text = f"{text}\n\nVill du eskalera till Oscar?"
-            return self._start_escalate_confirm(
-                chat_id,
-                message,
-                task_id=task_id,
-                prompt_text=text,
-                **attachment_kwargs,
+            return _finish_reply(
+                self._start_escalate_confirm(
+                    chat_id,
+                    message,
+                    task_id=task_id,
+                    prompt_text=text,
+                    **attachment_kwargs,
+                )
             )
 
         if result.file_stage_plan_id and _FILE_PLAN_ID.fullmatch(result.file_stage_plan_id):
             plan_id = result.file_stage_plan_id
-            return bot_reply(
-                text,
-                actions=yes_no_actions(
-                    yes_data=f"wpfile:stage:{plan_id}",
-                    no_data=f"wpfile:no:{plan_id}",
-                ),
-                needs_typing=True,
-                **attachment_kwargs,
+            return _finish_reply(
+                bot_reply(
+                    text,
+                    actions=yes_no_actions(
+                        yes_data=f"wpfile:stage:{plan_id}",
+                        no_data=f"wpfile:no:{plan_id}",
+                    ),
+                    needs_typing=True,
+                    **attachment_kwargs,
+                )
             )
 
         if review_plan_id and _REVIEW_PLAN_ID.fullmatch(review_plan_id):
@@ -3060,11 +3068,13 @@ class BotHandler:
                     include_stage=include_stage,
                     include_push_draft=include_push,
                 )
-                return bot_reply(
-                    text,
-                    actions=review_actions,
-                    needs_typing=True,
-                    **attachment_kwargs,
+                return _finish_reply(
+                    bot_reply(
+                        text,
+                        actions=review_actions,
+                        needs_typing=True,
+                        **attachment_kwargs,
+                    )
                 )
             final_text = text + (f"\n\nGranskning: {url}" if url and url not in text else "")
             dash_actions = (
@@ -3074,11 +3084,13 @@ class BotHandler:
                 if url
                 else None
             )
-            return bot_reply(
-                final_text,
-                actions=dash_actions,
-                needs_typing=True,
-                **attachment_kwargs,
+            return _finish_reply(
+                bot_reply(
+                    final_text,
+                    actions=dash_actions,
+                    needs_typing=True,
+                    **attachment_kwargs,
+                )
             )
 
         if result.pending_action is not None:
@@ -3086,27 +3098,31 @@ class BotHandler:
                 actor_obj = self._actor_obj(chat_id)
             except (TelegramActorDenied, ChannelActorDenied):
                 return self._deny_actor()
-            return self._start_pending(
-                chat_id,
-                result.pending_action,
-                text,
-                actor=actor_obj,
-                task_id=task_id,
-                **attachment_kwargs,
+            return _finish_reply(
+                self._start_pending(
+                    chat_id,
+                    result.pending_action,
+                    text,
+                    actor=actor_obj,
+                    task_id=task_id,
+                    **attachment_kwargs,
+                )
             )
 
         clarification = getattr(result, "clarification", None)
         if clarification is not None:
-            return self._start_clarification(
-                chat_id,
-                clarification,
-                text,
-                original_request=original_request or clarification.original_request or message,
-                picks=prior_picks,
-                round_num=clarification_round,
-                task_id=task_id,
-                attachments=safe_attachments,
-                image_paths=image_paths,
+            return _finish_reply(
+                self._start_clarification(
+                    chat_id,
+                    clarification,
+                    text,
+                    original_request=original_request or clarification.original_request or message,
+                    picks=prior_picks,
+                    round_num=clarification_round,
+                    task_id=task_id,
+                    attachments=safe_attachments,
+                    image_paths=image_paths,
+                )
             )
 
         if result.soft_escalate_nudge and SOFT_ESCALATE_NUDGE not in text:
@@ -3130,12 +3146,14 @@ class BotHandler:
                     rows=[[ActionButton(label="🔗 Öppna i Dashboard", url=wr_url)]]
                 )
 
-        return self._bind_actions_in_reply(
-            chat_id,
-            bot_reply(
-                text, actions=actions, needs_typing=True, attachments=safe_attachments
-            ),
-            actor=actor,
+        return _finish_reply(
+            self._bind_actions_in_reply(
+                chat_id,
+                bot_reply(
+                    text, actions=actions, needs_typing=True, attachments=safe_attachments
+                ),
+                actor=actor,
+            )
         )
 
     def _handle_wpreview_callback(

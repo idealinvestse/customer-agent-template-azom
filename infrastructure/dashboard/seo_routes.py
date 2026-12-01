@@ -22,6 +22,24 @@ from flask import (
 from auth import _auth_required, _dashboard_actor
 from ecom_ops.rbac import AccessDenied, Permission
 from ecom_ops.runtime_env import env_flag
+from ecom_ops.seo.constants import (
+    LINK_PACKAGE_STATUSES,
+    OSCAR_ONLY_LINK_STATUSES,
+    SEO_AUDIT_ID_RE,
+    SEO_BATCH_ID_RE,
+    SEO_CAMPAIGN_ID_RE,  # noqa: F401
+    SEO_FIX_ID_RE,
+    SEO_LINK_PKG_ID_RE,
+    SEO_STRATEGY_ID_RE,  # noqa: F401
+    VALID_AUDIT_SCOPES,
+    VALID_BATCH_SCOPES,
+    VALID_CAMPAIGN_TYPES,
+    VALID_EXPORT_FORMATS,
+    VALID_FIX_TYPES,
+    VALID_MARKETS,
+    VALID_TARGET_TYPES,
+    VALID_VENDOR_GOALS,
+)
 from ecom_ops.seo.policy import (
     require_link_package_approve,
     require_link_package_draft,
@@ -34,71 +52,20 @@ from support import _dashboard_context, _data_dir, _flash, _fmt_dt, _is_mock
 seo_bp = Blueprint("seo", __name__)
 
 SITE_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
-SEO_AUDIT_ID_RE = re.compile(r"^seoa-[a-f0-9]{12}$")
-SEO_PLAN_ID_RE = re.compile(r"^seom-[a-f0-9]{12}$")
-SEO_BATCH_ID_RE = re.compile(r"^seob-[a-f0-9]{12}$")
-SEO_STRATEGY_ID_RE = re.compile(r"^seos-[a-f0-9]{12}$")
-SEO_CAMPAIGN_ID_RE = re.compile(r"^seoc-[a-f0-9]{12}$")
-SEO_LINK_ID_RE = re.compile(r"^seol-[a-f0-9]{12}$")
+SEO_PLAN_ID_RE = SEO_FIX_ID_RE
+SEO_LINK_ID_RE = SEO_LINK_PKG_ID_RE
 VENDOR_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,40}$")
-_VALID_VENDOR_GOALS = frozenset(
-    {
-        "organic_growth",
-        "brand_launch_pr",
-        "category_support",
-        "product_launch",
-        "authority_pr",
-    }
-)
+_VALID_VENDOR_GOALS = VALID_VENDOR_GOALS
 
-_VALID_SCOPES = frozenset(
-    {
-        "site",
-        "technical",
-        "page",
-        "product",
-        "media",
-        "links",
-        "cannibalization",
-        "gsc",
-        "parity",
-        "deep_crawl",
-    }
-)
-_VALID_BATCH_SCOPES = frozenset({"all", "media_alt", "seo_meta"})
-_VALID_MARKETS = frozenset({"no", "se", "dk"})
-_VALID_FIX_TYPES = frozenset(
-    {"seo_meta", "media_alt", "product_seo", "page_seo", "schema_jsonld"}
-)
-_VALID_TARGET_TYPES = frozenset({"product", "page", "post", "media", "category", "site"})
-try:
-    from ecom_ops.seo.models import VALID_CAMPAIGN_TYPES as _CANONICAL_CAMPAIGN_TYPES
-except ImportError:
-    _CANONICAL_CAMPAIGN_TYPES = (
-        "commercial",
-        "seasonal",
-        "product_launch",
-        "content_hub",
-        "technical_sprint",
-        "category",
-        "informational",
-        "technical",
-    )
-_VALID_CAMPAIGN_TYPES = frozenset(_CANONICAL_CAMPAIGN_TYPES)
-_VALID_LINK_STATUSES = frozenset(
-    {
-        "draft",
-        "ready_for_review",
-        "approved_for_manual_order",
-        "ordered_external",
-        "delivered",
-        "cancelled",
-    }
-)
-_OSCAR_ONLY_LINK_STATUSES = frozenset(
-    {"approved_for_manual_order", "ordered_external", "delivered", "cancelled"}
-)
-_VALID_EXPORT_FMTS = frozenset({"md", "json", "csv"})
+_VALID_SCOPES = VALID_AUDIT_SCOPES
+_VALID_BATCH_SCOPES = VALID_BATCH_SCOPES
+_VALID_MARKETS = VALID_MARKETS
+_VALID_FIX_TYPES = VALID_FIX_TYPES
+_VALID_TARGET_TYPES = VALID_TARGET_TYPES
+_VALID_CAMPAIGN_TYPES = frozenset(VALID_CAMPAIGN_TYPES)
+_VALID_LINK_STATUSES = frozenset(LINK_PACKAGE_STATUSES)
+_OSCAR_ONLY_LINK_STATUSES = OSCAR_ONLY_LINK_STATUSES
+_VALID_EXPORT_FMTS = VALID_EXPORT_FORMATS
 
 
 def _seo_service():
