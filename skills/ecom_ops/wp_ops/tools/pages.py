@@ -104,10 +104,14 @@ def _sample_data_outcome(data: dict[str, Any], _reads: int | None) -> str:
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
-            "search": {"type": "string"},
-            "post_type": {"type": "string", "enum": ["page", "post", "both"]},
-            "per_page": {"type": "integer", "minimum": 1, "maximum": 20},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "search": {"type": "string", "description": "Kort söksträng för sid-/guidefiltrering (max 80 tecken)."},
+            "post_type": {
+                "type": "string",
+                "enum": ["page", "post", "both"],
+                "description": "Innehållstyp att lista: 'page', 'post' eller 'both' (standard 'page').",
+            },
+            "per_page": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Max antal sidor/inlägg att returnera (1–20, standard 10)."},
         },
         "additionalProperties": False,
     },
@@ -271,10 +275,10 @@ def handle_list_pages(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
-            "page_id": {"type": ["integer", "string"]},
-            "slug": {"type": "string"},
-            "post_type": {"type": "string", "enum": ["page", "post"]},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "page_id": {"type": ["integer", "string"], "description": "WordPress sid-/inläggs-ID (positivt heltal)."},
+            "slug": {"type": "string", "description": "Sidans URL-slug (t.ex. 'setup-guide')."},
+            "post_type": {"type": "string", "enum": ["page", "post"], "description": "Innehållstyp: 'page' eller 'post' (standard 'page')."},
         },
         "additionalProperties": False,
     },
@@ -405,19 +409,21 @@ def handle_get_page(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> 
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
             "scenario": {
                 "type": "string",
                 "enum": ["thankyou", "landing", "campaign", "comparison", "upsell", "custom"],
+                "description": "Sidscenario för syntetisk noll-PII exempeldata.",
             },
             "product_ids": {
                 "type": "array",
                 "maxItems": 4,
                 "items": {"type": ["integer", "string"]},
+                "description": "Valfri lista med högst 4 produkt-ID:n att hämta som exempelprodukter.",
             },
-            "product_count": {"type": "integer", "minimum": 1, "maximum": 4},
-            "guide_search": {"type": "string"},
-            "currency": {"type": "string"},
+            "product_count": {"type": "integer", "minimum": 1, "maximum": 4, "description": "Antal produkter i exempelordern (1–4, standard 2)."},
+            "guide_search": {"type": "string", "description": "Valfri sökterm för att matcha befintliga guider/sidor (max 60 tecken)."},
+            "currency": {"type": "string", "description": "Valfri 3-ställig valutakod (t.ex. 'SEK', 'NOK', 'DKK')."},
         },
         "additionalProperties": False,
     },

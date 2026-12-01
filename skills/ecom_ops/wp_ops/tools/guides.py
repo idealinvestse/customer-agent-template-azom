@@ -81,7 +81,7 @@ _GUIDE_SEC_4 = (
 _GUIDE_SEC_5_HEADER = "5. QA, staging & enfils-plan (fe-[a-f0-9]{12}):\n"
 _GUIDE_SEC_5_HEADER_NO_FE = "5. QA & staging:\n"
 _GUIDE_SEC_5_QA = "- wp_workspace_static_checks / wp_workspace_run_checks (wpreview:stage:wr-... kräver ren körning; ej i chatt)\n"
-_GUIDE_SEC_5_FE = "- wp_propose_file_diff / wp_propose_new_file(kind, slug, path, new_text, base_sha256, summary?) / wp_validate_plan / wp_apply_staging(wpfile:stage:fe-...) / wp_request_production / wp_deploy_production / wp_verify_change / wp_rollback_file\n"
+_GUIDE_SEC_5_FE = "- wp_propose_file_diff / wp_propose_new_file(kind, slug, path, new_text, base_sha256, summary?) / wp_validate_plan (wpfile:stage:fe-...)\n"
 _GUIDE_SEC_5 = _GUIDE_SEC_5_HEADER + _GUIDE_SEC_5_QA + _GUIDE_SEC_5_FE
 _GUIDE_SEC_6 = (
     "6. Plugin-drift & MU-plugins (HITL — körs aldrig i chatt):\n"
@@ -95,7 +95,8 @@ _GUIDE_SEC_7 = (
     "- wp_seo_audit(scope?: site|technical|page|product|media|links|cannibalization|gsc|parity|deep_crawl, include_diff?) -> seoa-* / wp_seo_drift_digest(days?)\n"
     "- wp_seo_plan_meta(...) -> seom-* / wp_seo_batch_plan(audit_id, scope?, limit?) -> seob-* (Oscar /seo; Change Vault)\n"
     "- wp_seo_strategy(title, market?, focus_topics?) -> seos-* / wp_seo_campaign(name, strategy_id?) -> seoc-*\n"
-    "- wp_seo_link_package(mode?: create|verify|cumulative|vendors, name?, package_id?, budget_sek?, link_count?) -> seol-* / vetted butiker\n"
+    "- wp_seo_list_vendors(market?, budget_sek?, link_count?) / wp_seo_anchor_mix(package_id?) / wp_seo_verify_link_package(package_id)\n"
+    "- wp_seo_link_package(name, budget_sek?, link_count?, mode?) -> seol-* (utkast; köper aldrig)\n"
     "- wp_seo_autopilot(topic?, market?, budget_sek?, link_count?) -> audit+SERP+seos+seoc+butiker+seol-* (utkast; köper aldrig)\n"
 )
 _GUIDE_SEC_8_PLAYBOOKS = (

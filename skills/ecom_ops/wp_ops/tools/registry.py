@@ -1,4 +1,4 @@
-"""Declarative WordPress agent tool registry (single source of truth for all 81 tools).
+"""Declarative WordPress agent tool registry (single source of truth for all 84 tools).
 
 Every WordPress tool registers a frozen :class:`ToolSpec` via :func:`register_tool`.
 Schemas, tool-name sets, labels, capability groups, and outcome formatters are all
@@ -47,6 +47,7 @@ class ToolSpec:
     untrusted_output: bool = False
     parallel_safe: bool = False
     read_only: bool = False
+    expose_to_llm: bool = True
     capability_group: Literal[
         "drift_analysis",
         "workspace",
@@ -159,6 +160,7 @@ def register_tool(
     untrusted_output: bool = False,
     parallel_safe: bool = False,
     read_only: bool = False,
+    expose_to_llm: bool = True,
     capability_group: Literal[
         "drift_analysis",
         "workspace",
@@ -199,6 +201,7 @@ def register_tool(
             untrusted_output=untrusted_output,
             parallel_safe=parallel_safe,
             read_only=read_only,
+            expose_to_llm=expose_to_llm,
             capability_group=capability_group,
         )
         return fn
@@ -272,6 +275,9 @@ _PARALLEL_SAFE_TOOL_NAMES: frozenset[str] = frozenset(
         "wp_mu_plugins_and_dropins",
         "wp_plugin_diagnostics",
         "wp_seo_drift_digest",
+        "wp_seo_list_vendors",
+        "wp_seo_verify_link_package",
+        "wp_seo_anchor_mix",
         "wp_shop_intel_status",
         "wp_shop_intel_query",
         "wp_shop_intel_security_audit",
@@ -371,6 +377,7 @@ def export_openai_tools(
             if spec is not None:
                 seen.add(raw_name)
                 specs.append(spec)
+    specs = [spec for spec in specs if spec.expose_to_llm]
     if read_only_only:
         specs = [spec for spec in specs if spec.read_only]
     return [

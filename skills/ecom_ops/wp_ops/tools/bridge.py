@@ -27,7 +27,11 @@ def _bridge_translations_outcome(data: dict[str, Any], _reads: int | None) -> st
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string", "pattern": SITE_ID_RE.pattern},
+            "site_id": {
+                "type": "string",
+                "pattern": SITE_ID_RE.pattern,
+                "description": "Registrerat sajt-ID (t.ex. 'mock-staging' eller 'azom-no').",
+            },
         },
         "additionalProperties": False,
     },
@@ -97,8 +101,16 @@ def handle_bridge_health(
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string", "pattern": SITE_ID_RE.pattern},
-            "post_id": {"type": "integer", "minimum": 1},
+            "site_id": {
+                "type": "string",
+                "pattern": SITE_ID_RE.pattern,
+                "description": "Registrerat sajt-ID (valfritt om sticky site_id finns).",
+            },
+            "post_id": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Valfritt WordPress-inläggs- eller produkt-ID (>= 1) för att hämta översättningskopplingar.",
+            },
         },
         "additionalProperties": False,
     },
@@ -126,40 +138,58 @@ def handle_list_translations(
         return ToolOutput(safe_failure(res), site_id=site_id)
     raw = dict((res.data or {}).get("translations") or {})
     site_obj = tools._site_model(site_id)
+    raw_langs = [lang for lang in (raw.get("languages") or []) if isinstance(lang, dict)]
+    langs_total = len(raw_langs)
+    truncated = langs_total > 20
     langs: list[dict[str, Any]] = []
-    for lang in (raw.get("languages") or [])[:20]:
-        if not isinstance(lang, dict):
-            continue
+    for lang in raw_langs[:20]:
+        raw_name = str(lang.get("name") or "")
+        if len(" ".join(raw_name.split())) > 48:
+            truncated = True
         langs.append(
             {
                 "code": short_text(lang.get("code"), 16),
-                "name": short_text(lang.get("name"), 48),
+                "name": short_text(raw_name, 48),
                 "locale": short_text(lang.get("locale"), 24),
                 "active": bool(lang.get("active")),
             }
         )
     tr_map: dict[str, dict[str, Any]] = {}
     raw_map = raw.get("translations")
-    if isinstance(raw_map, dict):
-        for code, entry in list(raw_map.items())[:20]:
-            if not isinstance(entry, dict):
-                continue
-            tr_map[str(code)[:16]] = {
-                "id": entry.get("id"),
-                "status": short_text(entry.get("status"), 24),
-                "title": tools._scrub_bounded(site_obj, entry.get("title") or "", max_len=120),
-            }
+    raw_map_items = [(code, entry) for code, entry in raw_map.items() if isinstance(entry, dict)] if isinstance(raw_map, dict) else []
+    map_total = len(raw_map_items)
+    if map_total > 20:
+        truncated = True
+    for code, entry in raw_map_items[:20]:
+        raw_title = str(entry.get("title") or "")
+        if len(" ".join(raw_title.splitlines()).strip()) > 120:
+            truncated = True
+        if len(str(code)) > 16:
+            truncated = True
+        tr_map[str(code)[:16]] = {
+            "id": entry.get("id"),
+            "status": short_text(entry.get("status"), 24),
+            "title": tools._scrub_bounded(site_obj, raw_title, max_len=120),
+        }
     return ToolOutput(
         {
             "ok": True,
             "status": "ok",
             "site_id": site_id,
+            "total": langs_total,
+            "returned": len(langs),
+            "truncated": truncated,
             "translations": {
                 "provider": short_text(raw.get("provider"), 32) or "none",
                 "default_lang": short_text(raw.get("default_lang"), 16),
                 "languages": langs,
+                "languages_total": langs_total,
+                "languages_returned": len(langs),
                 "post_id": raw.get("post_id"),
                 "translations": tr_map,
+                "translations_total": map_total,
+                "translations_returned": len(tr_map),
+                "truncated": truncated,
             },
             "live_calls": bool((res.data or {}).get("live_calls")),
         },
@@ -175,9 +205,21 @@ def handle_list_translations(
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string", "pattern": SITE_ID_RE.pattern},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 50},
-            "category": {"type": "string"},
+            "site_id": {
+                "type": "string",
+                "pattern": SITE_ID_RE.pattern,
+                "description": "Registrerat sajt-ID (valfritt om sticky site_id finns).",
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 50,
+                "description": "Max antal ändringsposter att hämta (1–50, standard 10).",
+            },
+            "category": {
+                "type": "string",
+                "description": "Valfri kategori att filtrera ändringsloggen på (t.ex. 'seo_meta', 'plugin_update').",
+            },
         },
         "additionalProperties": False,
     },

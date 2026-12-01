@@ -225,8 +225,14 @@ _FAST_READ_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
         "parameters": {
             "type": "object",
             "properties": {
-                "order_id": {"type": "string"},
-                "domain": {"type": "string"},
+                "order_id": {
+                    "type": "string",
+                    "description": "WooCommerce order ID or number (e.g. '1001').",
+                },
+                "domain": {
+                    "type": "string",
+                    "description": "Optional store domain or market (e.g. 'azom.se', 'azom.no', 'azom.dk').",
+                },
             },
             "required": ["order_id"],
             "additionalProperties": False,
@@ -239,9 +245,18 @@ _FAST_READ_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
         "parameters": {
             "type": "object",
             "properties": {
-                "limit": {"type": "integer"},
-                "offset": {"type": "integer"},
-                "domain": {"type": "string"},
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of orders to return (1-40, default 20).",
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": "Zero-based pagination offset for older orders.",
+                },
+                "domain": {
+                    "type": "string",
+                    "description": "Optional store domain or market (e.g. 'azom.se', 'azom.no', 'azom.dk').",
+                },
             },
             "additionalProperties": False,
         },
@@ -253,9 +268,18 @@ _FAST_READ_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
         "parameters": {
             "type": "object",
             "properties": {
-                "search": {"type": "string"},
-                "limit": {"type": "integer"},
-                "domain": {"type": "string"},
+                "search": {
+                    "type": "string",
+                    "description": "Optional search query matching product name or SKU.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of products to return (1-100, default 20).",
+                },
+                "domain": {
+                    "type": "string",
+                    "description": "Optional store domain or market (e.g. 'azom.se', 'azom.no', 'azom.dk').",
+                },
             },
             "additionalProperties": False,
         },
@@ -267,8 +291,14 @@ _FAST_READ_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
         "parameters": {
             "type": "object",
             "properties": {
-                "product_id": {"type": "integer"},
-                "domain": {"type": "string"},
+                "product_id": {
+                    "type": "integer",
+                    "description": "Numeric WooCommerce product ID.",
+                },
+                "domain": {
+                    "type": "string",
+                    "description": "Optional store domain or market (e.g. 'azom.se', 'azom.no', 'azom.dk').",
+                },
             },
             "required": ["product_id"],
             "additionalProperties": False,
@@ -280,7 +310,16 @@ _FAST_READ_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
         "description": "List WordPress pages.",
         "parameters": {
             "type": "object",
-            "properties": {"search": {"type": "string"}, "domain": {"type": "string"}},
+            "properties": {
+                "search": {
+                    "type": "string",
+                    "description": "Optional search query matching page title or content.",
+                },
+                "domain": {
+                    "type": "string",
+                    "description": "Optional store domain or market (e.g. 'azom.se', 'azom.no', 'azom.dk').",
+                },
+            },
             "additionalProperties": False,
         },
     },
@@ -290,7 +329,16 @@ _FAST_READ_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
         "description": "Show one WordPress page.",
         "parameters": {
             "type": "object",
-            "properties": {"page_id": {"type": "integer"}, "domain": {"type": "string"}},
+            "properties": {
+                "page_id": {
+                    "type": "integer",
+                    "description": "Numeric WordPress page ID.",
+                },
+                "domain": {
+                    "type": "string",
+                    "description": "Optional store domain or market (e.g. 'azom.se', 'azom.no', 'azom.dk').",
+                },
+            },
             "required": ["page_id"],
             "additionalProperties": False,
         },
@@ -301,7 +349,16 @@ _FAST_READ_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
         "description": "List WordPress posts.",
         "parameters": {
             "type": "object",
-            "properties": {"search": {"type": "string"}, "domain": {"type": "string"}},
+            "properties": {
+                "search": {
+                    "type": "string",
+                    "description": "Optional search query matching post title or content.",
+                },
+                "domain": {
+                    "type": "string",
+                    "description": "Optional store domain or market (e.g. 'azom.se', 'azom.no', 'azom.dk').",
+                },
+            },
             "additionalProperties": False,
         },
     },
@@ -311,7 +368,16 @@ _FAST_READ_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
         "description": "Show one WordPress post.",
         "parameters": {
             "type": "object",
-            "properties": {"post_id": {"type": "integer"}, "domain": {"type": "string"}},
+            "properties": {
+                "post_id": {
+                    "type": "integer",
+                    "description": "Numeric WordPress post ID.",
+                },
+                "domain": {
+                    "type": "string",
+                    "description": "Optional store domain or market (e.g. 'azom.se', 'azom.no', 'azom.dk').",
+                },
+            },
             "required": ["post_id"],
             "additionalProperties": False,
         },
@@ -322,7 +388,12 @@ _FAST_READ_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
         "description": "Show WordPress site title and tagline.",
         "parameters": {
             "type": "object",
-            "properties": {"domain": {"type": "string"}},
+            "properties": {
+                "domain": {
+                    "type": "string",
+                    "description": "Optional store domain or market (e.g. 'azom.se', 'azom.no', 'azom.dk').",
+                }
+            },
             "additionalProperties": False,
         },
     },
@@ -332,7 +403,12 @@ _FAST_READ_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
         "description": "List installed WordPress themes.",
         "parameters": {
             "type": "object",
-            "properties": {"domain": {"type": "string"}},
+            "properties": {
+                "domain": {
+                    "type": "string",
+                    "description": "Optional store domain or market (e.g. 'azom.se', 'azom.no', 'azom.dk').",
+                }
+            },
             "additionalProperties": False,
         },
     },
@@ -342,7 +418,12 @@ _FAST_READ_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
         "description": "List installed WordPress plugins.",
         "parameters": {
             "type": "object",
-            "properties": {"domain": {"type": "string"}},
+            "properties": {
+                "domain": {
+                    "type": "string",
+                    "description": "Optional store domain or market (e.g. 'azom.se', 'azom.no', 'azom.dk').",
+                }
+            },
             "additionalProperties": False,
         },
     },

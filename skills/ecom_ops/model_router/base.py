@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -373,6 +374,77 @@ def tee_chat_completion_sse_tool_calls(
         _flush()
     finally:
         _flush()
+
+
+_SAFE_ERR_CODE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_UNKNOWN_MODEL_CODES = frozenset(
+    {"model_not_found", "invalid_model", "unsupported_model", "unknown_model"}
+)
+_UNSUPPORTED_PARAM_NAMES = frozenset(
+    {
+        "tools",
+        "tool_choice",
+        "response_format",
+        "reasoning",
+        "reasoning_effort",
+        "temperature",
+        "max_tokens",
+        "stream_options",
+    }
+)
+
+
+def _safe_http_err_token(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    if not text or not _SAFE_ERR_CODE_RE.fullmatch(text):
+        return ""
+    return text
+
+
+def classify_http_error_code(response: Any, status: int) -> str:
+    """Classify an HTTP >=400 provider response without leaking raw response bodies.
+
+    Parameter/schema/request HTTP 400 errors return ``unsupported_parameter`` or
+    ``invalid_request`` (never ``unknown_model``) so they do not trip the 600s
+    model-level unknown_model circuit breaker.
+    """
+    if status == 404:
+        return "unknown_model"
+    if status != 400:
+        return f"http_{status}"
+    try:
+        body = response.json()
+    except (ValueError, AttributeError, TypeError):
+        return "invalid_request"
+    if not isinstance(body, dict):
+        return "invalid_request"
+    err = body.get("error") if isinstance(body.get("error"), dict) else body
+    err_code = _safe_http_err_token(err.get("code") or err.get("type") or body.get("code"))
+    err_param = _safe_http_err_token(err.get("param"))
+    err_msg = str(err.get("message") or body.get("message") or "").lower()
+
+    if err_code in _UNKNOWN_MODEL_CODES or err_param == "model":
+        return "unknown_model"
+    if err_code == "unsupported_parameter" or (
+        "unsupported" in err_msg
+        and (err_param in _UNSUPPORTED_PARAM_NAMES or "parameter" in err_msg or "tools" in err_msg or "response_format" in err_msg)
+    ):
+        return "unsupported_parameter"
+    if err_code in {"invalid_request_error", "invalid_request", "bad_request", "invalid_parameter", "schema_error"}:
+        if "model" in err_msg and any(
+            phrase in err_msg
+            for phrase in ("unknown model", "model not found", "not a valid model", "invalid model", "no endpoints found")
+        ) and not any(tok in err_msg for tok in ("parameter", "schema", "response_format", "tools", "reasoning")):
+            return "unknown_model"
+        return err_code
+    if err_param and err_param != "model":
+        return err_code or "invalid_request"
+    if any(
+        phrase in err_msg
+        for phrase in ("unknown model", "model not found", "not a valid model", "invalid model", "no endpoints found")
+    ) and not any(tok in err_msg for tok in ("parameter", "schema", "response_format", "tools", "reasoning")):
+        return "unknown_model"
+    return err_code or "invalid_request"
 
 
 @dataclass(frozen=True)

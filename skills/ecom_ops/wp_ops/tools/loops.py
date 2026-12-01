@@ -573,10 +573,12 @@ def _finish_file_on_budget(
     reason: str,
     budget_desc: str,
     is_timeout: bool = False,
+    fallback_reason: str | None = None,
 ) -> ToolLoopResult:
     from ecom_ops.bot.progress_events import ProgressEvent, emit_progress
 
     stop_reason = "time_budget" if is_timeout else "call_budget"
+    fb_reason = fallback_reason or reason
     if is_timeout:
         emit_progress(
             on_progress,
@@ -622,14 +624,14 @@ def _finish_file_on_budget(
     except Exception as exc:
         return builder.build(
             True,
-            _with_resume_cue(format_file_results_sv(builder.results, reason), builder),
+            _with_resume_cue(format_file_results_sv(builder.results, fb_reason), builder),
             model_error=True,
             exc=exc,
             append_review_notice=True,
             stop_reason=stop_reason,
         )
     summary_text = (
-        format_file_results_sv(builder.results, reason)
+        format_file_results_sv(builder.results, fb_reason)
         if _has_tool_directive(final or "", allowed_names=_ALL_WP_TOOL_NAMES) or not (final or "").strip()
         else final
     )
@@ -1392,6 +1394,7 @@ def run_bounded_file_tool_loop(
     last_strategy_hint = ""
     step_retries: dict[int, int] = {}
     clarify_rejections = 0
+    read_budget_rejections = 0
     loop_wall_start = time.perf_counter()
     if require_action:
         controller.status("running", "WordPress-uppgift påbörjad", f"Nästa: {controller.next_step}")
@@ -1405,6 +1408,30 @@ def run_bounded_file_tool_loop(
         return builder.build(
             True, format_file_results_sv(builder.results, text),
             append_review_notice=True, stop_reason=stop_reason, model_error=exc is not None, exc=exc,
+        )
+
+    def _finish_budget(
+        reason: str,
+        budget_desc: str,
+        *,
+        is_timeout: bool = False,
+    ) -> ToolLoopResult:
+        fb_reason = reason
+        if require_action:
+            if controller.draft_site:
+                builder.site_id = controller.draft_site
+            elif not builder.site_id:
+                fb_reason = "Ange vilken WordPress-sajt uppgiften gäller." + (f" {reason}" if reason else "")
+            fb_reason = controller.partial(fb_reason)
+        return _finish_file_on_budget(
+            builder=builder,
+            messages=messages,
+            phase_completer=phase_completer,
+            on_progress=on_progress,
+            reason=reason,
+            budget_desc=budget_desc,
+            is_timeout=is_timeout,
+            fallback_reason=fb_reason,
         )
 
     def _wall_elapsed() -> float:
@@ -1522,6 +1549,12 @@ def run_bounded_file_tool_loop(
             require_action and _CLARIFY_TAG_ANY_RE.search(next_content or "")
         ):
             if require_action and _wall_elapsed() >= effective_wall_max:
+                if builder.results:
+                    return _finish_budget(
+                        "Tidsgränsen är nådd.",
+                        f"max {int(effective_wall_max)} sekunder totalt",
+                        is_timeout=True,
+                    )
                 return _partial("time_budget", "Tidsgränsen är nådd.")
             steered, next_content, steer_err = _steer_at_checkpoint()
             if steer_err is not None:
@@ -1644,8 +1677,6 @@ def run_bounded_file_tool_loop(
 
             using_preview_bonus = False
             if builder.budget.calls >= policy.max_calls:
-                if require_action:
-                    return _partial("call_budget", "Verktygsgränsen är nådd.")
                 if (
                     name == "wp_preview_page"
                     and loop_state.patched_plan_id is not None
@@ -1669,27 +1700,103 @@ def run_bounded_file_tool_loop(
                             conversation_id=conversation_id,
                             on_progress=on_progress,
                         )
-                    return _finish_file_on_budget(
-                        builder=builder,
-                        messages=messages,
-                        phase_completer=phase_completer,
-                        on_progress=on_progress,
-                        reason="Filverktygets gräns är nådd. Ingen fil ändrades.",
-                        budget_desc=f"max {policy.max_calls} anrop",
+                    return _finish_budget(
+                        "Verktygsgränsen är nådd." if require_action else "Filverktygets gräns är nådd. Ingen fil ändrades.",
+                        f"max {policy.max_calls} anrop",
                     )
 
             pre_limit = builder.budget.check_file_pre_call(name)
             if pre_limit is not None:
                 reason, budget_desc, is_timeout = pre_limit
-                if require_action:
-                    return _partial("time_budget" if is_timeout else "call_budget", f"Budgetgräns: {budget_desc}.")
-                return _finish_file_on_budget(
-                    builder=builder,
-                    messages=messages,
-                    phase_completer=phase_completer,
-                    on_progress=on_progress,
-                    reason=reason,
-                    budget_desc=budget_desc,
+                if (
+                    not is_timeout
+                    and policy.max_reads is not None
+                    and name in READ_BUDGET_TOOLS
+                    and builder.budget.reads >= policy.max_reads
+                    and read_budget_rejections == 0
+                    and builder.budget.calls < policy.max_calls
+                ):
+                    read_budget_rejections += 1
+                    builder.budget.total_attempts += 1
+                    step_num = min(builder.budget.calls + 1, policy.max_calls)
+                    step_id = f"wp-file-step-{step_num}"
+                    tool_label = WP_TOOL_LABELS.get(name, name)
+                    safe_site = builder.safe_site_id
+                    start_detail = safe_tool_detail(name, arguments, safe_site)
+                    _report_status(on_tool_status, name, "started")
+                    emit_progress(
+                        on_progress,
+                        _build_progress_event(
+                            ProgressEvent,
+                            step_id=step_id,
+                            tool=name,
+                            label=tool_label,
+                            phase="started",
+                            step_index=step_num,
+                            step_total=policy.max_calls,
+                            detail=start_detail,
+                        ),
+                    )
+                    err = error_payload("ReadBudgetExceeded")
+                    err["max_reads"] = policy.max_reads
+                    err["reads"] = builder.budget.reads
+                    err["hint"] = (
+                        f"Läsgränsen ({policy.max_reads} läsningar) är nådd. "
+                        "Gör inga fler läsningar — använd redan lästa data för att skriva diff/ändring "
+                        "(t.ex. wp_workspace_patch_file / wp_propose_file_edit) eller sammanfatta resultaten tydligt."
+                    )
+                    output = ToolOutput(err, site_id=safe_site)
+                    output, encoded = builder.budget.enforce_result_size(
+                        output,
+                        fallback_site_id=safe_site,
+                        tool_name=name,
+                    )
+                    _record_post_tool(name, arguments, output)
+                    _report_status(on_tool_status, name, "failed")
+                    emit_progress(
+                        on_progress,
+                        _build_progress_event(
+                            ProgressEvent,
+                            step_id=step_id,
+                            tool=name,
+                            label=tool_label,
+                            phase="failed",
+                            step_index=step_num,
+                            step_total=policy.max_calls,
+                            elapsed_ms=0,
+                            provenance=provenance_for(name, output.data),
+                            detail=safe_tool_detail(name, arguments, safe_site),
+                            outcome=safe_tool_outcome(name, output.data),
+                            error_class="ReadBudgetExceeded",
+                        ),
+                    )
+                    _append_file_tool_message(messages, next_content=next_content, name=name, encoded=encoded)
+                    try:
+                        next_content, cost = phase_completer.select(
+                            last_tool_name,
+                            reads=builder.budget.reads,
+                            calls=builder.budget.calls,
+                        )(messages)
+                        builder.budget.add_cost(cost)
+                    except Exception as exc:
+                        if require_action:
+                            if _wall_elapsed() >= effective_wall_max:
+                                return _partial("time_budget", "Tidsgränsen är nådd.", exc)
+                            return _partial("incomplete", "Modellen kunde inte välja nästa steg.", exc)
+                        return builder.build(
+                            True,
+                            format_file_results_sv(
+                                builder.results,
+                                "Modellen kunde inte sammanfatta resultatet. Ingen fil ändrades.",
+                            ),
+                            model_error=True,
+                            exc=exc,
+                            append_review_notice=True,
+                        )
+                    continue
+                return _finish_budget(
+                    reason,
+                    budget_desc,
                     is_timeout=is_timeout,
                 )
 
@@ -2048,8 +2155,6 @@ def run_bounded_file_tool_loop(
             tool_over = builder.budget.tool_seconds - policy.max_seconds
             wall_over = wall_elapsed - effective_wall_max
             if tool_over > 0 or wall_over > 0:
-                if require_action:
-                    return _partial("time_budget", "Tidsgränsen är nådd.")
                 overtime = max(tool_over, wall_over)
                 grace = min(15.0, policy.max_seconds * 0.25)
                 if (
@@ -2076,13 +2181,9 @@ def run_bounded_file_tool_loop(
                     if (wall_over > 0 and tool_over <= 0)
                     else f"max {int(policy.max_seconds)} sekunder"
                 )
-                return _finish_file_on_budget(
-                    builder=builder,
-                    messages=messages,
-                    phase_completer=phase_completer,
-                    on_progress=on_progress,
-                    reason="Tidsgränsen för filverktyg nåddes. Ingen fil ändrades.",
-                    budget_desc=timeout_desc,
+                return _finish_budget(
+                    "Tidsgränsen är nådd." if require_action else "Tidsgränsen för filverktyg nåddes. Ingen fil ändrades.",
+                    timeout_desc,
                     is_timeout=True,
                 )
             if builder.budget.calls >= 10:

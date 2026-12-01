@@ -29,8 +29,9 @@ def test_tool_schema_registration_and_wp_playbook_rbac(
     monkeypatch: pytest.MonkeyPatch, wp_service_tools, no_openrouter
 ) -> None:
     del no_openrouter
-    assert len(EXTRA_FILE_TOOLS) == 53
+    assert len(EXTRA_FILE_TOOLS) == 56
     assert ALL_FILE_TOOLS == FILE_TOOL_NAMES | EXTRA_FILE_TOOLS
+    assert len(ALL_FILE_TOOLS) == 77
     for name in ALL_FILE_TOOLS:
         assert name in FILE_TOOL_SCHEMAS
     assert "wp_read_theme_plugin_file" not in WP_TOOL_SCHEMAS

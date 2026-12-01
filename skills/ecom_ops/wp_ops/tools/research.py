@@ -12,6 +12,7 @@ import re
 from typing import Any
 
 from ecom_ops.rbac import AccessDenied, Permission, require_permission, resolve_actor
+from ecom_ops.research.tools import get_research_tool_parameters
 from ecom_ops.wp_ops.tools.registry import register_tool
 from ecom_ops.wp_ops.tools.scrub import site_bound_secrets
 from ecom_ops.wp_ops.tools.types import (
@@ -216,22 +217,7 @@ def _run_research_facade(
     group="file",
     label="Sök på webben",
     short_label="Webbsökning",
-    schema={
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["query"],
-        "properties": {
-            "query": {"type": "string", "minLength": 1, "maxLength": 250},
-            "profile": {"type": "string", "default": "deep_general"},
-            "locale": {"type": ["string", "null"]},
-            "freshness_days": {"type": ["integer", "null"], "minimum": 1, "maximum": 3650},
-            "max_results": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5},
-            "domain_hints": {
-                "type": ["array", "null"],
-                "items": {"type": "string"},
-            },
-        },
-    },
+    schema=get_research_tool_parameters("web_search"),
     outcome=_RESEARCH_OUTCOME_FORMATTERS["web_search"],
     in_file_schemas=True,
     in_extra_file_tools=True,
@@ -254,17 +240,7 @@ def handle_web_search(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -
     group="file",
     label="Hämta och extrahera webbsida",
     short_label="Hämta webbsida",
-    schema={
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["url"],
-        "properties": {
-            "url": {"type": "string", "minLength": 1, "maxLength": 2048},
-            "profile": {"type": "string", "default": "deep_general"},
-            "focus_question": {"type": ["string", "null"], "maxLength": 250},
-            "max_chars": {"type": "integer", "minimum": 200, "maximum": 12000, "default": 5000},
-        },
-    },
+    schema=get_research_tool_parameters("web_fetch_extract"),
     outcome=_RESEARCH_OUTCOME_FORMATTERS["web_fetch_extract"],
     in_file_schemas=True,
     in_extra_file_tools=True,
@@ -287,23 +263,7 @@ def handle_web_fetch_extract(tools: Any, ctx: ToolContext, arguments: dict[str, 
     group="file",
     label="Starta asynkron research",
     short_label="Starta research",
-    schema={
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["topic"],
-        "properties": {
-            "topic": {"type": "string", "minLength": 1, "maxLength": 500},
-            "profile": {"type": "string", "default": "deep_general"},
-            "depth": {
-                "type": "string",
-                "enum": ["quick", "standard", "deep"],
-                "default": "standard",
-            },
-            "target_ref": {"type": ["string", "null"]},
-            "market": {"type": ["string", "array", "null"]},
-            "focus": {"type": ["string", "array", "null"]},
-        },
-    },
+    schema=get_research_tool_parameters("web_research_start"),
     outcome=_RESEARCH_OUTCOME_FORMATTERS["web_research_start"],
     in_file_schemas=True,
     in_extra_file_tools=True,
@@ -345,14 +305,7 @@ def handle_web_research_start(tools: Any, ctx: ToolContext, arguments: dict[str,
     group="file",
     label="Kontrollera research-status",
     short_label="Research-status",
-    schema={
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["research_id"],
-        "properties": {
-            "research_id": {"type": "string", "pattern": r"^res-[0-9a-f]{12}$"},
-        },
-    },
+    schema=get_research_tool_parameters("web_research_status"),
     outcome=_RESEARCH_OUTCOME_FORMATTERS["web_research_status"],
     in_file_schemas=True,
     in_extra_file_tools=True,
@@ -376,28 +329,7 @@ def handle_web_research_status(tools: Any, ctx: ToolContext, arguments: dict[str
     group="file",
     label="Hämta research-brief",
     short_label="Hämta research",
-    schema={
-        "type": "object",
-        "additionalProperties": False,
-        "required": ["research_id"],
-        "properties": {
-            "research_id": {"type": "string", "pattern": r"^res-[0-9a-f]{12}$"},
-            "section": {
-                "type": "string",
-                "enum": [
-                    "summary",
-                    "findings",
-                    "recommendations",
-                    "gaps",
-                    "conflicts",
-                    "citations",
-                    "markdown",
-                    "all",
-                ],
-                "default": "summary",
-            },
-        },
-    },
+    schema=get_research_tool_parameters("web_research_get"),
     outcome=_RESEARCH_OUTCOME_FORMATTERS["web_research_get"],
     in_file_schemas=True,
     in_extra_file_tools=True,
@@ -484,9 +416,19 @@ def _build_research_snapshot(
         "additionalProperties": False,
         "required": ["plan_id", "research_id"],
         "properties": {
-            "site_id": {"type": "string"},
-            "plan_id": {"type": "string"},
-            "research_id": {"type": "string", "pattern": r"^res-[0-9a-f]{12}$"},
+            "site_id": {
+                "type": "string",
+                "description": "Registered WordPress site ID (defaults to sticky site when omitted).",
+            },
+            "plan_id": {
+                "type": "string",
+                "description": "Review workspace plan ID ('wr-<12hex>') to attach the research brief to.",
+            },
+            "research_id": {
+                "type": "string",
+                "pattern": r"^res-[0-9a-f]{12}$",
+                "description": "Research job ID matching '^res-[0-9a-f]{12}$'.",
+            },
         },
     },
     outcome=_RESEARCH_OUTCOME_FORMATTERS["wp_workspace_attach_research"],

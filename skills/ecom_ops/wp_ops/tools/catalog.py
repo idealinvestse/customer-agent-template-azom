@@ -561,9 +561,9 @@ def _long_search_empty_hint(search: str, all_tokens: list[str]) -> str | None:
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
-            "search": {"type": "string"},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 30},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "search": {"type": "string", "description": "Kort söksträng med 1–3 nyckelord (max 80 tecken)."},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Max antal produkter att returnera (1–30, standard 15)."},
         },
         "additionalProperties": False,
     },
@@ -790,10 +790,10 @@ def _lookup_live_product_rest(
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
-            "product_id": {"type": ["integer", "string"]},
-            "slug": {"type": "string"},
-            "path": {"type": "string"},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "product_id": {"type": ["integer", "string"], "description": "WooCommerce produkt-ID (positivt heltal, 1–12 siffror)."},
+            "slug": {"type": "string", "description": "Produktens URL-slug (a-z, 0-9, -, _)."},
+            "path": {"type": "string", "description": "Publik produktsökväg (t.ex. '/produkt/carplay-adapter/')."},
         },
         "additionalProperties": False,
     },

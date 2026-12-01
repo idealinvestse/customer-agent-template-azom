@@ -399,6 +399,7 @@ class ResearchService:
         *,
         actor: str = "agent",
         profile_id: str = "deep_general",
+        objective: str | None = None,
         max_chars: int = 5000,
         taint: QueryTaintContext | None = None,
         use_cache: bool = True,
@@ -414,6 +415,9 @@ class ResearchService:
         cfg = load_research_config()
         fw = OutboundQueryFirewall()
         clean_url = fw.check_url(url, taint=taint)
+        clean_objective: str | None = None
+        if objective is not None and str(objective).strip():
+            clean_objective = fw.check_text(str(objective), max_chars=1000, taint=taint)
 
         if not is_mock_mode():
             if kill_switch_active("fetch"):
@@ -427,11 +431,14 @@ class ResearchService:
         char_limit = max(200, min(cfg.egress.max_extracted_chars, int(max_chars)))
         cache_key = ""
         if use_cache and cfg.cache.enabled and not is_mock_mode():
+            cache_filters: dict[str, Any] = {"max_chars": char_limit}
+            if clean_objective:
+                cache_filters["objective"] = clean_objective
             cache_key = self.cache.make_key(
                 "fetch",
                 clean_url,
                 profile_id=profile.id,
-                filters={"max_chars": char_limit},
+                filters=cache_filters,
             )
             cached = self.cache.get(cache_key)
             if isinstance(cached, dict):
@@ -447,6 +454,7 @@ class ResearchService:
                     fres = p_route.extract(
                         clean_url,
                         taint=taint,
+                        objective=clean_objective,
                         max_chars=char_limit,
                         telemetry=self.telemetry,
                         actor=actor_obj.name,
@@ -466,6 +474,7 @@ class ResearchService:
                         fres = e_route.extract(
                             clean_url,
                             taint=taint,
+                            objective=clean_objective,
                             max_chars=char_limit,
                             telemetry=self.telemetry,
                             actor=actor_obj.name,
@@ -561,10 +570,24 @@ class ResearchService:
         clean_topic = " ".join(sanitize_untrusted_text(topic, max_chars=500).split())
         if not clean_topic:
             raise SearchPolicyError("OutboundQueryBlocked: empty_topic")
-        if taint is None and target_ref:
+        if target_ref:
             from ecom_ops.research.engine import resolve_taint_for_target_ref
 
-            taint = resolve_taint_for_target_ref(target_ref, self._store_data_dir())
+            ref_taint = resolve_taint_for_target_ref(target_ref, self._store_data_dir())
+            if taint is None:
+                taint = ref_taint
+            elif ref_taint is not None:
+                taint = QueryTaintContext(
+                    customer_names=tuple(dict.fromkeys((*taint.customer_names, *ref_taint.customer_names))),
+                    emails=tuple(dict.fromkeys((*taint.emails, *ref_taint.emails))),
+                    phones=tuple(dict.fromkeys((*taint.phones, *ref_taint.phones))),
+                    addresses=tuple(dict.fromkeys((*taint.addresses, *ref_taint.addresses))),
+                    postal_codes=tuple(dict.fromkeys((*taint.postal_codes, *ref_taint.postal_codes))),
+                    order_ids=tuple(dict.fromkeys((*taint.order_ids, *ref_taint.order_ids))),
+                    tracking_numbers=tuple(dict.fromkeys((*taint.tracking_numbers, *ref_taint.tracking_numbers))),
+                    case_ids=tuple(dict.fromkeys((*taint.case_ids, *ref_taint.case_ids))),
+                    secrets=tuple(dict.fromkeys((*taint.secrets, *ref_taint.secrets))),
+                )
         fw = OutboundQueryFirewall()
         clean_topic = fw.check_text(clean_topic, max_chars=500, taint=taint)
 

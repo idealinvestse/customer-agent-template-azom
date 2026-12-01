@@ -275,25 +275,71 @@ def resolve_taint_for_target_ref(
     target_ref: str | None,
     data_dir: Path | str | None,
 ) -> QueryTaintContext | None:
-    """Lazily resolve ``QueryTaintContext`` for ``case:<uuid>`` without creating an empty DB."""
+    """Lazily resolve ``QueryTaintContext`` for ``case:<uuid>``, ``wp:...``, or ``wp_site:...``."""
     ref = (target_ref or "").strip()
-    if not ref.startswith("case:") or data_dir is None:
+    if not ref:
         return None
-    case_id = ref.split(":", 1)[1].strip()
-    if not case_id:
-        return None
-    db_path = Path(data_dir) / "cases.db"
-    if not db_path.is_file():
-        return None
-    from ecom_ops.cases.service import build_case_taint_context
-    from ecom_ops.cases.store import CaseStore
+    if ref.startswith("case:"):
+        if data_dir is None:
+            return None
+        case_id = ref.split(":", 1)[1].strip()
+        if not case_id:
+            return None
+        db_path = Path(data_dir) / "cases.db"
+        if not db_path.is_file():
+            return None
+        from ecom_ops.cases.service import build_case_taint_context
+        from ecom_ops.cases.store import CaseStore
 
-    case_store = CaseStore(path=db_path)
-    case_obj = case_store.get(case_id)
-    if case_obj is None:
-        return None
-    messages = case_store.messages(case_id)
-    return build_case_taint_context(case_obj, messages)
+        case_store = CaseStore(path=db_path)
+        case_obj = case_store.get(case_id)
+        if case_obj is None:
+            return None
+        messages = case_store.messages(case_id)
+        return build_case_taint_context(case_obj, messages)
+
+    if ref.startswith(("wp:", "wp_site:")):
+        if ref.startswith("wp_site:"):
+            site_id = ref.split(":", 1)[1].strip()
+        else:
+            parts = ref.split(":")
+            site_id = parts[1].strip() if len(parts) >= 2 else ""
+        if not site_id:
+            return None
+
+        from urllib.parse import urlsplit
+
+        from ecom_ops.wp_ops.registry import load_sites, site_by_id
+        from ecom_ops.wp_ops.tools.scrub import site_bound_secrets
+
+        data_path = Path(data_dir) if data_dir is not None else None
+        try:
+            sites = load_sites(data_dir=data_path)
+        except Exception:
+            sites = ()
+        site_obj = site_by_id(sites, site_id) if sites else None
+
+        secrets_list: list[str] = []
+        if site_obj is not None:
+            for sec in site_bound_secrets(site_obj):
+                if sec and sec not in secrets_list:
+                    secrets_list.append(sec)
+            canon_url = (site_obj.canonical_url or "").strip()
+            if canon_url and canon_url not in secrets_list:
+                secrets_list.append(canon_url)
+            canon_host = (urlsplit(canon_url).hostname or "").strip().lower() if canon_url else ""
+            ssh_host = (site_obj.ssh_host or "").strip()
+            if ssh_host and ssh_host.lower() != canon_host and ssh_host not in secrets_list:
+                secrets_list.append(ssh_host)
+
+        env_key = f"WP_SECRET_{site_id.upper().replace('-', '_')}"
+        env_sec = (os.environ.get(env_key) or "").strip()
+        if env_sec and env_sec not in secrets_list:
+            secrets_list.append(env_sec)
+
+        return QueryTaintContext(secrets=tuple(secrets_list)) if secrets_list else None
+
+    return None
 
 
 def _resolve_taint_for_job(

@@ -199,6 +199,16 @@ def site_content_turn(
     return _read_plugins(domain=domain)
 
 
+def _coerce_limit(value: Any, *, default: int = 20, maximum: int = 100) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(parsed, maximum))
+
+
 def site_tool_result(
     name: str,
     args: dict[str, Any] | None,
@@ -226,7 +236,9 @@ def site_tool_result(
     raw = args if isinstance(args, dict) else {}
     if tool == "list_posts":
         status = "any" if str(raw.get("status") or "") == "any" else "publish"
-        turn = _read_posts(domain=domain, status=status)
+        search = str(raw.get("search") or raw.get("query") or "").strip() or None
+        limit = _coerce_limit(raw.get("limit"), default=20, maximum=100)
+        turn = _read_posts(domain=domain, status=status, search=search, limit=limit)
     elif tool == "show_post":
         post_id = str(raw.get("post_id") or raw.get("id") or "").strip()
         if not post_id:
@@ -719,13 +731,24 @@ def _propose_plugin(write: _Write, *, domain: str | None) -> SiteTurn:
     return _run_wp_read(domain=domain, fail_prefix="Pluginlistan svarade inte", build_turn=_build)
 
 
-def _read_posts(*, domain: str | None, status: str) -> SiteTurn:
+def _read_posts(
+    *,
+    domain: str | None,
+    status: str,
+    search: str | None = None,
+    limit: int = 20,
+) -> SiteTurn:
+    cap = _coerce_limit(limit, default=20, maximum=100)
+
     def _build(wp: Any) -> SiteTurn:
-        rows = wp.list_posts(per_page=20, status=status)
+        kwargs: dict[str, Any] = {"per_page": cap, "status": status}
+        if search:
+            kwargs["search"] = search
+        rows = wp.list_posts(**kwargs)
         sticky = str(rows[0].id) if len(rows) == 1 else None
         return SiteTurn(
             consumed=True,
-            results=[("list_posts", _render_posts(rows, host=_host(wp)))],
+            results=[("list_posts", _render_posts(rows, host=_host(wp), query=search, limit=cap))],
             sticky_post_id=sticky,
         )
 
@@ -777,14 +800,27 @@ def _read_plugins(*, domain: str | None) -> SiteTurn:
     return _run_wp_read(domain=domain, fail_prefix="Pluginlistan svarade inte", build_turn=_build)
 
 
-def _render_posts(rows: list[Any], *, host: str) -> str:
+def _render_posts(
+    rows: list[Any], *, host: str, query: str | None = None, limit: int = 20
+) -> str:
     if not rows:
+        if query:
+            return f"Inga inlägg matchar «{query}» på {host}."
         return f"WordPress {host} svarade med en tom inläggslista."
-    lines = [f"Inlägg på {host} ({len(rows)}):"]
-    for row in rows[:20]:
+    cap = max(1, int(limit))
+    shown = rows[:cap]
+    total = len(rows)
+    truncated = total > len(shown)
+    head = f"Inlägg på {host}"
+    if query:
+        head += f" som matchar «{query}»"
+    lines = [f"{head} ({len(shown)} av {total}):" if truncated else f"{head} ({total}):"]
+    for row in shown:
         lines.append(
             f"- {row.id} | {_plain(row.title)} | {row.status} | {row.link or ''}".rstrip()
         )
+    if truncated:
+        lines.append(f"Visar {len(shown)} av {total} (truncated=true, total={total}).")
     lines.append("Säg ett inläggsnummer, eller «ändra inlägg 5 titel till …».")
     return "\n".join(lines)
 
@@ -816,30 +852,40 @@ def _render_site(settings: dict[str, Any], *, host: str) -> str:
     )
 
 
-def _render_themes(rows: list[dict[str, Any]], *, host: str) -> str:
+def _render_themes(rows: list[dict[str, Any]], *, host: str, limit: int = 40) -> str:
     if not rows:
         return f"WordPress {host} svarade med en tom temalista."
     ordered = _active_first(rows)
-    lines = [f"Teman på {host} ({len(ordered)}):"]
-    for row in ordered[:40]:
+    cap = max(1, int(limit))
+    shown = ordered[:cap]
+    total = len(ordered)
+    truncated = total > len(shown)
+    lines = [f"Teman på {host} ({len(shown)} av {total}):" if truncated else f"Teman på {host} ({total}):"]
+    for row in shown:
         stylesheet = str(row.get("stylesheet") or row.get("name") or "")
         status = _PLUGIN_STATUS_SV.get(str(row.get("status") or ""), str(row.get("status") or ""))
         lines.append(f"- {stylesheet} | {_component_name(row)} | {status}".rstrip())
+    if truncated:
+        lines.append(f"Visar {len(shown)} av {total} (truncated=true, total={total}).")
     lines.append("Temabyte, installation och temafiler görs inte här.")
     return "\n".join(lines)
 
 
-def _render_plugins(rows: list[dict[str, Any]], *, host: str) -> str:
+def _render_plugins(rows: list[dict[str, Any]], *, host: str, limit: int = 40) -> str:
     if not rows:
         return f"WordPress {host} svarade med en tom pluginlista."
     ordered = _active_first(rows)
-    lines = [f"Plugins på {host} ({len(ordered)}):"]
-    for row in ordered[:40]:
+    cap = max(1, int(limit))
+    shown = ordered[:cap]
+    total = len(ordered)
+    truncated = total > len(shown)
+    lines = [f"Plugins på {host} ({len(shown)} av {total}):" if truncated else f"Plugins på {host} ({total}):"]
+    for row in shown:
         plugin_id = str(row.get("plugin") or "")
         status = _PLUGIN_STATUS_SV.get(str(row.get("status") or ""), str(row.get("status") or ""))
         lines.append(f"- {plugin_id} | {_component_name(row)} | {status}".rstrip())
-    if len(ordered) > 40:
-        lines.append(f"Visar 40 av {len(ordered)}.")
+    if truncated:
+        lines.append(f"Visar {len(shown)} av {total} (truncated=true, total={total}).")
     lines.append(
         "Säg «aktivera plugin …» eller «stäng av plugin …». "
         "Inget ändras förrän du trycker Ja."
