@@ -49,7 +49,7 @@ See `docs/WP_SKILL_GUARDRAILS.md` for full shared loop budgets, untrusted-bytes 
 
 1. Call `wp_playbook(topic="plugin_autoupdate_policy")` when needed.
 2. Run `wp_plugin_inventory` and `wp_bridge_health` to inspect current `auto_update` flags, `DISALLOW_FILE_MODS`, `AUTOMATIC_UPDATER_DISABLED`, `WP_AUTO_UPDATE_CORE`, and attached `auto_update_plugin` filter hooks (which can override DB options).
-3. Plan changes via `wp_plan_plugin_autoupdate` (Oscar-only) using `preset` (`"disable_all"`, `"non_critical_only"`, `"security_only"`, `"custom"`) or explicit `changes`.
+3. Plan changes via `wp_plan_plugin_autoupdate` (Oscar-only) using `preset` (`"non_critical_only"`, `"security_only"`, `"disable_all"` / `"all_off"`, `"allowlist_only"`, or `"custom"`; `disable_all` aliases to `all_off`) or explicit `changes`.
 4. Never enable auto-updates on critical WooCommerce/payment plugins or `azom-ops-bridge` without explicit Oscar override (`allow_critical=True`; `azom-ops-bridge` is always refused).
 5. Present `plan_id` (`pau-...`), `plan_sha256`, filter warnings, and `/wp/<site_id>/plugins` for Oscar's hash-pinned execution.
 

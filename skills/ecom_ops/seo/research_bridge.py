@@ -14,6 +14,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ecom_ops.audit import log_action
+from ecom_ops.profile import load_profile
 from ecom_ops.seo.models import normalize_market
 from ecom_ops.seo.planner import validate_link_package_inputs
 from ecom_ops.seo.policy import (
@@ -22,9 +23,10 @@ from ecom_ops.seo.policy import (
     require_seo_read,
 )
 from ecom_ops.seo.vendors import (
-    NO_AUTO_PURCHASE_NOTICE,
-    NORDIC_DISCLOSURE_CHECKLIST,
+    NORDIC_DISCLOSURE_CHECKLIST,  # noqa: F401
+    disclosure_checklist_for_market,
     match_vendors_for_link_package,
+    no_auto_purchase_notice,
 )
 
 _OWN_BRAND_DOMAINS = frozenset({"azom.no", "azom.se", "azom.dk", "mock-shop.example.test"})
@@ -49,19 +51,77 @@ _MARKET_LOCALE: dict[str, str] = {
     "no": "nb-NO",
     "se": "sv-SE",
     "dk": "da-DK",
+    "de": "de-DE",
+    "at": "de-AT",
+    "ch": "de-CH",
+    "fi": "fi-FI",
+    "fr": "fr-FR",
+    "nl": "nl-NL",
+    "uk": "en-GB",
+    "us": "en-US",
+}
+_MARKET_LABEL: dict[str, str] = {
+    "no": "Norge",
+    "se": "Sverige",
+    "dk": "Danmark",
+    "de": "Deutschland",
+    "at": "Österreich",
+    "ch": "Schweiz",
+    "fi": "Finland",
+    "fr": "France",
+    "nl": "Nederland",
+    "uk": "UK",
+    "us": "USA",
+}
+_MARKET_QUERY_LABEL: dict[str, str] = {
+    "no": "Norway NO",
+    "se": "Sweden SE",
+    "dk": "Denmark DK",
+    "de": "Germany DE",
+    "at": "Austria AT",
+    "ch": "Switzerland CH",
+    "fi": "Finland FI",
+    "fr": "France FR",
+    "nl": "Netherlands NL",
+    "uk": "UK",
+    "us": "USA",
 }
 _RECENT_AUDIT_MAX_AGE = timedelta(hours=6)
+
+
+def _own_brand_domains() -> frozenset[str]:
+    prof = load_profile()
+    return frozenset({*prof.domains, "mock-shop.example.test"})
+
+
+def _default_topic_for_market(mkt: str) -> str:
+    prof = load_profile()
+    if prof.customer.lower() == "azom" and mkt in _MARKET_DEFAULT_TOPIC:
+        return _MARKET_DEFAULT_TOPIC[mkt]
+    if prof.niche_terms:
+        return prof.niche_terms[0]
+    if prof.domain_topics:
+        return prof.domain_topics[0]
+    return prof.brand or "e-handel"
 
 
 def _infer_market_for_site(site_id: str, explicit_market: str | None) -> str:
     if explicit_market is not None and str(explicit_market).strip():
         return normalize_market(explicit_market)
+    prof = load_profile()
     sid = str(site_id or "").strip().lower()
-    if sid.endswith(("-se", "_se", ".se")) or "azom-se" in sid or "sweden" in sid:
-        return "se"
-    if sid.endswith(("-dk", "_dk", ".dk")) or "azom-dk" in sid or "denmark" in sid:
-        return "dk"
-    return "no"
+    allowed = tuple(m.strip().lower() for m in prof.markets if m.strip()) or ("no", "se", "dk")
+    for m in allowed:
+        if sid.endswith((f"-{m}", f"_{m}", f".{m}")) or f"-{m}-" in sid:
+            return normalize_market(m)
+    if prof.customer.lower() == "azom":
+        if "azom-se" in sid or "sweden" in sid:
+            return "se"
+        if "azom-dk" in sid or "denmark" in sid:
+            return "dk"
+        if "no" in allowed:
+            return "no"
+    return allowed[0]
 
 
 def _extract_domain(url: str) -> str:
@@ -80,6 +140,8 @@ def _extract_serp_gaps_and_angles(
     angles: list[str] = []
     citations: list[dict[str, Any]] = []
 
+    own_domains = _own_brand_domains()
+    is_azom = load_profile().customer.lower() == "azom"
     for src in sources:
         if not isinstance(src, dict):
             continue
@@ -99,7 +161,7 @@ def _extract_serp_gaps_and_angles(
                     "provider": provider,
                 }
             )
-        if domain and domain not in _OWN_BRAND_DOMAINS and domain not in _AUTHORITY_DOC_DOMAINS:
+        if domain and domain not in own_domains and domain not in _AUTHORITY_DOC_DOMAINS:
             if domain not in competitors:
                 competitors.append(domain)
 
@@ -108,31 +170,47 @@ def _extract_serp_gaps_and_angles(
             g = "Lägg till strukturerad FAQPage + komplett Product JSON-LD (SKU, pris, lagerstatus) för rika sökresultat."
             if g not in gaps:
                 gaps.append(g)
-        if any(k in combined for k in ("canbus", "volvo", "bmw", "passform", "årsmodell", "kompatibilitet", "bilmodel")):
-            g = "Bygg tydlig bilmodells- & årsmodellskompatibilitetstabell (Volvo, VW, BMW, Toyota) med 5-minuters DIY-guide."
-            if g not in gaps:
-                gaps.append(g)
-        if any(k in combined for k in ("dab+", "kulde", "ryggekamera", "bakkamera", "garanti")):
-            g = "Lyft nordiska köpargument: DAB+/backkamerastöd, stabilitet i nordiskt klimat och tydlig 2–3 års garanti."
-            if g not in gaps:
-                gaps.append(g)
-        if any(k in combined for k in ("2-din", "indbygning", "verksted", "verkstad", "værksted", "plug-and-play")):
-            a = f"Jämförelsevinkel ({market.upper()}): {topic} – 5-minuters plug & play vs dyr verkstadsmontering."
-            if a not in angles:
-                angles.append(a)
+        if is_azom:
+            if any(k in combined for k in ("canbus", "volvo", "bmw", "passform", "årsmodell", "kompatibilitet", "bilmodel")):
+                g = "Bygg tydlig bilmodells- & årsmodellskompatibilitetstabell (Volvo, VW, BMW, Toyota) med 5-minuters DIY-guide."
+                if g not in gaps:
+                    gaps.append(g)
+            if any(k in combined for k in ("dab+", "kulde", "ryggekamera", "bakkamera", "garanti")):
+                g = "Lyft nordiska köpargument: DAB+/backkamerastöd, stabilitet i nordiskt klimat och tydlig 2–3 års garanti."
+                if g not in gaps:
+                    gaps.append(g)
+            if any(k in combined for k in ("2-din", "indbygning", "verksted", "verkstad", "værksted", "plug-and-play")):
+                a = f"Jämförelsevinkel ({market.upper()}): {topic} – 5-minuters plug & play vs dyr verkstadsmontering."
+                if a not in angles:
+                    angles.append(a)
 
     if not gaps:
-        gaps.append(
-            f"Differentiera {topic} ({market.upper()}) med kompatibilitetsguide, FAQPage JSON-LD och tydlig nordisk garanti."
-        )
+        if is_azom:
+            gaps.append(
+                f"Differentiera {topic} ({market.upper()}) med kompatibilitetsguide, FAQPage JSON-LD och tydlig nordisk garanti."
+            )
+        else:
+            gaps.append(
+                f"Differentiera {topic} ({market.upper()}) med tydlig köpguide, FAQPage JSON-LD och transparenta villkor."
+            )
     if not angles:
-        angles.append(
-            f"Redaktionell köpguide ({market.upper()}): bästa {topic} med fokus på snabb DIY-montering utan verkstad."
-        )
+        if is_azom:
+            angles.append(
+                f"Redaktionell köpguide ({market.upper()}): bästa {topic} med fokus på snabb DIY-montering utan verkstad."
+            )
+        else:
+            angles.append(
+                f"Redaktionell köpguide ({market.upper()}): bästa {topic} med fokus på kvalitet, material och passform."
+            )
     if len(angles) < 2:
-        angles.append(
-            f"Teknisk jämförelse ({market.upper()}): trådlös CarPlay-skärm vs adapter – vad passar din bil?"
-        )
+        if is_azom:
+            angles.append(
+                f"Teknisk jämförelse ({market.upper()}): trådlös CarPlay-skärm vs adapter – vad passar din bil?"
+            )
+        else:
+            angles.append(
+                f"Jämförelseguide ({market.upper()}): välj rätt modell och storlek inom {topic}."
+            )
 
     return competitors[:8], gaps[:6], angles[:5], citations[:8]
 
@@ -200,13 +278,14 @@ def gather_seo_serp_context(
     )
 
     mkt = normalize_market(market)
-    clean_topic = " ".join(str(topic or "").strip().split()) or _MARKET_DEFAULT_TOPIC[mkt]
+    clean_topic = " ".join(str(topic or "").strip().split()) or _default_topic_for_market(mkt)
     extra_kws = [
         " ".join(str(k).strip().split())
         for k in (focus_keywords or [])
         if str(k or "").strip()
     ]
-    market_label = {"no": "Norge", "se": "Sverige", "dk": "Danmark"}[mkt]
+    market_label = _MARKET_LABEL.get(mkt, mkt.upper())
+    locale_code = _MARKET_LOCALE.get(mkt, f"{mkt}-{mkt.upper()}")
 
     fw = OutboundQueryFirewall()
     taint = _site_taint_context(site_id)
@@ -221,7 +300,7 @@ def gather_seo_serp_context(
             clean_query,
             actor=actor,
             profile_id="seo_content_radar",
-            locale=_MARKET_LOCALE[mkt],
+            locale=locale_code,
             country=mkt.upper(),
             max_results=5,
             taint=taint,
@@ -264,7 +343,7 @@ def gather_seo_serp_context(
                 depth="standard",
                 target_ref=f"seo:{site_id}",
                 markets=[mkt.upper()],
-                locale=_MARKET_LOCALE[mkt],
+                locale=locale_code,
                 country=mkt.upper(),
                 taint=taint,
                 start_worker=False,
@@ -326,7 +405,8 @@ def vet_link_vendors_via_web(
     web_provenance = "curated_catalog"
 
     if include_web_research and not anchor_guardrail_blocked:
-        market_label = {"no": "Norway NO", "se": "Sweden SE", "dk": "Denmark DK"}[mkt]
+        market_label = _MARKET_QUERY_LABEL.get(mkt, mkt.upper())
+        locale_code = _MARKET_LOCALE.get(mkt, f"{mkt}-{mkt.upper()}")
         raw_query = (
             f"white-hat link building marketplace {market_label} Bazoom WhitePress Linkhouse PRNEWS Getfluence Seeders"
         )
@@ -339,7 +419,7 @@ def vet_link_vendors_via_web(
                 clean_query,
                 actor=actor,
                 profile_id="seo_vendor_vetting",
-                locale=_MARKET_LOCALE[mkt],
+                locale=locale_code,
                 country=mkt.upper(),
                 max_results=7,
             )
@@ -460,7 +540,7 @@ def run_autonomous_seo_pipeline(
 
     clean_topic = " ".join(str(topic or "").strip().split())
     if not clean_topic:
-        clean_topic = gsc_keywords[0] if gsc_keywords else _MARKET_DEFAULT_TOPIC[mkt]
+        clean_topic = gsc_keywords[0] if gsc_keywords else _default_topic_for_market(mkt)
 
     # 2 & 5 (independent network steps): run SERP Research + Vetted Vendor Search concurrently
     if include_web_research and include_vendor_vetting:
@@ -574,8 +654,8 @@ def run_autonomous_seo_pipeline(
             "selected_vendor_id": None,
             "candidates": [],
             "rejected_candidates": [],
-            "disclosure_checklist": list(NORDIC_DISCLOSURE_CHECKLIST[mkt]),
-            "no_auto_purchase_notice": NO_AUTO_PURCHASE_NOTICE,
+            "disclosure_checklist": list(disclosure_checklist_for_market(mkt)),
+            "no_auto_purchase_notice": no_auto_purchase_notice(),
             "citations": [],
             "web_vetting_used": False,
             "web_vetting_status": "skipped",
@@ -603,7 +683,7 @@ def run_autonomous_seo_pipeline(
         "recommended_link_count": vendor_sel.get("recommended_link_count", count),
         "web_vetting_used": bool(vendor_sel.get("web_vetting_used", False)),
         "web_vetting_status": str(vendor_sel.get("web_vetting_status") or ""),
-        "disclosure_checklist": list(vendor_sel.get("disclosure_checklist") or NORDIC_DISCLOSURE_CHECKLIST[mkt]),
+        "disclosure_checklist": list(vendor_sel.get("disclosure_checklist") or disclosure_checklist_for_market(mkt)),
         "citations": list(vendor_sel.get("citations") or []),
     }
 
@@ -704,7 +784,7 @@ def run_autonomous_seo_pipeline(
             "research_job_id": serp_ctx.get("research_job_id"),
             "executed": False,
             "external_order_placed": False,
-            "no_auto_purchase_notice": NO_AUTO_PURCHASE_NOTICE,
+            "no_auto_purchase_notice": no_auto_purchase_notice(),
         },
     }
 

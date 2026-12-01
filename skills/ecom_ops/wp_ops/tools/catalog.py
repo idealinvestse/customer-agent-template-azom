@@ -7,6 +7,7 @@ import sys
 import urllib.parse
 from typing import Any
 
+from ecom_ops.profile import DEFAULT_GENERIC_SEARCH_STOP_TOKENS, load_profile
 from ecom_ops.wp_ops.file_changes import rest_reads_allowed as _default_rest_reads_allowed
 from ecom_ops.wp_ops.models import Site
 from ecom_ops.wp_ops.review_workspace import ReviewError
@@ -20,10 +21,11 @@ from ecom_ops.wp_ops.tools.html_parse import (
 from ecom_ops.wp_ops.tools.registry import count_outcome, register_tool
 from ecom_ops.wp_ops.tools.types import (
     PRODUCT_ID_RE,
-    PRODUCT_LINK_PATH_RE,
+    PRODUCT_LINK_PATH_RE,  # noqa: F401
     PRODUCT_SLUG_RE,
     ToolContext,
     ToolOutput,
+    product_link_path_re,
 )
 from ecom_ops.wp_ops.tools.validation import error_payload, short_text
 
@@ -78,17 +80,42 @@ def format_store_price(prices: dict[str, Any], field: str) -> str:
     return f"{formatted} {currency}".strip() if currency else formatted
 
 
+_TLD_CURRENCY_MAP: dict[str, str] = {
+    ".no": "NOK",
+    ".dk": "DKK",
+    ".se": "SEK",
+    ".de": "EUR",
+    ".fr": "EUR",
+    ".at": "EUR",
+    ".nl": "EUR",
+    ".fi": "EUR",
+    ".be": "EUR",
+    ".es": "EUR",
+    ".it": "EUR",
+    ".pt": "EUR",
+    ".ie": "EUR",
+    ".lu": "EUR",
+    ".uk": "GBP",
+    ".ch": "CHF",
+    ".us": "USD",
+}
+
+
 def infer_site_currency(site_obj: Site, price_text: str = "") -> str:
-    text_up = str(price_text or "").upper()
-    for code in ("NOK", "SEK", "DKK", "EUR", "USD"):
+    raw_text = str(price_text or "")
+    text_up = raw_text.upper()
+    for code in ("NOK", "SEK", "DKK", "EUR", "GBP", "CHF", "USD"):
         if code in text_up:
             return code
-    host = (urllib.parse.urlparse(str(site_obj.canonical_url or "")).hostname or "").lower()
-    if host.endswith(".no"):
-        return "NOK"
-    if host.endswith(".dk"):
-        return "DKK"
-    return "SEK"
+    if "€" in raw_text:
+        return "EUR"
+    if "£" in raw_text:
+        return "GBP"
+    host = (urllib.parse.urlparse(str(site_obj.canonical_url or "")).hostname or "").lower().rstrip(".")
+    for suffix, curr in _TLD_CURRENCY_MAP.items():
+        if host.endswith(suffix):
+            return curr
+    return (load_profile().default_currency or "SEK").strip().upper()
 
 
 def extract_id_list(raw: Any, *, limit: int = 6) -> list[int]:
@@ -152,7 +179,9 @@ def product_path_from_url(tools: Any, url_or_path: Any, *, fallback_slug: str = 
             pass
     slug = fallback_slug.strip().lower()
     if slug and PRODUCT_SLUG_RE.fullmatch(slug):
-        return f"/produkt/{slug}/"
+        prefixes = load_profile().product_path_prefixes
+        prefix = prefixes[0].strip("/") if prefixes else "produkt"
+        return f"/{prefix}/{slug}/"
     return "/"
 
 
@@ -271,50 +300,18 @@ def normalize_product_detail(tools: Any, site_obj: Site, row: dict[str, Any]) ->
     }
 
 
-_GENERIC_PRODUCT_SEARCH_TOKENS: frozenset[str] = frozenset(
-    {
-        "azom",
-        "multimedia",
-        "spiller",
-        "spelare",
-        "bilstereo",
-        "bilradio",
-        "radio",
-        "stereo",
-        "enhet",
-        "skärm",
-        "skarm",
-        "skjerm",
-        "dab",
-        "dab+",
-        "gps",
-        "ips",
-        "hd",
-        "qled",
-        "2din",
-        "1din",
-        "carplay",
-        "android",
-        "auto",
-        "pro",
-        "plus",
-        "max",
-        "universal",
-        "till",
-        "til",
-        "for",
-        "för",
-        "med",
-        "och",
-        "og",
-    }
-)
+_GENERIC_PRODUCT_SEARCH_TOKENS: frozenset[str] = frozenset(DEFAULT_GENERIC_SEARCH_STOP_TOKENS)
+
+
+def _generic_search_stop_tokens() -> frozenset[str]:
+    tokens = load_profile().generic_search_stop_tokens
+    return frozenset(tokens) if tokens else _GENERIC_PRODUCT_SEARCH_TOKENS
 
 
 def _tokenize_product_search(search: str) -> list[str]:
     seen: set[str] = set()
     tokens: list[str] = []
-    for tok in re.findall(r"[A-Za-z0-9åäöøæÅÄÖØÆ+-]+", str(search or "").lower()):
+    for tok in re.findall(r"[A-Za-z0-9åäöøæüößÅÄÖØÆÜ+-]+", str(search or "").lower()):
         clean = tok.strip("+-")
         if len(clean) < 2 or clean in seen:
             continue
@@ -327,7 +324,8 @@ def _distinctive_search_plan(search: str) -> tuple[str | None, list[str], list[s
     tokens = _tokenize_product_search(search)
     if len(tokens) < 3:
         return None, tokens, tokens
-    distinctive = [t for t in tokens if t not in _GENERIC_PRODUCT_SEARCH_TOKENS]
+    stop_tokens = _generic_search_stop_tokens()
+    distinctive = [t for t in tokens if t not in stop_tokens]
     if not distinctive:
         distinctive = list(tokens)
     alpha_long = [t for t in distinctive if any(ch.isalpha() for ch in t) and len(t) >= 4]
@@ -380,7 +378,9 @@ def extract_products_from_html(
 
     needle = search.strip().lower()
     all_tokens = _tokenize_product_search(search) if needle else []
-    distinctive = [t for t in all_tokens if t not in _GENERIC_PRODUCT_SEARCH_TOKENS] or all_tokens
+    stop_tokens = _generic_search_stop_tokens()
+    distinctive = [t for t in all_tokens if t not in stop_tokens] or all_tokens
+    path_re = product_link_path_re()
     candidates = parse_product_links(raw_html)
     seen_paths: dict[str, dict[str, Any]] = {}
     token_candidates: dict[str, tuple[int, int, dict[str, Any]]] = {}
@@ -391,7 +391,7 @@ def extract_products_from_html(
         if parsed.hostname and parsed.hostname.lower() not in allowed_hosts:
             continue
         cand_path = parsed.path or ""
-        match = PRODUCT_LINK_PATH_RE.fullmatch(cand_path)
+        match = path_re.fullmatch(cand_path)
         if not match:
             continue
         slug = match.group(1).lower()
@@ -890,7 +890,8 @@ def handle_get_product(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) 
     elif detail and detail.get("path") and detail["path"] != "/":
         html_paths.append(str(detail["path"]))
     elif slug:
-        html_paths.extend([f"/produkt/{slug}/", f"/product/{slug}/"])
+        prefixes = load_profile().product_path_prefixes or ("produkt", "product")
+        html_paths.extend(f"/{p.strip('/')}/{slug}/" for p in prefixes[:4] if p.strip("/"))
 
     if html_paths and (
         detail is None or has_path or not detail.get("button_text") or not detail.get("price")

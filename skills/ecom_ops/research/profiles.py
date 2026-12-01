@@ -10,6 +10,7 @@ import re
 from dataclasses import replace
 from typing import Any
 
+from ecom_ops.profile import DEFAULT_DOMAIN_TOPICS, load_profile
 from ecom_ops.research.config import load_research_config
 from ecom_ops.research.models import SearchProfile
 
@@ -833,14 +834,111 @@ def _merge_profile(base: SearchProfile, override: dict[str, Any] | None) -> Sear
     return replace(base, **kwargs)
 
 
+def _adapt_profile_for_customer(pid: str, prof: SearchProfile) -> SearchProfile:
+    cust = load_profile()
+    is_azom_default = (
+        cust.customer.lower() == "azom"
+        and cust.markets == ("se", "no", "dk")
+        and cust.domain_topics == DEFAULT_DOMAIN_TOPICS
+    )
+    if is_azom_default:
+        return prof
+
+    mkts_up = tuple(m.upper() for m in cust.markets if m) or ("SE",)
+    mkts_low = tuple(m.lower() for m in cust.markets if m) or ("se",)
+    mkts_label = "/".join(mkts_up)
+    topics = cust.domain_topics or cust.niche_terms
+    topics_str = ", ".join(topics[:4]) if topics else "e-handel"
+    brand = cust.brand or cust.customer
+
+    updates: dict[str, Any] = {}
+    if pid == "design_inspiration":
+        updates["market_defaults"] = ("en", *mkts_low)
+        updates["deliverable_sections"] = (
+            "Visuella mönster",
+            "Konverteringsprinciper",
+            f"Marknadsanpassning ({mkts_label})",
+            "Källbelägg [S#]",
+        )
+    elif pid == "conversion_teardown":
+        updates["market_defaults"] = ("en", *mkts_up)
+    elif pid == "product_spec_deep":
+        updates["market_defaults"] = ("en", *mkts_up[:2])
+        if cust.customer.lower() != "azom":
+            updates["title"] = f"Produkt- & Sortimentsspecifikation ({brand})"
+            updates["description"] = (
+                f"Product specifications, materials, sizing, and catalog copy facts for {brand} ({topics_str})."
+            )
+            updates["goal"] = (
+                f"Verifiera produktspecifikationer, material, storlekar/varianter och skötselråd för {topics_str}."
+            )
+            updates["when_to_use"] = (
+                "Före produktbeskrivning (`product-desc --research`) eller specifikationsverifiering."
+            )
+            updates["query_templates"] = (
+                "{topic} technical specifications materials sizing guide",
+                "{topic} {market} specifikation material skötselråd",
+                "{topic} {market} product details standards",
+            )
+            updates["authority_domains"] = ()
+    elif pid == "deep_general":
+        updates["market_defaults"] = (*mkts_up[:1], "en")
+    elif pid in {"marketing_intel", "quick_pulse", "metasearch_triangulation"}:
+        updates["market_defaults"] = (*mkts_up, "en")
+    elif pid == "competitor_market":
+        updates["market_defaults"] = mkts_up
+        if cust.customer.lower() != "azom":
+            updates["title"] = f"Konkurrent- & Marknadsanalys ({mkts_label})"
+            updates["description"] = (
+                f"E-commerce and {topics_str} positioning, USP, and market research ({mkts_label})."
+            )
+            updates["goal"] = (
+                f"Kartlägg konkurrenter för {brand} ({topics_str}), positionering, prisnivåer och USP:ar på {mkts_label}."
+            )
+            updates["when_to_use"] = (
+                f"Vid marknads-, konkurrent- eller sortimentsanalyser över {mkts_label}."
+            )
+            updates["query_templates"] = (
+                "{topic} {market} marknad konkurrenter positionering",
+                "{topic} {market} pris garanti leverans villkor",
+                "{topic} {market} ecommerce market comparison",
+            )
+    elif pid == "seo_content_radar":
+        updates["market_defaults"] = mkts_up
+        if cust.customer.lower() != "azom":
+            updates["description"] = (
+                f"Search intent ({mkts_label}), PAA questions, schema markup, and copy differentiation angles."
+            )
+            updates["goal"] = (
+                f"Identifiera sökintentioner ({mkts_label}), vanliga köparfrågor, innehållsluckor och SEO-struktur."
+            )
+    elif pid == "seo_vendor_vetting":
+        updates["market_defaults"] = mkts_up
+        if cust.customer.lower() != "azom":
+            updates["description"] = (
+                f"Vetting European white-hat SEO link marketplaces and digital PR suppliers ({mkts_label})."
+            )
+            updates["deliverable_sections"] = (
+                "Granskade länkleverantörer",
+                "Anti-PBN & transparensbedömning",
+                f"Marknadstäckning ({mkts_label})",
+                "Rekommendation & annonsmärkning [S#]",
+            )
+    elif pid in {"support_fact_check", "regulatory_compliance"}:
+        updates["market_defaults"] = mkts_up
+
+    return replace(prof, **updates) if updates else prof
+
+
 def _merged_catalog() -> dict[str, SearchProfile]:
     cfg = load_research_config()
     out: dict[str, SearchProfile] = {}
     for pid, base in _BUILTIN_PROFILES.items():
-        out[pid] = _merge_profile(base, cfg.profiles.get(pid))
+        merged = _merge_profile(base, cfg.profiles.get(pid))
+        out[pid] = _adapt_profile_for_customer(pid, merged)
     for pid, raw in cfg.profiles.items():
         if pid not in out and isinstance(raw, dict):
-            out[pid] = _merge_profile(SearchProfile(id=pid), raw)
+            out[pid] = _adapt_profile_for_customer(pid, _merge_profile(SearchProfile(id=pid), raw))
     return out
 
 
@@ -895,6 +993,16 @@ def recommend_profile(
     for pid, pat, weight in _RECOMMEND_RULES:
         if pid in scores and pat.search(text):
             scores[pid] += weight
+
+    cust = load_profile()
+    low_text = text.lower()
+    if cust.domain_topics and any(t.lower() in low_text for t in cust.domain_topics if t):
+        if re.search(r"\b(?:specifikation\w*|material\w*|storlek\w*|produkt\w*|katalog\w*|sizing|guide)\b", text, re.I):
+            if "product_spec_deep" in scores:
+                scores["product_spec_deep"] += 5
+        if re.search(r"\b(?:konkurrent\w*|marknad\w*|pris\w*|competitor\w*|market\w*)\b", text, re.I):
+            if "competitor_market" in scores:
+                scores["competitor_market"] += 4
 
     if norm_amb:
         for pid, prof in catalog.items():

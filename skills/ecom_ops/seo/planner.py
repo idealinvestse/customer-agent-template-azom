@@ -10,14 +10,16 @@ import re
 from pathlib import Path
 from typing import Any
 
+from ecom_ops.profile import CustomerProfile, load_profile
 from ecom_ops.seo.models import (
-    GSC_NOT_CONNECTED_NOTE,
+    GSC_NOT_CONNECTED_NOTE,  # noqa: F401
     VALID_CAMPAIGN_TYPES,
     KeywordCluster,
     LinkPackageOrder,
     LinkTargetSpec,
     SeoCampaign,
     SeoStrategy,
+    default_gsc_not_connected_note,
     new_seo_id,
     normalize_market,
     utc_now_iso,
@@ -29,7 +31,10 @@ from ecom_ops.seo.policy import (
     is_generic_filename,
     recommend_natural_anchors,
 )
-from ecom_ops.seo.vendors import NORDIC_DISCLOSURE_CHECKLIST
+from ecom_ops.seo.vendors import (  # noqa: F401
+    NORDIC_DISCLOSURE_CHECKLIST,
+    disclosure_checklist_for_market,
+)
 from ecom_ops.wp_ops.config import is_mock_mode
 
 LINK_PACKAGE_MIN_BUDGET_SEK = 1000.0
@@ -156,6 +161,168 @@ _MARKET_META: dict[str, dict[str, str]] = {
     },
 }
 
+_EXTENDED_MARKET_META: dict[str, dict[str, str]] = {
+    "de": {
+        "name": "Tyskland",
+        "language": "de-DE",
+        "language_name": "Deutsch",
+        "tld": ".de",
+        "currency": "EUR",
+        "best_prefix": "beste",
+        "discover_verb": "Entdecken Sie",
+        "desc_suffix": "Top-Qualität, schnelle Lieferung und transparente Konditionen. Jetzt Sortiment entdecken!",
+        "h2_what_is": "Was ist {kw} und worauf kommt es an?",
+        "h2_compat": "Materialien, Größen & Passform",
+        "h2_steps": "Kaufberatung & Pflegehinweise",
+        "h2_faq": "Häufige Fragen (FAQ)",
+    },
+    "at": {
+        "name": "Österrike",
+        "language": "de-AT",
+        "language_name": "Deutsch (AT)",
+        "tld": ".at",
+        "currency": "EUR",
+        "best_prefix": "beste",
+        "discover_verb": "Entdecken Sie",
+        "desc_suffix": "Top-Qualität, schnelle Lieferung nach Österreich und transparente Konditionen.",
+        "h2_what_is": "Was ist {kw} und worauf kommt es an?",
+        "h2_compat": "Materialien, Größen & Passform",
+        "h2_steps": "Kaufberatung & Pflegehinweise",
+        "h2_faq": "Häufige Fragen (FAQ)",
+    },
+    "ch": {
+        "name": "Schweiz",
+        "language": "de-CH",
+        "language_name": "Deutsch (CH)",
+        "tld": ".ch",
+        "currency": "CHF",
+        "best_prefix": "beste",
+        "discover_verb": "Entdecken Sie",
+        "desc_suffix": "Top-Qualität, schnelle Lieferung in die Schweiz und transparente Konditionen.",
+        "h2_what_is": "Was ist {kw} und worauf kommt es an?",
+        "h2_compat": "Materialien, Größen & Passform",
+        "h2_steps": "Kaufberatung & Pflegehinweise",
+        "h2_faq": "Häufige Fragen (FAQ)",
+    },
+    "fr": {
+        "name": "Frankrike",
+        "language": "fr-FR",
+        "language_name": "Français",
+        "tld": ".fr",
+        "currency": "EUR",
+        "best_prefix": "meilleur",
+        "discover_verb": "Découvrez",
+        "desc_suffix": "Livraison rapide et qualité sélectionnée.",
+        "h2_what_is": "Qu'est-ce que {kw} ?",
+        "h2_compat": "Matières, tailles & variantes",
+        "h2_steps": "Guide d'achat et entretien",
+        "h2_faq": "Questions fréquentes (FAQ)",
+    },
+    "nl": {
+        "name": "Nederländerna",
+        "language": "nl-NL",
+        "language_name": "Nederlands",
+        "tld": ".nl",
+        "currency": "EUR",
+        "best_prefix": "beste",
+        "discover_verb": "Ontdek",
+        "desc_suffix": "Snelle levering en topkwaliteit.",
+        "h2_what_is": "Wat is {kw}?",
+        "h2_compat": "Materialen, maten & varianten",
+        "h2_steps": "Koopgids & onderhoud",
+        "h2_faq": "Veelgestelde vragen (FAQ)",
+    },
+    "fi": {
+        "name": "Finland",
+        "language": "fi-FI",
+        "language_name": "Suomi",
+        "tld": ".fi",
+        "currency": "EUR",
+        "best_prefix": "paras",
+        "discover_verb": "Tutustu",
+        "desc_suffix": "Nopea toimitus ja huolella valittu valikoima.",
+        "h2_what_is": "Mikä on {kw}?",
+        "h2_compat": "Materiaalit, koot ja vaihtoehdot",
+        "h2_steps": "Osto-opas ja hoito-ohjeet",
+        "h2_faq": "Usein kysytyt kysymykset (FAQ)",
+    },
+    "uk": {
+        "name": "Storbritannien",
+        "language": "en-GB",
+        "language_name": "English (UK)",
+        "tld": ".uk",
+        "currency": "GBP",
+        "best_prefix": "best",
+        "discover_verb": "Explore",
+        "desc_suffix": "Fast delivery, quality materials, and transparent returns.",
+        "h2_what_is": "What is {kw}?",
+        "h2_compat": "Materials, sizing & variants",
+        "h2_steps": "Buying & care guide",
+        "h2_faq": "Frequently Asked Questions (FAQ)",
+    },
+    "us": {
+        "name": "USA",
+        "language": "en-US",
+        "language_name": "English (US)",
+        "tld": ".us",
+        "currency": "USD",
+        "best_prefix": "best",
+        "discover_verb": "Explore",
+        "desc_suffix": "Fast shipping, quality craftsmanship, and easy returns.",
+        "h2_what_is": "What is {kw}?",
+        "h2_compat": "Materials, sizing & variants",
+        "h2_steps": "Buying & care guide",
+        "h2_faq": "Frequently Asked Questions (FAQ)",
+    },
+}
+
+
+def _resolve_market_meta(mkt: str, prof: CustomerProfile | None = None) -> dict[str, str]:
+    profile = prof or load_profile()
+    is_azom = profile.customer.lower() == "azom"
+    brand = profile.brand or "Azom"
+    if is_azom and mkt in _MARKET_META:
+        return dict(_MARKET_META[mkt])
+    base = dict(_MARKET_META.get(mkt) or _EXTENDED_MARKET_META.get(mkt) or {})
+    domain = profile.domain_for_market(mkt)
+    topics = profile.niche_terms or profile.domain_topics or (brand.lower(),)
+    primary_topic = topics[0]
+    secondary_topic = topics[1] if len(topics) > 1 else f"{primary_topic} {mkt.upper()}"
+    if not base:
+        base = {
+            "name": mkt.upper(),
+            "language": f"{mkt}-{mkt.upper()}",
+            "language_name": mkt.upper(),
+            "tld": f".{mkt}",
+            "currency": profile.default_currency or "EUR",
+            "best_prefix": "best",
+            "discover_verb": "Explore",
+            "desc_suffix": "Fast shipping and curated quality.",
+            "h2_what_is": "What is {kw}?",
+            "h2_compat": "Materials, sizing & variants",
+            "h2_steps": "Buying & care guide",
+            "h2_faq": "FAQ",
+        }
+    base["domain"] = domain
+    base["carplay_term"] = primary_topic
+    base["adapter_term"] = secondary_topic
+    base["android_term"] = f"{primary_topic} {base['best_prefix']}"
+    base["install_term"] = f"{primary_topic} guide"
+    if not is_azom:
+        if mkt in {"de", "at", "ch"}:
+            base["cta_tpl"] = f"Entdecken Sie die Auswahl bei {brand} ({{domain}})"
+            base["h2_compat"] = "Materialien, Größen & Passform"
+            base["h2_steps"] = "Kaufberatung & Pflegehinweise"
+            base["desc_suffix"] = f"Entdecken Sie hochwertige Auswahl bei {brand}. Schnelle Lieferung & Top-Qualität."
+        else:
+            base["cta_tpl"] = f"Se hela sortimentet hos {brand} ({{domain}})"
+            base["h2_compat"] = "Material, storlekar & varianter"
+            base["h2_steps"] = "Köp- & skötselguide"
+            base["desc_suffix"] = f"Utforska sortimentet hos {brand}. Snabb leverans och hög kvalitet."
+    else:
+        base.setdefault("cta_tpl", f"Se hela sortimentet hos {brand} ({{domain}})")
+    return base
+
 
 def _collect_marketing_and_research_signals(
     *,
@@ -218,11 +385,14 @@ def _collect_marketing_and_research_signals(
 
 def _classify_search_intent(keyword: str) -> tuple[str, str]:
     low = str(keyword or "").lower()
-    if any(w in low for w in ("köp", "kjøp", "køb", "pris", "erbjudande", "tilbud", "beställ", "skärm", "skjerm", "skærm", "adapter")):
+    prof = load_profile()
+    brand_low = (prof.brand or "azom").strip().lower()
+    cust_low = (prof.customer or "azom").strip().lower()
+    if any(w in low for w in ("köp", "kjøp", "køb", "kaufen", "pris", "preis", "erbjudande", "tilbud", "beställ", "bestellen", "skärm", "skjerm", "skærm", "adapter")):
         return "transactional", "bofu"
-    if any(w in low for w in ("bäst", "bästa", "beste", "bedste", "test", "jämför", "sammenlign", "recension", "volvo", "bmw", "vw", "toyota")):
+    if any(w in low for w in ("bäst", "bästa", "beste", "bedste", "test", "jämför", "sammenlign", "vergleich", "recension", "volvo", "bmw", "vw", "toyota")):
         return "commercial", "mofu"
-    if any(w in low for w in ("azom", "login", "kontakt", "leverans", "garanti")):
+    if any(w in low for w in (brand_low, cust_low, "azom", "login", "kontakt", "leverans", "versand", "garanti")):
         return "navigational", "bofu"
     return "informational", "tofu"
 
@@ -247,9 +417,15 @@ def build_strategy(
     serp_research: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Generate a structured Swedish/Nordic SEO Strategy combining audit + GSC + GA4/Ads + Research."""
+    prof = load_profile()
+    is_azom = prof.customer.lower() == "azom"
+    brand = prof.brand or "Azom"
     mkt = normalize_market(market)
-    mm = _MARKET_META[mkt]
-    clean_title = " ".join(str(title or "").strip().split()) or f"Nordisk SEO-strategi – {mm['name']}"
+    mm = _resolve_market_meta(mkt, prof)
+    mkts_code = "/".join(m.upper() for m in prof.markets) or "NO/SE/DK"
+    mkts_domains = ", ".join(prof.domain_for_market(m) for m in prof.markets) or mm["domain"]
+    default_strat_prefix = "Nordisk SEO-strategi" if is_azom else f"{brand} SEO-strategi"
+    clean_title = " ".join(str(title or "").strip().split()) or f"{default_strat_prefix} – {mm['name']}"
     gsc_qw = gsc_quick_wins or (
         latest_audit.get("gsc_quick_wins") if isinstance(latest_audit, dict) else None
     )
@@ -262,6 +438,13 @@ def build_strategy(
             str(r.get("query") or "").strip()
             for r in gsc_strike[:3]
             if str(r.get("query") or "").strip()
+            and (
+                is_azom
+                or not (
+                    is_mock_mode()
+                    and any(tok in str(r.get("query") or "").lower() for tok in ("carplay", "azom"))
+                )
+            )
         ]
         topics = list(
             dict.fromkeys(
@@ -341,19 +524,27 @@ def build_strategy(
         f"Denna 90-dagars SEO-strategi för {mm['name']} ({mm['domain']}) fokuserar på att driva "
         f"lönsam organisk e-handelstrafik inom {', '.join(topics[:3])}. "
         f"{audit_note}{gsc_summary_note}{serp_note}{lp_note}{ads_note}"
-        f"Målet är att kombinera teknisk spets (hreflang NO/SE/DK, Product/FAQ JSON-LD), "
+        f"Målet är att kombinera teknisk spets (hreflang {mkts_code}, Product/FAQ JSON-LD), "
         f"konverteringsstarka produkt- och kategorisidor samt naturlig auktoritetstillväxt. "
         f"{research_note}"
     ).strip()
 
     # Build topic clusters
     clusters: list[dict[str, Any]] = []
-    pillar_templates = [
-        ("/kategori/apple-carplay/", "P1", "Hög kommersiell konvertering"),
-        ("/kategori/carplay-adapter/", "P1", "Hög sökvolym & låg friktion"),
-        ("/kategori/android-auto/", "P2", "Breddar målgruppen utanför iOS"),
-        ("/guide/montera-carplay/", "P2", "Bygger topikal auktoritet & internlänkar till produkter"),
-    ]
+    if is_azom:
+        pillar_templates = [
+            ("/kategori/apple-carplay/", "P1", "Hög kommersiell konvertering"),
+            ("/kategori/carplay-adapter/", "P1", "Hög sökvolym & låg friktion"),
+            ("/kategori/android-auto/", "P2", "Breddar målgruppen utanför iOS"),
+            ("/guide/montera-carplay/", "P2", "Bygger topikal auktoritet & internlänkar till produkter"),
+        ]
+    else:
+        cat_seg = "kategorie" if mkt in {"de", "at", "ch"} else "category"
+        prod_prefix = prof.product_path_prefixes[0].strip("/") if prof.product_path_prefixes else "produkt"
+        pillar_templates = [
+            (f"/{cat_seg}/{re.sub(r'[^a-z0-9]+', '-', t.lower()).strip('-') or 'sortiment'}/" if idx % 2 == 0 else f"/{prod_prefix}/{re.sub(r'[^a-z0-9]+', '-', t.lower()).strip('-') or 'topp'}/", "P1" if idx < 2 else "P2", "Hög kommersiell konvertering" if idx < 2 else "Bygger topikal auktoritet & internlänkar")
+            for idx, t in enumerate(topics[:4])
+        ] or [(f"/{cat_seg}/all/", "P1", "Hög kommersiell konvertering")]
     for idx, topic in enumerate(topics[:5]):
         pillar_url, prio, impact = pillar_templates[idx % len(pillar_templates)]
         intent, funnel = _classify_search_intent(topic)
@@ -376,78 +567,100 @@ def build_strategy(
                 content_action=(
                     "Optimera kategorisida + topp-3 produktsidor med H2-köpguide, FAQPage JSON-LD och internlänkar."
                     if funnel in {"bofu", "mofu"}
-                    else "Publicera djupgående monterings-/kompatibilitetsguide med produktkort och internlänkar."
+                    else "Publicera djupgående köp- och produktguide med produktkort och internlänkar."
                 ),
             ).to_dict()
         )
 
+    viewer_label = (prof.viewer_actor or "jonatan").capitalize()
+    admin_label = (prof.admin_actor or "oscar").capitalize()
+    topics_guide_hint = ", ".join(topics[:4]) or brand
     roadmap_90d: dict[str, list[dict[str, Any]]] = {
         "quick_wins_0_30d": [
             {
-                "task": "Åtgärda alla kritiska tekniska fynd (noindex, canonical, robots.txt, hreflang NO/SE/DK)",
-                "owner": "Oscar (WP_OPS_ADMIN)",
+                "task": f"Åtgärda alla kritiska tekniska fynd (noindex, canonical, robots.txt, hreflang {mkts_code})",
+                "owner": f"{admin_label} (WP_OPS_ADMIN)",
                 "impact": "Hög",
             },
             {
                 "task": "Sätt unika SEO-titlar (30–60 tecken), meta descriptions (110–158 tecken) och fokusnyckelord på topp-10 produkter",
-                "owner": "Jonatan föreslår -> Oscar godkänner i Change Vault",
+                "owner": f"{viewer_label} föreslår -> {admin_label} godkänner i Change Vault",
                 "impact": "Hög",
             },
             {
                 "task": "Komplettera saknade & generiska alt-texter i Mediabiblioteket samt aktivera WebP-leverans",
-                "owner": "Jonatan föreslår -> Oscar applicerar",
+                "owner": f"{viewer_label} föreslår -> {admin_label} applicerar",
                 "impact": "Medel–Hög",
             },
         ],
         "growth_30_60d": [
             {
                 "task": "Rulla ut komplett Product + BreadcrumbList + FAQPage JSON-LD med SKU och lagerstatus",
-                "owner": "Oscar",
+                "owner": admin_label,
                 "impact": "Hög",
             },
             {
-                "task": "Utöka tunna produktsidor (<150 ord) och kategorisidor med bilmodell-kompatibilitet och FAQ",
-                "owner": "Jonatan + SEO Studio",
+                "task": (
+                    "Utöka tunna produktsidor (<150 ord) och kategorisidor med bilmodell-kompatibilitet och FAQ"
+                    if is_azom
+                    else "Utöka tunna produktsidor (<150 ord) och kategorisidor med material, passform och FAQ"
+                ),
+                "owner": f"{viewer_label} + SEO Studio",
                 "impact": "Hög",
             },
             {
                 "task": "Åtgärda föräldralösa sidor och lösa identifierad sökordskannibalisering via tydlig internlänkning",
-                "owner": "Jonatan + Oscar",
+                "owner": f"{viewer_label} + {admin_label}",
                 "impact": "Medel–Hög",
             },
         ],
         "authority_60_90d": [
             {
-                "task": f"Publicera bilmärkesspecifika guider (Volvo, VW, Toyota, BMW) för {mm['name']} som länkar till köpsidor",
-                "owner": "Jonatan",
+                "task": (
+                    f"Publicera bilmärkesspecifika guider (Volvo, VW, Toyota, BMW) för {mm['name']} som länkar till köpsidor"
+                    if is_azom
+                    else f"Publicera fördjupande kategoriguider ({topics_guide_hint}) för {mm['name']} som länkar till köpsidor"
+                ),
+                "owner": viewer_label,
                 "impact": "Hög",
             },
             {
                 "task": "Genomför 1–2 white-hat länkpaket med naturlig ankartext-mix (>=60% varumärke/URL/generisk) och månatlig droppplan",
-                "owner": "Jonatan designar -> Oscar godkänner beställningsunderlag",
+                "owner": f"{viewer_label} designar -> {admin_label} godkänner beställningsunderlag",
                 "impact": "Hög",
             },
             {
                 "task": "Koppla Google Search Console (GSC) för full CTR-/positionsuppföljning per marknad",
-                "owner": "Oscar",
+                "owner": admin_label,
                 "impact": "Medel",
             },
         ],
     }
 
+    hreflang_locales = ", ".join(
+        _resolve_market_meta(m, prof)["language"] for m in prof.markets
+    ) or "nb-NO, sv-SE, da-DK"
     action_tracks = {
         "technical": [
-            "Säkerställ ömsesidiga hreflang-länkar mellan nb-NO, sv-SE, da-DK samt x-default.",
+            f"Säkerställ ömsesidiga hreflang-länkar mellan {hreflang_locales} samt x-default.",
             "Validera XML-sitemap och robots.txt så inga viktiga produktsidor blockeras.",
             "Övervaka Core Web Vitals (LCP/CLS) genom explicita bilddimensioner och WebP.",
         ],
         "on_page": [
             "Unik SEO-titel (30–60 tecken) och säljande meta description (110–158 tecken) på 100% av publicerade produkter/kategorier.",
-            "Minst 250–400 ord unikt, köpstarkt innehåll per huvudprodukt inkl. kompatibilitet och montering.",
+            (
+                "Minst 250–400 ord unikt, köpstarkt innehåll per huvudprodukt inkl. kompatibilitet och montering."
+                if is_azom
+                else "Minst 250–400 ord unikt, köpstarkt innehåll per huvudprodukt inkl. specifikationer och skötselråd."
+            ),
             "Eliminera sökordskannibalisering genom 1-sida-per-sökintention-principen.",
         ],
         "media_seo": [
-            "100% alt-texttäckning på produkt- och guidebilder med beskrivande bil-/produktkontext.",
+            (
+                "100% alt-texttäckning på produkt- och guidebilder med beskrivande bil-/produktkontext."
+                if is_azom
+                else "100% alt-texttäckning på produkt- och guidebilder med beskrivande produktkontext."
+            ),
             "Byt ut generiska kameranamn (IMG_*, DSC_*) vid nya uppladdningar.",
         ],
         "schema_structured_data": [
@@ -459,8 +672,12 @@ def build_strategy(
             "Ersätt generiska ankartexter ('läs mer') med beskrivande nyckelordsfraser.",
         ],
         "off_page_authority": [
-            "Redaktionella gästinlägg och nischguider på nordiska motor-, teknik- och livsstilssajter.",
-            "Strikt anti-spam/anti-PBN-policy och Oscar-godkännande av varje länkpaket före manuell beställning.",
+            (
+                "Redaktionella gästinlägg och nischguider på nordiska motor-, teknik- och livsstilssajter."
+                if is_azom
+                else f"Redaktionella gästinlägg och nischguider på relevanta {mm['name']}-publicister inom {topics_guide_hint}."
+            ),
+            f"Strikt anti-spam/anti-PBN-policy och {admin_label}-godkännande av varje länkpaket före manuell beställning.",
         ],
     }
 
@@ -486,9 +703,13 @@ def build_strategy(
             "primary_domain": mm["domain"],
             "language": mm["language"],
             "currency": mm["currency"],
+            "cross_market_note": (
+                f"Säkerställ konsekvent lokalisering ({mkts_code}) "
+                f"och ömsesidiga hreflang-kluster mellan {mkts_domains}."
+            ),
             "nordic_cross_market_note": (
-                "Säkerställ konsekvent lokalisering (NO bokmål / SE svenska / DK danska) "
-                "och ömsesidiga hreflang-kluster mellan azom.no, azom.se och azom.dk."
+                f"Säkerställ konsekvent lokalisering ({mkts_code}) "
+                f"och ömsesidiga hreflang-kluster mellan {mkts_domains}."
             ),
         },
         topic_clusters=clusters,
@@ -496,7 +717,7 @@ def build_strategy(
         action_tracks=action_tracks,
         kpi_targets=kpi_targets,
         data_sources=data_sources,
-        gsc_note=GSC_NOT_CONNECTED_NOTE,
+        gsc_note=default_gsc_not_connected_note(),
         research_brief_id=research_brief_id or None,
         research_summary=signals["research_summary"],
         serp_research=serp_ctx,
@@ -527,8 +748,11 @@ def build_campaign(
     serp_research: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Design an actionable SEO Campaign with intent clusters, URL map, checklists, and briefs."""
+    prof = load_profile()
+    is_azom = prof.customer.lower() == "azom"
+    brand = prof.brand or "Azom"
     mkt = normalize_market(market)
-    mm = _MARKET_META[mkt]
+    mm = _resolve_market_meta(mkt, prof)
     clean_name = " ".join(str(name or "").strip().split()) or f"SEO-kampanj {mm['name']}"
     ctype = str(campaign_type or "commercial").strip().lower()
     if ctype not in VALID_CAMPAIGN_TYPES:
@@ -543,6 +767,13 @@ def build_campaign(
             str(r.get("query") or "").strip()
             for r in gsc_strike[:4]
             if str(r.get("query") or "").strip()
+            and (
+                is_azom
+                or not (
+                    is_mock_mode()
+                    and any(tok in str(r.get("query") or "").lower() for tok in ("carplay", "azom"))
+                )
+            )
         ]
         kws = list(dict.fromkeys([*gsc_kws, mm["carplay_term"], mm["adapter_term"], mm["install_term"]]))[:5]
 
@@ -552,17 +783,30 @@ def build_campaign(
             str(r.get("page") or "").strip()
             for r in gsc_strike[:3]
             if str(r.get("page") or "").strip()
-        ]
-        urls = list(
-            dict.fromkeys(
-                [
-                    *gsc_urls,
-                    f"https://{mm['domain']}/kategori/apple-carplay/",
-                    f"https://{mm['domain']}/produkt/carplay-skarm-pro/",
-                    f"https://{mm['domain']}/guide/montera-carplay/",
-                ]
+            and (
+                is_azom
+                or not (
+                    is_mock_mode()
+                    and any(tok in str(r.get("page") or "").lower() for tok in ("carplay", "azom"))
+                )
             )
-        )[:4]
+        ]
+        if is_azom:
+            default_urls = [
+                f"https://{mm['domain']}/kategori/apple-carplay/",
+                f"https://{mm['domain']}/produkt/carplay-skarm-pro/",
+                f"https://{mm['domain']}/guide/montera-carplay/",
+            ]
+        else:
+            prod_prefix = prof.product_path_prefixes[0].strip("/") if prof.product_path_prefixes else "produkt"
+            cat_seg = "kategorie" if mkt in {"de", "at", "ch"} else "category"
+            kw_slug = re.sub(r"[^a-z0-9]+", "-", kws[0].lower()).strip("-") or "sortiment"
+            default_urls = [
+                f"https://{mm['domain']}/{cat_seg}/{kw_slug}/",
+                f"https://{mm['domain']}/{prod_prefix}/{kw_slug}/",
+                f"https://{mm['domain']}/guide/{kw_slug}/",
+            ]
+        urls = list(dict.fromkeys([*gsc_urls, *default_urls]))[:4]
 
     signals = _collect_marketing_and_research_signals(
         actor=actor,
@@ -593,13 +837,21 @@ def build_campaign(
     for idx, kw in enumerate(kws):
         mapped_url = urls[idx % len(urls)]
         intent, funnel = _classify_search_intent(kw)
-        rec_title = f"{kw.capitalize()} – Plug & Play | Azom"[:60]
-        rec_desc = f"{mm['discover_verb']} {kw} hos Azom ({mm['name']}). {mm['desc_suffix']}"[:158]
+        rec_title = (
+            f"{kw.capitalize()} – Plug & Play | Azom"[:60]
+            if is_azom
+            else f"{kw.capitalize()} | {brand}"[:60]
+        )
+        rec_desc = f"{mm['discover_verb']} {kw} hos {brand} ({mm['name']}). {mm['desc_suffix']}"[:158]
 
         keyword_clusters.append(
             {
                 "primary_keyword": kw,
-                "secondary_keywords": [f"{kw} pris", f"{kw} test", f"{kw} bil"],
+                "secondary_keywords": (
+                    [f"{kw} pris", f"{kw} test", f"{kw} bil"]
+                    if is_azom
+                    else [f"{kw} {mm['name'].lower()}", f"{kw} test", f"{mm['best_prefix']} {kw}"]
+                ),
                 "search_intent": intent,
                 "funnel_stage": funnel,
                 "mapped_url": mapped_url,
@@ -624,7 +876,8 @@ def build_campaign(
                 "recommended_meta_description": rec_desc,
             }
         )
-        is_product = "/produkt/" in mapped_url or "/product/" in mapped_url
+        prod_markers = tuple(f"/{p.strip('/')}/" for p in prof.product_path_prefixes if p.strip("/")) or ("/produkt/", "/product/")
+        is_product = any(marker in mapped_url for marker in prod_markers)
         schema_types = (
             ["Product", "BreadcrumbList", "FAQPage"]
             if is_product
@@ -669,13 +922,22 @@ def build_campaign(
                     }
                 )
 
+    mkts_code = "/".join(m.upper() for m in prof.markets) or "NO/SE/DK"
     on_page_checklist = [
         {"step": "Uppdatera SEO-titel (30–60 tecken) & meta description (110–158 tecken) via seo_meta-fixplan", "area": "on_page", "status": "todo"},
-        {"step": "Säkerställ exakt en H1 + tydlig H2/H3-struktur som täcker kompatibilitet & montering", "area": "content", "status": "todo"},
+        {
+            "step": (
+                "Säkerställ exakt en H1 + tydlig H2/H3-struktur som täcker kompatibilitet & montering"
+                if is_azom
+                else "Säkerställ exakt en H1 + tydlig H2/H3-struktur som täcker produktdetaljer & köpguide"
+            ),
+            "area": "content",
+            "status": "todo",
+        },
         {"step": "Komplettera beskrivande alt-texter (5–125 tecken) för samtliga kampanjbilder", "area": "media", "status": "todo"},
         {"step": "Validera Product/BreadcrumbList/FAQPage JSON-LD efter publicering", "area": "schema", "status": "todo"},
         {"step": "Lägg in 2–4 kontextuella internlänkar från relaterade guider och kategorier", "area": "links", "status": "todo"},
-        {"step": "Verifiera hreflang-reciprocitet mellan NO, SE och DK", "area": "technical", "status": "todo"},
+        {"step": f"Verifiera hreflang-reciprocitet mellan {mkts_code}", "area": "technical", "status": "todo"},
     ]
 
     kpi_milestones = [
@@ -702,7 +964,7 @@ def build_campaign(
         content_briefs=content_briefs,
         kpi_milestones=kpi_milestones,
         data_sources=data_sources,
-        gsc_note=GSC_NOT_CONNECTED_NOTE,
+        gsc_note=default_gsc_not_connected_note(),
         serp_research=serp_ctx,
         status="draft",
         created_by=actor,
@@ -732,8 +994,11 @@ def build_link_package(
     vendor_vetting_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a white-hat, supplier-ready Link-Package order brief with anchor-mix guardrails."""
+    prof = load_profile()
+    is_azom = prof.customer.lower() == "azom"
+    brand = prof.brand or "Azom"
     mkt = normalize_market(market)
-    mm = _MARKET_META[mkt]
+    mm = _resolve_market_meta(mkt, prof)
     clean_name = " ".join(str(name or "").strip().split()) or f"Länkpaket {mm['name']}"
     budget, count = validate_link_package_inputs(budget_sek, link_count)
 
@@ -741,7 +1006,7 @@ def build_link_package(
         targets,
         market=mkt,
         link_count=count,
-        brand_name="Azom",
+        brand_name=brand,
         base_url=base_url or f"https://{mm['domain']}",
     )
     mix_report = evaluate_anchor_mix(
@@ -758,26 +1023,43 @@ def build_link_package(
     base_min_dr = 40 if avg_cost >= 4000 else (30 if avg_cost >= 2200 else 25)
     total_weeks = max(4, min(12, math.ceil(actual_count / 1.5) * 2))
 
-    article_angles = {
-        "no": (
-            "Slik oppgraderer du en eldre bil med trådløs Apple CarPlay uten verksted",
-            "Test og kjøpsguide: beste biltilbehør for tryggere navigasjon på norske veier",
-            "Smart biltur i Norge – teknologien som gjør kjøreturen enklere",
-            "Android Auto vs Apple CarPlay i ettermontert skjerm – hva bør du velge?",
-        ),
-        "se": (
-            "Så uppgraderar du en äldre bil med trådlös Apple CarPlay utan verkstad",
-            "Köpguide: bästa biltillbehören för smartare navigering och handsfree",
-            "Bilsemester i Sverige – tekniken som lyfter körupplevelsen",
-            "Android Auto vs Apple CarPlay i eftermonterad skärm – stor jämförelse",
-        ),
-        "dk": (
-            "Sådan opgraderer du en ældre bil med trådløs Apple CarPlay på 5 minutter",
-            "Købsguide: det bedste biltilbehør til sikker navigation i Danmark",
-            "Kør-selv-ferie – bilteknologi der gør turen nemmere og sikrere",
-            "Android Auto vs Apple CarPlay i eftermonteret skærm – hvad skal du vælge?",
-        ),
-    }[mkt]
+    if is_azom and mkt in {"no", "se", "dk"}:
+        article_angles: tuple[str, ...] = {
+            "no": (
+                "Slik oppgraderer du en eldre bil med trådløs Apple CarPlay uten verksted",
+                "Test og kjøpsguide: beste biltilbehør for tryggere navigasjon på norske veier",
+                "Smart biltur i Norge – teknologien som gjør kjøreturen enklere",
+                "Android Auto vs Apple CarPlay i ettermontert skjerm – hva bør du velge?",
+            ),
+            "se": (
+                "Så uppgraderar du en äldre bil med trådlös Apple CarPlay utan verkstad",
+                "Köpguide: bästa biltillbehören för smartare navigering och handsfree",
+                "Bilsemester i Sverige – tekniken som lyfter körupplevelsen",
+                "Android Auto vs Apple CarPlay i eftermonterad skärm – stor jämförelse",
+            ),
+            "dk": (
+                "Sådan opgraderer du en ældre bil med trådløs Apple CarPlay på 5 minutter",
+                "Købsguide: det bedste biltilbehør til sikker navigation i Danmark",
+                "Kør-selv-ferie – bilteknologi der gør turen nemmere og sikrere",
+                "Android Auto vs Apple CarPlay i eftermonteret skærm – hvad skal du vælge?",
+            ),
+        }[mkt]
+    else:
+        topic_focus = (prof.niche_terms or prof.domain_topics or (brand,))[0]
+        if mkt in {"de", "at", "ch"}:
+            article_angles = (
+                f"Kaufberatung: worauf man bei {topic_focus} in {mm['name']} achten sollte",
+                f"Qualität, Materialien & Passform – das zeichnet gutes {topic_focus} aus",
+                f"Aktuelle Trends & Empfehlungen rund um {topic_focus} bei {brand}",
+                f"Pflege & Langlebigkeit: so bleibt {topic_focus} lange wie neu",
+            )
+        else:
+            article_angles = (
+                f"Köpguide: så väljer du rätt {topic_focus} i {mm['name']}",
+                f"Kvalitet, material & passform – komplett guide till {topic_focus}",
+                f"Trender & rekommendationer inom {topic_focus} hos {brand}",
+                f"Skötsel & hållbarhet: få ut mer av {topic_focus}",
+            )
 
     placements: list[dict[str, Any]] = []
     drip_buckets: dict[int, list[int]] = {}
@@ -825,12 +1107,17 @@ def build_link_package(
         for wk, idxs in sorted(drip_buckets.items())
     ]
 
+    topical_rel = (
+        ["bil & motor", "teknik & prylar", "konsument & livsstil", "e-handel & resor"]
+        if is_azom
+        else list(dict.fromkeys([*(prof.domain_topics[:3]), "e-handel", "livsstil", "konsument"]))
+    )
     quality_criteria = {
         "min_dr": base_min_dr,
         "min_organic_traffic_monthly": 500,
         "required_language": mm["language_name"],
         "preferred_tld": mm["tld"],
-        "topical_relevance": ["bil & motor", "teknik & prylar", "konsument & livsstil", "e-handel & resor"],
+        "topical_relevance": topical_rel,
         "placement_rules": [
             "Endast kontextuell länk inbäddad i unik, välskriven redaktionell artikel (>= 600 ord).",
             "Max 1–2 utgående kommersiella länkar per artikel.",
@@ -841,7 +1128,7 @@ def build_link_package(
             "Ingen PBN (Private Blog Network) eller delade IP-/footprint-nätverk.",
             "Verklig organisk trafik i Ahrefs/Semrush (ej döda eller spammade utgångna domäner).",
             "Inga kasino-, lån-, vuxen- eller masspublicerade länkfarm-kategorier på publicistdomänen.",
-            "Unik design, tydlig redaktionell avsändare och lokal nordisk relevans.",
+            "Unik design, tydlig redaktionell avsändare och lokal marknadsrelevans.",
         ],
     }
 
@@ -914,8 +1201,8 @@ def render_link_package_brief(
     """Render a supplier-ready link-package brief as ``(filename, content_type, body)``."""
     norm_fmt = str(fmt or "md").strip().lower()
     pid = str(pkg.get("package_id") or "seol-brief")
-    raw_mkt = str(pkg.get("market") or "no").strip().lower()
-    mkt = raw_mkt if raw_mkt in NORDIC_DISCLOSURE_CHECKLIST else "no"
+    raw_mkt = str(pkg.get("market") or "").strip().lower()
+    mkt = raw_mkt or normalize_market(None)
     vet_summary = pkg.get("vendor_vetting_summary") if isinstance(pkg.get("vendor_vetting_summary"), dict) else {}
     rec_vendors = [v for v in (pkg.get("recommended_vendors") or []) if isinstance(v, dict)]
     sel_vid = str(pkg.get("selected_vendor_id") or "").strip().lower()
@@ -925,7 +1212,7 @@ def render_link_package_brief(
     )
     sel_vendor_name = str((selected_vendor or {}).get("name") or "")
     disclosure_checklist = list(
-        vet_summary.get("disclosure_checklist") or NORDIC_DISCLOSURE_CHECKLIST[mkt]
+        vet_summary.get("disclosure_checklist") or disclosure_checklist_for_market(mkt)
     )
 
     if norm_fmt == "json":
@@ -1146,6 +1433,38 @@ _BATCH_META_LOCALE: dict[str, dict[str, str]] = {
 }
 
 
+def _batch_meta_locale(market: str) -> dict[str, str]:
+    prof = load_profile()
+    is_azom = prof.customer.lower() == "azom"
+    brand = prof.brand or "Azom"
+    if is_azom and market in _BATCH_META_LOCALE:
+        return _BATCH_META_LOCALE[market]
+    topic_fallback = (prof.niche_terms or prof.domain_topics or (brand,))[0]
+    if market in {"de", "at", "ch"}:
+        return {
+            "brand_suffix": f" | {brand}",
+            "title_addon": f" – {topic_fallback.title()}" if topic_fallback.lower() != brand.lower() else "",
+            "desc_tpl": f"Entdecken Sie {{title}} bei {brand}. Schnelle Lieferung & Top-Qualität.",
+            "alt_suffix": f" – {brand} Produktbild",
+            "alt_fallback": f"{brand} {topic_fallback} Produktansicht",
+        }
+    if market in _BATCH_META_LOCALE:
+        base = dict(_BATCH_META_LOCALE[market])
+        base["brand_suffix"] = f" | {brand}"
+        base["title_addon"] = f" – {topic_fallback.title()}" if topic_fallback.lower() != brand.lower() else ""
+        base["desc_tpl"] = f"Upptäck {{title}} hos {brand}. Snabb leverans och hög kvalitet."
+        base["alt_suffix"] = f" – {brand} produktbild"
+        base["alt_fallback"] = f"{brand} {topic_fallback} produktbild"
+        return base
+    return {
+        "brand_suffix": f" | {brand}",
+        "title_addon": f" – {topic_fallback.title()}" if topic_fallback.lower() != brand.lower() else "",
+        "desc_tpl": f"Explore {{title}} at {brand}. Fast delivery and curated quality.",
+        "alt_suffix": f" – {brand} product image",
+        "alt_fallback": f"{brand} {topic_fallback} product image",
+    }
+
+
 def _fit_text(text: str, max_len: int) -> str:
     clean = " ".join(str(text or "").strip().split())
     if len(clean) <= max_len:
@@ -1157,12 +1476,14 @@ def _fit_text(text: str, max_len: int) -> str:
 
 
 def _localized_meta_title(ent: dict[str, Any], *, market: str) -> str:
-    loc = _BATCH_META_LOCALE[market]
-    base_title = " ".join(str(ent.get("title") or ent.get("slug") or "Azom CarPlay").strip().split())
+    loc = _batch_meta_locale(market)
+    prof = load_profile()
+    fallback_entity = "Azom CarPlay" if prof.customer.lower() == "azom" else (prof.brand or "Produkt")
+    base_title = " ".join(str(ent.get("title") or ent.get("slug") or fallback_entity).strip().split())
     brand = loc["brand_suffix"]
     addon = loc["title_addon"]
     # Try title + addon + brand if <= 60 and base_title is short
-    if len(base_title) < 30 and len(f"{base_title}{addon}{brand}") <= 60:
+    if len(base_title) < 30 and addon and len(f"{base_title}{addon}{brand}") <= 60:
         return f"{base_title}{addon}{brand}"
     if brand.strip().lower() in base_title.lower():
         return _fit_text(base_title, 60)
@@ -1171,8 +1492,10 @@ def _localized_meta_title(ent: dict[str, Any], *, market: str) -> str:
 
 
 def _localized_meta_desc(ent: dict[str, Any], *, market: str) -> str:
-    loc = _BATCH_META_LOCALE[market]
-    title = " ".join(str(ent.get("title") or "Azom CarPlay").strip().split())
+    loc = _batch_meta_locale(market)
+    prof = load_profile()
+    fallback_entity = "Azom CarPlay" if prof.customer.lower() == "azom" else (prof.brand or "Produkt")
+    title = " ".join(str(ent.get("title") or fallback_entity).strip().split())
     excerpt = " ".join(re.sub(r"<[^>]+>", " ", str(ent.get("excerpt") or "")).split()).strip()
     if excerpt and len(excerpt) >= 60:
         candidate = f"{excerpt.rstrip('.')} – {_fit_text(loc['desc_tpl'].format(title=title), 90)}"
@@ -1187,7 +1510,7 @@ def _localized_media_alt(
     market: str,
     entity_by_id: dict[str, dict[str, Any]],
 ) -> str:
-    loc = _BATCH_META_LOCALE[market]
+    loc = _batch_meta_locale(market)
     title = " ".join(str(media_item.get("title") or "").strip().split())
     attached_id = str(media_item.get("attached_post_id") or "").strip()
     attached_ent = entity_by_id.get(attached_id)

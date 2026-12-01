@@ -8,6 +8,7 @@ from collections import Counter
 from typing import Any
 from urllib.parse import urlparse
 
+from ecom_ops.profile import load_profile
 from ecom_ops.rbac import AccessDenied, Actor, Permission, require_permission, resolve_actor
 from ecom_ops.runtime_env import env_flag
 from ecom_ops.seo.models import AnchorMixReport, normalize_market
@@ -106,6 +107,12 @@ GENERIC_ANCHOR_PHRASES: frozenset[str] = frozenset(
         "website",
         "link",
         "more info",
+        "mehr erfahren",
+        "hier klicken",
+        "sortiment entdecken",
+        "website besuchen",
+        "diese seite",
+        "online-shop",
     }
 )
 
@@ -156,6 +163,14 @@ _MARKET_GENERIC_ANCHORS: dict[str, tuple[str, ...]] = {
     "no": ("les mer her", "se utvalget", "besøk nettsiden"),
     "se": ("läs mer här", "se utbudet", "besök hemsidan"),
     "dk": ("læs mere her", "se udvalget", "besøg hjemmesiden"),
+    "de": ("mehr erfahren", "sortiment entdecken", "website besuchen"),
+    "at": ("mehr erfahren", "sortiment entdecken", "website besuchen"),
+    "ch": ("mehr erfahren", "sortiment entdecken", "website besuchen"),
+    "fr": ("read more", "visit site", "learn more"),
+    "nl": ("read more", "visit site", "learn more"),
+    "fi": ("read more", "visit site", "learn more"),
+    "uk": ("read more", "visit site", "learn more"),
+    "us": ("read more", "visit site", "learn more"),
 }
 
 _MARKET_PARTIAL_TEMPLATES: dict[str, tuple[str, ...]] = {
@@ -177,7 +192,32 @@ _MARKET_PARTIAL_TEMPLATES: dict[str, tuple[str, ...]] = {
         "bedste valg til {kw}",
         "sådan fungerer {kw}",
     ),
+    "de": (
+        "ratgeber zu {kw}",
+        "die besten {kw}",
+        "auswahl an {kw}",
+        "so wählen sie {kw}",
+    ),
+    "at": (
+        "ratgeber zu {kw}",
+        "die besten {kw}",
+        "auswahl an {kw}",
+        "so wählen sie {kw}",
+    ),
+    "ch": (
+        "ratgeber zu {kw}",
+        "die besten {kw}",
+        "auswahl an {kw}",
+        "so wählen sie {kw}",
+    ),
 }
+
+_NEUTRAL_PARTIAL_TEMPLATES: tuple[str, ...] = (
+    "guide till {kw}",
+    "bästa val för {kw}",
+    "tips och råd om {kw}",
+    "välj rätt {kw}",
+)
 
 _BRAND_TERMS: frozenset[str] = frozenset(
     {
@@ -192,6 +232,29 @@ _BRAND_TERMS: frozenset[str] = frozenset(
         "azom shop",
     }
 )
+
+
+def _default_brand_terms() -> frozenset[str]:
+    prof = load_profile()
+    if prof.customer.lower() == "azom":
+        return _BRAND_TERMS
+    terms: set[str] = set()
+    if prof.brand:
+        terms.add(prof.brand.strip().lower())
+        terms.add(f"{prof.brand.strip().lower()} shop")
+    if prof.customer:
+        terms.add(prof.customer.strip().lower())
+    for dom in prof.domains:
+        d = dom.strip().lower()
+        if d:
+            terms.add(d)
+    for mkt in prof.markets:
+        dom = prof.domain_for_market(mkt)
+        if dom:
+            terms.add(dom)
+        if prof.brand:
+            terms.add(f"{prof.brand.strip().lower()} {mkt.strip().lower()}")
+    return frozenset(terms) or _BRAND_TERMS
 
 
 # --------------------------------------------------------------------------- #
@@ -345,7 +408,7 @@ def classify_anchor(
     target_url: str = "",
     keyword: str = "",
     market: str = "no",
-    brand_terms: frozenset[str] = _BRAND_TERMS,
+    brand_terms: frozenset[str] | None = None,
 ) -> str:
     """Classify an anchor into ``brand|naked_url|generic|partial_match|exact_match``."""
     raw = " ".join(str(anchor_text or "").strip().split())
@@ -353,8 +416,9 @@ def classify_anchor(
     if not low:
         return "generic"
 
+    resolved_terms = brand_terms if brand_terms is not None else _default_brand_terms()
     norm_brand_terms = frozenset(
-        " ".join(str(b).strip().lower().split()) for b in brand_terms if str(b).strip()
+        " ".join(str(b).strip().lower().split()) for b in resolved_terms if str(b).strip()
     )
     brand_root_tokens: set[str] = set()
     for bt in norm_brand_terms:
@@ -365,7 +429,10 @@ def classify_anchor(
 
     if low.startswith(("http://", "https://", "www.")):
         return "naked_url"
-    if re.fullmatch(r"[a-z0-9-]+\.(?:no|se|dk|com|net|org)(?:/[^\s]*)?", low):
+    if re.fullmatch(
+        r"[a-z0-9-]+\.(?:no|se|dk|de|at|ch|fi|fr|nl|uk|co\.uk|com|net|org|eu)(?:/[^\s]*)?",
+        low,
+    ):
         return "naked_url"
 
     if low in GENERIC_ANCHOR_PHRASES:
@@ -394,7 +461,8 @@ def classify_anchor(
         return "partial_match"
 
     # Check against target URL slug tokens when keyword wasn't explicitly passed
-    path_tokens = set(_norm_tokens(_normalize_url_path(target_url).replace("-", " "))) - {
+    prof = load_profile()
+    stop_path_tokens = {
         "produkt",
         "product",
         "kategori",
@@ -404,7 +472,10 @@ def classify_anchor(
         "no",
         "se",
         "dk",
+        *(p.strip("/").lower() for p in prof.product_path_prefixes if p.strip("/")),
+        *(m.strip().lower() for m in prof.markets if m.strip()),
     }
+    path_tokens = set(_norm_tokens(_normalize_url_path(target_url).replace("-", " "))) - stop_path_tokens
     if path_tokens and anchor_tokens:
         overlap = anchor_tokens & path_tokens
         if overlap == anchor_tokens and len(anchor_tokens) >= 2:
@@ -422,7 +493,7 @@ def recommend_natural_anchors(
     *,
     market: str = "no",
     link_count: int = 6,
-    brand_name: str = "Azom",
+    brand_name: str | None = None,
     base_url: str = "",
 ) -> list[dict[str, Any]]:
     """Auto-design a white-hat, natural anchor distribution for ``link_count`` placements.
@@ -432,9 +503,12 @@ def recommend_natural_anchors(
     - partial_match (<= 25%)
     - exact_match (<= 10%)
     """
+    prof = load_profile()
+    is_azom = prof.customer.lower() == "azom"
     mkt = normalize_market(market)
     count = max(1, min(50, int(link_count)))
-    domain = _MARKET_BRAND_DOMAINS[mkt]
+    resolved_brand = str(brand_name or prof.brand or "Azom").strip()
+    domain = _MARKET_BRAND_DOMAINS[mkt] if (is_azom and mkt in _MARKET_BRAND_DOMAINS) else prof.domain_for_market(mkt)
     origin = (base_url or f"https://{domain}").rstrip("/")
 
     # Normalize supplied targets
@@ -476,18 +550,32 @@ def recommend_natural_anchors(
             )
         return out
 
-    # Default Nordic target pool when user passed no targets
+    fallback_topic = (
+        (prof.niche_terms[0] if prof.niche_terms else "")
+        or (prof.domain_topics[0] if prof.domain_topics else "")
+        or resolved_brand
+    )
+    # Default target pool when user passed no targets
     if not cleaned:
-        default_kw = {
-            "no": "trådløs CarPlay-skjerm",
-            "se": "trådlös CarPlay-skärm",
-            "dk": "trådløs CarPlay-skærm",
-        }[mkt]
-        cleaned = [
-            {"target_url": f"{origin}/", "keyword": f"{brand_name} {default_kw}", "anchor_text": "", "anchor_type": ""},
-            {"target_url": f"{origin}/produkt/carplay-skarm-pro/", "keyword": default_kw, "anchor_text": "", "anchor_type": ""},
-            {"target_url": f"{origin}/kategori/apple-carplay/", "keyword": "Apple CarPlay bil", "anchor_text": "", "anchor_type": ""},
-        ]
+        if is_azom and mkt in {"no", "se", "dk"}:
+            default_kw = {
+                "no": "trådløs CarPlay-skjerm",
+                "se": "trådlös CarPlay-skärm",
+                "dk": "trådløs CarPlay-skærm",
+            }[mkt]
+            cleaned = [
+                {"target_url": f"{origin}/", "keyword": f"{resolved_brand} {default_kw}", "anchor_text": "", "anchor_type": ""},
+                {"target_url": f"{origin}/produkt/carplay-skarm-pro/", "keyword": default_kw, "anchor_text": "", "anchor_type": ""},
+                {"target_url": f"{origin}/kategori/apple-carplay/", "keyword": "Apple CarPlay bil", "anchor_text": "", "anchor_type": ""},
+            ]
+        else:
+            prefix = prof.product_path_prefixes[0].strip("/") if prof.product_path_prefixes else "produkt"
+            topic_slug = re.sub(r"[^a-z0-9]+", "-", fallback_topic.lower()).strip("-") or "sortiment"
+            cleaned = [
+                {"target_url": f"{origin}/", "keyword": f"{resolved_brand} {fallback_topic}", "anchor_text": "", "anchor_type": ""},
+                {"target_url": f"{origin}/{prefix}/{topic_slug}/", "keyword": fallback_topic, "anchor_text": "", "anchor_type": ""},
+                {"target_url": f"{origin}/kategorie/{topic_slug}/" if mkt in {"de", "at", "ch"} else f"{origin}/category/{topic_slug}/", "keyword": f"{fallback_topic} {resolved_brand}", "anchor_text": "", "anchor_type": ""},
+            ]
 
     # Preserve any mixed explicit-anchor entries cleanly once, then auto-fill remaining slots
     explicit_rows: list[dict[str, Any]] = []
@@ -496,7 +584,7 @@ def recommend_natural_anchors(
             target_url = item["target_url"]
             if target_url and not target_url.startswith(("http://", "https://")):
                 target_url = f"{origin}/{target_url.lstrip('/')}"
-            kw = item["keyword"] or "CarPlay-skärm"
+            kw = item["keyword"] or ("CarPlay-skärm" if is_azom else fallback_topic)
             resolved_type = item["anchor_type"] or classify_anchor(
                 item["anchor_text"], target_url=target_url, keyword=kw, market=mkt
             )
@@ -525,7 +613,7 @@ def recommend_natural_anchors(
         cleaned.append(
             {
                 "target_url": f"{origin}/",
-                "keyword": primary["keyword"] or f"{brand_name} CarPlay",
+                "keyword": primary["keyword"] or (f"{resolved_brand} CarPlay" if is_azom else f"{resolved_brand} {fallback_topic}"),
                 "anchor_text": "",
                 "anchor_type": "",
             }
@@ -569,9 +657,17 @@ def recommend_natural_anchors(
         if not progressed:
             break
 
-    generics = _MARKET_GENERIC_ANCHORS[mkt]
-    partials = _MARKET_PARTIAL_TEMPLATES[mkt]
-    brand_variants = (brand_name, f"{brand_name} Nordic", f"{brand_name} Bilstereo")
+    generics = _MARKET_GENERIC_ANCHORS.get(mkt, ("read more", "visit site", "learn more"))
+    partials = (
+        _MARKET_PARTIAL_TEMPLATES[mkt]
+        if (is_azom and mkt in _MARKET_PARTIAL_TEMPLATES) or (not is_azom and mkt in {"de", "at", "ch"})
+        else _NEUTRAL_PARTIAL_TEMPLATES
+    )
+    brand_variants = (
+        (resolved_brand, f"{resolved_brand} Nordic", f"{resolved_brand} Bilstereo")
+        if is_azom
+        else (resolved_brand, f"{resolved_brand} Shop", f"{resolved_brand} {mkt.upper()}")
+    )
 
     # Separate homepage vs deep targets for clean placement pairing
     homepage_targets = [c for c in cleaned if _normalize_url_path(c["target_url"]) == "/"]
@@ -610,7 +706,7 @@ def recommend_natural_anchors(
             target_url = f"{origin}/{target_url.lstrip('/')}"
         if target_url and _normalize_url_path(target_url) != "/":
             deep_url_counts[_normalize_url_identity(target_url)] += 1
-        kw = src["keyword"] or "CarPlay-skärm"
+        kw = src["keyword"] or ("CarPlay-skärm" if is_azom else fallback_topic)
 
         if atype == "brand":
             anchor_text = brand_variants[idx % len(brand_variants)]
@@ -819,7 +915,7 @@ def evaluate_cumulative_anchor_mix(
     and single non-homepage URL over-concentration across the site's link history.
     """
     mkt = normalize_market(market)
-    resolved_brand: set[str] = set(brand_terms) if brand_terms is not None else set(_BRAND_TERMS)
+    resolved_brand: set[str] = set(brand_terms) if brand_terms is not None else set(_default_brand_terms())
     if base_url:
         host = (urlparse(str(base_url)).hostname or "").lower().removeprefix("www.")
         if host:

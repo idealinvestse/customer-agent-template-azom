@@ -397,6 +397,52 @@ def _scrub_text(value: Any, *, max_len: int, single_line: bool = False) -> str:
     return cleaned
 
 
+_RECOMMENDED_PREFIX_RE = re.compile(r"^(?:[⭐★]\s*)+")
+_RECOMMENDED_TAG_EDGE_RE = re.compile(
+    r"(?:^[\(\[]\s*(?:recommended|rekommenderat|rekommenderad)\s*[\)\]]\s*"
+    r"|\s*[\(\[]\s*(?:recommended|rekommenderat|rekommenderad)\s*[\)\]]$)",
+    re.I,
+)
+_RECOMMENDED_KEYS: tuple[str, ...] = ("recommended", "rekommenderat", "rekommenderad")
+_TRUTHY_FLAG_STRINGS = frozenset(
+    {"true", "1", "yes", "ja", "y", "j", "recommended", "rekommenderat", "rekommenderad"}
+)
+_FALSY_FLAG_STRINGS = frozenset({"false", "0", "no", "nej", "n", ""})
+
+
+def _strip_recommended_markers(raw_label: str) -> tuple[str, bool]:
+    """Strip leading star prefixes and Swedish/English ``(recommended)`` tags from an option label."""
+    label = " ".join((raw_label or "").split())
+    had_marker = False
+    while label:
+        next_label = _RECOMMENDED_PREFIX_RE.sub("", label).strip()
+        next_label = _RECOMMENDED_TAG_EDGE_RE.sub("", next_label).strip()
+        if next_label == label:
+            break
+        had_marker = True
+        label = next_label
+    return label, had_marker
+
+
+def _parse_recommended_flag(raw: dict[str, Any], *, had_marker: bool) -> bool:
+    """Resolve recommendation boolean consistently across English/Swedish keys and label markers."""
+    for key in _RECOMMENDED_KEYS:
+        if key in raw and raw[key] is not None:
+            val = raw[key]
+            if isinstance(val, bool):
+                return val
+            if isinstance(val, (int, float)):
+                return bool(val)
+            if isinstance(val, str):
+                norm = val.strip().lower()
+                if norm in _TRUTHY_FLAG_STRINGS:
+                    return True
+                if norm in _FALSY_FLAG_STRINGS:
+                    return False
+            return bool(val)
+    return had_marker
+
+
 def _sanitize_option_id(raw_id: Any, fallback_index: int) -> str:
     token = re.sub(r"[^a-z0-9_-]+", "", str(raw_id or "").strip().lower())[:12]
     if token and _OPTION_ID_RE.fullmatch(token):
@@ -416,10 +462,12 @@ class ClarificationOption:
 
     def __post_init__(self) -> None:
         self.id = _sanitize_option_id(self.id, 1)
-        self.label = _scrub_text(self.label, max_len=44, single_line=True)
+        scrubbed_label = _scrub_text(self.label, max_len=120, single_line=True)
+        clean_label, had_marker = _strip_recommended_markers(scrubbed_label)
+        self.label = clean_label[:44].rstrip()
         self.summary = _scrub_text(self.summary, max_len=240, single_line=True)
         self.action_hint = _scrub_text(self.action_hint, max_len=400, single_line=True)
-        self.recommended = bool(self.recommended)
+        self.recommended = bool(self.recommended) or had_marker
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -446,18 +494,23 @@ class ClarificationOption:
             )
         if not isinstance(raw, dict):
             return None
-        label = _scrub_text(raw.get("label") or raw.get("title") or "", max_len=44, single_line=True)
+        scrubbed_label = _scrub_text(
+            raw.get("label") or raw.get("title") or "", max_len=120, single_line=True
+        )
+        clean_label, had_marker = _strip_recommended_markers(scrubbed_label)
+        label = clean_label[:44].rstrip()
         if not label:
             return None
         summary = _scrub_text(raw.get("summary") or raw.get("description") or label, max_len=240, single_line=True)
         action_hint = _scrub_text(raw.get("action_hint") or raw.get("hint") or "", max_len=400, single_line=True)
         opt_id = _sanitize_option_id(raw.get("id") or "", fallback_index)
+        recommended = _parse_recommended_flag(raw, had_marker=had_marker)
         return cls(
             id=opt_id,
             label=label,
             summary=summary or label,
             action_hint=action_hint,
-            recommended=bool(raw.get("recommended", False)),
+            recommended=recommended,
         )
 
 
@@ -658,7 +711,11 @@ class ClarificationProposal:
             else "change"
         )
         max_label_len = 20 if dialog_kind == "research" else 44
-        options = _normalize_options(raw.get("options") or (), max_label_len=max_label_len)
+        options = _normalize_options(
+            raw.get("options") or (),
+            max_label_len=max_label_len,
+            reserve_recommended_prefix=2 if dialog_kind == "research" else 0,
+        )
         if mode == "options" and len(options) < 2:
             return None
         steps_raw = raw.get("plan_steps")
@@ -764,7 +821,11 @@ def parse_clarify_block(
     )
 
     max_label_len = 20 if dialog_kind == "research" else 44
-    options = _normalize_options(payload.get("options") or (), max_label_len=max_label_len)
+    options = _normalize_options(
+        payload.get("options") or (),
+        max_label_len=max_label_len,
+        reserve_recommended_prefix=2 if dialog_kind == "research" else 0,
+    )
     if mode == "options" and not (2 <= len(options) <= MAX_CLARIFY_OPTIONS):
         return None
 

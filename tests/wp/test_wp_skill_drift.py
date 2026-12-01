@@ -5,6 +5,12 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from ecom_ops.model_router.router import ROUTE_IDS
+from ecom_ops.research.firewall import MAX_QUERY_CHARS, MAX_URL_CHARS
+from ecom_ops.research.profiles import list_profiles
+from ecom_ops.research.tools import RESEARCH_TOOL_SCHEMAS
+from ecom_ops.shop_intel.models import VALID_DOMAINS, VALID_MODES, VALID_PURPOSES
+from ecom_ops.skill_loader import list_skills
 from ecom_ops.wp_ops.agent_tools import (
     _FILE_READ_DEFAULT,
     _FILE_READ_MAX,
@@ -18,6 +24,8 @@ from ecom_ops.wp_ops.agent_tools import (
 )
 from ecom_ops.wp_ops.page_review_loop import PAGE_REVIEW_TOOLS
 from ecom_ops.wp_ops.playbooks import PLAYBOOK_TOPICS, PLAYBOOKS
+from ecom_ops.wp_ops.plugin_policy import AUTOUPDATE_PRESET_CHOICES
+from ecom_ops.wp_ops.tools.registry import PARALLEL_SAFE_TOOLS, READ_ONLY_TOOLS, TOOL_REGISTRY
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -147,3 +155,142 @@ def test_wp_docs_and_skills_byte_limits_match_code() -> None:
     wp_ops_text = WORDPRESS_OPS_DOC.read_text(encoding="utf-8")
     assert f"across the {len(PLAYBOOK_TOPICS)} `PLAYBOOK_TOPICS`" in wp_ops_text
     assert "10 `PLAYBOOK_TOPICS`" not in wp_ops_text
+
+
+def test_all_16_skill_cards_have_valid_frontmatter_and_loader_coverage() -> None:
+    skill_dirs = sorted(p.parent.name for p in (ROOT / "skills").glob("*/SKILL.md"))
+    assert len(skill_dirs) == 16
+    loaded = list_skills()
+    assert [item["name"] for item in loaded] == skill_dirs
+    for item in loaded:
+        assert item["description"].strip(), f"SKILL.md for {item['name']} missing description"
+        assert item["version"].strip(), f"SKILL.md for {item['name']} missing version"
+        assert item["total_chars"] > 0
+
+
+def test_guardrails_and_ecom_ops_match_exact_tool_registry_counts() -> None:
+    shared_count = len(set(ALL_FILE_TOOLS) & set(WP_TOOL_NAMES))
+    assert (
+        len(TOOL_REGISTRY),
+        len(ALL_FILE_TOOLS),
+        len(WP_TOOL_NAMES),
+        len(READ_ONLY_TOOLS),
+        len(PARALLEL_SAFE_TOOLS),
+        shared_count,
+    ) == (84, 77, 16, 47, 47, 9)
+
+    guardrails = GUARDRAILS_DOC.read_text(encoding="utf-8")
+    ecom_skill = (ROOT / "skills" / "ecom-ops" / "SKILL.md").read_text(encoding="utf-8")
+
+    for text, label in ((guardrails, "WP_SKILL_GUARDRAILS.md"), (ecom_skill, "ecom-ops/SKILL.md")):
+        assert "84" in text, f"{label} missing total TOOL_REGISTRY count 84"
+        assert "77" in text, f"{label} missing ALL_FILE_TOOLS count 77"
+        assert "16" in text, f"{label} missing WP_TOOL_NAMES count 16"
+        assert "47" in text, f"{label} missing READ_ONLY/PARALLEL_SAFE count 47"
+        assert "81`" not in text and "(**81**" not in text, f"{label} still has stale 81 tool count"
+        for seo_tool in (
+            "wp_seo_batch_plan",
+            "wp_seo_drift_digest",
+            "wp_seo_autopilot",
+            "wp_seo_list_vendors",
+            "wp_seo_verify_link_package",
+            "wp_seo_anchor_mix",
+            "seob-*",
+        ):
+            assert seo_tool in text, f"{label} missing {seo_tool}"
+
+    assert "Legacy" in guardrails or "legacy" in guardrails
+    assert "expose_to_llm=False" in guardrails
+    assert "version discovery, update execution, and production restore are not implemented" not in ecom_skill
+
+
+def test_web_research_and_research_profiles_skills_match_code() -> None:
+    web_research = (ROOT / "skills" / "web-research" / "SKILL.md").read_text(encoding="utf-8")
+    profiles_skill = (ROOT / "skills" / "research-profiles" / "SKILL.md").read_text(encoding="utf-8")
+
+    profiles = list_profiles()
+    assert len(profiles) == 13
+    for prof in profiles:
+        assert prof.id in web_research, f"web-research/SKILL.md missing profile {prof.id}"
+        assert prof.id in profiles_skill, f"research-profiles/SKILL.md missing profile {prof.id}"
+
+    assert str(MAX_QUERY_CHARS) in web_research
+    assert str(MAX_URL_CHARS) in web_research
+    assert 'default `"auto"`' in web_research
+    assert 'default `"standard"`' in web_research
+    assert 'default `5`' in web_research
+    assert 'default `5000`' in web_research
+    assert 'default `"summary"`' in web_research
+    assert str(RESEARCH_TOOL_SCHEMAS["web_research_start"]["parameters"]["properties"]["topic"]["maxLength"]) in web_research
+
+
+def test_webshop_intelligence_skill_matches_code() -> None:
+    si_skill = (ROOT / "skills" / "webshop-intelligence" / "SKILL.md").read_text(encoding="utf-8")
+    for domain in VALID_DOMAINS:
+        assert domain in si_skill, f"webshop-intelligence/SKILL.md missing domain {domain}"
+    for mode in VALID_MODES:
+        assert mode in si_skill, f"webshop-intelligence/SKILL.md missing mode {mode}"
+    for purpose in VALID_PURPOSES:
+        assert purpose in si_skill, f"webshop-intelligence/SKILL.md missing purpose {purpose}"
+    for env_key in ("AZOM_SHOP_INTEL_LIVE_ENABLED", "AZOM_SHOP_INTEL_KILL", "AZOM_SHOP_INTEL_INJECT"):
+        assert env_key in si_skill
+
+
+def test_ops_and_model_router_skills_match_invariants() -> None:
+    safe_ops = (ROOT / "skills" / "azom-safe-ops" / "SKILL.md").read_text(encoding="utf-8")
+    assert "--mock" in safe_ops
+    assert "--null-send" in safe_ops
+    assert "/cases approve" in safe_ops
+    assert "FU9" in safe_ops
+
+    router_health = (ROOT / "skills" / "model-router-health" / "SKILL.md").read_text(encoding="utf-8")
+    oauth_inc = (ROOT / "skills" / "oauth-incident" / "SKILL.md").read_text(encoding="utf-8")
+    for doc, label in ((router_health, "model-router-health"), (oauth_inc, "oauth-incident")):
+        for route_id in ROUTE_IDS:
+            assert route_id in doc, f"{label}/SKILL.md missing route {route_id}"
+        assert "auth.json" in doc
+
+    upgrade = (ROOT / "skills" / "openclaw-upgrade" / "SKILL.md").read_text(encoding="utf-8")
+    assert r"C:\Users\Django\clawd" not in upgrade
+    assert "2026.11.6" not in upgrade
+    assert "2026.6.10" not in upgrade
+    assert "<openclaw-workspace>" in upgrade
+    assert "<installed-version>" in upgrade
+
+
+def test_wp_skill_cards_playbooks_and_integrations_synced_wave3() -> None:
+    page_builder = (ROOT / "skills" / "wordpress-page-builder" / "SKILL.md").read_text(encoding="utf-8")
+    for domain in (".invalid", ".example", "@example.com", "@example.org", "@example.net"):
+        assert domain in page_builder, f"wordpress-page-builder/SKILL.md missing {domain}"
+
+    plugin_ops = (ROOT / "skills" / "wordpress-plugin-ops" / "SKILL.md").read_text(encoding="utf-8")
+    for preset in AUTOUPDATE_PRESET_CHOICES:
+        assert preset in plugin_ops, f"wordpress-plugin-ops/SKILL.md missing preset {preset}"
+
+    seo_skill = (ROOT / "skills" / "wordpress-seo" / "SKILL.md").read_text(encoding="utf-8")
+    for tool_name in (
+        "wp_seo_list_vendors",
+        "wp_seo_verify_link_package",
+        "wp_seo_anchor_mix",
+        "wp_seo_drift_digest",
+        "wp_seo_batch_plan",
+        "wp_seo_autopilot",
+    ):
+        assert tool_name in seo_skill, f"wordpress-seo/SKILL.md missing {tool_name}"
+    assert "require_seo_read" in seo_skill
+    assert "MARKETING_MUTATE" in seo_skill
+
+    review_skill = (ROOT / "skills" / "wordpress-review" / "SKILL.md").read_text(encoding="utf-8")
+    assert "ecom_ops.wp_ops.review.knowledge" in review_skill
+    assert "granska sidan <slug|id> källkod" in review_skill
+
+    pb_src = PLAYBOOKS_SRC.read_text(encoding="utf-8")
+    assert "wp_apply_staging" not in pb_src
+    assert "wp_deploy_production" not in pb_src
+    assert "wpreview:stage:wr-" in PLAYBOOKS["staging_and_hitl"]["steps"][0]
+    assert "wpreview:push_draft:wr-" in PLAYBOOKS["staging_and_hitl"]["steps"][1]
+    assert "<site-plugin>" in PLAYBOOKS["plugin_hooks_and_compat"]["steps"][1]
+    assert "<site-plugin>" in PLAYBOOKS["site_plugin_scaffold"]["summary"]
+
+    integrations_src = (ROOT / "skills" / "ecom-ops" / "integrations.py").read_text(encoding="utf-8")
+    assert "azom-vps" not in integrations_src

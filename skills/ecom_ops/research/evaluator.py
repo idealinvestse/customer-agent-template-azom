@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from ecom_ops.profile import load_profile
 from ecom_ops.research.models import (
     Citation,
     ClaimKind,
@@ -249,7 +250,7 @@ _POSITIVE_SIGNAL_RE = re.compile(
     r"works out of the box|officially supported)\b"
 )
 _UNIT_VALUE_RE = re.compile(
-    r"(?i)\b(\d+(?:[.,]\d+)?)\s*(dagar|days|dag|day|veckor|weeks|månader|months|år|years|%|kr|sek|nok|dkk)\b"
+    r"(?i)\b(\d+(?:[.,]\d+)?)\s*(dagar|days|dag|day|veckor|weeks|månader|months|år|years|%|kr|sek|nok|dkk|eur|gbp|chf|usd)\b"
 )
 
 
@@ -354,11 +355,12 @@ def classify_source_type(url: str, domain: str, profile: SearchProfile) -> Sourc
     ):
         return SourceType.TRADE_PRESS
 
-    if (
-        _domain_matches(dom, _STORE_DOMAINS)
-        or any(
-            tok in path
-            for tok in (
+    prof = load_profile()
+    product_tokens = tuple(f"/{p.strip('/')}/" for p in prof.product_path_prefixes if p.strip("/"))
+    store_path_tokens = tuple(
+        dict.fromkeys(
+            (
+                *product_tokens,
                 "/product/",
                 "/produkt/",
                 "/produkter/",
@@ -367,14 +369,39 @@ def classify_source_type(url: str, domain: str, profile: SearchProfile) -> Sourc
                 "/checkout",
                 "/kassa",
                 "/varukorg",
+                "/warenkorb",
                 "/thank-you",
                 "/tack",
                 "/takkeside",
             )
         )
+    )
+    market_tlds = tuple(
+        dict.fromkeys(
+            (
+                *(f".{m.lower()}" for m in prof.markets if m),
+                ".se",
+                ".no",
+                ".dk",
+                ".com",
+                ".nu",
+                ".fi",
+                ".de",
+                ".at",
+                ".ch",
+                ".fr",
+                ".nl",
+                ".uk",
+            )
+        )
+    )
+    if (
+        _domain_matches(dom, _STORE_DOMAINS)
+        or _domain_matches(dom, prof.domains)
+        or any(tok in path for tok in store_path_tokens)
         or (
             profile.id == "competitor_market"
-            and dom.endswith((".se", ".no", ".dk", ".com", ".nu", ".fi"))
+            and dom.endswith(market_tlds)
             and not _domain_matches(dom, profile.authority_domains)
         )
     ):

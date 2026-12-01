@@ -30,19 +30,19 @@ version: "1.0.0"
 3. Create `%USERPROFILE%\openclaw-backup-<timestamp>` with state tar, workspace tar, config tar, and sqlite copies including `-wal` and `-shm`.
 4. Save `doctor --lint` and `gateway status` into that directory.
 5. Stop the local `node run` process started from `.openclaw\node.cmd`, and stop the local gateway if it is running, so npm can replace files.
-6. Run `npm install -g openclaw@2026.11.6`.
+6. Run `npm install -g openclaw@<target-version>` (pinned by the operator).
 7. Run `openclaw --version`, `openclaw doctor --lint`, `openclaw gateway status`, and `openclaw health`.
 8. If `gateway.mode` is `local`, start the gateway again and point `node.cmd` at `--host 127.0.0.1`. The env var alone does not change the node target.
 9. Write `docs/openclaw-upgrade-report.md` with versions, backup path, and blockers. No secrets.
 
 ## Verify
 
-- Version string contains `2026.11.6`.
-- `SOUL.md` and `AGENTS.md` still exist in `C:\Users\Django\clawd`.
+- Version string matches `<target-version>` (and differs from `<installed-version>` when upgrading).
+- `SOUL.md` and `AGENTS.md` still exist in `<openclaw-workspace>`.
 - If `gateway.mode` is `local`, the gateway task is running and `127.0.0.1:18789` answers. If the mode is still `remote`, the local task stays disabled.
 - Channels and OAuth that cannot be reached are `BLOCKED` with the exact reason.
 
 ## Rollback
 
-`npm install -g openclaw@2026.6.10`  
+`npm install -g openclaw@<installed-version>`  
 Expect the old version string. Leave state in place if config was not rewritten.

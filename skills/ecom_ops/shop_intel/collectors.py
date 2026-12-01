@@ -12,6 +12,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from ecom_ops.profile import load_profile
 from ecom_ops.rbac import Actor, Permission
 from ecom_ops.shop_intel.config import ShopIntelConfig, is_mock_mode
 from ecom_ops.shop_intel.store import scrub_payload, scrub_text
@@ -37,43 +38,128 @@ def extract_url_host(raw_url: str) -> str:
 
 
 def _mock_supplementary_pages(base_url: str) -> list[dict[str, Any]]:
-    """Deterministic Nordic policy/brand pages used only when default mock WP transport is unmodified."""
+    """Deterministic policy/brand pages used only when default mock WP transport is unmodified."""
     root = base_url.rstrip("/") or "https://mock.local"
+    prof = load_profile()
+    if prof.customer.lower() == "azom":
+        return [
+            {
+                "id": 9001,
+                "type": "page",
+                "slug": "frakt-leverans",
+                "title": "Frakt & Leverans",
+                "status": "publish",
+                "link": f"{root}/frakt-leverans/",
+                "content": (
+                    "<p>Fri frakt över 999 kr i Sverige och Norge. Vi skickar din beställning med PostNord "
+                    "och Bring inom 1-3 vardagar. Du får spårningslänk via e-post så snart paketet lämnar vårt lager.</p>"
+                ),
+            },
+            {
+                "id": 9002,
+                "type": "page",
+                "slug": "retur-angerratt",
+                "title": "Retur & Ångerrätt",
+                "status": "publish",
+                "link": f"{root}/retur-angerratt/",
+                "content": (
+                    "<p>Du har alltid 30 dagars öppet köp och 14 dagars lagstadgad ångerrätt när du handlar hos Azom. "
+                    "Vi lämnar 2 års nordisk garanti på alla CarPlay-adaptrar. Kontakta oss så hjälper vi dig!</p>"
+                ),
+            },
+            {
+                "id": 9003,
+                "type": "page",
+                "slug": "faq",
+                "title": "Vanliga frågor (FAQ)",
+                "status": "publish",
+                "link": f"{root}/faq/",
+                "content": (
+                    "<p>Passar Azom CarPlay min bil? Våra adaptrar fungerar med trådlös Apple CarPlay och Android Auto "
+                    "i Volvo, BMW, Audi och VW med fabriksmonterat CarPlay. Plug-and-play på 10 sekunder.</p>"
+                ),
+            },
+        ]
+
+    brand = prof.brand or prof.customer
+    curr = prof.default_currency or "EUR"
+    thr = int(prof.free_shipping_threshold) if float(prof.free_shipping_threshold).is_integer() else prof.free_shipping_threshold
+    mkts_str = ", ".join(m.upper() for m in prof.markets) or "EU"
+    topics_str = ", ".join(prof.domain_topics[:3]) if prof.domain_topics else brand
+    is_dach = any(m in {"de", "at", "ch"} for m in prof.markets)
+    if is_dach:
+        return [
+            {
+                "id": 9001,
+                "type": "page",
+                "slug": "versand-lieferung",
+                "title": "Versand & Lieferung",
+                "status": "publish",
+                "link": f"{root}/versand-lieferung/",
+                "content": (
+                    f"<p>Kostenloser Versand ab {thr} {curr} nach {mkts_str}. "
+                    "Wir liefern mit DHL innerhalb von 1-3 Werktagen inklusive Sendungsverfolgung.</p>"
+                ),
+            },
+            {
+                "id": 9002,
+                "type": "page",
+                "slug": "rueckgabe-widerruf",
+                "title": "Rückgabe & Widerruf",
+                "status": "publish",
+                "link": f"{root}/rueckgabe-widerruf/",
+                "content": (
+                    f"<p>Bei {brand} haben Sie 30 Tage Rückgaberecht und 14 Tage gesetzliches Widerrufsrecht. "
+                    "Wir gewähren 2 Jahre Garantie auf alle Produkte. Kontaktieren Sie uns gerne!</p>"
+                ),
+            },
+            {
+                "id": 9003,
+                "type": "page",
+                "slug": "faq",
+                "title": "Häufige Fragen (FAQ)",
+                "status": "publish",
+                "link": f"{root}/faq/",
+                "content": (
+                    f"<p>Fragen zu {brand} ({topics_str})? Entdecken Sie unsere Auswahl, "
+                    "Größenberatung und Pflegehinweise für eine schnelle Lieferung.</p>"
+                ),
+            },
+        ]
     return [
         {
             "id": 9001,
             "type": "page",
-            "slug": "frakt-leverans",
-            "title": "Frakt & Leverans",
+            "slug": "shipping-delivery",
+            "title": "Shipping & Delivery",
             "status": "publish",
-            "link": f"{root}/frakt-leverans/",
+            "link": f"{root}/shipping-delivery/",
             "content": (
-                "<p>Fri frakt över 999 kr i Sverige och Norge. Vi skickar din beställning med PostNord "
-                "och Bring inom 1-3 vardagar. Du får spårningslänk via e-post så snart paketet lämnar vårt lager.</p>"
+                f"<p>Free shipping over {thr} {curr} in {mkts_str}. "
+                "Standard delivery within 1-3 business days with tracking link via email.</p>"
             ),
         },
         {
             "id": 9002,
             "type": "page",
-            "slug": "retur-angerratt",
-            "title": "Retur & Ångerrätt",
+            "slug": "returns-warranty",
+            "title": "Returns & Warranty",
             "status": "publish",
-            "link": f"{root}/retur-angerratt/",
+            "link": f"{root}/returns-warranty/",
             "content": (
-                "<p>Du har alltid 30 dagars öppet köp och 14 dagars lagstadgad ångerrätt när du handlar hos Azom. "
-                "Vi lämnar 2 års nordisk garanti på alla CarPlay-adaptrar. Kontakta oss så hjälper vi dig!</p>"
+                f"<p>30 days return policy and 14 days statutory withdrawal when shopping at {brand}. "
+                "2 years warranty on all products. Contact us for assistance!</p>"
             ),
         },
         {
             "id": 9003,
             "type": "page",
             "slug": "faq",
-            "title": "Vanliga frågor (FAQ)",
+            "title": "Frequently Asked Questions (FAQ)",
             "status": "publish",
             "link": f"{root}/faq/",
             "content": (
-                "<p>Passar Azom CarPlay min bil? Våra adaptrar fungerar med trådlös Apple CarPlay och Android Auto "
-                "i Volvo, BMW, Audi och VW med fabriksmonterat CarPlay. Plug-and-play på 10 sekunder.</p>"
+                f"<p>Questions about {brand} ({topics_str})? Explore sizing, care, and delivery details.</p>"
             ),
         },
     ]
@@ -152,10 +238,19 @@ def _default_file_transport(site: Site, data_dir: Path) -> Any | None:
 
 def _market_for_site(site: Site) -> str:
     host = extract_url_host(site.canonical_url)
-    for suffix in ("se", "no", "dk", "fi"):
-        if host.endswith(f".{suffix}") or site.id.endswith(f"-{suffix}"):
+    site_id_low = str(site.id or "").strip().lower()
+    prof = load_profile()
+    candidates = tuple(
+        dict.fromkeys(
+            (*prof.markets, "se", "no", "dk", "fi", "de", "at", "ch", "fr", "nl", "uk", "us")
+        )
+    )
+    for suffix in candidates:
+        if host.endswith(f".{suffix}") or site_id_low.endswith((f"-{suffix}", f"_{suffix}")) or site_id_low == suffix:
             return suffix
-    return "no" if "no" in site.id else "se"
+    if prof.markets:
+        return prof.markets[0].lower()
+    return "no" if "no" in site_id_low else "se"
 
 
 def _collect_woo_signals(

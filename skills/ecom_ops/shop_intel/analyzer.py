@@ -13,6 +13,7 @@ from collections import Counter
 from collections.abc import Sequence
 from typing import Any
 
+from ecom_ops.profile import load_profile
 from ecom_ops.shop_intel.models import (
     IntelDiff,
     IntelFact,
@@ -35,63 +36,66 @@ _SKU_PREFIX_RE = re.compile(r"^([A-Za-z]{2,8}-)")
 _SENTENCE_SPLIT_RE = re.compile(r"[.!?]+")
 
 _DU_RE = re.compile(r"\b(?:du|dig|din|ditt|dina|deg)\b", re.I)
-_NI_RE = re.compile(r"\b(?:ni|er|ert|era|deres)\b", re.I)
+_NI_RE = re.compile(r"\b(?:ni|er|ert|era|deres|sie|ihr|ihre|ihren)\b", re.I)
 
 _LANG_MARKERS: dict[str, re.Pattern[str]] = {
     "sv": re.compile(r"\b(?:och|för|med|frakt|öppet\s+köp|ångerrätt|köpvillkor|trådlös|vardagar)\b", re.I),
     "nb": re.compile(r"\b(?:og|for|med|frakt|angrerett|kjøpsvilkår|trådløs|virkedager|nettbutikk|produkter)\b", re.I),
     "da": re.compile(r"\b(?:og|for|med|fragt|fortrydelsesret|handelsbetingelser|trådløs|hverdage)\b", re.I),
+    "de": re.compile(r"\b(?:und|für|mit|versand|rückgabe|widerrufsrecht|garantie|werktagen|warenkorb|lieferung)\b", re.I),
+    "fr": re.compile(r"\b(?:et|pour|avec|livraison|retour|garantie|panier|jours\s+ouvrables)\b", re.I),
+    "nl": re.compile(r"\b(?:en|voor|met|verzending|retour|garantie|winkelwagen|werkdagen)\b", re.I),
     "en": re.compile(r"\b(?:and|for|with|shipping|warranty|checkout|returns|wireless|business\s+days)\b", re.I),
 }
 
 _USP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("Fri frakt", re.compile(r"\bfri\s+frakt\b|\bfree\s+shipping\b", re.I)),
+    ("Fri frakt", re.compile(r"\bfri\s+frakt\b|\bfree\s+shipping\b|\bkostenloser?\s+versand\b", re.I)),
     ("Plug-and-play", re.compile(r"\bplug[\s-]+and[\s-]+play\b", re.I)),
-    ("Nordisk garanti", re.compile(r"\bnordisk\s+garanti\b|\b\d+\s*(?:års|år)\s+garanti\b", re.I)),
-    ("Öppet köp", re.compile(r"\b[öo]ppet\s+k[öo]p\b|\b[åa]pent\s+kj[øo]p\b", re.I)),
-    ("Snabb leverans", re.compile(r"\bsnabb\s+leverans\b|\brask\s+levering\b|\bfast\s+delivery\b", re.I)),
+    ("Nordisk garanti", re.compile(r"\bnordisk\s+garanti\b|\b\d+\s*(?:års|år|jahre|years?)\s+garanti(?:e)?\b", re.I)),
+    ("Öppet köp", re.compile(r"\b[öo]ppet\s+k[öo]p\b|\b[åa]pent\s+kj[øo]p\b|\br[üu]ckgaberecht\b|\bwiderrufsrecht\b", re.I)),
+    ("Snabb leverans", re.compile(r"\bsnabb\s+leverans\b|\brask\s+levering\b|\bfast\s+delivery\b|\bschnelle\s+lieferung\b", re.I)),
     ("Trådlös CarPlay", re.compile(r"\btr[åa]dl[öo]s(?:\s+apple)?\s+carplay\b", re.I)),
-    ("Trygg betalning", re.compile(r"\b(?:klarna|vipps|swish)\b", re.I)),
+    ("Trygg betalning", re.compile(r"\b(?:klarna|vipps|swish|paypal|sepa|kreditkarte)\b", re.I)),
 )
 
 _CTA_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("Köp nu", re.compile(r"\bk[öo]p(?:\s+nu)?\b", re.I)),
-    ("Lägg i varukorg", re.compile(r"\bl[äa]gg\s+i\s+(?:varukorg|handlekurv)\b", re.I)),
-    ("Beställ", re.compile(r"\bbest[äa]ll\b", re.I)),
-    ("Uppgradera", re.compile(r"\buppgradera\b|\boppgrader\b", re.I)),
-    ("Läs mer", re.compile(r"\bl[äa]s\s+mer\b|\bles\s+mer\b", re.I)),
-    ("Kontakta oss", re.compile(r"\bkontakta\s+oss\b|\bkontakt\s+oss\b", re.I)),
+    ("Köp nu", re.compile(r"\bk[öo]p(?:\s+nu)?\b|\bjetzt\s+kaufen\b|\bbuy\s+now\b", re.I)),
+    ("Lägg i varukorg", re.compile(r"\bl[äa]gg\s+i\s+(?:varukorg|handlekurv)\b|\bin\s+den\s+warenkorb\b|\badd\s+to\s+cart\b", re.I)),
+    ("Beställ", re.compile(r"\bbest[äa]ll\b|\bbestellen\b", re.I)),
+    ("Uppgradera", re.compile(r"\buppgradera\b|\boppgrader\b|\bentdecken\b", re.I)),
+    ("Läs mer", re.compile(r"\bl[äa]s\s+mer\b|\bles\s+mer\b|\bmehr\s+erfahren\b|\blearn\s+more\b", re.I)),
+    ("Kontakta oss", re.compile(r"\bkontakta\s+oss\b|\bkontakt\s+oss\b|\bkontaktieren\b|\bcontact\s+us\b", re.I)),
 )
 
 _POLICY_MATCHERS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("angerratt", re.compile(r"\b(?:[åa]ngerr[äa]tt|angrerett|fortrydelsesret|[öo]ppet[\s-]+k[öo]p|oppent[\s-]+kjop)\b", re.I)),
-    ("retur", re.compile(r"\b(?:retur\w*|return\w*|byte|byten)\b", re.I)),
-    ("frakt", re.compile(r"\b(?:frakt\w*|leverans\w*|levering\w*|shipping|forsendelse)\b", re.I)),
-    ("garanti", re.compile(r"\b(?:garanti\w*|warranty|reklamation\w*)\b", re.I)),
-    ("kopvillkor", re.compile(r"\b(?:k[öo]pvillkor|kopvillkor|vilk[åa]r|handelsbetingelser|allm[äa]nna\s+villkor|terms)\b", re.I)),
-    ("integritet", re.compile(r"\b(?:integritet\w*|personuppgifter|personvern|privacy|gdpr|cookies?)\b", re.I)),
-    ("om_oss", re.compile(r"\b(?:om[\s-]+oss|about[\s-]+us|kontakt\w*|contact)\b", re.I)),
-    ("faq", re.compile(r"\b(?:faq|vanliga[\s-]+fr[åa]gor|sp[øo]rsm[åa]l)\b", re.I)),
+    ("angerratt", re.compile(r"\b(?:[åa]ngerr[äa]tt|angrerett|fortrydelsesret|[öo]ppet[\s-]+k[öo]p|oppent[\s-]+kjop|widerruf\w*|withdrawal)\b", re.I)),
+    ("retur", re.compile(r"\b(?:retur\w*|return\w*|byte|byten|r[üu]ckgabe\w*|rueckgabe\w*)\b", re.I)),
+    ("frakt", re.compile(r"\b(?:frakt\w*|leverans\w*|levering\w*|shipping|forsendelse|versand\w*|lieferung\w*)\b", re.I)),
+    ("garanti", re.compile(r"\b(?:garanti\w*|warranty|reklamation\w*|gew[äa]hrleistung\w*)\b", re.I)),
+    ("kopvillkor", re.compile(r"\b(?:k[öo]pvillkor|kopvillkor|vilk[åa]r|handelsbetingelser|allm[äa]nna\s+villkor|terms|agb|gesch[äa]ftsbedingungen)\b", re.I)),
+    ("integritet", re.compile(r"\b(?:integritet\w*|personuppgifter|personvern|privacy|gdpr|cookies?|datenschutz\w*|impressum)\b", re.I)),
+    ("om_oss", re.compile(r"\b(?:om[\s-]+oss|about[\s-]+us|kontakt\w*|contact|[üu]ber[\s-]+uns)\b", re.I)),
+    ("faq", re.compile(r"\b(?:faq|vanliga[\s-]+fr[åa]gor|sp[øo]rsm[åa]l|h[äa]ufige[\s-]+fragen)\b", re.I)),
 )
 
 _RETURN_DAYS_RE = re.compile(
-    r"(\d{1,3})\s*(?:dag(?:ar|ars|ers|e)?|days?)\s*(?:s\s+)?(?:[öo]ppet\s+k[öo]p|retur\w*|return\w*)",
+    r"(\d{1,3})\s*(?:dag(?:ar|ars|ers|e)?|days?|tage)\s*(?:s\s+)?(?:[öo]ppet\s+k[öo]p|retur\w*|return\w*|r[üu]ckgaberecht)",
     re.I,
 )
 _WITHDRAWAL_DAYS_RE = re.compile(
-    r"(\d{1,3})\s*(?:dag(?:ar|ars|ers|e)?|days?)\s*(?:s\s+)?(?:lagstadgad\s+)?(?:[åa]ngerr[äa]tt|angrerett|fortrydelsesret)",
+    r"(\d{1,3})\s*(?:dag(?:ar|ars|ers|e)?|days?|tage)\s*(?:s\s+)?(?:lagstadgad\s+|gesetzliches\s+)?(?:[åa]ngerr[äa]tt|angrerett|fortrydelsesret|widerrufsrecht)",
     re.I,
 )
 _WARRANTY_YEARS_RE = re.compile(
-    r"(?:(\d{1,2})\s*(?:[åa]r(?:s)?|years?)\s*(?:nordisk\s+)?garanti|garanti\s*(?:i\s*)?(\d{1,2})\s*(?:[åa]r|years?))",
+    r"(?:(\d{1,2})\s*(?:[åa]r(?:s)?|years?|jahre?)\s*(?:nordisk\s+)?garanti(?:e)?|garanti(?:e)?\s*(?:i\s*)?(\d{1,2})\s*(?:[åa]r|years?|jahre?))",
     re.I,
 )
 _DELIVERY_WINDOW_RE = re.compile(
-    r"(\d{1,2}\s*[-–]\s*\d{1,2}\s*(?:vardagar|arbetsdagar|virkedager|hverdage|business\s+days|days))",
+    r"(\d{1,2}\s*[-–]\s*\d{1,2}\s*(?:vardagar|arbetsdagar|virkedager|hverdage|werktage(?:n)?|business\s+days|days))",
     re.I,
 )
 _FREE_SHIPPING_TEXT_RE = re.compile(
-    r"fri\s+frakt\s+(?:[öo]ver|over|fr[åa]n|fra|vid\s+k[öo]p\s+[öo]ver)\s*(\d[\d\s]{1,6})\s*(?:kr|sek|nok|dkk)",
+    r"(?:fri\s+frakt\s+(?:[öo]ver|over|fr[åa]n|fra|vid\s+k[öo]p\s+[öo]ver)|kostenloser\s+versand\s+ab|free\s+shipping\s+over)\s*(\d[\d\s]{1,6})\s*(?:kr|sek|nok|dkk|eur|€|gbp|chf|usd)",
     re.I,
 )
 
@@ -200,7 +204,20 @@ def _analyze_platform_rules(signals: dict[str, Any]) -> dict[str, Any]:
                 }
             )
             if enabled:
-                for carrier_name in ("PostNord", "Bring", "DHL", "Budbee", "Instabox", "Schenker"):
+                for carrier_name in (
+                    "PostNord",
+                    "Bring",
+                    "DHL",
+                    "Budbee",
+                    "Instabox",
+                    "Schenker",
+                    "DPD",
+                    "GLS",
+                    "Hermes",
+                    "UPS",
+                    "FedEx",
+                    "Deutsche Post",
+                ):
                     if carrier_name.lower() in m_title.lower() and carrier_name not in carriers:
                         carriers.append(carrier_name)
                 if m_id == "free_shipping":
@@ -257,13 +274,19 @@ def _analyze_platform_rules(signals: dict[str, Any]) -> dict[str, Any]:
         br_health.get("php_version") or sys_st.get("php_version") or site.get("php_version") or ""
     ).strip()
 
+    prof = load_profile()
+    site_mkt = str(site.get("market") or (prof.markets[0] if prof.markets else "se")).strip().lower()
+    default_country = str(gen.get("woocommerce_default_country") or site_mkt.upper() or "SE")
+    country_code = default_country.split(":", 1)[0].strip().upper()
+    vat_defaults = {"DE": 19.0, "AT": 20.0, "CH": 8.1, "FR": 20.0, "NL": 21.0, "UK": 20.0, "GB": 20.0}
+    default_vat = vat_defaults.get(country_code, 25.0)
     return {
-        "currency": str(gen.get("woocommerce_currency") or "SEK"),
-        "default_country": str(gen.get("woocommerce_default_country") or "SE"),
+        "currency": str(gen.get("woocommerce_currency") or prof.default_currency or "SEK"),
+        "default_country": default_country,
         "allowed_countries": gen.get("woocommerce_specific_allowed_countries") or [],
         "calc_taxes": str(gen.get("woocommerce_calc_taxes") or "").lower() == "yes",
         "prices_include_tax": str(tax_cfg.get("woocommerce_prices_include_tax") or "").lower() == "yes",
-        "default_tax_rate_percent": _parse_price(tax_cfg.get("woocommerce_default_tax_rate_percent")) or 25.0,
+        "default_tax_rate_percent": _parse_price(tax_cfg.get("woocommerce_default_tax_rate_percent")) or default_vat,
         "weight_unit": str(prod_cfg.get("woocommerce_weight_unit") or "kg"),
         "dimension_unit": str(prod_cfg.get("woocommerce_dimension_unit") or "cm"),
         "guest_checkout": str(chk_cfg.get("woocommerce_enable_guest_checkout") or "").lower() == "yes",
@@ -576,7 +599,7 @@ def _analyze_brand_voice_copy(signals: dict[str, Any]) -> dict[str, Any]:
         if hits > 0:
             lang_scores[code] = hits
     languages = [code for code, _ in sorted(lang_scores.items(), key=lambda kv: (-kv[1], kv[0]))]
-    if configured_lang and configured_lang[:2] in {"sv", "nb", "no", "da", "en"}:
+    if configured_lang and configured_lang[:2] in {"sv", "nb", "no", "da", "en", "de", "fr", "nl", "fi"}:
         norm_lang = "nb" if configured_lang.startswith(("nb", "no")) else configured_lang[:2]
         if norm_lang not in languages:
             languages.append(norm_lang)
@@ -705,11 +728,13 @@ def _analyze_policies_legal(signals: dict[str, Any]) -> dict[str, Any]:
 
 def _classify_plugin(slug: str, name: str) -> str:
     text = f"{slug} {name}".lower()
-    if slug.startswith("azom-") or "azom" in slug:
-        return "custom_azom"
-    if any(k in text for k in ("klarna", "vipps", "stripe", "svea", "paypal", "payment")):
+    cust = (load_profile().customer or "azom").strip().lower()
+    custom_grp = "custom_azom" if cust == "azom" else f"custom_{cust}"
+    if slug.startswith(("azom-", f"{cust}-")) or "azom" in slug or (cust and cust in slug):
+        return custom_grp
+    if any(k in text for k in ("klarna", "vipps", "stripe", "svea", "paypal", "sepa", "mollie", "sofort", "payment")):
         return "payment"
-    if any(k in text for k in ("postnord", "bring", "dhl", "shipping", "shipment-tracking", "frakt")):
+    if any(k in text for k in ("postnord", "bring", "dhl", "dpd", "gls", "hermes", "shipping", "shipment-tracking", "frakt", "versand")):
         return "shipping"
     if any(k in text for k in ("yoast", "wordpress-seo", "rank-math", "aioseo", "seopress", "seo")):
         return "seo"
@@ -768,6 +793,9 @@ def _analyze_plugins_ecosystem(signals: dict[str, Any]) -> dict[str, Any]:
                 "is_bridge": "azom-ops-bridge" in slug,
             }
 
+    cust = (load_profile().customer or "azom").strip().lower()
+    custom_grp = "custom_azom" if cust == "azom" else f"custom_{cust}"
+    custom_plugins_key = "custom_azom_plugins" if cust == "azom" else f"custom_{cust}_plugins"
     groups: dict[str, list[str]] = {
         "payment": [],
         "shipping": [],
@@ -775,12 +803,12 @@ def _analyze_plugins_ecosystem(signals: dict[str, Any]) -> dict[str, Any]:
         "cache": [],
         "security": [],
         "builder": [],
-        "custom_azom": [],
+        custom_grp: [],
         "ecommerce": [],
         "other": [],
     }
     plugins_list: list[dict[str, Any]] = []
-    custom_azom: list[dict[str, Any]] = []
+    custom_plugins: list[dict[str, Any]] = []
     active_count = 0
     inactive_count = 0
 
@@ -788,13 +816,13 @@ def _analyze_plugins_ecosystem(signals: dict[str, Any]) -> dict[str, Any]:
         row = merged[slug]
         grp = _classify_plugin(slug, row["name"])
         row["group"] = grp
-        groups[grp].append(slug)
+        groups.setdefault(grp, []).append(slug)
         if row["active"]:
             active_count += 1
         else:
             inactive_count += 1
-        if grp == "custom_azom":
-            custom_azom.append(row)
+        if grp == custom_grp:
+            custom_plugins.append(row)
         plugins_list.append(row)
 
     return {
@@ -803,7 +831,7 @@ def _analyze_plugins_ecosystem(signals: dict[str, Any]) -> dict[str, Any]:
         "inactive_count": inactive_count,
         "plugins": plugins_list,
         "groups": groups,
-        "custom_azom_plugins": custom_azom,
+        custom_plugins_key: custom_plugins,
         "rest_namespaces": [str(ns) for ns in (wp.get("namespaces") or [])],
         "webhooks": list(woo.get("webhooks") or []),
     }
@@ -947,7 +975,7 @@ def compute_drift_and_security(
                 category="compliance",
                 code="MISSING_LEGAL_PAGES",
                 title=f"Saknade policy-/villkorssidor: {', '.join(missing_policies)}",
-                detail="Viktiga nordiska e-handelsvillkor eller policysidor hittades inte bland publicerade sidor.",
+                detail="Viktiga e-handelsvillkor eller policysidor hittades inte bland publicerade sidor.",
                 recommendation="Publicera och länka saknade villkors- och policysidor i sidfoten.",
                 evidence={"missing": missing_policies},
             )

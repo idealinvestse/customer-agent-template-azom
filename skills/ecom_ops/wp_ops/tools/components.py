@@ -11,6 +11,8 @@ from typing import Any
 from urllib.parse import urlparse
 
 from ecom_ops.rbac import AccessDenied, Permission, require_permission, resolve_actor
+from ecom_ops.skill_loader import DEFAULT_MAX_CHARS as _SKILL_DEFAULT_MAX_CHARS
+from ecom_ops.skill_loader import get_skill, list_skills
 from ecom_ops.wp_ops.code_index import index_sources
 from ecom_ops.wp_ops.credentials import bind_credential, redact_secret_text
 from ecom_ops.wp_ops.file_changes import (
@@ -546,7 +548,12 @@ def _intel_outcome(data: dict[str, Any], _reads: int | None) -> str:
 
 def _playbook_outcome(data: dict[str, Any], _reads: int | None) -> str:
     topic = short_text(data.get("topic"), 32)
-    return f"guide: {topic}" if topic else "åtgärdsguide hämtad"
+    if topic:
+        return f"guide: {topic}"
+    skill = short_text(data.get("skill"), 32)
+    if skill:
+        return "skill-katalog" if skill == "list" else f"skill: {skill}"
+    return "åtgärdsguide hämtad"
 
 
 # --- Tool handlers (12 tools) ---
@@ -1714,8 +1721,22 @@ def handle_component_intel(_tools: Any, ctx: ToolContext, arguments: dict[str, A
         "type": "object",
         "properties": {
             "topic": {"type": "string", "enum": list(PLAYBOOK_TOPICS), "description": "Ämnesnyckel för WordPress-/WooCommerce-/SEO-åtgärdsguide."},
+            "skill": {
+                "type": "string",
+                "description": (
+                    "Valfritt skill-namn att ladda progressivt från skills/*/SKILL.md "
+                    "(t.ex. 'wordpress-seo', 'web-research') eller 'list' för att lista "
+                    "tillgängliga skills. Gör 'topic' valfri när 'skill' anges."
+                ),
+            },
+            "max_chars": {
+                "type": "integer",
+                "minimum": 200,
+                "maximum": 20000,
+                "description": "Valfri maxlängd i tecken vid hämtning av SKILL.md (200–20000, standard 12000).",
+            },
         },
-        "required": ["topic"],
+        "required": [],
         "additionalProperties": False,
     },
     outcome=_playbook_outcome,
@@ -1726,6 +1747,56 @@ def handle_component_intel(_tools: Any, ctx: ToolContext, arguments: dict[str, A
     capability_group="drift_analysis",
 )
 def handle_playbook(_tools: Any, _ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
+    has_topic = "topic" in arguments
+    has_skill = "skill" in arguments
+    if has_topic == has_skill:
+        err = error_payload("InvalidToolArguments")
+        err["hint"] = "Ange antingen 'topic' eller 'skill' ('list' eller skill-namn), inte båda."
+        return ToolOutput(err)
+
+    max_chars: int = _SKILL_DEFAULT_MAX_CHARS
+    if "max_chars" in arguments:
+        raw_max = arguments.get("max_chars")
+        if isinstance(raw_max, bool) or not isinstance(raw_max, int) or not (200 <= raw_max <= 20000):
+            return ToolOutput(error_payload("InvalidToolArguments"))
+        max_chars = raw_max
+
+    if has_skill:
+        skill = arguments.get("skill")
+        if not isinstance(skill, str) or not skill.strip() or len(skill) > 80:
+            return ToolOutput(error_payload("InvalidToolArguments"))
+        clean_skill = skill.strip()
+        if clean_skill.lower() == "list":
+            skills = list_skills()
+            return ToolOutput(
+                {
+                    "ok": True,
+                    "status": "ok",
+                    "live_calls": False,
+                    "skill": "list",
+                    "skills": skills,
+                    "count": len(skills),
+                }
+            )
+        loaded = get_skill(clean_skill, max_chars=max_chars)
+        if not loaded.get("ok"):
+            return ToolOutput(
+                {
+                    "ok": False,
+                    "status": "unknown",
+                    "live_calls": False,
+                    **loaded,
+                }
+            )
+        return ToolOutput(
+            {
+                "ok": True,
+                "status": "ok",
+                "live_calls": False,
+                **loaded,
+            }
+        )
+
     topic = arguments.get("topic")
     if not isinstance(topic, str) or not topic.strip() or len(topic) > 80:
         return ToolOutput(error_payload("InvalidToolArguments"))

@@ -3,6 +3,10 @@
 Legacy import path kept for Moss skill layout (skills/ecom-ops/).
 """
 
+from __future__ import annotations
+
+import os
+
 from ecom_ops.integrations.mail import (
     InMemoryMailTransport,
     MailClient,
@@ -38,12 +42,32 @@ __all__ = [
 ]
 
 
+def _resolve_ssh_host(explicit_host: str | None = None) -> str:
+    """Resolve SSH host from explicit arg, env (`SSH_HOST`/`AZOM_SSH_HOST`), or config."""
+    if explicit_host and explicit_host.strip():
+        return explicit_host.strip()
+    for env_key in ("SSH_HOST", "AZOM_SSH_HOST"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return val
+    try:
+        from ecom_ops.config import load_yaml
+
+        cfg = load_yaml("integrations.yaml")
+        cfg_host = str(cfg.get("ssh_host") or "").strip()
+        if cfg_host:
+            return cfg_host
+    except Exception:
+        pass
+    return "localhost"
+
+
 class EcomIntegrations:
     """Facade used by automation scripts."""
 
-    def __init__(self, *, use_mock: bool = False) -> None:
+    def __init__(self, *, use_mock: bool = False, ssh_host: str | None = None) -> None:
         self.woo = client_from_env(use_mock=use_mock)
-        self.ssh = SSHClient(host="azom-vps")
+        self.ssh = SSHClient(host=_resolve_ssh_host(ssh_host))
         self.mail = mail_client_from_env(use_mock=use_mock)
 
     def order_status(self, order_id: str, status: str, site: str = "azom"):
