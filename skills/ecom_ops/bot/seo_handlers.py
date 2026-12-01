@@ -24,6 +24,7 @@ from ecom_ops.bot.dashboard_links import (
 from ecom_ops.bot.progress_events import ProgressCallback, ProgressEvent, emit_progress
 from ecom_ops.bot.reply import ActionButton, ActionMarkup, BotReply, bot_reply
 from ecom_ops.rbac import AccessDenied, Permission, resolve_actor
+from ecom_ops.seo.policy import require_seo_propose
 
 SEO_INTENT_RE = re.compile(
     r"\b(?:"
@@ -165,19 +166,6 @@ def _resolve_site_and_market(
         elif "azom.no" in raw_mkt or raw_mkt == "no":
             market = "no"
     return site_id, market
-
-
-def _site_environment(site_id: str) -> str:
-    """Resolve site environment fail-closed (unknown defaults to 'production')."""
-    from ecom_ops.wp_ops.registry import load_sites, site_by_id
-
-    try:
-        site_obj = site_by_id(load_sites(), site_id)
-        if site_obj is not None and getattr(site_obj, "environment", None):
-            return str(site_obj.environment).strip().lower()
-    except Exception:
-        pass
-    return "production"
 
 
 def _format_audit_reply(res: dict[str, Any]) -> tuple[str, ActionMarkup | None]:
@@ -923,16 +911,7 @@ def handle_seo_command(
                     ok=False,
                 )
             site_id, _market = _resolve_site_and_market(handler, chat_id, cand_site)
-            if not actor_obj.has(Permission.WP_OPS_OPERATE):
-                return _finish(
-                    "Åtkomst nekad: /seo batch kräver WP_OPS_OPERATE (staging) eller WP_OPS_ADMIN (produktion).",
-                    ok=False,
-                )
-            if _site_environment(site_id) == "production" and not actor_obj.has(Permission.WP_OPS_ADMIN):
-                return _finish(
-                    "Åtkomst nekad: /seo batch på produktionssajt kräver Oscar (WP_OPS_ADMIN).",
-                    ok=False,
-                )
+            require_seo_propose(actor_obj)
             res = svc.propose_batch_from_audit(site_id, audit_id, scope=batch_scope, actor=actor)
             if not isinstance(res, dict) or not res.get("ok"):
                 return _finish(_service_failure_text(res, "SEO-batchplan misslyckades"), ok=False)

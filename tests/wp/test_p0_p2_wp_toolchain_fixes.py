@@ -619,17 +619,21 @@ def test_post_call_timeout_triggers_auto_preview_when_within_grace(
 def test_drift_loop_executes_all_four_shop_intel_tools_without_growing_wp_schemas(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert len(WP_TOOL_SCHEMAS) == 11
+    assert len(WP_TOOL_SCHEMAS) == 16
+    assert "wp_shop_intel_run" not in WP_TOOL_SCHEMAS
     tools = _tools(tmp_path, monkeypatch)
+    seeded = tools.execute("wp_shop_intel_run", {"site_id": "mock-shop", "mode": "full"}, actor="oscar")
+    assert seeded.data["ok"] is True
     responses = iter(
         [
-            _call("wp_shop_intel_run", {"site_id": "mock-shop", "mode": "full"}),
-            "Shop Intel körd.",
+            _call("wp_shop_intel_query", {"site_id": "mock-shop", "domain": "policies_legal"}),
+            _call("wp_shop_intel_security_audit", {"site_id": "mock-shop"}),
+            "Shop Intel kontrollerad.",
         ]
     )
     res = run_bounded_wp_tool_loop(
         _call("wp_shop_intel_status", {"site_id": "mock-shop"}),
-        [{"role": "user", "content": "kolla shop intel och kör ny analys"}],
+        [{"role": "user", "content": "kolla shop intel"}],
         complete=lambda _m: (next(responses), 0.0),
         actor="oscar",
         channel="telegram",
@@ -638,7 +642,19 @@ def test_drift_loop_executes_all_four_shop_intel_tools_without_growing_wp_schema
         wp_intent=True,
     )
     assert res.handled is True
-    assert res.calls == 2
-    assert res.results[0]["ok"] is True
-    assert res.results[1]["ok"] is True
+    assert res.calls == 3
+    assert all(row["ok"] is True for row in res.results)
     assert "Shop Intel" in res.content
+
+    blocked = run_bounded_wp_tool_loop(
+        _call("wp_shop_intel_run", {"site_id": "mock-shop", "mode": "full"}),
+        [{"role": "user", "content": "kör full shop intel"}],
+        complete=lambda _m: ("ska inte anropas", 0.0),
+        actor="oscar",
+        channel="telegram",
+        conversation_id="telegram:401",
+        tools=tools,
+        wp_intent=True,
+    )
+    assert blocked.handled is False
+    assert blocked.calls == 0

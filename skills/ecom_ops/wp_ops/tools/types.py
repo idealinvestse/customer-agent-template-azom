@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from ecom_ops.profile import DEFAULT_PRODUCT_PATH_PREFIXES, load_profile
 from ecom_ops.wp_ops.models import SITE_ID_RE
 
 WP_TOOL_MAX_CALLS = 3
@@ -81,10 +83,26 @@ PREVIEW_FOCUS_SECTIONS = ("top", "header", "hero", "main", "footer", "bottom")
 SCAFFOLD_ONLY_FILES = frozenset({"style.css", "functions.php", "screenshot.png", "readme.txt"})
 PRODUCT_SLUG_RE = re.compile(r"^[a-z0-9%][a-z0-9._%-]{0,120}$")
 PRODUCT_ID_RE = re.compile(r"^[1-9][0-9]{0,11}$")
-PRODUCT_LINK_PATH_RE = re.compile(
-    r"^/(?:produkt|product|produkter|products|vare)/([a-z0-9%][a-z0-9._%-]{0,120})/?$",
-    re.I,
-)
+def build_product_link_path_re(prefixes: Sequence[str] | None = None) -> re.Pattern[str]:
+    """Compile a product path matcher from configured ``product_path_prefixes``."""
+    raw_prefixes = prefixes if prefixes is not None else DEFAULT_PRODUCT_PATH_PREFIXES
+    cleaned = [
+        re.escape(str(p or "").strip().strip("/"))
+        for p in raw_prefixes
+        if str(p or "").strip().strip("/")
+    ]
+    if not cleaned:
+        cleaned = [re.escape(p) for p in DEFAULT_PRODUCT_PATH_PREFIXES]
+    alt = "|".join(dict.fromkeys(cleaned))
+    return re.compile(rf"^/(?:{alt})/([a-z0-9%][a-z0-9._%-]{{0,120}})/?$", re.I)
+
+
+def product_link_path_re() -> re.Pattern[str]:
+    """Return the active profile's ``PRODUCT_LINK_PATH_RE``."""
+    return build_product_link_path_re(load_profile().product_path_prefixes)
+
+
+PRODUCT_LINK_PATH_RE = build_product_link_path_re(DEFAULT_PRODUCT_PATH_PREFIXES)
 PRODUCT_EDIT_LIMITS: dict[str, int] = {
     "title": 200,
     "short_description": 2000,
@@ -197,4 +215,6 @@ __all__ = [
     "WP_TOOL_MAX_SECONDS",
     "WP_TOOL_MAX_TOTAL_BYTES",
     "WP_TOOL_MAX_WALL_SECONDS",
+    "build_product_link_path_re",
+    "product_link_path_re",
 ]

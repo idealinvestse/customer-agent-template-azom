@@ -155,7 +155,7 @@ PLAYBOOKS: dict[str, dict[str, Any]] = {
         ),
         "steps": [
             "Inspektera tredjepartspluginet skrivskyddat med wp_plugin_overview (Oscar) och wp_code_index (add_action/add_filter/REST/block och hook-prioriteter).",
-            "Placera nya kopplingar och tredjepartstillägg i sajtpluginet azom-site-<site_id> med mallen plugin_hook_extension (eller ett modulärt plugin med custom_plugin_full) — eller i barntemats hooks för ren presentation.",
+            "Placera nya kopplingar och tredjepartstillägg i sajtpluginet <site-plugin> (t.ex. azom-site-<site_id> beroende på sajtens konfigurerade slug) med mallen plugin_hook_extension (eller ett modulärt plugin med custom_plugin_full) — eller i barntemats hooks för ren presentation.",
             "Säkerställ WooCommerce HPOS-kompatibilitet (woo_compat_declaration för custom_order_tables och wc_get_order i stället för shop_order) samt class_exists-skydd vid plugins_loaded.",
             "Kör wp_workspace_static_checks för att fånga saknad nonce, capability-kontroll, escaping, unguarded Woo-anrop eller HPOS-varningar.",
         ],
@@ -177,11 +177,11 @@ PLAYBOOKS: dict[str, dict[str, Any]] = {
         "topic": "site_plugin_scaffold",
         "title": "Skapa sajtplugin, MU-plugin eller modulärt plugin (scaffold)",
         "summary": (
-            "Använd wp_workspace_scaffold för att lägga återanvändbar sajtlogik i ett "
-            "sajtplugin (azom-site-<site_id>), ett MU-plugin eller ett modulärt custom-plugin i stället för functions.php."
+            "Använd wp_workspace_scaffold för att lägga återanvändbar sajtlogik i "
+            "sajtpluginet (<site-plugin>, t.ex. azom-site-<site_id>), ett MU-plugin eller ett modulärt custom-plugin i stället för functions.php."
         ),
         "steps": [
-            "Avgör rätt mål: barntema (child_theme_basics), sajtplugin azom-site-<site_id> (site_plugin_basics / plugin_hook_extension / woo_compat_declaration), MU-plugin (mu_plugin_basics / mu_plugin_loader) eller komplett modulärt plugin (custom_plugin_full).",
+            "Avgör rätt mål: barntema (child_theme_basics), sajtplugin <site-plugin> (t.ex. azom-site-<site_id>; site_plugin_basics / plugin_hook_extension / woo_compat_declaration), MU-plugin (mu_plugin_basics / mu_plugin_loader) eller komplett modulärt plugin (custom_plugin_full).",
             "Öppna en wr-*-arbetsyta med wp_open_review_workspace(kind='theme'|'plugin'|'mu_plugin').",
             "Kör wp_workspace_scaffold med vald mall och komplettera filer med wp_workspace_create_file eller wp_workspace_patch_file.",
             "Kör wp_workspace_static_checks och wp_workspace_run_checks före staging-begäran.",
@@ -195,7 +195,7 @@ PLAYBOOKS: dict[str, dict[str, Any]] = {
             "wp_workspace_run_checks",
         ],
         "anti_patterns": [
-            "Lägg inte CPT-registrering, Woo-integrationer eller affärsregler i functions.php när de hör hemma i azom-site-<site_id> eller ett eget plugin.",
+            "Lägg inte CPT-registrering, Woo-integrationer eller affärsregler i functions.php när de hör hemma i sajtpluginet (<site-plugin>, t.ex. azom-site-<site_id>) eller ett eget plugin.",
             "Använd aldrig register_activation_hook i ett MU-plugin (det körs aldrig i wp-content/mu-plugins/).",
             "Skapa inga fristående filer i produktions- eller stagingträdet direkt utanför wr-*-arbetsytan.",
         ],
@@ -254,28 +254,29 @@ PLAYBOOKS: dict[str, dict[str, Any]] = {
     },
     "staging_and_hitl": {
         "topic": "staging_and_hitl",
-        "title": "Stagingknappar och mänskligt godkännande (fe-* vs wr-*)",
+        "title": "Stagingknappar och mänskligt godkännande (wr-* och legacy fe-*)",
         "summary": (
-            "Chatten skriver aldrig direkt till sajten. Enstaka filplaner (fe-*) och "
-            "flerfils-arbetsytor (wr-*) använder skilda serverknappar, och produktion kräver Oscar."
+            "Chatten skriver aldrig direkt till sajten. Flerfils-arbetsytor (wr-*) använder "
+            "serverknapparna wpreview:stage:wr-... / wpreview:push_draft:wr-..., legacy-filplaner "
+            "(fe-*) använder wpfile:stage:fe-..., och produktion kräver Oscar."
         ),
         "steps": [
-            "För en enstaka enkel filändring: använd fe-* via wp_propose_file_diff/wp_propose_new_file; staging kräver serverknappen wpfile:stage:fe-....",
-            "För tema-/pluginarbete i arbetsyta (wr-*): färdigställ ändringar + checks i wr-*-arbetsytan; staging kräver serverknappen wpreview:stage:wr-....",
-            "Förklara att ett fritt 'ja' eller 'godkänn' i chatten aldrig utför en skrivning.",
-            "Eskalera högriskändringar (kassa, varukorg, betalning, frakt, order, lager) och all produktionsdeploy till Oscar; produktion är stängd tills verifierad backup och återställning finns.",
+            "För tema-, plugin- eller sidarbete i arbetsyta (wr-*): färdigställ ändringar och kör wp_workspace_static_checks + wp_workspace_run_checks (check_run.published=true för aktuell hash); staging kräver serverknappen wpreview:stage:wr-... (Oscar WP_OPS_ADMIN + CODE_EDIT).",
+            "För sidutkast (work/page_draft.json i wr-*): förhandsgranska med wp_preview_page; Oscar kan skicka status='draft' enbart via serverknappen wpreview:push_draft:wr-... (aldrig automatisk publicering).",
+            "För enstaka enkel legacy-filplan (fe-*) via wp_propose_file_diff/wp_propose_new_file: staging sker enbart på lokalt mock-träd via serverknappen wpfile:stage:fe-....",
+            "Förklara att ett fritt 'ja' eller 'godkänn' i chatten aldrig utför en skrivning, och eskalera högriskändringar (kassa, varukorg, betalning, frakt, order, lager) samt all produktionsdeploy till Oscar.",
         ],
         "tools": [
             "wp_workspace_status",
+            "wp_workspace_diff",
             "wp_workspace_static_checks",
             "wp_workspace_run_checks",
+            "wp_preview_page",
             "wp_propose_file_diff",
             "wp_propose_new_file",
-            "wp_apply_staging",
-            "wp_deploy_production",
         ],
         "anti_patterns": [
-            "Blanda aldrig ihop fe-*-planer (wpfile:stage:fe-...) med wr-*-arbetsytor (wpreview:stage:wr-...).",
+            "Blanda aldrig ihop wr-*-arbetsytor (wpreview:stage:wr-... / wpreview:push_draft:wr-...) med legacy fe-*-planer (wpfile:stage:fe-...).",
             "Påstå aldrig att staging eller produktion har uppdaterats innan serverns knapp/POST returnerat utfört resultat.",
         ],
     },
@@ -312,7 +313,7 @@ PLAYBOOKS: dict[str, dict[str, Any]] = {
             "work/page_draft.json med syntetisk exempeldata i sajtens riktiga header/footer-skal."
         ),
         "steps": [
-            "Vid behov av extern designinspiration i samma svar: kör web_search och hämta 1–2 topp-URL:er med web_fetch_extract (inte bara snippets och aldrig asynk web_research_start).",
+            "Vid behov av extern designinspiration i samma svar: kör web_search och hämta 1–2 topp-URL:er med web_fetch_extract (inte bara snippets — web_research_start är asynkron i bakgrunden och används i stället för djupare flerstegs-research, inte för synkrona svar i samma vända).",
             "Hämta befintliga guider och syntetisk order-/produktdata via wp_list_pages och wp_build_sample_data (noll kund-PII).",
             "Öppna en wr-*-arbetsyta med wp_open_review_workspace(site_id=..., kind='theme', summary=...) (lämna slug tom för aktivt tema — använd aldrig kind='page' och lägg inte sidsluggen i slug) och spara sidutkastet via wp_workspace_page_draft med riktiga produktkort (<img src=\"...\">, namn, antal, pris) från line_items i wp_build_sample_data när image_url finns.",
             "Rendera fristående förhandsvisning genom att anropa wp_preview_page(plan_id=...) och utelämna path (eller använd publik shell_path som '/').",
@@ -391,7 +392,7 @@ PLAYBOOKS: dict[str, dict[str, Any]] = {
         ),
         "steps": [
             "Kör wp_plugin_inventory och wp_bridge_health för att kontrollera auto_update per plugin, AUTOMATIC_UPDATER_DISABLED, DISALLOW_FILE_MODS, WP_AUTO_UPDATE_CORE och registrerade auto_update_plugin-filter.",
-            "Skapa en låst policyplan med wp_plan_plugin_autoupdate (preset disable_all, non_critical_only, security_only eller custom).",
+            "Skapa en låst policyplan med wp_plan_plugin_autoupdate (preset non_critical_only, security_only, disable_all/all_off, allowlist_only eller custom).",
             "Lyft tydligt eventuella filtervarningar (kodfilter som kör över databasoptionen) och redovisa plan_id (pau-*) + plan_sha256 till Oscar.",
         ],
         "tools": [
@@ -671,9 +672,9 @@ _TOPIC_RULES: dict[str, tuple[tuple[re.Pattern[str], int], ...]] = {
         (re.compile(r"\b(?:lint|qa|nonce|escaping|s[äa]kerhetskontroll)\b", re.I), 2),
     ),
     "staging_and_hitl": (
-        (re.compile(r"wpreview:stage|wpfile:stage|\bfe-[a-f0-9]{4,12}\b|\bwr-[a-f0-9]{4,12}\b", re.I), 5),
+        (re.compile(r"wpreview:stage|wpreview:push_draft|wpfile:stage|\bfe-[a-f0-9]{4,12}\b|\bwr-[a-f0-9]{4,12}\b", re.I), 5),
         (re.compile(r"\b(?:staging|production\s+deploy|produktionsdeploy|rulla\s+ut|rollback|hitl)\b", re.I), 4),
-        (re.compile(r"\b(?:wp_apply_staging|wp_deploy_production|godk[äa]nnandeknapp|stagingknapp)\b", re.I), 4),
+        (re.compile(r"\b(?:push_draft|push-draft|godk[äa]nnandeknapp|stagingknapp)\b", re.I), 4),
         (re.compile(r"\b(?:produktion|deploy|publicera|eskalera\s+till\s+oscar)\b", re.I), 2),
     ),
     "component_intel_and_audit": (

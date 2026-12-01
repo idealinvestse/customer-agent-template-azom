@@ -11,6 +11,8 @@ from typing import Any
 from urllib.parse import urlparse
 
 from ecom_ops.rbac import AccessDenied, Permission, require_permission, resolve_actor
+from ecom_ops.skill_loader import DEFAULT_MAX_CHARS as _SKILL_DEFAULT_MAX_CHARS
+from ecom_ops.skill_loader import get_skill, list_skills
 from ecom_ops.wp_ops.code_index import index_sources
 from ecom_ops.wp_ops.credentials import bind_credential, redact_secret_text
 from ecom_ops.wp_ops.file_changes import (
@@ -546,7 +548,12 @@ def _intel_outcome(data: dict[str, Any], _reads: int | None) -> str:
 
 def _playbook_outcome(data: dict[str, Any], _reads: int | None) -> str:
     topic = short_text(data.get("topic"), 32)
-    return f"guide: {topic}" if topic else "åtgärdsguide hämtad"
+    if topic:
+        return f"guide: {topic}"
+    skill = short_text(data.get("skill"), 32)
+    if skill:
+        return "skill-katalog" if skill == "list" else f"skill: {skill}"
+    return "åtgärdsguide hämtad"
 
 
 # --- Tool handlers (12 tools) ---
@@ -559,23 +566,25 @@ def _playbook_outcome(data: dict[str, Any], _reads: int | None) -> str:
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string", "pattern": SITE_ID_RE.pattern},
-            "kind": {"type": "string", "enum": ["theme", "plugin", "mu_plugin"]},
-            "slug": {"type": "string", "pattern": r"^[a-z0-9][a-z0-9_-]{0,60}$"},
-            "path": {"type": "string", "pattern": r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,219}$"},
-            "offset": {"type": "integer", "minimum": 0, "maximum": 65536},
-            "limit": {"type": "integer", "minimum": 1, "maximum": FILE_READ_MAX},
-            "start_line": {"type": "integer", "minimum": 1, "maximum": 50000},
-            "end_line": {"type": "integer", "minimum": 1, "maximum": 50000},
+            "site_id": {"type": "string", "pattern": SITE_ID_RE.pattern, "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "kind": {"type": "string", "enum": ["theme", "plugin", "mu_plugin"], "description": "Komponenttyp: 'theme', 'plugin' eller 'mu_plugin'."},
+            "slug": {"type": "string", "pattern": r"^[a-z0-9][a-z0-9_-]{0,60}$", "description": "Komponentens slug (a-z, 0-9, -, _)."},
+            "path": {"type": "string", "pattern": r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,219}$", "description": "Relativ filsökväg inom komponenten (t.ex. 'style.css')."},
+            "offset": {"type": "integer", "minimum": 0, "maximum": 65536, "description": "Byte-offset för sidbläddring (ej tillsammans med start_line/end_line)."},
+            "limit": {"type": "integer", "minimum": 1, "maximum": FILE_READ_MAX, "description": "Max antal byte att läsa (1–20480, standard 8192)."},
+            "start_line": {"type": "integer", "minimum": 1, "maximum": 50000, "description": "1-baserat startradnummer (1–50000)."},
+            "end_line": {"type": "integer", "minimum": 1, "maximum": 50000, "description": "1-baserat slutradnummer (>= start_line, max 50000)."},
         },
         "required": ["kind", "slug", "path"],
         "additionalProperties": False,
     },
     outcome=read_budget_outcome("läsning", fallback="fil läst", with_truncated=True),
-    in_wp_schemas=True,
+    in_wp_schemas=False,
+    in_file_schemas=True,
     in_core_file_tools=True,
     read_budget=True,
     untrusted_output=True,
+    read_only=True,
     capability_group="drift_analysis",
 )
 def handle_read_theme_plugin_file(
@@ -712,12 +721,13 @@ def handle_read_theme_plugin_file(
     short_label="Komponentkontext",
     schema={
         "type": "object",
-        "properties": {"site_id": {"type": "string"}},
+        "properties": {"site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."}},
         "additionalProperties": False,
     },
     outcome=_component_context_outcome,
     in_file_schemas=True,
     in_core_file_tools=True,
+    read_only=True,
     capability_group="drift_analysis",
 )
 def handle_component_context(tools: Any, ctx: ToolContext, _arguments: dict[str, Any]) -> ToolOutput:
@@ -784,8 +794,8 @@ def handle_component_context(tools: Any, ctx: ToolContext, _arguments: dict[str,
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
-            "kind": {"type": "string", "enum": ["theme", "plugin", "mu_plugin"]},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "kind": {"type": "string", "enum": ["theme", "plugin", "mu_plugin"], "description": "Komponenttyp: 'theme', 'plugin' eller 'mu_plugin'."},
         },
         "required": ["kind"],
         "additionalProperties": False,
@@ -793,6 +803,7 @@ def handle_component_context(tools: Any, ctx: ToolContext, _arguments: dict[str,
     outcome=count_outcome("slugs", "komponenter", "komponenter listade"),
     in_file_schemas=True,
     in_core_file_tools=True,
+    read_only=True,
     capability_group="drift_analysis",
 )
 def handle_list_components(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -817,14 +828,15 @@ def handle_list_components(tools: Any, ctx: ToolContext, arguments: dict[str, An
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
-            "slug": {"type": "string"},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "slug": {"type": "string", "description": "Valfri tema-slug (utelämnas för aktivt tema)."},
         },
         "additionalProperties": False,
     },
     outcome=_theme_overview_outcome,
     in_file_schemas=True,
     in_core_file_tools=True,
+    read_only=True,
     capability_group="drift_analysis",
 )
 def handle_theme_overview(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -931,8 +943,8 @@ def handle_theme_overview(tools: Any, ctx: ToolContext, arguments: dict[str, Any
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
-            "slug": {"type": "string"},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "slug": {"type": "string", "description": "Plugin-slug att inspektera (a-z, 0-9, -, _)."},
         },
         "required": ["slug"],
         "additionalProperties": False,
@@ -940,6 +952,8 @@ def handle_theme_overview(tools: Any, ctx: ToolContext, arguments: dict[str, Any
     outcome=_plugin_overview_outcome,
     in_file_schemas=True,
     in_core_file_tools=True,
+    untrusted_output=True,
+    read_only=True,
     capability_group="drift_analysis",
 )
 def handle_plugin_overview(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -1134,10 +1148,10 @@ def handle_plugin_overview(tools: Any, ctx: ToolContext, arguments: dict[str, An
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
-            "kind": {"type": "string", "enum": ["theme", "plugin", "mu_plugin"]},
-            "slug": {"type": "string"},
-            "path": {"type": "string"},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "kind": {"type": "string", "enum": ["theme", "plugin", "mu_plugin"], "description": "Komponenttyp: 'theme', 'plugin' eller 'mu_plugin'."},
+            "slug": {"type": "string", "description": "Komponentens slug (a-z, 0-9, -, _)."},
+            "path": {"type": "string", "description": "Valfri relativ underkatalog att lista."},
         },
         "required": ["kind", "slug"],
         "additionalProperties": False,
@@ -1145,6 +1159,7 @@ def handle_plugin_overview(tools: Any, ctx: ToolContext, arguments: dict[str, An
     outcome=count_outcome("entries", "katalogposter", "katalog listad", truncated_suffix=True),
     in_file_schemas=True,
     in_core_file_tools=True,
+    read_only=True,
     capability_group="drift_analysis",
 )
 def handle_list_component_tree(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -1173,16 +1188,16 @@ def handle_list_component_tree(tools: Any, ctx: ToolContext, arguments: dict[str
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
-            "kind": {"type": "string"},
-            "slug": {"type": "string"},
-            "path": {"type": "string"},
-            "plan_id": {"type": "string"},
-            "query": {"type": "string"},
-            "mode": {"type": "string", "enum": ["literal", "regex"]},
-            "context_lines": {"type": "integer", "minimum": 0, "maximum": 3},
-            "extensions": {"type": "array", "items": {"type": "string"}, "maxItems": 6},
-            "case_insensitive": {"type": "boolean"},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "kind": {"type": "string", "description": "Komponenttyp ('theme', 'plugin' eller 'mu_plugin'); kombineras ej med plan_id."},
+            "slug": {"type": "string", "description": "Komponentens slug; krävs med kind när plan_id utelämnas."},
+            "path": {"type": "string", "description": "Valfri relativ underkatalog/filprefix att begränsa sökningen till."},
+            "plan_id": {"type": "string", "description": "Arbetsyte-ID ('wr-<12 hextecken>') för sökning i arbetsytans work/."},
+            "query": {"type": "string", "description": "Söksträng eller regex-mönster (2–80 tecken)."},
+            "mode": {"type": "string", "enum": ["literal", "regex"], "description": "Sökläge: 'literal' (standard) eller 'regex'."},
+            "context_lines": {"type": "integer", "minimum": 0, "maximum": 3, "description": "Antal kontextrader före/efter träff (0–3, standard 0)."},
+            "extensions": {"type": "array", "items": {"type": "string"}, "maxItems": 6, "description": "Valfri lista med filändelser att filtrera på (max 6)."},
+            "case_insensitive": {"type": "boolean", "description": "Skiftlägesokänslig sökning (standard true)."},
         },
         "required": ["query"],
         "additionalProperties": False,
@@ -1192,6 +1207,7 @@ def handle_list_component_tree(tools: Any, ctx: ToolContext, arguments: dict[str
     in_core_file_tools=True,
     search_budget=True,
     untrusted_output=True,
+    read_only=True,
     capability_group="drift_analysis",
 )
 def handle_search_component(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -1344,13 +1360,13 @@ def handle_search_component(tools: Any, ctx: ToolContext, arguments: dict[str, A
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
-            "kind": {"type": "string", "enum": ["theme", "plugin", "mu_plugin"]},
-            "slug": {"type": "string"},
-            "path": {"type": "string"},
-            "plan_id": {"type": "string"},
-            "query": {"type": "string"},
-            "symbols": {"type": "array", "items": {"type": "string"}, "maxItems": 12},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "kind": {"type": "string", "enum": ["theme", "plugin", "mu_plugin"], "description": "Komponenttyp när plan_id utelämnas."},
+            "slug": {"type": "string", "description": "Komponentens slug när plan_id utelämnas."},
+            "path": {"type": "string", "description": "Valfri relativ underkatalog/fil att indexera."},
+            "plan_id": {"type": "string", "description": "Valfritt arbetsyte-ID ('wr-<12 hextecken>') för att indexera work/."},
+            "query": {"type": "string", "description": "Valfri symbol-/hook-filtersträng (max 80 tecken)."},
+            "symbols": {"type": "array", "items": {"type": "string"}, "maxItems": 12, "description": "Valfri lista med symboltyper/namn att filtrera på (max 12)."},
         },
         "additionalProperties": False,
     },
@@ -1359,6 +1375,7 @@ def handle_search_component(tools: Any, ctx: ToolContext, arguments: dict[str, A
     in_extra_file_tools=True,
     search_budget=True,
     untrusted_output=True,
+    read_only=True,
     capability_group="drift_analysis",
 )
 def handle_code_index(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -1456,12 +1473,12 @@ def handle_code_index(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
-            "context": {"type": "string", "enum": list(TEMPLATE_CONTEXTS)},
-            "slug": {"type": "string"},
-            "post_type": {"type": "string"},
-            "taxonomy": {"type": "string"},
-            "theme_slug": {"type": "string"},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "context": {"type": "string", "enum": list(TEMPLATE_CONTEXTS), "description": "WordPress/WooCommerce-sidkontext (t.ex. 'single_product', 'page')."},
+            "slug": {"type": "string", "description": "Valfri post-/sidslug för att beräkna specifika mallkandidater."},
+            "post_type": {"type": "string", "description": "Valfri post_type (t.ex. 'product', 'page')."},
+            "taxonomy": {"type": "string", "description": "Valfri taxonomi (t.ex. 'product_cat')."},
+            "theme_slug": {"type": "string", "description": "Valfri tema-slug (utelämnas för aktivt tema)."},
         },
         "required": ["context"],
         "additionalProperties": False,
@@ -1469,6 +1486,7 @@ def handle_code_index(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -
     outcome=_hierarchy_outcome,
     in_file_schemas=True,
     in_extra_file_tools=True,
+    read_only=True,
     capability_group="drift_analysis",
 )
 def handle_template_hierarchy(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -1579,8 +1597,8 @@ def handle_template_hierarchy(tools: Any, ctx: ToolContext, arguments: dict[str,
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
-            "theme_slug": {"type": "string"},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "theme_slug": {"type": "string", "description": "Valfri tema-slug (utelämnas för aktivt tema)."},
         },
         "additionalProperties": False,
     },
@@ -1588,6 +1606,7 @@ def handle_template_hierarchy(tools: Any, ctx: ToolContext, arguments: dict[str,
     in_file_schemas=True,
     in_extra_file_tools=True,
     read_budget=True,
+    read_only=True,
     capability_group="drift_analysis",
 )
 def handle_woo_overrides_audit(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -1644,9 +1663,9 @@ def handle_woo_overrides_audit(tools: Any, ctx: ToolContext, arguments: dict[str
     schema={
         "type": "object",
         "properties": {
-            "kind": {"type": "string", "enum": ["theme", "plugin"]},
-            "slug": {"type": "string"},
-            "installed_version": {"type": "string"},
+            "kind": {"type": "string", "enum": ["theme", "plugin"], "description": "Komponenttyp på WordPress.org: 'theme' eller 'plugin'."},
+            "slug": {"type": "string", "description": "Komponentens slug på WordPress.org (a-z, 0-9, -, _)."},
+            "installed_version": {"type": "string", "description": "Valfri installerad versionssträng för jämförelse (max 40 tecken)."},
         },
         "required": ["kind", "slug"],
         "additionalProperties": False,
@@ -1655,6 +1674,8 @@ def handle_woo_overrides_audit(tools: Any, ctx: ToolContext, arguments: dict[str
     in_file_schemas=True,
     in_extra_file_tools=True,
     requires_site=False,
+    untrusted_output=True,
+    read_only=True,
     capability_group="drift_analysis",
 )
 def handle_component_intel(_tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -1699,18 +1720,83 @@ def handle_component_intel(_tools: Any, ctx: ToolContext, arguments: dict[str, A
     schema={
         "type": "object",
         "properties": {
-            "topic": {"type": "string", "enum": list(PLAYBOOK_TOPICS)},
+            "topic": {"type": "string", "enum": list(PLAYBOOK_TOPICS), "description": "Ämnesnyckel för WordPress-/WooCommerce-/SEO-åtgärdsguide."},
+            "skill": {
+                "type": "string",
+                "description": (
+                    "Valfritt skill-namn att ladda progressivt från skills/*/SKILL.md "
+                    "(t.ex. 'wordpress-seo', 'web-research') eller 'list' för att lista "
+                    "tillgängliga skills. Gör 'topic' valfri när 'skill' anges."
+                ),
+            },
+            "max_chars": {
+                "type": "integer",
+                "minimum": 200,
+                "maximum": 20000,
+                "description": "Valfri maxlängd i tecken vid hämtning av SKILL.md (200–20000, standard 12000).",
+            },
         },
-        "required": ["topic"],
+        "required": [],
         "additionalProperties": False,
     },
     outcome=_playbook_outcome,
     in_file_schemas=True,
     in_extra_file_tools=True,
     requires_site=False,
+    read_only=True,
     capability_group="drift_analysis",
 )
 def handle_playbook(_tools: Any, _ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
+    has_topic = "topic" in arguments
+    has_skill = "skill" in arguments
+    if has_topic == has_skill:
+        err = error_payload("InvalidToolArguments")
+        err["hint"] = "Ange antingen 'topic' eller 'skill' ('list' eller skill-namn), inte båda."
+        return ToolOutput(err)
+
+    max_chars: int = _SKILL_DEFAULT_MAX_CHARS
+    if "max_chars" in arguments:
+        raw_max = arguments.get("max_chars")
+        if isinstance(raw_max, bool) or not isinstance(raw_max, int) or not (200 <= raw_max <= 20000):
+            return ToolOutput(error_payload("InvalidToolArguments"))
+        max_chars = raw_max
+
+    if has_skill:
+        skill = arguments.get("skill")
+        if not isinstance(skill, str) or not skill.strip() or len(skill) > 80:
+            return ToolOutput(error_payload("InvalidToolArguments"))
+        clean_skill = skill.strip()
+        if clean_skill.lower() == "list":
+            skills = list_skills()
+            return ToolOutput(
+                {
+                    "ok": True,
+                    "status": "ok",
+                    "live_calls": False,
+                    "skill": "list",
+                    "skills": skills,
+                    "count": len(skills),
+                }
+            )
+        loaded = get_skill(clean_skill, max_chars=max_chars)
+        if not loaded.get("ok"):
+            return ToolOutput(
+                {
+                    "ok": False,
+                    "status": "unknown",
+                    "live_calls": False,
+                    **loaded,
+                }
+            )
+        return ToolOutput(
+            {
+                "ok": True,
+                "status": "ok",
+                "live_calls": False,
+                **loaded,
+            }
+        )
+
     topic = arguments.get("topic")
     if not isinstance(topic, str) or not topic.strip() or len(topic) > 80:
         return ToolOutput(error_payload("InvalidToolArguments"))

@@ -15,6 +15,15 @@ from urllib.parse import urljoin
 
 from ecom_ops.audit import log_action
 from ecom_ops.rbac import AccessDenied
+from ecom_ops.seo.constants import (
+    ALLOWED_LINK_TRANSITIONS,
+    LINK_PACKAGE_STATUSES,
+    OSCAR_ONLY_LINK_STATUSES,
+    SEO_SEVERITY_ORDER,
+    VALID_AUDIT_SCOPES,
+    VALID_FIX_TYPES,
+    VALID_TARGET_TYPES,
+)
 from ecom_ops.seo.content_audit import (
     analyze_gsc_quick_wins,
     audit_entities_on_page,
@@ -25,10 +34,6 @@ from ecom_ops.seo.content_audit import (
 )
 from ecom_ops.seo.models import (
     GSC_NOT_CONNECTED_NOTE,
-    LINK_PACKAGE_STATUSES,
-    VALID_AUDIT_SCOPES,
-    VALID_FIX_TYPES,
-    VALID_TARGET_TYPES,
     SeoAuditReport,
     SeoFixBatch,
     SeoFixPlan,
@@ -91,20 +96,9 @@ class TargetNotFound(ValueError):
     """Raised fail-closed when a live SEO fix target cannot be found."""
 
 
-_ALLOWED_LINK_TRANSITIONS: dict[str, frozenset[str]] = {
-    "draft": frozenset({"ready_for_review", "cancelled"}),
-    "ready_for_review": frozenset({"approved_for_manual_order", "draft", "cancelled"}),
-    "approved_for_manual_order": frozenset({"ordered_external", "cancelled"}),
-    "ordered_external": frozenset({"delivered", "cancelled"}),
-    "delivered": frozenset(),
-    "cancelled": frozenset(),
-}
-
-_OSCAR_ONLY_LINK_STATUSES: frozenset[str] = frozenset(
-    {"approved_for_manual_order", "ordered_external", "delivered", "cancelled"}
-)
-
-_SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+_ALLOWED_LINK_TRANSITIONS = ALLOWED_LINK_TRANSITIONS
+_OSCAR_ONLY_LINK_STATUSES = OSCAR_ONLY_LINK_STATUSES
+_SEVERITY_ORDER = SEO_SEVERITY_ORDER
 
 _BRIDGE_META_FIELDS: frozenset[str] = frozenset(
     {

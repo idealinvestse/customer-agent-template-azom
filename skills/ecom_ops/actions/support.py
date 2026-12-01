@@ -57,23 +57,26 @@ def resolve_shop_intel_context(
     except Exception:
         sites = ()
 
-    reg_ids = {s.id.lower() for s in sites if getattr(s, "id", None)}
-    if raw_site in reg_ids:
+    is_generic_site = raw_site in {"", "azom"}
+    if not is_generic_site:
         _add(raw_site)
-    if dom and sites:
-        for s in sites:
-            sid = (s.id or "").lower()
-            url = (s.canonical_url or "").lower()
-            if sid.endswith((f"-{dom}", f"_{dom}")) or f".{dom}" in url:
-                _add(s.id)
-    if raw_site and raw_site != "azom":
-        _add(raw_site)
-    for s in sites:
-        _add(getattr(s, "id", None))
-    if raw_site:
-        _add(raw_site)
-    if is_mock_mode():
-        _add("mock-shop")
+    else:
+        if dom and sites:
+            for s in sites:
+                sid = (s.id or "").lower()
+                url = (s.canonical_url or "").lower()
+                if (
+                    sid.endswith((f"-{dom}", f"_{dom}"))
+                    or f".{dom}" in url
+                    or f"://{dom}" in url
+                ):
+                    _add(s.id)
+        if (
+            is_mock_mode()
+            and not candidates
+            and (not dom or "." not in dom or "azom" in dom or "mock-shop" in dom)
+        ):
+            _add("mock-shop")
 
     for cand in candidates:
         try:

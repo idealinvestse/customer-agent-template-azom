@@ -657,6 +657,7 @@ class WpOpsService:
         actor: str,
         category: str | None = None,
         status: str | None = None,
+        batch_id: str | None = None,
         limit: int = 50,
     ) -> WpOpsResult:
         denied = self._policy().require(actor, Permission.WP_OPS_READ, action="wp_ops_changes_list")
@@ -665,7 +666,7 @@ class WpOpsService:
         from ecom_ops.wp_ops.change_ledger import ChangeLedger
 
         rows = ChangeLedger(data_dir=self.data_dir).list_changes(
-            site_id, category=category, status=status, limit=limit
+            site_id, category=category, status=status, batch_id=batch_id, limit=limit
         )
         return WpOpsResult(ok=True, message="changes", data={"changes": rows, "live_calls": False})
 

@@ -10,6 +10,7 @@ from typing import Any
 
 import yaml
 
+from ecom_ops.model_router.base import ModelRequest
 from ecom_ops.model_router.store import atomic_write_text, data_dir
 
 _VALID_ROUTE_IDS = frozenset({"chatgpt_oauth", "xai_grok_build", "xai_api_key", "openrouter"})
@@ -217,6 +218,7 @@ def _builtin_raw_profiles() -> dict[str, Any]:
             "product_copy": {
                 "prompt_ref": "product_desc",
                 "runtime_policy_mode": "none",
+                "untrusted_data_isolation": False,
                 "generation": {"max_output_tokens": 650, "temperature": 0.3, "reasoning_effort": "low", "stream": False},
                 "timeouts": {"idle_s": 25, "hard_s": 60, "phase_budget_s": 75},
                 "fallback_policy": {"allow_fallback": True, "on_schema_error": "escalate_next_slot"},
@@ -232,6 +234,7 @@ def _builtin_raw_profiles() -> dict[str, Any]:
             "chat_fast_tools": {
                 "prompt_ref": "chat",
                 "runtime_policy_mode": "chat_core",
+                "untrusted_data_isolation": True,
                 "generation": {"max_output_tokens": 500, "temperature": 0.15, "reasoning_effort": "low", "stream": True},
                 "timeouts": {"idle_s": 20, "hard_s": 45, "phase_budget_s": 90},
                 "context_budget": {"max_history_turns": 16, "max_history_chars": 16000, "max_assistant_history_chars": 2000},
@@ -246,6 +249,7 @@ def _builtin_raw_profiles() -> dict[str, Any]:
             "chat_general": {
                 "prompt_ref": "chat",
                 "runtime_policy_mode": "chat_core",
+                "untrusted_data_isolation": True,
                 "generation": {"max_output_tokens": 900, "temperature": 0.3, "reasoning_effort": "low", "stream": True},
                 "timeouts": {"idle_s": 25, "hard_s": 90, "phase_budget_s": 110},
                 "context_budget": {"max_history_turns": 16, "max_history_chars": 16000, "max_assistant_history_chars": 2000},
@@ -398,6 +402,10 @@ def _parse_profile(pid: str, base_raw: dict[str, Any], ovr_raw: dict[str, Any] |
             merged["mounts"] = ovr_raw["mounts"]
         if "use_global_route_order" in ovr_raw:
             merged["use_global_route_order"] = bool(ovr_raw["use_global_route_order"])
+        if "untrusted_data_isolation" in ovr_raw:
+            merged["untrusted_data_isolation"] = bool(merged.get("untrusted_data_isolation", False)) or bool(
+                ovr_raw["untrusted_data_isolation"]
+            )
 
     gen_raw = merged.get("generation") if isinstance(merged.get("generation"), dict) else {}
     rf = gen_raw.get("response_format")
@@ -617,6 +625,9 @@ def save_profile_override(profile_id: str, payload: dict[str, Any]) -> ModelProf
     if "use_global_route_order" in payload:
         clean["use_global_route_order"] = bool(payload["use_global_route_order"])
 
+    if "untrusted_data_isolation" in payload:
+        clean["untrusted_data_isolation"] = bool(payload["untrusted_data_isolation"])
+
     if isinstance(payload.get("generation"), dict):
         g_in = payload["generation"]
         g_out: dict[str, Any] = {}
@@ -715,6 +726,13 @@ def reset_profile_override(profile_id: str | None = None) -> None:
         )
     bump_config_epoch()
     load_profiles(force=True)
+
+
+def request_with_profile_isolation(profile: ModelProfile, request: ModelRequest) -> ModelRequest:
+    """Propagate ``profile.untrusted_data_isolation`` onto ``request`` without weakening explicit True."""
+    if profile.untrusted_data_isolation and not getattr(request, "untrusted_data_isolation", False):
+        return replace(request, untrusted_data_isolation=True)
+    return request
 
 
 def reset_profile_cache_for_tests() -> None:

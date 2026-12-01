@@ -342,7 +342,16 @@ def decide_message_routing(
             reason="reply_to_non_running_message",
         )
 
-    # 5. Strict page_review isolation for unthreaded free text.
+    # 5. Explicit new-task phrases always break out (even during an active page_review).
+    if _NEW_TASK_PHRASE.match(stripped):
+        return RouteDecision(
+            mode="new_task",
+            target_job_id=None,
+            cleaned_text=text,
+            reason="explicit_new_task_phrase",
+        )
+
+    # 6. Strict page_review isolation for remaining unthreaded free text.
     page_reviews = [
         job
         for job in steerable_jobs
@@ -356,7 +365,7 @@ def decide_message_routing(
             reason="page_review_isolation",
         )
 
-    # 6. Hybrid intent classification for running read_turn jobs (unthreaded free text).
+    # 7. Hybrid intent classification for running read_turn jobs (unthreaded free text).
     read_turns = [job for job in steerable_jobs if job.get("kind") == "read_turn"]
     if not read_turns:
         return RouteDecision(
@@ -364,14 +373,6 @@ def decide_message_routing(
             target_job_id=None,
             cleaned_text=text,
             reason="no_running_read_turn",
-        )
-
-    if _NEW_TASK_PHRASE.match(stripped):
-        return RouteDecision(
-            mode="new_task",
-            target_job_id=None,
-            cleaned_text=text,
-            reason="explicit_new_task_phrase",
         )
 
     in_orders = _extract_order_ids(text)

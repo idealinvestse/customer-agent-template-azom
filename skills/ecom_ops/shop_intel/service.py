@@ -570,11 +570,22 @@ class ShopIntelService:
         )
         return {"ok": True, "schedule": sched.to_dict()}
 
-    def run_due_schedules(self, *, actor: str = "agent") -> dict[str, Any]:
+    def run_due_schedules(
+        self,
+        *,
+        site_id: str | None = None,
+        actor: str = "agent",
+    ) -> dict[str, Any]:
         _require_run_actor(actor)
         now_iso = self._clock().astimezone(UTC).isoformat()
+        clean_sid = str(site_id or "").strip().lower() if site_id else None
+        if clean_sid:
+            sched = self.store.get_schedule(clean_sid)
+            schedules = [sched] if sched else []
+        else:
+            schedules = self.store.list_schedules()
         executed: list[dict[str, Any]] = []
-        for sched in self.store.list_schedules():
+        for sched in schedules:
             if not sched.get("enabled"):
                 continue
             nxt = sched.get("next_run_at")
@@ -586,7 +597,14 @@ class ShopIntelService:
                 mode=str(sched.get("mode") or "full"),
             )
             executed.append({"site_id": sched["site_id"], "ok": bool(res.get("ok")), "result": res})
-        return {"ok": True, "executed_count": len(executed), "executed": executed}
+        out: dict[str, Any] = {
+            "ok": True,
+            "executed_count": len(executed),
+            "executed": executed,
+        }
+        if clean_sid:
+            out["site_id"] = clean_sid
+        return out
 
 
 def get_shop_intel_service(data_dir: Path | None = None) -> ShopIntelService:

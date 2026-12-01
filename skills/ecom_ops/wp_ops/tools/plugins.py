@@ -7,6 +7,12 @@ from typing import Any
 
 from ecom_ops.rbac import AccessDenied, Permission, require_permission, resolve_actor
 from ecom_ops.wp_ops.credentials import redact_secret_text
+from ecom_ops.wp_ops.plugin_policy import (
+    AUTOUPDATE_PRESET_CHOICES,
+    SELECTION_MODES,
+    UPDATE_POLICIES,
+    normalize_autoupdate_preset,
+)
 from ecom_ops.wp_ops.tools.registry import (
     plan_id_outcome,
     read_budget_outcome,
@@ -23,9 +29,6 @@ from ecom_ops.wp_ops.tools.validation import error_payload, short_text
 _CHANGE_ID_RE = re.compile(r"^chg-[a-f0-9]{12}$")
 _HOOK_NAME_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,100}$")
 _PLUGIN_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,140}$")
-_UPDATE_MODES = frozenset({"single", "selected", "all", "policy"})
-_UPDATE_POLICIES = frozenset({"security_only", "patch_only", "minor_safe", "non_critical_only"})
-_AUTOUPDATE_PRESETS = frozenset({"disable_all", "non_critical_only", "security_only", "custom"})
 _RECOVERY_ACTIONS = frozenset(
     {"rollback_snapshot", "deactivate", "quarantine_sftp", "restore_from_quarantine"}
 )
@@ -64,24 +67,44 @@ def _mu_dropins_outcome(data: dict[str, Any], _reads: int | None) -> str:
     return "MU-plugins och drop-ins hämtade"
 
 
-def _scrub_str(tools: Any, site_obj: Any, value: Any, *, max_len: int = 160) -> str:
+def _scrub_str(
+    tools: Any,
+    site_obj: Any,
+    value: Any,
+    *,
+    max_len: int = 160,
+    trunc_state: dict[str, bool] | None = None,
+) -> str:
     if not isinstance(value, str):
         return ""
     cleaned = redact_secret_text(value, redact_whole_lines=True)
+    if trunc_state is not None and len(" ".join(cleaned.splitlines()).strip()) > max_len:
+        trunc_state["truncated"] = True
     return tools._scrub_bounded(site_obj, cleaned, max_len=max_len)
 
 
-def _scrub_plugin_row(tools: Any, site_obj: Any, row: dict[str, Any]) -> dict[str, Any]:
+def _scrub_plugin_row(
+    tools: Any,
+    site_obj: Any,
+    row: dict[str, Any],
+    *,
+    trunc_state: dict[str, bool] | None = None,
+) -> dict[str, Any]:
     req_plugins = row.get("requires_plugins")
-    clean_req = (
-        [short_text(item, 64) for item in req_plugins[:16] if isinstance(item, str) and item.strip()]
-        if isinstance(req_plugins, list)
-        else []
-    )
+    if isinstance(req_plugins, list):
+        if trunc_state is not None and len(req_plugins) > 16:
+            trunc_state["truncated"] = True
+        clean_req = [
+            short_text(item, 64)
+            for item in req_plugins[:16]
+            if isinstance(item, str) and item.strip()
+        ]
+    else:
+        clean_req = []
     return {
         "slug": short_text(row.get("slug"), 80),
         "plugin_file": short_text(row.get("plugin_file"), 140),
-        "name": _scrub_str(tools, site_obj, row.get("name") or "", max_len=100),
+        "name": _scrub_str(tools, site_obj, row.get("name") or "", max_len=100, trunc_state=trunc_state),
         "version": short_text(row.get("version"), 32),
         "active": bool(row.get("active")),
         "network_active": bool(row.get("network_active")),
@@ -102,12 +125,18 @@ def _scrub_plugin_row(tools: Any, site_obj: Any, row: dict[str, Any]) -> dict[st
     }
 
 
-def _scrub_mu_row(tools: Any, site_obj: Any, row: dict[str, Any]) -> dict[str, Any]:
+def _scrub_mu_row(
+    tools: Any,
+    site_obj: Any,
+    row: dict[str, Any],
+    *,
+    trunc_state: dict[str, bool] | None = None,
+) -> dict[str, Any]:
     load_order = row.get("load_order")
     return {
         "slug": short_text(row.get("slug"), 80),
         "file": short_text(row.get("file"), 140),
-        "name": _scrub_str(tools, site_obj, row.get("name") or "", max_len=100),
+        "name": _scrub_str(tools, site_obj, row.get("name") or "", max_len=100, trunc_state=trunc_state),
         "version": short_text(row.get("version"), 32),
         "is_loader": bool(row.get("is_loader")),
         "sha256": short_text(row.get("sha256"), 64),
@@ -115,36 +144,64 @@ def _scrub_mu_row(tools: Any, site_obj: Any, row: dict[str, Any]) -> dict[str, A
     }
 
 
-def _scrub_dropin_row(tools: Any, site_obj: Any, row: dict[str, Any]) -> dict[str, Any]:
+def _scrub_dropin_row(
+    tools: Any,
+    site_obj: Any,
+    row: dict[str, Any],
+    *,
+    trunc_state: dict[str, bool] | None = None,
+) -> dict[str, Any]:
     return {
         "file": short_text(row.get("file"), 120),
-        "name": _scrub_str(tools, site_obj, row.get("name") or "", max_len=100),
-        "description": _scrub_str(tools, site_obj, row.get("description") or "", max_len=200),
+        "name": _scrub_str(tools, site_obj, row.get("name") or "", max_len=100, trunc_state=trunc_state),
+        "description": _scrub_str(tools, site_obj, row.get("description") or "", max_len=200, trunc_state=trunc_state),
         "read_only": True,
     }
 
 
-def _scrub_nested(tools: Any, site_obj: Any, obj: Any, *, depth: int = 0) -> Any:
+def _scrub_nested(
+    tools: Any,
+    site_obj: Any,
+    obj: Any,
+    *,
+    depth: int = 0,
+    trunc_state: dict[str, bool] | None = None,
+) -> Any:
     """Recursively redact secrets and cap depth/size across nested plan & health values."""
+    local_root = trunc_state is None
+    state = trunc_state if trunc_state is not None else {"truncated": False}
     if isinstance(obj, str):
-        return _scrub_str(tools, site_obj, obj, max_len=120 if depth >= 4 else 240)
+        return _scrub_str(
+            tools,
+            site_obj,
+            obj,
+            max_len=120 if depth >= 4 else 240,
+            trunc_state=state,
+        )
     if obj is None or isinstance(obj, (bool, int, float)):
         return obj
     if depth >= 6:
+        state["truncated"] = True
         return "[truncated]"
     if isinstance(obj, list):
-        return [_scrub_nested(tools, site_obj, item, depth=depth + 1) for item in obj[:40]]
+        if len(obj) > 40:
+            state["truncated"] = True
+        return [_scrub_nested(tools, site_obj, item, depth=depth + 1, trunc_state=state) for item in obj[:40]]
     if isinstance(obj, dict):
         out: dict[str, Any] = {}
+        dict_clipped = len(obj) > 40
         for idx, (k, v) in enumerate(obj.items()):
             if idx >= 40:
+                state["truncated"] = True
                 break
             if k in {"path", "diff", "new_text", "secret"}:
                 continue
-            clean_k = _scrub_str(tools, site_obj, str(k), max_len=48)
-            out[clean_k] = _scrub_nested(tools, site_obj, v, depth=depth + 1)
+            clean_k = _scrub_str(tools, site_obj, str(k), max_len=48, trunc_state=state)
+            out[clean_k] = _scrub_nested(tools, site_obj, v, depth=depth + 1, trunc_state=state)
+        if dict_clipped or (local_root and state["truncated"]):
+            out.setdefault("truncated", True)
         return out
-    return _scrub_str(tools, site_obj, str(obj), max_len=120)
+    return _scrub_str(tools, site_obj, str(obj), max_len=120, trunc_state=state)
 
 
 def _sanitize_plan_payload(
@@ -154,13 +211,19 @@ def _sanitize_plan_payload(
     raw_data: dict[str, Any],
 ) -> dict[str, Any]:
     """Return a clean, secret-scrubbed, strictly non-executable plan preview payload."""
+    trunc_state: dict[str, bool] = {"truncated": False}
     plan = raw_data.get("plan") if isinstance(raw_data.get("plan"), dict) else {}
     plan_id = short_text(raw_data.get("plan_id") or plan.get("plan_id"), 32)
     plan_sha256 = short_text(raw_data.get("plan_sha256") or plan.get("plan_sha256"), 64)
     warnings_raw = raw_data.get("warnings")
     if not isinstance(warnings_raw, list):
         warnings_raw = plan.get("warnings") if isinstance(plan.get("warnings"), list) else []
-    warnings = [_scrub_str(tools, site_obj, str(w), max_len=200) for w in warnings_raw[:25]]
+    if len(warnings_raw) > 25:
+        trunc_state["truncated"] = True
+    warnings = [
+        _scrub_str(tools, site_obj, str(w), max_len=200, trunc_state=trunc_state)
+        for w in warnings_raw[:25]
+    ]
 
     payload: dict[str, Any] = {
         "ok": True,
@@ -176,11 +239,13 @@ def _sanitize_plan_payload(
         "live_calls": bool(raw_data.get("live_calls")),
     }
     if plan:
-        safe_plan = _scrub_nested(tools, site_obj, plan)
+        safe_plan = _scrub_nested(tools, site_obj, plan, trunc_state=trunc_state)
         if isinstance(safe_plan, dict):
             safe_plan["executed"] = False
             safe_plan["approval_required"] = True
             payload["plan"] = safe_plan
+        if trunc_state["truncated"]:
+            payload["truncated"] = True
         return payload
 
     for key in (
@@ -209,7 +274,9 @@ def _sanitize_plan_payload(
         val = raw_data.get(key)
         if val is None:
             continue
-        payload[key] = _scrub_nested(tools, site_obj, val)
+        payload[key] = _scrub_nested(tools, site_obj, val, trunc_state=trunc_state)
+    if trunc_state["truncated"]:
+        payload["truncated"] = True
     return payload
 
 
@@ -221,13 +288,14 @@ def _sanitize_plan_payload(
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string", "pattern": SITE_ID_RE.pattern},
-            "include_updates": {"type": "boolean"},
-            "include_wporg": {"type": "boolean"},
+            "site_id": {"type": "string", "pattern": SITE_ID_RE.pattern, "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "include_updates": {"type": "boolean", "description": "Inkludera tillgängliga pluginuppdateringar (standard true)."},
+            "include_wporg": {"type": "boolean", "description": "Inkludera WordPress.org-metadata (standard false)."},
         },
         "additionalProperties": False,
     },
     outcome=_plugin_inventory_outcome,
+    in_wp_schemas=True,
     in_file_schemas=True,
     in_extra_file_tools=True,
     untrusted_output=True,
@@ -255,20 +323,23 @@ def handle_plugin_inventory(
         return tools._file_result(res, site_id)
     raw = dict(res.data or {})
     site_obj = tools._site_model(site_id)
+    trunc_state: dict[str, bool] = {"truncated": False}
+    raw_plugins = [row for row in (raw.get("plugins") or []) if isinstance(row, dict)]
+    raw_mu = [row for row in (raw.get("mu_plugins") or []) if isinstance(row, dict)]
+    raw_dropins = [row for row in (raw.get("dropins") or []) if isinstance(row, dict)]
+    if len(raw_plugins) > 120 or len(raw_mu) > 50 or len(raw_dropins) > 30:
+        trunc_state["truncated"] = True
     plugins = [
-        _scrub_plugin_row(tools, site_obj, row)
-        for row in (raw.get("plugins") or [])[:120]
-        if isinstance(row, dict)
+        _scrub_plugin_row(tools, site_obj, row, trunc_state=trunc_state)
+        for row in raw_plugins[:120]
     ]
     mu_plugins = [
-        _scrub_mu_row(tools, site_obj, row)
-        for row in (raw.get("mu_plugins") or [])[:50]
-        if isinstance(row, dict)
+        _scrub_mu_row(tools, site_obj, row, trunc_state=trunc_state)
+        for row in raw_mu[:50]
     ]
     dropins = [
-        _scrub_dropin_row(tools, site_obj, row)
-        for row in (raw.get("dropins") or [])[:30]
-        if isinstance(row, dict)
+        _scrub_dropin_row(tools, site_obj, row, trunc_state=trunc_state)
+        for row in raw_dropins[:30]
     ]
     constants_raw = raw.get("constants") if isinstance(raw.get("constants"), dict) else {}
     constants = {
@@ -277,11 +348,15 @@ def handle_plugin_inventory(
         "wp_auto_update_core": constants_raw.get("wp_auto_update_core"),
     }
     filters_raw = raw.get("autoupdate_filters")
-    autoupdate_filters = (
-        [_scrub_str(tools, site_obj, str(f), max_len=120) for f in filters_raw[:20]]
-        if isinstance(filters_raw, list)
-        else []
-    )
+    if isinstance(filters_raw, list):
+        if len(filters_raw) > 20:
+            trunc_state["truncated"] = True
+        autoupdate_filters = [
+            _scrub_str(tools, site_obj, str(f), max_len=120, trunc_state=trunc_state)
+            for f in filters_raw[:20]
+        ]
+    else:
+        autoupdate_filters = []
     return ToolOutput(
         {
             "ok": True,
@@ -290,8 +365,15 @@ def handle_plugin_inventory(
             "wp_version": short_text(raw.get("wp_version"), 32),
             "php_version": short_text(raw.get("php_version"), 32),
             "plugins": plugins,
+            "total": len(raw_plugins),
+            "returned": len(plugins),
             "mu_plugins": mu_plugins,
+            "mu_plugins_total": len(raw_mu),
+            "mu_plugins_returned": len(mu_plugins),
             "dropins": dropins,
+            "dropins_total": len(raw_dropins),
+            "dropins_returned": len(dropins),
+            "truncated": trunc_state["truncated"],
             "constants": constants,
             "autoupdate_filters": autoupdate_filters,
             "updates_available": sum(1 for row in plugins if row["update_available"]),
@@ -310,11 +392,12 @@ def handle_plugin_inventory(
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string", "pattern": SITE_ID_RE.pattern},
+            "site_id": {"type": "string", "pattern": SITE_ID_RE.pattern, "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
         },
         "additionalProperties": False,
     },
     outcome=_mu_dropins_outcome,
+    in_wp_schemas=True,
     in_file_schemas=True,
     in_extra_file_tools=True,
     untrusted_output=True,
@@ -333,15 +416,18 @@ def handle_mu_plugins_and_dropins(
         return tools._file_result(res, site_id)
     raw = dict(res.data or {})
     site_obj = tools._site_model(site_id)
+    trunc_state: dict[str, bool] = {"truncated": False}
+    raw_mu = [row for row in (raw.get("mu_plugins") or []) if isinstance(row, dict)]
+    raw_dropins = [row for row in (raw.get("dropins") or []) if isinstance(row, dict)]
+    if len(raw_mu) > 50 or len(raw_dropins) > 30:
+        trunc_state["truncated"] = True
     mu_plugins = [
-        _scrub_mu_row(tools, site_obj, row)
-        for row in (raw.get("mu_plugins") or [])[:50]
-        if isinstance(row, dict)
+        _scrub_mu_row(tools, site_obj, row, trunc_state=trunc_state)
+        for row in raw_mu[:50]
     ]
     dropins = [
-        _scrub_dropin_row(tools, site_obj, row)
-        for row in (raw.get("dropins") or [])[:30]
-        if isinstance(row, dict)
+        _scrub_dropin_row(tools, site_obj, row, trunc_state=trunc_state)
+        for row in raw_dropins[:30]
     ]
     return ToolOutput(
         {
@@ -350,6 +436,13 @@ def handle_mu_plugins_and_dropins(
             "site_id": site_id,
             "mu_plugins": mu_plugins,
             "dropins": dropins,
+            "total": len(raw_mu) + len(raw_dropins),
+            "returned": len(mu_plugins) + len(dropins),
+            "mu_plugins_total": len(raw_mu),
+            "mu_plugins_returned": len(mu_plugins),
+            "dropins_total": len(raw_dropins),
+            "dropins_returned": len(dropins),
+            "truncated": trunc_state["truncated"],
             "dropins_read_only": True,
             "load_order": "mu-plugins -> plugins -> theme",
             "dashboard_path": f"/wp/{site_id}/plugins",
@@ -367,9 +460,9 @@ def handle_mu_plugins_and_dropins(
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string", "pattern": SITE_ID_RE.pattern},
-            "hooks": {"type": "array", "items": {"type": "string"}, "maxItems": 12},
-            "log_lines": {"type": "integer", "minimum": 1, "maximum": 150},
+            "site_id": {"type": "string", "pattern": SITE_ID_RE.pattern, "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "hooks": {"type": "array", "items": {"type": "string"}, "maxItems": 12, "description": "Valfri lista med max 12 WordPress-hooks att inspektera."},
+            "log_lines": {"type": "integer", "minimum": 1, "maximum": 150, "description": "Antal rader från slutet av debug.log att hämta (1–150, standard 80)."},
         },
         "additionalProperties": False,
     },
@@ -480,19 +573,21 @@ def handle_plugin_diagnostics(
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string", "pattern": SITE_ID_RE.pattern},
+            "site_id": {"type": "string", "pattern": SITE_ID_RE.pattern, "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
             "selection_mode": {
                 "type": "string",
                 "enum": ["single", "selected", "all", "policy"],
+                "description": "Urvalsläge: 'single', 'selected', 'all' eller 'policy' (standard 'policy').",
             },
-            "slugs": {"type": "array", "items": {"type": "string"}, "maxItems": 40},
+            "slugs": {"type": "array", "items": {"type": "string"}, "maxItems": 40, "description": "Plugin-slugs för lägena 'single' eller 'selected' (max 40)."},
             "policy": {
                 "type": "string",
                 "enum": ["security_only", "patch_only", "minor_safe", "non_critical_only"],
+                "description": "Uppdateringspolicy när selection_mode='policy' (standard 'non_critical_only').",
             },
-            "exclude_slugs": {"type": "array", "items": {"type": "string"}, "maxItems": 40},
-            "include_critical": {"type": "boolean"},
-            "canary": {"type": "boolean"},
+            "exclude_slugs": {"type": "array", "items": {"type": "string"}, "maxItems": 40, "description": "Plugin-slugs att undanta från uppdateringsplanen (max 40)."},
+            "include_critical": {"type": "boolean", "description": "Inkludera kritiska plugins som WooCommerce/betalning (standard false; kräver Oscar)."},
+            "canary": {"type": "boolean", "description": "Kör icke-kritiskt canary-plugin i separat första batch (standard true)."},
         },
         "additionalProperties": False,
     },
@@ -514,9 +609,9 @@ def handle_plan_plugin_updates(
     slugs = arguments.get("slugs")
     exclude_slugs = arguments.get("exclude_slugs")
 
-    if not isinstance(selection_mode, str) or selection_mode not in _UPDATE_MODES:
+    if not isinstance(selection_mode, str) or selection_mode not in SELECTION_MODES:
         return ToolOutput(error_payload("InvalidToolArguments"), site_id=site_id)
-    if not isinstance(policy, str) or policy not in _UPDATE_POLICIES:
+    if not isinstance(policy, str) or policy not in UPDATE_POLICIES:
         return ToolOutput(error_payload("InvalidToolArguments"), site_id=site_id)
     if type(include_critical) is not bool or type(canary) is not bool:
         return ToolOutput(error_payload("InvalidToolArguments"), site_id=site_id)
@@ -569,27 +664,29 @@ def handle_plan_plugin_updates(
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string", "pattern": SITE_ID_RE.pattern},
+            "site_id": {"type": "string", "pattern": SITE_ID_RE.pattern, "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
             "preset": {
                 "type": "string",
-                "enum": ["disable_all", "non_critical_only", "security_only", "custom"],
+                "enum": list(AUTOUPDATE_PRESET_CHOICES),
+                "description": "Autouppdateringspreset (standard 'non_critical_only'; använd 'custom' tillsammans med changes).",
             },
             "changes": {
                 "type": "array",
                 "maxItems": 50,
+                "description": "Explicita per-plugin-ändringar (kräver preset='custom' eller utelämnad preset; max 50).",
                 "items": {
                     "type": "object",
                     "properties": {
-                        "plugin": {"type": "string"},
-                        "plugin_file": {"type": "string"},
-                        "slug": {"type": "string"},
-                        "enabled": {"type": "boolean"},
+                        "plugin": {"type": "string", "description": "Plugin-fil eller slug."},
+                        "plugin_file": {"type": "string", "description": "Huvudfilsökväg, t.ex. 'wordpress-seo/wp-seo.php'."},
+                        "slug": {"type": "string", "description": "Plugin-slug, t.ex. 'wordpress-seo'."},
+                        "enabled": {"type": "boolean", "description": "True för att aktivera autouppdatering, false för att inaktivera."},
                     },
                     "required": ["enabled"],
                     "additionalProperties": False,
                 },
             },
-            "allow_critical": {"type": "boolean"},
+            "allow_critical": {"type": "boolean", "description": "Tillåt ändring av kritiska plugins (standard false; azom-ops-bridge blockeras alltid)."},
         },
         "additionalProperties": False,
     },
@@ -608,17 +705,32 @@ def handle_plan_plugin_autoupdate(
     if denied is not None:
         return denied
 
-    preset = arguments.get("preset", "non_critical_only")
+    has_explicit_preset = "preset" in arguments and arguments.get("preset") is not None
+    raw_preset = arguments.get("preset")
     allow_critical = arguments.get("allow_critical", False)
     changes_raw = arguments.get("changes")
-    if not isinstance(preset, str) or preset not in _AUTOUPDATE_PRESETS:
-        return ToolOutput(error_payload("InvalidToolArguments"), site_id=site_id)
+    if has_explicit_preset:
+        if not isinstance(raw_preset, str) or raw_preset.strip().lower() not in AUTOUPDATE_PRESET_CHOICES:
+            return ToolOutput(error_payload("InvalidToolArguments"), site_id=site_id)
+        preset = normalize_autoupdate_preset(raw_preset)
+    elif changes_raw is not None:
+        preset = "custom"
+    else:
+        preset = "non_critical_only"
     if type(allow_critical) is not bool:
         return ToolOutput(error_payload("InvalidToolArguments"), site_id=site_id)
     changes: list[dict[str, Any]] | None = None
     if changes_raw is not None:
         if not isinstance(changes_raw, list) or len(changes_raw) > 50:
             return ToolOutput(error_payload("InvalidToolArguments"), site_id=site_id)
+        if has_explicit_preset and preset != "custom":
+            err = error_payload("InvalidToolArguments")
+            err["hint"] = (
+                f"Kombinera inte preset='{preset}' med changes: explicita changes körs som 'custom' "
+                "och skulle annars tyst åsidosätta preseten. Ange preset='custom' tillsammans med "
+                "changes, eller utelämna changes för att använda vald preset."
+            )
+            return ToolOutput(err, site_id=site_id)
         changes = []
         for item in changes_raw:
             if not isinstance(item, dict) or type(item.get("enabled")) is not bool:
@@ -656,8 +768,8 @@ def handle_plan_plugin_autoupdate(
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string", "pattern": SITE_ID_RE.pattern},
-            "slug": {"type": "string"},
+            "site_id": {"type": "string", "pattern": SITE_ID_RE.pattern, "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "slug": {"type": "string", "description": "Plugin-slug som ska återställas, inaktiveras eller sättas i karantän."},
             "action": {
                 "type": "string",
                 "enum": [
@@ -666,8 +778,9 @@ def handle_plan_plugin_autoupdate(
                     "quarantine_sftp",
                     "restore_from_quarantine",
                 ],
+                "description": "Återställningsåtgärd: 'rollback_snapshot', 'deactivate', 'quarantine_sftp' eller 'restore_from_quarantine'.",
             },
-            "change_id": {"type": "string"},
+            "change_id": {"type": "string", "description": "Valfritt Change Vault-ID ('chg-<12 hextecken>') för rollback_snapshot."},
         },
         "required": ["slug", "action"],
         "additionalProperties": False,

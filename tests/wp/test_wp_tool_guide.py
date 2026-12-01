@@ -13,7 +13,7 @@ from ecom_ops.bot.openclaw_commands import (
 )
 from ecom_ops.bot.site_content import site_content_turn
 from ecom_ops.bot.store import ConversationStore
-from ecom_ops.wp_ops.agent_tools import WP_TOOL_GUIDE
+from ecom_ops.wp_ops.agent_tools import WP_DRIFT_TOOL_GUIDE, WP_TOOL_GUIDE, WP_TOOL_NAMES
 
 
 def test_critical_plugin_toggle_warns_and_sets_critical_flag(monkeypatch):
@@ -86,3 +86,19 @@ def test_prompt_and_wp_tool_guide_budgets(monkeypatch) -> None:
     wp_prompt_no_web, _ = _build_system_prompt(mode="chat_wp_file", include_web_research=True)
     assert "web_search(" not in wp_prompt_no_web
     assert len(wp_prompt_no_web) < 12986
+
+
+def test_wp_guides_include_shop_intel_and_match_drift_registry() -> None:
+    import re
+
+    for name in (
+        "wp_shop_intel_status",
+        "wp_shop_intel_query",
+        "wp_shop_intel_security_audit",
+        "wp_shop_intel_run",
+    ):
+        assert name in WP_TOOL_GUIDE
+    drift_guide_tools = set(re.findall(r"\b(?:wp|wc|web)_[a-z0-9_]+\b", WP_DRIFT_TOOL_GUIDE))
+    assert drift_guide_tools == WP_TOOL_NAMES
+    assert "wp_fetch_page_html" not in WP_DRIFT_TOOL_GUIDE
+    assert "wp_preview_page" not in WP_DRIFT_TOOL_GUIDE

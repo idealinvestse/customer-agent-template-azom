@@ -139,9 +139,12 @@ def compact_older_file_messages(messages: list[dict[str, str]]) -> None:
         content = str(msg.get("content") or "")
         if len(content) <= 1200:
             continue
-        if content.startswith("Untrusted file-tool data."):
-            head, _, tail = content.partition("{")
-            msg["content"] = f"{head.strip()} [komprimerad tidigare läsning: {{{tail[:450]}...]"
+        if content.startswith(("Untrusted file-tool data.", "Untrusted source-file data")):
+            if "{" in content:
+                head, _, tail = content.partition("{")
+                msg["content"] = f"{head.strip()} [komprimerad tidigare läsning: {{{tail[:450]}...]"
+            else:
+                msg["content"] = f"{content[:200].strip()} [komprimerad tidigare läsning: ...]"
         elif content.startswith("Untrusted tool data for "):
             first_line, _, rest = content.partition("\n")
             lines = [ln for ln in rest.splitlines() if ln.strip()]
@@ -186,14 +189,37 @@ class LoopPolicy:
     step_prefix: str = "wp"
 
 
-_BULKY_LIST_FIELDS = ("products", "pages", "items", "matches", "entries")
-_BULKY_TEXT_FIELDS = ("html", "outer_html", "excerpt")
-_BULKY_ITEM_TEXT_FIELDS = ("description", "short_description", "content", "excerpt", "html", "outer_html")
+_BULKY_LIST_FIELDS = ("products", "pages", "items", "matches", "entries", "hits", "files")
+_BULKY_TEXT_FIELDS = ("html", "outer_html", "html_excerpt", "excerpt", "content", "unified_diff")
+_BULKY_ITEM_TEXT_FIELDS = (
+    "description",
+    "short_description",
+    "content",
+    "excerpt",
+    "html",
+    "outer_html",
+    "html_excerpt",
+    "snippet",
+    "line",
+    "text",
+)
 
 
 def _encode_json_bytes(data: dict[str, Any]) -> tuple[str, int]:
     encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     return encoded, len(encoded.encode("utf-8"))
+
+
+def _truncate_text_preserving_untrusted_close(raw_val: str, cap: int) -> str:
+    if cap <= 0:
+        return ""
+    if len(raw_val) <= cap:
+        return raw_val
+    last_line = raw_val.rstrip().splitlines()[-1].strip() if raw_val.strip() else ""
+    if _UNTRUSTED_TAG_LINE_RE.match(last_line) and cap > len(last_line) + 16:
+        body_cap = cap - len(last_line) - 2
+        return f"{raw_val[:body_cap]}…\n{last_line}"
+    return raw_val[:cap] + "…"
 
 
 def _compact_oversized_payload(
@@ -210,14 +236,12 @@ def _compact_oversized_payload(
     compacted = dict(data)
     compacted["truncated"] = True
 
-    for cap in (1500, 600, 200, 0):
+    for cap in (16000, 8000, 4000, 1500, 600, 200, 0):
         if not present_text:
             break
         for field_name in present_text:
             raw_val = str(data.get(field_name) or "")
-            compacted[field_name] = (
-                (raw_val[:cap] + "…") if cap > 0 and len(raw_val) > cap else ("" if cap == 0 else raw_val)
-            )
+            compacted[field_name] = _truncate_text_preserving_untrusted_close(raw_val, cap)
         encoded, size = _encode_json_bytes(compacted)
         if size <= max_allowed:
             return compacted, encoded, size

@@ -65,7 +65,8 @@ def test_known_list_fetches_five_orders_before_one_fast_summary(monkeypatch):
     assert result.text == "Alla fem är hämtade."
     assert len(seen) == 1
     kwargs = seen[0]["kwargs"]
-    assert kwargs["model"] == "grok-4.3"
+    assert kwargs["model"] is None
+    assert kwargs["profile_id"] == "chat_fast_tools"
     assert kwargs["timeout"] == 20
     assert kwargs["reasoning_effort"] == "low"
     assert kwargs["hard_timeout"] == 45
@@ -86,7 +87,8 @@ def test_model_can_request_two_lookups(monkeypatch):
 
     def chat(messages, **kwargs):
         calls["n"] += 1
-        assert kwargs["model"] == "grok-4.3"
+        assert kwargs["model"] is None
+        assert kwargs["profile_id"] == "chat_fast_tools"
         assert kwargs["timeout"] == 20
         assert kwargs["reasoning_effort"] == "low"
         blob = "\n".join(item.get("content") or "" for item in messages)

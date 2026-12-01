@@ -21,11 +21,11 @@ Registered in `skills/ecom_ops/research/tools.py` and `skills/ecom_ops/wp_ops/to
 
 | Tool | Permission | Purpose & bounds |
 |------|------------|------------------|
-| `web_search` | `WEB_SEARCH` | Synchronous public HTTPS search (`query`, `profile?`, `locale?`, `freshness_days?`, `max_results?`, `domain_hints?`). Nonce-framed output capped at **5 KiB** (`5120` B). |
-| `web_fetch_extract` | `WEB_SEARCH` | Fetch and extract clean text/markdown from one public HTTPS URL (`url`, `profile?`, `focus_question?`, `max_chars?`) via DNS-pinned SSRF guard. Capped at **7 KiB** (`7168` B). |
-| `web_research_start` | `RESEARCH_RUN` | Enqueue an asynchronous multi-round Deep Research job (`topic`, `profile?`, `depth?` in `quick\|standard\|deep`, `target_ref?`, `market?`, `focus?`). Returns `res-<12hex>` immediately. |
+| `web_search` | `WEB_SEARCH` | Synchronous public HTTPS search (`query` max `250` chars, `profile` default `"auto"`, `locale?`, `freshness_days?` 1–3650, `max_results` 1–10 default `5`, `domain_hints?`). Nonce-framed output capped at **5 KiB** (`5120` B). |
+| `web_fetch_extract` | `WEB_SEARCH` | Fetch and extract clean text/markdown from one public HTTPS URL (`url` max `2048` chars, `profile` default `"auto"`, `focus_question?` max `250` chars, `max_chars` 200–12000 default `5000`) via DNS-pinned SSRF guard. Capped at **7 KiB** (`7168` B). |
+| `web_research_start` | `RESEARCH_RUN` | Enqueue an asynchronous multi-round Deep Research job (`topic` max `500` chars, `profile` default `"auto"`, `depth` in `auto\|quick\|standard\|deep` default `"standard"`, `target_ref?`, `market?`, `focus?`). Returns `res-<12hex>` immediately. |
 | `web_research_status` | `WEB_SEARCH` | Inspect progress, current round, query/fetch counters, and `evidence_status` for a `res-<12hex>` job. |
-| `web_research_get` | `WEB_SEARCH` | Read scrubbed, nonce-framed sections (`summary`, `findings`, `recommendations`, `gaps`, `conflicts`, `citations`, `markdown`, `all`) of a completed or partial brief. Capped at **8 KiB** (`8192` B). |
+| `web_research_get` | `WEB_SEARCH` | Read scrubbed, nonce-framed sections (`section` default `"summary"`, or `findings`, `recommendations`, `gaps`, `conflicts`, `citations`, `markdown`, `all`) of a completed or partial brief. Capped at **8 KiB** (`8192` B). |
 
 ## Thirteen goal- & ambition-adaptive profiles (`config/research.yaml`, [`research-profiles`](../research-profiles/SKILL.md))
 

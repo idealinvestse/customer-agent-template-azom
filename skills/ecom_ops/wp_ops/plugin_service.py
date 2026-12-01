@@ -35,12 +35,13 @@ from ecom_ops.wp_ops.file_transport import LocalTree
 from ecom_ops.wp_ops.locks import advisory_file_lock, hold_site
 from ecom_ops.wp_ops.models import Site, WpOpsResult, fail_result, ok_result
 from ecom_ops.wp_ops.plugin_policy import (
-    AUTOUPDATE_PRESETS,
+    AUTOUPDATE_PRESET_CHOICES,
     classify_update_risk,
     default_autoupdate_policy,
     evaluate_autoupdate_drift,
     is_bridge_plugin,
     is_critical_plugin,
+    normalize_autoupdate_preset,
     normalize_plugin_slug,
     select_plugin_updates,
     validate_autoupdate_policy,
@@ -1146,6 +1147,16 @@ class PluginOpsService:
         if err is not None or site is None:
             return err or fail_result("UnknownSite", "Okänd webbplats.", executed=False)
 
+        try:
+            clean_preset = normalize_autoupdate_preset(preset)
+        except ValueError:
+            return fail_result(
+                "InvalidPlanArguments",
+                f"Ogiltig preset: {preset!r}. Tillåtna: {', '.join(AUTOUPDATE_PRESET_CHOICES)}.",
+                site_id=site.id,
+                executed=False,
+            )
+
         inv_res = self.plugin_inventory(site.id, actor=actor, include_updates=False, include_wporg=False)
         if not inv_res.ok:
             return inv_res
@@ -1160,13 +1171,29 @@ class PluginOpsService:
         if changes is not None:
             if not isinstance(changes, list):
                 return fail_result("InvalidPlanArguments", "changes måste vara en lista.", executed=False)
+            if clean_preset == "custom" and not changes:
+                return fail_result(
+                    "InvalidPlanArguments",
+                    "Preset 'custom' kräver explicita 'changes' eller 'allow_slugs' i policyn.",
+                    site_id=site.id,
+                    executed=False,
+                )
             for row in changes:
                 if not isinstance(row, dict):
                     return fail_result("InvalidPlanArguments", "Ogiltig rad i changes.", executed=False)
-                raw_target = str(row.get("plugin_file") or row.get("slug") or "").strip()
+                if type(row.get("enabled")) is not bool:
+                    return fail_result(
+                        "InvalidPlanArguments",
+                        "Varje post i changes måste ange boolean 'enabled'.",
+                        site_id=site.id,
+                        executed=False,
+                    )
+                raw_target = str(
+                    row.get("plugin_file") or row.get("plugin") or row.get("slug") or ""
+                ).strip()
                 slug = normalize_plugin_slug(raw_target)
-                if not slug:
-                    return fail_result("InvalidPlanArguments", "Saknar plugin-slug eller fil.", executed=False)
+                if not slug or not SLUG_RE.fullmatch(slug):
+                    return fail_result("InvalidPlanArguments", "Saknar giltigt plugin-slug eller fil.", executed=False)
                 if is_bridge_plugin(slug) or is_bridge_plugin(raw_target):
                     return fail_result(
                         "BridgeSelfProtectionRefused",
@@ -1174,7 +1201,7 @@ class PluginOpsService:
                         site_id=site.id,
                         executed=False,
                     )
-                enabled = bool(row.get("enabled"))
+                enabled = bool(row["enabled"])
                 if enabled and is_critical_plugin(slug) and not allow_critical:
                     return fail_result(
                         "CriticalApprovalRequired",
@@ -1206,20 +1233,19 @@ class PluginOpsService:
             )["override_warnings"]
             warnings.extend(drift_warnings)
         else:
-            clean_preset = str(preset or "non_critical_only").strip().lower()
-            if clean_preset not in AUTOUPDATE_PRESETS:
-                return fail_result(
-                    "InvalidPlanArguments",
-                    f"Ogiltig preset: {preset!r}.",
-                    site_id=site.id,
-                    executed=False,
-                )
             stored_pol = self.get_autoupdate_policy(site.id, actor=actor)
             base_pol = dict((stored_pol.data or {}).get("policy") or default_autoupdate_policy(site.id))
             base_pol["preset"] = clean_preset
             base_pol["allow_critical"] = bool(allow_critical)
-            if not allow_critical:
+            try:
                 base_pol = validate_autoupdate_policy(site.id, base_pol)
+            except ValueError as exc:
+                return fail_result(
+                    "InvalidPlanArguments",
+                    str(exc),
+                    site_id=site.id,
+                    executed=False,
+                )
             drift = evaluate_autoupdate_drift(
                 plugins,
                 base_pol,
@@ -1243,7 +1269,7 @@ class PluginOpsService:
             "plan_id": plan_id,
             "site_id": site.id,
             "environment": site.environment,
-            "preset": str(preset or "non_critical_only").strip().lower(),
+            "preset": clean_preset,
             "allow_critical": bool(allow_critical),
             "changes": planned_changes,
         }

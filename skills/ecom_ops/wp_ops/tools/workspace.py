@@ -325,13 +325,17 @@ def _run_checks_outcome(data: dict[str, Any], _reads: int | None) -> str:
 _PROPOSE_FILE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "site_id": {"type": "string"},
-        "kind": {"type": "string", "enum": ["theme", "plugin", "mu_plugin"]},
-        "slug": {"type": "string"},
-        "path": {"type": "string"},
-        "new_text": {"type": "string"},
-        "base_sha256": {"type": "string"},
-        "summary": {"type": "string"},
+        "site_id": {"type": "string", "description": "Registrerat sajt-ID (t.ex. 'mock-staging' eller 'azom-no')."},
+        "kind": {
+            "type": "string",
+            "enum": ["theme", "plugin", "mu_plugin"],
+            "description": "Komponenttyp: 'theme', 'plugin' eller 'mu_plugin'.",
+        },
+        "slug": {"type": "string", "description": "Komponentens slug (a-z, 0-9, -, _)."},
+        "path": {"type": "string", "description": "Relativ filsökväg inom komponenten (t.ex. 'style.css')."},
+        "new_text": {"type": "string", "description": "Fullständigt nytt filinnehåll (UTF-8-text)."},
+        "base_sha256": {"type": "string", "description": "64 tecken lång hex-SHA-256 på källfilen före ändring."},
+        "summary": {"type": "string", "description": "Kort sammanfattning av filändringen."},
     },
     "required": ["kind", "slug", "path", "new_text", "base_sha256"],
     "additionalProperties": False,
@@ -339,7 +343,10 @@ _PROPOSE_FILE_SCHEMA: dict[str, Any] = {
 
 _FE_PLAN_ID_SCHEMA: dict[str, Any] = {
     "type": "object",
-    "properties": {"site_id": {"type": "string"}, "plan_id": {"type": "string"}},
+    "properties": {
+        "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+        "plan_id": {"type": "string", "description": "Plan-ID på formatet 'fe-<12 hextecken>'."},
+    },
     "required": ["plan_id"],
     "additionalProperties": False,
 }
@@ -435,7 +442,7 @@ def handle_validate_plan(tools: Any, ctx: ToolContext, arguments: dict[str, Any]
     short_label="Stagingförslag",
     schema={
         "type": "object",
-        "properties": {"plan_id": {"type": "string"}},
+        "properties": {"plan_id": {"type": "string", "description": "Plan-ID på formatet 'fe-<12 hextecken>'."}},
         "required": ["plan_id"],
         "additionalProperties": False,
     },
@@ -445,6 +452,7 @@ def handle_validate_plan(tools: Any, ctx: ToolContext, arguments: dict[str, Any]
     requires_site=False,
     plan_kind="fe",
     deep_phase=True,
+    expose_to_llm=False,
     capability_group="fe_plan",
 )
 def handle_apply_staging(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -469,6 +477,7 @@ def handle_apply_staging(tools: Any, ctx: ToolContext, arguments: dict[str, Any]
     in_file_schemas=True,
     in_core_file_tools=True,
     plan_kind="fe",
+    expose_to_llm=False,
     capability_group="fe_plan",
 )
 def handle_request_production(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -487,6 +496,7 @@ def handle_request_production(tools: Any, ctx: ToolContext, arguments: dict[str,
     in_file_schemas=True,
     in_core_file_tools=True,
     plan_kind="fe",
+    expose_to_llm=False,
     capability_group="fe_plan",
 )
 def handle_deploy_production(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -505,6 +515,7 @@ def handle_deploy_production(tools: Any, ctx: ToolContext, arguments: dict[str, 
     in_file_schemas=True,
     in_core_file_tools=True,
     plan_kind="fe",
+    expose_to_llm=False,
     capability_group="fe_plan",
 )
 def handle_verify_change(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -521,6 +532,7 @@ def handle_verify_change(tools: Any, ctx: ToolContext, arguments: dict[str, Any]
     in_file_schemas=True,
     in_core_file_tools=True,
     plan_kind="fe",
+    expose_to_llm=False,
     capability_group="fe_plan",
 )
 def handle_rollback_file(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -578,13 +590,17 @@ def _fork_workspace_impl(
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
-            "kind": {"type": "string", "enum": ["theme", "plugin", "mu_plugin"]},
-            "slug": {"type": "string"},
-            "summary": {"type": "string"},
-            "variant_group": {"type": "string"},
-            "base_plan_id": {"type": "string"},
-            "copy_page_draft": {"type": "boolean"},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "kind": {
+                "type": "string",
+                "enum": ["theme", "plugin", "mu_plugin"],
+                "description": "Komponenttyp: 'theme' (även för page_draft), 'plugin' eller 'mu_plugin'.",
+            },
+            "slug": {"type": "string", "description": "Komponentens slug, eller '' för aktivt tema/page_draft."},
+            "summary": {"type": "string", "description": "Kort beskrivning av arbetet (max 200 tecken)."},
+            "variant_group": {"type": "string", "description": "Valfri gruppetikett (a-z, 0-9, -, _, max 48 tecken) för A/B-varianter."},
+            "base_plan_id": {"type": "string", "description": "Valfritt wr-*-plan-ID att utgå från via fork."},
+            "copy_page_draft": {"type": "boolean", "description": "Om true kopieras page_draft.json vid fork från base_plan_id."},
         },
         "required": ["kind"],
         "additionalProperties": False,
@@ -736,7 +752,7 @@ def handle_open_review_workspace(tools: Any, ctx: ToolContext, arguments: dict[s
     short_label="Arbetsytelista",
     schema={
         "type": "object",
-        "properties": {"site_id": {"type": "string"}},
+        "properties": {"site_id": {"type": "string", "description": "Filtrera på sajt-ID (valfritt; tomt listar alla)."}},
         "additionalProperties": False,
     },
     outcome=count_outcome("plans", "arbetsytor", "arbetsytor listade"),
@@ -744,6 +760,7 @@ def handle_open_review_workspace(tools: Any, ctx: ToolContext, arguments: dict[s
     in_extra_file_tools=True,
     requires_site=False,
     parallel_safe=True,
+    read_only=True,
     capability_group="workspace",
 )
 def handle_list_workspaces(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
@@ -777,10 +794,10 @@ def handle_list_workspaces(tools: Any, ctx: ToolContext, arguments: dict[str, An
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
-            "plan_id": {"type": "string"},
-            "summary": {"type": "string"},
-            "variant_group": {"type": "string"},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "plan_id": {"type": "string", "description": "Befintligt arbetsyte-ID ('wr-<12 hextecken>') att klona."},
+            "summary": {"type": "string", "description": "Kort beskrivning för den klonade varianten (max 200 tecken)."},
+            "variant_group": {"type": "string", "description": "Valfri gruppetikett (a-z, 0-9, -, _, max 48 tecken)."},
         },
         "required": ["plan_id"],
         "additionalProperties": False,
@@ -805,9 +822,9 @@ def handle_workspace_fork(tools: Any, ctx: ToolContext, arguments: dict[str, Any
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
-            "plan_id": {"type": "string"},
-            "path": {"type": "string"},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "plan_id": {"type": "string", "description": "Arbetsyte-ID på formatet 'wr-<12 hextecken>'."},
+            "path": {"type": "string", "description": "Valfri relativ underkatalog i arbetsytans work/."},
         },
         "required": ["plan_id"],
         "additionalProperties": False,
@@ -818,6 +835,7 @@ def handle_workspace_fork(tools: Any, ctx: ToolContext, arguments: dict[str, Any
     plan_kind="wr",
     workspace_tool=True,
     parallel_safe=True,
+    read_only=True,
     capability_group="workspace",
 )
 def handle_workspace_list_files(tools: Any, ctx: ToolContext, arguments: dict[str, Any], *, ops: Any) -> ToolOutput:
@@ -844,11 +862,11 @@ def handle_workspace_list_files(tools: Any, ctx: ToolContext, arguments: dict[st
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
-            "plan_id": {"type": "string"},
-            "path": {"type": "string"},
-            "start_line": {"type": "integer", "minimum": 1, "maximum": 50000},
-            "end_line": {"type": "integer", "minimum": 1, "maximum": 50000},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "plan_id": {"type": "string", "description": "Arbetsyte-ID på formatet 'wr-<12 hextecken>'."},
+            "path": {"type": "string", "description": "Relativ filsökväg i arbetsytans work/ (t.ex. 'style.css')."},
+            "start_line": {"type": "integer", "minimum": 1, "maximum": 50000, "description": "1-baserat startradnummer (1–50000)."},
+            "end_line": {"type": "integer", "minimum": 1, "maximum": 50000, "description": "1-baserat slutradnummer (>= start_line, max 50000)."},
         },
         "required": ["plan_id", "path"],
         "additionalProperties": False,
@@ -862,6 +880,7 @@ def handle_workspace_list_files(tools: Any, ctx: ToolContext, arguments: dict[st
     deep_phase=True,
     untrusted_output=True,
     parallel_safe=True,
+    read_only=True,
     capability_group="workspace",
 )
 def handle_workspace_read_file(tools: Any, ctx: ToolContext, arguments: dict[str, Any], *, ops: Any) -> ToolOutput:
@@ -920,9 +939,9 @@ def handle_workspace_read_file(tools: Any, ctx: ToolContext, arguments: dict[str
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
-            "plan_id": {"type": "string"},
-            "path": {"type": "string"},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "plan_id": {"type": "string", "description": "Arbetsyte-ID på formatet 'wr-<12 hextecken>'."},
+            "path": {"type": "string", "description": "Valfri relativ underkatalog i arbetsytans work/."},
         },
         "required": ["plan_id"],
         "additionalProperties": False,
@@ -936,6 +955,7 @@ def handle_workspace_read_file(tools: Any, ctx: ToolContext, arguments: dict[str
     deep_phase=True,
     untrusted_output=True,
     parallel_safe=True,
+    read_only=True,
     capability_group="workspace",
 )
 def handle_workspace_diff(tools: Any, ctx: ToolContext, arguments: dict[str, Any], *, ops: Any) -> ToolOutput:
@@ -983,12 +1003,12 @@ def handle_workspace_diff(tools: Any, ctx: ToolContext, arguments: dict[str, Any
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
-            "plan_id": {"type": "string"},
-            "path": {"type": "string"},
-            "old_text": {"type": "string"},
-            "new_text": {"type": "string"},
-            "base_sha256": {"type": "string"},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "plan_id": {"type": "string", "description": "Arbetsyte-ID på formatet 'wr-<12 hextecken>'."},
+            "path": {"type": "string", "description": "Relativ filsökväg i arbetsytans work/ som ska patchas."},
+            "old_text": {"type": "string", "description": "Exakt befintlig textsträng i filen som ska ersättas."},
+            "new_text": {"type": "string", "description": "Ny textsträng som ersätter old_text."},
+            "base_sha256": {"type": "string", "description": "Valfri 64-teckens SHA-256-kontrollsumma på filen före patch."},
         },
         "required": ["plan_id", "path", "old_text", "new_text"],
         "additionalProperties": False,
@@ -1032,10 +1052,10 @@ def handle_workspace_patch_file(tools: Any, ctx: ToolContext, arguments: dict[st
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
-            "plan_id": {"type": "string"},
-            "path": {"type": "string"},
-            "content": {"type": "string"},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "plan_id": {"type": "string", "description": "Arbetsyte-ID på formatet 'wr-<12 hextecken>'."},
+            "path": {"type": "string", "description": "Relativ filsökväg för den nya filen i arbetsytans work/."},
+            "content": {"type": "string", "description": "Fullständigt filinnehåll (UTF-8-text)."},
         },
         "required": ["plan_id", "path", "content"],
         "additionalProperties": False,
@@ -1069,32 +1089,38 @@ def handle_workspace_create_file(tools: Any, ctx: ToolContext, arguments: dict[s
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
-            "plan_id": {"type": "string"},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "plan_id": {"type": "string", "description": "Arbetsyte-ID på formatet 'wr-<12 hextecken>'."},
             "changes": {
                 "type": "array",
                 "minItems": 1,
                 "maxItems": 50,
+                "description": "Lista med 1–50 atomiska filoperationer i arbetsytan.",
                 "items": {
                     "type": "object",
                     "properties": {
-                        "path": {"type": "string"},
-                        "op": {"type": "string", "enum": ["edit", "create", "delete", "revert"]},
+                        "path": {"type": "string", "description": "Relativ filsökväg i arbetsytans work/."},
+                        "op": {
+                            "type": "string",
+                            "enum": ["edit", "create", "delete", "revert"],
+                            "description": "Operationstyp: 'edit', 'create', 'delete' eller 'revert'.",
+                        },
                         "edits": {
                             "type": "array",
                             "minItems": 1,
+                            "description": "Lista med old_text/new_text-patchar (krävs för op='edit').",
                             "items": {
                                 "type": "object",
                                 "properties": {
-                                    "old_text": {"type": "string"},
-                                    "new_text": {"type": "string"},
+                                    "old_text": {"type": "string", "description": "Befintlig text att ersätta."},
+                                    "new_text": {"type": "string", "description": "Ny ersättningstext."},
                                 },
                                 "required": ["old_text", "new_text"],
                                 "additionalProperties": False,
                             },
                         },
-                        "content": {"type": "string"},
-                        "base_sha256": {"type": "string"},
+                        "content": {"type": "string", "description": "Filinnehåll (krävs för op='create')."},
+                        "base_sha256": {"type": "string", "description": "Valfri 64-teckens SHA-256 före ändring."},
                     },
                     "required": ["path", "op"],
                     "additionalProperties": False,
@@ -1163,14 +1189,19 @@ def handle_workspace_apply_changes(tools: Any, ctx: ToolContext, arguments: dict
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
-            "plan_id": {"type": "string"},
-            "find": {"type": "string"},
-            "replace": {"type": "string"},
-            "mode": {"type": "string", "enum": ["literal", "regex"]},
-            "extensions": {"type": "array", "items": {"type": "string"}, "maxItems": 10},
-            "path_prefix": {"type": "string"},
-            "dry_run": {"type": "boolean"},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "plan_id": {"type": "string", "description": "Arbetsyte-ID på formatet 'wr-<12 hextecken>'."},
+            "find": {"type": "string", "description": "Söktext eller reguljärt uttryck att ersätta."},
+            "replace": {"type": "string", "description": "Ersättningstext."},
+            "mode": {"type": "string", "enum": ["literal", "regex"], "description": "Matchningsläge: 'literal' eller 'regex'."},
+            "extensions": {
+                "type": "array",
+                "items": {"type": "string"},
+                "maxItems": 10,
+                "description": "Valfri lista med filändelser (max 10, t.ex. ['.php', '.css']).",
+            },
+            "path_prefix": {"type": "string", "description": "Valfritt relativt sökvägsprefix för att begränsa filer."},
+            "dry_run": {"type": "boolean", "description": "Om true simuleras ändringarna utan att skriva till arbetsytan."},
         },
         "required": ["plan_id", "find", "replace"],
         "additionalProperties": False,
@@ -1249,11 +1280,12 @@ _SCAFFOLD_TEMPLATES = (
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
-            "plan_id": {"type": "string"},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "plan_id": {"type": "string", "description": "Arbetsyte-ID på formatet 'wr-<12 hextecken>'."},
             "template": {
                 "type": "string",
                 "enum": list(_SCAFFOLD_TEMPLATES),
+                "description": "Namn på startmall för barntema, sajtplugin eller MU-plugin.",
             },
         },
         "required": ["plan_id", "template"],
@@ -1285,18 +1317,19 @@ def handle_workspace_scaffold(tools: Any, ctx: ToolContext, arguments: dict[str,
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
-            "plan_id": {"type": "string"},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "plan_id": {"type": "string", "description": "Arbetsyte-ID på formatet 'wr-<12 hextecken>'."},
             "operations": {
                 "type": "array",
                 "minItems": 1,
                 "maxItems": 128,
+                "description": "Lista med 1–128 JSON-Pointer-operationer mot theme.json.",
                 "items": {
                     "type": "object",
                     "properties": {
-                        "op": {"type": "string", "enum": ["set", "remove"]},
-                        "pointer": {"type": "string"},
-                        "value": {},
+                        "op": {"type": "string", "enum": ["set", "remove"], "description": "Operation: 'set' eller 'remove'."},
+                        "pointer": {"type": "string", "description": "RFC 6901 JSON-Pointer (t.ex. '/settings/color/palette')."},
+                        "value": {"description": "JSON-värde som sätts när op='set'."},
                     },
                     "required": ["op", "pointer"],
                     "additionalProperties": False,
@@ -1341,9 +1374,9 @@ def handle_workspace_theme_json(tools: Any, ctx: ToolContext, arguments: dict[st
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
-            "plan_id": {"type": "string"},
-            "path": {"type": "string"},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "plan_id": {"type": "string", "description": "Arbetsyte-ID på formatet 'wr-<12 hextecken>'."},
+            "path": {"type": "string", "description": "Relativ filsökväg i föräldratemat att kopiera till arbetsytan."},
         },
         "required": ["plan_id", "path"],
         "additionalProperties": False,
@@ -1401,9 +1434,9 @@ def handle_workspace_copy_from_parent(
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
-            "plan_id": {"type": "string"},
-            "template": {"type": "string"},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "plan_id": {"type": "string", "description": "Arbetsyte-ID på formatet 'wr-<12 hextecken>'."},
+            "template": {"type": "string", "description": "Relativ sökväg till WooCommerce-mallen (t.ex. 'single-product/price.php')."},
         },
         "required": ["plan_id", "template"],
         "additionalProperties": False,
@@ -1482,8 +1515,8 @@ def handle_workspace_copy_woo_template(
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
-            "plan_id": {"type": "string"},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "plan_id": {"type": "string", "description": "Arbetsyte-ID på formatet 'wr-<12 hextecken>'."},
         },
         "required": ["plan_id"],
         "additionalProperties": False,
@@ -1494,6 +1527,7 @@ def handle_workspace_copy_woo_template(
     plan_kind="wr",
     workspace_tool=True,
     parallel_safe=True,
+    read_only=True,
     capability_group="workspace",
 )
 def handle_workspace_status(tools: Any, ctx: ToolContext, arguments: dict[str, Any], *, ops: Any) -> ToolOutput:
@@ -1510,8 +1544,8 @@ def handle_workspace_status(tools: Any, ctx: ToolContext, arguments: dict[str, A
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
-            "plan_id": {"type": "string"},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "plan_id": {"type": "string", "description": "Arbetsyte-ID på formatet 'wr-<12 hextecken>'."},
         },
         "required": ["plan_id"],
         "additionalProperties": False,
@@ -1521,7 +1555,9 @@ def handle_workspace_status(tools: Any, ctx: ToolContext, arguments: dict[str, A
     in_extra_file_tools=True,
     plan_kind="wr",
     workspace_tool=True,
+    untrusted_output=True,
     parallel_safe=True,
+    read_only=True,
     capability_group="workspace",
 )
 def handle_workspace_static_checks(tools: Any, ctx: ToolContext, arguments: dict[str, Any], *, ops: Any) -> ToolOutput:
@@ -1587,8 +1623,8 @@ def handle_workspace_static_checks(tools: Any, ctx: ToolContext, arguments: dict
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
-            "plan_id": {"type": "string"},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "plan_id": {"type": "string", "description": "Arbetsyte-ID på formatet 'wr-<12 hextecken>'."},
         },
         "required": ["plan_id"],
         "additionalProperties": False,
@@ -1599,6 +1635,7 @@ def handle_workspace_static_checks(tools: Any, ctx: ToolContext, arguments: dict
     plan_kind="wr",
     workspace_tool=True,
     deep_phase=True,
+    untrusted_output=True,
     capability_group="workspace",
 )
 def handle_workspace_run_checks(tools: Any, ctx: ToolContext, arguments: dict[str, Any], *, ops: Any) -> ToolOutput:

@@ -7,6 +7,7 @@ calls; never accesses customer/order PII or mutates WordPress/WooCommerce.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from ecom_ops.rbac import AccessDenied, Permission, require_permission, resolve_actor
@@ -88,31 +89,85 @@ def _shop_intel_error(raw_err_cls: Any, default_cls: str, site_id: str) -> ToolO
     return ToolOutput(err, site_id=site_id)
 
 
-def _scrub_str(tools: Any, site_obj: Any, value: Any, *, max_len: int = 240) -> str:
+def _scrub_str(
+    tools: Any,
+    site_obj: Any,
+    value: Any,
+    *,
+    max_len: int = 240,
+    trunc_state: dict[str, bool] | None = None,
+) -> str:
     if not isinstance(value, str):
         return ""
     cleaned = redact_secret_text(value, redact_whole_lines=True)
+    if trunc_state is not None and len(" ".join(cleaned.splitlines()).strip()) > max_len:
+        trunc_state["truncated"] = True
     return tools._scrub_bounded(site_obj, cleaned, max_len=max_len)
 
 
-def _scrub_obj(tools: Any, site_obj: Any, obj: Any, *, depth: int = 0) -> Any:
+def _scrub_obj(
+    tools: Any,
+    site_obj: Any,
+    obj: Any,
+    *,
+    depth: int = 0,
+    trunc_state: dict[str, bool] | None = None,
+) -> Any:
+    local_root = trunc_state is None
+    state = trunc_state if trunc_state is not None else {"truncated": False}
     if isinstance(obj, str):
-        return _scrub_str(tools, site_obj, obj, max_len=140 if depth >= 4 else 280)
+        return _scrub_str(
+            tools,
+            site_obj,
+            obj,
+            max_len=140 if depth >= 4 else 280,
+            trunc_state=state,
+        )
     if obj is None or isinstance(obj, (bool, int, float)):
         return obj
     if depth >= 6:
+        state["truncated"] = True
         return "[truncated]"
     if isinstance(obj, list):
-        return [_scrub_obj(tools, site_obj, item, depth=depth + 1) for item in obj[:25]]
+        if len(obj) > 25:
+            state["truncated"] = True
+        return [_scrub_obj(tools, site_obj, item, depth=depth + 1, trunc_state=state) for item in obj[:25]]
     if isinstance(obj, dict):
         out: dict[str, Any] = {}
+        dict_clipped = len(obj) > 40
         for idx, (k, v) in enumerate(obj.items()):
             if idx >= 40:
+                state["truncated"] = True
                 break
-            clean_k = _scrub_str(tools, site_obj, str(k), max_len=48)
-            out[clean_k] = _scrub_obj(tools, site_obj, v, depth=depth + 1)
+            clean_k = _scrub_str(tools, site_obj, str(k), max_len=48, trunc_state=state)
+            out[clean_k] = _scrub_obj(tools, site_obj, v, depth=depth + 1, trunc_state=state)
+        if dict_clipped or (local_root and state["truncated"]):
+            out.setdefault("truncated", True)
         return out
-    return _scrub_str(tools, site_obj, str(obj), max_len=140)
+    return _scrub_str(tools, site_obj, str(obj), max_len=140, trunc_state=state)
+
+
+def _enforce_query_max_chars(
+    facts_out: list[Any],
+    dossier_out: dict[str, Any],
+    max_chars: int,
+    trunc_state: dict[str, bool],
+) -> tuple[list[Any], dict[str, Any]]:
+    """Trim facts/dossier deterministically so serialized JSON stays within ``max_chars``."""
+    trimmed_facts = list(facts_out)
+    trimmed_dossier = dict(dossier_out)
+    while len(json.dumps({"facts": trimmed_facts, "dossier": trimmed_dossier}, ensure_ascii=False)) > max_chars:
+        if trimmed_facts:
+            trimmed_facts.pop()
+            trunc_state["truncated"] = True
+            continue
+        if trimmed_dossier:
+            last_key = next(reversed(trimmed_dossier))
+            trimmed_dossier.pop(last_key)
+            trunc_state["truncated"] = True
+            continue
+        break
+    return trimmed_facts, trimmed_dossier
 
 
 def _compact_run_meta(tools: Any, site_obj: Any, run: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -172,11 +227,12 @@ def _security_outcome(data: dict[str, Any], _reads: int | None) -> str:
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string", "pattern": SITE_ID_RE.pattern},
-            "mode": {"type": "string", "enum": sorted(VALID_MODES)},
+            "site_id": {"type": "string", "pattern": SITE_ID_RE.pattern, "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "mode": {"type": "string", "enum": sorted(VALID_MODES), "description": "Inlärningsläge: 'full', 'quick', 'security' eller 'refresh'."},
             "domains": {
                 "type": "array",
                 "items": {"type": "string", "enum": list(VALID_DOMAINS)},
+                "description": "Valfri delmängd av de 7 kunskapsdomänerna att samla in.",
             },
         },
         "additionalProperties": False,
@@ -279,7 +335,7 @@ def handle_shop_intel_run(
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string", "pattern": SITE_ID_RE.pattern},
+            "site_id": {"type": "string", "pattern": SITE_ID_RE.pattern, "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
         },
         "additionalProperties": False,
     },
@@ -288,6 +344,7 @@ def handle_shop_intel_run(
     in_file_schemas=True,
     in_extra_file_tools=True,
     untrusted_output=True,
+    read_only=True,
     capability_group="shop_intel",
 )
 def handle_shop_intel_status(
@@ -344,11 +401,11 @@ def handle_shop_intel_status(
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string", "pattern": SITE_ID_RE.pattern},
-            "domain": {"type": "string", "enum": list(VALID_DOMAINS)},
-            "query": {"type": "string"},
-            "purpose": {"type": "string", "enum": sorted(VALID_PURPOSES)},
-            "max_chars": {"type": "integer", "minimum": 200, "maximum": 4000},
+            "site_id": {"type": "string", "pattern": SITE_ID_RE.pattern, "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "domain": {"type": "string", "enum": list(VALID_DOMAINS), "description": "Valfri kunskapsdomän att filtrera fakta och dossier på."},
+            "query": {"type": "string", "description": "Valfri fritextsökning i inlärda fakta (max 200 tecken)."},
+            "purpose": {"type": "string", "enum": sorted(VALID_PURPOSES), "description": "Valfritt användningssyfte för rollanpassat context-block (t.ex. 'support_draft')."},
+            "max_chars": {"type": "integer", "minimum": 200, "maximum": 4000, "description": "Max antal tecken för returnerad kunskap/context (200–4000, gäller alltid även utan purpose)."},
         },
         "additionalProperties": False,
     },
@@ -357,6 +414,7 @@ def handle_shop_intel_status(
     in_file_schemas=True,
     in_extra_file_tools=True,
     untrusted_output=True,
+    read_only=True,
     capability_group="shop_intel",
 )
 def handle_shop_intel_query(
@@ -416,6 +474,34 @@ def handle_shop_intel_query(
         return _shop_intel_error(raw_err, "ShopIntelQueryFailed", site_id)
 
     facts = res.get("facts") if isinstance(res.get("facts"), list) else []
+    facts_total = len(facts)
+    trunc_state: dict[str, bool] = {"truncated": facts_total > 25}
+    facts_out = _scrub_obj(tools, site_obj, facts[:25], trunc_state=trunc_state)
+    if not isinstance(facts_out, list):
+        facts_out = []
+    dossier_raw = res.get("dossier") if isinstance(res.get("dossier"), dict) else {}
+    dossier_out = _scrub_obj(tools, site_obj, dossier_raw, trunc_state=trunc_state)
+    if not isinstance(dossier_out, dict):
+        dossier_out = {}
+    if max_chars is not None:
+        facts_out, dossier_out = _enforce_query_max_chars(
+            facts_out,
+            dossier_out,
+            max_chars,
+            trunc_state,
+        )
+    context_text: str | None = None
+    if res.get("context"):
+        ctx_limit = max_chars if max_chars is not None else 3500
+        context_text = _scrub_str(
+            tools,
+            site_obj,
+            str(res["context"]),
+            max_len=ctx_limit,
+            trunc_state=trunc_state,
+        )
+    if len(facts_out) < facts_total:
+        trunc_state["truncated"] = True
     payload: dict[str, Any] = {
         "ok": True,
         "status": "ok",
@@ -423,12 +509,15 @@ def handle_shop_intel_query(
         "run_id": short_text(res.get("run_id"), 32),
         "provenance": short_text(res.get("provenance"), 24) or "mock",
         "observed_at": short_text(res.get("observed_at"), 40),
-        "facts": _scrub_obj(tools, site_obj, facts[:25]),
-        "dossier": _scrub_obj(tools, site_obj, res.get("dossier") or {}),
+        "facts": facts_out,
+        "total": facts_total,
+        "returned": len(facts_out),
+        "truncated": trunc_state["truncated"],
+        "dossier": dossier_out,
         "live_calls": False,
     }
-    if res.get("context"):
-        payload["context"] = _scrub_str(tools, site_obj, str(res["context"]), max_len=3500)
+    if context_text is not None:
+        payload["context"] = context_text
     return ToolOutput(payload, site_id=site_id)
 
 
@@ -440,9 +529,9 @@ def handle_shop_intel_query(
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string", "pattern": SITE_ID_RE.pattern},
-            "severity": {"type": "string", "enum": list(VALID_SEVERITIES)},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+            "site_id": {"type": "string", "pattern": SITE_ID_RE.pattern, "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "severity": {"type": "string", "enum": list(VALID_SEVERITIES), "description": "Valfri allvarlighetsgrad att filtrera säkerhetsfynd på."},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "Max antal säkerhetsfynd att returnera (1–50, standard 25)."},
         },
         "additionalProperties": False,
     },
@@ -451,6 +540,7 @@ def handle_shop_intel_query(
     in_file_schemas=True,
     in_extra_file_tools=True,
     untrusted_output=True,
+    read_only=True,
     capability_group="shop_intel",
 )
 def handle_shop_intel_security_audit(
@@ -496,6 +586,35 @@ def handle_shop_intel_security_audit(
     run_id = short_text(sec_res.get("run_id"), 32)
     findings = sec_res.get("findings") if isinstance(sec_res.get("findings"), list) else []
     diffs = diff_res.get("diffs") if isinstance(diff_res, dict) and isinstance(diff_res.get("diffs"), list) else []
+    findings_total = len(findings)
+    diffs_total = len(diffs)
+    store = getattr(svc, "store", None)
+    if run_id and len(findings) >= limit and callable(getattr(store, "list_security_findings", None)):
+        try:
+            all_findings = store.list_security_findings(site_id, run_id=run_id, severity=severity, limit=500)
+            if isinstance(all_findings, list):
+                findings_total = max(findings_total, len(all_findings))
+        except Exception:
+            pass
+    diff_cap = min(limit, 20)
+    if len(diffs) >= diff_cap and callable(getattr(store, "list_diffs", None)):
+        try:
+            all_diffs = store.list_diffs(site_id, limit=200)
+            if isinstance(all_diffs, list):
+                diffs_total = max(diffs_total, len(all_diffs))
+        except Exception:
+            pass
+    trunc_state: dict[str, bool] = {
+        "truncated": findings_total > len(findings[:limit]) or diffs_total > len(diffs[:20])
+    }
+    findings_out = _scrub_obj(tools, site_obj, findings[:limit], trunc_state=trunc_state)
+    diffs_out = _scrub_obj(tools, site_obj, diffs[:20], trunc_state=trunc_state)
+    if not isinstance(findings_out, list):
+        findings_out = []
+    if not isinstance(diffs_out, list):
+        diffs_out = []
+    if len(findings_out) < findings_total or len(diffs_out) < diffs_total:
+        trunc_state["truncated"] = True
 
     return ToolOutput(
         {
@@ -504,9 +623,14 @@ def handle_shop_intel_security_audit(
             "site_id": site_id,
             "run_id": run_id,
             "security_score": sec_res.get("security_score", 100),
-            "posture": _scrub_obj(tools, site_obj, sec_res.get("posture") or {}),
-            "findings": _scrub_obj(tools, site_obj, findings[:limit]),
-            "diffs": _scrub_obj(tools, site_obj, diffs[:20]),
+            "posture": _scrub_obj(tools, site_obj, sec_res.get("posture") or {}, trunc_state=trunc_state),
+            "findings": findings_out,
+            "total": findings_total,
+            "returned": len(findings_out),
+            "diffs": diffs_out,
+            "diffs_total": diffs_total,
+            "diffs_returned": len(diffs_out),
+            "truncated": trunc_state["truncated"],
             "dashboard_path": f"/shop-intel/runs/{run_id}" if run_id else f"/shop-intel?site_id={site_id}",
             "live_calls": False,
         },
