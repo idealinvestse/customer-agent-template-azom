@@ -63,7 +63,7 @@ def handle_bridge_health(
     )
     wp_version = raw.get("wordpress_version") or raw.get("wp_version") or ""
     woo_version = raw.get("woocommerce_version") or raw.get("woo_version") or ""
-    health_view = {
+    health_view: dict[str, Any] = {
         "wp_version": short_text(wp_version, 32),
         "woo_version": short_text(woo_version, 32),
         "wordpress_version": short_text(wp_version, 32),
@@ -82,6 +82,18 @@ def handle_bridge_health(
         "site_url": tools._scrub_bounded(site_obj, raw.get("site_url") or "", max_len=160),
         "home_url": tools._scrub_bounded(site_obj, raw.get("home_url") or "", max_len=160),
     }
+    if type(raw.get("schema_version")) is int:
+        health_view["schema_version"] = raw["schema_version"]
+    if raw.get("bridge_version"):
+        health_view["bridge_version"] = short_text(raw.get("bridge_version"), 32)
+    if isinstance(raw.get("vault_in_uploads"), bool):
+        health_view["vault_in_uploads"] = raw["vault_in_uploads"]
+    if isinstance(raw.get("opcache_restricted"), bool):
+        health_view["opcache_restricted"] = raw["opcache_restricted"]
+    if isinstance(raw.get("capabilities"), list):
+        health_view["capabilities"] = [
+            short_text(c, 48) for c in raw["capabilities"][:40] if isinstance(c, str) and c.strip()
+        ]
     return ToolOutput(
         {
             "ok": True,

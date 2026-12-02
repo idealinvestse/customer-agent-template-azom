@@ -264,9 +264,36 @@ class PluginDiagnosticsMixin:
 
         raw_log = list((bridge_data or {}).get("debug_log_tail") or sftp_log_tail)
         scrubbed_log = [_redact(str(line))[:400] for line in raw_log[:line_cap]]
-        paused = list((bridge_data or {}).get("paused_plugins") or [])
+        paused: list[dict[str, Any]] = []
+        for item in list((bridge_data or {}).get("paused_plugins") or []):
+            if not isinstance(item, dict):
+                continue
+            row = dict(item)
+            plugin_file = str(row.get("plugin_file") or row.get("plugin") or "")
+            if plugin_file:
+                row.setdefault("plugin_file", plugin_file)
+            err_msg = _redact(
+                str(row.get("error_message") or row.get("error") or row.get("message") or "")
+            )[:400]
+            if err_msg:
+                row["error_message"] = err_msg
+                row.setdefault("error", err_msg)
+            paused.append(row)
         hook_map = dict((bridge_data or {}).get("hook_map") or {})
-        available_backups = list((bridge_data or {}).get("available_backups") or [])
+        available_backups: list[dict[str, Any]] = []
+        for bk in list((bridge_data or {}).get("available_backups") or []):
+            if not isinstance(bk, dict):
+                continue
+            row = dict(bk)
+            ts = str(row.get("modified_gmt") or row.get("created_at") or "")
+            if ts:
+                row.setdefault("modified_gmt", ts)
+                row.setdefault("created_at", ts)
+            raw_b = row.get("bytes") if type(row.get("bytes")) is int else row.get("size_bytes")
+            size_b = raw_b if type(raw_b) is int else 0
+            row.setdefault("bytes", size_b)
+            row.setdefault("size_bytes", size_b)
+            available_backups.append(row)
         bridge_health = dict((bridge_data or {}).get("bridge_health") or {})
 
         if not is_admin:

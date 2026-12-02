@@ -192,11 +192,12 @@ def test_php_plugin_security_hardening_and_query_hmac_and_untrusted_tools() -> N
     assert tr_php.index("pll_languages_list") < tr_php.index("wpml_active_languages")
 
     # B1-01: Anchored URL path parsing & signed maintenance probe header (no static bypass)
-    assert "wp_parse_url($uri, PHP_URL_PATH)" in main_php
-    assert "#/(?:wp-json/)?azom-ops/v1(?:/|$)#" in main_php
-    assert "strpos($rest_route, '/azom-ops/v1/') === 0" in main_php
-    assert "wp_parse_url($uri, PHP_URL_PATH)" in ops_php
-    assert "#/(?:wp-json/)?azom-ops/v1(?:/|$)#" in ops_php
+    assert "Azom_Ops_Bridge_Auth::is_bridge_request_path()" in main_php
+    assert "Azom_Ops_Bridge_Auth::is_bridge_request_path()" in ops_php
+    assert "function is_bridge_request_path" in auth_php
+    assert "wp_parse_url($uri, PHP_URL_PATH)" in auth_php
+    assert "#^/(?:[^/]+/)?(?:wp-json/)?azom-ops/v1(?:/|$)#" in auth_php
+    assert "strpos($rest_route, '/azom-ops/v1/') === 0" in auth_php
     assert "build_probe_headers" in ops_php and "is_valid_probe_request" in ops_php
     assert "hash_hmac" in ops_php
     assert "'X-Azom-Health-Probe' => '1'" not in snap_php

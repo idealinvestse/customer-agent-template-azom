@@ -508,10 +508,17 @@ def handle_plugin_diagnostics(
     paused_clean: list[dict[str, Any]] = []
     for item in (raw.get("paused_plugins") or [])[:30]:
         if isinstance(item, dict):
+            plugin_file = short_text(item.get("plugin_file") or item.get("plugin"), 140)
             paused_clean.append(
                 {
-                    "slug": short_text(item.get("slug") or item.get("plugin"), 80),
-                    "error": _scrub_str(tools, site_obj, str(item.get("error") or item.get("message") or ""), max_len=200),
+                    "slug": short_text(item.get("slug") or plugin_file, 80),
+                    "plugin_file": plugin_file,
+                    "error": _scrub_str(
+                        tools,
+                        site_obj,
+                        str(item.get("error_message") or item.get("error") or item.get("message") or ""),
+                        max_len=200,
+                    ),
                 }
             )
     log_tail = [
@@ -524,23 +531,31 @@ def handle_plugin_diagnostics(
         for hook_name, entries in list(raw_hmap.items())[:12]:
             if not isinstance(entries, list):
                 continue
-            hook_map_clean[short_text(hook_name, 80)] = [
-                {
+            cleaned_entries: list[dict[str, Any]] = []
+            for e in entries[:25]:
+                if not isinstance(e, dict):
+                    continue
+                entry_row: dict[str, Any] = {
                     "priority": e.get("priority") if isinstance(e.get("priority"), int) else 10,
                     "callback": _scrub_str(tools, site_obj, str(e.get("callback") or ""), max_len=120),
                 }
-                for e in entries[:25]
-                if isinstance(e, dict)
-            ]
+                if isinstance(e.get("source"), str) and e["source"].strip():
+                    entry_row["source"] = short_text(e["source"], 80)
+                cleaned_entries.append(entry_row)
+            hook_map_clean[short_text(hook_name, 80)] = cleaned_entries
     backups_clean: list[dict[str, Any]] = []
     for bk in (raw.get("available_backups") or [])[:30]:
         if isinstance(bk, dict):
+            raw_bytes = bk.get("bytes")
+            if type(raw_bytes) is not int:
+                raw_bytes = bk.get("size_bytes")
+            size_bytes = raw_bytes if type(raw_bytes) is int else 0
             backups_clean.append(
                 {
                     "backup_id": short_text(bk.get("backup_id") or bk.get("file"), 96),
                     "slug": short_text(bk.get("slug"), 80),
-                    "created_at": short_text(bk.get("created_at"), 40),
-                    "size_bytes": bk.get("size_bytes") if isinstance(bk.get("size_bytes"), int) else 0,
+                    "created_at": short_text(bk.get("modified_gmt") or bk.get("created_at"), 40),
+                    "size_bytes": size_bytes,
                 }
             )
     return ToolOutput(

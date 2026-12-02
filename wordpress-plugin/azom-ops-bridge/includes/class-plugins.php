@@ -16,6 +16,10 @@ final class Azom_Ops_Bridge_Plugins {
         'azom-ops-bridge',
     ];
     private const MAX_PLUGIN_BACKUPS = 30;
+    private const MAX_BACKUP_TOTAL_BYTES = 262144000;
+    private const MAX_ZIP_ENTRY_BYTES = 16777216;
+    private const MAX_ZIP_TOTAL_BYTES = 134217728;
+    private const MAX_AUTOUPDATE_CHANGES = 100;
     private const MAX_DEBUG_LOG_BYTES = 16384;
     private const DEFAULT_LOG_LINES = 80;
     private const MAX_LOG_LINES = 300;
@@ -26,30 +30,87 @@ final class Azom_Ops_Bridge_Plugins {
         'woocommerce_checkout_process',
     ];
 
+    private static function error_response(
+        string $error_code,
+        string $message,
+        int $status = 400,
+        bool $retryable = false,
+        array $extra = []
+    ): WP_REST_Response {
+        if (class_exists('Azom_Ops_Bridge_Auth') && method_exists('Azom_Ops_Bridge_Auth', 'error_response')) {
+            return Azom_Ops_Bridge_Auth::error_response($error_code, $message, $status, $retryable, $extra);
+        }
+        $body = array_merge($extra, [
+            'ok'         => false,
+            'error_code' => $error_code,
+            'error'      => $message,
+            'retryable'  => $retryable,
+        ]);
+        return new WP_REST_Response($body, $status);
+    }
+
+    private static function harden_vault_dir(string $dir): void {
+        @chmod($dir, 0700);
+        $htaccess = $dir . '/.htaccess';
+        if (!is_file($htaccess)) {
+            @file_put_contents($htaccess, "Deny from all\n<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n");
+        }
+        @chmod($htaccess, 0600);
+        $webconfig = $dir . '/web.config';
+        if (!is_file($webconfig)) {
+            @file_put_contents($webconfig, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<configuration><system.webServer><authorization><deny users=\"*\" /></authorization></system.webServer></configuration>\n");
+        }
+        @chmod($webconfig, 0600);
+        $index = $dir . '/index.php';
+        if (!is_file($index)) {
+            @file_put_contents($index, "<?php\n// Silence is golden.\n");
+        }
+        @chmod($index, 0600);
+    }
+
     public static function plugin_backup_dir(): string {
-        $snap_root = Azom_Ops_Bridge_Snapshots::snapshot_dir();
-        if ($snap_root === '') {
+        $content_dir = defined('WP_CONTENT_DIR') ? rtrim((string) WP_CONTENT_DIR, '/\\') : '';
+        if ($content_dir !== '' && !is_link($content_dir) && is_dir($content_dir)) {
+            $vault_root = $content_dir . '/azom-ops-vault';
+            $primary = $vault_root . '/plugin-backups';
+            $can_try_primary = !is_link($vault_root) && !is_link($primary) && (
+                (is_dir($primary) && is_writable($primary))
+                || (is_dir($vault_root) && is_writable($vault_root))
+                || is_writable($content_dir)
+            );
+            if ($can_try_primary) {
+                $vault_ok = is_dir($vault_root) || (function_exists('wp_mkdir_p') ? wp_mkdir_p($vault_root) : @mkdir($vault_root, 0700, true));
+                if ($vault_ok && !is_link($vault_root)) {
+                    self::harden_vault_dir($vault_root);
+                    $dir_ok = is_dir($primary) || (function_exists('wp_mkdir_p') ? wp_mkdir_p($primary) : @mkdir($primary, 0700, true));
+                    if ($dir_ok && !is_link($primary) && is_writable($primary)) {
+                        self::harden_vault_dir($primary);
+                        return $primary;
+                    }
+                }
+            }
+        }
+
+        $upload = function_exists('wp_upload_dir') ? wp_upload_dir() : [];
+        if (!empty($upload['error']) || empty($upload['basedir'])) {
             return '';
         }
-        $dir = trailingslashit($snap_root) . 'plugin-backups';
+        $snap_fallback = rtrim((string) $upload['basedir'], '/\\') . '/azom-ops-snapshots';
+        if (is_link($snap_fallback)) {
+            return '';
+        }
+        if (!is_dir($snap_fallback) && !wp_mkdir_p($snap_fallback)) {
+            return '';
+        }
+        self::harden_vault_dir($snap_fallback);
+        $dir = $snap_fallback . '/plugin-backups';
         if (is_link($dir)) {
             return '';
         }
         if (!is_dir($dir) && !wp_mkdir_p($dir)) {
             return '';
         }
-        $htaccess = $dir . '/.htaccess';
-        if (!is_file($htaccess)) {
-            @file_put_contents($htaccess, "Deny from all\n<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n");
-        }
-        $webconfig = $dir . '/web.config';
-        if (!is_file($webconfig)) {
-            @file_put_contents($webconfig, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<configuration><system.webServer><authorization><deny users=\"*\" /></authorization></system.webServer></configuration>\n");
-        }
-        $index = $dir . '/index.php';
-        if (!is_file($index)) {
-            @file_put_contents($index, "<?php\n// Silence is golden.\n");
-        }
+        self::harden_vault_dir($dir);
         return $dir;
     }
 
@@ -88,6 +149,7 @@ final class Azom_Ops_Bridge_Plugins {
             $slug = self::plugin_slug_from_file($plugin_file);
             $is_network = isset($network_active_map[$plugin_file]);
             $is_active = $is_network || in_array($plugin_file, $active_plugins, true);
+            $is_bridge = self::is_bridge_plugin($plugin_file);
 
             $upd = isset($update_responses[$plugin_file]) && is_object($update_responses[$plugin_file])
                 ? $update_responses[$plugin_file]
@@ -136,8 +198,8 @@ final class Azom_Ops_Bridge_Plugins {
                 'wc_tested_up_to'  => $wc_tested,
                 'hpos_compatible'  => $hpos_compat,
                 'is_paused'        => isset($paused_map[$plugin_file]),
-                'is_critical'      => in_array(strtolower($slug), self::CRITICAL_PLUGIN_SLUGS, true),
-                'is_bridge'        => self::is_bridge_plugin($plugin_file),
+                'is_critical'      => $is_bridge || in_array(strtolower($slug), self::CRITICAL_PLUGIN_SLUGS, true),
+                'is_bridge'        => $is_bridge,
                 'requires_plugins' => $requires_plugins,
             ];
         }
@@ -212,29 +274,29 @@ final class Azom_Ops_Bridge_Plugins {
     public static function handle_update(WP_REST_Request $request): WP_REST_Response {
         $payload = $request->get_json_params();
         if (!is_array($payload)) {
-            return new WP_REST_Response(['ok' => false, 'error' => 'Invalid JSON'], 400);
+            return self::error_response('invalid_json', 'Invalid JSON', 400);
         }
 
         $change_id = trim((string) ($payload['change_id'] ?? ''));
         if (!preg_match('/^[A-Za-z0-9_-]{4,48}$/', $change_id)) {
-            return new WP_REST_Response(['ok' => false, 'error' => 'Invalid change_id'], 400);
+            return self::error_response('invalid_change_id', 'Invalid change_id', 400);
         }
 
         $plugin_file = trim((string) ($payload['plugin_file'] ?? ($payload['plugin'] ?? '')));
         if (!self::is_valid_plugin_file($plugin_file)) {
-            return new WP_REST_Response(['ok' => false, 'error' => 'Invalid plugin_file'], 400);
+            return self::error_response('invalid_plugin_file', 'Invalid plugin_file', 400);
         }
         if (self::is_bridge_plugin($plugin_file)) {
-            return new WP_REST_Response(['ok' => false, 'error' => 'Self-update of azom-ops-bridge is refused.'], 403);
+            return self::error_response('bridge_protected', 'Self-update of azom-ops-bridge is refused.', 403);
         }
         if (defined('DISALLOW_FILE_MODS') && DISALLOW_FILE_MODS) {
-            return new WP_REST_Response(['ok' => false, 'error' => 'DISALLOW_FILE_MODS is enabled on this site.'], 403);
+            return self::error_response('disallow_file_mods', 'DISALLOW_FILE_MODS is enabled on this site.', 403);
         }
 
         self::load_plugin_admin_includes();
         $all_plugins = function_exists('get_plugins') ? (array) get_plugins() : [];
         if (!isset($all_plugins[$plugin_file])) {
-            return new WP_REST_Response(['ok' => false, 'error' => 'Plugin not installed.', 'plugin_file' => $plugin_file], 404);
+            return self::error_response('plugin_not_found', 'Plugin not installed.', 404, false, ['plugin_file' => $plugin_file]);
         }
 
         $slug = self::plugin_slug_from_file($plugin_file);
@@ -248,10 +310,7 @@ final class Azom_Ops_Bridge_Plugins {
             array_key_exists('canary_paths', $payload) ? $payload['canary_paths'] : null
         );
         if (is_wp_error($canary_paths)) {
-            return new WP_REST_Response([
-                'ok'    => false,
-                'error' => $canary_paths->get_error_message(),
-            ], 400);
+            return self::error_response((string) $canary_paths->get_error_code(), $canary_paths->get_error_message(), 400);
         }
 
         $was_network = is_multisite() && function_exists('is_plugin_active_for_network') && (bool) is_plugin_active_for_network($plugin_file);
@@ -267,12 +326,23 @@ final class Azom_Ops_Bridge_Plugins {
             $avail = (is_object($transient) && isset($transient->response[$plugin_file]->new_version))
                 ? (string) $transient->response[$plugin_file]->new_version
                 : '';
-            if ($avail !== '' && $avail !== $target_version) {
-                return new WP_REST_Response([
-                    'ok'          => false,
-                    'error'       => 'Requested target_version does not match available update version.',
-                    'plugin_file' => $plugin_file,
-                ], 409);
+            if ($avail === '') {
+                return self::error_response(
+                    'target_version_unavailable',
+                    'No update package available for requested target_version.',
+                    409,
+                    false,
+                    ['plugin_file' => $plugin_file]
+                );
+            }
+            if ($avail !== $target_version) {
+                return self::error_response(
+                    'target_version_mismatch',
+                    'Requested target_version does not match available update version.',
+                    409,
+                    false,
+                    ['plugin_file' => $plugin_file]
+                );
             }
         }
 
@@ -282,81 +352,51 @@ final class Azom_Ops_Bridge_Plugins {
         if ($backup_before) {
             $backup_res = self::create_plugin_backup($change_id, $plugin_file, $slug);
             if (is_wp_error($backup_res)) {
-                return new WP_REST_Response([
-                    'ok'            => false,
-                    'plugin_file'   => $plugin_file,
-                    'slug'          => $slug,
-                    'from_version'  => $from_version,
-                    'to_version'    => $from_version,
-                    'backup_id'     => '',
-                    'backup_sha256' => '',
-                    'http_status'   => 500,
-                    'auto_reverted' => false,
-                    'error'         => $backup_res->get_error_message(),
-                ], 500);
+                return self::error_response(
+                    (string) $backup_res->get_error_code(),
+                    $backup_res->get_error_message(),
+                    500,
+                    true,
+                    [
+                        'plugin_file'   => $plugin_file,
+                        'slug'          => $slug,
+                        'from_version'  => $from_version,
+                        'to_version'    => $from_version,
+                        'backup_id'     => '',
+                        'backup_sha256' => '',
+                        'http_status'   => 500,
+                        'auto_reverted' => false,
+                    ]
+                );
             }
             $backup_id = (string) $backup_res['backup_id'];
             $backup_sha256 = (string) $backup_res['backup_sha256'];
             $backup_path = (string) $backup_res['backup_path'];
         }
 
-        require_once ABSPATH . 'wp-admin/includes/file.php';
-        require_once ABSPATH . 'wp-admin/includes/misc.php';
-        require_once ABSPATH . 'wp-admin/includes/class-wp-upgrader.php';
+        try {
+            require_once ABSPATH . 'wp-admin/includes/file.php';
+            require_once ABSPATH . 'wp-admin/includes/misc.php';
+            require_once ABSPATH . 'wp-admin/includes/class-wp-upgrader.php';
 
-        $skin = new Automatic_Upgrader_Skin();
-        $upgrader = new Plugin_Upgrader($skin);
-        $upgraded = $upgrader->upgrade($plugin_file);
+            $skin = new Automatic_Upgrader_Skin();
+            $upgrader = new Plugin_Upgrader($skin);
+            $upgraded = $upgrader->upgrade($plugin_file);
 
-        self::invalidate_plugin_opcache($plugin_file, $slug);
-        if (function_exists('wp_clean_plugins_cache')) {
-            wp_clean_plugins_cache(true);
-        }
-        Azom_Ops_Bridge_Ops::flush_all_caches();
-
-        if ($upgraded !== true) {
-            if (is_wp_error($upgraded)) {
-                $err_msg = $upgraded->get_error_message();
-            } elseif ($upgraded === null) {
-                $err_msg = 'Plugin_Upgrader returned no-op (update package unavailable or already current).';
-            } else {
-                $err_msg = 'Plugin_Upgrader failed.';
-            }
-            $reverted = false;
-            if ($backup_path !== '' && is_file($backup_path)) {
-                $restore = self::restore_plugin_from_zip($backup_path, $plugin_file, $slug);
-                $reverted = !is_wp_error($restore);
-                self::invalidate_plugin_opcache($plugin_file, $slug);
-                if (function_exists('wp_clean_plugins_cache')) {
-                    wp_clean_plugins_cache(true);
-                }
-            }
-            if ($was_active) {
-                @activate_plugin($plugin_file, '', $was_network, true);
+            self::invalidate_plugin_opcache($plugin_file, $slug);
+            if (function_exists('wp_clean_plugins_cache')) {
+                wp_clean_plugins_cache(true);
             }
             Azom_Ops_Bridge_Ops::flush_all_caches();
-            return new WP_REST_Response([
-                'ok'            => false,
-                'plugin_file'   => $plugin_file,
-                'slug'          => $slug,
-                'from_version'  => $from_version,
-                'to_version'    => $from_version,
-                'backup_id'     => $backup_id,
-                'backup_sha256' => $backup_sha256,
-                'http_status'   => 500,
-                'auto_reverted' => $reverted,
-                'error'         => self::scrub_text($err_msg),
-            ], 500);
-        }
 
-        $refreshed = function_exists('get_plugins') ? (array) get_plugins() : [];
-        $to_version = (string) ($refreshed[$plugin_file]['Version'] ?? $from_version);
-
-        // Plugin_Upgrader::upgrade() deactivates active plugins during REST requests without
-        // reactivating them; reactivate BEFORE running the loopback health probe.
-        if ($was_active) {
-            $reactivated = activate_plugin($plugin_file, '', $was_network, true);
-            if (is_wp_error($reactivated)) {
+            if ($upgraded !== true) {
+                if (is_wp_error($upgraded)) {
+                    $err_msg = $upgraded->get_error_message();
+                } elseif ($upgraded === null) {
+                    $err_msg = 'Plugin_Upgrader returned no-op (update package unavailable or already current).';
+                } else {
+                    $err_msg = 'Plugin_Upgrader failed.';
+                }
                 $reverted = false;
                 if ($backup_path !== '' && is_file($backup_path)) {
                     $restore = self::restore_plugin_from_zip($backup_path, $plugin_file, $slug);
@@ -365,109 +405,171 @@ final class Azom_Ops_Bridge_Plugins {
                     if (function_exists('wp_clean_plugins_cache')) {
                         wp_clean_plugins_cache(true);
                     }
-                    if ($reverted) {
-                        @activate_plugin($plugin_file, '', $was_network, true);
-                    }
+                }
+                if ($was_active) {
+                    @activate_plugin($plugin_file, '', $was_network, true);
                 }
                 Azom_Ops_Bridge_Ops::flush_all_caches();
-                return new WP_REST_Response([
-                    'ok'            => false,
-                    'plugin_file'   => $plugin_file,
-                    'slug'          => $slug,
-                    'from_version'  => $from_version,
-                    'to_version'    => $reverted ? $from_version : $to_version,
-                    'backup_id'     => $backup_id,
-                    'backup_sha256' => $backup_sha256,
-                    'http_status'   => 500,
-                    'auto_reverted' => $reverted,
-                    'error'         => self::scrub_text('Failed to reactivate plugin after update: ' . $reactivated->get_error_message()),
-                ], 500);
+                return self::error_response(
+                    'plugin_upgrade_failed',
+                    self::scrub_text($err_msg),
+                    500,
+                    true,
+                    [
+                        'plugin_file'   => $plugin_file,
+                        'slug'          => $slug,
+                        'from_version'  => $from_version,
+                        'to_version'    => $from_version,
+                        'backup_id'     => $backup_id,
+                        'backup_sha256' => $backup_sha256,
+                        'http_status'   => 500,
+                        'auto_reverted' => $reverted,
+                    ]
+                );
             }
-            Azom_Ops_Bridge_Ops::flush_all_caches();
-        }
 
-        $http_status = 200;
-        $canary_results = [];
-        if ($probe_health) {
-            $probe = self::run_canary_probes($canary_paths);
-            $http_status = (int) ($probe['http_status'] ?? 500);
-            $canary_results = is_array($probe['canary_results'] ?? null) ? $probe['canary_results'] : [];
-            if (empty($probe['ok']) || $http_status >= 400 || $http_status === 0) {
-                $reverted = false;
-                if ($backup_path !== '' && is_file($backup_path)) {
-                    $restore = self::restore_plugin_from_zip($backup_path, $plugin_file, $slug);
-                    $reverted = !is_wp_error($restore);
-                    self::invalidate_plugin_opcache($plugin_file, $slug);
-                    if (function_exists('wp_clean_plugins_cache')) {
-                        wp_clean_plugins_cache(true);
-                    }
-                    if ($was_active && $reverted) {
-                        @activate_plugin($plugin_file, '', $was_network, true);
+            $refreshed = function_exists('get_plugins') ? (array) get_plugins() : [];
+            $to_version = (string) ($refreshed[$plugin_file]['Version'] ?? $from_version);
+
+            // Plugin_Upgrader::upgrade() deactivates active plugins during REST requests without
+            // reactivating them; reactivate BEFORE running the loopback health probe.
+            if ($was_active) {
+                $reactivated = activate_plugin($plugin_file, '', $was_network, true);
+                if (is_wp_error($reactivated)) {
+                    $reverted = false;
+                    if ($backup_path !== '' && is_file($backup_path)) {
+                        $restore = self::restore_plugin_from_zip($backup_path, $plugin_file, $slug);
+                        $reverted = !is_wp_error($restore);
+                        self::invalidate_plugin_opcache($plugin_file, $slug);
+                        if (function_exists('wp_clean_plugins_cache')) {
+                            wp_clean_plugins_cache(true);
+                        }
+                        if ($reverted) {
+                            @activate_plugin($plugin_file, '', $was_network, true);
+                        }
                     }
                     Azom_Ops_Bridge_Ops::flush_all_caches();
+                    return self::error_response(
+                        'plugin_reactivate_failed',
+                        self::scrub_text('Failed to reactivate plugin after update: ' . $reactivated->get_error_message()),
+                        500,
+                        true,
+                        [
+                            'plugin_file'   => $plugin_file,
+                            'slug'          => $slug,
+                            'from_version'  => $from_version,
+                            'to_version'    => $reverted ? $from_version : $to_version,
+                            'backup_id'     => $backup_id,
+                            'backup_sha256' => $backup_sha256,
+                            'http_status'   => 500,
+                            'auto_reverted' => $reverted,
+                        ]
+                    );
                 }
-                return new WP_REST_Response([
-                    'ok'             => false,
-                    'plugin_file'    => $plugin_file,
-                    'slug'           => $slug,
-                    'from_version'   => $from_version,
-                    'to_version'     => $reverted ? $from_version : $to_version,
-                    'backup_id'      => $backup_id,
-                    'backup_sha256'  => $backup_sha256,
-                    'http_status'    => $http_status,
-                    'auto_reverted'  => $reverted,
-                    'canary_results' => $canary_results,
-                    'error'          => 'Post-update canary health probe failed; reverted automatically.',
-                ], 500);
+                Azom_Ops_Bridge_Ops::flush_all_caches();
             }
-        }
 
-        return new WP_REST_Response([
-            'ok'             => true,
-            'plugin_file'    => $plugin_file,
-            'slug'           => $slug,
-            'from_version'   => $from_version,
-            'to_version'     => $to_version,
-            'backup_id'      => $backup_id,
-            'backup_sha256'  => $backup_sha256,
-            'http_status'    => $http_status,
-            'auto_reverted'  => false,
-            'canary_results' => $canary_results,
-            'error'          => null,
-        ], 200);
+            $http_status = 200;
+            $canary_results = [];
+            if ($probe_health) {
+                $probe = self::run_canary_probes($canary_paths);
+                $http_status = (int) ($probe['http_status'] ?? 500);
+                $canary_results = is_array($probe['canary_results'] ?? null) ? $probe['canary_results'] : [];
+                if (empty($probe['ok']) || $http_status >= 400 || $http_status === 0) {
+                    $reverted = false;
+                    if ($backup_path !== '' && is_file($backup_path)) {
+                        $restore = self::restore_plugin_from_zip($backup_path, $plugin_file, $slug);
+                        $reverted = !is_wp_error($restore);
+                        self::invalidate_plugin_opcache($plugin_file, $slug);
+                        if (function_exists('wp_clean_plugins_cache')) {
+                            wp_clean_plugins_cache(true);
+                        }
+                        if ($was_active && $reverted) {
+                            @activate_plugin($plugin_file, '', $was_network, true);
+                        }
+                        Azom_Ops_Bridge_Ops::flush_all_caches();
+                    }
+                    return self::error_response(
+                        'canary_probe_failed',
+                        'Post-update canary health probe failed; reverted automatically.',
+                        500,
+                        true,
+                        [
+                            'plugin_file'    => $plugin_file,
+                            'slug'           => $slug,
+                            'from_version'   => $from_version,
+                            'to_version'     => $reverted ? $from_version : $to_version,
+                            'backup_id'      => $backup_id,
+                            'backup_sha256'  => $backup_sha256,
+                            'http_status'    => $http_status,
+                            'auto_reverted'  => $reverted,
+                            'canary_results' => $canary_results,
+                        ]
+                    );
+                }
+            }
+
+            return new WP_REST_Response([
+                'ok'             => true,
+                'change_id'      => $change_id,
+                'plugin_file'    => $plugin_file,
+                'slug'           => $slug,
+                'from_version'   => $from_version,
+                'to_version'     => $to_version,
+                'backup_id'      => $backup_id,
+                'backup_sha256'  => $backup_sha256,
+                'http_status'    => $http_status,
+                'auto_reverted'  => false,
+                'canary_results' => $canary_results,
+                'error'          => null,
+            ], 200);
+        } finally {
+            self::cleanup_orphaned_stage_dirs($slug);
+        }
     }
 
     public static function handle_rollback(WP_REST_Request $request): WP_REST_Response {
         $payload = $request->get_json_params();
         if (!is_array($payload)) {
-            return new WP_REST_Response(['ok' => false, 'error' => 'Invalid JSON'], 400);
+            return self::error_response('invalid_json', 'Invalid JSON', 400);
         }
 
         $change_id = trim((string) ($payload['change_id'] ?? ''));
         if (!preg_match('/^[A-Za-z0-9_-]{4,48}$/', $change_id)) {
-            return new WP_REST_Response(['ok' => false, 'error' => 'Invalid change_id'], 400);
+            return self::error_response('invalid_change_id', 'Invalid change_id', 400);
         }
 
         $plugin_file = trim((string) ($payload['plugin_file'] ?? ''));
         if (!self::is_valid_plugin_file($plugin_file)) {
-            return new WP_REST_Response(['ok' => false, 'error' => 'Invalid plugin_file'], 400);
+            return self::error_response('invalid_plugin_file', 'Invalid plugin_file', 400);
         }
         if (self::is_bridge_plugin($plugin_file)) {
-            return new WP_REST_Response(['ok' => false, 'error' => 'Rollback of azom-ops-bridge is refused.'], 403);
+            return self::error_response('bridge_protected', 'Rollback of azom-ops-bridge is refused.', 403);
         }
 
         $slug = self::plugin_slug_from_file($plugin_file);
+        $safe_slug = (string) preg_replace('/[^A-Za-z0-9._-]/', '_', $slug);
         $backup_id = trim((string) ($payload['backup_id'] ?? ''));
+        if ($backup_id === '') {
+            $backup_id = 'pbackup-' . $change_id . '-' . $safe_slug . '.zip';
+        }
         $zip_path = self::resolve_backup_zip($backup_id, $slug);
         if (is_wp_error($zip_path)) {
             $status = $zip_path->get_error_code() === 'backup_not_found' ? 404 : 400;
-            return new WP_REST_Response(['ok' => false, 'error' => $zip_path->get_error_message()], $status);
+            return self::error_response((string) $zip_path->get_error_code(), $zip_path->get_error_message(), $status);
+        }
+
+        $canary_paths = Azom_Ops_Bridge_Ops::sanitize_canary_paths(
+            array_key_exists('canary_paths', $payload) ? $payload['canary_paths'] : null
+        );
+        if (is_wp_error($canary_paths)) {
+            return self::error_response((string) $canary_paths->get_error_code(), $canary_paths->get_error_message(), 400);
         }
 
         $probe_health = !array_key_exists('probe_health', $payload) || (bool) $payload['probe_health'];
         $restore = self::restore_plugin_from_zip($zip_path, $plugin_file, $slug);
         if (is_wp_error($restore)) {
-            return new WP_REST_Response(['ok' => false, 'error' => $restore->get_error_message()], 500);
+            return self::error_response((string) $restore->get_error_code(), $restore->get_error_message(), 500, true);
         }
 
         self::load_plugin_admin_includes();
@@ -475,46 +577,106 @@ final class Azom_Ops_Bridge_Plugins {
         if (function_exists('wp_clean_plugins_cache')) {
             wp_clean_plugins_cache(true);
         }
+
+        // Clear WordPress Recovery Mode paused-plugin entry for this plugin after restoring files.
+        if (function_exists('wp_paused_plugins')) {
+            $paused_storage = wp_paused_plugins();
+            if (is_object($paused_storage) && method_exists($paused_storage, 'delete')) {
+                $paused_storage->delete($plugin_file);
+            }
+        }
+
+        $was_network = !empty($payload['was_network'])
+            || (is_multisite() && function_exists('is_plugin_active_for_network') && (bool) is_plugin_active_for_network($plugin_file));
+        if (array_key_exists('was_active', $payload) && $payload['was_active'] !== null) {
+            $want_active = (bool) $payload['was_active'];
+            if ($want_active) {
+                @activate_plugin($plugin_file, '', $was_network, true);
+            } elseif (function_exists('deactivate_plugins')) {
+                @deactivate_plugins([$plugin_file], true, $was_network);
+            }
+        }
+
         Azom_Ops_Bridge_Ops::flush_all_caches();
 
-        $http_status = $probe_health ? self::run_loopback_probe() : 200;
+        $canary_results = [];
+        $http_status = 200;
+        $probe_ok = true;
+        if ($probe_health) {
+            if (array_key_exists('canary_paths', $payload) && $payload['canary_paths'] !== null) {
+                $probe = self::run_canary_probes($canary_paths);
+                $http_status = (int) ($probe['http_status'] ?? 500);
+                $canary_results = is_array($probe['canary_results'] ?? null) ? $probe['canary_results'] : [];
+                $probe_ok = !empty($probe['ok']) && $http_status < 400 && $http_status !== 0;
+            } else {
+                $http_status = self::run_loopback_probe();
+                $probe_ok = ($http_status < 400 && $http_status !== 0);
+            }
+        }
+
         $refreshed = function_exists('get_plugins') ? (array) get_plugins() : [];
         $restored_version = (string) ($refreshed[$plugin_file]['Version'] ?? '');
 
-        return new WP_REST_Response([
-            'ok'               => $http_status < 400 && $http_status !== 0,
+        if (!$probe_ok) {
+            return self::error_response(
+                'canary_probe_failed',
+                'Post-rollback health probe failed.',
+                500,
+                true,
+                [
+                    'change_id'        => $change_id,
+                    'plugin_file'      => $plugin_file,
+                    'slug'             => $slug,
+                    'restored_version' => $restored_version,
+                    'backup_id'        => $backup_id,
+                    'http_status'      => $http_status,
+                    'canary_results'   => $canary_results,
+                ]
+            );
+        }
+
+        $resp = [
+            'ok'               => true,
+            'change_id'        => $change_id,
             'plugin_file'      => $plugin_file,
             'slug'             => $slug,
             'restored_version' => $restored_version,
             'backup_id'        => $backup_id,
             'http_status'      => $http_status,
-        ], ($http_status < 400 && $http_status !== 0) ? 200 : 500);
+        ];
+        if (!empty($canary_results)) {
+            $resp['canary_results'] = $canary_results;
+        }
+        return new WP_REST_Response($resp, 200);
     }
 
     public static function handle_autoupdate(WP_REST_Request $request): WP_REST_Response {
         $payload = $request->get_json_params();
         if (!is_array($payload)) {
-            return new WP_REST_Response(['ok' => false, 'error' => 'Invalid JSON'], 400);
+            return self::error_response('invalid_json', 'Invalid JSON', 400);
         }
         $changes = $payload['changes'] ?? null;
         if (!is_array($changes) || empty($changes)) {
-            return new WP_REST_Response(['ok' => false, 'error' => 'Missing changes array'], 400);
+            return self::error_response('missing_changes', 'Missing changes array', 400);
+        }
+        if (count($changes) > self::MAX_AUTOUPDATE_CHANGES) {
+            return self::error_response('too_many_changes', 'Too many auto-update changes (max 100).', 400);
         }
 
         $validated = [];
         foreach ($changes as $row) {
             if (!is_array($row)) {
-                return new WP_REST_Response(['ok' => false, 'error' => 'Invalid change entry'], 400);
+                return self::error_response('invalid_change_entry', 'Invalid change entry', 400);
             }
             $plugin_file = trim((string) ($row['plugin_file'] ?? ''));
             if (!self::is_valid_plugin_file($plugin_file)) {
-                return new WP_REST_Response(['ok' => false, 'error' => 'Invalid plugin_file', 'plugin_file' => $plugin_file], 400);
+                return self::error_response('invalid_plugin_file', 'Invalid plugin_file', 400, false, ['plugin_file' => $plugin_file]);
             }
             if (self::is_bridge_plugin($plugin_file)) {
-                return new WP_REST_Response(['ok' => false, 'error' => 'Auto-update mutation of azom-ops-bridge is refused.'], 403);
+                return self::error_response('bridge_protected', 'Auto-update mutation of azom-ops-bridge is refused.', 403);
             }
             if (!array_key_exists('enabled', $row) || !is_bool($row['enabled'])) {
-                return new WP_REST_Response(['ok' => false, 'error' => 'enabled must be a boolean', 'plugin_file' => $plugin_file], 400);
+                return self::error_response('invalid_enabled_flag', 'enabled must be a boolean', 400, false, ['plugin_file' => $plugin_file]);
             }
             $validated[] = ['plugin_file' => $plugin_file, 'enabled' => (bool) $row['enabled']];
         }
@@ -567,17 +729,17 @@ final class Azom_Ops_Bridge_Plugins {
     public static function handle_toggle(WP_REST_Request $request): WP_REST_Response {
         $payload = $request->get_json_params();
         if (!is_array($payload)) {
-            return new WP_REST_Response(['ok' => false, 'error' => 'Invalid JSON'], 400);
+            return self::error_response('invalid_json', 'Invalid JSON', 400);
         }
         $plugin_file = trim((string) ($payload['plugin_file'] ?? ''));
         if (!self::is_valid_plugin_file($plugin_file)) {
-            return new WP_REST_Response(['ok' => false, 'error' => 'Invalid plugin_file'], 400);
+            return self::error_response('invalid_plugin_file', 'Invalid plugin_file', 400);
         }
         if (self::is_bridge_plugin($plugin_file)) {
-            return new WP_REST_Response(['ok' => false, 'error' => 'Toggling azom-ops-bridge is refused.'], 403);
+            return self::error_response('bridge_protected', 'Toggling azom-ops-bridge is refused.', 403);
         }
         if (!array_key_exists('active', $payload) || !is_bool($payload['active'])) {
-            return new WP_REST_Response(['ok' => false, 'error' => 'active must be a boolean'], 400);
+            return self::error_response('invalid_active_flag', 'active must be a boolean', 400);
         }
         $want_active = (bool) $payload['active'];
         $probe_health = !array_key_exists('probe_health', $payload) || (bool) $payload['probe_health'];
@@ -585,7 +747,7 @@ final class Azom_Ops_Bridge_Plugins {
         self::load_plugin_admin_includes();
         $all_plugins = function_exists('get_plugins') ? (array) get_plugins() : [];
         if (!isset($all_plugins[$plugin_file])) {
-            return new WP_REST_Response(['ok' => false, 'error' => 'Plugin not installed.', 'plugin_file' => $plugin_file], 404);
+            return self::error_response('plugin_not_found', 'Plugin not installed.', 404, false, ['plugin_file' => $plugin_file]);
         }
 
         $was_network = is_multisite() && function_exists('is_plugin_active_for_network') && (bool) is_plugin_active_for_network($plugin_file);
@@ -594,14 +756,18 @@ final class Azom_Ops_Bridge_Plugins {
         if ($want_active) {
             $res = activate_plugin($plugin_file, '', $was_network, false);
             if (is_wp_error($res)) {
-                return new WP_REST_Response([
-                    'ok'            => false,
-                    'plugin_file'   => $plugin_file,
-                    'active'        => $was_active,
-                    'auto_reverted' => true,
-                    'http_status'   => 500,
-                    'error'         => self::scrub_text($res->get_error_message()),
-                ], 500);
+                return self::error_response(
+                    'plugin_activate_failed',
+                    self::scrub_text($res->get_error_message()),
+                    500,
+                    true,
+                    [
+                        'plugin_file'   => $plugin_file,
+                        'active'        => $was_active,
+                        'auto_reverted' => true,
+                        'http_status'   => 500,
+                    ]
+                );
             }
         } else {
             deactivate_plugins([$plugin_file], false, $was_network);
@@ -619,14 +785,18 @@ final class Azom_Ops_Bridge_Plugins {
                     @activate_plugin($plugin_file, '', $was_network, true);
                 }
                 Azom_Ops_Bridge_Ops::flush_all_caches();
-                return new WP_REST_Response([
-                    'ok'            => false,
-                    'plugin_file'   => $plugin_file,
-                    'active'        => $was_active,
-                    'auto_reverted' => true,
-                    'http_status'   => $http_status,
-                    'error'         => 'Post-toggle loopback health probe failed; reverted automatically.',
-                ], 500);
+                return self::error_response(
+                    'canary_probe_failed',
+                    'Post-toggle loopback health probe failed; reverted automatically.',
+                    500,
+                    true,
+                    [
+                        'plugin_file'   => $plugin_file,
+                        'active'        => $was_active,
+                        'auto_reverted' => true,
+                        'http_status'   => $http_status,
+                    ]
+                );
             }
         }
 
@@ -723,8 +893,13 @@ final class Azom_Ops_Bridge_Plugins {
     }
 
     private static function is_bridge_plugin(string $plugin_file): bool {
-        $slug = strtolower(self::plugin_slug_from_file($plugin_file));
-        return $slug === self::BRIDGE_SLUG || strtolower(trim($plugin_file)) === 'azom-ops-bridge/azom-ops-bridge.php';
+        $clean = strtolower(trim(str_replace('\\', '/', $plugin_file), '/'));
+        $slug = strtolower(self::plugin_slug_from_file($clean));
+        $dynamic = strtolower(basename(dirname(__DIR__)));
+        if ($slug === self::BRIDGE_SLUG || $clean === self::BRIDGE_SLUG . '/azom-ops-bridge.php') {
+            return true;
+        }
+        return $dynamic !== '' && ($slug === $dynamic || $clean === $dynamic . '/azom-ops-bridge.php');
     }
 
     private static function is_valid_plugin_file(string $plugin_file): bool {
@@ -777,10 +952,96 @@ final class Azom_Ops_Bridge_Plugins {
                     'priority'      => (int) $priority,
                     'callback'      => self::format_callback_name($cb_info['function']),
                     'accepted_args' => isset($cb_info['accepted_args']) ? (int) $cb_info['accepted_args'] : 1,
+                    'source'        => self::resolve_callback_source($cb_info['function']),
                 ];
             }
         }
         return $entries;
+    }
+
+    private static function resolve_callback_source($fn): string {
+        $file = '';
+        try {
+            if (is_string($fn)) {
+                if (strpos($fn, '::') !== false) {
+                    $parts = explode('::', $fn, 2);
+                    $ref = new \ReflectionMethod($parts[0], $parts[1]);
+                    $file = (string) $ref->getFileName();
+                } elseif (function_exists($fn)) {
+                    $ref = new \ReflectionFunction($fn);
+                    $file = (string) $ref->getFileName();
+                }
+            } elseif (is_array($fn) && count($fn) === 2) {
+                $ref = new \ReflectionMethod($fn[0], (string) $fn[1]);
+                $file = (string) $ref->getFileName();
+            } elseif ($fn instanceof \Closure) {
+                $ref = new \ReflectionFunction($fn);
+                $file = (string) $ref->getFileName();
+            } elseif (is_object($fn) && method_exists($fn, '__invoke')) {
+                $ref = new \ReflectionMethod($fn, '__invoke');
+                $file = (string) $ref->getFileName();
+            }
+        } catch (\Throwable $e) {
+            return 'unknown';
+        }
+        if ($file === '') {
+            return 'unknown';
+        }
+        return self::classify_source_file($file);
+    }
+
+    private static function classify_source_file(string $file): string {
+        $real_file = @realpath($file);
+        $norm_file = str_replace('\\', '/', $real_file !== false ? $real_file : $file);
+
+        $plugin_root = defined('WP_PLUGIN_DIR') ? (string) WP_PLUGIN_DIR : (defined('WP_CONTENT_DIR') ? trailingslashit(WP_CONTENT_DIR) . 'plugins' : '');
+        if ($plugin_root !== '') {
+            $real_pr = @realpath($plugin_root);
+            $norm_pr = rtrim(str_replace('\\', '/', $real_pr !== false ? $real_pr : $plugin_root), '/');
+            if ($norm_pr !== '' && strpos($norm_file, $norm_pr . '/') === 0) {
+                $rel = substr($norm_file, strlen($norm_pr) + 1);
+                $slug = explode('/', $rel, 2)[0];
+                if (substr(strtolower($slug), -4) === '.php') {
+                    $slug = pathinfo($slug, PATHINFO_FILENAME);
+                }
+                return 'plugin:' . $slug;
+            }
+        }
+
+        $mu_root = defined('WPMU_PLUGIN_DIR') ? (string) WPMU_PLUGIN_DIR : (defined('WP_CONTENT_DIR') ? trailingslashit(WP_CONTENT_DIR) . 'mu-plugins' : '');
+        if ($mu_root !== '') {
+            $real_mu = @realpath($mu_root);
+            $norm_mu = rtrim(str_replace('\\', '/', $real_mu !== false ? $real_mu : $mu_root), '/');
+            if ($norm_mu !== '' && strpos($norm_file, $norm_mu . '/') === 0) {
+                return 'mu_plugin';
+            }
+        }
+
+        $theme_root = function_exists('get_theme_root')
+            ? (string) get_theme_root()
+            : (defined('WP_CONTENT_DIR') ? trailingslashit(WP_CONTENT_DIR) . 'themes' : '');
+        if ($theme_root !== '') {
+            $real_tr = @realpath($theme_root);
+            $norm_tr = rtrim(str_replace('\\', '/', $real_tr !== false ? $real_tr : $theme_root), '/');
+            if ($norm_tr !== '' && strpos($norm_file, $norm_tr . '/') === 0) {
+                $rel = substr($norm_file, strlen($norm_tr) + 1);
+                $slug = explode('/', $rel, 2)[0];
+                return 'theme:' . $slug;
+            }
+        }
+
+        if (defined('ABSPATH')) {
+            $real_abs = @realpath((string) ABSPATH);
+            $norm_abs = rtrim(str_replace('\\', '/', $real_abs !== false ? $real_abs : (string) ABSPATH), '/');
+            if ($norm_abs !== '' && (
+                strpos($norm_file, $norm_abs . '/wp-includes/') === 0
+                || strpos($norm_file, $norm_abs . '/wp-admin/') === 0
+            )) {
+                return 'core';
+            }
+        }
+
+        return 'unknown';
     }
 
     private static function format_callback_name($fn): string {
@@ -874,12 +1135,14 @@ final class Azom_Ops_Bridge_Plugins {
             @unlink($tmp_path);
             return new WP_Error('zip_close_failed', 'Failed to finalize plugin backup archive.');
         }
+        @chmod($tmp_path, 0600);
         if (!@rename($tmp_path, $backup_path)) {
             @unlink($tmp_path);
             return new WP_Error('zip_rename_failed', 'Failed to commit plugin backup archive.');
         }
+        @chmod($backup_path, 0600);
 
-        self::prune_plugin_backups($backup_dir);
+        self::prune_plugin_backups();
         $sha = @hash_file('sha256', $backup_path);
         return [
             'backup_id'     => $backup_id,
@@ -956,6 +1219,7 @@ final class Azom_Ops_Bridge_Plugins {
 
         $is_dir_plugin = strpos($plugin_file, '/') !== false;
         $entries = [];
+        $declared_total = 0;
         for ($i = 0; $i < $zip->numFiles; $i++) {
             $stat = $zip->statIndex($i);
             if (!is_array($stat) || !isset($stat['name'])) {
@@ -966,6 +1230,16 @@ final class Azom_Ops_Bridge_Plugins {
             if ($name === '' || $name[0] === '/' || strpos($name, '..') !== false || strpos($name, "\0") !== false || strpos($name, ':') !== false) {
                 $zip->close();
                 return new WP_Error('zip_unsafe_entry', 'Unsafe path in plugin backup archive.');
+            }
+            $entry_size = isset($stat['size']) ? (int) $stat['size'] : 0;
+            if ($entry_size < 0 || $entry_size > self::MAX_ZIP_ENTRY_BYTES) {
+                $zip->close();
+                return new WP_Error('zip_entry_too_large', 'Backup archive entry exceeds 16 MiB extraction limit.');
+            }
+            $declared_total += $entry_size;
+            if ($declared_total > self::MAX_ZIP_TOTAL_BYTES) {
+                $zip->close();
+                return new WP_Error('zip_total_too_large', 'Backup archive exceeds 128 MiB total extraction limit.');
             }
             // Reject symlink entries encoded in Unix external attributes (0120000).
             $opsys = 0;
@@ -1000,12 +1274,27 @@ final class Azom_Ops_Bridge_Plugins {
             if ($bytes === false) {
                 return new WP_Error('zip_read_failed', 'Failed to read single-file plugin from archive.');
             }
+            if (strlen($bytes) > self::MAX_ZIP_ENTRY_BYTES || strlen($bytes) > self::MAX_ZIP_TOTAL_BYTES) {
+                return new WP_Error('zip_entry_too_large', 'Single-file plugin exceeds extraction size limit.');
+            }
             $target = $real_plugin_root . '/' . $plugin_file;
             if (is_link($target)) {
                 return new WP_Error('symlink_blocked', 'Target plugin file is a symlink.');
             }
+            $mode = 0644;
+            if (is_file($target)) {
+                $perms = @fileperms($target);
+                if ($perms !== false) {
+                    $mode = $perms & 0777;
+                }
+            }
             $tmp = $target . '.azom-rb-' . wp_generate_password(8, false, false);
-            if (@file_put_contents($tmp, $bytes) === false || !@rename($tmp, $target)) {
+            if (@file_put_contents($tmp, $bytes) === false) {
+                @unlink($tmp);
+                return new WP_Error('restore_write_failed', 'Failed to restore single-file plugin.');
+            }
+            @chmod($tmp, $mode);
+            if (!@rename($tmp, $target)) {
                 @unlink($tmp);
                 return new WP_Error('restore_write_failed', 'Failed to restore single-file plugin.');
             }
@@ -1019,6 +1308,7 @@ final class Azom_Ops_Bridge_Plugins {
             return new WP_Error('stage_dir_failed', 'Failed to create staging restore directory.');
         }
 
+        $actual_total = 0;
         foreach ($entries as $entry_name) {
             $dest = $stage_root . '/' . $entry_name;
             if (substr($entry_name, -1) === '/') {
@@ -1036,7 +1326,19 @@ final class Azom_Ops_Bridge_Plugins {
                 return new WP_Error('stage_mkdir_failed', 'Failed to create restored parent directory.');
             }
             $bytes = $zip->getFromName($entry_name);
-            if ($bytes === false || @file_put_contents($dest, $bytes) === false) {
+            if ($bytes === false) {
+                $zip->close();
+                self::remove_tree($stage_root);
+                return new WP_Error('stage_write_failed', 'Failed to extract file from backup archive.');
+            }
+            $blen = strlen($bytes);
+            $actual_total += $blen;
+            if ($blen > self::MAX_ZIP_ENTRY_BYTES || $actual_total > self::MAX_ZIP_TOTAL_BYTES) {
+                $zip->close();
+                self::remove_tree($stage_root);
+                return new WP_Error('zip_total_too_large', 'Extracted backup exceeds size limit.');
+            }
+            if (@file_put_contents($dest, $bytes) === false) {
                 $zip->close();
                 self::remove_tree($stage_root);
                 return new WP_Error('stage_write_failed', 'Failed to extract file from backup archive.');
@@ -1079,6 +1381,30 @@ final class Azom_Ops_Bridge_Plugins {
             self::remove_tree($old_dir);
         }
         return true;
+    }
+
+    private static function cleanup_orphaned_stage_dirs(string $slug): void {
+        $plugin_root = defined('WP_PLUGIN_DIR') ? (string) WP_PLUGIN_DIR : (defined('WP_CONTENT_DIR') ? trailingslashit(WP_CONTENT_DIR) . 'plugins' : '');
+        if ($plugin_root === '') {
+            return;
+        }
+        $real_root = @realpath($plugin_root);
+        if ($real_root === false || !is_dir($real_root) || is_link($plugin_root)) {
+            return;
+        }
+        $safe_slug = preg_replace('/[^A-Za-z0-9._-]/', '_', $slug);
+        $patterns = [
+            $real_root . '/.azom-stage-' . $safe_slug . '-*',
+            $real_root . '/.azom-old-' . $safe_slug . '-*',
+        ];
+        foreach ($patterns as $pattern) {
+            $matches = glob($pattern, GLOB_ONLYDIR) ?: [];
+            foreach ($matches as $orphan) {
+                if (!is_link($orphan) && is_dir($orphan)) {
+                    self::remove_tree($orphan);
+                }
+            }
+        }
     }
 
     private static function remove_tree(string $dir): void {
@@ -1155,7 +1481,7 @@ final class Azom_Ops_Bridge_Plugins {
             }
             $base = basename($file);
             $slug = '';
-            if (preg_match('/^pbackup-(?:chg|plu|rb)-[a-f0-9]{12}-([A-Za-z0-9._-]{1,61})\.zip$/i', $base, $m) === 1) {
+            if (preg_match('/^pbackup-((?:chg|plu|rb)-[a-f0-9]{12})-([A-Za-z0-9._-]{1,61})\.zip$/i', $base, $m) === 1) {
                 $slug = (string) $m[1];
             } elseif (preg_match('/^pbackup-[A-Za-z0-9_]{4,48}-([A-Za-z0-9._-]{1,61})\.zip$/', $base, $m) === 1) {
                 $slug = (string) $m[1];
@@ -1173,28 +1499,100 @@ final class Azom_Ops_Bridge_Plugins {
         return $out;
     }
 
-    private static function prune_plugin_backups(string $dir): void {
-        if ($dir === '' || !is_dir($dir)) {
-            return;
+    public static function prune_plugin_backups(
+        int $max_count = self::MAX_PLUGIN_BACKUPS,
+        int $max_bytes = self::MAX_BACKUP_TOTAL_BYTES
+    ): array {
+        $max_count = max(0, $max_count);
+        $max_bytes = max(0, $max_bytes);
+        $dir = self::plugin_backup_dir();
+        if ($dir === '' || !is_dir($dir) || is_link($dir)) {
+            return [
+                'ok'              => true,
+                'deleted_count'   => 0,
+                'freed_bytes'     => 0,
+                'remaining_count' => 0,
+                'remaining_bytes' => 0,
+            ];
         }
-        $files = glob($dir . '/pbackup-*.zip') ?: [];
-        if (count($files) <= self::MAX_PLUGIN_BACKUPS) {
-            return;
+        $raw_files = glob($dir . '/pbackup-*.zip') ?: [];
+        $items = [];
+        foreach ($raw_files as $file) {
+            if (is_link($file) || !is_file($file)) {
+                continue;
+            }
+            $sz = @filesize($file);
+            $mt = @filemtime($file);
+            $items[] = [
+                'path'  => $file,
+                'name'  => basename($file),
+                'size'  => $sz !== false ? (int) $sz : 0,
+                'mtime' => $mt !== false ? (int) $mt : 0,
+            ];
         }
-        usort($files, static function (string $a, string $b): int {
-            return (int) @filemtime($b) <=> (int) @filemtime($a);
+        usort($items, static function (array $a, array $b): int {
+            $cmp = $b['mtime'] <=> $a['mtime'];
+            return $cmp !== 0 ? $cmp : strcmp($b['name'], $a['name']);
         });
-        foreach (array_slice($files, self::MAX_PLUGIN_BACKUPS) as $stale) {
-            @unlink($stale);
+
+        $kept_count = 0;
+        $kept_bytes = 0;
+        $deleted_count = 0;
+        $freed_bytes = 0;
+
+        foreach ($items as $item) {
+            $sz = $item['size'];
+            if ($kept_count >= $max_count || ($kept_bytes + $sz) > $max_bytes) {
+                if (@unlink($item['path'])) {
+                    $deleted_count++;
+                    $freed_bytes += $sz;
+                    continue;
+                }
+            }
+            $kept_count++;
+            $kept_bytes += $sz;
         }
+
+        return [
+            'ok'              => true,
+            'deleted_count'   => $deleted_count,
+            'freed_bytes'     => $freed_bytes,
+            'remaining_count' => $kept_count,
+            'remaining_bytes' => $kept_bytes,
+        ];
+    }
+
+    private static function resolve_debug_log_path(): string {
+        $default = trailingslashit(WP_CONTENT_DIR) . 'debug.log';
+        if (!defined('WP_DEBUG_LOG') || !is_string(WP_DEBUG_LOG)) {
+            return $default;
+        }
+        $trimmed = trim((string) WP_DEBUG_LOG);
+        if ($trimmed === '' || in_array(strtolower($trimmed), ['0', '1', 'true', 'false'], true)) {
+            return $default;
+        }
+        if (strpos($trimmed, "\0") !== false || strpos($trimmed, '..') !== false) {
+            return '';
+        }
+        $path = $trimmed;
+        $is_abs = ($path[0] === '/' || $path[0] === '\\' || preg_match('/^[A-Za-z]:[\/\\\\]/', $path) === 1);
+        if (!$is_abs && defined('ABSPATH')) {
+            $path = rtrim((string) ABSPATH, '/\\') . '/' . ltrim(str_replace('\\', '/', $path), '/');
+        }
+        $base = strtolower(basename($path));
+        $ext = strtolower((string) pathinfo($base, PATHINFO_EXTENSION));
+        if ($base === 'wp-config.php' || $base === '.htaccess' || in_array($ext, ['php', 'phtml', 'phar', 'env', 'pem', 'key', 'sql'], true)) {
+            return '';
+        }
+        return $path;
     }
 
     private static function read_scrubbed_debug_log_tail(int $max_lines): array {
         if ($max_lines <= 0) {
             return [];
         }
-        $log_path = trailingslashit(WP_CONTENT_DIR) . 'debug.log';
-        if (is_link($log_path) || !is_file($log_path) || !is_readable($log_path)) {
+        $log_path = self::resolve_debug_log_path();
+        if ($log_path === '' || is_link($log_path) || !is_file($log_path) || !is_readable($log_path)) {
             return [];
         }
         $size = @filesize($log_path);
@@ -1227,7 +1625,7 @@ final class Azom_Ops_Bridge_Plugins {
         return $clean;
     }
 
-    private static function scrub_text(string $text): string {
+    public static function scrub_text(string $text): string {
         if ($text === '') {
             return '';
         }
@@ -1238,19 +1636,54 @@ final class Azom_Ops_Bridge_Plugins {
         if (defined('ABSPATH') && ABSPATH !== '') {
             $text = str_replace(rtrim((string) ABSPATH, '/\\'), '<ABSPATH>', $text);
         }
-        if (defined('AZOM_BRIDGE_SECRET') && (string) AZOM_BRIDGE_SECRET !== '') {
-            $text = str_replace((string) AZOM_BRIDGE_SECRET, '[REDACTED]', $text);
+        foreach (['AZOM_BRIDGE_SECRET', 'AZOM_BRIDGE_SECRET_PREVIOUS', 'DB_PASSWORD'] as $const_name) {
+            if (defined($const_name) && (string) constant($const_name) !== '') {
+                $text = str_replace((string) constant($const_name), '[REDACTED]', $text);
+            }
         }
-        if (defined('DB_PASSWORD') && (string) DB_PASSWORD !== '') {
-            $text = str_replace((string) DB_PASSWORD, '[REDACTED]', $text);
+        if (defined('DB_USER') && strlen((string) DB_USER) >= 8) {
+            $text = str_replace((string) DB_USER, '[REDACTED]', $text);
         }
-        // Redact common bearer tokens, query/key secrets, and Woo/Stripe API keys.
+        foreach ([
+            'AUTH_KEY',
+            'SECURE_AUTH_KEY',
+            'LOGGED_IN_KEY',
+            'NONCE_KEY',
+            'AUTH_SALT',
+            'SECURE_AUTH_SALT',
+            'LOGGED_IN_SALT',
+            'NONCE_SALT',
+            'WP_CACHE_KEY_SALT',
+        ] as $salt_const) {
+            if (defined($salt_const)) {
+                $val = (string) constant($salt_const);
+                if (strlen($val) >= 12 && $val !== 'put your unique phrase here') {
+                    $text = str_replace($val, '[REDACTED]', $text);
+                }
+            }
+        }
+
+        // Redact URL userinfo, bearer/basic auth, JSON/PHP secrets, WP constants, and Woo/Stripe API keys.
         $patterns = [
-            '/(Authorization\s*:\s*(?:Bearer|Basic)\s+)[^\s"\']+/i'                           => '$1[REDACTED]',
-            '/(Bearer\s+)[A-Za-z0-9._\-+\/=]{12,}/i'                                          => '$1[REDACTED]',
-            '/((?:api[_-]?key|secret|token|password|passwd|pwd|client_secret)\s*[=:]\s*)[^\s&"\',;]+/i' => '$1[REDACTED]',
-            '/\b(?:ck|cs|sk|pk)_(?:live|test)?_[A-Za-z0-9]{16,}\b/'                            => '[REDACTED]',
-            '/\b(?:ck|cs)_[a-f0-9]{32,}\b/i'                                                   => '[REDACTED]',
+            '#(https?|ftps?|redis|mysql)://[^\s/@"\'<>]+:[^\s/@"\'<>]*@#i'                                                           => '$1://[REDACTED]@',
+            '#(https?|ftps?)://[^\s/@"\'<>]+@#i'                                                                                     => '$1://[REDACTED]@',
+            '/(Authorization\s*:\s*(?:Bearer|Basic)\s+)[^\s"\']+/i'                                                                  => '$1[REDACTED]',
+            '/(Bearer\s+)[A-Za-z0-9._\-+\/=]{12,}/i'                                                                                 => '$1[REDACTED]',
+            '/"(api[_-]?key|apiKey|secret|client_secret|access_token|refresh_token|token|password|passwd|pwd|private_key|webhook_secret)"\s*:\s*"(?:\\\\.|[^"\\\\])*"/i' => '"$1": "[REDACTED]"',
+            '/([\'"])(api[_-]?key|apiKey|secret|client_secret|access_token|refresh_token|token|password|passwd|pwd|private_key|webhook_secret)\1\s*=>\s*([\'"])(?:\\\\.|(?!\3).)*\3/i' => '$1$2$1 => $3[REDACTED]$3',
+            '/define\s*\(\s*([\'"])([A-Z0-9_]*(?:_KEY|_SALT)|DB_USER|DB_PASSWORD|AZOM_BRIDGE_SECRET(?:_PREVIOUS)?)\1\s*,\s*([\'"])(?:\\\\.|(?!\3).)*\3\s*\)/i' => 'define($1$2$1, $3[REDACTED]$3)',
+            '/((?:api[_-]?key|secret|token|password|passwd|pwd|client_secret|db_user|db_password|auth_key|[a-z0-9_]+_salt)\s*[=:]\s*)[^\s&"\',;]+/i' => '$1[REDACTED]',
+            '/\b(?:ck|cs|sk|pk|rk)_(?:live|test)?_[A-Za-z0-9]{16,}\b/'                                                               => '[REDACTED]',
+            '/\bwhsec_[A-Za-z0-9]{16,}\b/'                                                                                           => '[REDACTED]',
+            '/\b(?:ck|cs)_[a-f0-9]{32,}\b/i'                                                                                         => '[REDACTED]',
+            // PII: email addresses, IPv4, and Nordic phone numbers.
+            '/\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b/'                                                                => '[REDACTED_EMAIL]',
+            '/\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b/'                                  => '[REDACTED_IP]',
+            '/(?<!\w)(?:\+|00)(?:45|46|47|358)(?:[\s\-\.]*(?:\(0\))?[\s\-\.]*\d){7,10}(?!\d)/'                                      => '[REDACTED_PHONE]',
+            '/\b07[02369](?:[\s\-]?\d){7}\b/'                                                                                        => '[REDACTED_PHONE]',
+            '/\b[49]\d{2}[\s\-]\d{2}[\s\-]\d{3}\b/'                                                                                  => '[REDACTED_PHONE]',
+            '/\b[49]\d[\s\-]\d{2}[\s\-]\d{2}[\s\-]\d{2}\b/'                                                                          => '[REDACTED_PHONE]',
+            '/\b0(?:4\d|50)[\s\-]?\d{3}[\s\-]?\d{3,4}\b/'                                                                            => '[REDACTED_PHONE]',
         ];
         foreach ($patterns as $regex => $replacement) {
             $replaced = preg_replace($regex, $replacement, $text);
@@ -1258,6 +1691,22 @@ final class Azom_Ops_Bridge_Plugins {
                 $text = $replaced;
             }
         }
+
+        // IPv6 redaction verified via filter_var to prevent false positives on timestamps or Class::const.
+        $ipv6_scrubbed = preg_replace_callback(
+            '/(?<![A-Za-z0-9_:])(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{1,4})*(?![A-Za-z0-9_:])|(?<![A-Za-z0-9_:])::(?:[0-9a-fA-F]{1,4}:){0,6}[0-9a-fA-F]{1,4}(?![A-Za-z0-9_:])/',
+            static function (array $m): string {
+                if (filter_var($m[0], FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false) {
+                    return '[REDACTED_IP]';
+                }
+                return $m[0];
+            },
+            $text
+        );
+        if (is_string($ipv6_scrubbed)) {
+            $text = $ipv6_scrubbed;
+        }
+
         return $text;
     }
 }

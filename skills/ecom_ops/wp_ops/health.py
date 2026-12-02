@@ -8,7 +8,9 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from ecom_ops.runtime_env import env_flag
 from ecom_ops.wp_ops.backup import BackupService
+from ecom_ops.wp_ops.config import is_mock_mode
 from ecom_ops.wp_ops.connectors import (
     MockRest,
     MockUptime,
@@ -36,6 +38,7 @@ class HealthChecker:
         uptime: UptimeConnector | None = None,
         rest: RestConnector | None = None,
         clock: Callable[[], datetime] | None = None,
+        bridge_factory: Callable[[Site], Any] | None = None,
     ) -> None:
         self.store = store
         self.policy = policy
@@ -43,6 +46,7 @@ class HealthChecker:
         self.uptime = uptime or MockUptime()
         self.rest = rest or MockRest()
         self.clock = clock or (lambda: datetime.now(UTC))
+        self.bridge_factory = bridge_factory
 
     def _now(self) -> datetime:
         return ensure_utc(self.clock())
@@ -139,12 +143,20 @@ class HealthChecker:
                     "down": summary["down"],
                 },
             )
-        records, partial = self._collect(site, credential_present=bound.present, now=now)
+        records, partial, bridge_health, security_audit, bridge_live = self._collect_with_bridge(
+            site, credential_present=bound.present, now=now
+        )
         records = scrub_secrets(records, secrets)
         assert isinstance(records, list)
+        clean_bridge_health = scrub_secrets(bridge_health, secrets) if bridge_health is not None else None
+        clean_security_audit = scrub_secrets(security_audit, secrets) if security_audit is not None else None
 
         def mutate(current: dict[str, Any]) -> None:
             self._apply(current, site, records, now=now, scheduled=scheduled)
+            if isinstance(clean_bridge_health, dict):
+                current.setdefault("bridge_health", {})[site.id] = clean_bridge_health
+            if isinstance(clean_security_audit, dict):
+                current.setdefault("security_audit", {})[site.id] = clean_security_audit
 
         try:
             updated = self.store.update(mutate)
@@ -168,28 +180,77 @@ class HealthChecker:
                 "error_class": None,
                 "result": "fail" if summary["down"] or not summary["healthy"] else "ok",
                 "partial": partial,
+                "live_calls": bridge_live,
             },
         )
         if audit_err is not None:
             return audit_err
+        out_data: dict[str, Any] = {
+            "site": summary,
+            "checks": self.checks_for(updated, site.id),
+            "duplicate": False,
+            "executed": True,
+            "live_calls": bridge_live,
+            "partial": partial,
+            "healthy": summary["healthy"],
+            "down": summary["down"],
+        }
+        if isinstance(clean_bridge_health, dict):
+            out_data["bridge_health"] = clean_bridge_health
+        if isinstance(clean_security_audit, dict):
+            out_data["security_audit"] = clean_security_audit
         return WpOpsResult(
             ok=True,
             message="checks finished",
-            data={
-                "site": summary,
-                "checks": self.checks_for(updated, site.id),
-                "duplicate": False,
-                "executed": True,
-                "live_calls": False,
-                "partial": partial,
-                "healthy": summary["healthy"],
-                "down": summary["down"],
-            },
+            data=out_data,
         )
+
+    def _bridge_enrichment(
+        self, site: Site
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, bool, bool]:
+        if is_mock_mode() or not env_flag("AZOM_WP_BRIDGE_ENABLED"):
+            return None, None, False, False
+        if self.bridge_factory is not None:
+            client = self.bridge_factory(site)
+        else:
+            from ecom_ops.integrations.wp.bridge_client import bridge_client_for_site
+
+            client = bridge_client_for_site(site)
+        if client is None:
+            return None, None, False, False
+        live_calls = bool(getattr(client, "is_live", True))
+        partial = False
+        health_payload: dict[str, Any] | None = None
+        security_payload: dict[str, Any] | None = None
+        health_fn = getattr(client, "health", None)
+        if callable(health_fn):
+            try:
+                raw_h = health_fn()
+                if isinstance(raw_h, dict):
+                    health_payload = raw_h
+            except Exception:
+                partial = True
+        sec_fn = getattr(client, "security_audit", None)
+        if callable(sec_fn):
+            try:
+                raw_s = sec_fn(include_checksums=True)
+                if isinstance(raw_s, dict):
+                    security_payload = raw_s
+            except Exception:
+                partial = True
+        return health_payload, security_payload, live_calls, partial
 
     def _collect(
         self, site: Site, *, credential_present: bool, now: datetime
     ) -> tuple[list[dict[str, Any]], bool]:
+        rows, partial, _bh, _sa, _live = self._collect_with_bridge(
+            site, credential_present=credential_present, now=now
+        )
+        return rows, partial
+
+    def _collect_with_bridge(
+        self, site: Site, *, credential_present: bool, now: datetime
+    ) -> tuple[list[dict[str, Any]], bool, dict[str, Any] | None, dict[str, Any] | None, bool]:
         rows: list[dict[str, Any]] = []
         partial = False
         for url in site.probe_urls():
@@ -216,14 +277,54 @@ class HealthChecker:
                 rest_ms,
             )
         )
-        if site.wordpress_version and site.php_version:
+        bridge_health, security_audit, bridge_live, bridge_partial = self._bridge_enrichment(site)
+        partial = partial or bridge_partial
+
+        has_versions = bool(site.wordpress_version and site.php_version) or (
+            isinstance(bridge_health, dict)
+            and bool(bridge_health.get("wordpress_version") or bridge_health.get("wp_version"))
+            and bool(bridge_health.get("php_version"))
+        )
+        if has_versions:
             inventory = ProbeOutcome(result="ok")
         else:
             inventory = ProbeOutcome(result="unknown", error_class="InventoryIncomplete")
         rows.append(self._row(site, "inventory", site.id, inventory.result, inventory.error_class, now, 0))
         rows.append(self._row(site, "backup", site.id, "unknown", "NotImplemented", now, 0))
-        rows.append(self._row(site, "checksum", site.id, "unknown", "NotImplemented", now, 0))
-        return rows, partial
+
+        checksum_row = self._row(site, "checksum", site.id, "unknown", "NotImplemented", now, 0)
+        if isinstance(security_audit, dict) and isinstance(security_audit.get("core_checksums"), dict):
+            cs = security_audit["core_checksums"]
+            cs_status = str(cs.get("status") or "").strip().lower()
+            mismatched = list(cs.get("mismatched") or [])
+            if cs_status == "ok" and not mismatched:
+                checksum_row = self._row(site, "checksum", site.id, "ok", None, now, 0)
+            elif cs_status == "mismatch" or mismatched:
+                checksum_row = self._row(site, "checksum", site.id, "fail", "ChecksumMismatch", now, 0)
+            else:
+                checksum_row = self._row(site, "checksum", site.id, "unknown", "ChecksumUnavailable", now, 0)
+        rows.append(checksum_row)
+
+        if isinstance(security_audit, dict):
+            probes = security_audit.get("public_probes")
+            exposed = False
+            if isinstance(probes, dict):
+                for val in probes.values():
+                    if (isinstance(val, dict) and (val.get("exposed") or val.get("accessible"))) or val is True:
+                        exposed = True
+                        break
+            rows.append(
+                self._row(
+                    site,
+                    "security_audit",
+                    site.id,
+                    "fail" if exposed else "ok",
+                    "SecurityExposure" if exposed else None,
+                    now,
+                    0,
+                )
+            )
+        return rows, partial, bridge_health, security_audit, bridge_live
 
     def _call_uptime(self, url: str, *, timeout: float) -> tuple[ProbeOutcome, bool, int]:
         started = time.perf_counter()
@@ -413,6 +514,12 @@ class HealthChecker:
                 "live_calls": False,
             }
         )
+        bh = (state.get("bridge_health") or {}).get(site.id)
+        if isinstance(bh, dict):
+            body["bridge_health"] = bh
+        sa = (state.get("security_audit") or {}).get(site.id)
+        if isinstance(sa, dict):
+            body["security_audit"] = sa
         return body
 
     @staticmethod

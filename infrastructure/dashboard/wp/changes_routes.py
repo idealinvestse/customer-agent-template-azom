@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from flask import Flask, Response, g, redirect, render_template, request, url_for
+from flask import Flask, Response, g, jsonify, redirect, render_template, request, url_for
 
 from auth import _auth_required
 from support import _dashboard_context, _flash, _flash_q, _fmt_dt
@@ -26,21 +26,80 @@ from .common import (
     wp_service,
 )
 
-BATCH_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{3,63}$")
+BATCH_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+_SEMVER_PREFIX_RE = re.compile(r"^\s*v?(\d+(?:\.\d+)*)")
 
 
 def _repo_bin_dir() -> Path:
     return Path(__file__).resolve().parents[3] / "bin"
 
 
-def _bridge_health_cache_path(data_dir: Path) -> Path:
-    return data_dir / "wp_bridge_health.json"
+def _load_bridge_builder() -> Any | None:
+    builder_path = _repo_bin_dir() / "build-wp-bridge-plugin.py"
+    if not builder_path.is_file():
+        return None
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("build_wp_bridge_plugin", builder_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
-def _load_cached_bridge_health(data_dir: Path, site_id: str) -> dict[str, Any]:
+def expected_bridge_version() -> str:
+    """Return packaged ``azom-ops-bridge`` version from ``bin/build-wp-bridge-plugin.py``."""
+    try:
+        mod = _load_bridge_builder()
+        fn = getattr(mod, "expected_bridge_version", None) if mod is not None else None
+        if callable(fn):
+            ver = str(fn() or "").strip()
+            if ver and ver != "0.0.0":
+                return ver
+    except Exception:
+        pass
+    main_php = (
+        Path(__file__).resolve().parents[3]
+        / "wordpress-plugin"
+        / "azom-ops-bridge"
+        / "azom-ops-bridge.php"
+    )
+    if main_php.is_file():
+        match = re.search(
+            r"define\s*\(\s*['\"]AZOM_OPS_BRIDGE_VERSION['\"]\s*,\s*['\"]([^'\"]+)['\"]\s*\)",
+            main_php.read_text(encoding="utf-8"),
+        )
+        if match:
+            return match.group(1).strip()
+    return "2.0.0"
+
+
+def _parse_version_tuple(version: Any) -> tuple[int, ...] | None:
+    text = str(version or "").strip()
+    if not text:
+        return None
+    match = _SEMVER_PREFIX_RE.match(text)
+    if match is None:
+        return None
+    return tuple(int(part) for part in match.group(1).split("."))
+
+
+def bridge_version_drifted(live_version: Any, expected_version: Any) -> bool:
+    """Return True when a known live/cached Bridge version is strictly older than expected."""
+    live = _parse_version_tuple(live_version)
+    expected = _parse_version_tuple(expected_version)
+    if live is None or expected is None:
+        return False
+    width = max(len(live), len(expected))
+    return live + (0,) * (width - len(live)) < expected + (0,) * (width - len(expected))
+
+
+def _load_cached_site_payload(data_dir: Path, filename: str, key: str, site_id: str) -> dict[str, Any]:
     from ecom_ops.wp_ops.config import is_mock_mode
 
-    path = _bridge_health_cache_path(data_dir)
+    path = data_dir / filename
     if not path.is_file():
         return {}
     try:
@@ -48,21 +107,23 @@ def _load_cached_bridge_health(data_dir: Path, site_id: str) -> dict[str, Any]:
         row = raw.get(site_id) if isinstance(raw, dict) else None
         if not isinstance(row, dict):
             return {}
-        if "mock_mode" in row and "health" in row and isinstance(row.get("health"), dict):
+        if "mock_mode" in row and key in row and isinstance(row.get(key), dict):
             if bool(row.get("mock_mode")) != bool(is_mock_mode()):
                 return {}
-            return dict(row["health"])
-        return row
+            return dict(row[key])
+        return row if key == "health" else {}
     except Exception:
         return {}
 
 
-def _save_cached_bridge_health(data_dir: Path, site_id: str, health: dict[str, Any]) -> None:
+def _save_cached_site_payload(
+    data_dir: Path, filename: str, key: str, site_id: str, payload: dict[str, Any]
+) -> None:
     from ecom_ops.wp_ops.config import is_mock_mode
     from ecom_ops.wp_ops.locks import advisory_file_lock
     from ecom_ops.wp_ops.ssh_settings import atomic_write_text
 
-    path = _bridge_health_cache_path(data_dir)
+    path = data_dir / filename
     path.parent.mkdir(parents=True, exist_ok=True)
     with advisory_file_lock(path.with_suffix(".json.lock"), mode=0o600):
         existing: dict[str, Any] = {}
@@ -76,9 +137,66 @@ def _save_cached_bridge_health(data_dir: Path, site_id: str, health: dict[str, A
         existing[site_id] = {
             "mock_mode": bool(is_mock_mode()),
             "checked_at": datetime.now(UTC).isoformat(),
-            "health": health,
+            key: payload,
         }
         atomic_write_text(path, json.dumps(existing, indent=2, ensure_ascii=False))
+
+
+def _load_cached_bridge_health(data_dir: Path, site_id: str) -> dict[str, Any]:
+    return _load_cached_site_payload(data_dir, "wp_bridge_health.json", "health", site_id)
+
+
+def _save_cached_bridge_health(data_dir: Path, site_id: str, health: dict[str, Any]) -> None:
+    _save_cached_site_payload(data_dir, "wp_bridge_health.json", "health", site_id, health)
+
+
+def _load_cached_bridge_diagnostics(data_dir: Path, site_id: str) -> dict[str, Any]:
+    return _load_cached_site_payload(
+        data_dir, "wp_bridge_diagnostics.json", "diagnostics", site_id
+    )
+
+
+def _save_cached_bridge_diagnostics(
+    data_dir: Path, site_id: str, diagnostics: dict[str, Any]
+) -> None:
+    _save_cached_site_payload(
+        data_dir, "wp_bridge_diagnostics.json", "diagnostics", site_id, diagnostics
+    )
+
+
+def _load_cached_bridge_canary(data_dir: Path, site_id: str) -> dict[str, Any]:
+    return _load_cached_site_payload(data_dir, "wp_bridge_canary.json", "canary", site_id)
+
+
+def _save_cached_bridge_canary(data_dir: Path, site_id: str, canary: dict[str, Any]) -> None:
+    _save_cached_site_payload(data_dir, "wp_bridge_canary.json", "canary", site_id, canary)
+
+
+def _bridge_version_context(
+    bridge_health: dict[str, Any], *, live_version_override: str = ""
+) -> dict[str, Any]:
+    expected = expected_bridge_version()
+    live_ver = str(
+        live_version_override or (bridge_health or {}).get("bridge_version") or ""
+    ).strip()
+    return {
+        "expected_bridge_version": expected,
+        "bridge_version": live_ver,
+        "bridge_version_drift": bridge_version_drifted(live_ver, expected),
+        "vault_in_uploads": bool((bridge_health or {}).get("vault_in_uploads")),
+    }
+
+
+def _safe_next_url(site_id: str, raw: str | None) -> str | None:
+    text = str(raw or "").strip()
+    if not text or any(ch in text for ch in ("\r", "\n", "\\")):
+        return None
+    if not text.startswith("/") or text.startswith("//"):
+        return None
+    allowed_prefixes = (f"/wp/{site_id}",)
+    if not any(text == p or text.startswith(p + "/") or text.startswith(p + "?") for p in allowed_prefixes):
+        return None
+    return text
 
 
 def _site_fe_plans(svc: Any, site_id: str) -> list[dict[str, Any]]:
@@ -248,7 +366,173 @@ def _preview_batch_rollback_safe(
     }
 
 
+def _redirect_next_or_changes(site_id: str, *, ok: bool, message: str):
+    next_url = _safe_next_url(site_id, request.form.get("next_url"))
+    if next_url:
+        _flash(message, "ok" if ok else "error")
+        frag = _flash_q(message) if ok else _flash_q(err=message)
+        sep = "&" if "?" in next_url else "?"
+        return redirect(f"{next_url}{sep}{frag}")
+    return _redirect_changes(site_id, ok=ok, message=message)
+
+
+def _unwrap_diag_result(res: Any, *, key: str | None = None) -> dict[str, Any]:
+    if res is None:
+        return {"ok": False, "error": "Ej tillgänglig i denna version."}
+    if isinstance(res, dict):
+        return dict(res)
+    data = dict(getattr(res, "data", None) or {})
+    if not getattr(res, "ok", False):
+        return {
+            "ok": False,
+            "error": str(getattr(res, "message", "") or "Diagnostik misslyckades."),
+            "error_class": data.get("error_class") or "",
+        }
+    if key and isinstance(data.get(key), dict):
+        payload = dict(data[key])
+        payload.setdefault("ok", True)
+        return payload
+    data.setdefault("ok", True)
+    return data
+
+
+def _collect_bridge_diagnostics(svc: Any, site_id: str, *, actor: str) -> tuple[Response | None, dict[str, Any]]:
+    sections: dict[str, Any] = {}
+    calls: list[tuple[str, str, str | None]] = [
+        ("woo_config", "bridge_woo_config", "woo_config"),
+        ("woo_diagnostics", "bridge_woo_diagnostics", "woo_diagnostics"),
+        ("performance", "bridge_performance_diagnostics", "performance"),
+        ("cron", "bridge_cron_status", "cron"),
+        ("security_audit", "bridge_security_audit", "security_audit"),
+        ("log_summary", "bridge_log_summary", "log_summary"),
+        ("seo_diagnostics", "bridge_seo_diagnostics", "seo_diagnostics"),
+    ]
+    for section_key, method_name, inner_key in calls:
+        fn = getattr(svc, method_name, None)
+        if callable(fn):
+            res = fn(site_id, actor=actor)
+            if is_denied(res):
+                return Response("Saknar behörighet", 403), {}
+            if not getattr(res, "ok", True) and (getattr(res, "data", None) or {}).get("error_class") == "UnknownSite":
+                return Response("Okänd webbplats", 404), {}
+            sections[section_key] = _unwrap_diag_result(res, key=inner_key)
+            continue
+
+        # Fallback for seo_diagnostics if not yet wrapped on WpOpsService
+        if section_key == "seo_diagnostics":
+            try:
+                from ecom_ops.wp_ops.registry import load_sites, site_by_id
+
+                site = site_by_id(load_sites(svc.registry_path, data_dir=svc.data_dir), site_id)
+                client = svc._bridge_client_for_site(site) if site is not None else None
+                seo_fn = getattr(client, "seo_diagnostics", None) if client is not None else None
+                if callable(seo_fn):
+                    raw_seo = seo_fn()
+                    sections[section_key] = (
+                        dict(raw_seo) if isinstance(raw_seo, dict) else {"ok": True, "data": raw_seo}
+                    )
+                    continue
+            except Exception as exc:
+                sections[section_key] = {"ok": False, "error": str(exc)[:160]}
+                continue
+        sections[section_key] = {"ok": False, "error": f"{method_name} saknas."}
+    return None, sections
+
+
+def _render_wp_changes_page(
+    svc: Any,
+    site_id: str,
+    *,
+    site: Any,
+    actor: str,
+    bridge_diagnostics: dict[str, Any] | None = None,
+):
+    category = (request.args.get("category") or "").strip() or None
+    status = (request.args.get("status") or "").strip() or None
+    raw_batch = (request.args.get("batch_id") or "").strip()
+    batch_id = raw_batch if (raw_batch and BATCH_ID_RE.fullmatch(raw_batch)) else None
+    listed, changes = _list_changes_with_batch(
+        svc,
+        site_id,
+        actor=actor,
+        category=category,
+        status=status,
+        batch_id=batch_id,
+        limit=50,
+    )
+    if is_denied(listed):
+        return Response("Saknar behörighet", 403)
+    for row in changes:
+        row["created_at_fmt"] = _fmt_dt(row.get("created_at"))
+    batch_preview = (
+        _preview_batch_rollback_safe(
+            svc.data_dir,
+            site_id,
+            batch_id,
+            actor=actor,
+            fallback_changes=changes,
+        )
+        if batch_id
+        else {}
+    )
+    fe_plans = _site_fe_plans(svc, site_id)
+    for fp in fe_plans:
+        fp["created_at_fmt"] = _fmt_dt(fp.get("created_at"))
+    is_oscar_admin = bool(can_restore() and g.actor.get("is_oscar"))
+    posture = _posture_summary(site_id, svc, actor)
+    bridge_health = _load_cached_bridge_health(svc.data_dir, site_id)
+    version_ctx = _bridge_version_context(bridge_health)
+    diagnostics = (
+        bridge_diagnostics
+        if bridge_diagnostics is not None
+        else _load_cached_bridge_diagnostics(svc.data_dir, site_id)
+    )
+    bridge_canary = _load_cached_bridge_canary(svc.data_dir, site_id)
+    return render_template(
+        "wp_changes.html",
+        **_dashboard_context(
+            site=site,
+            changes=changes,
+            fe_plans=fe_plans,
+            filter_category=category or "",
+            filter_status=status or "",
+            filter_batch_id=batch_id or "",
+            batch_preview=batch_preview,
+            posture=posture,
+            bridge_health=bridge_health,
+            bridge_diagnostics=diagnostics,
+            bridge_canary=bridge_canary,
+            **version_ctx,
+            can_read=can_read_wp(),
+            can_restore=is_oscar_admin,
+            can_operate=can_drill(),
+            can_admin=file_admin() and bool(g.actor.get("is_oscar")),
+        ),
+    )
+
+
 def register_changes_routes(app: Flask) -> None:
+    @app.context_processor
+    def _inject_wp_site_bridge_context() -> dict[str, Any]:
+        if request.endpoint != "wp_site_detail":
+            return {}
+        site_id = str((request.view_args or {}).get("site_id") or "")
+        if not SITE_ID_RE.fullmatch(site_id) or not getattr(g, "actor", None):
+            return {}
+        try:
+            svc = wp_service()
+            bridge_health = _load_cached_bridge_health(svc.data_dir, site_id)
+            bridge_canary = _load_cached_bridge_canary(svc.data_dir, site_id)
+            return {
+                "bridge_health": bridge_health,
+                "bridge_canary": bridge_canary,
+                **_bridge_version_context(bridge_health),
+                "can_read_wp": can_read_wp(),
+                "can_admin": file_admin() and bool(g.actor.get("is_oscar")),
+            }
+        except Exception:
+            return {}
+
     @app.route("/wp/<site_id>/changes")
     @_auth_required
     def wp_changes(site_id: str):
@@ -263,57 +547,7 @@ def register_changes_routes(app: Flask) -> None:
         if not can_read_wp():
             return Response("Saknar behörighet", 403)
         site = (shown.data or {}).get("site")
-        category = (request.args.get("category") or "").strip() or None
-        status = (request.args.get("status") or "").strip() or None
-        raw_batch = (request.args.get("batch_id") or "").strip()
-        batch_id = raw_batch if (raw_batch and BATCH_ID_RE.fullmatch(raw_batch)) else None
-        listed, changes = _list_changes_with_batch(
-            svc,
-            site_id,
-            actor=actor,
-            category=category,
-            status=status,
-            batch_id=batch_id,
-            limit=50,
-        )
-        if is_denied(listed):
-            return Response("Saknar behörighet", 403)
-        for row in changes:
-            row["created_at_fmt"] = _fmt_dt(row.get("created_at"))
-        batch_preview = (
-            _preview_batch_rollback_safe(
-                svc.data_dir,
-                site_id,
-                batch_id,
-                actor=actor,
-                fallback_changes=changes,
-            )
-            if batch_id
-            else {}
-        )
-        fe_plans = _site_fe_plans(svc, site_id)
-        for fp in fe_plans:
-            fp["created_at_fmt"] = _fmt_dt(fp.get("created_at"))
-        is_oscar_admin = bool(can_restore() and g.actor.get("is_oscar"))
-        posture = _posture_summary(site_id, svc, actor)
-        bridge_health = _load_cached_bridge_health(svc.data_dir, site_id)
-        return render_template(
-            "wp_changes.html",
-            **_dashboard_context(
-                site=site,
-                changes=changes,
-                fe_plans=fe_plans,
-                filter_category=category or "",
-                filter_status=status or "",
-                filter_batch_id=batch_id or "",
-                batch_preview=batch_preview,
-                posture=posture,
-                bridge_health=bridge_health,
-                can_restore=is_oscar_admin,
-                can_operate=can_drill(),
-                can_admin=file_admin() and bool(g.actor.get("is_oscar")),
-            ),
-        )
+        return _render_wp_changes_page(svc, site_id, site=site, actor=actor)
 
     @app.route("/wp/<site_id>/changes/batch/<batch_id>/rollback", methods=["POST"])
     @_auth_required
@@ -438,16 +672,159 @@ def register_changes_routes(app: Flask) -> None:
     def wp_bridge_health(site_id: str):
         if not SITE_ID_RE.fullmatch(str(site_id or "")):
             return Response("Okänd webbplats", 404)
-        if not (can_drill() or file_admin()):
+        if not can_read_wp():
             return Response("Saknar behörighet", 403)
         svc = wp_service()
         res = svc.bridge_health(site_id, actor=g.actor["name"])
         if is_denied(res):
             return Response("Saknar behörighet", 403)
+        if (res.data or {}).get("error_class") == "UnknownSite":
+            return Response("Okänd webbplats", 404)
         if res.ok:
             health = (res.data or {}).get("health") or {}
             _save_cached_bridge_health(svc.data_dir, site_id, health)
-        return _redirect_changes(site_id, ok=res.ok, message=res.message)
+        return _redirect_next_or_changes(site_id, ok=res.ok, message=res.message)
+
+    @app.route("/wp/<site_id>/bridge/diagnostics")
+    @_auth_required
+    def wp_bridge_diagnostics(site_id: str):
+        if not SITE_ID_RE.fullmatch(str(site_id or "")):
+            return Response("Okänd webbplats", 404)
+        svc = wp_service()
+        actor = g.actor["name"]
+        shown = svc.show_site(site_id, actor=actor)
+        blocked = file_block(site_id, shown)
+        if blocked is not None:
+            return blocked
+        if not can_read_wp():
+            return Response("Saknar behörighet", 403)
+        err_resp, diagnostics = _collect_bridge_diagnostics(svc, site_id, actor=actor)
+        if err_resp is not None:
+            return err_resp
+        _save_cached_bridge_diagnostics(svc.data_dir, site_id, diagnostics)
+        wants_json = (
+            request.args.get("format") == "json"
+            or (request.accept_mimetypes.accept_json and not request.accept_mimetypes.accept_html)
+        )
+        if wants_json:
+            resp = jsonify({"ok": True, "site_id": site_id, "diagnostics": diagnostics})
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
+        site = (shown.data or {}).get("site")
+        return _render_wp_changes_page(
+            svc,
+            site_id,
+            site=site,
+            actor=actor,
+            bridge_diagnostics=diagnostics,
+        )
+
+    @app.route("/wp/<site_id>/bridge/canary", methods=["POST"])
+    @_auth_required
+    def wp_bridge_canary(site_id: str):
+        if not SITE_ID_RE.fullmatch(str(site_id or "")):
+            return Response("Okänd webbplats", 404)
+        if not (can_read_wp() or can_drill()):
+            return Response("Saknar behörighet", 403)
+        svc = wp_service()
+        raw_paths = (request.form.get("canary_paths") or "").strip()
+        canary_paths = [
+            p.strip()
+            for p in raw_paths.split(",")
+            if p.strip().startswith("/") and len(p.strip()) <= 120 and not any(c.isspace() for c in p.strip())
+        ][:6]
+        fn = getattr(svc, "bridge_canary_probe", None)
+        if not callable(fn):
+            return _redirect_next_or_changes(
+                site_id,
+                ok=False,
+                message="Bridge canary probe är inte tillgänglig.",
+            )
+        kwargs: dict[str, Any] = {"actor": g.actor["name"]}
+        if canary_paths and "canary_paths" in inspect.signature(fn).parameters:
+            kwargs["canary_paths"] = canary_paths
+        res = fn(site_id, **kwargs)
+        if is_denied(res):
+            return Response("Saknar behörighet", 403)
+        if (res.data or {}).get("error_class") == "UnknownSite":
+            return Response("Okänd webbplats", 404)
+        if res.ok:
+            raw_data = dict(res.data or {})
+            canary_payload = (
+                dict(raw_data["canary"])
+                if isinstance(raw_data.get("canary"), dict)
+                else raw_data
+            )
+            _save_cached_bridge_canary(svc.data_dir, site_id, canary_payload)
+        wants_json = request.accept_mimetypes.accept_json and not request.accept_mimetypes.accept_html
+        if wants_json:
+            resp = jsonify({"ok": bool(res.ok), "message": res.message, **(dict(res.data or {}))})
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
+        return _redirect_next_or_changes(site_id, ok=res.ok, message=res.message)
+
+    @app.route("/wp/<site_id>/bridge/gc", methods=["POST"])
+    @_auth_required
+    def wp_bridge_gc(site_id: str):
+        if not SITE_ID_RE.fullmatch(str(site_id or "")):
+            return Response("Okänd webbplats", 404)
+        if not (file_admin() and g.actor.get("is_oscar")):
+            return Response("Saknar behörighet", 403)
+        svc = wp_service()
+        fn = getattr(svc, "bridge_vault_gc", None)
+        if not callable(fn):
+            return _redirect_next_or_changes(
+                site_id,
+                ok=False,
+                message="Bridge Vault GC är inte tillgänglig.",
+            )
+        kwargs: dict[str, Any] = {"actor": g.actor["name"]}
+        params = inspect.signature(fn).parameters
+        for form_key, param_name in (("max_snapshots", "max_snapshots"), ("max_backup_bytes", "max_backup_bytes")):
+            raw_val = (request.form.get(form_key) or "").strip()
+            if raw_val and param_name in params:
+                try:
+                    kwargs[param_name] = max(0, int(raw_val))
+                except ValueError:
+                    pass
+        res = fn(site_id, **kwargs)
+        if is_denied(res):
+            return Response("Saknar behörighet", 403)
+        if (res.data or {}).get("error_class") == "UnknownSite":
+            return Response("Okänd webbplats", 404)
+        return _redirect_next_or_changes(site_id, ok=res.ok, message=res.message)
+
+    @app.route("/wp/<site_id>/bridge/jobs/<job_id>")
+    @_auth_required
+    def wp_bridge_job_status(site_id: str, job_id: str):
+        if not SITE_ID_RE.fullmatch(str(site_id or "")) or not JOB_ID_RE.fullmatch(str(job_id or "")):
+            return Response("Okänt jobb", 404)
+        if not can_read_wp():
+            return Response("Saknar behörighet", 403)
+        svc = wp_service()
+        fn = getattr(svc, "bridge_job_get", None)
+        if not callable(fn):
+            resp = jsonify({"ok": False, "error": "bridge_job_get saknas"})
+            resp.status_code = 501
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
+        res = fn(site_id, job_id, actor=g.actor["name"])
+        if is_denied(res):
+            return Response("Saknar behörighet", 403)
+        data = dict(res.data or {})
+        err_cls = str(data.get("error_class") or "")
+        msg_lower = str(res.message or "").lower()
+        if err_cls in {"UnknownSite", "JobNotFound", "NotFound"} or (
+            not res.ok and ("not_found" in msg_lower or "404" in msg_lower or "unknown job" in msg_lower)
+        ):
+            resp = jsonify({"ok": False, "error": res.message, **data})
+            resp.status_code = 404
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
+        resp = jsonify({"ok": bool(res.ok), "message": res.message, **data})
+        resp.status_code = 200 if res.ok else 400
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
 
     @app.route("/wp/<site_id>/bridge/cache-flush", methods=["POST"])
     @_auth_required
@@ -490,15 +867,9 @@ def register_changes_routes(app: Flask) -> None:
             return Response("Okänd webbplats", 404)
         if not (file_admin() and g.actor.get("is_oscar")):
             return Response("Saknar behörighet", 403)
-        builder_path = _repo_bin_dir() / "build-wp-bridge-plugin.py"
-        if not builder_path.is_file():
+        mod = _load_bridge_builder()
+        if mod is None:
             return Response("Pluginpaket saknas i denna installation.", 503)
-        import importlib.util
-
-        spec = importlib.util.spec_from_file_location("build_wp_bridge_plugin", builder_path)
-        assert spec and spec.loader
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
         try:
             raw, _meta = mod.build_plugin_zip_bytes()
         except Exception:
@@ -514,4 +885,8 @@ def register_changes_routes(app: Flask) -> None:
         )
 
 
-__all__ = ["register_changes_routes"]
+__all__ = [
+    "bridge_version_drifted",
+    "expected_bridge_version",
+    "register_changes_routes",
+]

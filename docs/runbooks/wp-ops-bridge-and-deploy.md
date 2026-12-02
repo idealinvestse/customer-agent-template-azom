@@ -23,15 +23,21 @@ Du kan bygga `azom-ops-bridge.zip` lokalt med `python bin/build-wp-bridge-plugin
 
 ## 2. Installera `azom-ops-bridge` på WordPress-sidan
 
-1. Ladda upp och aktivera `azom-ops-bridge.zip` i *wp-admin → Tillägg → Lägg till nytt*.
+1. Ladda upp och aktivera `azom-ops-bridge.zip` (`2.0.0`, `schema_version: 2`, med inbäddad `manifest.json`) i *wp-admin → Tillägg → Lägg till nytt*.
 2. Generera en 64-teckens hemlighet på Azom-värden (`python -c "import secrets; print(secrets.token_hex(32))"`).
-3. Lägg in hemligheten ovanför `"That's all, stop editing!"` i sidans `wp-config.php`:
+3. Lägg in hemligheten (och valfritt IP-allowlist) ovanför `"That's all, stop editing!"` i sidans `wp-config.php`:
 
 ```php
-define('AZOM_OPS_BRIDGE_SECRET', '<64-teckens-hemlighet>');
+define('AZOM_BRIDGE_SECRET', '<64-teckens-hemlighet>');
+// Valfritt vid noll-avbrotts nyckelrotation:
+// define('AZOM_BRIDGE_SECRET_PREVIOUS', '<tidigare-64-teckens-hemlighet>');
+define('AZOM_BRIDGE_ALLOWED_IPS', '<azom-agent-ipv4>/32');
 ```
 
-4. Verifiera att pluginet inte loggar några hemligheter i `debug.log` (hemligheten hämtas enbart från konstanten eller `AZOM_OPS_BRIDGE_SECRET` i PHP-miljön).
+4. Verifiera under *wp-admin → Verktyg → Azom Ops Bridge* att `AZOM_BRIDGE_SECRET` är konfigurerad, att `vault_in_uploads` inte varnar (valvet lagras som standard i `wp-content/azom-ops-vault/` utanför `uploads/`) och att pluginet inte loggar hemligheter i `debug.log`.
+5. **Nyckelrotation utan avbrott (`AZOM_BRIDGE_SECRET_PREVIOUS`):** Flytta gammal hemlighet till `AZOM_BRIDGE_SECRET_PREVIOUS`, sätt ny i `AZOM_BRIDGE_SECRET`, uppdatera `WP_BRIDGE_SECRET_<SITE>` i Azoms `.env`, kontrollera att svarsheadern `X-Azom-Key-Slot` visar `primary` (även synligt i granskningsloggen i wp-admin), och ta därefter bort `AZOM_BRIDGE_SECRET_PREVIOUS`.
+
+> **Protokollnotis:** HMAC-SHA256 signerar exakt den kanoniska ordningen `TIMESTAMP\nNONCE\nMETHOD\nPATH?QUERY\nBODY_SHA256`.
 
 ## 3. Aktivera Bridge i Azoms processmiljö (`.env`)
 
@@ -49,7 +55,9 @@ python -m ecom_ops --actor oscar wp bridge-health --id azom-no
 # förväntat resultat: "ok": true med wordpress_version, woocommerce_version, php_version, multilingual
 ```
 
-> **Obs:** Pluginet skapar automatiskt databas-tabellen `<prefix>azom_ops_nonces` för HMAC replay-skydd och använder WordPress-optionen `azom_ops_maintenance_until` för tidsbegränsat underhållsläge. Vid avinstallation via wp-admin rensar `uninstall.php` både tabellen och optionen. `AZOM_WP_DEPLOY_KILL=1` stoppar nu även `bridge-cache-flush` och `bridge-maintenance` utöver deploy och rollback.
+> **Obs:** Pluginet (`2.0.0`, `schema_version: 2`) skapar databas-tabellen `<prefix>azom_ops_nonces` för HMAC replay-skydd, en rensad granskningslogg i `azom_ops_bridge_audit_log` (max 100 rader utan PII/hemligheter), IP-baserad rate limit (429 vid misslyckade HMAC-försök), lagrar snapshots/plugin-backuper i `wp-content/azom-ops-vault/` utanför `uploads/` (`POST /maintenance/gc` för städning), och använder optionen `azom_ops_maintenance_until` (blockerar även WooCommerce Store API / REST / `wc-ajax=checkout` med 503 under aktivt underhållsläge). Vid avinstallation via wp-admin rensar `uninstall.php` tabellen och alla plugin-optioner (`azom_ops_*`). `AZOM_WP_DEPLOY_KILL=1` stoppar nu även `bridge-cache-flush` och `bridge-maintenance` utöver deploy och rollback.
+>
+> **Nya v2.0.0-ytor:** `GET /capabilities`, `POST /health/canary`, filutforskning och FSE (`GET /files/tree`, `POST /files/search`, `GET /theme/architecture`, `GET/POST /theme/custom-styles`), tillåtelselistade inställningar (`GET /options`, `POST /options/apply`), noll-PII diagnostik (`/woo/config`, `/woo/diagnostics`, `/diagnostics/performance`, `/diagnostics/log-summary`, `/cron/status`, `/security/audit`, `/shop-intel/bundle`), batch-SEO & omdirigeringar (`/seo/meta/batch`, `/seo/media/batch`, `/seo/redirects`, `/seo/diagnostics`) samt asynkrona jobb (`/jobs`, `/jobs/<job_id>`).
 
 ## 4. Valfritt: Härdat `*-wp-deployer` SFTP-konto (WSOD-skydd)
 

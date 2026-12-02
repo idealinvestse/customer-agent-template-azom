@@ -170,6 +170,137 @@ def _finalize_vault_snapshots(
     return vault_category
 
 
+_SEO_BATCH_CHUNK_SIZE = 50
+
+
+def _is_legacy_batch_unsupported(exc: Exception) -> bool:
+    """Return True when a Bridge batch endpoint is missing on a legacy v1.2 plugin."""
+    if isinstance(exc, (NotImplementedError, AttributeError)):
+        return True
+    err_code = str(getattr(exc, "error_code", "") or "").lower()
+    msg = str(exc).lower()
+    return err_code == "rest_no_route" or "rest_no_route" in msg or "404" in msg
+
+
+def _plan_target_writes(
+    *,
+    fix_type: str,
+    target_type: str,
+    target_id: str,
+    proposed: dict[str, Any],
+    has_bridge_meta: bool,
+    has_bridge_media: bool,
+    has_woo_update: bool,
+    has_wp_media_update: bool,
+    has_wp_entity_update: bool,
+    bridge_media_fields: frozenset[str],
+    bridge_meta_fields: frozenset[str],
+    woo_content_fields: frozenset[str],
+    wp_content_fields: frozenset[str],
+    schema_fields: frozenset[str],
+) -> tuple[dict[str, Any] | None, tuple[str, str] | None]:
+    """Compute per-transport field splits and validate transport coverage before mutating."""
+    if not proposed:
+        return None, ("UnsupportedFields", "SEO-fixplanen innehåller inga fält att ändra.")
+
+    is_media = fix_type == "media_alt" or target_type == "media"
+    media_fields: dict[str, Any] = {}
+    bridge_fields: dict[str, Any] = {}
+    bridge_covers_schema_json = False
+    woo_fields: dict[str, Any] = {}
+    wp_fields: dict[str, Any] = {}
+
+    if is_media:
+        if not target_id.isdigit() or int(target_id) <= 0:
+            return None, ("UnsupportedFields", f"Ogiltigt numeriskt media-ID: {target_id!r}.")
+        media_fields = {k: v for k, v in proposed.items() if k in bridge_media_fields}
+        extra_media = sorted(set(proposed) - set(media_fields))
+        if extra_media or not media_fields:
+            return None, (
+                "UnsupportedFields",
+                f"Ej stödda mediafält i fixplan: {extra_media or list(proposed)}.",
+            )
+        if not has_bridge_media and not has_wp_media_update:
+            return None, (
+                "NoTransportAvailable",
+                "Varken Azom Ops Bridge eller WP REST är tillgänglig för media_alt-skrivning.",
+            )
+    else:
+        if target_type not in {"product", "page", "post"} or not target_id.isdigit() or int(target_id) <= 0:
+            return None, (
+                "UnsupportedFields",
+                f"Automatisk skrivning stöds inte för target_type='{target_type}' (target_id='{target_id}').",
+            )
+        if has_bridge_meta:
+            bridge_fields = {k: v for k, v in proposed.items() if k in bridge_meta_fields}
+            if (
+                "schema_type" not in bridge_fields
+                and fix_type == "schema_jsonld"
+                and isinstance(proposed.get("schema_json"), dict)
+                and str(proposed["schema_json"].get("@type") or "").strip()
+            ):
+                bridge_fields["schema_type"] = str(proposed["schema_json"]["@type"]).strip()
+                bridge_covers_schema_json = True
+
+        remaining = {
+            k: v
+            for k, v in proposed.items()
+            if k not in bridge_fields and not (k == "schema_json" and bridge_covers_schema_json)
+        }
+        if remaining:
+            if target_type == "product":
+                woo_fields = {k: v for k, v in remaining.items() if k in woo_content_fields}
+                unmapped = sorted(set(remaining) - set(woo_fields))
+                if unmapped:
+                    err_cls = (
+                        "NoTransportAvailable"
+                        if (not has_bridge_meta and set(unmapped) <= (bridge_meta_fields | schema_fields))
+                        else "UnsupportedFields"
+                    )
+                    return None, (
+                        err_cls,
+                        f"Fält saknar skrivtransport för product: {', '.join(unmapped)}.",
+                    )
+                if not has_woo_update:
+                    return None, (
+                        "NoTransportAvailable",
+                        "WooCommerce REST-klient är inte tillgänglig för produktskrivning.",
+                    )
+            else:
+                wp_fields = {k: v for k, v in remaining.items() if k in wp_content_fields}
+                unmapped = sorted(set(remaining) - set(wp_fields))
+                if unmapped:
+                    err_cls = (
+                        "NoTransportAvailable"
+                        if (not has_bridge_meta and set(unmapped) <= (bridge_meta_fields | schema_fields))
+                        else "UnsupportedFields"
+                    )
+                    return None, (
+                        err_cls,
+                        f"Fält saknar skrivtransport för {target_type}: {', '.join(unmapped)}.",
+                    )
+                if not has_wp_entity_update:
+                    return None, (
+                        "NoTransportAvailable",
+                        f"WordPress REST-klient är inte tillgänglig för {target_type}-skrivning.",
+                    )
+
+        if not bridge_fields and not woo_fields and not wp_fields:
+            return None, (
+                "NoTransportAvailable",
+                "Ingen skrivtransport kunde applicera de föreslagna fälten.",
+            )
+
+    return {
+        "is_media": is_media,
+        "media_fields": media_fields,
+        "bridge_fields": bridge_fields,
+        "bridge_covers_schema_json": bridge_covers_schema_json,
+        "woo_fields": woo_fields,
+        "wp_fields": wp_fields,
+    }, None
+
+
 class SeoProposalsMixin:
     """Fix-plan (``seom-*``) and batch fix-plan (``seob-*``) methods."""
 
@@ -645,8 +776,13 @@ class SeoProposalsMixin:
         access_denied_cls = _svc_attr("AccessDenied", AccessDenied)
         hold_site_fn = _svc_attr("hold_site", hold_site)
 
-        def _err(error_class: str, message: str) -> dict[str, Any]:
-            return {
+        def _err(
+            error_class: str,
+            message: str,
+            *,
+            compensating_rollback: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            out: dict[str, Any] = {
                 "ok": False,
                 "plan_id": str(plan_id or ""),
                 "change_id": "",
@@ -655,6 +791,9 @@ class SeoProposalsMixin:
                 "error_class": error_class,
                 "message": message,
             }
+            if compensating_rollback is not None:
+                out["compensating_rollback"] = compensating_rollback
+            return out
 
         try:
             actor_obj = _svc_attr("require_seo_apply", require_seo_apply)(actor)
@@ -750,106 +889,52 @@ class SeoProposalsMixin:
             bridge = self._get_bridge(site)
             plan_market = str(plan.get("market") or "no")
 
-            # Pre-flight transport & field coverage check (never half-apply or fake executed=True)
-            is_media = fix_type == "media_alt" or target_type == "media"
-            media_fields: dict[str, Any] = {}
-            bridge_fields: dict[str, Any] = {}
-            bridge_covers_schema_json = False
-            woo_fields: dict[str, Any] = {}
-            wp_fields: dict[str, Any] = {}
+            has_bridge_media = bridge is not None and hasattr(bridge, "seo_update_media")
+            has_bridge_meta = bridge is not None and hasattr(bridge, "seo_update_meta")
+            is_media_target = fix_type == "media_alt" or target_type == "media"
             wp_client: Any = None
             woo_client: Any = None
+            has_wp_media_update = False
+            has_wp_entity_update = False
+            has_woo_update = False
 
-            if is_media:
-                if not target_id.isdigit() or int(target_id) <= 0:
-                    return _err("UnsupportedFields", f"Ogiltigt numeriskt media-ID: {target_id!r}.")
-                media_fields = {k: v for k, v in proposed.items() if k in bridge_media_fields}
-                extra_media = sorted(set(proposed) - set(media_fields))
-                if extra_media or not media_fields:
-                    return _err(
-                        "UnsupportedFields",
-                        f"Ej stödda mediafält i fixplan: {extra_media or list(proposed)}.",
-                    )
-                if not (bridge is not None and hasattr(bridge, "seo_update_media")):
-                    wp_client = self._get_wp_client(site, market=plan_market)
-                    if not (wp_client is not None and hasattr(wp_client, "update_media")):
-                        return _err(
-                            "NoTransportAvailable",
-                            "Varken Azom Ops Bridge eller WP REST är tillgänglig för media_alt-skrivning.",
-                        )
-            else:
-                if target_type not in {"product", "page", "post"} or not target_id.isdigit() or int(target_id) <= 0:
-                    return _err(
-                        "UnsupportedFields",
-                        f"Automatisk skrivning stöds inte för target_type='{target_type}' (target_id='{target_id}').",
-                    )
-                has_bridge = bridge is not None and hasattr(bridge, "seo_update_meta")
-                if has_bridge:
-                    bridge_fields = {k: v for k, v in proposed.items() if k in bridge_meta_fields}
-                    if (
-                        "schema_type" not in bridge_fields
-                        and fix_type == "schema_jsonld"
-                        and isinstance(proposed.get("schema_json"), dict)
-                        and str(proposed["schema_json"].get("@type") or "").strip()
-                    ):
-                        bridge_fields["schema_type"] = str(proposed["schema_json"]["@type"]).strip()
-                        bridge_covers_schema_json = True
+            if is_media_target and not has_bridge_media:
+                wp_client = self._get_wp_client(site, market=plan_market)
+                has_wp_media_update = wp_client is not None and hasattr(wp_client, "update_media")
+            elif not is_media_target and target_type == "product":
+                woo_client = self._get_woo_client(site, market=plan_market)
+                has_woo_update = woo_client is not None and hasattr(woo_client, "update_product")
+            elif not is_media_target and target_type in {"page", "post"}:
+                wp_client = self._get_wp_client(site, market=plan_market)
+                needed_fn = "update_page" if target_type == "page" else "update_post"
+                has_wp_entity_update = wp_client is not None and hasattr(wp_client, needed_fn)
 
-                remaining = {
-                    k: v
-                    for k, v in proposed.items()
-                    if k not in bridge_fields and not (k == "schema_json" and bridge_covers_schema_json)
-                }
-                if remaining:
-                    if target_type == "product":
-                        woo_fields = {
-                            k: v for k, v in remaining.items() if k in woo_content_fields
-                        }
-                        unmapped = sorted(set(remaining) - set(woo_fields))
-                        if unmapped:
-                            err_cls = (
-                                "NoTransportAvailable"
-                                if (not has_bridge and set(unmapped) <= (bridge_meta_fields | schema_fields))
-                                else "UnsupportedFields"
-                            )
-                            return _err(
-                                err_cls,
-                                f"Fält saknar skrivtransport för product: {', '.join(unmapped)}.",
-                            )
-                        woo_client = self._get_woo_client(site, market=plan_market)
-                        if woo_client is None or not hasattr(woo_client, "update_product"):
-                            return _err(
-                                "NoTransportAvailable",
-                                "WooCommerce REST-klient är inte tillgänglig för produktskrivning.",
-                            )
-                    else:
-                        wp_fields = {
-                            k: v for k, v in remaining.items() if k in wp_content_fields
-                        }
-                        unmapped = sorted(set(remaining) - set(wp_fields))
-                        if unmapped:
-                            err_cls = (
-                                "NoTransportAvailable"
-                                if (not has_bridge and set(unmapped) <= (bridge_meta_fields | schema_fields))
-                                else "UnsupportedFields"
-                            )
-                            return _err(
-                                err_cls,
-                                f"Fält saknar skrivtransport för {target_type}: {', '.join(unmapped)}.",
-                            )
-                        wp_client = self._get_wp_client(site, market=plan_market)
-                        needed_fn = "update_page" if target_type == "page" else "update_post"
-                        if wp_client is None or not hasattr(wp_client, needed_fn):
-                            return _err(
-                                "NoTransportAvailable",
-                                f"WordPress REST-klient är inte tillgänglig för {target_type}-skrivning.",
-                            )
+            write_plan, plan_err = _plan_target_writes(
+                fix_type=fix_type,
+                target_type=target_type,
+                target_id=target_id,
+                proposed=proposed,
+                has_bridge_meta=has_bridge_meta,
+                has_bridge_media=has_bridge_media,
+                has_woo_update=has_woo_update,
+                has_wp_media_update=has_wp_media_update,
+                has_wp_entity_update=has_wp_entity_update,
+                bridge_media_fields=bridge_media_fields,
+                bridge_meta_fields=bridge_meta_fields,
+                woo_content_fields=woo_content_fields,
+                wp_content_fields=wp_content_fields,
+                schema_fields=schema_fields,
+            )
+            if plan_err is not None or write_plan is None:
+                err_cls, err_msg = plan_err or ("NoTransportAvailable", "Ingen skrivtransport.")
+                return _err(err_cls, err_msg)
 
-                if not bridge_fields and not woo_fields and not wp_fields:
-                    return _err(
-                        "NoTransportAvailable",
-                        "Ingen skrivtransport kunde applicera de föreslagna fälten.",
-                    )
+            is_media = bool(write_plan["is_media"])
+            media_fields = dict(write_plan["media_fields"])
+            bridge_fields = dict(write_plan["bridge_fields"])
+            bridge_covers_schema_json = bool(write_plan["bridge_covers_schema_json"])
+            woo_fields = dict(write_plan["woo_fields"])
+            wp_fields = dict(write_plan["wp_fields"])
 
             # Atomically claim the plan ("pending" -> "applying") before remote writes
             claiming_plan = {**plan, "status": "applying"}
@@ -861,11 +946,15 @@ class SeoProposalsMixin:
             applied_fields: set[str] = set()
             transports_used: list[str] = []
             after_data: dict[str, Any] = {**before, **proposed}
+            bridge_mutated = False
+            bridge_before: dict[str, Any] = dict(before)
+            bridge_after: dict[str, Any] = {}
+            bridge_after_sha = ""
 
             try:
                 if is_media:
                     media_int = int(target_id)
-                    if bridge is not None and hasattr(bridge, "seo_update_media"):
+                    if has_bridge_media:
                         res = bridge.seo_update_media(
                             change_id=plan_id,
                             media_id=media_int,
@@ -903,40 +992,29 @@ class SeoProposalsMixin:
                         if not isinstance(res, dict) or not res.get("ok", True):
                             raise RuntimeError(str((res or {}).get("error") or "Bridge meta update failed"))
                         if res.get("after"):
-                            after_data = {**after_data, **dict(res["after"])}
+                            bridge_after = dict(res["after"])
+                            after_data = {**after_data, **bridge_after}
                         if res.get("before"):
-                            before = {**before, **dict(res["before"])}
+                            bridge_before = dict(res["before"])
+                            before = {**before, **bridge_before}
+                        bridge_after_sha = str(res.get("after_sha256") or "")
+                        bridge_mutated = True
                         applied_fields.update(bridge_fields.keys())
                         if bridge_covers_schema_json:
                             applied_fields.add("schema_json")
                         transports_used.append("bridge")
 
-                    if woo_fields:
-                        woo_client.update_product(obj_int, woo_fields)
-                        after_data.update(woo_fields)
-                        applied_fields.update(woo_fields.keys())
-                        transports_used.append("woo_rest")
-
-                    if wp_fields:
-                        if target_type == "page":
-                            wp_client.update_page(
-                                obj_int,
-                                title=wp_fields.get("title"),
-                                content=wp_fields.get("content"),
-                                excerpt=wp_fields.get("excerpt"),
-                                slug=wp_fields.get("slug"),
-                            )
-                        else:
-                            wp_client.update_post(
-                                obj_int,
-                                title=wp_fields.get("title"),
-                                content=wp_fields.get("content"),
-                                excerpt=wp_fields.get("excerpt"),
-                                slug=wp_fields.get("slug"),
-                            )
-                        after_data.update(wp_fields)
-                        applied_fields.update(wp_fields.keys())
-                        transports_used.append("wp_rest")
+                    self._apply_rest_entity_writes(
+                        target_type=target_type,
+                        obj_int=obj_int,
+                        woo_client=woo_client,
+                        wp_client=wp_client,
+                        woo_fields=woo_fields,
+                        wp_fields=wp_fields,
+                        after_data=after_data,
+                        applied_fields=applied_fields,
+                        transports_used=transports_used,
+                    )
 
                 missing_applied = sorted(set(proposed) - applied_fields)
                 if not applied_fields or missing_applied:
@@ -944,18 +1022,45 @@ class SeoProposalsMixin:
                         f"UnsupportedFields: inte alla föreslagna fält skrevs ({', '.join(missing_applied)})"
                     )
             except Exception as exc:
+                comp_info: dict[str, Any] | None = None
+                if bridge_mutated:
+                    comp_info = self._compensate_bridge_meta(
+                        site=site,
+                        bridge=bridge,
+                        actor_name=actor_obj.name,
+                        ref_id=plan_id,
+                        fix_type=fix_type,
+                        target_type=target_type,
+                        target_id=target_id,
+                        market=plan_market,
+                        live_calls=live_calls,
+                        bridge_fields=bridge_fields,
+                        bridge_meta_fields=bridge_meta_fields,
+                        bridge_before=bridge_before,
+                        bridge_after=bridge_after or after_data,
+                        bridge_after_sha=bridge_after_sha,
+                        failure_error=str(exc)[:200],
+                        extra_meta={"plan_id": plan_id, "plan_sha256": str(plan.get("plan_sha256") or "")},
+                    )
                 self.store.compare_and_swap_fix_plan(
                     plan_id, expected_status="applying", new_plan=plan
                 )
+                log_details: dict[str, Any] = {"error": str(exc)[:200]}
+                if comp_info is not None:
+                    log_details["compensating_rollback"] = comp_info
                 log_fn(
                     actor=actor_obj.name,
                     action="seo_fix_apply_failed",
                     target=site.id,
                     target_id=plan_id,
                     success=False,
-                    details={"error": str(exc)[:200]},
+                    details=log_details,
                 )
-                return _err(type(exc).__name__, f"Kunde inte applicera SEO-fix: {str(exc)[:200]}")
+                return _err(
+                    type(exc).__name__,
+                    f"Kunde inte applicera SEO-fix: {str(exc)[:200]}",
+                    compensating_rollback=comp_info,
+                )
 
             transport_used = "+".join(transports_used) if transports_used else "bridge"
             ledger_meta: dict[str, Any] = {
@@ -1024,6 +1129,150 @@ class SeoProposalsMixin:
             }
 
     # --- Batch Fix-Plan Workflows (seob-*) -------------------------------- #
+
+    @staticmethod
+    def _apply_rest_entity_writes(
+        *,
+        target_type: str,
+        obj_int: int,
+        woo_client: Any,
+        wp_client: Any,
+        woo_fields: dict[str, Any],
+        wp_fields: dict[str, Any],
+        after_data: dict[str, Any],
+        applied_fields: set[str],
+        transports_used: list[str],
+    ) -> None:
+        """Apply WooCommerce/WordPress REST content writes for a single entity target."""
+        if woo_fields:
+            woo_client.update_product(obj_int, woo_fields)
+            after_data.update(woo_fields)
+            applied_fields.update(woo_fields.keys())
+            transports_used.append("woo_rest")
+
+        if wp_fields:
+            if target_type == "page":
+                wp_client.update_page(
+                    obj_int,
+                    title=wp_fields.get("title"),
+                    content=wp_fields.get("content"),
+                    excerpt=wp_fields.get("excerpt"),
+                    slug=wp_fields.get("slug"),
+                )
+            else:
+                wp_client.update_post(
+                    obj_int,
+                    title=wp_fields.get("title"),
+                    content=wp_fields.get("content"),
+                    excerpt=wp_fields.get("excerpt"),
+                    slug=wp_fields.get("slug"),
+                )
+            after_data.update(wp_fields)
+            applied_fields.update(wp_fields.keys())
+            transports_used.append("wp_rest")
+
+    def _compensate_bridge_meta(
+        self,
+        *,
+        site: Site,
+        bridge: Any,
+        actor_name: str,
+        ref_id: str,
+        fix_type: str,
+        target_type: str,
+        target_id: str,
+        market: str,
+        live_calls: bool,
+        bridge_fields: dict[str, Any],
+        bridge_meta_fields: frozenset[str],
+        bridge_before: dict[str, Any],
+        bridge_after: dict[str, Any],
+        bridge_after_sha: str,
+        failure_error: str,
+        batch_id: str | None = None,
+        extra_meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Restore Bridge meta values after a split-transport REST failure and record a Change Vault trace."""
+        restore_fields = {
+            k: str(bridge_before.get(k) or "")
+            for k in bridge_fields
+            if k in bridge_meta_fields
+        }
+        comp_ok = False
+        comp_err = ""
+        comp_after: dict[str, Any] = dict(bridge_after)
+
+        if restore_fields and bridge is not None and hasattr(bridge, "seo_update_meta"):
+            rb_cid = f"{ref_id}-rb".replace(":", "-")[:80]
+            try:
+                comp_res = bridge.seo_update_meta(
+                    change_id=rb_cid,
+                    object_type=target_type,
+                    object_id=int(target_id),
+                    fields=restore_fields,
+                    expected_before_sha256=bridge_after_sha,
+                )
+                comp_ok = isinstance(comp_res, dict) and bool(comp_res.get("ok", True))
+                if comp_ok and isinstance(comp_res, dict) and comp_res.get("after"):
+                    comp_after = dict(comp_res["after"])
+                elif comp_ok:
+                    comp_after = dict(bridge_before)
+                elif isinstance(comp_res, dict):
+                    comp_err = str(comp_res.get("error") or "Compensating bridge rollback failed")[:200]
+            except Exception as rb_exc:
+                comp_ok = False
+                comp_err = str(rb_exc)[:200]
+        else:
+            comp_err = "No restorable bridge meta fields or bridge unavailable"
+
+        rb_vault_id = ""
+        try:
+            ledger_meta: dict[str, Any] = {
+                **(extra_meta or {}),
+                "fix_type": fix_type,
+                "target_type": target_type,
+                "target_id": target_id,
+                "market": market,
+                "domain": market,
+                "live_calls": live_calls,
+                "restored_fields": sorted(restore_fields.keys()),
+                "compensating_rollback": True,
+                "compensating_ok": comp_ok,
+                "compensating_error": comp_err,
+                "failure_error": failure_error,
+            }
+            _finalize_vault_snapshots(
+                is_media=False,
+                target_type=target_type,
+                target_id=target_id,
+                before=dict(bridge_before),
+                after_data=comp_after,
+                ledger_meta=ledger_meta,
+            )
+            chg = self._record_change_with_optional_batch(
+                batch_id=batch_id,
+                site_id=site.id,
+                environment=site.environment,
+                category="seo_meta",
+                transport="bridge",
+                actor=actor_name,
+                summary=f"Kompenserande rollback efter split-transport-fel ({ref_id})",
+                target_ref=f"{target_type}:{target_id}",
+                before_data=bridge_before,
+                after_data=comp_after,
+                status="rolled_back" if comp_ok else "failed",
+                metadata=ledger_meta,
+            )
+            rb_vault_id = str(chg.get("change_id") or "")
+        except Exception:
+            pass
+
+        return {
+            "attempted": True,
+            "ok": comp_ok,
+            "change_id": rb_vault_id,
+            "error": comp_err,
+        }
 
     def _record_change_with_optional_batch(
         self,
@@ -1271,6 +1520,9 @@ class SeoProposalsMixin:
 
         bridge_media_fields = _svc_attr("_BRIDGE_MEDIA_FIELDS", _BRIDGE_MEDIA_FIELDS)
         bridge_meta_fields = _svc_attr("_BRIDGE_META_FIELDS", _BRIDGE_META_FIELDS)
+        woo_content_fields = _svc_attr("_WOO_PRODUCT_CONTENT_FIELDS", _WOO_PRODUCT_CONTENT_FIELDS)
+        wp_content_fields = _svc_attr("_WP_POST_CONTENT_FIELDS", _WP_POST_CONTENT_FIELDS)
+        schema_fields = _svc_attr("_SCHEMA_FIELDS", _SCHEMA_FIELDS)
 
         with hold_site_fn(site.id):
             batch = self.store.get_fix_batch(batch_id)
@@ -1325,11 +1577,24 @@ class SeoProposalsMixin:
             live_calls = gate_reason == "live"
             bridge = self._get_bridge(site)
             batch_market = str(batch.get("market") or "no")
-            applied_count = 0
-            failed_count = 0
-            change_ids: list[str] = []
-            updated_items: list[dict[str, Any]] = []
+            has_bridge_meta = bridge is not None and hasattr(bridge, "seo_update_meta")
+            has_bridge_media = bridge is not None and hasattr(bridge, "seo_update_media")
 
+            _wp_client_cache: list[Any] = []
+            _woo_client_cache: list[Any] = []
+
+            def _get_wp() -> Any:
+                if not _wp_client_cache:
+                    _wp_client_cache.append(self._get_wp_client(site, market=batch_market))
+                return _wp_client_cache[0]
+
+            def _get_woo() -> Any:
+                if not _woo_client_cache:
+                    _woo_client_cache.append(self._get_woo_client(site, market=batch_market))
+                return _woo_client_cache[0]
+
+            # Phase A: Validate transport splits and run per-item drift checks before mutating
+            tasks: list[dict[str, Any]] = []
             for raw_item in list(batch.get("items") or []):
                 item = dict(raw_item)
                 fix_type = str(item.get("fix_type") or "")
@@ -1338,10 +1603,73 @@ class SeoProposalsMixin:
                 proposed = dict(item.get("proposed") or {})
                 before = dict(item.get("before") or {})
                 expected_before_sha = str(item.get("before_sha256") or "")
-                is_media = fix_type == "media_alt" or target_type == "media"
+                is_media_guess = fix_type == "media_alt" or target_type == "media"
 
+                wp_client: Any = None
+                woo_client: Any = None
+                has_wp_media_update = False
+                has_wp_entity_update = False
+                has_woo_update = False
+
+                if is_media_guess and not has_bridge_media:
+                    wp_client = _get_wp()
+                    has_wp_media_update = wp_client is not None and hasattr(wp_client, "update_media")
+                elif not is_media_guess and target_type == "product":
+                    # Only probe Woo client when non-bridge fields are present (or bridge is absent)
+                    if not has_bridge_meta or any(k not in bridge_meta_fields for k in proposed):
+                        woo_client = _get_woo()
+                        has_woo_update = woo_client is not None and hasattr(woo_client, "update_product")
+                elif not is_media_guess and target_type in {"page", "post"}:
+                    if not has_bridge_meta or any(k not in bridge_meta_fields for k in proposed):
+                        wp_client = _get_wp()
+                        needed_fn = "update_page" if target_type == "page" else "update_post"
+                        has_wp_entity_update = wp_client is not None and hasattr(wp_client, needed_fn)
+
+                task: dict[str, Any] = {
+                    "item": item,
+                    "fix_type": fix_type,
+                    "target_type": target_type,
+                    "target_id": target_id,
+                    "proposed": proposed,
+                    "before": before,
+                    "after_data": {**before, **proposed},
+                    "expected_before_sha": expected_before_sha,
+                    "write_plan": None,
+                    "wp_client": wp_client,
+                    "woo_client": woo_client,
+                    "applied_fields": set(),
+                    "transports_used": [],
+                    "bridge_done": False,
+                    "bridge_before": dict(before),
+                    "bridge_after": {},
+                    "bridge_after_sha": "",
+                    "error": "",
+                }
+
+                write_plan, plan_err = _plan_target_writes(
+                    fix_type=fix_type,
+                    target_type=target_type,
+                    target_id=target_id,
+                    proposed=proposed,
+                    has_bridge_meta=has_bridge_meta,
+                    has_bridge_media=has_bridge_media,
+                    has_woo_update=has_woo_update,
+                    has_wp_media_update=has_wp_media_update,
+                    has_wp_entity_update=has_wp_entity_update,
+                    bridge_media_fields=bridge_media_fields,
+                    bridge_meta_fields=bridge_meta_fields,
+                    woo_content_fields=woo_content_fields,
+                    wp_content_fields=wp_content_fields,
+                    schema_fields=schema_fields,
+                )
+                if plan_err is not None or write_plan is None:
+                    err_cls, err_msg = plan_err or ("NoTransportAvailable", "Ingen skrivtransport.")
+                    task["error"] = f"{err_cls}: {err_msg}"[:200]
+                    tasks.append(task)
+                    continue
+
+                task["write_plan"] = write_plan
                 try:
-                    # Per-item drift detection before mutation
                     _cur_before, cur_sha = self._fetch_current_target_state(
                         site,
                         fix_type=fix_type,
@@ -1352,61 +1680,214 @@ class SeoProposalsMixin:
                     )
                     if expected_before_sha and not hmac.compare_digest(cur_sha, expected_before_sha):
                         raise RuntimeError("DriftDetected: målobjektet ändrades sedan batchen skapades")
+                except Exception as exc:
+                    task["error"] = str(exc)[:200]
+                tasks.append(task)
 
-                    after_data = {**before, **proposed}
-                    transport_used = "bridge"
-
-                    if is_media:
-                        media_int = int(target_id)
-                        media_fields = {k: v for k, v in proposed.items() if k in bridge_media_fields}
-                        if not media_fields:
-                            raise RuntimeError("UnsupportedFields: inga giltiga mediafält")
-                        if bridge is not None and hasattr(bridge, "seo_update_media"):
+            # Phase B: Chunked Bridge batch writes (<= 50 items) with legacy per-item fallback
+            media_bridge_tasks = [
+                t
+                for t in tasks
+                if not t["error"]
+                and t["write_plan"] is not None
+                and t["write_plan"]["is_media"]
+                and has_bridge_media
+            ]
+            use_batch_media = bridge is not None and hasattr(bridge, "seo_batch_update_media")
+            for chunk_idx, start in enumerate(range(0, len(media_bridge_tasks), _SEO_BATCH_CHUNK_SIZE), start=1):
+                chunk = media_bridge_tasks[start : start + _SEO_BATCH_CHUNK_SIZE]
+                chunk_done = False
+                if use_batch_media:
+                    payload_items = [
+                        {
+                            "media_id": int(t["target_id"]),
+                            "fields": dict(t["write_plan"]["media_fields"]),
+                            **(
+                                {"expected_before_sha256": t["expected_before_sha"]}
+                                if t["expected_before_sha"]
+                                else {}
+                            ),
+                        }
+                        for t in chunk
+                    ]
+                    try:
+                        bres = bridge.seo_batch_update_media(
+                            change_id=f"{batch_id}-med{chunk_idx}",
+                            items=payload_items,
+                        )
+                        results = bres.get("results") if isinstance(bres, dict) else None
+                        if isinstance(results, list) and len(results) == len(chunk):
+                            for t, row in zip(chunk, results, strict=True):
+                                if isinstance(row, dict) and row.get("ok", True):
+                                    if row.get("after"):
+                                        t["after_data"] = {**t["after_data"], **dict(row["after"])}
+                                    if row.get("before"):
+                                        t["before"] = {**t["before"], **dict(row["before"])}
+                                    t["applied_fields"].update(t["write_plan"]["media_fields"].keys())
+                                    t["transports_used"].append("bridge")
+                                    t["bridge_done"] = True
+                                else:
+                                    t["error"] = str((row or {}).get("error") or "Bridge media update failed")[:200]
+                            chunk_done = True
+                    except Exception as exc:
+                        if _is_legacy_batch_unsupported(exc):
+                            use_batch_media = False
+                if not chunk_done:
+                    for t in chunk:
+                        try:
                             res = bridge.seo_update_media(
-                                change_id=f"{batch_id}:{target_id}",
-                                media_id=media_int,
-                                fields=media_fields,
-                                expected_before_sha256=expected_before_sha,
+                                change_id=f"{batch_id}:{t['target_id']}",
+                                media_id=int(t["target_id"]),
+                                fields=dict(t["write_plan"]["media_fields"]),
+                                expected_before_sha256=t["expected_before_sha"],
                             )
                             if not isinstance(res, dict) or not res.get("ok", True):
                                 raise RuntimeError(str((res or {}).get("error") or "Bridge media update failed"))
                             if res.get("after"):
-                                after_data = {**after_data, **dict(res["after"])}
+                                t["after_data"] = {**t["after_data"], **dict(res["after"])}
                             if res.get("before"):
-                                before = {**before, **dict(res["before"])}
-                        else:
-                            wp_client = self._get_wp_client(site, market=batch_market)
-                            if wp_client is None or not hasattr(wp_client, "update_media"):
-                                raise RuntimeError("NoTransportAvailable: saknar media-skrivtransport")
-                            wp_client.update_media(
-                                media_int,
-                                alt_text=media_fields.get("alt_text"),
-                                title=media_fields.get("title"),
-                                caption=media_fields.get("caption"),
-                                description=media_fields.get("description"),
-                            )
-                            transport_used = "wp_rest"
-                    else:
-                        obj_int = int(target_id)
-                        bridge_fields = {k: v for k, v in proposed.items() if k in bridge_meta_fields}
-                        if not bridge_fields:
-                            raise RuntimeError("UnsupportedFields: inga giltiga metafält")
-                        if bridge is None or not hasattr(bridge, "seo_update_meta"):
-                            raise RuntimeError("NoTransportAvailable: saknar Azom Ops Bridge för seo_meta")
-                        res = bridge.seo_update_meta(
-                            change_id=f"{batch_id}:{target_id}",
-                            object_type=target_type,
-                            object_id=obj_int,
-                            fields=bridge_fields,
-                            expected_before_sha256=expected_before_sha,
-                        )
-                        if not isinstance(res, dict) or not res.get("ok", True):
-                            raise RuntimeError(str((res or {}).get("error") or "Bridge meta update failed"))
-                        if res.get("after"):
-                            after_data = {**after_data, **dict(res["after"])}
-                        if res.get("before"):
-                            before = {**before, **dict(res["before"])}
+                                t["before"] = {**t["before"], **dict(res["before"])}
+                            t["applied_fields"].update(t["write_plan"]["media_fields"].keys())
+                            t["transports_used"].append("bridge")
+                            t["bridge_done"] = True
+                        except Exception as exc:
+                            t["error"] = str(exc)[:200]
 
+            meta_bridge_tasks = [
+                t
+                for t in tasks
+                if not t["error"]
+                and t["write_plan"] is not None
+                and not t["write_plan"]["is_media"]
+                and bool(t["write_plan"]["bridge_fields"])
+                and has_bridge_meta
+            ]
+            use_batch_meta = bridge is not None and hasattr(bridge, "seo_batch_update_meta")
+            for chunk_idx, start in enumerate(range(0, len(meta_bridge_tasks), _SEO_BATCH_CHUNK_SIZE), start=1):
+                chunk = meta_bridge_tasks[start : start + _SEO_BATCH_CHUNK_SIZE]
+                chunk_done = False
+                if use_batch_meta:
+                    payload_items = [
+                        {
+                            "object_type": t["target_type"],
+                            "object_id": int(t["target_id"]),
+                            "fields": dict(t["write_plan"]["bridge_fields"]),
+                            **(
+                                {"expected_before_sha256": t["expected_before_sha"]}
+                                if t["expected_before_sha"]
+                                else {}
+                            ),
+                        }
+                        for t in chunk
+                    ]
+                    try:
+                        bres = bridge.seo_batch_update_meta(
+                            change_id=f"{batch_id}-meta{chunk_idx}",
+                            items=payload_items,
+                        )
+                        results = bres.get("results") if isinstance(bres, dict) else None
+                        if isinstance(results, list) and len(results) == len(chunk):
+                            for t, row in zip(chunk, results, strict=True):
+                                if isinstance(row, dict) and row.get("ok", True):
+                                    if row.get("after"):
+                                        t["bridge_after"] = dict(row["after"])
+                                        t["after_data"] = {**t["after_data"], **t["bridge_after"]}
+                                    if row.get("before"):
+                                        t["bridge_before"] = dict(row["before"])
+                                        t["before"] = {**t["before"], **t["bridge_before"]}
+                                    t["bridge_after_sha"] = str(row.get("after_sha256") or "")
+                                    t["bridge_done"] = True
+                                    t["applied_fields"].update(t["write_plan"]["bridge_fields"].keys())
+                                    if t["write_plan"]["bridge_covers_schema_json"]:
+                                        t["applied_fields"].add("schema_json")
+                                    t["transports_used"].append("bridge")
+                                else:
+                                    t["error"] = str((row or {}).get("error") or "Bridge meta update failed")[:200]
+                            chunk_done = True
+                    except Exception as exc:
+                        if _is_legacy_batch_unsupported(exc):
+                            use_batch_meta = False
+                if not chunk_done:
+                    for t in chunk:
+                        try:
+                            res = bridge.seo_update_meta(
+                                change_id=f"{batch_id}:{t['target_id']}",
+                                object_type=t["target_type"],
+                                object_id=int(t["target_id"]),
+                                fields=dict(t["write_plan"]["bridge_fields"]),
+                                expected_before_sha256=t["expected_before_sha"],
+                            )
+                            if not isinstance(res, dict) or not res.get("ok", True):
+                                raise RuntimeError(str((res or {}).get("error") or "Bridge meta update failed"))
+                            if res.get("after"):
+                                t["bridge_after"] = dict(res["after"])
+                                t["after_data"] = {**t["after_data"], **t["bridge_after"]}
+                            if res.get("before"):
+                                t["bridge_before"] = dict(res["before"])
+                                t["before"] = {**t["before"], **t["bridge_before"]}
+                            t["bridge_after_sha"] = str(res.get("after_sha256") or "")
+                            t["bridge_done"] = True
+                            t["applied_fields"].update(t["write_plan"]["bridge_fields"].keys())
+                            if t["write_plan"]["bridge_covers_schema_json"]:
+                                t["applied_fields"].add("schema_json")
+                            t["transports_used"].append("bridge")
+                        except Exception as exc:
+                            t["error"] = str(exc)[:200]
+
+            # Phase C: Execute remaining WP/Woo REST writes + record per-item Change Vault entries
+            applied_count = 0
+            failed_count = 0
+            change_ids: list[str] = []
+            updated_items: list[dict[str, Any]] = []
+
+            for t in tasks:
+                item = t["item"]
+                fix_type = t["fix_type"]
+                target_type = t["target_type"]
+                target_id = t["target_id"]
+                proposed = t["proposed"]
+
+                if t["error"] or t["write_plan"] is None:
+                    failed_count += 1
+                    item["status"] = "failed"
+                    item["error"] = t["error"] or "Okänt batchfel"
+                    updated_items.append(item)
+                    continue
+
+                wp_plan = t["write_plan"]
+                is_media = bool(wp_plan["is_media"])
+                try:
+                    if is_media and not t["bridge_done"]:
+                        media_fields = wp_plan["media_fields"]
+                        t["wp_client"].update_media(
+                            int(target_id),
+                            alt_text=media_fields.get("alt_text"),
+                            title=media_fields.get("title"),
+                            caption=media_fields.get("caption"),
+                            description=media_fields.get("description"),
+                        )
+                        t["applied_fields"].update(media_fields.keys())
+                        t["transports_used"].append("wp_rest")
+                    elif not is_media:
+                        self._apply_rest_entity_writes(
+                            target_type=target_type,
+                            obj_int=int(target_id),
+                            woo_client=t["woo_client"],
+                            wp_client=t["wp_client"],
+                            woo_fields=wp_plan["woo_fields"],
+                            wp_fields=wp_plan["wp_fields"],
+                            after_data=t["after_data"],
+                            applied_fields=t["applied_fields"],
+                            transports_used=t["transports_used"],
+                        )
+
+                    missing_applied = sorted(set(proposed) - t["applied_fields"])
+                    if not t["applied_fields"] or missing_applied:
+                        raise RuntimeError(
+                            f"UnsupportedFields: inte alla föreslagna fält skrevs ({', '.join(missing_applied)})"
+                        )
+
+                    transport_used = "+".join(t["transports_used"]) if t["transports_used"] else "bridge"
                     ledger_meta: dict[str, Any] = {
                         "batch_id": batch_id,
                         "audit_id": str(batch.get("audit_id") or ""),
@@ -1417,14 +1898,14 @@ class SeoProposalsMixin:
                         "market": batch_market,
                         "domain": batch_market,
                         "live_calls": live_calls,
-                        "applied_fields": sorted(proposed.keys()),
+                        "applied_fields": sorted(t["applied_fields"]),
                     }
                     vault_category = _finalize_vault_snapshots(
                         is_media=is_media,
                         target_type=target_type,
                         target_id=target_id,
-                        before=before,
-                        after_data=after_data,
+                        before=t["before"],
+                        after_data=t["after_data"],
                         ledger_meta=ledger_meta,
                     )
 
@@ -1437,8 +1918,8 @@ class SeoProposalsMixin:
                         actor=actor_obj.name,
                         summary=str(item.get("summary") or f"Batch {batch_id} {target_type}:{target_id}"),
                         target_ref=f"{target_type}:{target_id}",
-                        before_data=before,
-                        after_data=after_data,
+                        before_data=t["before"],
+                        after_data=t["after_data"],
                         metadata=ledger_meta,
                     )
                     cid = str(chg["change_id"])
@@ -1448,6 +1929,26 @@ class SeoProposalsMixin:
                     item["change_id"] = cid
                     item["error"] = ""
                 except Exception as exc:
+                    if t["bridge_done"] and not is_media:
+                        self._compensate_bridge_meta(
+                            site=site,
+                            bridge=bridge,
+                            actor_name=actor_obj.name,
+                            ref_id=f"{batch_id}:{target_id}",
+                            fix_type=fix_type,
+                            target_type=target_type,
+                            target_id=target_id,
+                            market=batch_market,
+                            live_calls=live_calls,
+                            bridge_fields=wp_plan["bridge_fields"],
+                            bridge_meta_fields=bridge_meta_fields,
+                            bridge_before=t["bridge_before"],
+                            bridge_after=t["bridge_after"] or t["after_data"],
+                            bridge_after_sha=t["bridge_after_sha"],
+                            failure_error=str(exc)[:200],
+                            batch_id=batch_id,
+                            extra_meta={"batch_id": batch_id, "plan_sha256": str(batch.get("plan_sha256") or "")},
+                        )
                     failed_count += 1
                     item["status"] = "failed"
                     item["error"] = str(exc)[:200]

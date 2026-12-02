@@ -12,6 +12,7 @@ from typing import Any
 from ecom_ops.rbac import Permission
 from ecom_ops.runtime_env import env_flag
 from ecom_ops.wp_ops.config import is_mock_mode
+from ecom_ops.wp_ops.credentials import redact_secret_text
 from ecom_ops.wp_ops.file_paths import (
     SEGMENT_RE,
     SLUG_RE,
@@ -720,31 +721,92 @@ class PluginExecMixin:
             live_calls = bool(getattr(client, "is_live", False))
 
             if rec_action == "rollback_snapshot":
+                res: dict[str, Any] = {}
+                failed_exc: Exception | None = None
                 try:
-                    res = client.rollback_plugin(
+                    raw_res = client.rollback_plugin(
                         change_id=str(plan.get("change_id") or plan_id),
                         plugin_file=str(plan["plugin_file"]),
                         backup_id=str(plan["backup_id"]),
                         probe_health=True,
                     )
+                    if isinstance(raw_res, dict):
+                        res = raw_res
                 except Exception as exc:
-                    return _fail(
-                        "RollbackFailed",
-                        f"Plugin-återställning misslyckades: {str(exc)[:160]}",
-                        site_id=site.id,
-                        plan_id=plan_id,
-                        executed=False,
-                        live_calls=live_calls,
+                    failed_exc = exc
+                    attached = getattr(exc, "bridge_response", None)
+                    if isinstance(attached, dict):
+                        res = dict(attached)
+
+                if failed_exc is not None or not res.get("ok"):
+                    raw_err = (
+                        res.get("error")
+                        or res.get("error_code")
+                        or (str(failed_exc) if failed_exc is not None else "")
+                        or "Bridge rapporterade misslyckad plugin-återställning."
                     )
-                if not res.get("ok"):
+                    scrubbed_err = redact_secret_text(str(raw_err), redact_whole_lines=True)[:200]
+                    http_status = int(res.get("http_status") or (500 if failed_exc is not None else 0))
+                    failed_row = self.ledger.record_change(
+                        site_id=site.id,
+                        environment=site.environment,
+                        category="plugin_rollback",
+                        transport="bridge",
+                        actor=actor,
+                        summary=f"Misslyckad plugin-rollback {slug} från {plan['backup_id']}",
+                        target_ref=f"plugin:{slug}",
+                        before_data={
+                            "slug": slug,
+                            "plugin_file": plan["plugin_file"],
+                            "backup_id": str(plan["backup_id"]),
+                        },
+                        after_data={
+                            "slug": slug,
+                            "plugin_file": plan["plugin_file"],
+                            "backup_id": str(plan["backup_id"]),
+                            "restored_version": str(res.get("restored_version") or ""),
+                            "http_status": http_status,
+                            "error": scrubbed_err,
+                        },
+                        status="rollback_probe_failed",
+                        parent_change_id=str(plan.get("change_id") or "") or None,
+                        metadata={
+                            "plan_id": plan_id,
+                            "slug": slug,
+                            "plugin_file": plan["plugin_file"],
+                            "backup_id": plan["backup_id"],
+                            "http_status": http_status,
+                            "error": scrubbed_err,
+                        },
+                    )
+                    self._audit(
+                        actor,
+                        action="wp_plugin_recovery_execute",
+                        target_id=f"{site.id}:{plan_id}",
+                        success=False,
+                        details={
+                            "error_class": "RollbackFailed",
+                            "recovery_action": rec_action,
+                            "slug": slug,
+                            "change_id": failed_row["change_id"],
+                            "http_status": http_status,
+                            "error": scrubbed_err,
+                            "live_calls": live_calls,
+                        },
+                    )
+                    fail_kwargs: dict[str, Any] = {
+                        "site_id": site.id,
+                        "plan_id": plan_id,
+                        "change_id": failed_row["change_id"],
+                        "executed": False,
+                        "live_calls": live_calls,
+                    }
+                    if res:
+                        fail_kwargs["result"] = res
                     return _fail(
                         "RollbackFailed",
-                        "Bridge rapporterade misslyckad plugin-återställning.",
-                        site_id=site.id,
-                        plan_id=plan_id,
-                        result=res,
-                        executed=False,
-                        live_calls=live_calls,
+                        f"Plugin-återställning misslyckades: {scrubbed_err}"[:200],
+                        **fail_kwargs,
                     )
                 ledger_row = self.ledger.record_change(
                     site_id=site.id,

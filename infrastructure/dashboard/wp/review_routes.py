@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable
 from typing import Any
 
@@ -468,21 +469,62 @@ def register_review_routes(app: Flask) -> None:
         base, work = _posted_hashes()
         transport_mode = (request.form.get("transport_mode") or "auto").strip().lower()
         from ecom_ops.wp_ops.deploy_orchestrator import DeployOrchestrator
+        from ecom_ops.wp_ops.registry import load_sites, site_by_id
 
         ops = review_ops()
         orch = DeployOrchestrator(
             data_dir=ops.data_dir,
             registry_path=ops.registry_path,
         )
+        site_obj = site_by_id(load_sites(ops.registry_path, data_dir=ops.data_dir), site_id)
+        raw_canary = (request.form.get("canary_paths") or "").strip()
+        if raw_canary:
+            canary_paths = [
+                p.strip()
+                for p in raw_canary.split(",")
+                if p.strip().startswith("/") and len(p.strip()) <= 120 and not any(c.isspace() for c in p.strip())
+            ][:6]
+        else:
+            canary_paths = (
+                ["/", "/shop/", "/cart/", "/checkout/"]
+                if getattr(site_obj, "woocommerce", False)
+                else ["/"]
+            )
 
-        def _post_deploy_health() -> bool:
+        def _post_deploy_health(bridge_result: dict[str, Any] | None = None) -> bool:
+            from ecom_ops.integrations.wp.bridge_client import (
+                bridge_client_for_site,
+                bridge_enabled,
+            )
             from ecom_ops.wp_ops.config import is_mock_mode
-            from ecom_ops.wp_ops.registry import load_sites, site_by_id
+
+            if isinstance(bridge_result, dict):
+                c_results = bridge_result.get("canary_results")
+                if isinstance(c_results, list) and c_results:
+                    return all(
+                        bool(cr.get("ok")) and not cr.get("fatal_detected")
+                        for cr in c_results
+                        if isinstance(cr, dict)
+                    )
+                if bridge_result.get("http_status") is not None:
+                    try:
+                        code = int(bridge_result["http_status"])
+                        return 200 <= code < 400 and not bool(bridge_result.get("fatal_detected"))
+                    except (TypeError, ValueError):
+                        return False
 
             if is_mock_mode():
                 return True
-            site_obj = site_by_id(load_sites(ops.registry_path), site_id)
-            url = str(getattr(site_obj, "canonical_url", "") or "").strip()
+            live_site = site_obj or site_by_id(load_sites(ops.registry_path), site_id)
+            if (
+                live_site is not None
+                and transport_mode in {"auto", "bridge"}
+                and bridge_enabled()
+                and bridge_client_for_site(live_site) is not None
+            ):
+                # Bridge apply_files already ran loopback canary_paths probes and returned http_status/canary_results.
+                return True
+            url = str(getattr(live_site, "canonical_url", "") or "").strip()
             if not url:
                 return False
             try:
@@ -498,14 +540,23 @@ def register_review_routes(app: Flask) -> None:
             except Exception:
                 return False
 
+        deploy_kwargs: dict[str, Any] = {
+            "actor": g.actor["name"],
+            "base_sha256": base,
+            "work_sha256": work,
+            "transport_mode": transport_mode,
+            "health_check_fn": _post_deploy_health,
+        }
+        sig = inspect.signature(orch.deploy_workspace)
+        if "canary_paths" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            deploy_kwargs["canary_paths"] = canary_paths
+
         result = orch.deploy_workspace(
             site_id,
             plan_id,
-            actor=g.actor["name"],
-            base_sha256=base,
-            work_sha256=work,
-            transport_mode=transport_mode,
-            health_check_fn=_post_deploy_health,
+            **deploy_kwargs,
         )
         blocked = review_http(result)
         if blocked is not None:

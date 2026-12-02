@@ -8,6 +8,7 @@ either ``azom-ops-bridge`` (``AZOM_WP_BRIDGE_ENABLED=1``) or ``SshDeployTranspor
 
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +49,48 @@ def live_deploy_enabled() -> bool:
     return env_flag("AZOM_WP_LIVE_DEPLOY_ENABLED") and not is_mock_mode()
 
 
+def _apply_files_with_compat(
+    client_obj: Any,
+    *,
+    change_id: str,
+    kind: str,
+    slug: str,
+    entries: list[dict[str, Any]],
+    files: dict[str, bytes],
+    expected_before_hashes: dict[str, str],
+    dry_run: bool,
+    canary_paths: list[str],
+) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {
+        "change_id": change_id,
+        "kind": kind,
+        "slug": slug,
+        "entries": entries,
+        "files": files,
+        "expected_before_hashes": expected_before_hashes,
+    }
+    try:
+        params = inspect.signature(client_obj.apply_files).parameters
+    except (TypeError, ValueError):
+        params = {}
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if has_varkw or "dry_run" in params:
+        kwargs["dry_run"] = dry_run
+    if has_varkw or "canary_paths" in params:
+        kwargs["canary_paths"] = list(canary_paths)
+    return client_obj.apply_files(**kwargs)
+
+
+def _supports_apply_dry_run(client_obj: Any) -> bool:
+    try:
+        params = inspect.signature(client_obj.apply_files).parameters
+    except (TypeError, ValueError):
+        return False
+    return "dry_run" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
 class DeployOrchestrator:
     """Orchestrates verified workspace deploys with ChangeLedger snapshots & auto-rollback."""
 
@@ -74,6 +117,9 @@ class DeployOrchestrator:
         bridge_client: WpBridgeClient | None = None,
         deploy_transport: SshDeployTransport | None = None,
         health_check_fn: Any = None,
+        dry_run: bool = False,
+        preflight_dry_run: bool = True,
+        canary_paths: list[str] | None = None,
     ) -> WpOpsResult:
         if env_flag("AZOM_WP_DEPLOY_KILL"):
             return fail_result(
@@ -170,6 +216,15 @@ class DeployOrchestrator:
 
             if mode == "bridge":
                 assert isinstance(client_obj, WpBridgeClient)
+                resolved_canary_paths = (
+                    list(canary_paths)
+                    if canary_paths is not None
+                    else (
+                        ["/", "/shop/", "/cart/", "/checkout/"]
+                        if bool(site.woocommerce)
+                        else ["/"]
+                    )
+                )
                 change_row: dict[str, Any] | None = None
                 try:
                     # Refresh live pre-write bytes via Bridge snapshot when present
@@ -220,6 +275,41 @@ class DeployOrchestrator:
                             expected_before_hashes[rel] = sha256_digest(b"")
                             if entry["op"] != "deleted":
                                 entry["op"] = "created"
+
+                    if dry_run or (preflight_dry_run and _supports_apply_dry_run(client_obj)):
+                        dry_res = _apply_files_with_compat(
+                            client_obj,
+                            change_id=f"dry-{plan_id}",
+                            kind=kind,
+                            slug=slug,
+                            entries=file_entries,
+                            files=after_files,
+                            expected_before_hashes=expected_before_hashes,
+                            dry_run=True,
+                            canary_paths=resolved_canary_paths,
+                        )
+                        if isinstance(dry_res, dict) and dry_res.get("ok") is False:
+                            return fail_result(
+                                "BridgeDryRunFailed",
+                                str(dry_res.get("error") or "Bridge dry-run misslyckades."),
+                                executed=False,
+                                dry_run=dry_run,
+                                live_calls=client_obj.is_live,
+                                bridge_result=dry_res,
+                            )
+                        if dry_run:
+                            return ok_result(
+                                f"Torrkörning via Azom Ops Bridge godkänd ({len(file_entries)} fil(er)).",
+                                plan_id=plan_id,
+                                site_id=site.id,
+                                transport="bridge",
+                                dry_run=True,
+                                executed=False,
+                                live_calls=client_obj.is_live,
+                                canary_paths=resolved_canary_paths,
+                                bridge_result=dry_res,
+                            )
+
                     change_row = self.ledger.record_change(
                         site_id=site.id,
                         environment=site.environment,
@@ -232,16 +322,64 @@ class DeployOrchestrator:
                         before_files=before_files,
                         after_files=after_files,
                         status="pending",
-                        metadata={"plan_id": plan_id, "kind": kind, "slug": slug},
+                        metadata={
+                            "plan_id": plan_id,
+                            "kind": kind,
+                            "slug": slug,
+                            "canary_paths": resolved_canary_paths,
+                        },
                     )
-                    res = client_obj.apply_files(
+                    res = _apply_files_with_compat(
+                        client_obj,
                         change_id=change_row["change_id"],
                         kind=kind,
                         slug=slug,
                         entries=file_entries,
                         files=after_files,
                         expected_before_hashes=expected_before_hashes,
+                        dry_run=False,
+                        canary_paths=resolved_canary_paths,
                     )
+                    http_status = int(res.get("http_status") or 200) if isinstance(res, dict) else 200
+                    canary_results = (
+                        [dict(cr) for cr in list(res.get("canary_results") or []) if isinstance(cr, dict)]
+                        if isinstance(res, dict)
+                        else []
+                    )
+                    if isinstance(res, dict) and res.get("ok") is False:
+                        auto_rev = bool(res.get("auto_reverted"))
+                        self.ledger.mark_status(
+                            site.id,
+                            change_row["change_id"],
+                            "rolled_back" if auto_rev else "failed",
+                        )
+                        log_action(
+                            actor=actor,
+                            action="wp_live_deploy",
+                            target="wp_sites",
+                            target_id=site.id,
+                            success=False,
+                            details={
+                                "plan_id": plan_id,
+                                "change_id": change_row["change_id"],
+                                "transport": "bridge",
+                                "http_status": http_status,
+                                "canary_paths": resolved_canary_paths,
+                                "canary_results": canary_results,
+                                "auto_reverted": auto_rev,
+                                "error": str(res.get("error") or "BridgeDeployFailed")[:160],
+                            },
+                        )
+                        return fail_result(
+                            "BridgeDeployFailed",
+                            str(res.get("error") or "Bridge-deploy misslyckades.")[:160],
+                            executed=False,
+                            live_calls=client_obj.is_live,
+                            http_status=http_status,
+                            canary_paths=resolved_canary_paths,
+                            canary_results=canary_results,
+                            bridge_result=res,
+                        )
                     if health_check_fn is not None and not health_check_fn():
                         rb_entries = [
                             {
@@ -325,6 +463,9 @@ class DeployOrchestrator:
                         "plan_id": plan_id,
                         "change_id": change_row["change_id"],
                         "transport": "bridge",
+                        "http_status": http_status,
+                        "canary_paths": resolved_canary_paths,
+                        "canary_results": canary_results,
                         "live_calls": client_obj.is_live,
                     },
                 )
@@ -336,6 +477,9 @@ class DeployOrchestrator:
                     transport="bridge",
                     executed=True,
                     live_calls=client_obj.is_live,
+                    http_status=http_status,
+                    canary_paths=resolved_canary_paths,
+                    canary_results=canary_results,
                     bridge_result=res,
                 )
 
@@ -354,6 +498,16 @@ class DeployOrchestrator:
                     sftp_changes.append(("create", abs_path, after_files[rel]))
                 else:
                     sftp_changes.append(("write", abs_path, after_files[rel]))
+            if dry_run:
+                return ok_result(
+                    f"Torrkörning via *-wp-deployer SFTP godkänd ({len(sftp_changes)} fil(er)).",
+                    plan_id=plan_id,
+                    site_id=site.id,
+                    transport="sftp_deploy",
+                    dry_run=True,
+                    executed=False,
+                    live_calls=False,
+                )
             sftp_live = not is_mock_mode()
             try:
                 bundle_res = client_obj.atomic_apply_bundle(

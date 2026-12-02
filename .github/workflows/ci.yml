@@ -33,6 +33,14 @@ jobs:
           # install-ubuntu26 is long; still lint
           shellcheck -x bin/install-ubuntu26.sh bin/install.sh
 
+      - name: PHP lint, bridge package & PHP tests
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq php-cli
+          find wordpress-plugin/azom-ops-bridge -type f -name '*.php' -print0 | xargs -0 -n1 php -l
+          python bin/build-wp-bridge-plugin.py --check
+          if [ -f tests/php/run_tests.php ]; then php tests/php/run_tests.php; fi
+
       - name: Pytest
         env:
           AZOM_USE_MOCK: "1"

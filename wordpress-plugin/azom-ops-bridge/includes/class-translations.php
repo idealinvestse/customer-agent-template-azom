@@ -22,6 +22,15 @@ final class Azom_Ops_Bridge_Translations {
     public static function handle_translations(WP_REST_Request $request): WP_REST_Response {
         $provider = self::detect_provider();
         $post_id = absint($request->get_param('post_id'));
+        if ($post_id > 0 && !get_post($post_id)) {
+            return Azom_Ops_Bridge_Auth::error_response(
+                'post_not_found',
+                'Requested post_id does not exist.',
+                404,
+                false,
+                ['post_id' => $post_id]
+            );
+        }
         $languages = self::languages($provider);
         $translations = [];
 

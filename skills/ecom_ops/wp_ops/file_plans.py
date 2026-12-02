@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from ecom_ops.rbac import Permission
+from ecom_ops.wp_ops.config import is_mock_mode
 from ecom_ops.wp_ops.credentials import bind_credential, redact_secret_text, scrub_secrets
 from ecom_ops.wp_ops.file_paths import (
     MAX_FILE_BYTES,
@@ -456,12 +457,13 @@ class FileEditor:
         from ecom_ops.wp_ops.change_ledger import safe_record_change
 
         rel_key = str(plan.get("relative_path") or resolved)
+        ledger_transport = self.ledger_transport(site, transport)
         safe_record_change(
             data_dir=self.store.path.parent,
             site_id=site.id,
             environment=site.environment,
             category="file_edit",
-            transport="local_mock",
+            transport=ledger_transport,
             actor=actor,
             summary=f"Filändring {plan_id}: {plan.get('kind')}/{plan.get('slug')}/{rel_key}",
             target_ref=f"{plan_id}:{plan.get('kind')}/{plan.get('slug')}/{rel_key}",
@@ -473,6 +475,7 @@ class FileEditor:
                 "kind": plan.get("kind"),
                 "slug": plan.get("slug"),
                 "relative_path": rel_key,
+                **self.ledger_transport_meta(site, transport),
             },
         )
         self.audit_file(
@@ -534,6 +537,24 @@ class FileEditor:
 
     def uses_ssh(self, site: Site) -> bool:
         return site.ssh_host != "" and transport_is_remote(self.factory(site))
+
+    def ledger_transport(self, site: Site, transport: FileTransport | None = None) -> str:
+        tr = transport if transport is not None else self.transport_for(site)
+        if transport_is_remote(tr) or (site.ssh_host != "" and transport_is_remote(tr)):
+            return "sftp_deploy" if getattr(tr, "is_deploy", False) else "sftp"
+        if is_mock_mode():
+            return "local_mock"
+        return "local_tree"
+
+    def ledger_transport_meta(self, site: Site, transport: FileTransport | None = None) -> dict[str, Any]:
+        tr = transport if transport is not None else self.transport_for(site)
+        remote = transport_is_remote(tr) or (site.ssh_host != "" and transport_is_remote(tr))
+        return {
+            "transport_mode": self.ledger_transport(site, tr),
+            "ssh": bool(site.ssh_host != "" and remote),
+            "environment": site.environment,
+            "mock_mode": is_mock_mode(),
+        }
 
     def read_text(self, site: Site, path: str) -> str:
         data = self.transport_for(site).read_bytes(path)
@@ -1097,7 +1118,7 @@ class FileChangeOps:
                 site_id=site.id,
                 environment=site.environment,
                 category="file_edit",
-                transport="local_mock",
+                transport=editor.ledger_transport(site, transport),
                 actor=actor,
                 summary=str(plan.get("summary") or f"Staging {plan_id}: {rel_key}"),
                 target_ref=f"{plan_id}:{plan.get('kind')}/{plan.get('slug')}/{rel_key}",
@@ -1109,6 +1130,7 @@ class FileChangeOps:
                     "kind": plan.get("kind"),
                     "slug": plan.get("slug"),
                     "relative_path": rel_key,
+                    **editor.ledger_transport_meta(site, transport),
                 },
             )
             editor.audit_file(

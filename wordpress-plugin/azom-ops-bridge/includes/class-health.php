@@ -5,6 +5,58 @@ if (!defined('ABSPATH')) {
 }
 
 final class Azom_Ops_Bridge_Health {
+    public const SCHEMA_VERSION = 2;
+
+    public static function capabilities_list(): array {
+        return [
+            'async_jobs',
+            'cache_flush_scoped',
+            'canary_probe',
+            'cron_status',
+            'custom_styles',
+            'dual_secret_rotation',
+            'etag_conditional',
+            'files_search',
+            'files_tree',
+            'log_summary',
+            'maintenance_woo_block',
+            'options_allowlist',
+            'performance_diagnostics',
+            'plugin_lifecycle',
+            'security_audit',
+            'seo_batch',
+            'seo_diagnostics',
+            'seo_redirects',
+            'shop_intel_bundle',
+            'snapshots',
+            'theme_architecture',
+            'translations',
+            'vault_gc',
+            'woo_config',
+            'woo_diagnostics',
+        ];
+    }
+
+    public static function limits_map(): array {
+        return [
+            'max_apply_files'         => 50,
+            'max_apply_total_bytes'   => 1048576,
+            'max_file_bytes'          => 65536,
+            'max_snapshot_read_bytes' => 358400,
+            'max_tree_entries'        => 500,
+            'max_tree_depth'          => 4,
+            'max_search_matches'      => 100,
+            'max_canary_paths'        => 6,
+            'max_cache_flush_items'   => 20,
+            'max_seo_batch_items'     => 50,
+            'max_autoupdate_changes'  => 100,
+            'max_jobs'                => 30,
+            'max_audit_log_entries'   => 100,
+            'rate_limit_failures'     => 30,
+            'rate_limit_window_sec'   => 300,
+        ];
+    }
+
     public static function build_health_payload(): array {
         global $wp_version;
         if (!function_exists('get_plugins') || !function_exists('get_mu_plugins') || !function_exists('get_dropins')) {
@@ -40,19 +92,33 @@ final class Azom_Ops_Bridge_Health {
         $multilingual  = Azom_Ops_Bridge_Translations::detect_provider();
         $maintenance_active = Azom_Ops_Bridge_Ops::is_maintenance_active();
 
-        $opcache_enabled = false;
         $restrict_api = trim((string) ini_get('opcache.restrict_api'));
-        if (function_exists('opcache_get_status') && ($restrict_api === '' || strpos(__FILE__, $restrict_api) === 0)) {
+        $opcache_restricted = false;
+        if ($restrict_api !== '') {
+            $norm_base = rtrim(str_replace('\\', '/', $restrict_api), '/');
+            $norm_file = str_replace('\\', '/', __FILE__);
+            $allowed_by_restrict = ($norm_file === $norm_base || strpos($norm_file, $norm_base . '/') === 0);
+            $opcache_restricted = !$allowed_by_restrict;
+        }
+        $opcache_enabled = false;
+        if (function_exists('opcache_get_status') && !$opcache_restricted) {
             $opcache_enabled = @opcache_get_status(false) !== false;
         }
 
         $mu_plugins_count = function_exists('get_mu_plugins') ? count((array) get_mu_plugins()) : 0;
         $dropins_count = function_exists('get_dropins') ? count((array) get_dropins()) : 0;
         $paused_count = function_exists('wp_get_paused_plugins') ? count((array) wp_get_paused_plugins()) : 0;
+        $vault_in_uploads = (
+            class_exists('Azom_Ops_Bridge_Snapshots')
+            && method_exists(Azom_Ops_Bridge_Snapshots::class, 'is_vault_in_uploads')
+        ) ? (bool) Azom_Ops_Bridge_Snapshots::is_vault_in_uploads() : true;
 
         return [
             'ok'                   => true,
             'bridge_version'       => AZOM_OPS_BRIDGE_VERSION,
+            'schema_version'       => self::SCHEMA_VERSION,
+            'capabilities'         => self::capabilities_list(),
+            'limits'               => self::limits_map(),
             'wordpress_version'    => (string) ($wp_version ?? ''),
             'php_version'          => PHP_VERSION,
             'woocommerce_version'  => $woo_version,
@@ -73,7 +139,9 @@ final class Azom_Ops_Bridge_Health {
             'cache_plugins'        => $cache_plugins,
             'multilingual'         => $multilingual,
             'maintenance_active'   => $maintenance_active,
+            'vault_in_uploads'     => $vault_in_uploads,
             'opcache_enabled'      => $opcache_enabled,
+            'opcache_restricted'   => $opcache_restricted,
             'memory_limit'         => (string) ini_get('memory_limit'),
             'site_url'             => (string) site_url(),
             'home_url'             => (string) home_url(),
@@ -81,8 +149,44 @@ final class Azom_Ops_Bridge_Health {
     }
 
     public static function handle_health(WP_REST_Request $request): WP_REST_Response {
-        unset($request);
-        return new WP_REST_Response(self::build_health_payload(), 200);
+        return self::maybe_etag_response($request, self::build_health_payload());
+    }
+
+    public static function handle_capabilities(WP_REST_Request $request): WP_REST_Response {
+        $payload = [
+            'ok'             => true,
+            'bridge_version' => AZOM_OPS_BRIDGE_VERSION,
+            'schema_version' => self::SCHEMA_VERSION,
+            'capabilities'   => self::capabilities_list(),
+            'limits'         => self::limits_map(),
+        ];
+        return self::maybe_etag_response($request, $payload);
+    }
+
+    public static function maybe_etag_response(WP_REST_Request $request, array $payload): WP_REST_Response {
+        $json = wp_json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $etag = '"' . hash('sha256', is_string($json) ? $json : '') . '"';
+        $if_none_match = trim((string) $request->get_header('If-None-Match'));
+
+        if ($if_none_match !== '') {
+            $candidates = array_map('trim', explode(',', $if_none_match));
+            foreach ($candidates as $candidate) {
+                if (stripos($candidate, 'W/') === 0) {
+                    $candidate = trim(substr($candidate, 2));
+                }
+                if ($candidate === '*' || hash_equals($etag, $candidate)) {
+                    $resp = new WP_REST_Response(null, 304);
+                    $resp->header('ETag', $etag);
+                    $resp->header('Cache-Control', 'private, max-age=0, must-revalidate');
+                    return $resp;
+                }
+            }
+        }
+
+        $resp = new WP_REST_Response($payload, 200);
+        $resp->header('ETag', $etag);
+        $resp->header('Cache-Control', 'private, max-age=0, must-revalidate');
+        return $resp;
     }
 
     public static function handle_revisions(WP_REST_Request $request): WP_REST_Response {

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+import inspect
+from typing import Any
 from urllib.parse import urlencode
 
 from flask import Flask, Response, g, redirect, render_template, request, url_for
@@ -15,10 +18,191 @@ from .common import (
     can_edit,
     file_admin,
     file_block,
+    has_permissions,
     is_denied,
     scrub_posted,
     wp_service,
 )
+
+
+def _bridge_active() -> bool:
+    try:
+        from ecom_ops.integrations.wp.bridge_client import bridge_enabled
+
+        return bool(bridge_enabled())
+    except Exception:
+        return False
+
+
+def _scrub_file_text(site_id: str, text: str) -> str:
+    from ecom_ops.wp_ops.credentials import redact_secret_text
+
+    return redact_secret_text(scrub_posted(site_id, text))
+
+
+def _bridge_list_components(svc: Any, site_id: str, kind: str, *, actor: str) -> tuple[Response | None, list[str] | None]:
+    if not _bridge_active():
+        return None, None
+    if kind == "plugin":
+        inv = svc.plugin_inventory(site_id, actor=actor, include_updates=False, include_wporg=False)
+        if is_denied(inv):
+            return Response("Saknar behörighet", 403), None
+        if inv.ok:
+            slugs = sorted(
+                {
+                    str(p.get("slug") or "").strip()
+                    for p in ((inv.data or {}).get("plugins") or [])
+                    if isinstance(p, dict)
+                    and str(p.get("slug") or "").strip()
+                    and not p.get("is_bridge")
+                    and str(p.get("slug") or "").strip().lower() not in {"azom-ops-bridge", "woocommerce"}
+                }
+            )
+            if slugs:
+                return None, slugs
+    elif kind == "theme":
+        fn = getattr(svc, "bridge_theme_architecture", None)
+        if callable(fn):
+            arch = fn(site_id, actor=actor)
+            if is_denied(arch):
+                return Response("Saknar behörighet", 403), None
+            if getattr(arch, "ok", False):
+                data = arch.data or {}
+                inner = (
+                    data.get("theme_architecture")
+                    if isinstance(data.get("theme_architecture"), dict)
+                    else (
+                        data.get("architecture")
+                        if isinstance(data.get("architecture"), dict)
+                        else data
+                    )
+                )
+                active = inner.get("active_theme") if isinstance(inner.get("active_theme"), dict) else {}
+                slugs: list[str] = []
+                for cand in (active.get("stylesheet"), active.get("template"), inner.get("stylesheet")):
+                    val = str(cand or "").strip()
+                    if val and val not in slugs:
+                        slugs.append(val)
+                if slugs:
+                    return None, slugs
+    return None, None
+
+
+def _bridge_list_files(svc: Any, site_id: str, kind: str, slug: str, *, actor: str) -> tuple[Response | None, list[str] | None]:
+    if not _bridge_active():
+        return None, None
+    fn = getattr(svc, "bridge_files_tree", None)
+    if not callable(fn):
+        return None, None
+    params = inspect.signature(fn).parameters
+    kwargs: dict[str, Any] = {"actor": actor}
+    if "kind" in params:
+        kwargs["kind"] = kind
+    if "slug" in params:
+        kwargs["slug"] = slug
+    if "depth" in params:
+        kwargs["depth"] = 3
+    if "max_entries" in params:
+        kwargs["max_entries"] = 250
+    try:
+        res = fn(site_id, **kwargs)
+    except Exception:
+        return None, None
+    if is_denied(res):
+        return Response("Saknar behörighet", 403), None
+    if not getattr(res, "ok", False):
+        return None, None
+    data = res.data or {}
+    tree = data.get("tree") if isinstance(data.get("tree"), dict) else data
+    raw_entries = tree.get("entries") or tree.get("files") or data.get("entries") or data.get("files") or []
+    files: list[str] = []
+    for entry in raw_entries:
+        if isinstance(entry, str):
+            files.append(entry)
+        elif isinstance(entry, dict):
+            if str(entry.get("kind") or entry.get("type") or "") == "directory":
+                continue
+            rel = str(entry.get("path") or entry.get("rel") or entry.get("name") or "").strip()
+            if rel:
+                files.append(rel)
+    return None, files
+
+
+def _bridge_read_file(svc: Any, site_id: str, kind: str, slug: str, relative: str) -> tuple[Response | None, str | None]:
+    if not _bridge_active():
+        return None, None
+    from ecom_ops.rbac import Permission
+
+    if not has_permissions(Permission.WP_OPS_ADMIN):
+        return Response("Saknar behörighet", 403), None
+    try:
+        from ecom_ops.wp_ops.registry import load_sites, site_by_id
+
+        site_obj = site_by_id(load_sites(svc.registry_path, data_dir=svc.data_dir), site_id)
+        if site_obj is None:
+            return None, None
+        client = svc._bridge_client_for_site(site_obj)
+        if client is None:
+            return None, None
+        snap_kind = "theme_file" if kind == "theme" else "plugin_file"
+        snap = client.get_snapshot(kind=snap_kind, slug=slug, path=relative)
+        if not isinstance(snap, dict) or not snap.get("ok") or not snap.get("exists"):
+            return None, None
+        raw_bytes = base64.b64decode(str(snap.get("content") or ""))
+        if b"\x00" in raw_bytes:
+            return None, None
+        text = raw_bytes.decode("utf-8", errors="replace")
+        return None, _scrub_file_text(site_id, text)
+    except Exception:
+        return None, None
+
+
+def _search_files(
+    svc: Any, site_id: str, kind: str, slug: str, query: str, *, actor: str
+) -> tuple[Response | None, list[dict[str, Any]], str]:
+    if _bridge_active():
+        fn = getattr(svc, "bridge_files_search", None)
+        if callable(fn):
+            try:
+                res = fn(site_id, kind=kind, slug=slug, query=query, actor=actor)
+                if is_denied(res):
+                    return Response("Saknar behörighet", 403), [], ""
+                if getattr(res, "ok", False):
+                    data = res.data or {}
+                    search_box = data.get("search") if isinstance(data.get("search"), dict) else data
+                    raw_matches = search_box.get("matches") or data.get("matches") or []
+                    cleaned: list[dict[str, Any]] = []
+                    for m in raw_matches[:50]:
+                        if not isinstance(m, dict):
+                            continue
+                        cleaned.append(
+                            {
+                                "path": str(m.get("path") or m.get("file") or ""),
+                                "line": m.get("line") or m.get("line_number") or 0,
+                                "text": _scrub_file_text(site_id, str(m.get("text") or m.get("snippet") or ""))[:200],
+                            }
+                        )
+                    return None, cleaned, "bridge"
+            except Exception:
+                pass
+    sres = svc.search_component(site_id, kind, slug, "", query, actor=actor)
+    if is_denied(sres):
+        return Response("Saknar behörighet", 403), [], ""
+    if not sres.ok:
+        return None, [], ""
+    raw_matches = (sres.data or {}).get("matches") or []
+    cleaned = []
+    for m in raw_matches[:50]:
+        if not isinstance(m, dict):
+            continue
+        cleaned.append(
+            {
+                "path": str(m.get("path") or m.get("file") or ""),
+                "line": m.get("line") or m.get("line_number") or 0,
+                "text": _scrub_file_text(site_id, str(m.get("text") or m.get("snippet") or ""))[:200],
+            }
+        )
+    return None, cleaned, "sftp" if (sres.data or {}).get("ssh") else "mock"
 
 
 def _files_location(
@@ -77,43 +261,79 @@ def _render_files(
     content = draft
     file_error = None
     ssh = False
+    file_source = ""
+    search_query = (request.args.get("q") or "").strip()
+    search_matches: list[dict[str, Any]] = []
+    search_source = ""
     if selected_kind and not selected_slug:
-        listed = svc.list_components(site_id, selected_kind, actor=actor)
-        blocked = file_block(site_id, listed)
+        blocked, bridge_slugs = _bridge_list_components(svc, site_id, selected_kind, actor=actor)
         if blocked is not None:
             return blocked
-        if listed.ok:
-            slugs = list((listed.data or {}).get("slugs") or [])
-            ssh = bool((listed.data or {}).get("ssh"))
+        if bridge_slugs is not None:
+            slugs = bridge_slugs
+            file_source = "bridge"
         else:
-            file_error = listed.message
+            listed = svc.list_components(site_id, selected_kind, actor=actor)
+            blocked = file_block(site_id, listed)
+            if blocked is not None:
+                return blocked
+            if listed.ok:
+                slugs = list((listed.data or {}).get("slugs") or [])
+                ssh = bool((listed.data or {}).get("ssh"))
+                file_source = "sftp" if ssh else "mock"
+            else:
+                file_error = listed.message
     elif selected_kind and selected_slug and not selected_path:
-        listed = svc.list_files(site_id, selected_kind, selected_slug, actor=actor)
-        blocked = file_block(site_id, listed)
+        blocked, bridge_files = _bridge_list_files(svc, site_id, selected_kind, selected_slug, actor=actor)
         if blocked is not None:
             return blocked
-        if listed.ok:
-            files = list((listed.data or {}).get("files") or [])
-            ssh = bool((listed.data or {}).get("ssh"))
+        if bridge_files is not None:
+            files = bridge_files
+            file_source = "bridge"
         else:
-            file_error = listed.message
+            listed = svc.list_files(site_id, selected_kind, selected_slug, actor=actor)
+            blocked = file_block(site_id, listed)
+            if blocked is not None:
+                return blocked
+            if listed.ok:
+                files = list((listed.data or {}).get("files") or [])
+                ssh = bool((listed.data or {}).get("ssh"))
+                file_source = "sftp" if ssh else "mock"
+            else:
+                file_error = listed.message
     elif selected_kind and selected_slug and selected_path and draft is None:
-        loaded = svc.read_file(
-            site_id,
-            selected_kind,
-            selected_slug,
-            selected_path,
-            actor=actor,
-            admin_only=True,
+        blocked, bridge_content = _bridge_read_file(
+            svc, site_id, selected_kind, selected_slug, selected_path
         )
-        blocked = file_block(site_id, loaded)
         if blocked is not None:
             return blocked
-        if loaded.ok:
-            content = str((loaded.data or {}).get("content") or "")
-            ssh = bool((loaded.data or {}).get("ssh"))
+        if bridge_content is not None:
+            content = bridge_content
+            file_source = "bridge"
         else:
-            file_error = loaded.message
+            loaded = svc.read_file(
+                site_id,
+                selected_kind,
+                selected_slug,
+                selected_path,
+                actor=actor,
+                admin_only=True,
+            )
+            blocked = file_block(site_id, loaded)
+            if blocked is not None:
+                return blocked
+            if loaded.ok:
+                content = str((loaded.data or {}).get("content") or "")
+                ssh = bool((loaded.data or {}).get("ssh"))
+                file_source = "sftp" if ssh else "mock"
+            else:
+                file_error = loaded.message
+    if selected_kind and selected_slug and search_query:
+        blocked, search_matches, search_source = _search_files(
+            svc, site_id, selected_kind, selected_slug, search_query, actor=actor
+        )
+        if blocked is not None:
+            return blocked
     return render_template(
         "wp_files.html",
         **_dashboard_context(
@@ -128,6 +348,10 @@ def _render_files(
             notice=notice,
             file_error=file_error,
             ssh=ssh,
+            file_source=file_source,
+            search_query=search_query,
+            search_matches=search_matches,
+            search_source=search_source,
             can_edit=can_edit(site),
             error=None if shown.ok else shown.message,
         ),
@@ -204,7 +428,8 @@ def register_files_routes(app: Flask) -> None:
         slug = request.form.get("slug") or ""
         relative = request.form.get("path") or ""
         content = request.form.get("content") or ""
-        result = wp_service().propose_file(
+        svc = wp_service()
+        result = svc.propose_file(
             site_id,
             kind,
             slug,
@@ -218,6 +443,10 @@ def register_files_routes(app: Flask) -> None:
         if not result.ok:
             return redirect(_files_location(site_id, kind, slug, relative, err=result.message))
         plan = str(((result.data or {}).get("plan") or {}).get("id") or "")
+        if PLAN_ID_RE.fullmatch(plan):
+            from ecom_ops.wp_ops.file_plans import FilePayloadStore
+
+            FilePayloadStore(svc.data_dir).write(plan, content, "")
         return _render_files(
             site_id,
             kind=kind,
@@ -234,17 +463,31 @@ def register_files_routes(app: Flask) -> None:
         kind = request.form.get("kind") or ""
         slug = request.form.get("slug") or ""
         relative = request.form.get("path") or ""
-        result = wp_service().apply_file(
+        plan = (request.form.get("plan_id") or "").strip()
+        svc = wp_service()
+        apply_content = request.form.get("content") or ""
+        if PLAN_ID_RE.fullmatch(plan):
+            from ecom_ops.wp_ops.file_paths import TransportError
+            from ecom_ops.wp_ops.file_plans import FilePayloadStore
+
+            try:
+                payload = FilePayloadStore(svc.data_dir).read(plan)
+                apply_content = payload["new_text"]
+            except TransportError:
+                pass
+        result = svc.apply_file(
             site_id,
-            request.form.get("plan_id") or "",
-            request.form.get("content") or "",
+            plan,
+            apply_content,
             actor=g.actor["name"],
         )
         blocked = file_block(site_id, result)
         if blocked is not None:
             return blocked
-        plan = request.form.get("plan_id") or ""
         if result.ok and PLAN_ID_RE.fullmatch(plan):
+            from ecom_ops.wp_ops.file_plans import FilePayloadStore
+
+            FilePayloadStore(svc.data_dir).delete(plan)
             return redirect(
                 _files_location(site_id, kind, slug, relative, plan=plan, notice="applied")
             )

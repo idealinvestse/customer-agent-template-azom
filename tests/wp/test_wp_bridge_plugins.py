@@ -53,8 +53,8 @@ def test_packager_includes_class_plugins_and_passes_static_audit() -> None:
         names = set(zf.namelist())
         assert "azom-ops-bridge/includes/class-plugins.php" in names
         main_src = zf.read("azom-ops-bridge/azom-ops-bridge.php").decode("utf-8")
-        assert "Version:     1.2.0" in main_src
-        assert "AZOM_OPS_BRIDGE_VERSION', '1.2.0'" in main_src
+        assert "Version:     2.0.0" in main_src
+        assert "AZOM_OPS_BRIDGE_VERSION', '2.0.0'" in main_src
 
 
 def test_php_plugin_v110_routes_and_security_invariants() -> None:
@@ -346,7 +346,7 @@ def test_in_memory_autoupdate_toggle_and_diagnostics() -> None:
     assert len(diag["debug_log_tail"]) >= 1
     assert set(diag["hook_map"]) == {"auto_update_plugin", "woocommerce_checkout_process"}
     assert len(diag["available_backups"]) == 1
-    assert diag["bridge_health"]["bridge_version"] == "1.2.0"
+    assert diag["bridge_health"]["bridge_version"] == "2.0.0"
 
 
 def test_mu_plugin_snapshot_apply_rollback_and_dropin_refusal() -> None:

@@ -1,0 +1,2208 @@
+<?php
+declare(strict_types=1);
+
+/**
+ * Zero-dependency PHP CLI test runner for wordpress-plugin/azom-ops-bridge (v2.0.0).
+ *
+ * Designed for CI (`php tests/php/run_tests.php`) on PHP 8.1+ without WordPress core
+ * or php-zip installed. Executes real plugin PHP files against minimal in-memory WP stubs
+ * and an isolated temporary filesystem sandbox.
+ */
+
+if (PHP_SAPI !== 'cli') {
+    fwrite(STDERR, "This test runner must be executed via PHP CLI.\n");
+    exit(1);
+}
+
+$repo_root = realpath(__DIR__ . '/../..');
+if ($repo_root === false) {
+    fwrite(STDERR, "Failed to resolve repository root.\n");
+    exit(1);
+}
+$plugin_src_dir = $repo_root . '/wordpress-plugin/azom-ops-bridge';
+
+// Create an isolated temporary WordPress filesystem root so real plugin code
+// exercises real files, symlinks, permissions, vault directories, and cleanup.
+$sandbox_root = sys_get_temp_dir() . '/azom-php-test-' . bin2hex(random_bytes(6));
+$wp_root = $sandbox_root . '/wp';
+$wp_content = $wp_root . '/wp-content';
+$wp_plugins = $wp_content . '/plugins';
+$wp_mu_plugins = $wp_content . '/mu-plugins';
+$wp_themes = $wp_content . '/themes';
+$wp_uploads = $wp_content . '/uploads';
+$wc_logs = $wp_uploads . '/wc-logs';
+
+foreach ([
+    $wp_root . '/wp-admin/includes',
+    $wp_root . '/wp-includes',
+    $wp_plugins . '/sample-plugin',
+    $wp_plugins . '/azom-ops-bridge',
+    $wp_mu_plugins,
+    $wp_themes . '/mock-theme/templates',
+    $wp_themes . '/mock-theme/parts',
+    $wp_themes . '/mock-theme/woocommerce',
+    $wc_logs,
+] as $dir) {
+    if (!mkdir($dir, 0755, true) && !is_dir($dir)) {
+        fwrite(STDERR, "Failed to create sandbox directory: {$dir}\n");
+        exit(1);
+    }
+}
+
+foreach (['plugin.php', 'file.php', 'misc.php', 'class-wp-upgrader.php', 'update.php'] as $inc) {
+    file_put_contents($wp_root . '/wp-admin/includes/' . $inc, "<?php\n");
+}
+
+// Seed sample plugin, theme, mu-plugin, and logs for real filesystem tests.
+file_put_contents(
+    $wp_plugins . '/sample-plugin/sample-plugin.php',
+    "<?php\n/*\nPlugin Name: Sample Plugin\nVersion: 1.2.3\nWC tested up to: 9.5\n*/\nfunction azom_test_sample_plugin_cb() { return true; }\n"
+);
+file_put_contents($wp_plugins . '/sample-plugin/.env', "DB_PASSWORD=should_never_appear\n");
+file_put_contents($wp_plugins . '/sample-plugin/secret-keys.php', "<?php\n\$k = 'sk_live_should_never_search';\n");
+file_put_contents(
+    $wp_plugins . '/sample-plugin/helper.php',
+    "<?php\n\$cfg = ['api_key' => 'secret_inside_plugin_helper'];\n// contact admin@example.se\nfunction azom_helper_ok() { return 1; }\n"
+);
+file_put_contents(
+    $wp_plugins . '/azom-ops-bridge/azom-ops-bridge.php',
+    "<?php\n/*\nPlugin Name: Azom Ops Bridge\nVersion: 2.0.0\n*/\n"
+);
+file_put_contents(
+    $wp_mu_plugins . '/00-loader.php',
+    "<?php\n/*\nPlugin Name: Azom MU Loader\nVersion: 1.0.0\n*/\nfunction azom_test_mu_cb() { return true; }\n"
+);
+file_put_contents(
+    $wp_themes . '/mock-theme/style.css',
+    "/*\nTheme Name: Mock Theme\nVersion: 1.0.0\nText Domain: mock-theme\n*/\nbody { color: #111; }\n"
+);
+file_put_contents(
+    $wp_themes . '/mock-theme/functions.php',
+    "<?php\nfunction azom_test_theme_cb() { return true; }\n"
+);
+file_put_contents(
+    $wp_themes . '/mock-theme/theme.json',
+    json_encode(['version' => 3, 'settings' => ['color' => ['palette' => []]]], JSON_PRETTY_PRINT)
+);
+file_put_contents($wp_themes . '/mock-theme/templates/front-page.html', "<!-- wp:paragraph --><p>Home</p><!-- /wp:paragraph -->\n");
+file_put_contents($wp_themes . '/mock-theme/parts/header.html', "<!-- wp:site-title /-->\n");
+file_put_contents($wp_themes . '/mock-theme/woocommerce/single-product.php', "<?php\n/**\n * @version 8.0.0\n */\n");
+file_put_contents(
+    $wp_content . '/debug.log',
+    "[01-Jan-2026 10:00:00 UTC] PHP Warning: Test warning in {$wp_plugins}/sample-plugin/helper.php for user@example.no from 192.168.1.44\n"
+    . "[01-Jan-2026 10:00:01 UTC] PHP Fatal error: Uncaught Error in {$wp_themes}/mock-theme/functions.php with sk_live_1234567890abcdef1234\n"
+);
+file_put_contents(
+    $wc_logs . '/fatal-errors-2026-01-01-abc.log',
+    "2026-01-01T10:00:00+00:00 CRITICAL Uncaught Exception in {$wp_plugins}/sample-plugin/sample-plugin.php for owner@example.dk\n"
+);
+
+register_shutdown_function(static function () use ($sandbox_root): void {
+    if (!is_dir($sandbox_root)) {
+        return;
+    }
+    $iter = new RecursiveIteratorIterator(
+        new RecursiveDirectoryIterator($sandbox_root, FilesystemIterator::SKIP_DOTS),
+        RecursiveIteratorIterator::CHILD_FIRST
+    );
+    foreach ($iter as $item) {
+        $p = $item->getPathname();
+        if ($item->isDir() && !is_link($p)) {
+            @rmdir($p);
+        } else {
+            @unlink($p);
+        }
+    }
+    @rmdir($sandbox_root);
+});
+
+// Core WordPress and plugin test constants.
+define('ABSPATH', $wp_root . '/');
+define('WP_CONTENT_DIR', $wp_content);
+define('WP_PLUGIN_DIR', $wp_plugins);
+define('WPMU_PLUGIN_DIR', $wp_mu_plugins);
+define('WP_DEBUG', true);
+define('WP_DEBUG_DISPLAY', false);
+define('WP_DEBUG_LOG', true);
+define('DISALLOW_FILE_EDIT', true);
+define('DISALLOW_FILE_MODS', false);
+define('FORCE_SSL_ADMIN', true);
+define('DISABLE_WP_CRON', false);
+define('ALTERNATE_WP_CRON', false);
+define('WC_VERSION', '9.5.0');
+define('WC_LOG_DIR', $wc_logs . '/');
+define('AZOM_TEST_PRIMARY_SECRET', str_repeat('a1b2c3d4', 8));
+define('AZOM_TEST_PREV_SECRET', str_repeat('z9y8x7w6', 8));
+define('AZOM_BRIDGE_SECRET', AZOM_TEST_PRIMARY_SECRET);
+define('AZOM_BRIDGE_SECRET_PREVIOUS', AZOM_TEST_PREV_SECRET);
+define('AZOM_BRIDGE_ALLOWED_IPS', '127.0.0.1, 10.20.0.0/16, 2001:db8::/32');
+define('ARRAY_A', 'ARRAY_A');
+define('OBJECT', 'OBJECT');
+
+// Global in-memory WordPress state used by stubs.
+$GLOBALS['wp_version'] = '6.7.2';
+$GLOBALS['wp_filter'] = [];
+$GLOBALS['__wp_actions'] = [];
+$GLOBALS['__wp_rest_routes'] = [];
+$GLOBALS['__wp_options'] = [
+    'blog_public'                         => '1',
+    'blogname'                            => 'Azom Test Shop',
+    'blogdescription'                     => 'Nordic CarPlay',
+    'posts_per_page'                      => '10',
+    'permalink_structure'                 => '/%postname%/',
+    'woocommerce_currency'                => 'NOK',
+    'woocommerce_default_country'         => 'NO',
+    'woocommerce_calc_taxes'              => 'yes',
+    'woocommerce_enable_guest_checkout'   => 'yes',
+    'woocommerce_manage_stock'            => 'yes',
+    'woocommerce_notify_low_stock_amount' => '2',
+    'woocommerce_price_num_decimals'      => '2',
+    'woocommerce_enable_reviews'          => 'yes',
+    'woocommerce_force_ssl_checkout'      => 'yes',
+    'woocommerce_shop_page_id'            => 101,
+    'woocommerce_cart_page_id'            => 102,
+    'woocommerce_checkout_page_id'        => 103,
+    'woocommerce_myaccount_page_id'       => 104,
+    'active_plugins'                      => ['sample-plugin/sample-plugin.php', 'azom-ops-bridge/azom-ops-bridge.php'],
+    'cron'                                => [],
+];
+$GLOBALS['__wp_site_options'] = [
+    'auto_update_plugins' => ['sample-plugin/sample-plugin.php'],
+];
+$GLOBALS['__wp_transients'] = [];
+$GLOBALS['__wp_site_transients'] = [];
+$GLOBALS['__wp_posts'] = [];
+$GLOBALS['__wp_post_meta'] = [];
+$GLOBALS['__wp_terms'] = [];
+$GLOBALS['__wp_term_meta'] = [];
+$GLOBALS['__wp_object_cache'] = [];
+$GLOBALS['__wp_cron'] = [];
+$GLOBALS['__wp_http_mock'] = null;
+$GLOBALS['__wp_last_json'] = null;
+$GLOBALS['__wp_last_status'] = 200;
+$GLOBALS['__wp_last_headers'] = [];
+$GLOBALS['__wp_paused_plugins'] = [];
+$GLOBALS['__wp_revisions'] = [];
+$GLOBALS['__wp_upgrader_outcome'] = true;
+
+// ---------------------------------------------------------------------------
+// Minimal WordPress / WooCommerce / ZipArchive Stubs
+// ---------------------------------------------------------------------------
+
+class WP_Error {
+    private string $code;
+    private string $message;
+    /** @var mixed */
+    private $data;
+
+    public function __construct($code = '', $message = '', $data = '') {
+        $this->code = (string) $code;
+        $this->message = (string) $message;
+        $this->data = $data;
+    }
+
+    public function get_error_code(): string {
+        return $this->code;
+    }
+
+    public function get_error_message(): string {
+        return $this->message;
+    }
+
+    public function get_error_data() {
+        return $this->data;
+    }
+}
+
+class WP_REST_Server {
+    public const READABLE = 'GET';
+    public const CREATABLE = 'POST';
+}
+
+class WP_REST_Request {
+    private string $method;
+    private string $route;
+    private array $headers = [];
+    private array $query_params = [];
+    private array $url_params = [];
+    private string $body = '';
+
+    public function __construct(string $method = 'GET', string $route = '') {
+        $this->method = strtoupper($method);
+        $this->route = $route;
+    }
+
+    public function get_method(): string {
+        return $this->method;
+    }
+
+    public function get_route(): string {
+        return $this->route;
+    }
+
+    public function set_header(string $name, string $value): void {
+        $this->headers[strtolower($name)] = $value;
+    }
+
+    public function get_header(string $name): string {
+        return $this->headers[strtolower($name)] ?? '';
+    }
+
+    public function set_query_params(array $params): void {
+        $this->query_params = $params;
+    }
+
+    public function get_query_params(): array {
+        return $this->query_params;
+    }
+
+    public function set_url_params(array $params): void {
+        $this->url_params = $params;
+    }
+
+    public function set_body(string $body): void {
+        $this->body = $body;
+    }
+
+    public function get_body(): string {
+        return $this->body;
+    }
+
+    public function get_json_params(): ?array {
+        if ($this->body === '') {
+            return null;
+        }
+        $decoded = json_decode($this->body, true);
+        return is_array($decoded) ? $decoded : null;
+    }
+
+    public function set_param(string $key, $value): void {
+        $this->url_params[$key] = $value;
+    }
+
+    public function get_param(string $key) {
+        if (array_key_exists($key, $this->url_params)) {
+            return $this->url_params[$key];
+        }
+        $json = $this->get_json_params();
+        if (is_array($json) && array_key_exists($key, $json)) {
+            return $json[$key];
+        }
+        if (array_key_exists($key, $this->query_params)) {
+            return $this->query_params[$key];
+        }
+        return null;
+    }
+}
+
+class WP_REST_Response {
+    /** @var mixed */
+    private $data;
+    private int $status;
+    private array $headers = [];
+
+    public function __construct($data = null, int $status = 200, array $headers = []) {
+        $this->data = $data;
+        $this->status = $status;
+        foreach ($headers as $k => $v) {
+            $this->header((string) $k, (string) $v);
+        }
+    }
+
+    public function get_data() {
+        return $this->data;
+    }
+
+    public function get_status(): int {
+        return $this->status;
+    }
+
+    public function header(string $key, string $value): void {
+        $this->headers[$key] = $value;
+    }
+
+    public function get_headers(): array {
+        return $this->headers;
+    }
+}
+
+class WP_Post {
+    public int $ID = 0;
+    public string $post_type = 'post';
+    public string $post_status = 'publish';
+    public string $post_title = '';
+    public string $post_name = '';
+    public string $post_content = '';
+    public string $post_excerpt = '';
+    public int $post_parent = 0;
+    public int $post_author = 1;
+    public string $post_modified_gmt = '2026-01-01 00:00:00';
+    public string $post_mime_type = '';
+
+    public function __construct(array $props = []) {
+        foreach ($props as $k => $v) {
+            if (property_exists($this, $k)) {
+                $this->$k = $v;
+            }
+        }
+    }
+}
+
+class WP_Term {
+    public int $term_id = 0;
+    public string $taxonomy = 'product_cat';
+    public string $name = '';
+    public string $slug = '';
+    public string $description = '';
+    public int $count = 0;
+
+    public function __construct(array $props = []) {
+        foreach ($props as $k => $v) {
+            if (property_exists($this, $k)) {
+                $this->$k = $v;
+            }
+        }
+    }
+}
+
+class WP_Theme {
+    private string $stylesheet;
+    private string $template;
+    private ?WP_Theme $parent_theme;
+
+    public function __construct(string $stylesheet = 'mock-theme', string $template = 'mock-theme', ?WP_Theme $parent = null) {
+        $this->stylesheet = $stylesheet;
+        $this->template = $template;
+        $this->parent_theme = $parent;
+    }
+
+    public function get_stylesheet(): string {
+        return $this->stylesheet;
+    }
+
+    public function get_template(): string {
+        return $this->template;
+    }
+
+    public function get(string $field): string {
+        $map = [
+            'Name'       => 'Mock Theme',
+            'Version'    => '1.0.0',
+            'TextDomain' => $this->stylesheet,
+        ];
+        return $map[$field] ?? '';
+    }
+
+    public function parent(): ?WP_Theme {
+        return $this->parent_theme;
+    }
+
+    public function get_stylesheet_directory(): string {
+        return WP_CONTENT_DIR . '/themes/' . $this->stylesheet;
+    }
+
+    public function exists(): bool {
+        return is_dir($this->get_stylesheet_directory());
+    }
+}
+
+class WP_Query {
+    public array $posts = [];
+    public int $found_posts = 0;
+
+    public function __construct(array $args = []) {
+        $post_types = $args['post_type'] ?? ['post'];
+        if (!is_array($post_types)) {
+            $post_types = [$post_types];
+        }
+        $statuses = $args['post_status'] ?? ['publish'];
+        if (!is_array($statuses)) {
+            $statuses = [$statuses];
+        }
+        $search = strtolower(trim((string) ($args['s'] ?? '')));
+        $matched = [];
+        foreach ($GLOBALS['__wp_posts'] as $post) {
+            if (!($post instanceof WP_Post)) {
+                continue;
+            }
+            if (!in_array($post->post_type, $post_types, true)) {
+                continue;
+            }
+            if (!in_array($post->post_status, $statuses, true)) {
+                continue;
+            }
+            if ($search !== '') {
+                $hay = strtolower($post->post_title . ' ' . $post->post_content . ' ' . $post->post_name);
+                if (strpos($hay, $search) === false) {
+                    continue;
+                }
+            }
+            $matched[] = $post;
+        }
+        usort($matched, static function (WP_Post $a, WP_Post $b): int {
+            return $a->ID <=> $b->ID;
+        });
+        $this->found_posts = count($matched);
+        $limit = (int) ($args['posts_per_page'] ?? 10);
+        $paged = max(1, (int) ($args['paged'] ?? 1));
+        if ($limit > 0) {
+            $offset = ($paged - 1) * $limit;
+            $this->posts = array_slice($matched, $offset, $limit);
+        } else {
+            $this->posts = $matched;
+        }
+    }
+}
+
+class Automatic_Upgrader_Skin {}
+
+class Plugin_Upgrader {
+    public function __construct($skin = null) {
+        unset($skin);
+    }
+
+    public function upgrade(string $plugin_file) {
+        unset($plugin_file);
+        return $GLOBALS['__wp_upgrader_outcome'];
+    }
+}
+
+if (!class_exists('ZipArchive')) {
+    class ZipArchive {
+        public const CREATE = 1;
+        public const OVERWRITE = 8;
+        public const OPSYS_UNIX = 3;
+
+        public int $numFiles = 0;
+        private string $path = '';
+        private array $entries = [];
+
+        public function open(string $filename, int $flags = 0) {
+            $this->path = $filename;
+            $this->entries = [];
+            if (($flags & self::OVERWRITE) === 0 && is_file($filename)) {
+                $raw = @file_get_contents($filename);
+                $decoded = is_string($raw) ? json_decode($raw, true) : null;
+                if (is_array($decoded) && isset($decoded['entries']) && is_array($decoded['entries'])) {
+                    $this->entries = $decoded['entries'];
+                }
+            }
+            $this->numFiles = count($this->entries);
+            return true;
+        }
+
+        public function addEmptyDir(string $dirname): bool {
+            $name = rtrim(str_replace('\\', '/', $dirname), '/') . '/';
+            $this->entries[] = ['name' => $name, 'size' => 0, 'b64' => ''];
+            $this->numFiles = count($this->entries);
+            return true;
+        }
+
+        public function addFile(string $filepath, string $entryname = ''): bool {
+            $bytes = @file_get_contents($filepath);
+            if ($bytes === false) {
+                return false;
+            }
+            $name = $entryname !== '' ? str_replace('\\', '/', $entryname) : basename($filepath);
+            $this->entries[] = ['name' => $name, 'size' => strlen($bytes), 'b64' => base64_encode($bytes)];
+            $this->numFiles = count($this->entries);
+            return true;
+        }
+
+        public function statIndex(int $index) {
+            if (!isset($this->entries[$index])) {
+                return false;
+            }
+            return [
+                'name' => $this->entries[$index]['name'],
+                'size' => $this->entries[$index]['size'],
+            ];
+        }
+
+        public function getExternalAttributesIndex(int $index, int &$opsys, int &$attr): bool {
+            unset($index);
+            $opsys = self::OPSYS_UNIX;
+            $attr = 0100644 << 16;
+            return true;
+        }
+
+        public function getFromName(string $name) {
+            foreach ($this->entries as $entry) {
+                if ($entry['name'] === $name) {
+                    return base64_decode((string) $entry['b64'], true);
+                }
+            }
+            return false;
+        }
+
+        public function close(): bool {
+            if ($this->path === '') {
+                return false;
+            }
+            $encoded = json_encode(['azom_stub_zip' => true, 'entries' => $this->entries]);
+            return @file_put_contents($this->path, $encoded) !== false;
+        }
+    }
+}
+
+class Azom_Test_Wpdb {
+    public string $prefix = 'wp_';
+    public string $options = 'wp_options';
+    public string $posts = 'wp_posts';
+    public string $postmeta = 'wp_postmeta';
+    public string $terms = 'wp_terms';
+    public string $termmeta = 'wp_termmeta';
+    public string $usermeta = 'wp_usermeta';
+
+    public bool $force_nonce_table_fail = false;
+    public bool $nonces_table_exists = false;
+    public array $nonces = [];
+    public array $extra_tables = [];
+    public array $custom_rows = [];
+
+    public function get_charset_collate(): string {
+        return 'DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci';
+    }
+
+    public function esc_like(string $text): string {
+        return addcslashes($text, '_%\\');
+    }
+
+    public function prepare(string $query, ...$args): string {
+        if (count($args) === 1 && is_array($args[0])) {
+            $args = $args[0];
+        }
+        $idx = 0;
+        return (string) preg_replace_callback('/%(?:d|s|f)/', static function (array $m) use (&$idx, $args): string {
+            $val = $args[$idx++] ?? '';
+            if ($m[0] === '%d') {
+                return (string) (int) $val;
+            }
+            if ($m[0] === '%f') {
+                return (string) (float) $val;
+            }
+            return "'" . addslashes((string) $val) . "'";
+        }, $query);
+    }
+
+    public function query(string $sql) {
+        if (stripos($sql, 'CREATE TABLE IF NOT EXISTS') !== false && stripos($sql, 'azom_ops_nonces') !== false) {
+            $this->nonces_table_exists = true;
+            return 1;
+        }
+        if (stripos($sql, 'DROP TABLE IF EXISTS') !== false && stripos($sql, 'azom_ops_nonces') !== false) {
+            $this->nonces_table_exists = false;
+            $this->nonces = [];
+            return 1;
+        }
+        if (preg_match('/DELETE FROM\s+\S*azom_ops_nonces\s+WHERE expires_at < (\d+)/i', $sql, $m)) {
+            $cutoff = (int) $m[1];
+            $deleted = 0;
+            foreach ($this->nonces as $hash => $exp) {
+                if ($exp < $cutoff) {
+                    unset($this->nonces[$hash]);
+                    $deleted++;
+                }
+            }
+            return $deleted;
+        }
+        if (preg_match("/INSERT IGNORE INTO\s+\S*azom_ops_nonces\s+\(nonce_hash,\s*expires_at\)\s+VALUES\s+\('([a-f0-9]+)',\s*(\d+)\)/i", $sql, $m)) {
+            if ($this->force_nonce_table_fail) {
+                return false;
+            }
+            $this->nonces_table_exists = true;
+            $hash = $m[1];
+            $exp = (int) $m[2];
+            if (isset($this->nonces[$hash])) {
+                return 0;
+            }
+            $this->nonces[$hash] = $exp;
+            return 1;
+        }
+        if (preg_match("/DELETE FROM\s+`?wp_options`?\s+WHERE option_name LIKE '([^']+)'/i", $sql, $m)) {
+            $pattern = $this->like_to_regex(stripslashes($m[1]));
+            $deleted = 0;
+            foreach (array_keys($GLOBALS['__wp_options']) as $k) {
+                if (preg_match($pattern, (string) $k) === 1) {
+                    unset($GLOBALS['__wp_options'][$k]);
+                    $deleted++;
+                }
+            }
+            return $deleted;
+        }
+        return 1;
+    }
+
+    public function get_var(string $sql) {
+        if (preg_match("/SHOW TABLES LIKE '([^']+)'/i", $sql, $m)) {
+            $tbl = stripslashes($m[1]);
+            if ($tbl === $this->prefix . 'azom_ops_nonces') {
+                return $this->nonces_table_exists ? $tbl : null;
+            }
+            return in_array($tbl, $this->extra_tables, true) ? $tbl : null;
+        }
+        if (stripos($sql, 'COUNT(*)') !== false) {
+            if (stripos($sql, 'option_name LIKE') !== false) {
+                return 0;
+            }
+            return 0;
+        }
+        return null;
+    }
+
+    public function get_row(string $sql, $output = OBJECT) {
+        if (stripos($sql, 'total_bytes') !== false) {
+            $sum = 0;
+            $cnt = 0;
+            foreach ($GLOBALS['__wp_options'] as $v) {
+                $s = is_scalar($v) ? (string) $v : json_encode($v);
+                $sum += strlen((string) $s);
+                $cnt++;
+            }
+            $row = ['total_bytes' => $sum, 'total_count' => $cnt];
+            return $output === ARRAY_A ? $row : (object) $row;
+        }
+        return null;
+    }
+
+    public function get_results(string $sql, $output = OBJECT): array {
+        if (preg_match("/SELECT option_name, option_value FROM\s+wp_options\s+WHERE option_name LIKE '([^']+)'/i", $sql, $m)) {
+            $pattern = $this->like_to_regex(stripslashes($m[1]));
+            $rows = [];
+            foreach ($GLOBALS['__wp_options'] as $k => $v) {
+                if (preg_match($pattern, (string) $k) === 1) {
+                    $row = ['option_name' => (string) $k, 'option_value' => $v];
+                    $rows[] = $output === ARRAY_A ? $row : (object) $row;
+                }
+            }
+            return $rows;
+        }
+        if (stripos($sql, 'LENGTH(option_value) AS bytes') !== false) {
+            $rows = [];
+            foreach ($GLOBALS['__wp_options'] as $k => $v) {
+                $s = is_scalar($v) ? (string) $v : json_encode($v);
+                $rows[] = ['option_name' => (string) $k, 'bytes' => strlen((string) $s)];
+            }
+            usort($rows, static function (array $a, array $b): int {
+                return $b['bytes'] <=> $a['bytes'];
+            });
+            return array_slice($rows, 0, 20);
+        }
+        return [];
+    }
+
+    public function get_col(string $sql, int $col = 0): array {
+        unset($col);
+        if (stripos($sql, '_application_passwords') !== false) {
+            return ['a:1:{i:0;a:1:{s:4:"uuid";s:36:"11111111-1111-1111-1111-111111111111";}}'];
+        }
+        return [];
+    }
+
+    private function like_to_regex(string $like): string {
+        $out = '';
+        $len = strlen($like);
+        for ($i = 0; $i < $len; $i++) {
+            $ch = $like[$i];
+            if ($ch === '\\' && $i + 1 < $len) {
+                $out .= preg_quote($like[$i + 1], '/');
+                $i++;
+            } elseif ($ch === '%') {
+                $out .= '.*';
+            } elseif ($ch === '_') {
+                $out .= '.';
+            } else {
+                $out .= preg_quote($ch, '/');
+            }
+        }
+        return '/^' . $out . '$/';
+    }
+}
+
+$GLOBALS['wpdb'] = new Azom_Test_Wpdb();
+
+function is_wp_error($thing): bool {
+    return $thing instanceof WP_Error;
+}
+
+function plugin_dir_path(string $file): string {
+    return rtrim(dirname($file), '/\\') . '/';
+}
+
+function trailingslashit(string $str): string {
+    return rtrim($str, '/\\') . '/';
+}
+
+function absint($val): int {
+    return abs((int) $val);
+}
+
+function is_multisite(): bool {
+    return false;
+}
+
+function is_ssl(): bool {
+    return true;
+}
+
+function get_locale(): string {
+    return 'nb_NO';
+}
+
+function sanitize_key(string $key): string {
+    return (string) preg_replace('/[^a-z0-9_\-]/', '', strtolower($key));
+}
+
+function sanitize_text_field(string $str): string {
+    return trim(strip_tags($str));
+}
+
+function sanitize_textarea_field(string $str): string {
+    return trim(strip_tags($str));
+}
+
+function sanitize_title(string $title): string {
+    $s = strtolower(trim($title));
+    $s = (string) preg_replace('/[^a-z0-9\-_]+/', '-', $s);
+    return trim($s, '-');
+}
+
+function esc_html(string $text): string {
+    return htmlspecialchars($text, ENT_QUOTES, 'UTF-8');
+}
+
+function esc_html__(string $text, string $domain = 'default'): string {
+    unset($domain);
+    return $text;
+}
+
+function esc_url_raw(string $url, ?array $protocols = null): string {
+    $u = trim($url);
+    if ($protocols !== null) {
+        $scheme = strtolower((string) parse_url($u, PHP_URL_SCHEME));
+        if (!in_array($scheme, $protocols, true)) {
+            return '';
+        }
+    }
+    return $u;
+}
+
+function wp_strip_all_tags(string $text): string {
+    return trim(strip_tags($text));
+}
+
+function strip_shortcodes(string $text): string {
+    return $text;
+}
+
+function wp_parse_url(string $url, int $component = -1) {
+    return $component === -1 ? parse_url($url) : parse_url($url, $component);
+}
+
+function wp_json_encode($data, int $options = 0, int $depth = 512) {
+    return json_encode($data, $options, $depth);
+}
+
+function wp_mkdir_p(string $target): bool {
+    if (is_dir($target)) {
+        return true;
+    }
+    return @mkdir($target, 0755, true);
+}
+
+function wp_generate_password(int $length = 12, bool $special_chars = true, bool $extra_special_chars = false): string {
+    unset($special_chars, $extra_special_chars);
+    return substr(bin2hex(random_bytes(max(8, $length))), 0, $length);
+}
+
+function wp_slash($value) {
+    if (is_array($value)) {
+        return array_map('wp_slash', $value);
+    }
+    if (is_string($value)) {
+        return addslashes($value);
+    }
+    return $value;
+}
+
+function wp_unslash($value) {
+    if (is_array($value)) {
+        return array_map('wp_unslash', $value);
+    }
+    if (is_string($value)) {
+        return stripslashes($value);
+    }
+    return $value;
+}
+
+function home_url(string $path = ''): string {
+    $base = 'https://mock.local';
+    if ($path === '' || $path === '/') {
+        return $path === '/' ? $base . '/' : $base;
+    }
+    return $base . '/' . ltrim($path, '/');
+}
+
+function site_url(string $path = ''): string {
+    return home_url($path);
+}
+
+function content_url(string $path = ''): string {
+    return home_url('wp-content/' . ltrim($path, '/'));
+}
+
+function rest_url(string $path = ''): string {
+    return home_url('wp-json/' . ltrim($path, '/'));
+}
+
+function add_query_arg($key, $val = '', string $url = ''): string {
+    if (is_array($key)) {
+        $url = (string) $val;
+        $params = $key;
+    } else {
+        $params = [(string) $key => (string) $val];
+    }
+    $sep = strpos($url, '?') === false ? '?' : '&';
+    return $url . $sep . http_build_query($params, '', '&', PHP_QUERY_RFC3986);
+}
+
+function wp_upload_dir(): array {
+    return [
+        'basedir' => WP_CONTENT_DIR . '/uploads',
+        'baseurl' => content_url('uploads'),
+        'error'   => false,
+    ];
+}
+
+function get_option(string $key, $default = false) {
+    return array_key_exists($key, $GLOBALS['__wp_options']) ? $GLOBALS['__wp_options'][$key] : $default;
+}
+
+function update_option(string $key, $val, $autoload = null): bool {
+    unset($autoload);
+    $GLOBALS['__wp_options'][$key] = $val;
+    return true;
+}
+
+function add_option(string $key, $val = '', string $deprecated = '', $autoload = 'yes'): bool {
+    unset($deprecated, $autoload);
+    if (array_key_exists($key, $GLOBALS['__wp_options'])) {
+        return false;
+    }
+    $GLOBALS['__wp_options'][$key] = $val;
+    return true;
+}
+
+function delete_option(string $key): bool {
+    if (!array_key_exists($key, $GLOBALS['__wp_options'])) {
+        return false;
+    }
+    unset($GLOBALS['__wp_options'][$key]);
+    return true;
+}
+
+function get_site_option(string $key, $default = false) {
+    return array_key_exists($key, $GLOBALS['__wp_site_options']) ? $GLOBALS['__wp_site_options'][$key] : $default;
+}
+
+function update_site_option(string $key, $val): bool {
+    $GLOBALS['__wp_site_options'][$key] = $val;
+    return true;
+}
+
+function delete_site_option(string $key): bool {
+    unset($GLOBALS['__wp_site_options'][$key]);
+    return true;
+}
+
+function get_transient(string $key) {
+    if (isset($GLOBALS['__wp_transients'][$key])) {
+        $entry = $GLOBALS['__wp_transients'][$key];
+        if ($entry['exp'] === 0 || $entry['exp'] >= time()) {
+            return $entry['val'];
+        }
+        unset($GLOBALS['__wp_transients'][$key]);
+        delete_option('_transient_' . $key);
+        delete_option('_transient_timeout_' . $key);
+    }
+    return false;
+}
+
+function set_transient(string $key, $val, int $expiration = 0): bool {
+    $exp = $expiration > 0 ? time() + $expiration : 0;
+    $GLOBALS['__wp_transients'][$key] = ['val' => $val, 'exp' => $exp];
+    update_option('_transient_' . $key, is_scalar($val) ? (string) $val : json_encode($val), false);
+    if ($exp > 0) {
+        update_option('_transient_timeout_' . $key, (string) $exp, false);
+    }
+    return true;
+}
+
+function delete_transient(string $key): bool {
+    unset($GLOBALS['__wp_transients'][$key]);
+    delete_option('_transient_' . $key);
+    delete_option('_transient_timeout_' . $key);
+    return true;
+}
+
+function get_site_transient(string $key) {
+    return $GLOBALS['__wp_site_transients'][$key] ?? false;
+}
+
+function delete_site_transient(string $key): bool {
+    unset($GLOBALS['__wp_site_transients'][$key]);
+    return true;
+}
+
+function add_action(string $hook, $callback, int $priority = 10, int $accepted_args = 1): bool {
+    $GLOBALS['wp_filter'][$hook][$priority][] = [
+        'function'      => $callback,
+        'accepted_args' => $accepted_args,
+    ];
+    return true;
+}
+
+function add_filter(string $hook, $callback, int $priority = 10, int $accepted_args = 1): bool {
+    return add_action($hook, $callback, $priority, $accepted_args);
+}
+
+function has_action(string $hook, $callback = false) {
+    unset($callback);
+    return !empty($GLOBALS['wp_filter'][$hook]);
+}
+
+function has_filter(string $hook, $callback = false) {
+    return has_action($hook, $callback);
+}
+
+function do_action(string $hook, ...$args): void {
+    $GLOBALS['__wp_actions'][] = $hook;
+    if (empty($GLOBALS['wp_filter'][$hook])) {
+        return;
+    }
+    ksort($GLOBALS['wp_filter'][$hook], SORT_NUMERIC);
+    foreach ($GLOBALS['wp_filter'][$hook] as $bucket) {
+        foreach ($bucket as $cb) {
+            call_user_func_array($cb['function'], array_slice($args, 0, (int) $cb['accepted_args']));
+        }
+    }
+}
+
+function apply_filters(string $hook, $value, ...$args) {
+    if (empty($GLOBALS['wp_filter'][$hook])) {
+        return $value;
+    }
+    ksort($GLOBALS['wp_filter'][$hook], SORT_NUMERIC);
+    foreach ($GLOBALS['wp_filter'][$hook] as $bucket) {
+        foreach ($bucket as $cb) {
+            $call_args = array_merge([$value], $args);
+            $value = call_user_func_array($cb['function'], array_slice($call_args, 0, (int) $cb['accepted_args']));
+        }
+    }
+    return $value;
+}
+
+function register_activation_hook(string $file, $callback): void {
+    unset($file, $callback);
+}
+
+function register_rest_route(string $namespace, string $route, array $args): void {
+    $full = '/' . trim($namespace, '/') . '/' . ltrim($route, '/');
+    if (isset($args['callback'])) {
+        $GLOBALS['__wp_rest_routes'][] = ['route' => $full, 'args' => $args];
+    } else {
+        foreach ($args as $sub) {
+            if (is_array($sub)) {
+                $GLOBALS['__wp_rest_routes'][] = ['route' => $full, 'args' => $sub];
+            }
+        }
+    }
+}
+
+function add_management_page(string $page_title, string $menu_title, string $cap, string $slug, $callback): void {
+    unset($page_title, $menu_title, $cap, $slug, $callback);
+}
+
+function current_user_can(string $cap): bool {
+    unset($cap);
+    return false;
+}
+
+function status_header(int $code): void {
+    $GLOBALS['__wp_last_status'] = $code;
+}
+
+function wp_die($message = '', $title = '', $args = []): void {
+    unset($title, $args);
+    throw new RuntimeException('wp_die: ' . (string) $message);
+}
+
+function wp_send_json($response, ?int $status_code = null): void {
+    $GLOBALS['__wp_last_json'] = ['data' => $response, 'status' => $status_code ?? 200];
+}
+
+function wp_cache_flush(): bool {
+    $GLOBALS['__wp_object_cache'] = [];
+    return true;
+}
+
+function wp_cache_set(string $key, $data, string $group = '', int $expire = 0): bool {
+    unset($expire);
+    $GLOBALS['__wp_object_cache'][$group][$key] = $data;
+    return true;
+}
+
+function wp_cache_get(string $key, string $group = '') {
+    return $GLOBALS['__wp_object_cache'][$group][$key] ?? false;
+}
+
+function wp_cache_delete(string $key, string $group = ''): bool {
+    unset($GLOBALS['__wp_object_cache'][$group][$key]);
+    return true;
+}
+
+function wp_using_ext_object_cache(): bool {
+    return false;
+}
+
+function clean_post_cache(int $post_id): void {
+    unset($post_id);
+}
+
+function clean_term_cache($ids, string $taxonomy = ''): void {
+    unset($ids, $taxonomy);
+}
+
+function _prime_post_caches(array $ids, bool $update_term_cache = true, bool $update_meta_cache = true): void {
+    unset($ids, $update_term_cache, $update_meta_cache);
+}
+
+function update_meta_cache(string $meta_type, array $object_ids): bool {
+    unset($meta_type, $object_ids);
+    return true;
+}
+
+function get_theme_root(string $slug = ''): string {
+    unset($slug);
+    return WP_CONTENT_DIR . '/themes';
+}
+
+function get_stylesheet(): string {
+    return 'mock-theme';
+}
+
+function wp_get_theme(string $stylesheet = ''): WP_Theme {
+    return new WP_Theme($stylesheet !== '' ? $stylesheet : 'mock-theme');
+}
+
+function wp_is_block_theme(): bool {
+    return true;
+}
+
+function get_post($post_id = 0): ?WP_Post {
+    $id = (int) $post_id;
+    return $GLOBALS['__wp_posts'][$id] ?? null;
+}
+
+function get_posts(array $args = []): array {
+    return (new WP_Query($args))->posts;
+}
+
+function get_post_type($post = null) {
+    $p = $post instanceof WP_Post ? $post : get_post((int) $post);
+    return $p ? $p->post_type : false;
+}
+
+function get_post_status($post = null) {
+    $p = $post instanceof WP_Post ? $post : get_post((int) $post);
+    return $p ? $p->post_status : false;
+}
+
+function get_the_title($post = 0): string {
+    $p = $post instanceof WP_Post ? $post : get_post((int) $post);
+    return $p ? $p->post_title : '';
+}
+
+function get_permalink($post = 0): string {
+    $p = $post instanceof WP_Post ? $post : get_post((int) $post);
+    if (!$p) {
+        return '';
+    }
+    $slug = $p->post_name !== '' ? $p->post_name : (string) $p->ID;
+    return home_url('/' . $slug . '/');
+}
+
+function wp_insert_post(array $postarr, bool $wp_error = false) {
+    unset($wp_error);
+    $clean = wp_unslash($postarr);
+    $id = !empty($clean['ID']) ? (int) $clean['ID'] : (empty($GLOBALS['__wp_posts']) ? 1000 : (max(array_keys($GLOBALS['__wp_posts'])) + 1));
+    $post = new WP_Post([
+        'ID'               => $id,
+        'post_type'        => (string) ($clean['post_type'] ?? 'post'),
+        'post_status'      => (string) ($clean['post_status'] ?? 'publish'),
+        'post_title'       => (string) ($clean['post_title'] ?? ''),
+        'post_name'        => (string) ($clean['post_name'] ?? ''),
+        'post_content'     => (string) ($clean['post_content'] ?? ''),
+        'post_excerpt'     => (string) ($clean['post_excerpt'] ?? ''),
+        'post_mime_type'   => (string) ($clean['post_mime_type'] ?? ''),
+    ]);
+    $GLOBALS['__wp_posts'][$id] = $post;
+    return $id;
+}
+
+function wp_update_post(array $postarr, bool $wp_error = false) {
+    unset($wp_error);
+    $clean = wp_unslash($postarr);
+    $id = (int) ($clean['ID'] ?? 0);
+    $post = get_post($id);
+    if (!$post) {
+        return new WP_Error('post_not_found', 'Post not found');
+    }
+    foreach (['post_title', 'post_name', 'post_content', 'post_excerpt', 'post_status'] as $k) {
+        if (array_key_exists($k, $clean)) {
+            $post->$k = (string) $clean[$k];
+        }
+    }
+    return $id;
+}
+
+function wp_set_object_terms(int $object_id, $terms, string $taxonomy) {
+    unset($object_id, $terms, $taxonomy);
+    return [1];
+}
+
+function get_post_meta(int $post_id, string $key = '', bool $single = false) {
+    if ($key === '') {
+        return $GLOBALS['__wp_post_meta'][$post_id] ?? [];
+    }
+    if (!isset($GLOBALS['__wp_post_meta'][$post_id][$key])) {
+        return $single ? '' : [];
+    }
+    $val = $GLOBALS['__wp_post_meta'][$post_id][$key];
+    return $single ? $val : [$val];
+}
+
+function update_post_meta(int $post_id, string $key, $value): bool {
+    $GLOBALS['__wp_post_meta'][$post_id][$key] = wp_unslash($value);
+    return true;
+}
+
+function delete_post_meta(int $post_id, string $key): bool {
+    unset($GLOBALS['__wp_post_meta'][$post_id][$key]);
+    return true;
+}
+
+function get_post_thumbnail_id(int $post_id): int {
+    return (int) get_post_meta($post_id, '_thumbnail_id', true);
+}
+
+function wp_get_attachment_url(int $post_id): string {
+    return home_url('/wp-content/uploads/media-' . $post_id . '.jpg');
+}
+
+function get_attached_file(int $post_id): string {
+    return WP_CONTENT_DIR . '/uploads/media-' . $post_id . '.jpg';
+}
+
+function wp_get_attachment_metadata(int $post_id): array {
+    unset($post_id);
+    return ['width' => 800, 'height' => 600, 'filesize' => 12345];
+}
+
+function post_type_exists(string $post_type): bool {
+    return in_array($post_type, ['post', 'page', 'product', 'attachment'], true);
+}
+
+function taxonomy_exists(string $taxonomy): bool {
+    return in_array($taxonomy, ['product_cat', 'product_tag', 'category'], true);
+}
+
+function wp_count_posts(string $type = 'post'): object {
+    $counts = (object) ['publish' => 0, 'draft' => 0, 'private' => 0, 'inherit' => 0];
+    foreach ($GLOBALS['__wp_posts'] as $p) {
+        if ($p instanceof WP_Post && $p->post_type === $type) {
+            $st = $p->post_status;
+            if (property_exists($counts, $st)) {
+                $counts->$st++;
+            }
+        }
+    }
+    return $counts;
+}
+
+function get_term(int $term_id, string $taxonomy = ''): ?WP_Term {
+    $t = $GLOBALS['__wp_terms'][$term_id] ?? null;
+    if ($t instanceof WP_Term && ($taxonomy === '' || $t->taxonomy === $taxonomy)) {
+        return $t;
+    }
+    return null;
+}
+
+function get_terms(array $args = []): array {
+    $tax = (string) ($args['taxonomy'] ?? '');
+    $out = [];
+    foreach ($GLOBALS['__wp_terms'] as $t) {
+        if ($t instanceof WP_Term && ($tax === '' || $t->taxonomy === $tax)) {
+            $out[] = $t;
+        }
+    }
+    return $out;
+}
+
+function wp_count_terms(array $args = []): int {
+    return count(get_terms($args));
+}
+
+function get_term_link(WP_Term $term, string $taxonomy = ''): string {
+    unset($taxonomy);
+    return home_url('/category/' . $term->slug . '/');
+}
+
+function wp_update_term(int $term_id, string $taxonomy, array $args = []) {
+    $t = get_term($term_id, $taxonomy);
+    if (!$t) {
+        return new WP_Error('term_not_found', 'Term not found');
+    }
+    if (isset($args['name'])) {
+        $t->name = (string) $args['name'];
+    }
+    if (isset($args['slug'])) {
+        $t->slug = (string) $args['slug'];
+    }
+    if (isset($args['description'])) {
+        $t->description = (string) $args['description'];
+    }
+    return ['term_id' => $term_id];
+}
+
+function get_term_meta(int $term_id, string $key = '', bool $single = false) {
+    if (!isset($GLOBALS['__wp_term_meta'][$term_id][$key])) {
+        return $single ? '' : [];
+    }
+    $val = $GLOBALS['__wp_term_meta'][$term_id][$key];
+    return $single ? $val : [$val];
+}
+
+function update_term_meta(int $term_id, string $key, $value): bool {
+    $GLOBALS['__wp_term_meta'][$term_id][$key] = wp_unslash($value);
+    return true;
+}
+
+function delete_term_meta(int $term_id, string $key): bool {
+    unset($GLOBALS['__wp_term_meta'][$term_id][$key]);
+    return true;
+}
+
+function wp_get_post_revisions(int $post_id, array $args = []): array {
+    unset($args);
+    return $GLOBALS['__wp_revisions'][$post_id] ?? [];
+}
+
+function get_plugins(): array {
+    return [
+        'sample-plugin/sample-plugin.php' => [
+            'Name'        => 'Sample Plugin',
+            'Version'     => '1.2.3',
+            'RequiresWP'  => '6.4',
+            'RequiresPHP' => '8.1',
+        ],
+        'azom-ops-bridge/azom-ops-bridge.php' => [
+            'Name'        => 'Azom Ops Bridge',
+            'Version'     => '2.0.0',
+            'RequiresWP'  => '6.4',
+            'RequiresPHP' => '8.1',
+        ],
+    ];
+}
+
+function get_mu_plugins(): array {
+    return [
+        '00-loader.php' => ['Name' => 'Azom MU Loader', 'Version' => '1.0.0'],
+    ];
+}
+
+function get_dropins(): array {
+    return [];
+}
+
+function get_file_data(string $file, array $headers): array {
+    $raw = @file_get_contents($file);
+    $out = [];
+    foreach ($headers as $k => $h) {
+        $out[$k] = '';
+        if (is_string($raw) && preg_match('/^' . preg_quote($h, '/') . ':\s*(.+)$/mi', $raw, $m)) {
+            $out[$k] = trim($m[1]);
+        }
+    }
+    return $out;
+}
+
+function is_plugin_active(string $plugin): bool {
+    return in_array($plugin, (array) get_option('active_plugins', []), true);
+}
+
+function is_plugin_active_for_network(string $plugin): bool {
+    unset($plugin);
+    return false;
+}
+
+function activate_plugin(string $plugin, string $redirect = '', bool $network = false, bool $silent = false) {
+    unset($redirect, $network, $silent);
+    $active = (array) get_option('active_plugins', []);
+    if (!in_array($plugin, $active, true)) {
+        $active[] = $plugin;
+        update_option('active_plugins', $active);
+    }
+    return null;
+}
+
+function deactivate_plugins($plugins, bool $silent = false, bool $network = false): void {
+    unset($silent, $network);
+    $list = (array) $plugins;
+    $active = array_values(array_diff((array) get_option('active_plugins', []), $list));
+    update_option('active_plugins', $active);
+}
+
+function wp_clean_plugins_cache(bool $clear_update_cache = true): void {
+    unset($clear_update_cache);
+}
+
+function wp_get_paused_plugins(): array {
+    return $GLOBALS['__wp_paused_plugins'];
+}
+
+function wp_paused_plugins(): object {
+    return new class {
+        public function delete(string $plugin_file): bool {
+            unset($GLOBALS['__wp_paused_plugins'][$plugin_file]);
+            return true;
+        }
+    };
+}
+
+function wp_remote_get(string $url, array $args = []) {
+    unset($args);
+    if (is_callable($GLOBALS['__wp_http_mock'])) {
+        return ($GLOBALS['__wp_http_mock'])($url);
+    }
+    if (strpos($url, 'wp-json/wp/v2/users') !== false) {
+        return ['response' => ['code' => 401], 'body' => '{"code":"rest_forbidden"}'];
+    }
+    if (strpos($url, 'debug.log') !== false || strpos($url, 'azom-ops-vault') !== false || strpos($url, 'azom-ops-snapshots') !== false) {
+        return ['response' => ['code' => 403], 'body' => 'Forbidden'];
+    }
+    return ['response' => ['code' => 200], 'body' => '<html><body><h1>Azom Store</h1></body></html>'];
+}
+
+function wp_remote_retrieve_response_code($resp): int {
+    return is_array($resp) ? (int) ($resp['response']['code'] ?? 0) : 0;
+}
+
+function wp_remote_retrieve_body($resp): string {
+    return is_array($resp) ? (string) ($resp['body'] ?? '') : '';
+}
+
+function count_users(): array {
+    return ['total_users' => 2, 'avail_roles' => ['administrator' => 1, 'customer' => 1]];
+}
+
+function get_core_checksums(string $version, string $locale) {
+    unset($version, $locale);
+    return false;
+}
+
+function _get_cron_array(): array {
+    return $GLOBALS['__wp_cron'];
+}
+
+function wp_schedule_single_event(int $timestamp, string $hook, array $args = []): bool {
+    $key = md5(serialize($args));
+    $GLOBALS['__wp_cron'][$timestamp][$hook][$key] = [
+        'schedule' => false,
+        'args'     => $args,
+    ];
+    return true;
+}
+
+function wp_clear_scheduled_hook(string $hook): int {
+    $removed = 0;
+    foreach ($GLOBALS['__wp_cron'] as $ts => $hooks) {
+        if (isset($hooks[$hook])) {
+            unset($GLOBALS['__wp_cron'][$ts][$hook]);
+            $removed++;
+        }
+    }
+    return $removed;
+}
+
+function spawn_cron(): bool {
+    return true;
+}
+
+// Seed sample posts/pages/attachments/terms for SEO and Woo diagnostics.
+$GLOBALS['__wp_posts'][101] = new WP_Post(['ID' => 101, 'post_type' => 'page', 'post_status' => 'publish', 'post_title' => 'Shop', 'post_name' => 'shop', 'post_content' => 'Shop page']);
+$GLOBALS['__wp_posts'][102] = new WP_Post(['ID' => 102, 'post_type' => 'page', 'post_status' => 'publish', 'post_title' => 'Cart', 'post_name' => 'cart', 'post_content' => '[woocommerce_cart]']);
+$GLOBALS['__wp_posts'][103] = new WP_Post(['ID' => 103, 'post_type' => 'page', 'post_status' => 'publish', 'post_title' => 'Checkout', 'post_name' => 'checkout', 'post_content' => '[woocommerce_checkout]']);
+$GLOBALS['__wp_posts'][104] = new WP_Post(['ID' => 104, 'post_type' => 'page', 'post_status' => 'publish', 'post_title' => 'My Account', 'post_name' => 'my-account', 'post_content' => '[woocommerce_my_account]']);
+$GLOBALS['__wp_posts'][201] = new WP_Post(['ID' => 201, 'post_type' => 'product', 'post_status' => 'publish', 'post_title' => 'CarPlay Adapter Pro', 'post_name' => 'carplay-adapter-pro', 'post_content' => '<p>Wireless CarPlay</p>']);
+$GLOBALS['__wp_posts'][202] = new WP_Post(['ID' => 202, 'post_type' => 'product', 'post_status' => 'publish', 'post_title' => 'CarPlay Mini', 'post_name' => 'carplay-mini', 'post_content' => '<p>Compact CarPlay</p>']);
+$GLOBALS['__wp_posts'][301] = new WP_Post(['ID' => 301, 'post_type' => 'attachment', 'post_status' => 'inherit', 'post_title' => 'Adapter Photo', 'post_mime_type' => 'image/jpeg', 'post_parent' => 201]);
+$GLOBALS['__wp_posts'][302] = new WP_Post(['ID' => 302, 'post_type' => 'attachment', 'post_status' => 'inherit', 'post_title' => 'Mini Photo', 'post_mime_type' => 'image/jpeg', 'post_parent' => 202]);
+$GLOBALS['__wp_terms'][401] = new WP_Term(['term_id' => 401, 'taxonomy' => 'product_cat', 'name' => 'CarPlay', 'slug' => 'carplay', 'count' => 2]);
+
+// Load the real plugin entrypoint (loads all 9 includes/ classes and hooks).
+require_once $plugin_src_dir . '/azom-ops-bridge.php';
+
+// ---------------------------------------------------------------------------
+// Test Harness Helpers
+// ---------------------------------------------------------------------------
+
+$tests_passed = 0;
+$tests_failed = 0;
+$failures = [];
+
+function assert_true($cond, string $msg): void {
+    if (!$cond) {
+        throw new RuntimeException("Assertion failed: {$msg}");
+    }
+}
+
+function assert_same($expected, $actual, string $msg): void {
+    if ($expected !== $actual) {
+        $e = var_export($expected, true);
+        $a = var_export($actual, true);
+        throw new RuntimeException("Assertion failed ({$msg}): expected {$e}, got {$a}");
+    }
+}
+
+function assert_contains(string $needle, string $haystack, string $msg): void {
+    if (strpos($haystack, $needle) === false) {
+        throw new RuntimeException("Assertion failed ({$msg}): '{$needle}' not found in '{$haystack}'");
+    }
+}
+
+function sign_request(
+    WP_REST_Request $req,
+    string $secret = AZOM_TEST_PRIMARY_SECRET,
+    ?int $ts = null,
+    ?string $nonce = null
+): void {
+    $timestamp = (string) ($ts ?? time());
+    $nonce_val = $nonce ?? bin2hex(random_bytes(16));
+    $route = $req->get_route();
+    $qp = $req->get_query_params();
+    unset($qp['rest_route'], $qp['_method'], $qp['_envelope']);
+    $target = $route;
+    if (!empty($qp)) {
+        ksort($qp, SORT_STRING);
+        $qs = http_build_query($qp, '', '&', PHP_QUERY_RFC3986);
+        if ($qs !== '') {
+            $target .= '?' . $qs;
+        }
+    }
+    $body_hash = hash('sha256', $req->get_body());
+    $canonical = $timestamp . "\n" . $nonce_val . "\n" . $req->get_method() . "\n" . $target . "\n" . $body_hash;
+    $sig = hash_hmac('sha256', $canonical, $secret);
+    $req->set_header('X-Azom-Timestamp', $timestamp);
+    $req->set_header('X-Azom-Nonce', $nonce_val);
+    $req->set_header('X-Azom-Signature', $sig);
+}
+
+function make_json_request(string $method, string $route, array $body = [], array $query = []): WP_REST_Request {
+    $req = new WP_REST_Request($method, $route);
+    if (!empty($query)) {
+        $req->set_query_params($query);
+    }
+    if (!empty($body) || strtoupper($method) === 'POST') {
+        $req->set_header('Content-Type', 'application/json');
+        $req->set_body((string) json_encode($body));
+    }
+    return $req;
+}
+
+function run_test(string $name, callable $fn): void {
+    global $tests_passed, $tests_failed, $failures;
+    $_SERVER['REMOTE_ADDR'] = '127.0.0.1';
+    $_SERVER['REQUEST_URI'] = '/wp-json/azom-ops/v1/health';
+    $_GET = [];
+    $GLOBALS['__wp_http_mock'] = null;
+    $GLOBALS['__wp_last_json'] = null;
+    try {
+        $fn();
+        $tests_passed++;
+        echo "[PASS] {$name}\n";
+    } catch (Throwable $e) {
+        $tests_failed++;
+        $failures[] = "{$name}: {$e->getMessage()}";
+        echo "[FAIL] {$name}: {$e->getMessage()}\n";
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Plugin registration + Azom_Ops_Bridge_Auth tests
+// ---------------------------------------------------------------------------
+
+run_test('plugin_registers_44_authenticated_routes', static function (): void {
+    $GLOBALS['__wp_rest_routes'] = [];
+    do_action('rest_api_init');
+    assert_same(44, count($GLOBALS['__wp_rest_routes']), 'expected 44 registered REST route entries');
+    foreach ($GLOBALS['__wp_rest_routes'] as $entry) {
+        assert_same(
+            [Azom_Ops_Bridge_Auth::class, 'verify_request'],
+            $entry['args']['permission_callback'] ?? null,
+            'permission_callback must verify HMAC on ' . ($entry['route'] ?? '')
+        );
+    }
+});
+
+run_test('auth_hmac_rfc3986_query_skew_replay_dual_secret_cidr_and_rate_limit', static function (): void {
+    // Canonical query signing with nested path='inc/foo.php' (%2F) and excluded WP routing vars.
+    $req = new WP_REST_Request('GET', '/azom-ops/v1/snapshot');
+    $req->set_query_params([
+        'slug'       => 'mock-theme',
+        'path'       => 'inc/foo.php',
+        'kind'       => 'theme_file',
+        'rest_route' => '/azom-ops/v1/snapshot',
+        '_envelope'  => '1',
+    ]);
+    $fixed_nonce = bin2hex(random_bytes(16));
+    sign_request($req, AZOM_TEST_PRIMARY_SECRET, time(), $fixed_nonce);
+    assert_same(true, Azom_Ops_Bridge_Auth::verify_request($req), 'RFC 3986 %2F canonical HMAC should verify');
+    assert_same('primary', Azom_Ops_Bridge_Auth::get_last_key_slot(), 'primary key slot expected');
+
+    // Replay rejection with same nonce (DB table).
+    $replay = Azom_Ops_Bridge_Auth::verify_request($req);
+    assert_true(is_wp_error($replay), 'replayed nonce must fail');
+    assert_same('azom_bridge_replay', $replay->get_error_code(), 'replay error code');
+    assert_same(401, $replay->get_error_data()['status'] ?? 0, 'replay HTTP 401');
+
+    // Fallback option nonce path when DB table write fails.
+    $GLOBALS['wpdb']->force_nonce_table_fail = true;
+    $fb_req = new WP_REST_Request('GET', '/azom-ops/v1/health');
+    $fb_nonce = bin2hex(random_bytes(16));
+    sign_request($fb_req, AZOM_TEST_PRIMARY_SECRET, time(), $fb_nonce);
+    assert_same(true, Azom_Ops_Bridge_Auth::verify_request($fb_req), 'fallback option nonce should pass first use');
+    $fb_replay = Azom_Ops_Bridge_Auth::verify_request($fb_req);
+    assert_true(is_wp_error($fb_replay) && $fb_replay->get_error_code() === 'azom_bridge_replay', 'fallback replay rejected');
+    $GLOBALS['wpdb']->force_nonce_table_fail = false;
+
+    // Timestamp skew (> 300s).
+    $skew_req = new WP_REST_Request('GET', '/azom-ops/v1/health');
+    sign_request($skew_req, AZOM_TEST_PRIMARY_SECRET, time() - 360);
+    $skew_res = Azom_Ops_Bridge_Auth::verify_request($skew_req);
+    assert_true(is_wp_error($skew_res) && $skew_res->get_error_code() === 'azom_bridge_expired', 'skew rejected');
+    assert_same(401, $skew_res->get_error_data()['status'] ?? 0, 'skew HTTP 401');
+
+    // Dual-secret rotation with AZOM_BRIDGE_SECRET_PREVIOUS -> secondary slot.
+    $rot_req = new WP_REST_Request('GET', '/azom-ops/v1/health');
+    sign_request($rot_req, AZOM_TEST_PREV_SECRET);
+    assert_same(true, Azom_Ops_Bridge_Auth::verify_request($rot_req), 'previous secret must verify');
+    assert_same('secondary', Azom_Ops_Bridge_Auth::get_last_key_slot(), 'secondary slot expected');
+
+    // CIDR IPv4 + IPv6 allowlist.
+    $_SERVER['REMOTE_ADDR'] = '10.20.4.55';
+    $cidr_v4 = new WP_REST_Request('GET', '/azom-ops/v1/health');
+    sign_request($cidr_v4);
+    assert_same(true, Azom_Ops_Bridge_Auth::verify_request($cidr_v4), 'IPv4 CIDR allowed');
+
+    $_SERVER['REMOTE_ADDR'] = '2001:db8::42';
+    $cidr_v6 = new WP_REST_Request('GET', '/azom-ops/v1/health');
+    sign_request($cidr_v6);
+    assert_same(true, Azom_Ops_Bridge_Auth::verify_request($cidr_v6), 'IPv6 CIDR allowed');
+
+    $_SERVER['REMOTE_ADDR'] = '10.21.0.1';
+    $denied = Azom_Ops_Bridge_Auth::verify_request($cidr_v6);
+    assert_true(is_wp_error($denied) && $denied->get_error_code() === 'azom_bridge_ip_denied', 'outside CIDR denied');
+    assert_same(403, $denied->get_error_data()['status'] ?? 0, 'IP denied HTTP 403');
+
+    // IP rate limiting (30 failures in 300s -> 429).
+    $_SERVER['REMOTE_ADDR'] = '10.20.88.77';
+    for ($i = 0; $i < 30; $i++) {
+        $bad = new WP_REST_Request('GET', '/azom-ops/v1/health');
+        $bad->set_header('X-Azom-Timestamp', (string) time());
+        $bad->set_header('X-Azom-Nonce', bin2hex(random_bytes(16)));
+        $bad->set_header('X-Azom-Signature', str_repeat('0', 64));
+        $r = Azom_Ops_Bridge_Auth::verify_request($bad);
+        assert_true(is_wp_error($r) && $r->get_error_code() === 'azom_bridge_sig_invalid', 'failure ' . $i);
+    }
+    $valid_blocked = new WP_REST_Request('GET', '/azom-ops/v1/health');
+    sign_request($valid_blocked);
+    $rl = Azom_Ops_Bridge_Auth::verify_request($valid_blocked);
+    assert_true(is_wp_error($rl) && $rl->get_error_code() === 'azom_bridge_rate_limited', 'rate limit triggered');
+    assert_same(429, $rl->get_error_data()['status'] ?? 0, 'rate limit HTTP 429');
+});
+
+run_test('auth_is_bridge_request_path_and_audit_ring_buffer', static function (): void {
+    $_SERVER['REQUEST_URI'] = '/wp-json/azom-ops/v1/health';
+    assert_true(Azom_Ops_Bridge_Auth::is_bridge_request_path(), 'standard wp-json path');
+
+    $_SERVER['REQUEST_URI'] = '/shop/wp-json/azom-ops/v1/seo/overview?foo=1';
+    assert_true(Azom_Ops_Bridge_Auth::is_bridge_request_path(), 'single-subdir wp-json path');
+
+    $_SERVER['REQUEST_URI'] = '/a/b/azom-ops/v1/health';
+    $_GET = [];
+    assert_true(!Azom_Ops_Bridge_Auth::is_bridge_request_path(), 'multi-segment prefix rejected');
+
+    $_SERVER['REQUEST_URI'] = '/wp-json/wp/v2/azom-ops/v1/health';
+    assert_true(!Azom_Ops_Bridge_Auth::is_bridge_request_path(), 'nested wp/v2 prefix rejected');
+
+    $_SERVER['REQUEST_URI'] = '/index.php';
+    $_GET = ['rest_route' => ['/azom-ops/v1/health']];
+    assert_true(!Azom_Ops_Bridge_Auth::is_bridge_request_path(), 'array rest_route safely rejected');
+
+    $_GET = ['rest_route' => '/azom-ops/v1/health'];
+    assert_true(Azom_Ops_Bridge_Auth::is_bridge_request_path(), 'string rest_route accepted');
+
+    // Audit ring buffer capped at 100 entries.
+    delete_option('azom_ops_bridge_audit_log');
+    for ($i = 1; $i <= 105; $i++) {
+        Azom_Ops_Bridge_Auth::record_audit_event('/azom-ops/v1/health?secret=abc', 'get', 200, 'chg-' . $i, 'primary');
+    }
+    $log = Azom_Ops_Bridge_Auth::get_audit_log(100);
+    assert_same(100, count($log), 'audit ring buffer capped at 100');
+    assert_same('chg-105', $log[0]['change_id'], 'newest audit entry first');
+    assert_same('/azom-ops/v1/health', $log[0]['route'], 'query stripped from audit route');
+    assert_same('GET', $log[0]['method'], 'method uppercased');
+});
+
+// ---------------------------------------------------------------------------
+// 2. Azom_Ops_Bridge_Health & Azom_Ops_Bridge_Translations tests
+// ---------------------------------------------------------------------------
+
+run_test('health_capabilities_etag_304_and_translations_404', static function (): void {
+    $health_resp = Azom_Ops_Bridge_Health::handle_health(new WP_REST_Request('GET', '/azom-ops/v1/health'));
+    assert_same(200, $health_resp->get_status(), '/health status');
+    $hdata = $health_resp->get_data();
+    assert_same(2, $hdata['schema_version'], 'schema_version 2');
+    assert_same('2.0.0', $hdata['bridge_version'], 'bridge_version 2.0.0');
+    assert_same(false, $hdata['vault_in_uploads'], 'vault outside uploads');
+    assert_true(in_array('async_jobs', $hdata['capabilities'], true), 'async_jobs capability');
+
+    $etag = $health_resp->get_headers()['ETag'] ?? '';
+    assert_true($etag !== '', 'ETag header set');
+
+    $cond_req = new WP_REST_Request('GET', '/azom-ops/v1/health');
+    $cond_req->set_header('If-None-Match', $etag);
+    $cond_resp = Azom_Ops_Bridge_Health::handle_health($cond_req);
+    assert_same(304, $cond_resp->get_status(), 'ETag match returns 304');
+    assert_same(null, $cond_resp->get_data(), '304 response body is null');
+
+    $cap_resp = Azom_Ops_Bridge_Health::handle_capabilities(new WP_REST_Request('GET', '/azom-ops/v1/capabilities'));
+    assert_same(200, $cap_resp->get_status(), '/capabilities 200');
+    assert_same(2, $cap_resp->get_data()['schema_version'], '/capabilities schema_version 2');
+
+    // Nonexistent post_id -> 404 post_not_found.
+    $tr_404_req = new WP_REST_Request('GET', '/azom-ops/v1/translations');
+    $tr_404_req->set_query_params(['post_id' => 999999]);
+    $tr_404 = Azom_Ops_Bridge_Translations::handle_translations($tr_404_req);
+    assert_same(404, $tr_404->get_status(), 'missing post_id returns 404');
+    assert_same('post_not_found', $tr_404->get_data()['error_code'], 'post_not_found error_code');
+
+    $tr_ok_req = new WP_REST_Request('GET', '/azom-ops/v1/translations');
+    $tr_ok_req->set_query_params(['post_id' => 201]);
+    $tr_ok = Azom_Ops_Bridge_Translations::handle_translations($tr_ok_req);
+    assert_same(200, $tr_ok->get_status(), 'valid post_id returns 200');
+});
+
+// ---------------------------------------------------------------------------
+// 3. Azom_Ops_Bridge_Ops tests
+// ---------------------------------------------------------------------------
+
+run_test('ops_maintenance_blocks_woo_cache_flush_canary_and_options', static function (): void {
+    // Enable maintenance mode.
+    $m_on = Azom_Ops_Bridge_Ops::handle_maintenance(make_json_request('POST', '/azom-ops/v1/maintenance', [
+        'enabled'          => true,
+        'duration_seconds' => 120,
+    ]));
+    assert_same(200, $m_on->get_status(), 'maintenance on');
+    assert_true(Azom_Ops_Bridge_Ops::is_maintenance_active(), 'maintenance active');
+
+    // Woo Store API blocked with 503 while bridge route allowed.
+    $_SERVER['REQUEST_URI'] = '/wp-json/wc/store/v1/checkout';
+    $wc_req = new WP_REST_Request('POST', '/wc/store/v1/checkout');
+    $blocked = Azom_Ops_Bridge_Ops::maybe_block_rest_maintenance(null, null, $wc_req);
+    assert_true($blocked instanceof WP_REST_Response, 'Woo Store API blocked');
+    assert_same(503, $blocked->get_status(), 'Woo Store API 503');
+
+    $_SERVER['REQUEST_URI'] = '/wp-json/azom-ops/v1/health';
+    $bridge_req = new WP_REST_Request('GET', '/azom-ops/v1/health');
+    assert_same(null, Azom_Ops_Bridge_Ops::maybe_block_rest_maintenance(null, null, $bridge_req), 'bridge route exempted');
+
+    // wc-ajax=checkout blocked with 503.
+    $_SERVER['REQUEST_URI'] = '/?wc-ajax=checkout';
+    $_GET['wc-ajax'] = 'checkout';
+    Azom_Ops_Bridge_Ops::maybe_block_ajax_maintenance();
+    assert_same(503, $GLOBALS['__wp_last_json']['status'] ?? 0, 'wc-ajax=checkout blocked 503');
+    $_GET = [];
+
+    // Disable maintenance mode.
+    $m_off = Azom_Ops_Bridge_Ops::handle_maintenance(make_json_request('POST', '/azom-ops/v1/maintenance', ['enabled' => false]));
+    assert_same(200, $m_off->get_status(), 'maintenance off');
+    assert_true(!Azom_Ops_Bridge_Ops::is_maintenance_active(), 'maintenance inactive');
+
+    // Cache flush: full vs scoped post_ids / urls.
+    $cf_all = Azom_Ops_Bridge_Ops::handle_cache_flush(make_json_request('POST', '/azom-ops/v1/cache/flush', []));
+    assert_same('all', $cf_all->get_data()['scope'], 'full cache flush');
+
+    $cf_posts = Azom_Ops_Bridge_Ops::handle_cache_flush(make_json_request('POST', '/azom-ops/v1/cache/flush', [
+        'scope'    => 'post_ids',
+        'post_ids' => [201, 202],
+    ]));
+    assert_same(200, $cf_posts->get_status(), 'post_ids cache flush');
+    assert_same('post_ids', $cf_posts->get_data()['scope'], 'post_ids scope');
+    assert_same(2, $cf_posts->get_data()['count'], '2 post_ids flushed');
+
+    $cf_urls = Azom_Ops_Bridge_Ops::handle_cache_flush(make_json_request('POST', '/azom-ops/v1/cache/flush', [
+        'scope' => 'urls',
+        'urls'  => ['/shop/', home_url('/cart/')],
+    ]));
+    assert_same(200, $cf_urls->get_status(), 'urls cache flush');
+    assert_same('urls', $cf_urls->get_data()['scope'], 'urls scope');
+
+    // Canary probe & blocked /wp-cron.php.
+    $canary_ok = Azom_Ops_Bridge_Ops::handle_canary_probe(make_json_request('POST', '/azom-ops/v1/health/canary', [
+        'canary_paths' => ['/', '/shop/'],
+    ]));
+    assert_same(200, $canary_ok->get_status(), 'canary probe 200');
+    assert_same(true, $canary_ok->get_data()['ok'], 'canary ok');
+
+    $canary_cron = Azom_Ops_Bridge_Ops::handle_canary_probe(make_json_request('POST', '/azom-ops/v1/health/canary', [
+        'canary_paths' => ['/wp-cron.php'],
+    ]));
+    assert_same(400, $canary_cron->get_status(), '/wp-cron.php canary rejected');
+    assert_same('blocked_canary_path', $canary_cron->get_data()['error_code'], 'blocked_canary_path code');
+
+    // Options allowlist / forbidden / expected_before_sha256.
+    $opts_forb = Azom_Ops_Bridge_Ops::handle_options_get(
+        make_json_request('GET', '/azom-ops/v1/options', [], ['keys' => 'siteurl'])
+    );
+    assert_same(403, $opts_forb->get_status(), 'forbidden option 403');
+    assert_same('forbidden_option', $opts_forb->get_data()['error_code'], 'forbidden_option code');
+
+    $opts_get = Azom_Ops_Bridge_Ops::handle_options_get(
+        make_json_request('GET', '/azom-ops/v1/options', [], ['keys' => 'blogname,woocommerce_currency'])
+    );
+    assert_same(200, $opts_get->get_status(), 'allowed options 200');
+    assert_same('NOK', $opts_get->get_data()['options']['woocommerce_currency'], 'woocommerce_currency read');
+
+    $opts_blogname = Azom_Ops_Bridge_Ops::handle_options_get(
+        make_json_request('GET', '/azom-ops/v1/options', [], ['keys' => 'blogname'])
+    );
+    assert_same(200, $opts_blogname->get_status(), 'single option 200');
+    $before_sha = $opts_blogname->get_data()['sha256'];
+
+    $opts_stale = Azom_Ops_Bridge_Ops::handle_options_apply(make_json_request('POST', '/azom-ops/v1/options/apply', [
+        'change_id'              => 'opt-chg-0001',
+        'options'                => ['blogname' => 'New Name'],
+        'expected_before_sha256' => str_repeat('0', 64),
+    ]));
+    assert_same(409, $opts_stale->get_status(), 'stale sha256 returns 409');
+
+    $opts_ok = Azom_Ops_Bridge_Ops::handle_options_apply(make_json_request('POST', '/azom-ops/v1/options/apply', [
+        'change_id'              => 'opt-chg-0002',
+        'options'                => ['blogname' => 'Updated Azom Shop'],
+        'expected_before_sha256' => $before_sha,
+    ]));
+    assert_same(200, $opts_ok->get_status(), 'options apply 200');
+    assert_same('Updated Azom Shop', get_option('blogname'), 'blogname updated');
+});
+
+// ---------------------------------------------------------------------------
+// 4. Azom_Ops_Bridge_Snapshots tests
+// ---------------------------------------------------------------------------
+
+run_test('snapshots_vault_self_protection_dry_run_locks_files_styles_and_rollback', static function (): void {
+    $snap_dir = Azom_Ops_Bridge_Snapshots::snapshot_dir();
+    assert_contains('/azom-ops-vault/snapshots', str_replace('\\', '/', $snap_dir), 'vault outside uploads');
+    assert_same(false, Azom_Ops_Bridge_Snapshots::is_vault_in_uploads(), 'vault_in_uploads is false');
+    assert_true(is_file($snap_dir . '/.htaccess'), '.htaccess hardening created');
+
+    // Self-protection: plugin slug + mu_plugin empty slug targeting azom-ops-bridge.php.
+    $self_plugin = Azom_Ops_Bridge_Snapshots::handle_apply(make_json_request('POST', '/azom-ops/v1/apply', [
+        'change_id' => 'chg-self-001',
+        'kind'      => 'plugin',
+        'slug'      => 'azom-ops-bridge',
+        'files'     => [['path' => 'azom-ops-bridge.php', 'op' => 'updated', 'content_b64' => base64_encode('<?php')]],
+    ]));
+    assert_same(400, $self_plugin->get_status(), 'plugin self-protection 400');
+    assert_same('blocked_slug', $self_plugin->get_data()['error_code'], 'blocked_slug');
+
+    $self_mu = Azom_Ops_Bridge_Snapshots::handle_apply(make_json_request('POST', '/azom-ops/v1/apply', [
+        'change_id' => 'chg-self-002',
+        'kind'      => 'mu_plugin',
+        'slug'      => '',
+        'files'     => [['path' => 'azom-ops-bridge.php', 'op' => 'updated', 'content_b64' => base64_encode('<?php')]],
+    ]));
+    assert_same(400, $self_mu->get_status(), 'mu_plugin empty-slug self-protection 400');
+    assert_same('blocked_slug', $self_mu->get_data()['error_code'], 'mu_plugin blocked_slug');
+
+    // dry_run does not mutate disk or create snapshot.
+    $css_path = WP_CONTENT_DIR . '/themes/mock-theme/style.css';
+    $orig_css = (string) file_get_contents($css_path);
+    $new_css = $orig_css . "/* updated */\n";
+    $dry = Azom_Ops_Bridge_Snapshots::handle_apply(make_json_request('POST', '/azom-ops/v1/apply', [
+        'change_id' => 'chg-dry-0001',
+        'kind'      => 'theme',
+        'slug'      => 'mock-theme',
+        'dry_run'   => true,
+        'files'     => [['path' => 'style.css', 'op' => 'updated', 'content_b64' => base64_encode($new_css)]],
+    ]));
+    assert_same(200, $dry->get_status(), 'dry_run 200');
+    assert_same(true, $dry->get_data()['dry_run'], 'dry_run flag true');
+    assert_same($orig_css, file_get_contents($css_path), 'dry_run left file unchanged');
+    assert_true(!is_file($snap_dir . '/snap-chg-dry-0001.json'), 'dry_run wrote no snapshot');
+
+    // apply_lock_busy returns 409.
+    set_transient('azom_ops_apply_lock', 'other-chg', 60);
+    $locked = Azom_Ops_Bridge_Snapshots::handle_apply(make_json_request('POST', '/azom-ops/v1/apply', [
+        'change_id' => 'chg-lock-0001',
+        'kind'      => 'theme',
+        'slug'      => 'mock-theme',
+        'files'     => [['path' => 'style.css', 'op' => 'updated', 'content_b64' => base64_encode($new_css)]],
+    ]));
+    assert_same(409, $locked->get_status(), 'apply lock 409');
+    assert_same('apply_lock_busy', $locked->get_data()['error_code'], 'apply_lock_busy');
+    delete_transient('azom_ops_apply_lock');
+
+    // Real apply + duplicate_change_id + rollback by change_id only.
+    $applied = Azom_Ops_Bridge_Snapshots::handle_apply(make_json_request('POST', '/azom-ops/v1/apply', [
+        'change_id' => 'chg-real-0001',
+        'kind'      => 'theme',
+        'slug'      => 'mock-theme',
+        'files'     => [['path' => 'style.css', 'op' => 'updated', 'content_b64' => base64_encode($new_css)]],
+    ]));
+    assert_same(200, $applied->get_status(), 'real apply 200');
+    assert_same($new_css, file_get_contents($css_path), 'file updated');
+
+    $dup = Azom_Ops_Bridge_Snapshots::handle_apply(make_json_request('POST', '/azom-ops/v1/apply', [
+        'change_id' => 'chg-real-0001',
+        'kind'      => 'theme',
+        'slug'      => 'mock-theme',
+        'files'     => [['path' => 'style.css', 'op' => 'updated', 'content_b64' => base64_encode($new_css)]],
+    ]));
+    assert_same(409, $dup->get_status(), 'duplicate change_id 409');
+    assert_same('duplicate_change_id', $dup->get_data()['error_code'], 'duplicate_change_id');
+
+    $rb = Azom_Ops_Bridge_Snapshots::handle_rollback(make_json_request('POST', '/azom-ops/v1/rollback', [
+        'change_id'    => 'chg-real-0001',
+        'probe_health' => true,
+    ]));
+    assert_same(200, $rb->get_status(), 'rollback 200');
+    assert_same($orig_css, file_get_contents($css_path), 'file restored by rollback');
+
+    // files/tree & files/search (excludes .env and secret-keys.php, scrubs secrets).
+    $tree = Azom_Ops_Bridge_Snapshots::handle_files_tree(make_json_request('GET', '/azom-ops/v1/files/tree', [], [
+        'kind' => 'plugin',
+        'slug' => 'sample-plugin',
+    ]));
+    assert_same(200, $tree->get_status(), 'files/tree 200');
+    $paths = array_column($tree->get_data()['entries'], 'path');
+    assert_true(in_array('helper.php', $paths, true), 'helper.php in tree');
+    assert_true(!in_array('.env', $paths, true), '.env excluded');
+    assert_true(!in_array('secret-keys.php', $paths, true), 'secret-keys.php excluded');
+
+    $search = Azom_Ops_Bridge_Snapshots::handle_files_search(make_json_request('POST', '/azom-ops/v1/files/search', [
+        'kind'  => 'plugin',
+        'slug'  => 'sample-plugin',
+        'query' => 'api_key',
+    ]));
+    assert_same(200, $search->get_status(), 'files/search 200');
+    assert_true(count($search->get_data()['matches']) >= 1, 'found api_key match');
+    $match_text = (string) $search->get_data()['matches'][0]['text'];
+    assert_true(strpos($match_text, 'secret_inside_plugin_helper') === false, 'secret scrubbed in search excerpt');
+
+    // theme/architecture & theme/custom-styles.
+    $arch = Azom_Ops_Bridge_Snapshots::handle_theme_architecture(new WP_REST_Request('GET', '/azom-ops/v1/theme/architecture'));
+    assert_same(200, $arch->get_status(), 'theme/architecture 200');
+    assert_true(!empty($arch->get_data()['theme_json']['exists']), 'theme.json detected');
+    assert_true(count($arch->get_data()['woocommerce_overrides']) >= 1, 'woo overrides detected');
+
+    $bad_css = Azom_Ops_Bridge_Snapshots::handle_apply_custom_styles(make_json_request('POST', '/azom-ops/v1/theme/custom-styles', [
+        'kind'    => 'custom_css',
+        'content' => 'body { color: red; } <script>alert(1)</script>',
+    ]));
+    assert_same(422, $bad_css->get_status(), 'unsafe css tag 422');
+
+    $good_css = Azom_Ops_Bridge_Snapshots::handle_apply_custom_styles(make_json_request('POST', '/azom-ops/v1/theme/custom-styles', [
+        'kind'    => 'custom_css',
+        'content' => '.azom-banner { display: block; }',
+    ]));
+    assert_same(200, $good_css->get_status(), 'custom_css apply 200');
+    $got_css = Azom_Ops_Bridge_Snapshots::handle_get_custom_styles(make_json_request('GET', '/azom-ops/v1/theme/custom-styles', [], ['kind' => 'custom_css']));
+    assert_same('.azom-banner { display: block; }', $got_css->get_data()['content'], 'custom_css persisted');
+});
+
+// ---------------------------------------------------------------------------
+// 5. Azom_Ops_Bridge_Plugins tests
+// ---------------------------------------------------------------------------
+
+run_test('plugins_scrub_prune_target_version_and_hook_attribution', static function (): void {
+    $raw = 'JSON {"api_key":"secret123456"} PHP [\'token\' => \'tok987654\'] '
+        . 'Stripe sk_live_1234567890abcdef1234 rk_test_abcdef1234567890 whsec_abcdef1234567890 '
+        . 'Email kund@example.se IP 192.168.10.25 IPv6 2001:db8::1 '
+        . 'Phone +46 70 123 45 67 Time 12:34:56 Class Azom_Ops::boot';
+    $scrubbed = Azom_Ops_Bridge_Plugins::scrub_text($raw);
+    foreach (['secret123456', 'tok987654', 'sk_live_', 'rk_test_', 'whsec_', 'kund@example.se', '192.168.10.25', '2001:db8::1', '+46 70 123 45 67'] as $leak) {
+        assert_true(strpos($scrubbed, $leak) === false, "scrub_text leaked {$leak}: {$scrubbed}");
+    }
+    assert_contains('[REDACTED_EMAIL]', $scrubbed, 'email redacted');
+    assert_contains('[REDACTED_IP]', $scrubbed, 'IP redacted');
+    assert_contains('[REDACTED_PHONE]', $scrubbed, 'phone redacted');
+    assert_contains('12:34:56', $scrubbed, 'timestamp preserved');
+    assert_contains('Azom_Ops::boot', $scrubbed, 'Class::method preserved');
+
+    // Prune plugin backups.
+    $bdir = Azom_Ops_Bridge_Plugins::plugin_backup_dir();
+    assert_contains('/azom-ops-vault/plugin-backups', str_replace('\\', '/', $bdir), 'plugin backup dir in vault');
+    for ($i = 1; $i <= 4; $i++) {
+        $f = $bdir . "/pbackup-chg000{$i}-sample-plugin.zip";
+        file_put_contents($f, str_repeat('x', 100));
+        @touch($f, time() - (100 - $i * 10));
+    }
+    $prune = Azom_Ops_Bridge_Plugins::prune_plugin_backups(2, 100000);
+    assert_same(2, $prune['deleted_count'], 'pruned 2 oldest plugin backups');
+    assert_same(2, $prune['remaining_count'], 'kept 2 newest plugin backups');
+
+    // target_version_unavailable when update transient missing.
+    $GLOBALS['__wp_site_transients'] = [];
+    $upd_409 = Azom_Ops_Bridge_Plugins::handle_update(make_json_request('POST', '/azom-ops/v1/plugins/update', [
+        'change_id'      => 'plu-test-0001',
+        'plugin_file'    => 'sample-plugin/sample-plugin.php',
+        'target_version' => '2.0.0',
+    ]));
+    assert_same(409, $upd_409->get_status(), 'target_version_unavailable 409');
+    assert_same('target_version_unavailable', $upd_409->get_data()['error_code'], 'target_version_unavailable code');
+
+    // Hook source attribution in handle_diagnostics.
+    require_once WP_PLUGIN_DIR . '/sample-plugin/sample-plugin.php';
+    require_once WP_CONTENT_DIR . '/themes/mock-theme/functions.php';
+    require_once WPMU_PLUGIN_DIR . '/00-loader.php';
+    add_action('azom_diag_hook', 'azom_test_sample_plugin_cb', 10);
+    add_action('azom_diag_hook', 'azom_test_theme_cb', 20);
+    add_action('azom_diag_hook', 'azom_test_mu_cb', 30);
+
+    $diag = Azom_Ops_Bridge_Plugins::handle_diagnostics(make_json_request('GET', '/azom-ops/v1/plugins/diagnostics', [], [
+        'hooks' => 'azom_diag_hook',
+    ]));
+    assert_same(200, $diag->get_status(), 'plugins/diagnostics 200');
+    $hooks = $diag->get_data()['hook_map']['azom_diag_hook'] ?? [];
+    assert_same(3, count($hooks), '3 hook callbacks inspected');
+    assert_same('plugin:sample-plugin', $hooks[0]['source'], 'plugin source attribution');
+    assert_same('theme:mock-theme', $hooks[1]['source'], 'theme source attribution');
+    assert_same('mu_plugin', $hooks[2]['source'], 'mu_plugin source attribution');
+});
+
+// ---------------------------------------------------------------------------
+// 6. Azom_Ops_Bridge_Seo tests
+// ---------------------------------------------------------------------------
+
+run_test('seo_validation_batch_meta_media_redirects_and_diagnostics', static function (): void {
+    // Non-scalar field -> 400 invalid_field_type.
+    $bad_type = Azom_Ops_Bridge_Seo::handle_update_meta(make_json_request('POST', '/azom-ops/v1/seo/meta', [
+        'change_id'   => 'seo-chg-001',
+        'object_type' => 'product',
+        'object_id'   => 201,
+        'fields'      => ['meta_title' => ['array_not_allowed']],
+    ]));
+    assert_same(400, $bad_type->get_status(), 'non-scalar field 400');
+    assert_same('invalid_field_type', $bad_type->get_data()['error_code'], 'invalid_field_type');
+
+    // Invalid canonical URL -> 400 invalid_canonical_url.
+    $bad_canon = Azom_Ops_Bridge_Seo::handle_update_meta(make_json_request('POST', '/azom-ops/v1/seo/meta', [
+        'change_id'   => 'seo-chg-002',
+        'object_type' => 'product',
+        'object_id'   => 201,
+        'fields'      => ['canonical' => 'javascript:alert(1)'],
+    ]));
+    assert_same(400, $bad_canon->get_status(), 'invalid canonical 400');
+    assert_same('invalid_canonical_url', $bad_canon->get_data()['error_code'], 'invalid_canonical_url');
+
+    // Contradictory robots tokens -> 400 invalid_robots.
+    $bad_robots = Azom_Ops_Bridge_Seo::handle_update_meta(make_json_request('POST', '/azom-ops/v1/seo/meta', [
+        'change_id'   => 'seo-chg-003',
+        'object_type' => 'product',
+        'object_id'   => 201,
+        'fields'      => ['robots' => 'noindex,index'],
+    ]));
+    assert_same(400, $bad_robots->get_status(), 'contradictory robots 400');
+    assert_same('invalid_robots', $bad_robots->get_data()['error_code'], 'invalid_robots');
+
+    // Batch meta > 50 rejected; valid <= 50 succeeds.
+    $too_many = [];
+    for ($i = 0; $i < 51; $i++) {
+        $too_many[] = ['object_type' => 'product', 'object_id' => 201, 'fields' => ['meta_title' => 'T']];
+    }
+    $batch_51 = Azom_Ops_Bridge_Seo::handle_batch_update_meta(make_json_request('POST', '/azom-ops/v1/seo/meta/batch', [
+        'change_id' => 'seob-over-50',
+        'items'     => $too_many,
+    ]));
+    assert_same(400, $batch_51->get_status(), 'batch > 50 rejected');
+    assert_same('batch_limit_exceeded', $batch_51->get_data()['error_code'], 'batch_limit_exceeded');
+
+    $batch_meta = Azom_Ops_Bridge_Seo::handle_batch_update_meta(make_json_request('POST', '/azom-ops/v1/seo/meta/batch', [
+        'change_id' => 'seob-meta-001',
+        'items'     => [
+            ['object_type' => 'product', 'object_id' => 201, 'fields' => ['meta_title' => 'CarPlay Pro SE']],
+            ['object_type' => 'product', 'object_id' => 202, 'fields' => ['meta_title' => 'CarPlay Mini SE']],
+        ],
+    ]));
+    assert_same(200, $batch_meta->get_status(), 'batch meta 200');
+    assert_same(2, $batch_meta->get_data()['succeeded'], 'batch meta 2 succeeded');
+
+    // Batch media.
+    $batch_media = Azom_Ops_Bridge_Seo::handle_batch_update_media(make_json_request('POST', '/azom-ops/v1/seo/media/batch', [
+        'change_id' => 'seob-media-001',
+        'items'     => [
+            ['media_id' => 301, 'fields' => ['alt_text' => 'CarPlay Adapter Pro i bil']],
+            ['media_id' => 302, 'fields' => ['alt_text' => 'CarPlay Mini i bil']],
+        ],
+    ]));
+    assert_same(200, $batch_media->get_status(), 'batch media 200');
+    assert_same(2, $batch_media->get_data()['succeeded'], 'batch media 2 succeeded');
+
+    // Redirects GET / POST + stale digest.
+    $redir_get = Azom_Ops_Bridge_Seo::handle_get_redirects(new WP_REST_Request('GET', '/azom-ops/v1/seo/redirects'));
+    assert_same(200, $redir_get->get_status(), 'seo/redirects GET 200');
+    $rsha = $redir_get->get_data()['before_sha256'];
+
+    $redir_apply = Azom_Ops_Bridge_Seo::handle_apply_redirects(make_json_request('POST', '/azom-ops/v1/seo/redirects', [
+        'change_id'              => 'seor-001',
+        'expected_before_sha256' => $rsha,
+        'redirects'              => [
+            ['op' => 'upsert', 'source' => '/old-link/', 'target' => '/shop/', 'status_code' => 301],
+        ],
+    ]));
+    assert_same(200, $redir_apply->get_status(), 'seo/redirects POST 200');
+    assert_same(1, count($redir_apply->get_data()['after']['redirects']), '1 redirect stored');
+
+    // seo/diagnostics.
+    $seo_diag = Azom_Ops_Bridge_Seo::handle_seo_diagnostics(new WP_REST_Request('GET', '/azom-ops/v1/seo/diagnostics'));
+    assert_same(200, $seo_diag->get_status(), 'seo/diagnostics 200');
+    assert_true(isset($seo_diag->get_data()['schema_emitters']), 'schema_emitters present');
+    assert_true(isset($seo_diag->get_data()['canonical_mismatches']), 'canonical_mismatches present');
+});
+
+// ---------------------------------------------------------------------------
+// 7. Azom_Ops_Bridge_Diagnostics & Azom_Ops_Bridge_Jobs tests
+// ---------------------------------------------------------------------------
+
+run_test('diagnostics_zero_pii_and_async_jobs', static function (): void {
+    $woo_cfg = Azom_Ops_Bridge_Diagnostics::handle_woo_config(new WP_REST_Request('GET', '/azom-ops/v1/woo/config'));
+    assert_same(200, $woo_cfg->get_status(), 'woo/config 200');
+    assert_same(true, $woo_cfg->get_data()['woocommerce_active'], 'woo active');
+    assert_same('NOK', $woo_cfg->get_data()['settings_summary']['currency'], 'NOK currency');
+
+    $woo_diag = Azom_Ops_Bridge_Diagnostics::handle_woo_diagnostics(new WP_REST_Request('GET', '/azom-ops/v1/woo/diagnostics'));
+    assert_same(200, $woo_diag->get_status(), 'woo/diagnostics 200');
+    assert_true($woo_diag->get_data()['fatal_error_log']['found'], 'wc fatal log found');
+    $tail_joined = implode("\n", $woo_diag->get_data()['fatal_error_log']['tail_lines']);
+    assert_true(strpos($tail_joined, 'owner@example.dk') === false, 'email scrubbed from wc fatal log');
+    assert_true($woo_diag->get_data()['essential_pages']['checkout']['ok'], 'checkout page ok');
+
+    $perf = Azom_Ops_Bridge_Diagnostics::handle_performance(new WP_REST_Request('GET', '/azom-ops/v1/diagnostics/performance'));
+    assert_same(200, $perf->get_status(), 'diagnostics/performance 200');
+    assert_true($perf->get_data()['autoload_count'] > 0, 'autoload_count > 0');
+
+    wp_schedule_single_event(time() - 120, 'azom_overdue_hook', ['secret_arg' => 'do_not_expose']);
+    $cron = Azom_Ops_Bridge_Diagnostics::handle_cron_status(new WP_REST_Request('GET', '/azom-ops/v1/cron/status'));
+    assert_same(200, $cron->get_status(), 'cron/status 200');
+    assert_true($cron->get_data()['overdue_count'] >= 1, 'overdue cron event counted');
+    $cron_json = (string) json_encode($cron->get_data());
+    assert_true(strpos($cron_json, 'do_not_expose') === false, 'cron args never exposed');
+
+    $sec = Azom_Ops_Bridge_Diagnostics::handle_security_audit(new WP_REST_Request('GET', '/azom-ops/v1/security/audit'));
+    assert_same(200, $sec->get_status(), 'security/audit 200');
+    assert_same(1, $sec->get_data()['admin_and_auth']['admin_role_count'], 'aggregate admin count');
+
+    $lsum = Azom_Ops_Bridge_Diagnostics::handle_log_summary(new WP_REST_Request('GET', '/azom-ops/v1/diagnostics/log-summary'));
+    assert_same(200, $lsum->get_status(), 'diagnostics/log-summary 200');
+    assert_true($lsum->get_data()['total_entries'] >= 2, 'log summary scanned entries');
+    $lsum_json = (string) json_encode($lsum->get_data());
+    assert_true(strpos($lsum_json, 'user@example.no') === false, 'log summary scrubbed email');
+    assert_true(strpos($lsum_json, 'sk_live_') === false, 'log summary scrubbed stripe key');
+
+    $bundle = Azom_Ops_Bridge_Diagnostics::handle_shop_intel_bundle(new WP_REST_Request('GET', '/azom-ops/v1/shop-intel/bundle'));
+    assert_same(200, $bundle->get_status(), 'shop-intel/bundle 200');
+    foreach (['health', 'woo_config', 'theme_architecture', 'plugins', 'security_audit', 'performance', 'seo_overview'] as $k) {
+        assert_true(isset($bundle->get_data()[$k]), "bundle missing {$k}");
+    }
+
+    // Jobs: async create (202), execute_scheduled_job, get, list, sync_fallback (200).
+    $job_async = Azom_Ops_Bridge_Jobs::handle_create_job(make_json_request('POST', '/azom-ops/v1/jobs', [
+        'kind'   => 'security_audit',
+        'params' => ['include_checksums' => false],
+    ]));
+    assert_same(202, $job_async->get_status(), 'async job create returns 202');
+    $jid = $job_async->get_data()['job']['job_id'];
+    assert_same('queued', $job_async->get_data()['job']['status'], 'job initially queued');
+
+    Azom_Ops_Bridge_Jobs::execute_scheduled_job($jid);
+    $job_get_req = new WP_REST_Request('GET', '/azom-ops/v1/jobs/' . $jid);
+    $job_get_req->set_param('job_id', $jid);
+    $job_get = Azom_Ops_Bridge_Jobs::handle_get_job($job_get_req);
+    assert_same(200, $job_get->get_status(), 'get job 200');
+    assert_same('completed', $job_get->get_data()['job']['status'], 'job completed after execution');
+
+    $job_sync = Azom_Ops_Bridge_Jobs::handle_create_job(make_json_request('POST', '/azom-ops/v1/jobs', [
+        'kind'          => 'seo_batch_meta',
+        'sync_fallback' => true,
+        'params'        => [
+            'change_id' => 'seob-job-001',
+            'items'     => [['object_type' => 'product', 'object_id' => 201, 'fields' => ['meta_title' => 'Job Updated']]],
+        ],
+    ]));
+    assert_same(200, $job_sync->get_status(), 'sync_fallback job returns 200');
+    assert_same('completed', $job_sync->get_data()['job']['status'], 'sync_fallback job completed');
+
+    $jobs_list = Azom_Ops_Bridge_Jobs::handle_list_jobs(new WP_REST_Request('GET', '/azom-ops/v1/jobs'));
+    assert_same(200, $jobs_list->get_status(), 'list jobs 200');
+    assert_true($jobs_list->get_data()['total'] >= 2, 'at least 2 jobs listed');
+});
+
+// ---------------------------------------------------------------------------
+// 8. uninstall.php cleanup test
+// ---------------------------------------------------------------------------
+
+run_test('uninstall_cleans_all_options_transients_cron_and_nonce_table', static function () use ($plugin_src_dir): void {
+    update_option('azom_ops_bridge_nonce_table_version', '1');
+    update_option('azom_ops_maintenance_until', time() + 60);
+    update_option('azom_ops_bridge_audit_log', [['ts' => '2026-01-01T00:00:00Z']]);
+    update_option('azom_ops_apply_lock', 'chg-1');
+    update_option('azom_ops_jobs', ['job-1' => ['job_id' => 'job-1']]);
+    update_option('azom_ops_nonce_deadbeef', (string) (time() + 60));
+    set_transient('azom_ops_apply_lock', 'chg-1', 60);
+    set_transient('azom_ops_rl_testip', [time()], 300);
+    wp_schedule_single_event(time() + 60, 'azom_ops_run_job', ['job-1']);
+    $GLOBALS['wpdb']->nonces_table_exists = true;
+
+    define('WP_UNINSTALL_PLUGIN', true);
+    require $plugin_src_dir . '/uninstall.php';
+
+    foreach ([
+        'azom_ops_bridge_nonce_table_version',
+        'azom_ops_maintenance_until',
+        'azom_ops_bridge_audit_log',
+        'azom_ops_apply_lock',
+        'azom_ops_jobs',
+        'azom_ops_nonce_deadbeef',
+        '_transient_azom_ops_apply_lock',
+        '_transient_azom_ops_rl_testip',
+        '_transient_timeout_azom_ops_rl_testip',
+    ] as $opt) {
+        assert_same(null, get_option($opt, null), "option {$opt} removed by uninstall.php");
+    }
+    assert_same(false, $GLOBALS['wpdb']->nonces_table_exists, 'azom_ops_nonces table dropped');
+    foreach ($GLOBALS['__wp_cron'] as $hooks) {
+        assert_true(!isset($hooks['azom_ops_run_job']), 'azom_ops_run_job cron cleared');
+    }
+});
+
+// Summary
+echo "\nPHP Bridge Test Summary: {$tests_passed} passed, {$tests_failed} failed\n";
+if ($tests_failed > 0) {
+    foreach ($failures as $f) {
+        fwrite(STDERR, " - {$f}\n");
+    }
+    exit(1);
+}
+exit(0);

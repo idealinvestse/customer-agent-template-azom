@@ -521,6 +521,12 @@ class SeoStudioService(SeoAuditsMixin, SeoProposalsMixin, SeoCampaignsMixin):
 
         bridge = self._get_bridge(site)
         if bridge is not None:
+            max_pages = max(1, int(_MAX_BRIDGE_LOOKUP_PAGES))
+            target_limit = max(1, int(limit or 50))
+            entity_page_size = min(100, target_limit)
+            media_target_limit = max(50, target_limit)
+            media_page_size = min(100, media_target_limit)
+
             if hasattr(bridge, "seo_overview"):
                 try:
                     ov = bridge.seo_overview()
@@ -530,23 +536,60 @@ class SeoStudioService(SeoAuditsMixin, SeoProposalsMixin, SeoCampaignsMixin):
                 except Exception:
                     pass
             if hasattr(bridge, "seo_entities"):
-                try:
-                    res = bridge.seo_entities(object_type=object_type, limit=limit, page=1)
-                    if isinstance(res, dict) and res.get("ok"):
-                        entities = list(res.get("entities") or [])
-                        if res.get("seo_plugin"):
-                            overview["seo_plugin"] = res["seo_plugin"]
-                        sources.append("azom_ops_bridge:seo_entities")
-                except Exception:
-                    pass
+                ent_ok = False
+                for page_num in range(1, max_pages + 1):
+                    try:
+                        res = bridge.seo_entities(
+                            object_type=object_type,
+                            limit=entity_page_size,
+                            page=page_num,
+                        )
+                    except Exception:
+                        break
+                    if not isinstance(res, dict) or not res.get("ok"):
+                        break
+                    ent_ok = True
+                    if res.get("seo_plugin"):
+                        overview["seo_plugin"] = res["seo_plugin"]
+                    batch = list(res.get("entities") or [])
+                    entities.extend(batch)
+                    total = int(res.get("total") or 0)
+                    if (
+                        not batch
+                        or len(entities) >= target_limit
+                        or (total > 0 and len(entities) >= total)
+                        or (total == 0 and len(batch) < entity_page_size)
+                    ):
+                        break
+                entities = entities[:target_limit]
+                if ent_ok:
+                    sources.append("azom_ops_bridge:seo_entities")
             if hasattr(bridge, "seo_media_inventory"):
-                try:
-                    mres = bridge.seo_media_inventory(limit=max(50, limit), page=1)
-                    if isinstance(mres, dict) and mres.get("ok"):
-                        media = list(mres.get("media") or [])
-                        sources.append("azom_ops_bridge:seo_media")
-                except Exception:
-                    pass
+                med_ok = False
+                for page_num in range(1, max_pages + 1):
+                    try:
+                        mres = bridge.seo_media_inventory(
+                            limit=media_page_size,
+                            page=page_num,
+                        )
+                    except Exception:
+                        break
+                    if not isinstance(mres, dict) or not mres.get("ok"):
+                        break
+                    med_ok = True
+                    batch = list(mres.get("media") or [])
+                    media.extend(batch)
+                    total = int(mres.get("total") or 0)
+                    if (
+                        not batch
+                        or len(media) >= media_target_limit
+                        or (total > 0 and len(media) >= total)
+                        or (total == 0 and len(batch) < media_page_size)
+                    ):
+                        break
+                media = media[:media_target_limit]
+                if med_ok:
+                    sources.append("azom_ops_bridge:seo_media")
 
         # Fallback to Woo/WP REST or mock fixtures if bridge did not provide entities/media
         if not entities:
@@ -691,6 +734,133 @@ class SeoStudioService(SeoAuditsMixin, SeoProposalsMixin, SeoCampaignsMixin):
                 pass
 
         return overview, entities, media, categories, sources
+
+    def get_seo_diagnostics(
+        self,
+        site_id: str,
+        actor: str = "jonatan",
+        *,
+        market: str = "no",
+    ) -> dict[str, Any]:
+        """Return live Bridge SEO diagnostics (schema emitters, canonical mismatches, sitemaps) with graceful fallback."""
+        require_seo_read(actor)
+        mkt = normalize_market(market)
+        site = self._resolve_site(site_id, market=mkt)
+        bridge = self._get_bridge(site)
+
+        bridge_error = ""
+        if bridge is not None and hasattr(bridge, "seo_diagnostics"):
+            try:
+                res = bridge.seo_diagnostics()
+                if isinstance(res, dict) and res.get("ok"):
+                    return {
+                        **res,
+                        "ok": True,
+                        "site_id": site.id,
+                        "source": "azom_ops_bridge",
+                        "bridge_available": True,
+                    }
+                if isinstance(res, dict) and res.get("error"):
+                    bridge_error = str(res["error"])[:200]
+            except Exception as exc:
+                bridge_error = str(exc)[:200]
+
+        overview: dict[str, Any] = {}
+        if bridge is not None and hasattr(bridge, "seo_overview"):
+            try:
+                ov = bridge.seo_overview()
+                if isinstance(ov, dict) and ov.get("ok"):
+                    overview = ov
+            except Exception:
+                pass
+
+        origin = str(overview.get("home_url") or site.canonical_url).rstrip("/")
+        return {
+            "ok": True,
+            "site_id": site.id,
+            "source": "fallback",
+            "bridge_available": False,
+            "seo_plugin": str(overview.get("seo_plugin") or "unknown"),
+            "seo_plugin_version": str(overview.get("seo_plugin_version") or ""),
+            "blog_public": bool(overview.get("blog_public", True)),
+            "permalink_structure": str(overview.get("permalink_structure") or "/%postname%/"),
+            "woo_permalinks": dict(overview.get("woo_permalinks") or {}),
+            "schema_emitters": {
+                "active_emitters": [],
+                "duplicate_risk": False,
+            },
+            "sitemap_settings": {
+                "wp_core_enabled": None,
+                "plugin_enabled": None,
+                "home_url": origin,
+                "sitemap_urls": list(overview.get("sitemap_urls") or [f"{origin}/sitemap_index.xml"]),
+            },
+            "canonical_settings": {
+                "home_url": origin,
+                "site_url": site.canonical_url.rstrip("/"),
+            },
+            "canonical_mismatches": {
+                "checked_count": 0,
+                "mismatch_count": 0,
+                "items": [],
+            },
+            "robots_txt_physical": False,
+            "issues": [],
+            "note": bridge_error or "Azom Ops Bridge seo_diagnostics är inte tillgänglig (fallback).",
+        }
+
+    def get_seo_redirects(
+        self,
+        site_id: str,
+        actor: str = "jonatan",
+        *,
+        market: str = "no",
+    ) -> dict[str, Any]:
+        """Return Bridge SEO redirects and virtual robots.txt with graceful fallback."""
+        require_seo_read(actor)
+        mkt = normalize_market(market)
+        site = self._resolve_site(site_id, market=mkt)
+        bridge = self._get_bridge(site)
+
+        bridge_error = ""
+        if bridge is not None and hasattr(bridge, "seo_redirects"):
+            try:
+                res = bridge.seo_redirects()
+                if isinstance(res, dict) and res.get("ok"):
+                    return {
+                        **res,
+                        "ok": True,
+                        "site_id": site.id,
+                        "source": "azom_ops_bridge",
+                        "bridge_available": True,
+                    }
+                if isinstance(res, dict) and res.get("error"):
+                    bridge_error = str(res["error"])[:200]
+            except Exception as exc:
+                bridge_error = str(exc)[:200]
+
+        robots_txt = ""
+        if is_mock_mode():
+            try:
+                fixtures = mock_technical_fixtures(site.canonical_url)
+                if isinstance(fixtures, dict):
+                    robots_txt = str(fixtures.get("robots_txt") or "")
+            except Exception:
+                pass
+
+        return {
+            "ok": True,
+            "site_id": site.id,
+            "source": "fallback",
+            "bridge_available": False,
+            "provider": "none",
+            "redirects": [],
+            "total": 0,
+            "before_sha256": "",
+            "robots_txt": robots_txt,
+            "robots_txt_physical": False,
+            "note": bridge_error or "Azom Ops Bridge seo_redirects är inte tillgänglig (fallback).",
+        }
 
 
 __all__ = ["SeoStudioService", "TargetNotFound"]
