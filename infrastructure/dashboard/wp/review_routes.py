@@ -488,19 +488,16 @@ def register_review_routes(app: Flask) -> None:
             registry_path=ops.registry_path,
         )
         site_obj = site_by_id(load_sites(ops.registry_path, data_dir=ops.data_dir), site_id)
+        from ecom_ops.wp_ops.models import resolve_site_canary_paths
+
         raw_canary = (request.form.get("canary_paths") or "").strip()
         if raw_canary:
-            canary_paths = [
-                p.strip()
-                for p in raw_canary.split(",")
-                if p.strip().startswith("/") and len(p.strip()) <= 120 and not any(c.isspace() for c in p.strip())
-            ][:6]
-        else:
-            canary_paths = (
-                ["/", "/shop/", "/cart/", "/checkout/"]
-                if getattr(site_obj, "woocommerce", False)
-                else ["/"]
+            canary_paths = resolve_site_canary_paths(
+                site_obj,
+                explicit=[p.strip() for p in raw_canary.split(",")][:6],
             )
+        else:
+            canary_paths = resolve_site_canary_paths(site_obj)
 
         def _post_deploy_health(bridge_result: dict[str, Any] | None = None) -> bool:
             from ecom_ops.integrations.wp.bridge_client import (

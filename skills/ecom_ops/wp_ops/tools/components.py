@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import hashlib
 import os
 import re
 import sys
@@ -77,6 +79,201 @@ _REQUIRES_PLUGINS_RE = re.compile(r"(?im)^\s*(?:\*\s*)?Requires\s+Plugins:\s*([^
 _HOOK_PRIORITY_RE = re.compile(
     r"""\b(add_action|add_filter|do_action|apply_filters)\s*\(\s*(['"])([A-Za-z0-9_.:/-]{1,100})\2(?:\s*,\s*([^,\)\r\n]{1,80}))?(?:\s*,\s*(-?\d+))?"""
 )
+
+
+_BRIDGE_FALLBACK_ERRORS = frozenset(
+    {"SshDisabled", "NoFilesAccess", "NotConfigured", "SshKeyMissing", "HostUnreachable"}
+)
+
+
+def _should_bridge_fallback(res: WpOpsResult | None) -> bool:
+    if res is None or res.ok:
+        return False
+    err_cls = str((res.data or {}).get("error_class") or "")
+    return err_cls in _BRIDGE_FALLBACK_ERRORS
+
+
+def _bridge_read_component_file(
+    tools: Any,
+    site_id: str,
+    kind: str,
+    slug: str,
+    relative: str,
+    *,
+    actor: str,
+) -> WpOpsResult | None:
+    snap_fn = getattr(getattr(tools, "service", None), "bridge_get_snapshot", None)
+    if not callable(snap_fn):
+        return None
+    snap_kind = "theme_file" if kind == "theme" else ("mu_plugin_file" if kind == "mu_plugin" else "plugin_file")
+    res = snap_fn(site_id, kind=snap_kind, slug=slug, path=relative, actor=actor)
+    if not getattr(res, "ok", False) or not isinstance(getattr(res, "data", None), dict):
+        return None
+    raw_snap = dict(res.data.get("snapshot") or res.data or {})
+    if not raw_snap.get("exists", True):
+        return WpOpsResult(
+            False,
+            f"Filen '{relative}' saknas.",
+            {"error_class": "FileMissing", "live_calls": bool(res.data.get("live_calls"))},
+        )
+    raw_b64 = str(raw_snap.get("content") or "")
+    try:
+        content = base64.b64decode(raw_b64, validate=False).decode("utf-8", errors="replace") if raw_b64 else ""
+    except Exception:
+        return None
+    digest = str(raw_snap.get("sha256") or hashlib.sha256(content.encode("utf-8")).hexdigest())
+    return WpOpsResult(
+        True,
+        "Fil hämtad via Azom Ops Bridge.",
+        {
+            "content": content,
+            "digest": digest,
+            "ssh": False,
+            "source": "wp_bridge",
+            "transport": "wp_bridge",
+            "live_calls": bool(res.data.get("live_calls")),
+        },
+    )
+
+
+def _bridge_list_component_slugs(
+    tools: Any, site_id: str, kind: str, *, actor: str
+) -> WpOpsResult | None:
+    svc = getattr(tools, "service", None)
+    if svc is None:
+        return None
+    if kind == "theme":
+        fn = getattr(svc, "bridge_theme_architecture", None)
+        if not callable(fn):
+            return None
+        res = fn(site_id, include_theme_json=False, actor=actor)
+        if not getattr(res, "ok", False) or not isinstance(getattr(res, "data", None), dict):
+            return None
+        arch = dict(res.data.get("theme_architecture") or res.data or {})
+        theme_obj = arch.get("theme") if isinstance(arch.get("theme"), dict) else {}
+        slugs = []
+        for cand in (theme_obj.get("stylesheet"), theme_obj.get("template"), arch.get("stylesheet")):
+            val = str(cand or "").strip()
+            if val and val not in slugs:
+                slugs.append(val)
+        return WpOpsResult(
+            True,
+            "Teman listade via Bridge.",
+            {"slugs": slugs, "source": "wp_bridge", "transport": "wp_bridge", "ssh": False, "live_calls": bool(res.data.get("live_calls"))},
+        )
+    inv_fn = getattr(svc, "plugin_inventory", None)
+    if not callable(inv_fn):
+        return None
+    inv = inv_fn(site_id, actor=actor, include_updates=False, include_wporg=False)
+    if not getattr(inv, "ok", False) or not isinstance(getattr(inv, "data", None), dict):
+        return None
+    key = "mu_plugins" if kind == "mu_plugin" else "plugins"
+    slugs = sorted(
+        {
+            str(r.get("slug") or r.get("file") or "").strip()
+            for r in (inv.data.get(key) or [])
+            if isinstance(r, dict) and str(r.get("slug") or r.get("file") or "").strip()
+        }
+    )
+    return WpOpsResult(
+        True,
+        "Komponenter listade via Bridge.",
+        {"slugs": slugs, "source": "wp_bridge", "transport": "wp_bridge", "ssh": False, "live_calls": bool(inv.data.get("live_calls"))},
+    )
+
+
+def _bridge_component_tree(
+    tools: Any, site_id: str, kind: str, slug: str, relative: str, *, actor: str
+) -> WpOpsResult | None:
+    fn = getattr(getattr(tools, "service", None), "bridge_files_tree", None)
+    if not callable(fn):
+        return None
+    res = fn(site_id, kind=kind, slug=slug, depth=4, max_entries=500, actor=actor)
+    if not getattr(res, "ok", False) or not isinstance(getattr(res, "data", None), dict):
+        return None
+    tree_obj = dict(res.data.get("tree") or res.data or {})
+    rel_prefix = relative.strip("/")
+    entries = []
+    for item in tree_obj.get("entries") or []:
+        if not isinstance(item, dict):
+            continue
+        p = str(item.get("path") or "").lstrip("/")
+        if rel_prefix and not (p == rel_prefix or p.startswith(rel_prefix + "/")):
+            continue
+        entries.append({"path": p, "kind": item.get("kind") or "file", "size": int(item.get("size") or 0)})
+    return WpOpsResult(
+        True,
+        "Filträd hämtat via Bridge.",
+        {
+            "ok": True,
+            "status": "listed",
+            "site_id": site_id,
+            "kind": kind,
+            "slug": slug,
+            "entries": entries,
+            "truncated": bool(tree_obj.get("truncated")),
+            "source": "wp_bridge",
+            "transport": "wp_bridge",
+            "ssh": False,
+            "live_calls": bool(res.data.get("live_calls")),
+        },
+    )
+
+
+def _bridge_component_search(
+    tools: Any,
+    site_id: str,
+    kind: str,
+    slug: str,
+    relative: str,
+    query: str,
+    *,
+    mode: str,
+    context_lines: int,
+    actor: str,
+) -> WpOpsResult | None:
+    fn = getattr(getattr(tools, "service", None), "bridge_files_search", None)
+    if not callable(fn):
+        return None
+    res = fn(
+        site_id,
+        kind=kind,
+        slug=slug,
+        query=query,
+        mode=mode,
+        max_matches=50,
+        context_lines=context_lines,
+        actor=actor,
+    )
+    if not getattr(res, "ok", False) or not isinstance(getattr(res, "data", None), dict):
+        return None
+    search_obj = dict(res.data.get("search") or res.data or {})
+    rel_prefix = relative.strip("/")
+    hits = []
+    for m in search_obj.get("matches") or []:
+        if not isinstance(m, dict):
+            continue
+        p = str(m.get("path") or "").lstrip("/")
+        if rel_prefix and not (p == rel_prefix or p.startswith(rel_prefix + "/")):
+            continue
+        hits.append({"path": p, "line": int(m.get("line") or 0), "excerpt": str(m.get("text") or "")})
+    return WpOpsResult(
+        True,
+        "Sökning klar via Bridge.",
+        {
+            "ok": True,
+            "status": "searched",
+            "site_id": site_id,
+            "kind": kind,
+            "slug": slug,
+            "hits": hits,
+            "truncated": bool(search_obj.get("truncated")),
+            "source": "wp_bridge",
+            "transport": "wp_bridge",
+            "ssh": False,
+            "live_calls": bool(res.data.get("live_calls")),
+        },
+    )
 
 
 def _critical_plugin_slugs() -> frozenset[str]:
@@ -632,6 +829,10 @@ def handle_read_theme_plugin_file(
         actor=ctx.actor,
         admin_only=True,
     )
+    if _should_bridge_fallback(read):
+        bridged = _bridge_read_component_file(tools, site_id, kind, slug, relative, actor=ctx.actor)
+        if bridged is not None:
+            read = bridged
     if not read.ok:
         failure = safe_failure(read)
         if failure.get("error_class") == "FileMissing":
@@ -651,7 +852,8 @@ def handle_read_theme_plugin_file(
     lines = body.splitlines()
     total_lines = len(lines)
     live = data.get("live_calls") is True
-    source_name = "sftp" if data.get("ssh") is True else "mock"
+    source_name = str(data.get("source") or ("sftp" if data.get("ssh") is True else "mock"))
+    transport_name = str(data.get("transport") or source_name)
     if start_line is not None or end_line is not None:
         s_line = start_line if start_line is not None else 1
         e_line = end_line if end_line is not None else min(total_lines, s_line + 119)
@@ -680,6 +882,7 @@ def handle_read_theme_plugin_file(
                 "site_id": site_id,
                 "path": relative,
                 "source": source_name,
+                "transport": transport_name,
                 "content": "\n".join(out_lines),
                 "start_line": s_line,
                 "end_line": actual_end,
@@ -701,6 +904,7 @@ def handle_read_theme_plugin_file(
             "site_id": site_id,
             "path": relative,
             "source": source_name,
+            "transport": transport_name,
             "content": preview,
             "offset": offset,
             "next_offset": next_offset,
@@ -812,6 +1016,10 @@ def handle_list_components(tools: Any, ctx: ToolContext, arguments: dict[str, An
     if not isinstance(kind, str) or kind not in _COMPONENT_KINDS:
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
     listed = tools.service.list_components(site_id, kind, actor=ctx.actor)
+    if _should_bridge_fallback(listed):
+        bridged = _bridge_list_component_slugs(tools, site_id, kind, actor=ctx.actor)
+        if bridged is not None:
+            listed = bridged
     if listed.ok and isinstance(listed.data, dict):
         payload = dict(listed.data)
         payload.setdefault("ok", True)
@@ -872,6 +1080,10 @@ def handle_theme_overview(tools: Any, ctx: ToolContext, arguments: dict[str, Any
     chosen_slug = slug_arg or active_theme
     if not chosen_slug:
         listed = tools.service.list_components(site_id, "theme", actor=ctx.actor)
+        if _should_bridge_fallback(listed):
+            bridged_slugs = _bridge_list_component_slugs(tools, site_id, "theme", actor=ctx.actor)
+            if bridged_slugs is not None:
+                listed = bridged_slugs
         if not listed.ok:
             return ToolOutput(safe_failure(listed), site_id)
         slugs = (listed.data or {}).get("slugs") or []
@@ -901,6 +1113,47 @@ def handle_theme_overview(tools: Any, ctx: ToolContext, arguments: dict[str, Any
             max_entries=120,
             max_woo_overrides=40,
         )
+    if not root_readable:
+        arch_fn = getattr(tools.service, "bridge_theme_architecture", None)
+        if callable(arch_fn):
+            arch_res = arch_fn(site_id, include_theme_json=True, actor=ctx.actor)
+            if getattr(arch_res, "ok", False) and isinstance(getattr(arch_res, "data", None), dict):
+                arch = dict(arch_res.data.get("theme_architecture") or arch_res.data or {})
+                theme_meta = arch.get("theme") if isinstance(arch.get("theme"), dict) else {}
+                active_theme = str(theme_meta.get("stylesheet") or active_theme or chosen_slug)
+                parent_theme = str(theme_meta.get("parent") or "") or parent_theme
+                theme_relationship = (
+                    "child" if theme_meta.get("is_child") else ("no_child" if active_theme else theme_relationship)
+                )
+                version = str(theme_meta.get("version") or version or "") or version
+                woo_overrides = list(arch.get("woocommerce_overrides") or [])
+                tj = arch.get("theme_json") if isinstance(arch.get("theme_json"), dict) else {}
+                has_block = bool(theme_meta.get("is_block") or tj.get("exists") or arch.get("wp_templates"))
+                tree_res = _bridge_component_tree(tools, site_id, "theme", chosen_slug, "", actor=ctx.actor)
+                if tree_res and tree_res.ok and isinstance(tree_res.data, dict):
+                    entries = list(tree_res.data.get("entries") or [])[:120]
+                    truncated = bool(tree_res.data.get("truncated"))
+                return ToolOutput(
+                    {
+                        "ok": True,
+                        "status": "overview",
+                        "site_id": site_id,
+                        "environment": site_obj.environment,
+                        "active_theme": active_theme,
+                        "parent_theme": parent_theme,
+                        "theme_relationship": theme_relationship,
+                        "theme_kind": "block" if has_block else "classic",
+                        "version": version,
+                        "entries": entries,
+                        "woocommerce_overrides": woo_overrides,
+                        "truncated": truncated,
+                        "source": "wp_bridge",
+                        "transport": "wp_bridge",
+                        "ssh": False,
+                        "live_calls": bool(arch_res.data.get("live_calls") or live_calls),
+                    },
+                    site_id=site_id,
+                )
     has_theme_json = "theme.json" in root_names
     has_html_templates = any(
         row["kind"] == "file"
@@ -1177,6 +1430,10 @@ def handle_list_component_tree(tools: Any, ctx: ToolContext, arguments: dict[str
     ):
         return ToolOutput(error_payload("InvalidFileTarget"), site_id)
     listed = tools.service.list_component_tree(site_id, kind, slug, relative, actor=ctx.actor)
+    if _should_bridge_fallback(listed):
+        bridged = _bridge_component_tree(tools, site_id, kind, slug, relative, actor=ctx.actor)
+        if bridged is not None:
+            listed = bridged
     return tools._file_result(listed, site_id)
 
 
@@ -1341,6 +1598,20 @@ def handle_search_component(tools: Any, ctx: ToolContext, arguments: dict[str, A
         mode=mode,
         context_lines=context_lines,
     )
+    if _should_bridge_fallback(found_res):
+        bridged = _bridge_component_search(
+            tools,
+            site_id,
+            kind,
+            slug,
+            relative,
+            query,
+            mode=mode,
+            context_lines=context_lines,
+            actor=ctx.actor,
+        )
+        if bridged is not None:
+            found_res = bridged
     out = tools._file_result(found_res, site_id)
     if not found_res.ok and out.data.get("error_class") == "InvalidSearch":
         data = dict(out.data)

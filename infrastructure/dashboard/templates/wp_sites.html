@@ -22,7 +22,7 @@
       <div>
         <div class="flex flex-wrap items-center gap-2">
           <h2 class="font-display text-base font-semibold text-mist-100">Azom Ops Bridge (WordPress-plugin)</h2>
-          {{ ui.status_badge('ok' if pkg.get('available') else 'warn', 'v' ~ (pkg.get('version') or '2.0.0')) }}
+          {{ ui.status_badge('ok' if pkg.get('available') else 'warn', 'v' ~ (pkg.get('version') or '2.1.0')) }}
           {{ ui.status_badge('info', 'Schema v' ~ (pkg.get('schema_version') or 2)) }}
           {% if not pkg.get('available') %}
           {{ ui.status_badge('warn', 'Paket saknas') }}
@@ -38,7 +38,7 @@
           {{ icon('download', 'xs') }}<span>Ladda ner azom-ops-bridge.zip</span>
         </a>
         <a class="az-btn-secondary az-btn-sm" href="{{ url_for('wp_bridge_download_zip_global', versioned=1) }}">
-          {{ icon('download', 'xs') }}<span>{{ pkg.get('versioned_filename') or ('azom-ops-bridge-' ~ (pkg.get('version') or '2.0.0') ~ '.zip') }}</span>
+          {{ icon('download', 'xs') }}<span>{{ pkg.get('versioned_filename') or ('azom-ops-bridge-' ~ (pkg.get('version') or '2.1.0') ~ '.zip') }}</span>
         </a>
       </div>
       {% elif not can_admin %}
@@ -49,7 +49,7 @@
     <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
       <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3 space-y-1">
         <div class="font-semibold uppercase tracking-wider text-mist-400">Paketversion</div>
-        <div class="font-mono text-mist-100">v{{ pkg.get('version') or '2.0.0' }} · Schema v{{ pkg.get('schema_version') or 2 }}</div>
+        <div class="font-mono text-mist-100">v{{ pkg.get('version') or '2.1.0' }} · Schema v{{ pkg.get('schema_version') or 2 }}</div>
       </div>
       <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3 space-y-1">
         <div class="font-semibold uppercase tracking-wider text-mist-400">Storlek &amp; Innehåll</div>

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -342,8 +344,23 @@ def create_app() -> Flask:
             "Sidan eller resursen du sökte finns inte.",
         )
 
+    @application.before_request
+    def _track_request_start() -> None:
+        g._req_started_mono = time.monotonic()
+
     @application.after_request
     def _security_headers(resp):
+        started = getattr(g, "_req_started_mono", None)
+        if started is not None:
+            dur_ms = int((time.monotonic() - started) * 1000)
+            status_code = int(getattr(resp, "status_code", 200) or 200)
+            http_log = logging.getLogger("azom.dashboard.http")
+            if status_code >= 500:
+                http_log.error("%s %s -> %d (%dms)", request.method, request.path, status_code, dur_ms)
+            elif status_code >= 400:
+                http_log.warning("%s %s -> %d (%dms)", request.method, request.path, status_code, dur_ms)
+            elif os.environ.get("AZOM_DASHBOARD_ACCESS_LOG", "").strip() == "1":
+                http_log.info("%s %s -> %d (%dms)", request.method, request.path, status_code, dur_ms)
         resp.headers.setdefault("X-Frame-Options", "DENY")
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
         resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")

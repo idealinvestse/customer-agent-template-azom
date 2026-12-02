@@ -1,7 +1,7 @@
 # Azom Ops Bridge (WordPress Companion Plugin)
 
-**Version:** `2.0.0` (`schema_version: 2`)  
-**Purpose:** Lightweight, fail-closed WordPress plugin providing real runtime health, capabilities, WooCommerce/performance/security/cron diagnostics, file tree & search, FSE/block theme inspection, multilingual translation lookup (WPML/Polylang/TranslatePress), cache purge (global or targeted), Woo-aware maintenance mode, atomic snapshot/rollback, plugin lifecycle, SEO/redirect/batch operations, and bounded async jobs for `AzomOps-Agent`.
+**Version:** `2.1.0` (`schema_version: 2`)  
+**Purpose:** Lightweight, fail-closed WordPress plugin providing real runtime health, capabilities, WooCommerce/performance/security/cron diagnostics, file tree & search, FSE/block theme inspection, multilingual translation lookup (WPML/Polylang/TranslatePress/Loco Translate), cache purge (global or targeted), Woo-aware maintenance mode, atomic snapshot/rollback, plugin lifecycle, SEO/redirect/batch operations, and bounded async jobs for `AzomOps-Agent`.
 
 ## Installation
 

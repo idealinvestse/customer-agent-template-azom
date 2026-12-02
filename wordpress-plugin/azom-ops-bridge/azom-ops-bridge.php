@@ -3,21 +3,21 @@
  * Plugin Name: Azom Ops Bridge
  * Plugin URI:  https://azom.no
  * Description: Authenticated, fail-closed health, capabilities, diagnostics, file discovery, multilingual, cache, snapshot, plugin lifecycle, SEO/batch/redirect, async job, and atomic rollback bridge for AzomOps-Agent.
- * Version:     2.0.0
+ * Version:     2.1.0
  * Requires at least: 6.4
  * Requires PHP: 8.1
  * Author:      Azom Ops
  * License:     GPL-2.0-or-later
  * Text Domain: azom-ops-bridge
  * WC requires at least: 8.0
- * WC tested up to: 9.6
+ * WC tested up to: 11.3
  */
 
 if (!defined('ABSPATH')) {
     exit;
 }
 
-define('AZOM_OPS_BRIDGE_VERSION', '2.0.0');
+define('AZOM_OPS_BRIDGE_VERSION', '2.1.0');
 define('AZOM_OPS_BRIDGE_DIR', plugin_dir_path(__FILE__));
 
 require_once AZOM_OPS_BRIDGE_DIR . 'includes/class-auth.php';
@@ -59,9 +59,22 @@ add_filter('rest_authentication_errors', static function ($result) {
 add_filter('rest_pre_dispatch', [Azom_Ops_Bridge_Ops::class, 'maybe_block_rest_maintenance'], 10, 3);
 add_action('init', [Azom_Ops_Bridge_Ops::class, 'maybe_block_ajax_maintenance'], 0);
 add_action('template_redirect', [Azom_Ops_Bridge_Ops::class, 'maybe_render_maintenance'], 0);
+add_action('template_redirect', [Azom_Ops_Bridge_Seo::class, 'maybe_serve_option_redirects'], 1);
 
 add_filter('rest_post_dispatch', static function ($result, $server, $request) {
     unset($server);
+    if ($request instanceof WP_REST_Request) {
+        $route = (string) $request->get_route();
+        if ($route === '/azom-ops/v1' || strpos($route, '/azom-ops/v1/') === 0) {
+            Azom_Ops_Bridge_Auth::set_in_post_dispatch(true);
+        }
+    }
+    return $result;
+}, PHP_INT_MIN, 3);
+
+add_filter('rest_post_dispatch', static function ($result, $server, $request) {
+    unset($server);
+    Azom_Ops_Bridge_Auth::set_in_post_dispatch(false);
     if (!($request instanceof WP_REST_Request)) {
         return $result;
     }
@@ -105,7 +118,7 @@ add_filter('rest_post_dispatch', static function ($result, $server, $request) {
     );
 
     return $result;
-}, 10, 3);
+}, PHP_INT_MAX, 3);
 
 add_action('azom_ops_run_job', [Azom_Ops_Bridge_Jobs::class, 'execute_scheduled_job'], 10, 1);
 

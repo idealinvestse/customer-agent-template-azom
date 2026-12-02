@@ -289,6 +289,11 @@ def _woo_data_from_bridge_config(
             "general": [
                 {"id": "woocommerce_currency", "value": summary.get("currency", "")},
                 {"id": "woocommerce_default_country", "value": summary.get("default_country", "")},
+                {"id": "woocommerce_allowed_countries", "value": summary.get("allowed_countries", "all")},
+                {
+                    "id": "woocommerce_specific_allowed_countries",
+                    "value": list(summary.get("specific_allowed_countries") or []),
+                },
                 {"id": "woocommerce_calc_taxes", "value": _yes_no(summary.get("calc_taxes"))},
             ],
             "tax": [
@@ -471,7 +476,34 @@ def _collect_woo_signals(
             if not out["settings_groups"] and bridge_woo.get("settings_groups"):
                 out["settings_groups"] = bridge_woo["settings_groups"]
 
-        if prefer_bridge_platform and bridge_woo.get("shipping_zones"):
+        def _bridge_zones_have_settings(zones_val: Any) -> bool:
+            if not isinstance(zones_val, list) or not zones_val:
+                return False
+            saw_method = False
+            for z in zones_val:
+                if not isinstance(z, dict):
+                    continue
+                for m in z.get("methods") or []:
+                    if not isinstance(m, dict):
+                        continue
+                    saw_method = True
+                    if isinstance(m.get("settings"), dict) and bool(m.get("settings")):
+                        return True
+            return not saw_method
+
+        def _bridge_tax_has_rates(classes_val: Any) -> bool:
+            if not isinstance(classes_val, list) or not classes_val:
+                return False
+            for tc in classes_val:
+                if not isinstance(tc, dict):
+                    continue
+                if tc.get("rate_percent") is not None:
+                    return True
+                if int(tc.get("rate_count") or 0) > 0:
+                    return False
+            return True
+
+        if prefer_bridge_platform and _bridge_zones_have_settings(bridge_woo.get("shipping_zones")):
             out["shipping_zones"] = bridge_woo["shipping_zones"]
         elif woo is not None and hasattr(woo, "list_shipping_zones"):
             try:
@@ -510,7 +542,7 @@ def _collect_woo_signals(
         elif bridge_woo.get("payment_gateways"):
             out["payment_gateways"] = bridge_woo["payment_gateways"]
 
-        if prefer_bridge_platform and bridge_woo.get("tax_classes"):
+        if prefer_bridge_platform and _bridge_tax_has_rates(bridge_woo.get("tax_classes")):
             out["tax_classes"] = bridge_woo["tax_classes"]
         elif woo is not None and hasattr(woo, "list_tax_classes"):
             try:
@@ -906,6 +938,7 @@ def _collect_theme_files_via_bridge(
 
         safe_paths.sort(key=_bridge_theme_entry_priority)
         collected: dict[str, str] = {}
+        skipped_errors: list[str] = []
         if hasattr(bridge, "get_snapshot"):
             for rel in safe_paths[:_MAX_BRIDGE_SNAPSHOT_FILES]:
                 try:
@@ -915,8 +948,14 @@ def _collect_theme_files_via_bridge(
                     raw_b64 = str(snap.get("content") or "")
                     text = base64.b64decode(raw_b64, validate=False).decode("utf-8", errors="replace") if raw_b64 else ""
                     collected[f"{prefix}{rel}"] = text
-                except Exception:
-                    continue
+                except Exception as exc:
+                    err_code = str(getattr(exc, "error_code", "") or type(exc).__name__)
+                    skipped_errors.append(f"{rel} ({err_code})")
+        if skipped_errors:
+            warnings.append(
+                f"bridge_theme_snapshot_skipped ({len(skipped_errors)}): "
+                + ", ".join(skipped_errors[:5])
+            )
         return collected, True
 
     text_files, root_ok = _read_slug(slug, "")

@@ -45,7 +45,7 @@ _BLOCKED_DROPIN_FILES = frozenset(
 )
 _BRIDGE_PLUGIN_FILE = "azom-ops-bridge/azom-ops-bridge.php"
 _BRIDGE_SLUG = "azom-ops-bridge"
-_SEO_ALLOWED_OBJECT_TYPES = frozenset({"product", "page", "post"})
+_SEO_ALLOWED_OBJECT_TYPES = frozenset({"product", "page", "post", "term"})
 _SEO_ALLOWED_META_FIELDS = frozenset(
     {
         "meta_title",
@@ -62,7 +62,7 @@ _SEO_ALLOWED_META_FIELDS = frozenset(
     }
 )
 _SEO_ALLOWED_MEDIA_FIELDS = frozenset({"alt_text", "title", "caption", "description"})
-_BRIDGE_VERSION = "2.0.0"
+_BRIDGE_VERSION = "2.1.0"
 _BRIDGE_SCHEMA_VERSION = 2
 _BRIDGE_CAPABILITIES: tuple[str, ...] = (
     "async_jobs",
@@ -95,7 +95,7 @@ _BRIDGE_LIMITS: dict[str, int] = {
     "max_apply_files": 50,
     "max_apply_total_bytes": 1048576,
     "max_file_bytes": 65536,
-    "max_snapshot_read_bytes": 358400,
+    "max_snapshot_read_bytes": 1048576,
     "max_tree_entries": 500,
     "max_tree_depth": 4,
     "max_search_matches": 100,
@@ -867,6 +867,7 @@ class InMemoryWpBridgeTransport:
             "multilingual": "wpml",
             "maintenance_active": self.maintenance_active,
             "vault_in_uploads": False,
+            "vault_outside_webroot": True,
             "opcache_enabled": True,
             "opcache_restricted": False,
             "memory_limit": "512M",
@@ -1081,6 +1082,9 @@ class InMemoryWpBridgeTransport:
         row = self.seo_entities_store.get((obj_type, obj_id))
         if row is None:
             raise _bridge_error(404, f"Target entity not found: {obj_type}:{obj_id}", error_code="not_found")
+        taxonomy = str(item.get("taxonomy") or "").strip()
+        if obj_type == "term" and taxonomy and str(row.get("taxonomy") or "") and str(row.get("taxonomy")) != taxonomy:
+            raise _bridge_error(404, f"Term taxonomy mismatch: {taxonomy}", error_code="not_found")
         before = self._seo_entity_snapshot(row)
         before_sha = _canonical_seo_sha256(before)
         expected_sha = str(item.get("expected_before_sha256") or "").strip()
@@ -2330,6 +2334,7 @@ class InMemoryWpBridgeTransport:
             obj_type = str(q.get("object_type") or "all").strip().lower()
             if obj_type != "all" and obj_type not in _SEO_ALLOWED_OBJECT_TYPES:
                 raise _bridge_error(400, f"Unsupported object_type: {obj_type}")
+            taxonomy = str(q.get("taxonomy") or "").strip()
             raw_oid = q.get("object_id")
             if raw_oid is not None and str(raw_oid).strip() != "":
                 try:
@@ -2347,7 +2352,9 @@ class InMemoryWpBridgeTransport:
                     for (otype, oid), row in sorted(
                         self.seo_entities_store.items(), key=lambda kv: (kv[0][0], kv[0][1])
                     )
-                    if oid == target_oid and (obj_type == "all" or otype == obj_type)
+                    if oid == target_oid
+                    and (obj_type == "all" or otype == obj_type)
+                    and (not taxonomy or str(row.get("taxonomy") or "") == taxonomy)
                 ]
                 return {
                     "ok": True,
@@ -2364,7 +2371,8 @@ class InMemoryWpBridgeTransport:
                     "before_sha256": _canonical_seo_sha256(self._seo_entity_snapshot(row)),
                 }
                 for (otype, _oid), row in sorted(self.seo_entities_store.items(), key=lambda kv: (kv[0][0], kv[0][1]))
-                if obj_type == "all" or otype == obj_type
+                if (obj_type == "all" or otype == obj_type)
+                and (not taxonomy or str(row.get("taxonomy") or "") == taxonomy)
             ]
             total = len(rows)
             start = (page - 1) * limit
@@ -3358,6 +3366,7 @@ class WpBridgeClient:
         limit: int = 50,
         page: int = 1,
         object_id: int | None = None,
+        taxonomy: str | None = None,
     ) -> dict[str, Any]:
         """List normalized SEO metadata, links, and image counts for site entities."""
         params: dict[str, Any] = {
@@ -3367,6 +3376,8 @@ class WpBridgeClient:
         }
         if object_id is not None:
             params["object_id"] = int(object_id)
+        if taxonomy:
+            params["taxonomy"] = str(taxonomy).strip()
         return self._call("GET", "/azom-ops/v1/seo/entities", params=params)
 
     def seo_update_meta(
@@ -3377,6 +3388,7 @@ class WpBridgeClient:
         object_id: int,
         fields: dict[str, Any],
         expected_before_sha256: str = "",
+        taxonomy: str | None = None,
     ) -> dict[str, Any]:
         """Update allowlisted SEO meta fields with optimistic SHA-256 locking."""
         payload: dict[str, Any] = {
@@ -3385,6 +3397,8 @@ class WpBridgeClient:
             "object_id": int(object_id),
             "fields": dict(fields),
         }
+        if taxonomy:
+            payload["taxonomy"] = str(taxonomy).strip()
         if expected_before_sha256:
             payload["expected_before_sha256"] = str(expected_before_sha256).strip()
         return self._call("POST", "/azom-ops/v1/seo/meta", payload=payload)

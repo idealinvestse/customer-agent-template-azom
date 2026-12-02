@@ -4,7 +4,7 @@ Tags: operations, woocommerce, health, seo, diagnostics, rollback
 Requires at least: 6.4
 Tested up to: 6.7
 Requires PHP: 8.1
-Stable tag: 2.0.0
+Stable tag: 2.1.0
 License: GPLv2 or later
 
 Authenticated health, capabilities, diagnostics, file discovery, multilingual, cache, snapshot, plugin lifecycle, SEO/batch/redirect, async job, and rollback bridge for AzomOps-Agent.
@@ -12,6 +12,13 @@ Authenticated health, capabilities, diagnostics, file discovery, multilingual, c
 == Description ==
 
 Azom Ops Bridge (`azom-ops/v1`, `schema_version: 2`) provides a fail-closed HMAC-SHA256 authenticated control plane for WordPress and WooCommerce sites managed by AzomOps-Agent.
+
+Key features in 2.1.0:
+* Request-scoped intra-dispatch auth memoization (prevents WordPress core `rest_send_allow_header()` replay false-positives) and persistent non-autoloaded option mirror for IP rate-limiting across Redis cache flushes.
+* Vault hardening above `ABSPATH` (`AZOM_OPS_VAULT_DIR` or parent directory outside webroot when writable) with concrete static-file public exposure probes (`snapshots/*.json`, `plugin-backups/*.zip`, `.htaccess`, `web.config`).
+* Atomic `.apply.lock` flock / option locking for concurrent `/apply`, `1 MiB` snapshot reads (`max_snapshot_read_bytes: 1048576`), and `opcache_restricted` warning parity across plugin updates/rollbacks.
+* Live stack compatibility: FunnelKit (`funnel-builder`, `funnel-builder-pro`, `cart-for-woocommerce`), Klarna, Elementor (`_elementor_data` SEO extraction + checkout markers), AIOSEO 5.x (`aioseo_redirects`, `schema` JSON, safe `_aioseo_keywords`), `loco-translate` detection, Woo shipping method settings + tax rate percentages + allowed countries, and Wordfence/UpdraftPlus/WP Mail SMTP read-only stack telemetry.
+* Automated fallback option redirects on `template_redirect` (`azom_ops_seo_redirects`) and fixed plugin backup slug parsing.
 
 Key features in 2.0.0:
 * Dual-secret zero-downtime key rotation (`AZOM_BRIDGE_SECRET` + `AZOM_BRIDGE_SECRET_PREVIOUS`) with `X-Azom-Key-Slot` header and scrubbed wp-admin audit log.

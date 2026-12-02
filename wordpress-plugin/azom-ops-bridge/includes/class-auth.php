@@ -18,6 +18,18 @@ final class Azom_Ops_Bridge_Auth {
 
     private static bool $table_checked = false;
     private static string $last_key_slot = '';
+    private static bool $in_post_dispatch = false;
+    /** @var array<string, array{result: bool|WP_Error, slot: string}> */
+    private static array $verified_requests = [];
+
+    public static function set_in_post_dispatch(bool $active): void {
+        self::$in_post_dispatch = $active;
+    }
+
+    public static function reset_request_cache(): void {
+        self::$verified_requests = [];
+        self::$in_post_dispatch = false;
+    }
 
     public static function install_table(): void {
         global $wpdb;
@@ -173,23 +185,77 @@ final class Azom_Ops_Bridge_Auth {
         return array_reverse(array_slice(array_values($log), -$limit));
     }
 
+    private static function request_cache_key(WP_REST_Request $request): string {
+        $req_id = function_exists('spl_object_id') ? (string) spl_object_id($request) : md5((string) $request->get_route());
+        return implode('|', [
+            $req_id,
+            strtoupper((string) $request->get_method()),
+            (string) $request->get_route(),
+            trim((string) $request->get_header('X-Azom-Timestamp')),
+            trim((string) $request->get_header('X-Azom-Nonce')),
+            strtolower(trim((string) $request->get_header('X-Azom-Signature'))),
+        ]);
+    }
+
+    private static function is_post_dispatch_context(): bool {
+        if (self::$in_post_dispatch) {
+            return true;
+        }
+        return function_exists('doing_filter') && doing_filter('rest_post_dispatch');
+    }
+
+    private static function remember_request_result(string $cache_key, $result, string $slot) {
+        if (count(self::$verified_requests) >= 32) {
+            self::$verified_requests = array_slice(self::$verified_requests, -16, null, true);
+        }
+        self::$verified_requests[$cache_key] = [
+            'result' => $result,
+            'slot'   => $slot,
+        ];
+        return $result;
+    }
+
     public static function verify_request(WP_REST_Request $request) {
+        $cache_key = self::request_cache_key($request);
+        if (self::is_post_dispatch_context()) {
+            // WP core rest_send_allow_header() re-invokes permission_callback after dispatch()
+            // already consumed the single-use nonce. Reuse the intra-request auth result instead
+            // of triggering a bogus azom_bridge_replay failure and exhausting the IP rate limit.
+            if (isset(self::$verified_requests[$cache_key])) {
+                self::$last_key_slot = self::$verified_requests[$cache_key]['slot'];
+                return self::$verified_requests[$cache_key]['result'];
+            }
+            return false;
+        }
+
         self::$last_key_slot = '';
 
         if (!self::is_secret_configured()) {
-            return new WP_Error('azom_bridge_unconfigured', 'Bridge secret is not configured.', ['status' => 503]);
+            return self::remember_request_result(
+                $cache_key,
+                new WP_Error('azom_bridge_unconfigured', 'Bridge secret is not configured.', ['status' => 503]),
+                ''
+            );
         }
 
         if (!self::ip_allowed()) {
-            return new WP_Error('azom_bridge_ip_denied', 'Client IP not allowlisted.', ['status' => 403]);
+            return self::remember_request_result(
+                $cache_key,
+                new WP_Error('azom_bridge_ip_denied', 'Client IP not allowlisted.', ['status' => 403]),
+                ''
+            );
         }
 
         $remote_ip = self::client_ip();
         if (self::is_rate_limited($remote_ip)) {
-            return new WP_Error(
-                'azom_bridge_rate_limited',
-                'Too many failed authentication attempts. Retry later.',
-                ['status' => 429]
+            return self::remember_request_result(
+                $cache_key,
+                new WP_Error(
+                    'azom_bridge_rate_limited',
+                    'Too many failed authentication attempts. Retry later.',
+                    ['status' => 429]
+                ),
+                ''
             );
         }
 
@@ -199,13 +265,21 @@ final class Azom_Ops_Bridge_Auth {
 
         if ($ts_raw === '' || !ctype_digit($ts_raw) || $nonce === '' || !preg_match('/^[a-f0-9]{16,64}$/', $nonce)) {
             self::record_auth_failure($remote_ip);
-            return new WP_Error('azom_bridge_bad_headers', 'Missing or invalid auth headers.', ['status' => 401]);
+            return self::remember_request_result(
+                $cache_key,
+                new WP_Error('azom_bridge_bad_headers', 'Missing or invalid auth headers.', ['status' => 401]),
+                ''
+            );
         }
 
         $ts = (int) $ts_raw;
         if (abs(time() - $ts) > self::MAX_SKEW_SECONDS) {
             self::record_auth_failure($remote_ip);
-            return new WP_Error('azom_bridge_expired', 'Request timestamp outside allowed window.', ['status' => 401]);
+            return self::remember_request_result(
+                $cache_key,
+                new WP_Error('azom_bridge_expired', 'Request timestamp outside allowed window.', ['status' => 401]),
+                ''
+            );
         }
 
         $method = strtoupper((string) $request->get_method());
@@ -229,16 +303,24 @@ final class Azom_Ops_Bridge_Auth {
 
         if ($matched_slot === '') {
             self::record_auth_failure($remote_ip);
-            return new WP_Error('azom_bridge_sig_invalid', 'Invalid HMAC signature.', ['status' => 401]);
+            return self::remember_request_result(
+                $cache_key,
+                new WP_Error('azom_bridge_sig_invalid', 'Invalid HMAC signature.', ['status' => 401]),
+                ''
+            );
         }
 
         if (!self::consume_nonce($nonce)) {
             self::record_auth_failure($remote_ip);
-            return new WP_Error('azom_bridge_replay', 'Nonce already used.', ['status' => 401]);
+            return self::remember_request_result(
+                $cache_key,
+                new WP_Error('azom_bridge_replay', 'Nonce already used.', ['status' => 401]),
+                ''
+            );
         }
 
         self::$last_key_slot = $matched_slot;
-        return true;
+        return self::remember_request_result($cache_key, true, $matched_slot);
     }
 
     public static function prune_expired_nonces(): int {
@@ -270,11 +352,19 @@ final class Azom_Ops_Bridge_Auth {
         return 'azom_ops_rl_' . substr(hash('sha256', $ip), 0, 32);
     }
 
+    private static function rate_limit_option_key(string $ip): string {
+        return 'azom_ops_rl_opt_' . substr(hash('sha256', $ip), 0, 32);
+    }
+
     private static function is_rate_limited(string $ip): bool {
-        if ($ip === '' || !function_exists('get_transient')) {
+        if ($ip === '') {
             return false;
         }
-        $raw = get_transient(self::rate_limit_key($ip));
+        $raw = function_exists('get_transient') ? get_transient(self::rate_limit_key($ip)) : false;
+        if ((!is_array($raw) || empty($raw)) && function_exists('get_option')) {
+            // Redis object-cache wp_cache_flush() wipes transients; fall back to non-autoloaded option mirror.
+            $raw = get_option(self::rate_limit_option_key($ip), false);
+        }
         if (!is_array($raw) || empty($raw)) {
             return false;
         }
@@ -289,13 +379,17 @@ final class Azom_Ops_Bridge_Auth {
     }
 
     private static function record_auth_failure(string $ip): void {
-        if ($ip === '' || !function_exists('get_transient') || !function_exists('set_transient')) {
+        if ($ip === '') {
             return;
         }
         $now = time();
         $cutoff = $now - self::RATE_LIMIT_WINDOW_SECONDS;
         $key = self::rate_limit_key($ip);
-        $raw = get_transient($key);
+        $opt_key = self::rate_limit_option_key($ip);
+        $raw = function_exists('get_transient') ? get_transient($key) : false;
+        if (!is_array($raw) && function_exists('get_option')) {
+            $raw = get_option($opt_key, false);
+        }
         $recent = [];
         if (is_array($raw)) {
             foreach ($raw as $ts) {
@@ -309,7 +403,12 @@ final class Azom_Ops_Bridge_Auth {
         if (count($recent) > $cap) {
             $recent = array_slice($recent, -$cap);
         }
-        set_transient($key, $recent, self::RATE_LIMIT_WINDOW_SECONDS);
+        if (function_exists('set_transient')) {
+            set_transient($key, $recent, self::RATE_LIMIT_WINDOW_SECONDS);
+        }
+        if (function_exists('update_option')) {
+            update_option($opt_key, $recent, false);
+        }
     }
 
     private static function canonical_route(WP_REST_Request $request): string {

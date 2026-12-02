@@ -84,16 +84,18 @@
   <section class="az-card space-y-4" data-bridge-ops-card="true">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div>
-        <h2 class="font-display text-base font-semibold text-mist-100">Azom Ops Bridge (v{{ expected_bridge_version | default('2.0.0') }}) — Drift &amp; Diagnostik</h2>
+        <h2 class="font-display text-base font-semibold text-mist-100">Azom Ops Bridge (v{{ expected_bridge_version | default('2.1.0') }}) — Drift &amp; Diagnostik</h2>
         <p class="az-muted mt-0.5 text-xs">Snabb åtkomst till Change Vault, plugin-livscykel, filutforskare, Bridge-hälsa, Canary Smoke och Vault GC.</p>
       </div>
       {% if bridge_health %}
       <div class="flex flex-wrap items-center gap-1.5 text-xs">
-        {{ ui.status_badge('warn' if bridge_version_drift else 'ok', 'Bridge ' ~ (bridge_health.get('bridge_version') or expected_bridge_version | default('2.0.0'))) }}
+        {{ ui.status_badge('warn' if bridge_version_drift else 'ok', 'Bridge ' ~ (bridge_health.get('bridge_version') or expected_bridge_version | default('2.1.0'))) }}
         {% if bridge_health.get('schema_version') %}
         {{ ui.status_badge('info', 'Schema v' ~ bridge_health.get('schema_version')) }}
         {% endif %}
-        {% if bridge_health.get('vault_in_uploads') %}
+        {% if bridge_health.get('vault_outside_webroot') %}
+        {{ ui.status_badge('ok', 'Vault ovanför webroot') }}
+        {% elif bridge_health.get('vault_in_uploads') %}
         {{ ui.status_badge('warn', 'Vault i uploads') }}
         {% endif %}
         {% if bridge_health.get('zip_archive_available') is sameas false %}

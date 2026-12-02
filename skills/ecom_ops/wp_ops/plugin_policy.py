@@ -18,9 +18,16 @@ CRITICAL_PLUGIN_SLUGS: frozenset[str] = frozenset(
         "woocommerce",
         "klarna-checkout-for-woocommerce",
         "klarna-payments-for-woocommerce",
+        "klarna-order-management-for-woocommerce",
+        "funnel-builder",
+        "funnel-builder-pro",
+        "cart-for-woocommerce",
         "woo-vipps",
         "woocommerce-gateway-stripe",
         "svea-checkout-for-woocommerce",
+        "elementor",
+        "wordfence",
+        "redis-cache",
         BRIDGE_PLUGIN_SLUG,
     }
 )

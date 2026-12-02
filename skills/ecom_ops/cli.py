@@ -529,11 +529,42 @@ def build_parser() -> argparse.ArgumentParser:
         help="Read companion plugin (azom-ops-bridge) health and multilingual info",
     )
     p_wp_bridge_health.add_argument("--id", default=None, dest="wp_site_id")
+    p_wp_bridge_caps = wp_sub.add_parser(
+        "bridge-capabilities",
+        help="List Bridge capabilities and operational limits",
+    )
+    p_wp_bridge_caps.add_argument("--id", default=None, dest="wp_site_id")
+    p_wp_bridge_revs = wp_sub.add_parser(
+        "bridge-revisions",
+        help="Read WordPress post revisions and Vault snapshots via Bridge",
+    )
+    p_wp_bridge_revs.add_argument("--id", default=None, dest="wp_site_id")
+    p_wp_bridge_revs.add_argument("--post-id", type=int, default=None)
+    p_wp_bridge_diag = wp_sub.add_parser(
+        "bridge-diag",
+        help="Run read-only Bridge diagnostics (woo-config, woo-diag, perf, cron, logs, security, seo)",
+    )
+    p_wp_bridge_diag.add_argument("--id", default=None, dest="wp_site_id")
+    p_wp_bridge_diag.add_argument(
+        "--kind",
+        default="woo-config",
+        choices=("woo-config", "woo-diag", "perf", "cron", "logs", "security", "seo"),
+    )
+    p_wp_bridge_diag.add_argument("--checksums", action="store_true")
+    p_wp_bridge_jobs = wp_sub.add_parser(
+        "bridge-jobs",
+        help="List async Bridge jobs or inspect one job_id",
+    )
+    p_wp_bridge_jobs.add_argument("--id", default=None, dest="wp_site_id")
+    p_wp_bridge_jobs.add_argument("--job-id", default=None)
     p_wp_cache_flush = wp_sub.add_parser(
         "cache-flush",
         help="Flush WordPress object/page caches via companion plugin",
     )
     p_wp_cache_flush.add_argument("--id", default=None, dest="wp_site_id")
+    p_wp_cache_flush.add_argument("--scope", default="all", choices=("all", "urls", "post_ids"))
+    p_wp_cache_flush.add_argument("--urls", default="")
+    p_wp_cache_flush.add_argument("--post-ids", default="")
     p_wp_bridge_maint = wp_sub.add_parser(
         "bridge-maintenance",
         help="Toggle timed maintenance mode via companion plugin",
@@ -889,6 +920,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_seo_batch_apply.add_argument("--site", default=None, dest="seo_site_id")
     p_seo_batch_apply.add_argument("--batch", required=True, dest="batch_id")
     p_seo_batch_apply.add_argument("--expected-sha256", required=True, dest="expected_sha256")
+
+    p_seo_diag = seo_sub.add_parser(
+        "diagnostics", help="Read live WordPress SEO diagnostics (schema emitters, canonicals, sitemaps) via Bridge"
+    )
+    p_seo_diag.add_argument("--site", default=None, dest="seo_site_id")
+    p_seo_redir = seo_sub.add_parser(
+        "redirects", help="Read SEO redirects and virtual/physical robots.txt via Bridge"
+    )
+    p_seo_redir.add_argument("--site", default=None, dest="seo_site_id")
 
     p_seo_gsc = seo_sub.add_parser("gsc", help="Read-only GSC strike-distance quick-wins")
     p_seo_gsc.add_argument("--site", default=None, dest="seo_site_id")
@@ -1813,8 +1853,47 @@ def _run_cli_command(
             return _print(fn(site_arg, args.batch_id, actor=args.actor))
         if cmd == "bridge-health":
             return _print(wp.bridge_health(site_arg, actor=args.actor))
+        if cmd == "bridge-capabilities":
+            return _print(wp.bridge_capabilities(site_arg, actor=args.actor))
+        if cmd == "bridge-revisions":
+            return _print(wp.bridge_revisions(site_arg, post_id=args.post_id, actor=args.actor))
+        if cmd == "bridge-diag":
+            diag_kind = str(args.kind or "woo-config")
+            if diag_kind == "woo-config":
+                return _print(wp.bridge_woo_config(site_arg, actor=args.actor))
+            if diag_kind == "woo-diag":
+                return _print(wp.bridge_woo_diagnostics(site_arg, actor=args.actor))
+            if diag_kind == "perf":
+                return _print(wp.bridge_performance_diagnostics(site_arg, actor=args.actor))
+            if diag_kind == "cron":
+                return _print(wp.bridge_cron_status(site_arg, actor=args.actor))
+            if diag_kind == "logs":
+                return _print(wp.bridge_log_summary(site_arg, actor=args.actor))
+            if diag_kind == "security":
+                return _print(
+                    wp.bridge_security_audit(
+                        site_arg, include_checksums=bool(args.checksums), actor=args.actor
+                    )
+                )
+            return _print(wp.bridge_seo_diagnostics(site_arg, actor=args.actor))
+        if cmd == "bridge-jobs":
+            if args.job_id:
+                return _print(wp.bridge_job_get(site_arg, args.job_id, actor=args.actor))
+            return _print(wp.bridge_job_list(site_arg, actor=args.actor))
         if cmd == "cache-flush":
-            return _print(wp.bridge_cache_flush(site_arg, actor=args.actor))
+            flush_scope = str(getattr(args, "scope", "all") or "all")
+            flush_targets: list[Any] | None = None
+            if flush_scope == "post_ids" and getattr(args, "post_ids", ""):
+                flush_targets = [
+                    int(x.strip()) for x in str(args.post_ids).split(",") if x.strip().isdigit()
+                ][:20]
+            elif flush_scope == "urls" and getattr(args, "urls", ""):
+                flush_targets = [x.strip() for x in str(args.urls).split(",") if x.strip()][:20]
+            return _print(
+                wp.bridge_cache_flush(
+                    site_arg, scope=flush_scope, targets=flush_targets, actor=args.actor
+                )
+            )
         if cmd == "bridge-maintenance":
             return _print(
                 wp.bridge_maintenance(
@@ -2413,6 +2492,16 @@ def _run_cli_command(
                     actor=args.actor,
                 )
                 return _print(res)
+            if scmd == "diagnostics":
+                fn = getattr(svc, "get_seo_diagnostics", None)
+                if not callable(fn):
+                    return _print({"ok": False, "error_class": "NotImplemented", "message": "SEO diagnostics unavailable."})
+                return _print(fn(site_id=seo_site, actor=args.actor))
+            if scmd == "redirects":
+                fn = getattr(svc, "get_seo_redirects", None)
+                if not callable(fn):
+                    return _print({"ok": False, "error_class": "NotImplemented", "message": "SEO redirects unavailable."})
+                return _print(fn(site_id=seo_site, actor=args.actor))
             if scmd == "gsc":
                 fn = getattr(svc, "get_gsc_quick_wins", None)
                 if not callable(fn):

@@ -1711,7 +1711,7 @@ run_test('health_capabilities_etag_304_and_translations_404', static function ()
     assert_same(200, $health_resp->get_status(), '/health status');
     $hdata = $health_resp->get_data();
     assert_same(2, $hdata['schema_version'], 'schema_version 2');
-    assert_same('2.0.0', $hdata['bridge_version'], 'bridge_version 2.0.0');
+    assert_same('2.1.0', $hdata['bridge_version'], 'bridge_version 2.1.0');
     assert_same(false, $hdata['vault_in_uploads'], 'vault outside uploads');
     assert_true(array_key_exists('zip_archive_available', $hdata), 'zip_archive_available present');
     assert_same(class_exists('ZipArchive'), $hdata['zip_archive_available'], 'zip_archive_available matches ZipArchive');
@@ -2235,6 +2235,132 @@ run_test('diagnostics_zero_pii_and_async_jobs', static function (): void {
     $jobs_list = Azom_Ops_Bridge_Jobs::handle_list_jobs(new WP_REST_Request('GET', '/azom-ops/v1/jobs'));
     assert_same(200, $jobs_list->get_status(), 'list jobs 200');
     assert_true($jobs_list->get_data()['total'] >= 2, 'at least 2 jobs listed');
+});
+
+run_test('v2_1_0_upgrades_auth_vault_seo_diagnostics_translations_and_locks', static function (): void {
+    // 1. Intra-request rest_post_dispatch auth memoization (35+ valid requests -> 0 429, no replay).
+    Azom_Ops_Bridge_Auth::reset_request_cache();
+    $_SERVER['REMOTE_ADDR'] = '10.20.99.55';
+    delete_transient('azom_ops_rl_' . md5('10.20.99.55'));
+    delete_option('azom_ops_rl_opt_' . md5('10.20.99.55'));
+
+    for ($i = 0; $i < 35; $i++) {
+        $req = new WP_REST_Request('GET', '/azom-ops/v1/health');
+        sign_request($req);
+        assert_same(true, Azom_Ops_Bridge_Auth::verify_request($req), 'request #' . $i . ' verifies cleanly');
+        // Simulate WP core rest_send_allow_header() re-invoking permission_callback in rest_post_dispatch.
+        Azom_Ops_Bridge_Auth::set_in_post_dispatch(true);
+        $recheck = Azom_Ops_Bridge_Auth::verify_request($req);
+        Azom_Ops_Bridge_Auth::set_in_post_dispatch(false);
+        assert_same(true, $recheck, 'rest_post_dispatch re-check memoized for #' . $i);
+    }
+
+    // Outside rest_post_dispatch, replaying the same signed request is still blocked with 401 replay.
+    $replay_req = new WP_REST_Request('GET', '/azom-ops/v1/health');
+    sign_request($replay_req);
+    assert_same(true, Azom_Ops_Bridge_Auth::verify_request($replay_req), 'fresh request ok');
+    $replay_err = Azom_Ops_Bridge_Auth::verify_request($replay_req);
+    assert_true(is_wp_error($replay_err) && $replay_err->get_error_code() === 'azom_bridge_replay', 'replay blocked outside rest_post_dispatch');
+
+    // Rate-limit failures persist across wp_cache_flush() (Redis object-cache resilience).
+    $_SERVER['REMOTE_ADDR'] = '10.20.99.77';
+    delete_transient('azom_ops_rl_' . md5('10.20.99.77'));
+    delete_option('azom_ops_rl_opt_' . md5('10.20.99.77'));
+    for ($i = 0; $i < 30; $i++) {
+        $bad = new WP_REST_Request('GET', '/azom-ops/v1/health');
+        $bad->set_header('X-Azom-Timestamp', (string) time());
+        $bad->set_header('X-Azom-Nonce', bin2hex(random_bytes(16)));
+        $bad->set_header('X-Azom-Signature', str_repeat('0', 64));
+        Azom_Ops_Bridge_Auth::verify_request($bad);
+    }
+    wp_cache_flush();
+    unset($GLOBALS['__wp_transients']['azom_ops_rl_' . md5('10.20.99.77')]);
+    $blocked_after_flush = new WP_REST_Request('GET', '/azom-ops/v1/health');
+    sign_request($blocked_after_flush);
+    $rl_err = Azom_Ops_Bridge_Auth::verify_request($blocked_after_flush);
+    assert_true(is_wp_error($rl_err) && $rl_err->get_error_code() === 'azom_bridge_rate_limited', 'rate limit survives object-cache flush');
+
+    // 2. Above-webroot Change Vault + concrete public exposure probe detection.
+    $h_payload = Azom_Ops_Bridge_Health::build_health_payload();
+    assert_same(true, $h_payload['vault_outside_webroot'], 'vault_outside_webroot true when parent of ABSPATH is writable');
+    wp_mkdir_p(WP_CONTENT_DIR . '/azom-ops-vault/snapshots');
+    file_put_contents(WP_CONTENT_DIR . '/azom-ops-vault/snapshots/snap-probe.json', '{"ok":true}');
+    $GLOBALS['__wp_http_mock'] = static function (string $url): array {
+        if (strpos($url, 'snap-probe.json') !== false || strpos($url, 'azom-ops-vault/.htaccess') !== false) {
+            return ['response' => ['code' => 200], 'body' => '{"exposed":true}'];
+        }
+        return ['response' => ['code' => 403], 'body' => 'Forbidden'];
+    };
+    $sec_exposed = Azom_Ops_Bridge_Diagnostics::handle_security_audit(new WP_REST_Request('GET', '/azom-ops/v1/security/audit'));
+    $sec_data = $sec_exposed->get_data();
+    assert_same(200, $sec_exposed->get_status(), 'security/audit 200');
+    assert_true(isset($sec_data['stack_telemetry']) && is_array($sec_data['stack_telemetry']), 'stack_telemetry present');
+    $exposed_targets = [];
+    foreach ($sec_data['public_probes'] as $pr) {
+        if (!empty($pr['publicly_readable'])) {
+            $exposed_targets[] = (string) ($pr['target'] ?? '');
+        }
+    }
+    assert_true(!empty($exposed_targets), 'concrete vault artifact 200 flagged as publicly_readable');
+    $GLOBALS['__wp_http_mock'] = null;
+
+    // 3. list_plugin_backups regex captures full slug ($m[2]).
+    $bdir = Azom_Ops_Bridge_Plugins::plugin_backup_dir();
+    file_put_contents($bdir . '/pbackup-chg_001-broken-plugin.zip', 'zipdata');
+    $pdiag = Azom_Ops_Bridge_Plugins::handle_diagnostics(new WP_REST_Request('GET', '/azom-ops/v1/plugins/diagnostics'));
+    assert_same(200, $pdiag->get_status(), 'plugins/diagnostics 200');
+    $backups = (array) ($pdiag->get_data()['available_backups'] ?? []);
+    $found_bp = false;
+    foreach ($backups as $b) {
+        if (($b['backup_id'] ?? '') === 'pbackup-chg_001-broken-plugin.zip') {
+            assert_same('broken-plugin', $b['slug'], 'full slug extracted without prefix truncation');
+            $found_bp = true;
+        }
+    }
+    assert_true($found_bp, 'seeded plugin backup discovered');
+
+    // 4. Array-safe meta (_aioseo_keywords array), Elementor SEO stats, option redirects, and FunnelKit markers.
+    update_post_meta(201, '_aioseo_keywords', ['carplay', 'wireless']);
+    update_post_meta(201, '_aioseo_og_title', ['CarPlay Adapter OG']);
+    $el_json = json_encode([
+        ['elType' => 'widget', 'widgetType' => 'heading', 'settings' => ['title' => 'Wireless CarPlay Adapter']],
+        ['elType' => 'widget', 'widgetType' => 'text-editor', 'settings' => ['editor' => '<p>Connect your <a href="https://azom.no/butikk/">shop</a> today.</p><img src="a.jpg" alt="" />']],
+    ]);
+    $GLOBALS['__wp_posts'][103]->post_content = '';
+    update_post_meta(103, '_elementor_data', $el_json);
+    update_post_meta(201, '_elementor_data', $el_json);
+
+    $ent_req = new WP_REST_Request('GET', '/azom-ops/v1/seo/entities');
+    $ent_req->set_query_params(['post_type' => 'product', 'per_page' => 10]);
+    $ent_resp = Azom_Ops_Bridge_Seo::handle_entities($ent_req);
+    assert_same(200, $ent_resp->get_status(), 'seo/entities handles array meta + elementor without warnings');
+
+    update_option('azom_ops_seo_redirects', [
+        ['source' => '/old-carplay', 'target' => '/carplay-adapter-pro/', 'status_code' => 301, 'enabled' => true],
+    ]);
+    $redir_match = Azom_Ops_Bridge_Seo::resolve_option_redirect_for_path('/old-carplay?utm_source=x');
+    assert_true(is_array($redir_match) && $redir_match['target'] === '/carplay-adapter-pro/', 'option redirect matched cleanly');
+
+    // FunnelKit checkout marker inside _elementor_data detected as expected Woo checkout content.
+    update_post_meta(103, '_elementor_data', '[{"widgetType":"wfacp_forms","settings":{}}]');
+    $wdiag = Azom_Ops_Bridge_Diagnostics::handle_woo_diagnostics(new WP_REST_Request('GET', '/azom-ops/v1/woo/diagnostics'));
+    assert_same(200, $wdiag->get_status(), 'woo/diagnostics 200');
+    assert_same(true, $wdiag->get_data()['essential_pages']['checkout']['has_expected_content'], 'FunnelKit wfacp_forms marker recognized in _elementor_data');
+
+    // 5. Loco Translate detection + atomic .apply.lock persistence & deactivation cleanup.
+    $loco_dir = WP_CONTENT_DIR . '/languages/loco/plugins';
+    wp_mkdir_p($loco_dir);
+    file_put_contents($loco_dir . '/woocommerce-nb_NO.mo', 'MO');
+    $tr_resp = Azom_Ops_Bridge_Translations::handle_translations(new WP_REST_Request('GET', '/azom-ops/v1/translations'));
+    assert_same(200, $tr_resp->get_status(), 'translations 200 with loco dir');
+    assert_same('loco_translate', (string) ($tr_resp->get_data()['provider'] ?? ''), 'loco_translate detected');
+
+    update_option('azom_ops_apply_lock_atomic', ['change_id' => 'chg-lock-1', 'expires_at' => time() + 60]);
+    file_put_contents(Azom_Ops_Bridge_Snapshots::vault_root_dir() . '/.apply.lock', json_encode(['change_id' => 'chg-lock-1', 'expires_at' => time() + 60]));
+    wp_cache_flush();
+    Azom_Ops_Bridge_Ops::clear_maintenance_on_deactivation();
+    assert_same(null, get_option('azom_ops_apply_lock_atomic', null), 'atomic apply lock option cleaned on deactivation');
+    assert_same(false, file_exists(Azom_Ops_Bridge_Snapshots::vault_root_dir() . '/.apply.lock'), 'atomic apply lock file cleaned on deactivation');
 });
 
 // ---------------------------------------------------------------------------

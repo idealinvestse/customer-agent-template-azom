@@ -22,13 +22,13 @@ python bin/build-wp-bridge-plugin.py --check
 Du kan bygga `azom-ops-bridge.zip` lokalt med `python bin/build-wp-bridge-plugin.py --out azom-ops-bridge.zip` eller ladda ner paketet direkt som **Oscar** via webbpanelen:
 
 - **`/wp`** → kortet *Azom Ops Bridge (WordPress-plugin)* → **Ladda ner azom-ops-bridge.zip** (global endpoint `/wp/bridge/download-zip`)
-- **Versionsmärkt nedladdning:** `/wp/bridge/download-zip?versioned=1` (laddar ner `azom-ops-bridge-2.0.0.zip`; gäller även `/wp/<site_id>/bridge/download-zip?versioned=1`)
+- **Versionsmärkt nedladdning:** `/wp/bridge/download-zip?versioned=1` (laddar ner `azom-ops-bridge-2.1.0.zip`; gäller även `/wp/<site_id>/bridge/download-zip?versioned=1`)
 - **Sajtspecifika sidor:** knapp **Ladda ner azom-ops-bridge.zip** på `/wp/<site_id>`, `/wp/<site_id>/plugins` och `/wp/<site_id>/changes` (samt i varningsbanner vid versionsdrift)
 - **Paketmetadata (JSON, läsbehörighet för Jonatan & Oscar):** `GET /wp/bridge/package-info` (visar version, storlek, SHA-256 och PHP/WP-krav utan hemligheter)
 
 ## 2. Installera eller uppgradera `azom-ops-bridge` på WordPress-sidan
 
-1. Öppna *wp-admin → Tillägg → Lägg till nytt → Ladda upp tillägg*, välj den nedladdade `azom-ops-bridge.zip` (`2.0.0`, `schema_version: 2`, med inbäddad `manifest.json`) och klicka **Installera nu**.
+1. Öppna *wp-admin → Tillägg → Lägg till nytt → Ladda upp tillägg*, välj den nedladdade `azom-ops-bridge.zip` (`2.1.0`, `schema_version: 2`, med inbäddad `manifest.json`) och klicka **Installera nu**.
    - **Vid uppgradering:** WordPress frågar om du vill ersätta befintligt tillägg — klicka **Ersätt nuvarande med uppladdad**.
    - Klicka **Aktivera tillägg** (vid avaktivering rensar pluginet automatiskt sitt egna underhållsläge `azom_ops_maintenance_until`, lås och schemalagda jobb utan att röra WordPress `.maintenance`).
 2. Generera en 64-teckens hemlighet på Azom-värden (`python -c "import secrets; print(secrets.token_hex(32))"`).
@@ -40,6 +40,15 @@ define('AZOM_BRIDGE_SECRET', '<64-teckens-hemlighet>');
 // define('AZOM_BRIDGE_SECRET_PREVIOUS', '<tidigare-64-teckens-hemlighet>');
 define('AZOM_BRIDGE_ALLOWED_IPS', '<azom-agent-ipv4>/32');
 ```
+
+> **Nginx-härdning av valv:** Nginx ignorerar `.htaccess`. Från och med `v2.1.0` lägger pluginet automatiskt valvet utanför webroot (`dirname(ABSPATH)/azom-ops-vault/` eller `AZOM_OPS_VAULT_DIR`) när katalogen är skrivbar. Om valvet någonsin ligger under `wp-content/azom-ops-vault/`, lägg alltid till i sajtens Nginx server-block:
+>
+> ```nginx
+> location ^~ /wp-content/azom-ops-vault/ {
+>     deny all;
+>     return 404;
+> }
+> ```
 
 4. Öppna **Inställningar & Status** i tilläggslistan (eller *wp-admin → Verktyg → Azom Ops Bridge*) och verifiera att `AZOM_BRIDGE_SECRET` är konfigurerad, att `ZipArchive` är tillgänglig (saknas `ZipArchive` varnar `/wp/<site_id>` och `/wp/<site_id>/changes`), att `vault_in_uploads` inte varnar (valvet lagras som standard i `wp-content/azom-ops-vault/` utanför `uploads/`) och att pluginet inte loggar hemligheter i `debug.log`.
 5. **Nyckelrotation utan avbrott (`AZOM_BRIDGE_SECRET_PREVIOUS`):** Flytta gammal hemlighet till `AZOM_BRIDGE_SECRET_PREVIOUS`, sätt ny i `AZOM_BRIDGE_SECRET`, uppdatera `WP_BRIDGE_SECRET_<SITE>` i Azoms `.env`, kontrollera att svarsheadern `X-Azom-Key-Slot` visar `primary` (även synligt i granskningsloggen i wp-admin), och ta därefter bort `AZOM_BRIDGE_SECRET_PREVIOUS`.

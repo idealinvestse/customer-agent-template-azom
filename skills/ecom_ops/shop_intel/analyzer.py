@@ -258,14 +258,18 @@ def _analyze_platform_rules(signals: dict[str, Any]) -> dict[str, Any]:
 
     sys_st = woo.get("system_status") or {}
     br_health = bridge.get("health") or {}
+    br_woo = bridge.get("woo_config") or {}
+    br_perf = bridge.get("performance") or {}
     wp_ver = str(
-        br_health.get("wp_version")
+        br_health.get("wordpress_version")
+        or br_health.get("wp_version")
         or sys_st.get("wordpress_version")
         or site.get("wordpress_version")
         or ""
     ).strip()
     woo_ver = str(
-        br_health.get("wc_version")
+        br_health.get("woocommerce_version")
+        or br_health.get("wc_version")
         or br_health.get("woo_version")
         or sys_st.get("woocommerce_version")
         or ""
@@ -280,10 +284,14 @@ def _analyze_platform_rules(signals: dict[str, Any]) -> dict[str, Any]:
     country_code = default_country.split(":", 1)[0].strip().upper()
     vat_defaults = {"DE": 19.0, "AT": 20.0, "CH": 8.1, "FR": 20.0, "NL": 21.0, "UK": 20.0, "GB": 20.0}
     default_vat = vat_defaults.get(country_code, 25.0)
+    allowed_countries = list(gen.get("woocommerce_specific_allowed_countries") or [])
+    if not allowed_countries and str(gen.get("woocommerce_allowed_countries") or "").lower() == "all":
+        allowed_countries = ["ALL"]
     return {
         "currency": str(gen.get("woocommerce_currency") or prof.default_currency or "SEK"),
         "default_country": default_country,
-        "allowed_countries": gen.get("woocommerce_specific_allowed_countries") or [],
+        "allowed_countries": allowed_countries,
+        "allowed_countries_mode": str(gen.get("woocommerce_allowed_countries") or ""),
         "calc_taxes": str(gen.get("woocommerce_calc_taxes") or "").lower() == "yes",
         "prices_include_tax": str(tax_cfg.get("woocommerce_prices_include_tax") or "").lower() == "yes",
         "default_tax_rate_percent": _parse_price(tax_cfg.get("woocommerce_default_tax_rate_percent")) or default_vat,
@@ -298,6 +306,15 @@ def _analyze_platform_rules(signals: dict[str, Any]) -> dict[str, Any]:
         "disabled_gateways": disabled_gateways,
         "payment_gateways": gateways_out,
         "tax_classes": tax_classes,
+        "hpos": dict(br_woo.get("hpos") or {}) if isinstance(br_woo.get("hpos"), dict) else {},
+        "action_scheduler": dict(br_woo.get("action_scheduler") or {}) if isinstance(br_woo.get("action_scheduler"), dict) else {},
+        "performance": {
+            "autoload_total_bytes": br_perf.get("autoload_total_bytes"),
+            "opcache_enabled": (br_perf.get("opcache") or {}).get("enabled") if isinstance(br_perf.get("opcache"), dict) else None,
+            "object_cache_enabled": (br_perf.get("object_cache") or {}).get("external_object_cache") if isinstance(br_perf.get("object_cache"), dict) else None,
+        }
+        if isinstance(br_perf, dict) and br_perf
+        else {},
         "versions": {
             "wordpress": wp_ver,
             "woocommerce": woo_ver,
@@ -467,7 +484,11 @@ def _analyze_theme_architecture(signals: dict[str, Any], *, platform_rules: dict
     for row in wp.get("themes") or []:
         if isinstance(row, dict) and str(row.get("status") or "").lower() == "active":
             active_theme = str(row.get("stylesheet") or "")
-            active_name = str(row.get("name") or active_theme)
+            raw_name = row.get("name")
+            if isinstance(raw_name, dict):
+                active_name = str(raw_name.get("rendered") or raw_name.get("raw") or active_theme)
+            else:
+                active_name = str(raw_name or active_theme)
             active_version = str(row.get("version") or "")
             tpl = str(row.get("template") or "")
             parent_theme = tpl if tpl and tpl != active_theme else ""
@@ -494,13 +515,19 @@ def _analyze_theme_architecture(signals: dict[str, Any], *, platform_rules: dict
             "critical_overrides": woo_audit["critical_overrides"],
             "items": woo_audit["items"][:30],
         }
+        seen_hooks: list[str] = []
+        for entry in code_idx["entries"]:
+            if entry.get("kind") == "hook":
+                hname = str(entry.get("name") or "").strip()
+                if hname and hname not in seen_hooks:
+                    seen_hooks.append(hname)
+                    if len(seen_hooks) >= 15:
+                        break
         code_summary = {
             "total_files": code_idx["total_files"],
             "total_symbols": code_idx["total_symbols"],
             "counts_by_kind": code_idx["counts_by_kind"],
-            "hooks_sample": [
-                e["name"] for e in code_idx["entries"] if e.get("kind") == "hook"
-            ][:15],
+            "hooks_sample": seen_hooks,
         }
     else:
         woo_overrides = {
@@ -994,6 +1021,60 @@ def compute_drift_and_security(
                 detail="Publicerade produkter med pris <= 0 kan leda till felbeställningar eller avvisade flöden.",
                 recommendation="Granska och sätt korrekt regular_price på berörda produkter.",
                 evidence={"products": zero_price_products_list[:10]},
+            )
+        )
+
+    br_sec = (signals.get("bridge") or {}).get("security_audit") or {}
+    if isinstance(br_sec, dict) and br_sec.get("ok"):
+        sec_consts = br_sec.get("constants") or {}
+        if sec_consts.get("wp_debug_display"):
+            findings.append(
+                _make_finding(
+                    run_id=run_id,
+                    site_id=site_id,
+                    severity="high",
+                    category="security",
+                    code="WP_DEBUG_DISPLAY_ON",
+                    title="WP_DEBUG_DISPLAY är aktiverad i produktion",
+                    detail="PHP-fel och varningar riskerar att exponeras direkt i webbutikens HTML.",
+                    recommendation="Sätt WP_DEBUG_DISPLAY till false i wp-config.php.",
+                    evidence={"wp_debug_display": True},
+                )
+            )
+        exposed = [
+            p.get("target")
+            for p in (br_sec.get("public_probes") or [])
+            if isinstance(p, dict) and p.get("publicly_readable")
+        ]
+        if exposed:
+            findings.append(
+                _make_finding(
+                    run_id=run_id,
+                    site_id=site_id,
+                    severity="critical",
+                    category="security",
+                    code="VAULT_PUBLICLY_EXPOSED",
+                    title="Känsliga filer/valv svarade publikt över HTTP",
+                    detail=f"Exponerade mål: {', '.join(str(x) for x in exposed[:5])}.",
+                    recommendation="Flytta valvet ovanför webroot och blockera åtkomst i Nginx/Apache.",
+                    evidence={"targets": exposed[:10]},
+                )
+            )
+
+    as_info = platform_dom.get("action_scheduler") or {}
+    as_failed = int(((as_info.get("counts") or {}).get("failed") or 0) if isinstance(as_info, dict) else 0)
+    if as_failed >= 10:
+        findings.append(
+            _make_finding(
+                run_id=run_id,
+                site_id=site_id,
+                severity="low",
+                category="operations",
+                code="ACTION_SCHEDULER_FAILURES",
+                title=f"{as_failed} misslyckade Action Scheduler-jobb",
+                detail="Misslyckade bakgrundsjobb i WooCommerce kan tyda på webhook- eller betalningstimeouts.",
+                recommendation="Granska misslyckade hooks i Action Scheduler eller Bridge /woo/config.",
+                evidence={"failed": as_failed, "top_failing_hooks": list(as_info.get("top_failing_hooks") or [])[:5]},
             )
         )
 

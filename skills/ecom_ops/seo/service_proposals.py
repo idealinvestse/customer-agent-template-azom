@@ -226,7 +226,7 @@ def _plan_target_writes(
                 "Varken Azom Ops Bridge eller WP REST är tillgänglig för media_alt-skrivning.",
             )
     else:
-        if target_type not in {"product", "page", "post"} or not target_id.isdigit() or int(target_id) <= 0:
+        if target_type not in {"product", "page", "post", "term"} or not target_id.isdigit() or int(target_id) <= 0:
             return None, (
                 "UnsupportedFields",
                 f"Automatisk skrivning stöds inte för target_type='{target_type}' (target_id='{target_id}').",
@@ -248,6 +248,11 @@ def _plan_target_writes(
             if k not in bridge_fields and not (k == "schema_json" and bridge_covers_schema_json)
         }
         if remaining:
+            if target_type == "term":
+                return None, (
+                    "UnsupportedFields",
+                    f"Term-skrivning stöder bara Bridge SEO-meta fält (ej: {', '.join(sorted(remaining))}).",
+                )
             if target_type == "product":
                 woo_fields = {k: v for k, v in remaining.items() if k in woo_content_fields}
                 unmapped = sorted(set(remaining) - set(woo_fields))
@@ -345,14 +350,18 @@ class SeoProposalsMixin:
         *,
         target_type: str,
         target_id: int,
+        taxonomy: str | None = None,
     ) -> tuple[dict[str, Any] | None, str]:
         if bridge is None or not hasattr(bridge, "seo_entities"):
             return None, "yoast"
-        obj_filter = target_type if target_type in {"product", "page", "post"} else "all"
+        obj_filter = target_type if target_type in {"product", "page", "post", "term"} else "all"
         # Try single-target lookup first (Contract #2), fall back to paginated scan
         try:
+            extra_kw: dict[str, Any] = {}
+            if obj_filter == "term" and taxonomy:
+                extra_kw["taxonomy"] = taxonomy
             direct = bridge.seo_entities(
-                object_type=obj_filter, object_id=target_id, limit=1, page=1
+                object_type=obj_filter, object_id=target_id, limit=1, page=1, **extra_kw
             )
             if isinstance(direct, dict) and direct.get("ok"):
                 seo_plugin = str(direct.get("seo_plugin") or "yoast")
@@ -535,11 +544,12 @@ class SeoProposalsMixin:
             }
             return before, media_sha_fn(before)
 
-        # Entity SEO meta / product / page / post / schema
+        # Entity SEO meta / product / page / post / term / schema
         obj_int = int(target_id) if str(target_id).isdigit() else 0
-        if obj_int > 0 and target_type in {"product", "page", "post"}:
+        if obj_int > 0 and target_type in {"product", "page", "post", "term"}:
             ent, seo_plugin = self._bridge_lookup_entity(
-                bridge, target_type=target_type, target_id=obj_int
+                bridge, target_type=target_type, target_id=obj_int,
+                taxonomy=str((proposed or {}).get("taxonomy") or "") or None,
             )
             if ent is not None:
                 before = {
@@ -1736,7 +1746,7 @@ class SeoProposalsMixin:
                     for t in chunk:
                         try:
                             res = bridge.seo_update_media(
-                                change_id=f"{batch_id}:{t['target_id']}",
+                                change_id=f"{batch_id}-{t['target_id']}",
                                 media_id=int(t["target_id"]),
                                 fields=dict(t["write_plan"]["media_fields"]),
                                 expected_before_sha256=t["expected_before_sha"],
@@ -1771,6 +1781,11 @@ class SeoProposalsMixin:
                         {
                             "object_type": t["target_type"],
                             "object_id": int(t["target_id"]),
+                            **(
+                                {"taxonomy": str(t.get("taxonomy") or (t.get("proposed") or {}).get("taxonomy"))}
+                                if t["target_type"] == "term" and (t.get("taxonomy") or (t.get("proposed") or {}).get("taxonomy"))
+                                else {}
+                            ),
                             "fields": dict(t["write_plan"]["bridge_fields"]),
                             **(
                                 {"expected_before_sha256": t["expected_before_sha"]}
@@ -1811,11 +1826,16 @@ class SeoProposalsMixin:
                     for t in chunk:
                         try:
                             res = bridge.seo_update_meta(
-                                change_id=f"{batch_id}:{t['target_id']}",
+                                change_id=f"{batch_id}-{t['target_id']}",
                                 object_type=t["target_type"],
                                 object_id=int(t["target_id"]),
                                 fields=dict(t["write_plan"]["bridge_fields"]),
                                 expected_before_sha256=t["expected_before_sha"],
+                                taxonomy=(
+                                    str(t.get("taxonomy") or (t.get("proposed") or {}).get("taxonomy"))
+                                    if t["target_type"] == "term" and (t.get("taxonomy") or (t.get("proposed") or {}).get("taxonomy"))
+                                    else None
+                                ),
                             )
                             if not isinstance(res, dict) or not res.get("ok", True):
                                 raise RuntimeError(str((res or {}).get("error") or "Bridge meta update failed"))

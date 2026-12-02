@@ -608,7 +608,7 @@ class SeoAuditsMixin:
         origin = site.canonical_url.rstrip("/")
         sitemap_urls: list[str] = []
         sm_issues: list[dict[str, Any]] = []
-        for candidate in (f"{origin}/sitemap_index.xml", f"{origin}/wp-sitemap.xml"):
+        for candidate in (f"{origin}/sitemap_index.xml", f"{origin}/sitemap.xml", f"{origin}/wp-sitemap.xml"):
             if fetcher is not None:
                 sm_res = fetcher(candidate)
             else:

@@ -15,6 +15,11 @@ sites:
     woocommerce: true
     critical_urls:
       - https://azom.no/
+    canary_paths:
+      - /
+      - /butikk/
+      - /handlekurv/
+      - /kasse/
     maintenance_window: "not agreed"
     secret_ref: WP_SECRET_AZOM_NO
     alert_owner: unassigned

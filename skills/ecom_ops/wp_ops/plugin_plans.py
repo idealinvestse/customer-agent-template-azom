@@ -126,6 +126,27 @@ class PluginPlansMixin:
                 "DISALLOW_FILE_MODS är aktiv på sajten — live-uppdatering via Bridge kommer blockeras tills konstanten stängs av."
             )
 
+        woo_essential_pages: dict[str, Any] | None = None
+        if bool(site.woocommerce) and not getattr(site, "canary_paths", ()):
+            woo_diag_fn = getattr(self, "bridge_woo_diagnostics", None)
+            if callable(woo_diag_fn):
+                try:
+                    wdiag = woo_diag_fn(site.id, log_lines=10, actor=actor)
+                    wdata = (
+                        wdiag.data
+                        if (getattr(wdiag, "ok", False) and isinstance(getattr(wdiag, "data", None), dict))
+                        else {}
+                    )
+                    inner = (
+                        wdata.get("woo_diagnostics")
+                        if isinstance(wdata.get("woo_diagnostics"), dict)
+                        else wdata
+                    )
+                    if isinstance(inner, dict) and isinstance(inner.get("essential_pages"), dict):
+                        woo_essential_pages = dict(inner["essential_pages"])
+                except Exception:
+                    woo_essential_pages = None
+
         batches_with_canary: list[dict[str, Any]] = []
         plan_canary_paths: list[str] = []
         per_plugin_canary_paths: dict[str, list[str]] = {}
@@ -135,7 +156,15 @@ class PluginPlansMixin:
             enriched_plugins: list[dict[str, Any]] = []
             for pitem in list(batch.get("plugins") or []):
                 p_copy = dict(pitem)
-                c_paths = canary_fn(p_copy, is_woocommerce_site=bool(site.woocommerce))
+                try:
+                    c_paths = canary_fn(
+                        p_copy,
+                        is_woocommerce_site=bool(site.woocommerce),
+                        site=site,
+                        woo_essential_pages=woo_essential_pages,
+                    )
+                except TypeError:
+                    c_paths = canary_fn(p_copy, is_woocommerce_site=bool(site.woocommerce))
                 p_copy["canary_paths"] = c_paths
                 pslug = str(p_copy.get("slug") or "")
                 if pslug:

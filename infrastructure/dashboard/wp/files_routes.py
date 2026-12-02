@@ -77,7 +77,15 @@ def _bridge_list_components(svc: Any, site_id: str, kind: str, *, actor: str) ->
                         else data
                     )
                 )
-                active = inner.get("active_theme") if isinstance(inner.get("active_theme"), dict) else {}
+                active = (
+                    inner.get("theme")
+                    if isinstance(inner.get("theme"), dict)
+                    else (
+                        inner.get("active_theme")
+                        if isinstance(inner.get("active_theme"), dict)
+                        else {}
+                    )
+                )
                 slugs: list[str] = []
                 for cand in (active.get("stylesheet"), active.get("template"), inner.get("stylesheet")):
                     val = str(cand or "").strip()
@@ -85,6 +93,20 @@ def _bridge_list_components(svc: Any, site_id: str, kind: str, *, actor: str) ->
                         slugs.append(val)
                 if slugs:
                     return None, slugs
+    elif kind == "mu_plugin":
+        inv = svc.plugin_inventory(site_id, actor=actor, include_updates=False, include_wporg=False)
+        if is_denied(inv):
+            return Response("Saknar behörighet", 403), None
+        if inv.ok:
+            slugs = sorted(
+                {
+                    str(m.get("file") or m.get("slug") or "").strip()
+                    for m in ((inv.data or {}).get("mu_plugins") or [])
+                    if isinstance(m, dict) and str(m.get("file") or m.get("slug") or "").strip()
+                }
+            )
+            if slugs:
+                return None, slugs
     return None, None
 
 
