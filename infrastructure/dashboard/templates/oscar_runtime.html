@@ -89,8 +89,22 @@
   </section>
   {% endif %}
 
+  {% set queue_labels = {
+    'pending': 'Väntar',
+    'queued': 'Köad',
+    'running': 'Körs',
+    'in_progress': 'Pågår',
+    'done': 'Klart',
+    'completed': 'Klart',
+    'failed': 'Misslyckade',
+    'cancelled': 'Avbrutna',
+    'partial': 'Delvis',
+    'needs_reconciliation': 'Avstämning'
+  } %}
+  {% set breaker_labels = {'closed': 'Stängd', 'open': 'Öppen', 'half_open': 'Halvöppen'} %}
+
+  <!-- 1. Telegram Poller & Lease -->
   <div class="grid gap-5 lg:grid-cols-2">
-    <!-- 1. Telegram Poller & Lease -->
     <section class="az-card-oscar space-y-4" data-runtime-card="poller">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <h2 class="font-display text-base font-semibold text-oscar-300">Telegram Poller &amp; Lease</h2>
@@ -101,22 +115,22 @@
         {% endif %}
       </div>
       <dl class="grid gap-3 sm:grid-cols-2 text-xs">
-        <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3">
+        <div class="az-inset">
           <dt class="text-mist-400">Lease-ägare</dt>
           <dd class="mt-1 font-mono text-mist-100 break-all">{{ poller.get('owner') or '—' }}</dd>
         </div>
-        <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3">
+        <div class="az-inset">
           <dt class="text-mist-400">Återstående TTL</dt>
           <dd class="mt-1 font-mono text-mist-100 tabular-nums">
             {% if poller.get('ttl_seconds') is not none %}{{ poller.get('ttl_seconds') }} s{% else %}—{% endif %}
           </dd>
         </div>
-        <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3">
+        <div class="az-inset">
           <dt class="text-mist-400">Går ut</dt>
           {% set poller_exp = poller.get('expires_at_iso') or poller.get('expires_at') %}
           <dd class="mt-1 font-mono text-mist-200 tabular-nums">{{ fmt_dt(poller_exp) or poller_exp or '—' }}</dd>
         </div>
-        <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3">
+        <div class="az-inset">
           <dt class="text-mist-400">Waitress-trådar</dt>
           <dd class="mt-1 font-mono text-mist-100 tabular-nums">{{ waitress.get('configured_threads', 12) }}</dd>
         </div>
@@ -126,152 +140,114 @@
       {% endif %}
     </section>
 
-    <!-- 2. Jobbköer (Telegram, Messenger & Research) -->
-    <section class="az-card space-y-4" data-runtime-card="queues">
+    <!-- 3. Model Router & ChatGPT OAuth TTL -->
+    <section class="az-card-oscar space-y-4" data-runtime-card="model-router">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <h2 class="font-display text-base font-semibold text-mist-100">Jobbköer (Telegram, Messenger &amp; Research)</h2>
-        {{ ui.status_badge('info', 'SQLite') }}
+        <h2 class="font-display text-base font-semibold text-oscar-300">Modellrouter &amp; ChatGPT OAuth TTL</h2>
+        {% if oauth.get('needs_reauth') %}
+          {{ ui.status_badge('error', 'Kräver återinloggning') }}
+        {% elif oauth.get('connected') %}
+          {{ ui.status_badge('ok', 'ChatGPT OAuth ansluten') }}
+        {% else %}
+          {{ ui.status_badge('neutral', 'ChatGPT OAuth ej ansluten') }}
+        {% endif %}
       </div>
-      <div class="grid gap-3 sm:grid-cols-3">
-        <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3.5 space-y-2">
-          <div class="flex items-center justify-between gap-2">
-            <h3 class="text-xs font-semibold uppercase tracking-wider text-mist-300">Telegram</h3>
-            {% if tg_queue.get('db_present') is sameas false %}
-            <span class="az-badge az-badge-neutral">ej initierad</span>
-            {% endif %}
-          </div>
-          {% if tg_queue %}
-          <dl class="space-y-1 text-xs">
-            {% for status_key, count_val in tg_queue.items() %}
-            {% if status_key != 'db_present' %}
-            <div class="flex items-center justify-between gap-2">
-              <dt class="font-mono text-mist-400">{{ status_key }}</dt>
-              <dd class="font-mono font-semibold text-mist-100 tabular-nums">{{ count_val }}</dd>
-            </div>
-            {% endif %}
-            {% endfor %}
-          </dl>
-          {% else %}
-          <p class="az-muted text-xs">Inga jobb i Telegram-kön.</p>
-          {% endif %}
+
+      <dl class="grid gap-3 sm:grid-cols-3 text-xs">
+        <div class="az-inset">
+          <dt class="text-mist-400">OAuth-status</dt>
+          <dd class="mt-1 font-medium text-mist-100">
+            {% if oauth.get('needs_reauth') %}Kräver återinloggning{% elif oauth.get('connected') %}Ansluten{% else %}Ej ansluten{% endif %}
+          </dd>
         </div>
-        <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3.5 space-y-2">
-          <div class="flex items-center justify-between gap-2">
-            <h3 class="text-xs font-semibold uppercase tracking-wider text-mist-300">Messenger</h3>
-            {% if ms_queue.get('db_present') is sameas false %}
-            <span class="az-badge az-badge-neutral">ej initierad</span>
-            {% endif %}
-          </div>
-          {% if ms_queue %}
-          <dl class="space-y-1 text-xs">
-            {% for status_key, count_val in ms_queue.items() %}
-            {% if status_key != 'db_present' %}
-            <div class="flex items-center justify-between gap-2">
-              <dt class="font-mono text-mist-400">{{ status_key }}</dt>
-              <dd class="font-mono font-semibold text-mist-100 tabular-nums">{{ count_val }}</dd>
-            </div>
-            {% endif %}
-            {% endfor %}
-          </dl>
-          {% else %}
-          <p class="az-muted text-xs">Inga jobb i Messenger-kön.</p>
-          {% endif %}
+        <div class="az-inset">
+          <dt class="text-mist-400">Går ut</dt>
+          {% set oauth_exp = oauth.get('expires_at_iso') or oauth.get('expires_at') %}
+          <dd class="mt-1 font-mono text-mist-200 tabular-nums">{{ fmt_dt(oauth_exp) or oauth_exp or '—' }}</dd>
         </div>
-        <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3.5 space-y-2" data-research-queue="true">
-          <div class="flex items-center justify-between gap-2">
-            <h3 class="text-xs font-semibold uppercase tracking-wider text-mist-300">Research</h3>
-            {% if res_queue.get('db_present') is sameas false %}
-            <span class="az-badge az-badge-neutral">ej initierad</span>
-            {% endif %}
-          </div>
-          {% if res_queue %}
-          <dl class="space-y-1 text-xs">
-            {% for status_key, count_val in res_queue.items() %}
-            {% if status_key != 'db_present' %}
-            <div class="flex items-center justify-between gap-2">
-              <dt class="font-mono text-mist-400">{{ status_key }}</dt>
-              <dd class="font-mono font-semibold text-mist-100 tabular-nums">{{ count_val }}</dd>
-            </div>
-            {% endif %}
-            {% endfor %}
-          </dl>
-          {% else %}
-          <p class="az-muted text-xs">Inga research-jobb i kön.</p>
-          {% endif %}
+        <div class="az-inset">
+          <dt class="text-mist-400">Återstående TTL</dt>
+          <dd class="mt-1 font-mono text-mist-100 tabular-nums">
+            {% if oauth.get('ttl_seconds') is not none %}{{ oauth.get('ttl_seconds') }} s{% else %}—{% endif %}
+          </dd>
         </div>
+      </dl>
+
+      {% if breakers %}
+      <div class="az-table-wrap" tabindex="0" role="region" aria-label="Circuit breakers">
+        <table class="az-table az-table-compact">
+          <thead>
+            <tr>
+              <th scope="col">Route / Slot</th>
+              <th scope="col">Tillstånd</th>
+              <th scope="col" class="text-right">Fel</th>
+              <th scope="col">Återstår / Öppen till</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for bkey, binfo in breakers.items() %}
+            {% set bstate = (binfo.get('state') if binfo is mapping else binfo) or 'closed' %}
+            {% set bfail = (binfo.get('failure_count') if (binfo is mapping and binfo.get('failure_count') is not none) else (binfo.get('failures', 0) if binfo is mapping else 0)) %}
+            <tr>
+              <td><code class="az-code font-mono">{{ bkey }}</code></td>
+              <td>{{ ui.status_badge('ok' if bstate == 'closed' else 'warn', breaker_labels.get(bstate, bstate)) }}</td>
+              <td class="az-num">{{ bfail }}</td>
+              <td class="font-mono text-xs text-mist-400 tabular-nums whitespace-nowrap">
+                {% if binfo is mapping and binfo.get('remaining_s') %}
+                  {{ binfo.get('remaining_s') }} s
+                {% elif binfo is mapping and binfo.get('open_until') %}
+                  {{ fmt_dt(binfo.get('open_until')) or binfo.get('open_until') }}
+                {% else %}
+                  —
+                {% endif %}
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
       </div>
+      {% else %}
+      <p class="az-muted text-sm">Inga aktiva eller öppna circuit breakers registrerade.</p>
+      {% endif %}
     </section>
   </div>
 
-  <!-- 3. Model Router & ChatGPT OAuth TTL -->
-  <section class="az-card space-y-4" data-runtime-card="model-router">
+  <!-- 2. Jobbköer (full bredd så långa statusnycklar aldrig spiller över kortkanter) -->
+  <section class="az-card-oscar space-y-4" data-runtime-card="queues">
     <div class="flex flex-wrap items-center justify-between gap-2">
-      <h2 class="font-display text-base font-semibold text-mist-100">Model Router &amp; ChatGPT OAuth TTL</h2>
-      {% if oauth.get('needs_reauth') %}
-        {{ ui.status_badge('error', 'Kräver återinloggning') }}
-      {% elif oauth.get('connected') %}
-        {{ ui.status_badge('ok', 'ChatGPT OAuth ansluten') }}
-      {% else %}
-        {{ ui.status_badge('neutral', 'ChatGPT OAuth ej ansluten') }}
-      {% endif %}
+      <h2 class="font-display text-base font-semibold text-oscar-300">Jobbköer (Telegram, Messenger &amp; Research)</h2>
+      {{ ui.status_badge('info', 'SQLite') }}
     </div>
-
-    <dl class="grid gap-3 sm:grid-cols-3 text-xs">
-      <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3">
-        <dt class="text-mist-400">OAuth-status</dt>
-        <dd class="mt-1 font-mono text-mist-100">
-          {% if oauth.get('needs_reauth') %}needs_reauth{% elif oauth.get('connected') %}connected{% else %}disconnected{% endif %}
-        </dd>
-      </div>
-      <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3">
-        <dt class="text-mist-400">Går ut</dt>
-        {% set oauth_exp = oauth.get('expires_at_iso') or oauth.get('expires_at') %}
-        <dd class="mt-1 font-mono text-mist-200 tabular-nums">{{ fmt_dt(oauth_exp) or oauth_exp or '—' }}</dd>
-      </div>
-      <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3">
-        <dt class="text-mist-400">Återstående TTL</dt>
-        <dd class="mt-1 font-mono text-mist-100 tabular-nums">
-          {% if oauth.get('ttl_seconds') is not none %}{{ oauth.get('ttl_seconds') }} s{% else %}—{% endif %}
-        </dd>
-      </div>
-    </dl>
-
-    {% if breakers %}
-    <div class="az-table-wrap" tabindex="0" role="region" aria-label="Circuit breakers">
-      <table class="az-table">
-        <thead>
-          <tr>
-            <th scope="col">Route / Slot</th>
-            <th scope="col">Tillstånd</th>
-            <th scope="col">Fel</th>
-            <th scope="col">Återstår / Öppen till</th>
-          </tr>
-        </thead>
-        <tbody>
-          {% for bkey, binfo in breakers.items() %}
-          {% set bstate = (binfo.get('state') if binfo is mapping else binfo) or 'closed' %}
-          {% set bfail = (binfo.get('failure_count') if (binfo is mapping and binfo.get('failure_count') is not none) else (binfo.get('failures', 0) if binfo is mapping else 0)) %}
-          <tr>
-            <td><code class="az-code font-mono">{{ bkey }}</code></td>
-            <td>{{ ui.status_badge('ok' if bstate == 'closed' else 'warn', bstate) }}</td>
-            <td class="font-mono text-xs tabular-nums">{{ bfail }}</td>
-            <td class="font-mono text-xs text-mist-400 tabular-nums">
-              {% if binfo is mapping and binfo.get('remaining_s') %}
-                {{ binfo.get('remaining_s') }} s
-              {% elif binfo is mapping and binfo.get('open_until') %}
-                {{ fmt_dt(binfo.get('open_until')) or binfo.get('open_until') }}
-              {% else %}
-                —
-              {% endif %}
-            </td>
-          </tr>
+    <div class="grid gap-3 md:grid-cols-3">
+      {% for q_title, q_data, q_empty, q_attr in [
+        ('Telegram', tg_queue, 'Inga jobb i Telegram-kön.', ''),
+        ('Messenger', ms_queue, 'Inga jobb i Messenger-kön.', ''),
+        ('Research', res_queue, 'Inga research-jobb i kön.', 'research')
+      ] %}
+      <div class="az-inset space-y-2.5"{% if q_attr == 'research' %} data-research-queue="true"{% endif %}>
+        <div class="flex items-center justify-between gap-2">
+          <h3 class="text-xs font-semibold uppercase tracking-wider text-mist-300">{{ q_title }}</h3>
+          {% if q_data.get('db_present') is sameas false %}
+          <span class="az-badge az-badge-neutral">ej initierad</span>
+          {% endif %}
+        </div>
+        {% if q_data %}
+        <dl class="space-y-1.5 text-xs">
+          {% for status_key, count_val in q_data.items() %}
+          {% if status_key != 'db_present' %}
+          <div class="flex items-center justify-between gap-2 min-w-0">
+            <dt class="min-w-0 truncate text-mist-400" title="{{ status_key }}">{{ queue_labels.get(status_key, status_key) }}</dt>
+            <dd class="shrink-0 font-mono font-semibold text-mist-100 tabular-nums">{{ count_val }}</dd>
+          </div>
+          {% endif %}
           {% endfor %}
-        </tbody>
-      </table>
+        </dl>
+        {% else %}
+        <p class="az-muted text-xs">{{ q_empty }}</p>
+        {% endif %}
+      </div>
+      {% endfor %}
     </div>
-    {% else %}
-    <p class="az-muted text-sm">Inga aktiva eller öppna circuit breakers registrerade.</p>
-    {% endif %}
   </section>
 
   <!-- 3b. Sök-router & kretsbrytare -->
@@ -293,7 +269,7 @@
       </div>
       <form
         method="post"
-        action="/oscar/runtime/search-breaker-reset"
+        action="{{ url_for('oscar_search_breaker_reset') }}"
         data-confirm="Nollställa alla kretsbrytare för externa sökproviders och höja epoken?"
         data-confirm-title="Nollställ sök-kretsbrytare"
         data-confirm-ok="Nollställ"
@@ -338,7 +314,7 @@
           {% set bfail = (binfo.get('failure_count') if (binfo is mapping and binfo.get('failure_count') is not none) else (binfo.get('failures', 0) if binfo is mapping else 0)) %}
           <tr>
             <td><code class="az-code font-mono">{{ bkey }}</code></td>
-            <td>{{ ui.status_badge('ok' if bstate == 'closed' else 'warn', bstate) }}</td>
+            <td>{{ ui.status_badge('ok' if bstate == 'closed' else 'warn', breaker_labels.get(bstate, bstate)) }}</td>
             <td class="font-mono text-xs tabular-nums">{{ bfail }}</td>
             <td class="font-mono text-xs text-mist-400 tabular-nums">
               {% if binfo is mapping and binfo.get('remaining_s') %}
@@ -408,7 +384,14 @@
           {{ icon('eye', 'xs') }}<span>Förhandsgranska städning (dry-run)</span>
         </button>
       </form>
-      <form method="post" action="{{ url_for('ops_runtime_gc') }}">
+      <form
+        method="post"
+        action="{{ url_for('ops_runtime_gc') }}"
+        data-confirm="Köra städning (GC) nu? Utgångna arbetsytor, gamla förhandsgranskningar, utgången media/sökcache och stora loggfiler rensas eller roteras."
+        data-confirm-title="Bekräfta städning (GC)"
+        data-confirm-ok="Kör städning nu"
+        data-confirm-danger="1"
+      >
         <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
         <input type="hidden" name="mode" value="execute" />
         <button class="az-btn-oscar az-btn-sm" type="submit" data-gc-action="execute" data-busy-label="Städar...">
@@ -420,9 +403,9 @@
   </section>
 
   <!-- 5. Senaste driftfel (tidsstämplade, utan hemligheter) -->
-  <section class="az-card space-y-4" data-runtime-card="recent-errors">
+  <section class="az-card-oscar space-y-4" data-runtime-card="recent-errors">
     <div class="flex flex-wrap items-center justify-between gap-2">
-      <h2 class="font-display text-base font-semibold text-mist-100">Senaste driftfel (tidsstämplade, utan hemligheter)</h2>
+      <h2 class="font-display text-base font-semibold text-oscar-300">Senaste driftfel (tidsstämplade, utan hemligheter)</h2>
       <span class="az-badge az-badge-neutral tabular-nums">{{ recent_errors | length }} poster</span>
     </div>
     {% if recent_errors %}

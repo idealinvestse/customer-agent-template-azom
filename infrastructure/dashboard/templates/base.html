@@ -37,23 +37,26 @@
              transition-transform duration-300 ease-soft lg:static lg:translate-x-0"
       aria-label="Huvudnavigering"
     >
-      <div class="flex h-16 items-center justify-between gap-2.5 border-b border-ink-700/80 px-4">
+      <div class="flex h-16 shrink-0 items-center justify-between gap-2.5 border-b border-ink-700/80 px-4">
         <a href="/" class="flex items-center gap-2.5 rounded-lg px-1 py-1 text-mist-100 hover:text-steel-200">
-          <span class="flex h-7 w-7 items-center justify-center rounded-md bg-ink-800 ring-1 ring-ink-600/80 font-display text-sm font-bold text-steel-300">A</span>
+          <span class="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-ink-950 ring-1 ring-ink-600/80 font-display text-sm font-bold text-mist-100">
+            A
+            <span class="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-teal-400 ring-2 ring-ink-900" aria-hidden="true"></span>
+          </span>
           <span class="font-display text-lg font-bold tracking-tight">Azom</span>
           <span class="text-xs font-medium text-mist-500">Ops</span>
         </a>
         <button
           id="navClose"
           type="button"
-          class="az-btn-secondary !p-1.5 lg:hidden"
+          class="az-btn-icon lg:hidden"
           aria-label="Stäng meny"
         >
           {{ icon('x', 'sm') }}
         </button>
       </div>
 
-      <nav class="flex-1 space-y-6 overflow-y-auto px-3 py-4">
+      <nav class="flex-1 space-y-5 overflow-y-auto px-3 py-4">
         <div data-nav-group="Översikt">
           <p class="mb-1.5 px-3 text-[0.7rem] font-semibold uppercase tracking-[0.12em] text-mist-500">Översikt</p>
           <a href="/" class="az-nav-link {{ 'az-nav-link-active' if path == '/' else '' }}"{% if path == '/' %} aria-current="page"{% endif %}>
@@ -125,7 +128,7 @@
             <span data-nav-label>Marknadsföring</span>
           </a>
           <a href="/seo" class="az-nav-link {{ 'az-nav-link-active' if path.startswith('/seo') else '' }}"{% if path.startswith('/seo') %} aria-current="page"{% endif %}>
-            {{ icon('globe', 'sm') }}
+            {{ icon('sparkles', 'sm') }}
             <span data-nav-label>SEO Studio</span>
           </a>
           <a href="/research" class="az-nav-link {{ 'az-nav-link-active' if path.startswith('/research') else '' }}"{% if path.startswith('/research') %} aria-current="page"{% endif %}>
@@ -141,7 +144,7 @@
             <span data-nav-label>Webbplatser</span>
           </a>
           <a href="/shop-intel" class="az-nav-link {{ 'az-nav-link-active' if path.startswith('/shop-intel') else '' }}"{% if path.startswith('/shop-intel') %} aria-current="page"{% endif %}>
-            {{ icon('activity', 'sm') }}
+            {{ icon('store', 'sm') }}
             <span data-nav-label>Butiksanalys</span>
           </a>
           <a href="/settings" class="az-nav-link {{ 'az-nav-link-active' if path.startswith('/settings') else '' }}"{% if path.startswith('/settings') %} aria-current="page"{% endif %}>
@@ -155,7 +158,7 @@
             <span data-nav-label>Secrets &amp; Integrationer</span>
           </a>
           <a href="/data/telemetry" class="az-nav-link {{ 'az-nav-link-active' if path.startswith('/data/telemetry') else '' }}"{% if path.startswith('/data/telemetry') %} aria-current="page"{% endif %}>
-            {{ icon('activity', 'sm') }}
+            {{ icon('bar-chart', 'sm') }}
             <span data-nav-label>Telemetri</span>
           </a>
           <a href="/data/audit" class="az-nav-link {{ 'az-nav-link-active' if path.startswith('/data/audit') else '' }}"{% if path.startswith('/data/audit') %} aria-current="page"{% endif %}>
@@ -167,11 +170,20 @@
         {% if oscar_mode %}
         <div data-nav-group="Oscar">
           <p class="mb-1.5 px-3 text-[0.7rem] font-semibold uppercase tracking-[0.12em] text-oscar-400">Oscar</p>
-          <a href="/oscar" class="az-nav-link-oscar {{ 'az-nav-link-oscar-active' if path == '/oscar' else '' }}"{% if path == '/oscar' %} aria-current="page"{% endif %}>
+          <a
+            href="/oscar"
+            data-hash-nav="root"
+            class="az-nav-link-oscar {{ 'az-nav-link-oscar-active' if path == '/oscar' else '' }}"
+            {% if path == '/oscar' %} aria-current="page"{% endif %}
+          >
             {{ icon('cpu', 'sm') }}
             <span data-nav-label>Modellrouter</span>
           </a>
-          <a href="/oscar#model-profiles" class="az-nav-link-oscar">
+          <a
+            href="/oscar#model-profiles"
+            data-hash-nav="#model-profiles"
+            class="az-nav-link-oscar"
+          >
             {{ icon('sliders', 'sm') }}
             <span data-nav-label>Modellprofiler</span>
           </a>
@@ -183,37 +195,52 @@
             {{ icon('send', 'sm') }}
             <span data-nav-label>Telegram &amp; Kanaler</span>
           </a>
+          <a href="/oscar/google" class="az-nav-link-oscar {{ 'az-nav-link-oscar-active' if path.startswith('/oscar/google') else '' }}"{% if path.startswith('/oscar/google') %} aria-current="page"{% endif %}>
+            {{ icon('link', 'sm') }}
+            <span data-nav-label>Google GA4 &amp; GSC</span>
+          </a>
           <a href="/ops/runtime" class="az-nav-link-oscar {{ 'az-nav-link-oscar-active' if path.startswith(('/ops/runtime', '/oscar/runtime')) else '' }}"{% if path.startswith(('/ops/runtime', '/oscar/runtime')) %} aria-current="page"{% endif %}>
-            {{ icon('activity', 'sm') }}
+            {{ icon('server', 'sm') }}
             <span data-nav-label>Drift &amp; Hälsa</span>
           </a>
         </div>
         {% endif %}
       </nav>
 
-      <div class="flex items-center justify-between gap-2 border-t border-ink-700/80 px-4 py-3">
-        <p class="truncate text-xs text-mist-400">{{ actor_user }}{% if actor_role %} · {{ actor_role }}{% endif %}</p>
-        <button
-          type="button"
-          class="az-btn-secondary az-btn-sm !px-2 !py-1 text-xs shrink-0"
-          data-logout-action="/logout"
-          data-logout-csrf="{{ csrf_token }}"
-          title="Logga ut"
-        >
-          {{ icon('log-out', 'xs') }}
-          <span>Logga ut</span>
-        </button>
+      <div class="shrink-0 border-t border-ink-700/80 px-3 py-3">
+        <div class="flex items-center justify-between gap-2 rounded-lg bg-ink-950/60 px-2.5 py-2 ring-1 ring-inset ring-ink-700/70">
+          <div class="flex min-w-0 items-center gap-2">
+            <span class="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-xs font-bold uppercase {{ 'bg-oscar-600/30 text-oscar-300 ring-1 ring-oscar-500/35' if oscar_mode else 'bg-steel-600/25 text-steel-200 ring-1 ring-steel-500/35' }}">
+              {{ (actor_user[:1] or '?') }}
+            </span>
+            <div class="min-w-0 leading-tight">
+              <p class="truncate text-xs font-semibold text-mist-100">{{ actor_user | capitalize }}</p>
+              <p class="truncate text-[0.68rem] text-mist-400">{{ 'Full admin' if oscar_mode else 'Granskare' }}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            class="az-btn-ghost az-btn-sm px-2 py-1 shrink-0"
+            data-logout-action="/logout"
+            data-logout-csrf="{{ csrf_token }}"
+            title="Logga ut från dashboarden"
+            aria-label="Logga ut"
+          >
+            {{ icon('log-out', 'xs') }}
+            <span>Logga ut</span>
+          </button>
+        </div>
       </div>
     </aside>
 
     <!-- Main column -->
     <div id="appMain" class="flex min-w-0 flex-1 flex-col">
-      <header class="sticky top-0 z-30 flex min-h-16 flex-wrap items-center justify-between gap-3 border-b border-ink-700/80 bg-ink-900/85 px-4 py-2 backdrop-blur-md sm:px-6">
-        <div class="flex items-center gap-3 min-w-0">
+      <header class="sticky top-0 z-30 flex h-16 flex-nowrap items-center justify-between gap-2 border-b border-ink-700/80 bg-ink-900/90 px-3 backdrop-blur-md sm:gap-3 sm:px-6">
+        <div class="flex min-w-0 flex-1 items-center gap-2.5">
           <button
             id="navToggle"
             type="button"
-            class="az-btn-secondary !px-2.5 lg:hidden"
+            class="az-btn-icon lg:hidden"
             aria-expanded="false"
             aria-controls="navDrawer"
             aria-label="Öppna meny"
@@ -221,18 +248,19 @@
             {{ icon('menu', 'md') }}
           </button>
           <div class="min-w-0">
-            <a href="/" class="block truncate font-display text-base font-semibold tracking-tight text-mist-100 hover:text-steel-200 sm:text-lg">
+            <a href="/" class="block truncate font-display text-sm font-semibold tracking-tight text-mist-100 hover:text-steel-200 sm:text-base">
               Azom Agent Dashboard
             </a>
             <p class="hidden truncate text-xs text-mist-500 sm:block">{% block page_subtitle %}Driftpanel{% endblock %}</p>
           </div>
         </div>
 
-        <div class="flex flex-wrap items-center justify-end gap-2">
+        <div class="flex shrink-0 items-center gap-1.5 sm:gap-2">
           <button
             type="button"
             class="az-btn-secondary az-btn-sm hidden sm:inline-flex"
             data-cmd-open
+            aria-keyshortcuts="Control+K Meta+K"
             title="Snabbnavigering (Ctrl+K)"
           >
             {{ icon('search', 'xs') }}
@@ -241,35 +269,25 @@
           </button>
           <button
             type="button"
-            class="az-btn-secondary !p-1.5 sm:hidden"
+            class="az-btn-icon sm:hidden"
             data-cmd-open
+            aria-keyshortcuts="Control+K Meta+K"
             aria-label="Snabbnavigering"
           >
             {{ icon('search', 'sm') }}
           </button>
 
           {% if oscar_mode %}
-          <span class="az-badge az-badge-oscar">{{ actor_user }} · {{ actor_role or 'full_admin' }}</span>
+          <span class="az-badge az-badge-oscar px-1.5 sm:px-2">{{ actor_user }} · {{ actor_role or 'full_admin' }}</span>
           {% else %}
-          <span class="az-badge az-badge-ok">{{ actor_user }} · {{ actor_role or 'viewer' }}</span>
+          <span class="az-badge az-badge-ok px-1.5 sm:px-2">{{ actor_user }} · {{ actor_role or 'viewer' }}</span>
           {% endif %}
           {% if runtime and runtime.mock_mode %}
-          <span class="az-badge az-badge-warn">mock</span>
+          <span class="az-badge az-badge-warn px-1.5 sm:px-2" title="Mock-läge aktivt — inga live-anrop">mock</span>
           {% endif %}
           {% if null_send_active %}
-          <span class="az-badge az-badge-warn" title="Kundmail skickas inte">null-send</span>
+          <span class="az-badge az-badge-warn hidden sm:inline-flex" title="Kundmail skickas inte">null-send</span>
           {% endif %}
-          <button
-            type="button"
-            class="az-btn-secondary az-btn-sm"
-            data-logout-action="/logout"
-            data-logout-csrf="{{ csrf_token }}"
-            title="Logga ut från dashboarden"
-            aria-label="Logga ut"
-          >
-            {{ icon('log-out', 'xs') }}
-            <span class="hidden md:inline">Logga ut</span>
-          </button>
         </div>
       </header>
 
@@ -281,8 +299,8 @@
             role="note"
           >
             <span class="mt-0.5 shrink-0">{{ icon('alert-triangle', 'sm') }}</span>
-            <div class="min-w-0">
-              Null-send aktiv — kundmail skickas inte (Shadow Live Ledger).{% if oscar_mode %} Oscar: <code class="az-code">cases shadow-report</code>.{% endif %}
+            <div class="min-w-0 az-callout-body">
+              <strong class="font-semibold text-warn">Null-send aktiv</strong> — kundmail skickas inte (Shadow Live Ledger).{% if oscar_mode %} Oscar: <code class="az-code">cases shadow-report</code>.{% endif %}
             </div>
           </div>
           {% endif %}
@@ -295,12 +313,15 @@
     </div>
   </div>
 
+  <!-- Shared polite screen-reader live region -->
+  <div id="az-live-region" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
+
   <!-- Command Palette Dialog -->
   <dialog id="az-cmd-dialog" class="az-dialog" closedby="any" aria-labelledby="az-cmd-title">
     <div class="border-b border-ink-700/80 p-4">
       <div class="flex items-center justify-between gap-3">
         <h2 id="az-cmd-title" class="font-display text-sm font-semibold text-mist-200">Snabbnavigering</h2>
-        <button type="button" class="az-btn-secondary !p-1.5" data-dialog-close aria-label="Stäng snabbnavigering">
+        <button type="button" class="az-btn-icon" data-dialog-close aria-label="Stäng snabbnavigering">
           {{ icon('x', 'xs') }}
         </button>
       </div>
@@ -309,6 +330,10 @@
           id="az-cmd-input"
           type="text"
           class="az-input"
+          role="combobox"
+          aria-expanded="true"
+          aria-controls="az-cmd-list"
+          aria-autocomplete="list"
           placeholder="Sök vy eller sökväg (t.ex. ärenden, wp, oscar)..."
           aria-label="Sök vy eller sökväg"
           autocomplete="off"
@@ -317,7 +342,7 @@
       </div>
     </div>
     <div class="max-h-72 overflow-y-auto p-2">
-      <ul id="az-cmd-list" class="space-y-1"></ul>
+      <ul id="az-cmd-list" role="listbox" aria-label="Navigeringsvyer" class="space-y-1"></ul>
       <p id="az-cmd-empty" class="hidden px-3 py-6 text-center text-sm text-mist-400">Inga matchande vyer.</p>
     </div>
     <div class="flex items-center justify-between border-t border-ink-700/80 px-4 py-2.5 text-xs text-mist-500">
@@ -333,7 +358,7 @@
         <span class="mt-0.5 rounded-lg bg-warn/15 p-2 text-warn">{{ icon('alert-triangle', 'md') }}</span>
         <div class="min-w-0 space-y-1">
           <h2 id="az-confirm-title" class="font-display text-base font-semibold text-mist-100">Bekräfta åtgärd</h2>
-          <p id="az-confirm-msg" class="text-sm text-mist-300"></p>
+          <p id="az-confirm-msg" class="text-sm text-mist-200 leading-relaxed"></p>
         </div>
       </div>
       <div class="flex flex-wrap justify-end gap-2 pt-2">

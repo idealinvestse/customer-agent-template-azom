@@ -11,11 +11,14 @@
     badge_text="Öppna: " ~ open_count,
     badge_tone="warn" if open_count else "ok"
   ) %}
-    <a class="az-btn-secondary az-btn-sm {{ 'ring-1 ring-oscar-500 bg-oscar-600/20 text-oscar-300' if show_filter == 'open' else '' }}" href="/oscar/escalations?show=open">Öppna ({{ open_count }})</a>
-    <a class="az-btn-secondary az-btn-sm {{ 'ring-1 ring-oscar-500 bg-oscar-600/20 text-oscar-300' if show_filter == 'resolved' else '' }}" href="/oscar/escalations?show=resolved">Lösta ({{ resolved_count }})</a>
-    <a class="az-btn-secondary az-btn-sm {{ 'ring-1 ring-oscar-500 bg-oscar-600/20 text-oscar-300' if show_filter == 'all' else '' }}" href="/oscar/escalations?show=all">Alla ({{ all_count }})</a>
     <a class="az-btn-secondary az-btn-sm" href="/oscar">{{ icon('arrow-left', 'xs') }}<span>Tillbaka</span></a>
   {% endcall %}
+
+  {{ ui.tab_bar([
+    {'label': 'Öppna', 'href': '/oscar/escalations?show=open', 'active': show_filter == 'open', 'count': open_count},
+    {'label': 'Lösta', 'href': '/oscar/escalations?show=resolved', 'active': show_filter == 'resolved', 'count': resolved_count},
+    {'label': 'Alla', 'href': '/oscar/escalations?show=all', 'active': show_filter == 'all', 'count': all_count},
+  ], label='Filtrera eskaleringar') }}
 
   <section class="az-card-oscar space-y-4">
     <h2 class="font-display text-base font-semibold text-oscar-300">
@@ -57,7 +60,8 @@
             </td>
             <td>
               {% set sev = (e.get('severity') or '') | lower %}
-              {{ ui.status_badge('error' if sev in ['critical', 'high'] else ('warn' if sev == 'medium' else 'neutral'), e.get('severity') or '—') }}
+              {% set sev_labels = {'critical': 'Kritisk', 'high': 'Hög', 'medium': 'Medel', 'low': 'Låg'} %}
+              {{ ui.status_badge('error' if sev in ['critical', 'high'] else ('warn' if sev == 'medium' else 'neutral'), sev_labels.get(sev, e.get('severity') or '—')) }}
             </td>
             <td class="text-xs text-mist-300">{{ e.get('reason') or '—' }}</td>
             <td class="max-w-md">

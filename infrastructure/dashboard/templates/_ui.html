@@ -2,16 +2,16 @@
 
 {% macro status_badge(status, label=None, title=None, show_icon=False, extra_class='') %}
   {%- set s = (status or 'neutral') | string | lower -%}
-  {%- if s in ['ok', 'verified', 'active', 'closed_breaker', 'resolved', 'present', 'connected', 'pass'] -%}
+  {%- if s in ['ok', 'verified', 'active', 'closed_breaker', 'resolved', 'present', 'connected', 'pass', 'completed', 'applied', 'delivered', 'healthy', 'ready', 'aligned'] -%}
     {%- set tone_cls = 'az-badge-ok' -%}
     {%- set icon_name = 'check-circle' -%}
-  {%- elif s in ['warn', 'warning', 'attention', 'mock_verified', 'partial', 'escalated', 'unavailable', 'pending', 'skipped', 'open_breaker', 'stale'] -%}
+  {%- elif s in ['warn', 'warning', 'attention', 'mock_verified', 'partial', 'escalated', 'unavailable', 'pending', 'skipped', 'open_breaker', 'stale', 'degraded', 'drifted', 'medium', 'moderate', 'cancelled', 'rolled_back'] -%}
     {%- set tone_cls = 'az-badge-warn' -%}
     {%- set icon_name = 'alert-triangle' -%}
-  {%- elif s in ['error', 'fail', 'failed', 'missing', 'rejected', 'danger', 'open_critical', 'blocked'] -%}
+  {%- elif s in ['error', 'fail', 'failed', 'missing', 'rejected', 'danger', 'open_critical', 'blocked', 'critical', 'high', 'unhealthy'] -%}
     {%- set tone_cls = 'az-badge-danger' -%}
     {%- set icon_name = 'alert-circle' -%}
-  {%- elif s in ['info', 'suggest', 'open', 'draft'] -%}
+  {%- elif s in ['info', 'suggest', 'open', 'draft', 'running', 'queued', 'in_progress', 'planning', 'searching', 'fetching', 'evaluating', 'synthesizing', 'ready_for_review', 'approved_for_manual_order', 'ordered_external'] -%}
     {%- set tone_cls = 'az-badge-info' -%}
     {%- set icon_name = 'info' -%}
   {%- elif s in ['oscar', 'custom', 'anpassad'] -%}
@@ -27,17 +27,35 @@
   </span>
 {% endmacro %}
 
-{% macro page_header(title, subtitle='', badge_text=None, badge_tone='neutral') %}
+{% macro page_header(title, subtitle='', badge_text=None, badge_tone='neutral', oscar=False) %}
   <div class="flex flex-wrap items-end justify-between gap-3">
     <div class="min-w-0">
       <div class="flex flex-wrap items-center gap-2.5">
         <h1 class="az-page-title">{{ title }}</h1>
         {% if badge_text %}
           {{ status_badge(badge_tone, badge_text) }}
+        {% elif oscar %}
+          {{ status_badge('oscar', 'Oscar', show_icon=True) }}
         {% endif %}
       </div>
       {% if subtitle %}
       <p class="az-muted mt-1">{{ subtitle }}</p>
+      {% endif %}
+    </div>
+    {% if caller is defined %}
+    <div class="az-btn-group">
+      {{ caller() }}
+    </div>
+    {% endif %}
+  </div>
+{% endmacro %}
+
+{% macro card_header(title, subtitle='', heading_id=None, oscar=False) %}
+  <div class="mb-3 flex flex-wrap items-start justify-between gap-2">
+    <div class="min-w-0">
+      <h2{% if heading_id %} id="{{ heading_id }}"{% endif %} class="az-section-title mb-0 {{ 'text-oscar-400' if oscar else '' }}">{{ title }}</h2>
+      {% if subtitle %}
+      <p class="az-muted mt-0.5 text-xs">{{ subtitle }}</p>
       {% endif %}
     </div>
     {% if caller is defined %}
@@ -67,7 +85,51 @@
   {% endif %}
 {% endmacro %}
 
-{% macro kpi_card(label, value, hint='', tone='neutral', href=None, link_label=None, icon_name=None, oscar=False) %}
+{% macro tab_bar(items, label='Flikar', extra_class='') %}
+  {% if items %}
+  <nav aria-label="{{ label }}" class="az-tabs {{ extra_class }}">
+    {% for item in items %}
+      {% set lbl = item.label if item is mapping else item[0] %}
+      {% set href = item.href if item is mapping else item[1] %}
+      {% set active = item.active if item is mapping else (item[2] if item|length > 2 else False) %}
+      {% set ic = item.icon if item is mapping and item.icon is defined else None %}
+      {% set cnt = item.count if item is mapping and item.count is defined else None %}
+      <a href="{{ href }}" class="az-tab {{ 'az-tab-active' if active else '' }}"{% if active %} aria-current="page"{% endif %}>
+        {% if ic %}{{ icon(ic, 'xs') }}{% endif %}
+        <span>{{ lbl }}</span>
+        {% if cnt is not none %}
+        <span class="az-badge az-badge-neutral px-1.5 py-0 text-[0.68rem] tabular-nums">{{ cnt }}</span>
+        {% endif %}
+      </a>
+    {% endfor %}
+  </nav>
+  {% endif %}
+{% endmacro %}
+
+{% macro progress_bar(value, max_value=100, tone='info', label='', extra_class='') %}
+  {%- set mx = max_value | float if max_value else 100.0 -%}
+  {%- set raw = value | float if value is not none else 0.0 -%}
+  {%- set pct_raw = ((raw / mx) * 100.0) if mx > 0 else 0.0 -%}
+  {%- set pct = 0 if pct_raw < 0 else (100 if pct_raw > 100 else (pct_raw | round(0) | int)) -%}
+  {%- set t = (tone or 'info') | lower -%}
+  {%- set tone_cls = '' -%}
+  {%- if t == 'ok' -%}{%- set tone_cls = 'az-progress-ok' -%}
+  {%- elif t in ['warn', 'warning'] -%}{%- set tone_cls = 'az-progress-warn' -%}
+  {%- elif t in ['error', 'danger'] -%}{%- set tone_cls = 'az-progress-danger' -%}
+  {%- endif -%}
+  <div
+    class="az-progress {{ tone_cls }} {{ extra_class }}"
+    role="progressbar"
+    aria-valuenow="{{ pct }}"
+    aria-valuemin="0"
+    aria-valuemax="100"
+    {% if label %}aria-label="{{ label }}"{% endif %}
+  >
+    <span style="width: {{ pct }}%"></span>
+  </div>
+{% endmacro %}
+
+{% macro kpi_card(label, value, hint='', tone='neutral', href=None, link_label=None, icon_name=None, oscar=False, compact=False, badge_text=None, badge_tone='neutral', progress_pct=None, progress_tone='info') %}
   {%- set ring = '' -%}
   {%- if tone == 'ok' -%}{%- set ring = 'border-ok/30' -%}
   {%- elif tone == 'warn' -%}{%- set ring = 'border-warn/35' -%}
@@ -77,25 +139,62 @@
   <section class="{{ 'az-card-oscar' if oscar else 'az-card' }} flex flex-col justify-between {{ ring }}">
     <div>
       <div class="flex items-center justify-between gap-2">
-        <h2 class="az-section-title mb-0 {{ 'text-oscar-400/90' if oscar else '' }}">{{ label }}</h2>
+        <h2 class="az-section-title mb-0 {{ 'text-oscar-400' if oscar else '' }}">{{ label }}</h2>
         {% if icon_name %}
         <span class="text-mist-400">{{ icon(icon_name, 'sm') }}</span>
         {% endif %}
       </div>
-      <div class="az-stat mt-2">{{ value }}</div>
+      {% if value is not none and value != '' %}
+      <div class="{{ 'az-stat-sm' if compact else 'az-stat' }} mt-2">{{ value }}</div>
+      {% endif %}
+      {% if badge_text %}
+      <div class="mt-2">{{ status_badge(badge_tone, badge_text, show_icon=True) }}</div>
+      {% endif %}
       {% if hint %}
       <p class="az-muted mt-1">{{ hint }}</p>
       {% endif %}
     </div>
-    {% if href %}
-    <div class="mt-4">
-      <a class="{{ 'az-btn-oscar' if oscar else 'az-btn-secondary' }} az-btn-sm" href="{{ href }}">
-        <span>{{ link_label or 'Öppna' }}</span>
-        {{ icon('arrow-right', 'xs') }}
-      </a>
+    {% if progress_pct is not none or href or caller is defined %}
+    <div class="mt-4 space-y-2.5">
+      {% if progress_pct is not none %}
+        {{ progress_bar(progress_pct, 100, tone=progress_tone, label=label ~ ' ' ~ progress_pct ~ '%') }}
+      {% endif %}
+      {% if caller is defined %}
+        {{ caller() }}
+      {% elif href %}
+        <a class="{{ 'az-btn-oscar' if oscar else 'az-btn-secondary' }} az-btn-sm" href="{{ href }}">
+          <span>{{ link_label or 'Öppna' }}</span>
+          {{ icon('arrow-right', 'xs') }}
+        </a>
+      {% endif %}
     </div>
     {% endif %}
   </section>
+{% endmacro %}
+
+{% macro disclosure(summary, open=False, badge_text=None, badge_tone='neutral', extra_class='') %}
+  <details class="az-disclosure {{ extra_class }}"{% if open %} open{% endif %}>
+    <summary>
+      <span class="flex min-w-0 flex-wrap items-center gap-2">
+        <span>{{ summary }}</span>
+        {% if badge_text %}{{ status_badge(badge_tone, badge_text) }}{% endif %}
+      </span>
+    </summary>
+    <div class="az-disclosure-body">
+      {% if caller is defined %}{{ caller() }}{% endif %}
+    </div>
+  </details>
+{% endmacro %}
+
+{% macro copy_btn(text=None, target=None, label='Kopiera', size='sm', extra_class='') %}
+  <button
+    type="button"
+    class="az-btn-secondary {{ 'az-btn-sm' if size == 'sm' else '' }} {{ extra_class }}"
+    {% if text is not none %}data-copy="{{ text }}"{% elif target %}data-copy-target="{{ target }}"{% endif %}
+  >
+    {{ icon('copy', 'xs') }}
+    <span data-copy-label>{{ label }}</span>
+  </button>
 {% endmacro %}
 
 {% macro info_callout(tone='info', title='', body='', role='note') %}
@@ -117,8 +216,8 @@
     <span class="mt-0.5 shrink-0">{{ icon(ic, 'sm') }}</span>
     <div class="min-w-0 flex-1 space-y-1">
       {% if title %}<p class="font-semibold">{{ title }}</p>{% endif %}
-      {% if body %}<p class="opacity-95">{{ body }}</p>{% endif %}
-      {% if caller is defined %}{{ caller() }}{% endif %}
+      {% if body %}<p class="az-callout-body">{{ body }}</p>{% endif %}
+      {% if caller is defined %}<div class="az-callout-body">{{ caller() }}</div>{% endif %}
     </div>
   </div>
 {% endmacro %}
@@ -132,7 +231,11 @@
     {% if description %}
     <p class="az-muted mt-1 max-w-md">{{ description }}</p>
     {% endif %}
-    {% if action_label and action_href %}
+    {% if caller is defined %}
+    <div class="mt-4 flex flex-wrap items-center justify-center gap-2">
+      {{ caller() }}
+    </div>
+    {% elif action_label and action_href %}
     <div class="mt-4">
       <a class="az-btn-secondary az-btn-sm" href="{{ action_href }}">{{ action_label }}</a>
     </div>

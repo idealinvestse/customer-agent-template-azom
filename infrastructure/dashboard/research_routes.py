@@ -378,25 +378,60 @@ def _build_provider_cards() -> tuple[list[dict[str, Any]], int]:
     return cards, configured_count
 
 
+_ACTIVE_JOB_STATUSES = frozenset(
+    {"queued", "planning", "searching", "fetching", "evaluating", "synthesizing", "running"}
+)
+
+
 def _hub_context(
     *,
     quick_result: dict[str, Any] | None = None,
     quick_query: str = "",
     selected_profile: str = "auto",
     selected_locale: str = "SE",
+    job_status_filter: str = "",
+    job_query_filter: str = "",
     flash: str | None = None,
 ) -> dict[str, Any]:
     actor_name = g.actor["name"]
     actor_obj = _dashboard_actor(g.actor)
     research_settings = load_research_settings_view()
     store = _research_store()
-    jobs = [_job_view(j) for j in store.list_jobs(actor=actor_name, limit=50)]
+    all_jobs = [_job_view(j) for j in store.list_jobs(actor=actor_name, limit=50)]
+    status_filt = (job_status_filter or "").strip().lower()
+    if status_filt not in {"", "active", "completed", "partial", "failed"}:
+        status_filt = ""
+    q_filt = (job_query_filter or "").strip()[:120]
+    q_low = q_filt.lower()
+    jobs: list[dict[str, Any]] = []
+    for item in all_jobs:
+        st_val = str(item.get("status") or "").lower()
+        if status_filt == "active" and st_val not in _ACTIVE_JOB_STATUSES:
+            continue
+        if status_filt == "completed" and st_val != "completed":
+            continue
+        if status_filt == "partial" and st_val not in {"partial", "cancelled"}:
+            continue
+        if status_filt == "failed" and st_val != "failed":
+            continue
+        if q_low:
+            hay = " ".join(
+                str(item.get(k) or "")
+                for k in ("id", "topic", "profile_id", "target_ref", "status")
+            ).lower()
+            if q_low not in hay:
+                continue
+        jobs.append(item)
+
     profiles = [p.to_dict() for p in list_profiles()]
     provider_cards, configured_provider_count = _build_provider_cards()
     raw_loc = (selected_locale or "").strip()
     norm_locale = "SE" if raw_loc.lower() in {"", "sv"} else raw_loc
     extra: dict[str, Any] = {
         "jobs": jobs,
+        "total_jobs_count": len(all_jobs),
+        "job_status_filter": status_filt,
+        "job_query_filter": q_filt,
         "profiles": profiles,
         "search_status": _build_search_status(),
         "provider_cards": provider_cards,
@@ -494,9 +529,15 @@ def research_hub():
     if not (actor_obj.has(Permission.WEB_SEARCH) or actor_obj.has(Permission.RESEARCH_RUN)):
         return Response("Saknar behörighet", 403)
     selected_profile = (request.args.get("profile") or "auto").strip() or "auto"
+    job_status_filter = (request.args.get("status") or "").strip().lower()
+    job_query_filter = (request.args.get("q") or "").strip()[:120]
     return render_template(
         "research/hub.html",
-        **_hub_context(selected_profile=selected_profile),
+        **_hub_context(
+            selected_profile=selected_profile,
+            job_status_filter=job_status_filter,
+            job_query_filter=job_query_filter,
+        ),
     )
 
 

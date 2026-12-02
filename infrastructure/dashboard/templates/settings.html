@@ -3,7 +3,7 @@
 {% block title %}Inställningar – Azom Agent Dashboard{% endblock %}
 {% block page_subtitle %}Inställningar{% endblock %}
 {% block content %}
-{% set role_display = 'viewer' if settings.jonatan_role in ('read_only', 'viewer') else settings.jonatan_role %}
+{% set role_display = 'Granskare (viewer)' if settings.jonatan_role in ('read_only', 'viewer') else settings.jonatan_role %}
 
 <div class="space-y-5">
   {{ ui.page_header("Inställningar", "Icke-hemliga driftinställningar. Secrets och API-nycklar hanteras separat.") }}
@@ -13,10 +13,10 @@
 
     <!-- Section 1: Customer & LLM Budget -->
     <section class="az-card space-y-4">
-      <h2 class="az-section-title mb-0">Kund &amp; LLM-budget</h2>
+      {{ ui.card_header('Kund & LLM-budget', 'Grunddata för kundprofil, marknader och månatligt budgettak.') }}
       <div class="grid gap-4 sm:grid-cols-2">
         <div>
-          <label class="az-label" for="customer">Kund (customer)</label>
+          <label class="az-label" for="customer">Kundnamn</label>
           <input
             class="az-input"
             id="customer"
@@ -44,7 +44,7 @@
         </div>
 
         <div>
-          <label class="az-label" for="openrouter_cap">LLM-budgettak / OpenRouter cap (USD)</label>
+          <label class="az-label" for="openrouter_cap">LLM-budgettak (USD)</label>
           <input
             class="az-input font-mono tabular-nums"
             id="openrouter_cap"
@@ -57,13 +57,13 @@
             required
           />
           <p class="mt-1 text-xs text-mist-400">
-            Gäller som både <code class="az-code">openrouter_cap</code> och <code class="az-code">budget_cap_llm</code>.
+            OpenRouter-taket gäller som både <code class="az-code">openrouter_cap</code> och <code class="az-code">budget_cap_llm</code>.
           </p>
         </div>
 
         <div>
           <span class="az-label">Jonatans roll</span>
-          <div class="mt-1.5 flex items-center gap-2 rounded-lg border border-ink-700/80 bg-ink-950/60 px-3 py-2 text-sm">
+          <div class="az-inset mt-1.5 flex flex-wrap items-center gap-2 text-sm">
             {{ ui.status_badge('info', role_display) }}
             <span class="text-xs text-mist-400">Skrivskyddad i UI (styrs av <code class="az-code">config/rbac.yaml</code>)</span>
           </div>
@@ -73,7 +73,7 @@
 
     <!-- Section 2: Mail Provider -->
     <section class="az-card space-y-4">
-      <h2 class="az-section-title mb-0">Mailleverantör</h2>
+      {{ ui.card_header('Mailleverantör', 'Används vid inkommande ärendehämtning och godkända kundsvar.') }}
       <div class="max-w-md">
         <label class="az-label" for="mail_provider">Aktiv mailleverantör</label>
         <select class="az-select" id="mail_provider" name="mail_provider">
@@ -86,30 +86,29 @@
           } %}
           {% for p in settings.mail_providers %}
           <option value="{{ p }}" {% if p == settings.mail_provider %}selected{% endif %}>
-            {{ provider_labels.get(p, p) }} ({{ p }})
+            {{ provider_labels.get(p, p) }}
           </option>
           {% endfor %}
         </select>
-        <p class="mt-1.5 text-xs text-mist-400">Används vid inkommande ärendehämtning och godkända utskick.</p>
       </div>
     </section>
 
     <!-- Section 3: Integrations & Agent Flags -->
-    <section class="az-card space-y-4">
-      <h2 class="az-section-title mb-0">Integrationer &amp; agentflaggor</h2>
+    <section class="az-card space-y-5">
+      {{ ui.card_header('Integrationer & agentflaggor', 'Styr vilka kopplingar och verktyg agenten får använda i driften.') }}
 
       {% if is_oscar %}
         {% if settings.live_locked %}
         {{ ui.info_callout('warn', 'Mock-läge är låst i live-drift', 'AZOM_USE_MOCK=0 är satt i processmiljön. Mock-läge kan inte slås på från dashboarden för att skydda fail-closed-kontroller.') }}
-        <label class="flex items-start gap-3 rounded-lg border border-ink-700/70 bg-ink-950/50 p-3 opacity-65">
+        <label class="az-subcard flex items-start gap-3 opacity-65">
           <input class="az-checkbox mt-0.5" type="checkbox" id="flag-mock_mode" disabled />
           <span class="text-sm">
-            <strong class="block text-mist-100">Mock-läge (AZOM_USE_MOCK)</strong>
-            <span class="text-xs text-mist-400">Avstängt och låst i live-läge.</span>
+            <strong class="block text-mist-100">Mock-läge</strong>
+            <span class="text-xs text-mist-400"><code class="az-code">AZOM_USE_MOCK=0</code> — avstängt och låst i live-läge.</span>
           </span>
         </label>
         {% else %}
-        <label for="flag-mock_mode" class="flex cursor-pointer items-start gap-3 rounded-lg border border-ink-700/70 bg-ink-950/50 p-3 hover:bg-ink-800/50">
+        <label for="flag-mock_mode" class="az-subcard flex cursor-pointer items-start gap-3 transition hover:bg-ink-800/50">
           <input
             class="az-checkbox mt-0.5"
             type="checkbox"
@@ -119,57 +118,86 @@
             {% if settings.mock_mode %}checked{% endif %}
           />
           <span class="text-sm">
-            <strong class="block text-mist-100">Mock-läge (AZOM_USE_MOCK)</strong>
-            <span class="text-xs text-mist-400">Använder syntetisk testdata lokalt utan anrop till externa API:er.</span>
+            <strong class="block text-mist-100">Mock-läge</strong>
+            <span class="text-xs text-mist-400">Använder syntetisk testdata lokalt utan anrop till externa API:er (<code class="az-code">AZOM_USE_MOCK</code>).</span>
           </span>
         </label>
         {% endif %}
       {% else %}
-      <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-ink-700/70 bg-ink-950/50 px-3 py-2.5 text-sm">
+      <div class="az-subcard flex flex-wrap items-center justify-between gap-2 text-sm">
         <div>
-          <strong class="text-mist-100">Mock-läge (AZOM_USE_MOCK)</strong>
-          <p class="text-xs text-mist-400">Styrs av Oscar / processmiljön.</p>
+          <strong class="text-mist-100">Mock-läge</strong>
+          <p class="text-xs text-mist-400">Styrs av Oscar / processmiljön (<code class="az-code">AZOM_USE_MOCK</code>).</p>
         </div>
         {{ ui.status_badge('warn' if settings.mock_mode else 'ok', 'På' if settings.mock_mode else 'Av') }}
       </div>
       {% endif %}
 
-      <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-        {% for key, label, desc in [
-          ('email_enabled', 'E-post aktiverad', 'Tillåter ärendepolling och godkända svar via mail.'),
-          ('email_smtp', 'SMTP-utskick', 'Använd SMTP när generisk mailleverantör är vald.'),
-          ('email_imap', 'IMAP-hämtning', 'Läs inkommande mail via IMAP.'),
-          ('email_pop3', 'POP3-hämtning', 'Läs inkommande mail via POP3 (legacy).'),
-          ('mailcow', 'Mailcow-integration', 'Stöd för Mailcow-brevlådor och alias.'),
-          ('order_api', 'Order-API', 'Slå upp orderstatus och spårning vid ärenden.'),
-          ('woocommerce_api', 'WooCommerce API', 'Hämta order-, produkt- och kunddata från Woo.'),
-          ('wordpress_api', 'WordPress API', 'Läsnings- och innehållsverktyg mot WordPress REST.'),
-          ('smart_handling', 'Smart hantering', 'Aktivera klassificering och föreslå-godkänn-bedömning.'),
-          ('selenium', 'Selenium / webbläsare', 'Tillåt headless-kontroller där det stöds.'),
-          ('full_agent_tools', 'Utökade agentverktyg', 'Exponerar full uppsättning operativa verktyg för agenten.'),
-        ] %}
-        <label
-          for="flag-{{ key }}"
-          class="flex cursor-pointer items-start gap-3 rounded-lg border border-ink-700/70 bg-ink-950/40 p-3 transition hover:bg-ink-800/50"
-        >
-          <input
-            class="az-checkbox mt-0.5"
-            type="checkbox"
-            id="flag-{{ key }}"
-            name="{{ key }}"
-            value="1"
-            {% if settings[key] %}checked{% endif %}
-          />
-          <span class="min-w-0 text-sm">
-            <strong class="block font-medium text-mist-100">{{ label }}</strong>
-            <span class="mt-0.5 block text-xs text-mist-400">{{ desc }}</span>
-          </span>
-        </label>
-        {% endfor %}
+      <div class="space-y-3">
+        <h3 class="az-section-heading mb-0">E-post &amp; leverans</h3>
+        <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {% for key, label, desc in [
+            ('email_enabled', 'E-post aktiverad', 'Tillåter ärendepolling och godkända svar via mail.'),
+            ('email_smtp', 'SMTP-utskick', 'Använd SMTP när generisk mailleverantör är vald.'),
+            ('email_imap', 'IMAP-hämtning', 'Läs inkommande mail via IMAP.'),
+            ('email_pop3', 'POP3-hämtning', 'Läs inkommande mail via POP3 (legacy).'),
+            ('mailcow', 'Mailcow-integration', 'Stöd för Mailcow-brevlådor och alias.'),
+          ] %}
+          <label
+            for="flag-{{ key }}"
+            class="az-subcard flex cursor-pointer items-start gap-3 transition hover:bg-ink-800/50"
+          >
+            <input
+              class="az-checkbox mt-0.5"
+              type="checkbox"
+              id="flag-{{ key }}"
+              name="{{ key }}"
+              value="1"
+              {% if settings[key] %}checked{% endif %}
+            />
+            <span class="min-w-0 text-sm">
+              <strong class="block font-medium text-mist-100">{{ label }}</strong>
+              <span class="mt-0.5 block text-xs text-mist-400">{{ desc }}</span>
+            </span>
+          </label>
+          {% endfor %}
+        </div>
+      </div>
+
+      <div class="space-y-3 border-t border-ink-700/70 pt-4">
+        <h3 class="az-section-heading mb-0">Butik, API &amp; agentverktyg</h3>
+        <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {% for key, label, desc in [
+            ('order_api', 'Order-API', 'Slå upp orderstatus och spårning vid ärenden.'),
+            ('woocommerce_api', 'WooCommerce API', 'Hämta order-, produkt- och kunddata från Woo.'),
+            ('wordpress_api', 'WordPress API', 'Läsnings- och innehållsverktyg mot WordPress REST.'),
+            ('smart_handling', 'Smart hantering', 'Aktivera klassificering och föreslå-godkänn-bedömning.'),
+            ('selenium', 'Webbläsarkontroll', 'Tillåt headless-kontroller där det stöds.'),
+            ('full_agent_tools', 'Utökade agentverktyg', 'Exponerar full uppsättning operativa verktyg för agenten.'),
+          ] %}
+          <label
+            for="flag-{{ key }}"
+            class="az-subcard flex cursor-pointer items-start gap-3 transition hover:bg-ink-800/50"
+          >
+            <input
+              class="az-checkbox mt-0.5"
+              type="checkbox"
+              id="flag-{{ key }}"
+              name="{{ key }}"
+              value="1"
+              {% if settings[key] %}checked{% endif %}
+            />
+            <span class="min-w-0 text-sm">
+              <strong class="block font-medium text-mist-100">{{ label }}</strong>
+              <span class="mt-0.5 block text-xs text-mist-400">{{ desc }}</span>
+            </span>
+          </label>
+          {% endfor %}
+        </div>
       </div>
     </section>
 
-    <div class="flex flex-wrap items-center gap-3">
+    <div class="az-btn-group">
       <button class="az-btn-primary" type="submit" data-busy-label="Sparar...">Spara inställningar</button>
       <a class="az-btn-secondary" href="/">Avbryt</a>
     </div>

@@ -8,6 +8,10 @@
 {% set is_mock_mode = g.get('mock_mode', runtime.mock_mode if runtime else true) %}
 {% set live_open = (not is_mock_mode) and g.get('live_enabled', false) and (not g.get('kill_active', false)) %}
 {% set run_prov = latest_run.get('provenance') if latest_run else ('mock' if is_mock_mode else 'live') %}
+{% set sev_labels = {'critical': 'Kritisk', 'high': 'Hög', 'medium': 'Medel', 'low': 'Låg', 'info': 'Info'} %}
+{% set mode_labels = {'full': 'Full', 'quick': 'Snabb', 'security': 'Säkerhet'} %}
+{% set d_titles = domain_titles | default({}) %}
+{% set refresh_qs = 'site_id=' ~ (selected_site | url_quote) ~ (('&domain=' ~ (selected_domain | url_quote)) if selected_domain else '') ~ (('&q=' ~ (search_q | url_quote)) if search_q else '') ~ (('&severity=' ~ (selected_severity | url_quote)) if selected_severity else '') %}
 
 <div class="space-y-5" data-shop-intel="true" data-shop-intel-page="index">
   {% call ui.page_header(
@@ -26,7 +30,7 @@
       <span>Exportera JSON</span>
     </a>
     {% endif %}
-    <a class="az-btn-secondary az-btn-sm" href="/shop-intel?site_id={{ selected_site | url_quote }}">
+    <a class="az-btn-secondary az-btn-sm" href="/shop-intel?{{ refresh_qs }}">
       {{ icon('refresh', 'xs') }}
       <span>Uppdatera</span>
     </a>
@@ -38,25 +42,24 @@
     {{ ui.info_callout('warn', 'Live-läge är spärrat (fail-closed)', 'Sätt AZOM_SHOP_INTEL_LIVE_ENABLED=1 i processmiljön för att tillåta live-insamling mot WooCommerce och WordPress.') }}
   {% endif %}
 
-  <!-- Site selector bar -->
-  <section class="az-card p-3.5" data-shop-intel-site-bar="true">
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <form method="get" action="/shop-intel" class="flex flex-wrap items-center gap-2">
-        <label class="text-xs font-semibold text-mist-300" for="shop-intel-site-select">Webbplats:</label>
-        <select id="shop-intel-site-select" name="site_id" class="az-select text-xs">
-          {% for s in sites %}
-          <option value="{{ s.id }}" {% if s.id == selected_site %}selected{% endif %}>{{ s.display_name }} ({{ s.id }})</option>
-          {% endfor %}
-        </select>
-        <button type="submit" class="az-btn-secondary az-btn-sm">Byt sajt</button>
-      </form>
-      <div class="flex flex-wrap items-center gap-2 text-xs">
-        {{ ui.status_badge('warn' if is_mock_mode else 'ok', 'Datakälla: ' ~ ('mock' if is_mock_mode else 'live')) }}
-        {% if latest_run %}
-          {{ ui.status_badge('warn' if run_prov == 'mock' else 'ok', 'Snapshot: ' ~ run_prov) }}
-        {% endif %}
-        <a class="az-btn-secondary az-btn-sm" href="/wp/{{ selected_site | url_quote }}">WP-översikt</a>
-      </div>
+  <!-- Site selector toolbar -->
+  <section class="az-toolbar" data-shop-intel-site-bar="true">
+    <form method="get" action="/shop-intel" class="flex flex-wrap items-center gap-2">
+      <label class="text-xs font-semibold text-mist-300" for="shop-intel-site-select">Webbplats:</label>
+      <select id="shop-intel-site-select" name="site_id" class="az-select-auto text-xs" data-auto-submit="1">
+        {% for s in sites %}
+        <option value="{{ s.id }}" {% if s.id == selected_site %}selected{% endif %}>{{ s.display_name }} ({{ s.id }})</option>
+        {% endfor %}
+      </select>
+      <button type="submit" class="az-btn-secondary az-btn-sm shrink-0">Byt sajt</button>
+    </form>
+    <div class="az-btn-group">
+      {% if latest_run %}
+        {{ ui.status_badge('warn' if run_prov == 'mock' else 'ok', 'Snapshot: ' ~ run_prov) }}
+      {% endif %}
+      {% if selected_site_registered | default(true) %}
+      <a class="az-btn-ghost az-btn-sm" href="/wp/{{ selected_site | url_quote }}">WP-översikt</a>
+      {% endif %}
     </div>
   </section>
 
@@ -65,18 +68,21 @@
     {{ ui.kpi_card(
       'Senaste analys',
       latest_run.get('created_at_fmt') or latest_run.get('created_at') if latest_run else 'Ingen ännu',
-      hint=((latest_run.get('run_id') ~ ' · ' ~ latest_run.get('mode') ~ ' · ' ~ run_prov) if latest_run else 'Kör en analys nedan'),
+      hint=((latest_run.get('run_id') ~ ' · ' ~ mode_labels.get(latest_run.get('mode'), latest_run.get('mode')) ~ ' · ' ~ run_prov) if latest_run else 'Kör en analys nedan'),
       tone=('warn' if run_prov == 'mock' else 'ok') if latest_run else 'neutral',
       href=('/shop-intel/runs/' ~ latest_run.get('run_id')) if latest_run else None,
       link_label='Visa körning',
-      icon_name='activity'
+      icon_name='clock',
+      compact=True
     ) }}
     {{ ui.kpi_card(
       'Täckning %',
       (coverage_pct ~ '%') if latest_run else '0%',
       hint=domains_collected_count ~ ' av ' ~ total_domains_count ~ ' domäner insamlade',
       tone='ok' if coverage_pct == 100 else ('info' if coverage_pct > 0 else 'neutral'),
-      icon_name='globe'
+      icon_name='database',
+      progress_pct=coverage_pct if latest_run else 0,
+      progress_tone='ok' if coverage_pct == 100 else 'info'
     ) }}
     {{ ui.kpi_card(
       'Inlärda fakta',
@@ -91,20 +97,19 @@
       (sec_score ~ '/100') if sec_score is not none else '—',
       hint=all_findings_count ~ ' fynd · ' ~ (diffs | length) ~ ' driftvarningar',
       tone=('ok' if sec_score >= 85 else ('warn' if sec_score >= 60 else 'danger')) if sec_score is not none else 'neutral',
-      icon_name='shield'
+      icon_name='shield',
+      progress_pct=sec_score if sec_score is not none else None,
+      progress_tone=('ok' if sec_score >= 85 else ('warn' if sec_score >= 60 else 'danger')) if sec_score is not none else 'info'
     ) }}
   </div>
 
   <!-- Manual Run Form + Schedule Card -->
   <div class="grid gap-5 lg:grid-cols-3">
     <section class="az-card space-y-4 lg:col-span-2" data-shop-intel-run-card="true">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h2 class="az-section-title mb-1">Kör manuell butiksanalys</h2>
-          <p class="az-muted text-xs">Skrivskyddad analys (0 LLM-kostnad, inga kund- eller orderanrop). Välj läge och starta inlärning för <code class="az-code">{{ selected_site }}</code>.</p>
-        </div>
-        {{ ui.status_badge('warn' if is_mock_mode else 'ok', 'mock' if is_mock_mode else 'live') }}
-      </div>
+      {{ ui.card_header(
+        'Kör manuell butiksanalys',
+        'Skrivskyddad analys (0 LLM-kostnad, inga kund- eller orderanrop) för ' ~ selected_site ~ '.'
+      ) }}
 
       {% if can_run %}
       <form method="post" action="/shop-intel/run" class="space-y-3">
@@ -128,9 +133,9 @@
           </div>
         </div>
 
-        <details class="rounded-lg border border-ink-700/70 bg-ink-950/45 p-3">
-          <summary class="cursor-pointer text-xs font-semibold text-mist-200">Välj specifika domäner (valfritt)</summary>
-          <div class="mt-2.5 grid gap-2 sm:grid-cols-2">
+        {% call ui.disclosure('Välj specifika domäner (valfritt)') %}
+          <p class="mb-2.5 text-xs text-mist-400">Obs: Om du kryssar i enskilda domäner körs endast dessa och överstyr valt analysläge ovan.</p>
+          <div class="grid gap-2 sm:grid-cols-2">
             {% for dm in domain_meta %}
             <label class="flex cursor-pointer items-center gap-2 text-xs text-mist-200">
               <input class="az-checkbox" type="checkbox" name="domains" value="{{ dm.id }}" />
@@ -138,7 +143,7 @@
             </label>
             {% endfor %}
           </div>
-        </details>
+        {% endcall %}
       </form>
       {% else %}
       {{ ui.info_callout('info', 'Endast läsbehörighet', 'Din roll saknar behörighet att starta nya analyser.') }}
@@ -147,20 +152,20 @@
 
     <!-- Oscar-only Recurring Schedule Card -->
     <section class="{{ 'az-card-oscar' if can_schedule else 'az-card' }} space-y-4" data-shop-intel-schedule-card="true">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <h2 class="az-section-title mb-0 {{ 'text-oscar-400/90' if can_schedule else '' }}">Återkommande schema</h2>
+      {% call ui.card_header('Återkommande schema', oscar=can_schedule) %}
         {% if schedule and schedule.get('enabled') %}
           {{ ui.status_badge('ok', 'Aktivt (' ~ schedule.get('interval_hours', 24) ~ 'h)') }}
         {% else %}
           {{ ui.status_badge('neutral', 'Pausat') }}
         {% endif %}
-      </div>
+      {% endcall %}
 
       {% if schedule %}
-      <dl class="space-y-1 text-xs text-mist-300">
+      {% set smode = schedule.get('mode', 'full') %}
+      <dl class="space-y-1.5 text-xs text-mist-300">
         <div class="flex justify-between gap-2">
           <dt class="text-mist-400">Läge:</dt>
-          <dd class="font-mono text-mist-100">{{ schedule.get('mode', 'full') }}</dd>
+          <dd class="font-medium text-mist-100" title="{{ smode }}">{{ mode_labels.get(smode, smode) }}</dd>
         </div>
         <div class="flex justify-between gap-2">
           <dt class="text-mist-400">Senast körd:</dt>
@@ -229,14 +234,16 @@
 
   <!-- 7-Domain Explorer -->
   <section class="az-card space-y-4" data-shop-intel-domains="true">
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div>
-        <h2 class="az-section-title mb-1">Domänutforskare (7 domäner)</h2>
-        <p class="az-muted text-xs">Visar inlärda fakta från senaste snapshot ({{ filtered_facts_count }} visade fakta).</p>
-      </div>
+    {% call ui.card_header(
+      'Domänutforskare (7 domäner)',
+      ('Visar inlärda fakta från senaste snapshot (' ~ filtered_facts_count ~ ' visade fakta).') if latest_run else 'Starta en butiksanalys ovan för att samla in de 7 domänerna.'
+    ) %}
       <form method="get" action="/shop-intel" class="flex flex-wrap items-center gap-2">
         <input type="hidden" name="site_id" value="{{ selected_site }}" />
-        <select name="domain" class="az-select text-xs" aria-label="Filtrera domän">
+        {% if selected_severity %}
+        <input type="hidden" name="severity" value="{{ selected_severity }}" />
+        {% endif %}
+        <select name="domain" class="az-select-auto text-xs" aria-label="Filtrera domän">
           <option value="">Alla 7 domäner</option>
           {% for dm in domain_meta %}
           <option value="{{ dm.id }}" {% if selected_domain == dm.id %}selected{% endif %}>{{ dm.title }}</option>
@@ -245,7 +252,7 @@
         <input
           type="text"
           name="q"
-          class="az-input text-xs w-44"
+          class="az-input-auto text-xs"
           value="{{ search_q }}"
           maxlength="200"
           placeholder="Sök nyckel eller värde..."
@@ -256,17 +263,17 @@
           <span>Filtrera</span>
         </button>
         {% if selected_domain or search_q %}
-        <a class="az-btn-secondary az-btn-sm" href="/shop-intel?site_id={{ selected_site | url_quote }}">Rensa</a>
+        <a class="az-btn-ghost az-btn-sm" href="/shop-intel?site_id={{ selected_site | url_quote }}{% if selected_severity %}&amp;severity={{ selected_severity | url_quote }}{% endif %}">Rensa</a>
         {% endif %}
       </form>
-    </div>
+    {% endcall %}
 
     {% if latest_run %}
     <div class="grid gap-4 md:grid-cols-2">
       {% for card in domain_cards %}
-      <article class="rounded-xl border border-ink-700/80 bg-ink-950/55 p-4 space-y-3" data-domain-card="{{ card.id }}">
+      <article class="az-subcard space-y-3" data-domain-card="{{ card.id }}">
         <div class="flex flex-wrap items-start justify-between gap-2">
-          <div>
+          <div class="min-w-0">
             <h3 class="font-display text-sm font-semibold text-mist-100">{{ card.title }}</h3>
             <p class="text-xs text-mist-400">{{ card.description }}</p>
           </div>
@@ -278,25 +285,31 @@
         </div>
 
         {% if card.facts %}
-        <details class="rounded-lg border border-ink-700/60 bg-ink-900/50 p-2.5" {% if selected_domain or search_q %}open{% endif %}>
-          <summary class="cursor-pointer text-xs font-semibold text-steel-300">Visa {{ card.facts | length }} fakta ({{ card.id }})</summary>
-          <div class="mt-2.5 space-y-2 max-h-64 overflow-y-auto pr-1">
+        {% call ui.disclosure('Visa ' ~ (card.facts | length) ~ ' fakta (' ~ card.id ~ ')', open=(selected_domain or search_q)) %}
+          <div class="max-h-64 space-y-2 overflow-y-auto pr-1">
             {% for fact in card.facts %}
-            <div class="rounded border border-ink-700/60 bg-ink-950/70 p-2 text-xs space-y-1">
+            {% set fval = fact.get('value') %}
+            {% set is_complex = (fval is mapping) or (fval is sequence and fval is not string) %}
+            <div class="az-inset space-y-1 text-xs">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <span class="font-mono font-semibold text-mist-100">{{ fact.get('key') }}</span>
                 <span class="az-badge az-badge-neutral">{{ fact.get('source') or '—' }}</span>
               </div>
-              <pre class="whitespace-pre-wrap break-words font-mono text-[11px] text-mist-300">{{ fmt_json(fact.get('value')) or fact.get('value') }}</pre>
+              {% if is_complex %}
+              <pre class="az-pre text-xs">{{ fmt_json(fval) }}</pre>
+              {% elif fval is boolean %}
+              <div class="font-mono text-mist-200">{{ fmt_sv_bool(fval) }}</div>
+              {% else %}
+              <div class="break-words font-mono text-mist-200">{{ fval if fval is not none else '—' }}</div>
+              {% endif %}
             </div>
             {% endfor %}
           </div>
-        </details>
+        {% endcall %}
         {% elif card.data %}
-        <details class="rounded-lg border border-ink-700/60 bg-ink-900/50 p-2.5">
-          <summary class="cursor-pointer text-xs font-semibold text-steel-300">Visa domändata ({{ card.id }})</summary>
-          <pre class="mt-2 whitespace-pre-wrap break-words font-mono text-[11px] text-mist-300 max-h-60 overflow-y-auto">{{ fmt_json(card.data) }}</pre>
-        </details>
+        {% call ui.disclosure('Visa domändata (' ~ card.id ~ ')') %}
+          <pre class="az-pre-scroll text-xs">{{ fmt_json(card.data) }}</pre>
+        {% endcall %}
         {% else %}
         <p class="text-xs text-mist-500">Inga matchande fakta i denna domän.</p>
         {% endif %}
@@ -304,24 +317,29 @@
       {% endfor %}
     </div>
     {% else %}
-      {{ ui.empty_state('Ingen butiksanalys körd för ' ~ selected_site, 'Starta en manuell analys ovan för att samla in de 7 domänerna.', icon_name='globe') }}
+      {{ ui.empty_state('Ingen butiksanalys körd för ' ~ selected_site, 'Starta en manuell analys ovan för att samla in de 7 domänerna.', icon_name='store') }}
     {% endif %}
   </section>
 
   <!-- Security & Drift Findings Table -->
   <section class="az-card space-y-4" data-shop-intel-security="true">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <div>
-        <h2 class="az-section-title mb-1">Säkerhetsfynd &amp; Driftvarningar</h2>
-        <p class="az-muted text-xs">Statiska säkerhetskontroller samt ändringar jämfört med föregående körning.</p>
-      </div>
-      <div class="flex flex-wrap items-center gap-1.5 text-xs">
-        <a class="az-btn-secondary az-btn-sm {{ 'ring-1 ring-steel-400' if not selected_severity else '' }}" href="/shop-intel?site_id={{ selected_site | url_quote }}">Alla</a>
+    {% set sev_base_qs = 'site_id=' ~ (selected_site | url_quote) ~ (('&domain=' ~ (selected_domain | url_quote)) if selected_domain else '') ~ (('&q=' ~ (search_q | url_quote)) if search_q else '') %}
+    {% call ui.card_header('Säkerhetsfynd & Driftvarningar', 'Statiska säkerhetskontroller samt ändringar jämfört med föregående körning.') %}
+      <div class="flex flex-wrap items-center gap-1.5" role="navigation" aria-label="Filtrera efter allvarlighet">
+        <a
+          class="az-pill {{ 'az-pill-active' if not selected_severity else '' }}"
+          href="/shop-intel?{{ sev_base_qs }}"
+          {% if not selected_severity %}aria-current="page"{% endif %}
+        >Alla</a>
         {% for sev in ['critical', 'high', 'medium', 'low', 'info'] %}
-        <a class="az-btn-secondary az-btn-sm {{ 'ring-1 ring-steel-400' if selected_severity == sev else '' }}" href="/shop-intel?site_id={{ selected_site | url_quote }}&amp;severity={{ sev }}">{{ sev }}</a>
+        <a
+          class="az-pill {{ 'az-pill-active' if selected_severity == sev else '' }}"
+          href="/shop-intel?{{ sev_base_qs }}&amp;severity={{ sev }}"
+          {% if selected_severity == sev %}aria-current="page"{% endif %}
+        >{{ sev_labels.get(sev, sev) }}</a>
         {% endfor %}
       </div>
-    </div>
+    {% endcall %}
 
     {% if findings %}
     <div class="az-table-wrap" tabindex="0" role="region" aria-label="Säkerhetsfynd">
@@ -338,10 +356,10 @@
           {% for f in findings %}
           {% set fsev = (f.get('severity') or 'info') | lower %}
           <tr>
-            <td>
-              {{ ui.status_badge('error' if fsev in ['critical', 'high'] else ('warn' if fsev == 'medium' else 'info'), fsev) }}
+            <td class="whitespace-nowrap">
+              {{ ui.status_badge('error' if fsev in ['critical', 'high'] else ('warn' if fsev == 'medium' else 'info'), sev_labels.get(fsev, fsev), title=fsev) }}
             </td>
-            <td class="text-xs">
+            <td class="whitespace-nowrap text-xs">
               <div class="font-mono text-mist-100">{{ f.get('code') }}</div>
               <div class="text-mist-400">{{ f.get('category') }}</div>
             </td>
@@ -360,10 +378,10 @@
     {% endif %}
 
     {% if diffs %}
-    <div class="border-t border-ink-700/70 pt-4 space-y-2.5">
+    <div class="space-y-2.5 border-t border-ink-700/70 pt-4">
       <h3 class="text-xs font-semibold uppercase tracking-wider text-mist-400">Driftvarningar ({{ diffs | length }})</h3>
       <div class="az-table-wrap" tabindex="0" role="region" aria-label="Driftvarningar">
-        <table class="az-table">
+        <table class="az-table az-table-compact">
           <thead>
             <tr>
               <th scope="col">Allvarlighet</th>
@@ -375,11 +393,12 @@
           <tbody>
             {% for d in diffs %}
             {% set dsev = (d.get('severity') or 'info') | lower %}
+            {% set ddom = d.get('domain') or '' %}
             <tr>
-              <td>{{ ui.status_badge('error' if dsev in ['critical', 'high'] else ('warn' if dsev == 'medium' else 'info'), dsev) }}</td>
-              <td class="font-mono text-xs text-mist-200">{{ d.get('domain') }}</td>
+              <td class="whitespace-nowrap">{{ ui.status_badge('error' if dsev in ['critical', 'high'] else ('warn' if dsev == 'medium' else 'info'), sev_labels.get(dsev, dsev), title=dsev) }}</td>
+              <td class="whitespace-nowrap text-xs text-mist-200" title="{{ ddom }}">{{ d_titles.get(ddom, ddom) }}</td>
               <td class="text-xs text-mist-100">{{ d.get('summary') }}</td>
-              <td class="font-mono text-xs">
+              <td class="whitespace-nowrap font-mono text-xs">
                 <a class="text-steel-300 hover:underline" href="/shop-intel/runs/{{ d.get('curr_run_id') }}">{{ d.get('curr_run_id') }}</a>
               </td>
             </tr>
@@ -393,7 +412,7 @@
 
   <!-- Recent Runs List -->
   <section class="az-card space-y-4" data-shop-intel-runs="true">
-    <h2 class="az-section-title mb-0">Senaste körningar ({{ recent_runs | length }})</h2>
+    {{ ui.card_header('Senaste körningar (' ~ (recent_runs | length) ~ ')') }}
     {% if recent_runs %}
     <div class="az-table-wrap" tabindex="0" role="region" aria-label="Senaste butiksanalyser">
       <table class="az-table">
@@ -412,16 +431,17 @@
           {% for r in recent_runs %}
           {% set r_prov = r.get('provenance') or 'mock' %}
           {% set r_score = r.get('security_score', 100) %}
+          {% set r_mode = r.get('mode') or 'full' %}
           <tr>
-            <td class="font-mono text-xs">
+            <td class="whitespace-nowrap font-mono text-xs">
               <a class="text-steel-300 hover:underline" href="/shop-intel/runs/{{ r.get('run_id') }}">{{ r.get('run_id') }}</a>
             </td>
-            <td>{{ ui.status_badge('warn' if r_prov == 'mock' else 'ok', r_prov) }}</td>
-            <td class="font-mono text-xs text-mist-200">{{ r.get('mode') }}</td>
-            <td>{{ ui.status_badge('ok' if r_score >= 85 else ('warn' if r_score >= 60 else 'error'), r_score ~ '/100') }}</td>
-            <td class="text-xs tabular-nums text-mist-300">{{ r.get('findings_count', 0) }} fynd · {{ r.get('diffs_count', 0) }} drift</td>
-            <td class="text-xs tabular-nums text-mist-400">{{ r.get('created_at_fmt') or r.get('created_at') or '—' }}</td>
-            <td>
+            <td class="whitespace-nowrap">{{ ui.status_badge('warn' if r_prov == 'mock' else 'ok', r_prov) }}</td>
+            <td class="whitespace-nowrap text-xs text-mist-200" title="{{ r_mode }}">{{ mode_labels.get(r_mode, r_mode) }}</td>
+            <td class="whitespace-nowrap">{{ ui.status_badge('ok' if r_score >= 85 else ('warn' if r_score >= 60 else 'error'), r_score ~ '/100') }}</td>
+            <td class="whitespace-nowrap text-xs tabular-nums text-mist-300">{{ r.get('findings_count', 0) }} fynd · {{ r.get('diffs_count', 0) }} drift</td>
+            <td class="whitespace-nowrap text-xs tabular-nums text-mist-400">{{ r.get('created_at_fmt') or r.get('created_at') or '—' }}</td>
+            <td class="whitespace-nowrap">
               <a class="az-btn-secondary az-btn-sm" href="/shop-intel/runs/{{ r.get('run_id') }}">Öppna</a>
             </td>
           </tr>

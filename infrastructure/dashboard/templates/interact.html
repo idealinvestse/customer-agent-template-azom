@@ -10,12 +10,35 @@
   {% if is_oscar %}
   {{ ui.info_callout('info', 'Sandlådeläge (Oscar)', 'Utkast som genereras här skickas aldrig som kundmail.') }}
   {% else %}
-  {{ ui.info_callout('info', 'Sandlådeläge (viewer)', 'Jonatan kan generera utkast för granskning, men kundmail skickas bara via explicit ärendegodkännande.') }}
+  {{ ui.info_callout('info', 'Sandlådeläge (granskning)', 'Här kan du testa svarsförslag, men kundmail skickas bara via explicit ärendegodkännande.') }}
   {% endif %}
 
   <div class="grid items-start gap-5 lg:grid-cols-12">
-    <section class="az-card lg:col-span-6">
-      <h2 class="az-section-title">Kundmeddelande</h2>
+    <section class="az-card space-y-4 lg:col-span-6">
+      {{ ui.card_header('Kundmeddelande', 'Skriv en egen kundfråga eller välj ett snabbexempel nedan.') }}
+
+      <div class="flex flex-wrap items-center gap-1.5" aria-label="Snabbexempel">
+        <span class="text-xs text-mist-400">Exempel:</span>
+        <button
+          type="button"
+          class="az-pill"
+          data-fill-target="#message"
+          data-fill-value="Hej! Var är min order 1001? Jag beställde för tre dagar sedan och har inte fått något spårningsnummer ännu."
+        >Orderstatus</button>
+        <button
+          type="button"
+          class="az-pill"
+          data-fill-target="#message"
+          data-fill-value="Hej, jag vill returnera min bilstereo som inte passade min Volvo V70. Hur gör jag en retur?"
+        >Returfråga</button>
+        <button
+          type="button"
+          class="az-pill"
+          data-fill-target="#message"
+          data-fill-value="Hej, min trådlösa CarPlay-adapter tappar anslutningen efter några minuter. Kan ni hjälpa mig felsöka?"
+        >Teknisk support</button>
+      </div>
+
       <form method="post" action="/interact" class="space-y-4">
         <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
         <input type="hidden" name="action" value="draft" />
@@ -35,30 +58,32 @@
             data-char-count="#interact-char-count"
           >{{ message or '' }}</textarea>
         </div>
-        <button class="az-btn-primary" type="submit" data-busy-label="Genererar utkast...">
-          {{ icon('terminal', 'sm') }}
-          <span>Skapa utkast</span>
-        </button>
+        <div class="az-btn-group">
+          <button class="az-btn-primary" type="submit" data-busy-label="Genererar utkast...">
+            {{ icon('terminal', 'sm') }}
+            <span>Skapa utkast</span>
+          </button>
+          {% if message %}
+          <a class="az-btn-ghost az-btn-sm" href="/interact">Rensa</a>
+          {% endif %}
+        </div>
       </form>
     </section>
 
-    <section class="az-card lg:col-span-6 space-y-4">
-      <h2 class="az-section-title mb-0">Genererat utkast</h2>
+    <section class="az-card space-y-4 lg:col-span-6">
+      {{ ui.card_header('Genererat utkast') }}
 
       {% if error %}
-      <div class="az-callout az-callout-danger" role="alert">
-        <span class="mt-0.5 shrink-0">{{ icon('alert-circle', 'sm') }}</span>
-        <span>{{ error }}</span>
-      </div>
+      {{ ui.info_callout('danger', 'Kunde inte skapa utkast', error, role='alert') }}
       {% endif %}
 
       {% if result %}
       <div class="space-y-4">
         <div class="flex flex-wrap items-center gap-2">
           {{ ui.status_badge('ok' if result.ok else 'error', 'OK' if result.ok else 'Fel', show_icon=True) }}
-          {{ ui.status_badge('info', 'Kategori: ' ~ (result.category or 'okänd')) }}
+          {{ ui.status_badge('info', 'Kategori: ' ~ sv_category(result.category or 'other'), title=result.category or '') }}
           {% if result.escalated %}
-            {{ ui.status_badge('warn', 'Eskalerad: Ja') }}
+            {{ ui.status_badge('warn', 'Eskalerad: Ja', show_icon=True) }}
           {% else %}
             {{ ui.status_badge('neutral', 'Eskalerad: Nej') }}
           {% endif %}
@@ -68,16 +93,9 @@
         <div class="space-y-2">
           <div class="flex items-center justify-between gap-2">
             <span class="text-xs font-medium text-mist-400">Förslag på svar</span>
-            <button
-              type="button"
-              class="az-btn-secondary az-btn-sm"
-              data-copy-target="#interact-draft-text"
-            >
-              {{ icon('copy', 'xs') }}
-              <span data-copy-label>Kopiera utkast</span>
-            </button>
+            {{ ui.copy_btn(target='#interact-draft-text', label='Kopiera utkast') }}
           </div>
-          <pre id="interact-draft-text" class="whitespace-pre-wrap rounded-lg border border-ink-700/70 bg-ink-950/75 p-4 font-sans text-sm leading-relaxed text-mist-100">{{ result.reply }}</pre>
+          <pre id="interact-draft-text" class="az-inset overflow-x-auto whitespace-pre-wrap break-words font-sans text-sm leading-relaxed text-mist-100">{{ result.reply }}</pre>
         </div>
         {% endif %}
 
@@ -85,7 +103,7 @@
         <p class="az-muted text-xs">{{ result.note }}</p>
         {% endif %}
 
-        <div class="flex flex-wrap items-center gap-2 border-t border-ink-700/70 pt-3">
+        <div class="az-btn-group border-t border-ink-700/70 pt-3">
           {% if not is_oscar %}
           <form method="post" action="/interact">
             <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
@@ -93,14 +111,21 @@
             <input type="hidden" name="category" value="{{ result.category }}" />
             <input type="hidden" name="message" value="{{ message or '' }}" />
             <input type="hidden" name="draft" value="{{ result.reply or '' }}" />
-            <button class="az-btn-oscar az-btn-sm" type="submit" data-busy-label="Eskalerar...">Eskalera till Oscar</button>
+            <button
+              class="az-btn-oscar az-btn-sm"
+              type="submit"
+              data-confirm="Skapa en eskalering till Oscar med detta meddelande och utkast?"
+              data-confirm-title="Eskalera till Oscar"
+              data-confirm-ok="Eskalera"
+              data-busy-label="Eskalerar..."
+            >Eskalera till Oscar</button>
           </form>
           {% endif %}
           <a class="az-btn-secondary az-btn-sm" href="/cases?status=open,escalated">Öppna ärenden</a>
         </div>
       </div>
       {% elif not error %}
-      {{ ui.empty_state('Inget utkast genererat ännu', 'Skriv in ett kundmeddelande till vänster och klicka på "Skapa utkast".', icon_name='message-square') }}
+      {{ ui.empty_state('Inget utkast genererat ännu', 'Skriv in ett kundmeddelande till vänster eller välj ett snabbexempel och klicka på "Skapa utkast".', icon_name='message-square') }}
       {% endif %}
     </section>
   </div>

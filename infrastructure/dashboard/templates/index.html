@@ -4,6 +4,27 @@
 {% block title %}Översikt – Azom Agent Dashboard{% endblock %}
 {% block page_subtitle %}Översikt{% endblock %}
 {% block content %}
+{% set probe_status_sv = {
+  'ok': 'OK',
+  'missing': 'saknas',
+  'error': 'fel',
+  'warn': 'varning',
+  'warning': 'varning',
+  'skipped': 'hoppad',
+  'unconfigured': 'ej konfigurerad',
+  'timeout': 'timeout'
+} %}
+{% set sev_labels = {
+  'critical': 'Kritisk',
+  'high': 'Hög',
+  'error': 'Hög',
+  'medium': 'Medel',
+  'warn': 'Varning',
+  'warning': 'Varning',
+  'low': 'Låg',
+  'info': 'Info'
+} %}
+
 <div class="space-y-5">
   {{ ui.page_header("Översikt", "Ärenden, poll-beredskap, LLM-budget och driftstatus.") }}
 
@@ -11,7 +32,7 @@
   {% call ui.info_callout('warn', 'Vissa mätvärden kunde inte läsas in') %}
     <ul class="mt-1 list-disc space-y-0.5 pl-4 text-xs">
       {% for key, msg in section_errors.items() %}
-      <li><span class="font-mono">{{ key }}</span>: {{ msg }}</li>
+      <li><code class="az-code">{{ key }}</code> {{ msg }}</li>
       {% endfor %}
     </ul>
   {% endcall %}
@@ -33,7 +54,7 @@
           {% endif %}
         </p>
       </div>
-      <div class="mt-4 flex flex-wrap gap-2">
+      <div class="mt-4 az-btn-group">
         <a class="az-btn-primary az-btn-sm" href="/cases?status=open,escalated">
           <span>Öppna kön</span>
           {{ icon('arrow-right', 'xs') }}
@@ -55,13 +76,13 @@
         <div class="mt-2.5 flex flex-wrap items-center gap-2">
           {% if readiness %}
             {% if readiness.ok %}
-              {{ ui.status_badge('ok', 'OK', show_icon=True) }}
+              {{ ui.status_badge('ok', 'Redo (OK)', show_icon=True) }}
             {% elif readiness.partial %}
-              {{ ui.status_badge('warn', 'PARTIAL', show_icon=True) }}
+              {{ ui.status_badge('warn', 'Delvis (PARTIAL)', show_icon=True) }}
             {% elif readiness.stale %}
-              {{ ui.status_badge('warn', 'STALE', show_icon=True) }}
+              {{ ui.status_badge('warn', 'Inaktuell (STALE)', show_icon=True) }}
             {% else %}
-              {{ ui.status_badge('error', 'NOT READY', show_icon=True) }}
+              {{ ui.status_badge('error', 'Ej redo (NOT READY)', show_icon=True) }}
             {% endif %}
           {% else %}
             {{ ui.status_badge('neutral', 'Okänd') }}
@@ -86,8 +107,8 @@
         {% endif %}
       </div>
       <div class="mt-4">
-        <a class="az-btn-secondary az-btn-sm" href="/cases?status=open,escalated">
-          <span>Gå till ärenden</span>
+        <a class="az-btn-secondary az-btn-sm" href="{{ '/ops/runtime' if is_oscar else '/cases?status=open,escalated' }}">
+          <span>{{ 'Drift & Hälsa' if is_oscar else 'Gå till ärenden' }}</span>
           {{ icon('arrow-right', 'xs') }}
         </a>
       </div>
@@ -100,20 +121,18 @@
           <span class="text-mist-400">{{ icon('trending-up', 'sm') }}</span>
         </div>
         <div class="az-stat mt-2 font-mono">{{ fmt_usd(cost_usd) }}</div>
-        <p class="az-muted mt-1 font-mono tabular-nums">
+        <p class="az-muted mt-1 font-mono text-xs tabular-nums">
           Tak: {{ fmt_usd(openrouter_cap) }}
           {% if budget_cap_llm is defined and budget_cap_llm != openrouter_cap %}
-          · Sites: {{ fmt_usd(budget_cap_llm) }}
+          · Sajt-tak: {{ fmt_usd(budget_cap_llm) }}
           {% endif %}
         </p>
         {% if budget and budget.near_cap %}
         <p class="mt-1.5 text-xs text-warn">{{ budget.message }}</p>
         {% endif %}
       </div>
-      <div class="mt-4 space-y-2">
-        <div class="az-progress" aria-label="Förbrukad LLM-budget {{ cost_pct }}%">
-          <span style="width: {{ cost_pct }}%"></span>
-        </div>
+      <div class="mt-4 space-y-2.5">
+        {{ ui.progress_bar(cost_pct, 100, tone=('danger' if cost_pct >= 90 else ('warn' if (budget and budget.near_cap) or cost_pct >= 75 else 'info')), label='Förbrukad LLM-budget ' ~ cost_pct ~ '%') }}
         <a class="az-btn-secondary az-btn-sm" href="/data/telemetry">
           <span>Telemetri</span>
           {{ icon('arrow-right', 'xs') }}
@@ -149,18 +168,16 @@
   <div class="grid gap-5 lg:grid-cols-2">
     <section class="az-card flex flex-col justify-between">
       <div>
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <h2 class="az-section-title mb-0">Integrationer</h2>
+        {% call ui.card_header('Integrationer', subtitle='Konfigurationsnärvaro (inga live-anrop på översikten).') %}
           {% if integrations %}
           <span class="text-xs text-mist-400 tabular-nums">
             OK {{ integrations.counts.ok }} · Delvis {{ integrations.counts.partial }} · Saknas {{ integrations.counts.missing }}
           </span>
           {% endif %}
-        </div>
-        <p class="az-muted mt-1 text-xs">Konfigurationsnärvaro (inga live-anrop på översikten).</p>
+        {% endcall %}
 
         {% if integrations and integrations.results %}
-        <div class="mt-3 flex flex-wrap gap-1.5">
+        <div class="flex flex-wrap gap-1.5">
           {% for r in integrations.results %}
             {% if r.status == 'ok' %}
               {{ ui.status_badge('ok', r.label, show_icon=True) }}
@@ -172,28 +189,30 @@
           {% endfor %}
         </div>
         {% else %}
-        <p class="az-muted mt-3">Ingen integrationsstatus tillgänglig.</p>
+        <p class="az-muted mt-2">Ingen integrationsstatus tillgänglig.</p>
         {% endif %}
 
         {% if last_probe and (last_probe.results or last_probe.checked_at) %}
-        <div class="mt-4 border-t border-ink-700/70 pt-3">
+        <div class="az-subcard mt-4 space-y-2">
           <p class="text-xs text-mist-400">
             Senaste Oscar-test
             {% if last_probe.checked_at %}
-            (<span class="font-mono tabular-nums">{{ fmt_dt(last_probe.checked_at) }}</span>)
+            (<span class="font-mono tabular-nums text-mist-300">{{ fmt_dt(last_probe.checked_at) }}</span>)
             {% endif %}
             — kan vara inaktuell
           </p>
           {% if last_probe.results %}
-          <div class="mt-2 flex flex-wrap gap-1.5">
+          <div class="flex flex-wrap gap-1.5">
             {% for r in last_probe.results[:8] %}
               {% set lbl = r.label or r.id %}
-              {% if r.status == 'ok' %}
+              {% set st_raw = (r.status or '') | lower %}
+              {% set st_sv = probe_status_sv.get(st_raw, r.status) %}
+              {% if st_raw == 'ok' %}
                 {{ ui.status_badge('ok', lbl) }}
-              {% elif r.status == 'missing' %}
-                {{ ui.status_badge('error', lbl ~ ' · saknas') }}
+              {% elif st_raw in ('missing', 'error') %}
+                {{ ui.status_badge('error', lbl ~ ' · ' ~ st_sv) }}
               {% else %}
-                {{ ui.status_badge('warn', lbl ~ ' · ' ~ r.status) }}
+                {{ ui.status_badge('warn', lbl ~ ' · ' ~ st_sv) }}
               {% endif %}
             {% endfor %}
             {% if last_probe.results | length > 8 %}
@@ -205,7 +224,7 @@
         {% endif %}
       </div>
 
-      <div class="mt-4 flex flex-wrap gap-2">
+      <div class="mt-4 az-btn-group">
         {% if is_oscar %}
         <a class="az-btn-oscar az-btn-sm" href="/oscar/secrets">
           <span>Testa secrets</span>
@@ -223,17 +242,21 @@
     <section class="az-card flex flex-col justify-between">
       <div class="space-y-4">
         <div>
-          <h2 class="az-section-title">Runtime &amp; Support KPI 7d</h2>
+          <h2 class="az-section-title">Driftstatus &amp; Support-KPI (7 d)</h2>
           <dl class="grid gap-3 text-sm sm:grid-cols-2">
             <div>
               <dt class="text-xs text-mist-400">Kund &amp; domäner</dt>
               <dd class="mt-0.5 font-medium text-mist-100">
-                {{ runtime.customer }} · <span class="font-mono text-xs text-mist-300">{{ runtime.domains | join(', ') }}</span>
+                <span>{{ runtime.customer }}</span>
+                {% if runtime.domains %}
+                <span class="mx-1 text-mist-500">·</span>
+                <span class="font-mono text-xs text-mist-300">{{ runtime.domains | join(', ') }}</span>
+                {% endif %}
               </dd>
             </div>
             <div>
               <dt class="text-xs text-mist-400">Mailleverantör</dt>
-              <dd class="mt-0.5 font-mono text-xs text-mist-200">{{ runtime.mail_provider }}</dd>
+              <dd class="mt-0.5"><code class="az-code">{{ runtime.mail_provider }}</code></dd>
             </div>
             <div>
               <dt class="text-xs text-mist-400">Gmail OAuth</dt>
@@ -260,14 +283,20 @@
           </dl>
         </div>
 
-        <div class="border-t border-ink-700/70 pt-3">
-          <h3 class="az-section-heading mb-1.5">Support KPI (7 dagar)</h3>
+        <div class="az-subcard space-y-1.5">
+          <h3 class="az-section-heading mb-0">Support-KPI (7 dagar)</h3>
           {% if support_kpis %}
-          <p class="text-sm text-mist-200">{{ support_kpis.message }}</p>
-          <p class="az-muted mt-1.5 text-xs font-mono tabular-nums">
+          <p class="text-xs text-mist-300">
+            {% if support_kpis.n_case_approved %}
+              {{ support_kpis.n_case_approved }} godkända kundsvar senaste 7 dagarna.
+            {% else %}
+              Inga godkända ärendesvar loggade de senaste 7 dagarna ännu.
+            {% endif %}
+          </p>
+          <p class="az-muted text-xs font-mono tabular-nums">
             Godkända: {{ support_kpis.n_case_approved }}
             {% if support_kpis.median_time_to_approve_sec is not none %}
-            · Median TTA: {{ support_kpis.median_time_to_approve_sec }}s
+            · <span title="Median tid till godkännande (Time To Approve)">Median TTA: {{ support_kpis.median_time_to_approve_sec }}s</span>
             {% endif %}
             {% if support_kpis.mean_draft_edit_distance is not none %}
             · Snittredigering: {{ support_kpis.mean_draft_edit_distance }}
@@ -279,7 +308,7 @@
         </div>
       </div>
 
-      <div class="mt-4 flex flex-wrap gap-2">
+      <div class="mt-4 az-btn-group">
         <a class="az-btn-secondary az-btn-sm" href="/onboarding">Onboarding</a>
         <a class="az-btn-secondary az-btn-sm" href="/settings">Inställningar</a>
       </div>
@@ -288,39 +317,41 @@
 
   <!-- Recent telemetry (columns aligned with /data/telemetry) -->
   <section class="az-card">
-    <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
-      <h2 id="recent-tel-heading" class="az-section-title mb-0">Senaste telemetri</h2>
-      <a class="text-xs font-medium text-steel-300 hover:text-steel-200" href="/data/telemetry">Visa alla →</a>
-    </div>
+    {% call ui.card_header('Senaste telemetri', heading_id='recent-tel-heading') %}
+      <a class="inline-flex items-center gap-1 text-xs font-medium text-steel-300 hover:text-steel-200" href="/data/telemetry">
+        <span>Visa alla</span>
+        {{ icon('arrow-right', 'xs') }}
+      </a>
+    {% endcall %}
     {% if telemetry %}
     <div class="az-table-wrap" tabindex="0" role="region" aria-labelledby="recent-tel-heading">
-      <table class="az-table">
+      <table class="az-table az-table-compact">
         <thead>
           <tr>
             <th scope="col">Tid</th>
             <th scope="col">Händelse</th>
             <th scope="col">Rutt</th>
             <th scope="col">Modell</th>
-            <th scope="col">Tokens</th>
-            <th scope="col">Kostnad</th>
+            <th scope="col" class="text-right">Tokens</th>
+            <th scope="col" class="text-right">Kostnad</th>
             <th scope="col">Fel</th>
           </tr>
         </thead>
         <tbody>
           {% for e in telemetry %}
           <tr>
-            <td class="whitespace-nowrap font-mono text-xs tabular-nums text-mist-300">{{ fmt_dt(e.get('created_at')) }}</td>
+            <td class="whitespace-nowrap font-mono text-xs tabular-nums text-mist-300">{{ fmt_dt(e.get('created_at') or e.get('ts')) }}</td>
             <td><code class="az-code">{{ e.get('action', '') }}</code></td>
             <td class="font-mono text-xs text-mist-300">{{ e.get('route_id', '') or '—' }}</td>
             <td class="font-mono text-xs text-mist-300">{{ e.get('model', '') or '—' }}</td>
-            <td class="whitespace-nowrap font-mono text-xs tabular-nums text-mist-300">
+            <td class="az-num text-mist-300">
               {% if e.get('prompt_tokens') is not none or e.get('completion_tokens') is not none %}
-              {{ e.get('prompt_tokens', 0) }}/{{ e.get('completion_tokens', 0) }}
+              {{ e.get('prompt_tokens') or 0 }}/{{ e.get('completion_tokens') or 0 }}
               {% else %}
               —
               {% endif %}
             </td>
-            <td class="whitespace-nowrap font-mono text-xs tabular-nums">{{ fmt_usd(e.get('cost_usd')) }}</td>
+            <td class="az-num">{{ fmt_usd(e.get('cost_usd')) }}</td>
             <td>
               {% if e.get('error_class') %}
               {{ ui.status_badge('error', e.get('error_class')) }}
@@ -334,19 +365,21 @@
       </table>
     </div>
     {% else %}
-    {{ ui.empty_state('Inga telemetrihändelser ännu', 'Händelser visas här så snart agenten kör anrop.', icon_name='activity') }}
+    {{ ui.empty_state('Inga telemetrihändelser ännu', 'Händelser visas här så snart agenten kör anrop.', icon_name='bar-chart') }}
     {% endif %}
   </section>
 
   <!-- Recent escalations -->
   <section class="az-card">
-    <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
-      <h2 id="recent-esc-heading" class="az-section-title mb-0">Eskaleringar → Oscar</h2>
-      <a class="text-xs font-medium text-steel-300 hover:text-steel-200" href="/data/escalations">Visa alla →</a>
-    </div>
+    {% call ui.card_header('Eskaleringar till Oscar', heading_id='recent-esc-heading') %}
+      <a class="inline-flex items-center gap-1 text-xs font-medium text-steel-300 hover:text-steel-200" href="/data/escalations">
+        <span>Visa alla</span>
+        {{ icon('arrow-right', 'xs') }}
+      </a>
+    {% endcall %}
     {% if escalations %}
     <div class="az-table-wrap" tabindex="0" role="region" aria-labelledby="recent-esc-heading">
-      <table class="az-table">
+      <table class="az-table az-table-compact">
         <thead>
           <tr>
             <th scope="col">Tid</th>
@@ -368,12 +401,13 @@
             </td>
             <td>
               {% set sev = (e.get('severity') or '') | lower %}
+              {% set sev_sv = sev_labels.get(sev, e.get('severity')) %}
               {% if sev in ('critical', 'high', 'error') %}
-                {{ ui.status_badge('error', e.get('severity')) }}
+                {{ ui.status_badge('error', sev_sv) }}
               {% elif sev in ('warn', 'warning', 'medium') %}
-                {{ ui.status_badge('warn', e.get('severity')) }}
+                {{ ui.status_badge('warn', sev_sv) }}
               {% elif sev %}
-                {{ ui.status_badge('neutral', e.get('severity')) }}
+                {{ ui.status_badge('neutral', sev_sv) }}
               {% else %}
                 <span class="text-mist-500">—</span>
               {% endif %}

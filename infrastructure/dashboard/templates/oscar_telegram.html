@@ -78,8 +78,7 @@
             name="jonatan_chat_ids"
             value="{{ jonatan_ids_str }}"
             autocomplete="off"
-            inputmode="numeric"
-            placeholder="t.ex. 123456789"
+            placeholder="t.ex. 123456789, 111222333"
           />
           <div class="flex flex-wrap items-center gap-1.5 text-xs text-mist-400">
             <span>Aktiva effektiva ID:</span>
@@ -105,7 +104,6 @@
             name="oscar_chat_ids"
             value="{{ oscar_ids_str }}"
             autocomplete="off"
-            inputmode="numeric"
             placeholder="t.ex. 987654321"
           />
           <div class="flex flex-wrap items-center gap-1.5 text-xs text-mist-400">
@@ -190,12 +188,13 @@
         </dd>
       </div>
 
-      <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-4 sm:col-span-2">
+      <div class="az-inset sm:col-span-2">
         <dt class="text-xs font-semibold uppercase tracking-wider text-mist-400">Senaste probe</dt>
         <dd class="mt-2 space-y-1 text-sm">
           {% if probe %}
+            {% set tg_probe_labels = {'ok': 'OK', 'warn': 'Varning', 'error': 'Fel', 'missing': 'Saknas', 'skipped': 'Överhoppad'} %}
             <div class="flex flex-wrap items-center gap-2">
-              {{ ui.status_badge(probe.status, probe.status) }}
+              {{ ui.status_badge(probe.status, tg_probe_labels.get((probe.status or '') | lower, probe.status)) }}
               <span class="text-mist-100">{{ probe.message }}</span>
             </div>
             {% if probe.checked_at %}
@@ -208,17 +207,20 @@
       </div>
     </dl>
 
-    <p class="az-muted">
-      Env-variablerna <code class="az-code font-mono">TELEGRAM_ALLOWED_CHAT_IDS</code> och <code class="az-code font-mono">TELEGRAM_ACTOR_MAP</code> styrs i processmiljön (systemd) och läses aldrig från <code class="az-code font-mono">secrets.env</code>. Tom lista i både panel och processmiljö nekar alla i live-läge.
-    </p>
+    <div class="az-subcard text-xs text-mist-300 space-y-1">
+      <p class="font-semibold text-mist-100">Meta Messenger &amp; processmiljö</p>
+      <p>
+        Env-variablerna <code class="az-code font-mono">TELEGRAM_ALLOWED_CHAT_IDS</code>, <code class="az-code font-mono">TELEGRAM_ACTOR_MAP</code> samt Messenger-variablerna (<code class="az-code font-mono">MESSENGER_ALLOWED_PSIDS</code> / <code class="az-code font-mono">MESSENGER_ACTOR_MAP</code>) styrs i processmiljön (systemd) och läses aldrig från <code class="az-code font-mono">secrets.env</code>. Tom lista i både panel och processmiljö nekar alla i live-läge.
+      </p>
+    </div>
 
-    <div class="flex flex-wrap gap-2">
+    <div class="az-btn-group">
       <form method="post" action="/oscar/telegram/probe">
         <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
-        <button class="az-btn-oscar" type="submit" data-busy-label="Kör probe...">Kör probe</button>
+        <button class="az-btn-oscar az-btn-sm" type="submit" data-busy-label="Kör probe...">Kör probe</button>
       </form>
-      <a class="az-btn-secondary" href="/oscar/secrets">Byt token</a>
-      <a class="az-btn-secondary" href="/oscar">Tillbaka</a>
+      <a class="az-btn-secondary az-btn-sm" href="/oscar/secrets">Byt token &amp; Messenger-nycklar</a>
+      <a class="az-btn-secondary az-btn-sm" href="/oscar">Tillbaka</a>
     </div>
   </section>
 </div>

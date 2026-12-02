@@ -5,48 +5,251 @@
 {% block page_subtitle %}Strategi- &amp; Kampanjdesigner{% endblock %}
 {% block content %}
 {% set cur_tab = active_tab | default('strategies') %}
+{% set ctype_labels = {
+  'commercial': 'Kommersiell',
+  'seasonal': 'Säsong',
+  'product_launch': 'Produktlansering',
+  'content_hub': 'Innehållshubb',
+  'technical_sprint': 'Teknisk sprint',
+  'category': 'Kategori',
+  'informational': 'Köpguide / Info',
+  'technical': 'Teknisk'
+} %}
+{% set intent_labels = {
+  'commercial': 'Kommersiell',
+  'transactional': 'Transaktionell',
+  'informational': 'Informativ',
+  'navigational': 'Navigerande',
+  'mixed': 'Blandad'
+} %}
+
+{% macro render_strategies_section() %}
+  <section class="az-card space-y-4">
+    {{ ui.card_header('SEO-strategier (' ~ (strategies | length) ~ ')', 'Temakluster, 90-dagars färdplan och KPI-mål.') }}
+    {% if strategies %}
+    <div class="space-y-4">
+      {% for st in strategies %}
+      <article class="az-subcard space-y-3">
+        <div class="flex flex-wrap items-start justify-between gap-2">
+          <div class="min-w-0">
+            <div class="flex flex-wrap items-center gap-2">
+              <h3 class="font-display text-base font-semibold text-mist-100">{{ st.get('title') }}</h3>
+              {{ ui.status_badge('info', (st.get('market') or 'no') | upper) }}
+              {{ ui.status_badge('neutral', st.get('site_id') or '') }}
+            </div>
+            {% if st.get('goals') %}
+            <p class="az-muted mt-1 text-xs">{{ st.get('goals') }}</p>
+            {% endif %}
+          </div>
+          <div class="shrink-0 text-right font-mono text-xs text-mist-400">
+            <div>{{ st.get('strategy_id') }}</div>
+            <div>{{ st.get('created_at_fmt') or '' }}</div>
+          </div>
+        </div>
+
+        {% if st.get('executive_summary') %}
+        <p class="text-xs leading-relaxed text-mist-200">{{ st.get('executive_summary') }}</p>
+        {% endif %}
+
+        <!-- Topic Clusters -->
+        {% set clusters = st.get('topic_clusters') or st.get('pillars') or [] %}
+        {% if clusters %}
+        <div>
+          <p class="mb-1.5 text-xs font-semibold uppercase tracking-wider text-mist-400">Temakluster</p>
+          <div class="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
+            {% for cl in clusters %}
+            <div class="az-inset space-y-1 text-xs">
+              <div class="flex flex-wrap items-center justify-between gap-1">
+                <span class="font-semibold text-mist-100">{{ cl.get('cluster_name') or cl.get('pillar') or cl.get('topic') or cl.get('name') if cl is mapping else cl }}</span>
+                {% if cl is mapping and cl.get('priority') %}
+                  {{ ui.status_badge('info', cl.get('priority')) }}
+                {% endif %}
+              </div>
+              {% if cl is mapping and cl.get('pillar_url') %}
+              <div class="truncate font-mono text-mist-400" title="{{ cl.get('pillar_url') }}">{{ cl.get('pillar_url') }}</div>
+              {% endif %}
+              {% if cl is mapping and (cl.get('secondary_keywords') or cl.get('keywords')) %}
+              <div class="text-mist-300">{{ (cl.get('secondary_keywords') or cl.get('keywords')) | join(', ') }}</div>
+              {% endif %}
+              {% if cl is mapping and (cl.get('search_intent') or cl.get('intent')) %}
+              {% set cl_intent = (cl.get('search_intent') or cl.get('intent')) | lower %}
+              <div>{{ ui.status_badge('neutral', intent_labels.get(cl_intent, cl_intent), title=cl_intent) }}</div>
+              {% endif %}
+            </div>
+            {% endfor %}
+          </div>
+        </div>
+        {% endif %}
+
+        <!-- 90-day Roadmap -->
+        {% set roadmap = st.get('roadmap_90d') or st.get('roadmap') %}
+        {% if roadmap %}
+        <div>
+          <p class="mb-1.5 text-xs font-semibold uppercase tracking-wider text-mist-400">90-dagars färdplan</p>
+          <div class="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
+            {% if roadmap is mapping %}
+              {% for phase_key, phase_items in roadmap.items() %}
+              <div class="az-inset space-y-1.5 text-xs">
+                <div class="font-semibold text-steel-200">{{ phase_key }}</div>
+                <ul class="list-disc space-y-1 pl-4 text-mist-300">
+                  {% for item in phase_items %}
+                  <li>{{ item.get('task') if item is mapping else item }}{% if item is mapping and item.get('owner') %} <span class="text-mist-400">({{ item.get('owner') }})</span>{% endif %}</li>
+                  {% endfor %}
+                </ul>
+              </div>
+              {% endfor %}
+            {% else %}
+              {% for phase in roadmap %}
+              <div class="az-inset space-y-1.5 text-xs">
+                <div class="font-semibold text-steel-200">{{ phase.get('phase') or phase.get('window') or ('Fas ' ~ loop.index) if phase is mapping else phase }}</div>
+                {% if phase is mapping %}
+                  {% set p_tasks = phase.get('tasks') or phase.get('items') or phase.get('actions') or [] %}
+                  {% if p_tasks %}
+                  <ul class="list-disc space-y-1 pl-4 text-mist-300">
+                    {% for pt in p_tasks %}
+                    <li>{{ pt.get('task') or pt.get('title') if pt is mapping else pt }}{% if pt is mapping and pt.get('owner') %} <span class="text-mist-400">({{ pt.get('owner') }})</span>{% endif %}</li>
+                    {% endfor %}
+                  </ul>
+                  {% elif phase.get('focus') or phase.get('summary') %}
+                  <p class="text-mist-300">{{ phase.get('focus') or phase.get('summary') }}</p>
+                  {% endif %}
+                {% endif %}
+              </div>
+              {% endfor %}
+            {% endif %}
+          </div>
+        </div>
+        {% endif %}
+
+        <!-- KPIs -->
+        {% set kpi_list = st.get('kpi_targets') or st.get('kpis') or [] %}
+        {% if kpi_list %}
+        <div class="flex flex-wrap gap-2">
+          {% for kp in kpi_list %}
+          <span class="az-badge az-badge-ok">{{ kp.get('metric') ~ ': ' ~ (kp.get('target_90d') or kp.get('target') or '') if kp is mapping else kp }}</span>
+          {% endfor %}
+        </div>
+        {% endif %}
+      </article>
+      {% endfor %}
+    </div>
+    {% else %}
+    {{ ui.empty_state('Inga SEO-strategier ännu', 'Använd formuläret ovan för att skapa er första nordiska SEO-strategi.', icon_name='trending-up') }}
+    {% endif %}
+  </section>
+{% endmacro %}
+
+{% macro render_campaigns_section() %}
+  <section class="az-card space-y-4">
+    {{ ui.card_header('SEO-kampanjer (' ~ (campaigns | length) ~ ')', 'Målsökord, sökintention, mål-URL:er och on-page-checklista.') }}
+    {% if campaigns %}
+    <div class="space-y-4">
+      {% for cp in campaigns %}
+      {% set cp_type = (cp.get('campaign_type') or 'commercial') | lower %}
+      <article class="az-subcard space-y-3">
+        <div class="flex flex-wrap items-start justify-between gap-2">
+          <div class="min-w-0">
+            <div class="flex flex-wrap items-center gap-2">
+              <h3 class="font-display text-base font-semibold text-mist-100">{{ cp.get('name') }}</h3>
+              {{ ui.status_badge('info', ctype_labels.get(cp_type, cp_type), title=cp_type) }}
+              {{ ui.status_badge('neutral', (cp.get('market') or 'no') | upper) }}
+              {% if cp.get('strategy_id') %}
+              <span class="font-mono text-xs text-mist-400">Strategi: {{ cp.get('strategy_id') }}</span>
+              {% endif %}
+            </div>
+            {% if cp.get('objective') %}
+            <p class="az-muted mt-1 text-xs">{{ cp.get('objective') }}</p>
+            {% endif %}
+          </div>
+          <div class="shrink-0 text-right font-mono text-xs text-mist-400">
+            <div>{{ cp.get('campaign_id') }}</div>
+            <div>{{ cp.get('created_at_fmt') or '' }}</div>
+          </div>
+        </div>
+
+        <!-- Keyword / Intent Matrix -->
+        {% set kw_matrix = cp.get('url_keyword_map') or cp.get('keyword_clusters') or cp.get('keyword_matrix') or cp.get('keywords') or cp.get('target_keywords') or [] %}
+        {% if kw_matrix %}
+        <div class="az-table-wrap" tabindex="0" role="region" aria-label="Sökordsmatris">
+          <table class="az-table az-table-compact">
+            <thead>
+              <tr>
+                <th scope="col">Sökord</th>
+                <th scope="col">Intent</th>
+                <th scope="col">Mål-URL</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for km in kw_matrix %}
+              {% set km_int = ((km.get('intent') or km.get('search_intent') or 'commercial') if km is mapping else (cp.get('campaign_type') or 'commercial')) | lower %}
+              <tr>
+                <td class="text-xs font-medium text-mist-100">{{ km.get('primary_keyword') or km.get('keyword') if km is mapping else km }}</td>
+                <td class="whitespace-nowrap text-xs">{{ ui.status_badge('neutral', intent_labels.get(km_int, ctype_labels.get(km_int, km_int)), title=km_int) }}</td>
+                <td class="font-mono text-xs text-mist-300 break-all">{{ km.get('url') or km.get('mapped_url') or km.get('target_url') or '—' if km is mapping else ((cp.get('target_urls') or ['—'])[0]) }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% endif %}
+
+        <!-- On-Page Checklist -->
+        {% set checklist = cp.get('on_page_checklist') or cp.get('checklist') or [] %}
+        {% if checklist %}
+        <div class="az-inset text-xs">
+          <p class="mb-1.5 font-semibold text-mist-200">On-Page checklista</p>
+          <ul class="list-disc space-y-0.5 pl-4 text-mist-300">
+            {% for item in checklist %}
+            <li>{{ item.get('step') or item.get('task') or item.get('title') if item is mapping else item }}</li>
+            {% endfor %}
+          </ul>
+        </div>
+        {% endif %}
+
+        <!-- KPI Milestones -->
+        {% set milestones = cp.get('kpi_milestones') or [] %}
+        {% if milestones %}
+        <div class="flex flex-wrap gap-2">
+          {% for ms in milestones %}
+          <span class="az-badge az-badge-info">{{ ms.get('horizon') ~ ': ' ~ ms.get('target') if ms is mapping else ms }}</span>
+          {% endfor %}
+        </div>
+        {% endif %}
+      </article>
+      {% endfor %}
+    </div>
+    {% else %}
+    {{ ui.empty_state('Inga SEO-kampanjer ännu', 'Skapa en SEO-kampanj ovan för att koppla sökord, mål-URL:er och checklista.', icon_name='sliders') }}
+    {% endif %}
+  </section>
+{% endmacro %}
+
 <div class="space-y-5" data-seo-studio="true" data-seo-page="strategy_campaign">
   {{ ui.breadcrumb([
-    {'label': 'SEO Studio', 'href': '/seo'},
-    {'label': 'Strategier & Kampanjer'}
+    {'label': 'SEO Studio', 'href': '/seo?site=' ~ selected_site},
+    {'label': 'Kampanjer' if cur_tab == 'campaigns' else 'Strategier'}
   ]) }}
 
   {% call ui.page_header(
     "SEO Strategi- & Kampanjdesigner",
     "Bygg nordiska SEO-strategier (temakluster, 90-dagars färdplan, KPI:er) och målstyrda SEO-kampanjer kopplade till sökord, mål-URL:er och research."
   ) %}
-    <a class="az-btn-secondary az-btn-sm" href="/seo/link-packages">
-      {{ icon('globe', 'xs') }}
+    <a class="az-btn-secondary az-btn-sm" href="/seo/link-packages?site={{ selected_site }}">
+      {{ icon('link', 'xs') }}
       <span>Länkpaket-studio</span>
     </a>
   {% endcall %}
 
-  <nav aria-label="SEO Studio flikar" class="flex flex-wrap gap-2 border-b border-ink-700/80 pb-3">
-    <a class="az-btn-secondary az-btn-sm" href="/seo">
-      {{ icon('activity', 'xs') }}
-      <span>Översikt &amp; Audit</span>
-    </a>
-    <a class="az-btn-secondary az-btn-sm {{ 'bg-ink-800 ring-1 ring-steel-500/35 text-steel-200' if cur_tab == 'strategies' else '' }}" href="/seo/strategies"{% if cur_tab == 'strategies' %} aria-current="page"{% endif %}>
-      {{ icon('trending-up', 'xs') }}
-      <span>Strategier ({{ strategies | length }})</span>
-    </a>
-    <a class="az-btn-secondary az-btn-sm {{ 'bg-ink-800 ring-1 ring-steel-500/35 text-steel-200' if cur_tab == 'campaigns' else '' }}" href="/seo/campaigns"{% if cur_tab == 'campaigns' %} aria-current="page"{% endif %}>
-      {{ icon('sliders', 'xs') }}
-      <span>Kampanjer ({{ campaigns | length }})</span>
-    </a>
-    <a class="az-btn-secondary az-btn-sm" href="/seo/link-packages">
-      {{ icon('globe', 'xs') }}
-      <span>Länkpaket</span>
-    </a>
-  </nav>
+  <!-- Unified 6-tab SEO Studio sub-navigation -->
+  {{ ui.tab_bar(seo_nav_tabs, label='SEO Studio flikar') }}
 
-  <!-- Creation Forms (2 columns) -->
+  <!-- Creation Forms (active tab highlighted & ordered first) -->
   {% if can_suggest %}
   <div class="grid gap-5 lg:grid-cols-2">
     <!-- New Strategy Form -->
-    <section class="az-card space-y-4">
+    <section class="az-card space-y-4 {{ 'order-2 lg:order-2' if cur_tab == 'campaigns' else 'border-steel-500/35 order-1' }}">
       <div>
-        <h2 class="az-section-title mb-1">Generera ny SEO-strategi (<code class="az-code">seos-*</code>)</h2>
+        <h2 class="az-section-title mb-1">Generera ny SEO-strategi (<span class="normal-case"><code class="az-code">seos-*</code></span>)</h2>
         <p class="az-muted text-xs">Skapar temakluster, 90-dagars färdplan och KPI-ramverk för vald nordisk marknad.</p>
       </div>
       <form method="post" action="/seo/strategies" class="space-y-3">
@@ -90,7 +293,7 @@
             {% endfor %}
           </select>
         </div>
-        <button type="submit" class="az-btn-primary az-btn-sm" data-busy-label="Genererar strategi...">
+        <button type="submit" class="{{ 'az-btn-primary' if cur_tab != 'campaigns' else 'az-btn-secondary' }} az-btn-sm" data-busy-label="Genererar strategi...">
           {{ icon('plus', 'xs') }}
           <span>Skapa SEO-strategi</span>
         </button>
@@ -98,9 +301,9 @@
     </section>
 
     <!-- New Campaign Form -->
-    <section class="az-card space-y-4">
+    <section class="az-card space-y-4 {{ 'border-steel-500/35 order-1 lg:order-1' if cur_tab == 'campaigns' else 'order-2' }}">
       <div>
-        <h2 class="az-section-title mb-1">Generera ny SEO-kampanj (<code class="az-code">seoc-*</code>)</h2>
+        <h2 class="az-section-title mb-1">Generera ny SEO-kampanj (<span class="normal-case"><code class="az-code">seoc-*</code></span>)</h2>
         <p class="az-muted text-xs">Mappar målsökord och intent mot mål-URL:er, on-page-checklista och KPI:er.</p>
       </div>
       <form method="post" action="/seo/campaigns" class="space-y-3">
@@ -165,7 +368,7 @@
             <input id="seo-camp-obj" name="objective" type="text" maxlength="240" class="az-input" placeholder="Öka topp-3 placeringar &amp; organiska köp" />
           </div>
         </div>
-        <button type="submit" class="az-btn-primary az-btn-sm" data-busy-label="Skapar kampanj...">
+        <button type="submit" class="{{ 'az-btn-primary' if cur_tab == 'campaigns' else 'az-btn-secondary' }} az-btn-sm" data-busy-label="Skapar kampanj...">
           {{ icon('plus', 'xs') }}
           <span>Skapa SEO-kampanj</span>
         </button>
@@ -174,188 +377,13 @@
   </div>
   {% endif %}
 
-  <!-- Strategies List -->
-  <section class="az-card space-y-4">
-    <h2 class="az-section-title mb-0">SEO-strategier ({{ strategies | length }})</h2>
-    {% if strategies %}
-    <div class="space-y-4">
-      {% for st in strategies %}
-      <article class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-4 space-y-3">
-        <div class="flex flex-wrap items-start justify-between gap-2">
-          <div>
-            <div class="flex flex-wrap items-center gap-2">
-              <h3 class="font-display text-base font-semibold text-mist-100">{{ st.get('title') }}</h3>
-              {{ ui.status_badge('info', (st.get('market') or 'no') | upper) }}
-              {{ ui.status_badge('neutral', st.get('site_id') or '') }}
-            </div>
-            {% if st.get('goals') %}
-            <p class="az-muted mt-1 text-xs">{{ st.get('goals') }}</p>
-            {% endif %}
-          </div>
-          <div class="text-right font-mono text-xs text-mist-400">
-            <div>{{ st.get('strategy_id') }}</div>
-            <div>{{ st.get('created_at_fmt') or '' }}</div>
-          </div>
-        </div>
-
-        {% if st.get('executive_summary') %}
-        <p class="text-xs text-mist-200">{{ st.get('executive_summary') }}</p>
-        {% endif %}
-
-        <!-- Topic Clusters -->
-        {% set clusters = st.get('topic_clusters') or st.get('pillars') or [] %}
-        {% if clusters %}
-        <div>
-          <p class="mb-1.5 text-xs font-semibold uppercase tracking-wider text-mist-400">Temakluster</p>
-          <div class="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
-            {% for cl in clusters %}
-            <div class="rounded-lg border border-ink-700/70 bg-ink-900/60 p-3 text-xs space-y-1">
-              <div class="flex flex-wrap items-center justify-between gap-1">
-                <span class="font-semibold text-mist-100">{{ cl.get('cluster_name') or cl.get('pillar') or cl.get('topic') or cl.get('name') if cl is mapping else cl }}</span>
-                {% if cl is mapping and cl.get('priority') %}
-                  {{ ui.status_badge('info', cl.get('priority')) }}
-                {% endif %}
-              </div>
-              {% if cl is mapping and cl.get('pillar_url') %}
-              <div class="font-mono text-mist-400">{{ cl.get('pillar_url') }}</div>
-              {% endif %}
-              {% if cl is mapping and (cl.get('secondary_keywords') or cl.get('keywords')) %}
-              <div class="text-mist-300">{{ (cl.get('secondary_keywords') or cl.get('keywords')) | join(', ') }}</div>
-              {% endif %}
-              {% if cl is mapping and (cl.get('search_intent') or cl.get('intent')) %}
-              <div>{{ ui.status_badge('neutral', cl.get('search_intent') or cl.get('intent')) }}</div>
-              {% endif %}
-            </div>
-            {% endfor %}
-          </div>
-        </div>
-        {% endif %}
-
-        <!-- 90-day Roadmap -->
-        {% set roadmap = st.get('roadmap_90d') or st.get('roadmap') %}
-        {% if roadmap %}
-        <div>
-          <p class="mb-1.5 text-xs font-semibold uppercase tracking-wider text-mist-400">90-dagars färdplan</p>
-          <div class="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
-            {% if roadmap is mapping %}
-              {% for phase_key, phase_items in roadmap.items() %}
-              <div class="rounded-lg border border-ink-700/70 bg-ink-900/60 p-3 text-xs space-y-1.5">
-                <div class="font-semibold text-steel-200">{{ phase_key }}</div>
-                <ul class="list-disc space-y-1 pl-4 text-mist-300">
-                  {% for item in phase_items %}
-                  <li>{{ item.get('task') if item is mapping else item }}{% if item is mapping and item.get('owner') %} <span class="text-mist-400">({{ item.get('owner') }})</span>{% endif %}</li>
-                  {% endfor %}
-                </ul>
-              </div>
-              {% endfor %}
-            {% else %}
-              {% for phase in roadmap %}
-              <div class="rounded-lg border border-ink-700/70 bg-ink-900/60 p-3 text-xs space-y-1">
-                <div class="font-semibold text-steel-200">{{ phase.get('phase') or phase.get('window') or ('Fas ' ~ loop.index) if phase is mapping else phase }}</div>
-              </div>
-              {% endfor %}
-            {% endif %}
-          </div>
-        </div>
-        {% endif %}
-
-        <!-- KPIs -->
-        {% set kpi_list = st.get('kpi_targets') or st.get('kpis') or [] %}
-        {% if kpi_list %}
-        <div class="flex flex-wrap gap-2">
-          {% for kp in kpi_list %}
-          <span class="az-badge az-badge-ok">{{ kp.get('metric') ~ ': ' ~ (kp.get('target_90d') or kp.get('target') or '') if kp is mapping else kp }}</span>
-          {% endfor %}
-        </div>
-        {% endif %}
-      </article>
-      {% endfor %}
-    </div>
-    {% else %}
-    {{ ui.empty_state('Inga SEO-strategier ännu', 'Använd formuläret ovan för att skapa er första nordiska SEO-strategi.', icon_name='trending-up') }}
-    {% endif %}
-  </section>
-
-  <!-- Campaigns List -->
-  <section class="az-card space-y-4">
-    <h2 class="az-section-title mb-0">SEO-kampanjer ({{ campaigns | length }})</h2>
-    {% if campaigns %}
-    <div class="space-y-4">
-      {% for cp in campaigns %}
-      <article class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-4 space-y-3">
-        <div class="flex flex-wrap items-start justify-between gap-2">
-          <div>
-            <div class="flex flex-wrap items-center gap-2">
-              <h3 class="font-display text-base font-semibold text-mist-100">{{ cp.get('name') }}</h3>
-              {{ ui.status_badge('info', cp.get('campaign_type') or 'commercial') }}
-              {{ ui.status_badge('neutral', (cp.get('market') or 'no') | upper) }}
-              {% if cp.get('strategy_id') %}
-              <span class="font-mono text-xs text-mist-400">Strategi: {{ cp.get('strategy_id') }}</span>
-              {% endif %}
-            </div>
-            {% if cp.get('objective') %}
-            <p class="az-muted mt-1 text-xs">{{ cp.get('objective') }}</p>
-            {% endif %}
-          </div>
-          <div class="text-right font-mono text-xs text-mist-400">
-            <div>{{ cp.get('campaign_id') }}</div>
-            <div>{{ cp.get('created_at_fmt') or '' }}</div>
-          </div>
-        </div>
-
-        <!-- Keyword / Intent Matrix -->
-        {% set kw_matrix = cp.get('url_keyword_map') or cp.get('keyword_clusters') or cp.get('keyword_matrix') or cp.get('keywords') or cp.get('target_keywords') or [] %}
-        {% if kw_matrix %}
-        <div class="az-table-wrap" tabindex="0" role="region" aria-label="Sökordsmatris">
-          <table class="az-table">
-            <thead>
-              <tr>
-                <th scope="col">Sökord</th>
-                <th scope="col">Intent</th>
-                <th scope="col">Mål-URL</th>
-              </tr>
-            </thead>
-            <tbody>
-              {% for km in kw_matrix %}
-              <tr>
-                <td class="text-xs font-medium text-mist-100">{{ km.get('primary_keyword') or km.get('keyword') if km is mapping else km }}</td>
-                <td class="text-xs">{{ ui.status_badge('neutral', km.get('intent') or km.get('search_intent') or 'commercial') if km is mapping else ui.status_badge('neutral', cp.get('campaign_type') or 'commercial') }}</td>
-                <td class="font-mono text-xs text-mist-300">{{ km.get('url') or km.get('mapped_url') or km.get('target_url') or '—' if km is mapping else ((cp.get('target_urls') or ['—'])[0]) }}</td>
-              </tr>
-              {% endfor %}
-            </tbody>
-          </table>
-        </div>
-        {% endif %}
-
-        <!-- On-Page Checklist -->
-        {% set checklist = cp.get('on_page_checklist') or cp.get('checklist') or [] %}
-        {% if checklist %}
-        <div class="rounded-lg border border-ink-700/60 bg-ink-900/60 p-3 text-xs">
-          <p class="mb-1.5 font-semibold text-mist-200">On-Page checklista</p>
-          <ul class="list-disc space-y-0.5 pl-4 text-mist-300">
-            {% for item in checklist %}
-            <li>{{ item.get('step') or item.get('task') or item.get('title') if item is mapping else item }}</li>
-            {% endfor %}
-          </ul>
-        </div>
-        {% endif %}
-
-        <!-- KPI Milestones -->
-        {% set milestones = cp.get('kpi_milestones') or [] %}
-        {% if milestones %}
-        <div class="flex flex-wrap gap-2">
-          {% for ms in milestones %}
-          <span class="az-badge az-badge-info">{{ ms.get('horizon') ~ ': ' ~ ms.get('target') if ms is mapping else ms }}</span>
-          {% endfor %}
-        </div>
-        {% endif %}
-      </article>
-      {% endfor %}
-    </div>
-    {% else %}
-    {{ ui.empty_state('Inga SEO-kampanjer ännu', 'Skapa en SEO-kampanj ovan för att koppla sökord, mål-URL:er och checklista.', icon_name='sliders') }}
-    {% endif %}
-  </section>
+  <!-- Active Tab List Promoted First -->
+  {% if cur_tab == 'campaigns' %}
+    {{ render_campaigns_section() }}
+    {{ render_strategies_section() }}
+  {% else %}
+    {{ render_strategies_section() }}
+    {{ render_campaigns_section() }}
+  {% endif %}
 </div>
 {% endblock %}

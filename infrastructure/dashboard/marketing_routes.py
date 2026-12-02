@@ -5,9 +5,33 @@ from __future__ import annotations
 from flask import Flask, g, redirect, render_template, request, url_for
 
 from auth import _auth_required, _dashboard_actor
-from support import _dashboard_context, _flash, _flash_q, _is_mock
+from support import _dashboard_context, _flash, _is_mock
 
 _ALLOWED_DAYS = (7, 14, 30)
+
+
+def _parse_days(raw: str | None) -> int:
+    try:
+        days = int(raw or "7")
+    except ValueError:
+        return 7
+    return days if days in _ALLOWED_DAYS else 7
+
+
+def _fmt_sv_amount(val: object) -> str:
+    try:
+        num = float(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return "—"
+    if num.is_integer():
+        return f"{int(num):,}".replace(",", "\u00a0")
+    return f"{num:,.2f}".replace(",", "\u00a0").replace(".", ",")
+
+
+def _marketing_redirect(days: int):
+    if days != 7:
+        return redirect(url_for("marketing_home", days=days))
+    return redirect(url_for("marketing_home"))
 
 
 def register_marketing_routes(app: Flask) -> None:
@@ -27,12 +51,7 @@ def register_marketing_routes(app: Flask) -> None:
         )
         from ecom_ops.rbac import Permission
 
-        try:
-            days = int(request.args.get("days", "7"))
-        except ValueError:
-            days = 7
-        if days not in _ALLOWED_DAYS:
-            days = 7
+        days = _parse_days(request.args.get("days"))
 
         svc = MarketingService(use_mock=_is_mock() or None)
         actor = g.actor["name"]
@@ -110,6 +129,7 @@ def register_marketing_routes(app: Flask) -> None:
                 days=days,
                 days_options=list(_ALLOWED_DAYS),
                 mer=mer,
+                fmt_sv_amount=_fmt_sv_amount,
                 kill_switches=kill_switches,
                 google_oauth_connected=oauth_store.has_tokens(),
                 google_oauth_configured=google_marketing_oauth_configured(),
@@ -124,33 +144,33 @@ def register_marketing_routes(app: Flask) -> None:
     def marketing_suggests_build():
         from ecom_ops.actions.marketing import MarketingService
 
+        days = _parse_days(request.form.get("days") or request.args.get("days"))
         result = MarketingService(use_mock=_is_mock() or None).build_waste_suggests(
             actor=g.actor["name"]
         )
         _flash(result.message, "ok" if result.ok else "error")
-        frag = _flash_q(result.message) if result.ok else _flash_q(err=result.message)
-        return redirect(url_for("marketing_home") + f"?{frag}")
+        return _marketing_redirect(days)
 
     @app.route("/marketing/suggests/<suggest_id>/deny", methods=["POST"])
     @_auth_required
     def marketing_suggest_deny(suggest_id: str):
         from ecom_ops.actions.marketing import MarketingService
 
+        days = _parse_days(request.form.get("days") or request.args.get("days"))
         result = MarketingService(use_mock=_is_mock() or None).deny_suggest(
             suggest_id, actor=g.actor["name"]
         )
         _flash(result.message, "ok" if result.ok else "error")
-        frag = _flash_q(result.message) if result.ok else _flash_q(err=result.message)
-        return redirect(url_for("marketing_home") + f"?{frag}")
+        return _marketing_redirect(days)
 
     @app.route("/marketing/suggests/<suggest_id>/approve", methods=["POST"])
     @_auth_required
     def marketing_suggest_approve(suggest_id: str):
         from ecom_ops.actions.marketing import MarketingService
 
+        days = _parse_days(request.form.get("days") or request.args.get("days"))
         result = MarketingService(use_mock=_is_mock() or None).approve_and_mutate(
             suggest_id, actor=g.actor["name"]
         )
         _flash(result.message, "ok" if result.ok else "error")
-        frag = _flash_q(result.message) if result.ok else _flash_q(err=result.message)
-        return redirect(url_for("marketing_home") + f"?{frag}")
+        return _marketing_redirect(days)

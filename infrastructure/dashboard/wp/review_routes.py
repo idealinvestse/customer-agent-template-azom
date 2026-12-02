@@ -147,10 +147,20 @@ def render_review(
         return Response("Okänd plan", 404)
     admin = file_admin()
     drill = can_drill()
-    shown = review_ops().describe_plan(site_id, plan_id, actor=g.actor["name"], include_diff=admin)
+    ops = review_ops()
+    shown = ops.describe_plan(site_id, plan_id, actor=g.actor["name"], include_diff=admin)
     blocked = review_http(shown)
     if blocked is not None:
         return blocked
+    site_display_name = site_id
+    try:
+        from ecom_ops.wp_ops.registry import load_sites, site_by_id
+
+        reg_site = site_by_id(load_sites(ops.registry_path, data_dir=ops.data_dir), site_id)
+        if reg_site is not None and getattr(reg_site, "display_name", ""):
+            site_display_name = str(reg_site.display_name)
+    except Exception:
+        site_display_name = site_id
     payload = shown.data or {}
     plan = dict(payload.get("plan") or {})
     if not admin:
@@ -251,6 +261,7 @@ def render_review(
         "wp_review.html",
         **_dashboard_context(
             plan=plan,
+            site_display_name=site_display_name,
             diff=diff,
             can_review=admin,
             can_drill=drill,

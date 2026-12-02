@@ -8,6 +8,47 @@
 {% set k = kpis | default({}) %}
 {% set known_site_ids = sites | map(attribute='id') | list %}
 {% set can_link_changes = selected_site in known_site_ids %}
+{% set scope_labels = {
+  'site': 'Hel sajt',
+  'technical': 'Teknisk SEO',
+  'page': 'Sida',
+  'product': 'Produkter',
+  'media': 'Media & alt',
+  'links': 'Internlänkar',
+  'cannibalization': 'Kannibalisering',
+  'all': 'Alla',
+  'media_alt': 'Alt-texter',
+  'seo_meta': 'Meta-fält'
+} %}
+{% set plan_status_labels = {
+  'pending': 'Väntar',
+  'applied': 'Applicerad (applied)',
+  'rolled_back': 'Återställd',
+  'failed': 'Misslyckad',
+  'cancelled': 'Avbruten'
+} %}
+{% set fix_type_labels = {
+  'seo_meta': 'Meta-SEO',
+  'media_alt': 'Bild alt-text',
+  'product_seo': 'Produkt-SEO',
+  'page_seo': 'Sid-SEO',
+  'schema_jsonld': 'Schema JSON-LD'
+} %}
+{% set rj_status_labels = {
+  'queued': 'Köad',
+  'planning': 'Planerar',
+  'searching': 'Söker',
+  'fetching': 'Hämtar',
+  'evaluating': 'Granskar',
+  'synthesizing': 'Sammanställer',
+  'running': 'Pågår',
+  'completed': 'Klar',
+  'partial': 'Delvis',
+  'cancelled': 'Avbruten',
+  'failed': 'Misslyckad'
+} %}
+{% set dig = digest_data | default({}) %}
+
 <div class="space-y-5" data-seo-studio="true" data-seo-page="hub">
   {% call ui.page_header(
     "SEO Studio",
@@ -21,65 +62,79 @@
       <span>Change Vault</span>
     </a>
     {% endif %}
-    <a class="az-btn-secondary az-btn-sm" href="/seo">
+    <a class="az-btn-secondary az-btn-sm" href="{{ '/seo/digest' if active_seo_section == 'digest' else '/seo' }}?site={{ selected_site }}">
       {{ icon('refresh', 'xs') }}
       <span>Uppdatera</span>
     </a>
   {% endcall %}
 
-  <!-- SEO Studio sub-navigation -->
-  <nav aria-label="SEO Studio flikar" class="flex flex-wrap gap-2 border-b border-ink-700/80 pb-3">
-    <a class="az-btn-secondary az-btn-sm {{ 'bg-ink-800 ring-1 ring-steel-500/35 text-steel-200' if active_seo_section != 'digest' else '' }}" href="/seo?site={{ selected_site }}" {% if active_seo_section != 'digest' %}aria-current="page"{% endif %}>
-      {{ icon('activity', 'xs') }}
-      <span>Översikt &amp; Audit</span>
-    </a>
-    <a class="az-btn-secondary az-btn-sm" href="/seo/strategies?site={{ selected_site }}">
-      {{ icon('trending-up', 'xs') }}
-      <span>Strategier ({{ k.get('strategies_count', 0) }})</span>
-    </a>
-    <a class="az-btn-secondary az-btn-sm" href="/seo/campaigns?site={{ selected_site }}">
-      {{ icon('sliders', 'xs') }}
-      <span>Kampanjer ({{ k.get('campaigns_count', 0) }})</span>
-    </a>
-    <a class="az-btn-secondary az-btn-sm" href="/seo/link-packages?site={{ selected_site }}">
-      {{ icon('globe', 'xs') }}
-      <span>Länkpaket ({{ k.get('link_packages_count', 0) }})</span>
-    </a>
-    <a class="az-btn-secondary az-btn-sm" href="/seo/vendors?site={{ selected_site }}">
-      {{ icon('shield', 'xs') }}
-      <span>Kvalitetssäkrade SEO-butiker</span>
-    </a>
-    <a class="az-btn-secondary az-btn-sm {{ 'bg-ink-800 ring-1 ring-steel-500/35 text-steel-200' if active_seo_section == 'digest' else '' }}" href="/seo/digest?site={{ selected_site }}" {% if active_seo_section == 'digest' %}aria-current="page"{% endif %}>
-      {{ icon('clipboard-list', 'xs') }}
-      <span>Veckodigest</span>
-    </a>
-  </nav>
+  <!-- Unified 6-tab SEO Studio sub-navigation -->
+  {{ ui.tab_bar(seo_nav_tabs, label='SEO Studio flikar') }}
 
-  <!-- Unified Site-Switcher & Cross-Surface Ops Bar -->
-  <section class="az-card p-3" data-seo-site-switcher="true">
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <form method="get" action="/seo" class="flex flex-wrap items-center gap-2">
-        <label class="text-xs font-semibold text-mist-300" for="seo-hub-site-switch">Aktiv webbplats:</label>
-        <select id="seo-hub-site-switch" name="site" class="az-select text-xs" data-auto-submit="1">
-          {% for s in sites %}
-          <option value="{{ s.id }}" {% if s.id == selected_site %}selected{% endif %}>{{ s.display_name }} ({{ s.id }})</option>
-          {% endfor %}
-        </select>
-        <button type="submit" class="az-btn-secondary az-btn-sm">Byt</button>
-      </form>
-      <div class="flex flex-wrap items-center gap-1.5 text-xs">
-        <a class="az-btn-secondary az-btn-sm" href="/seo?site={{ selected_site }}">SEO Studio</a>
-        {% if can_link_changes %}
-        <a class="az-btn-secondary az-btn-sm" href="/wp/{{ selected_site }}">WP-översikt</a>
-        <a class="az-btn-secondary az-btn-sm" href="/wp/{{ selected_site }}/plugins">Plugins &amp; MU</a>
-        <a class="az-btn-secondary az-btn-sm" href="/wp/{{ selected_site }}/changes?category=seo_meta">Change Vault (SEO)</a>
-        {% endif %}
-      </div>
+  <!-- Compact Site-Switcher & Cross-Surface Ops Toolbar -->
+  <section class="az-toolbar" data-seo-site-switcher="true">
+    <form method="get" action="{{ '/seo/digest' if active_seo_section == 'digest' else '/seo' }}" class="flex flex-wrap items-center gap-2">
+      <label class="text-xs font-semibold text-mist-300" for="seo-hub-site-switch">Aktiv webbplats:</label>
+      <select id="seo-hub-site-switch" name="site" class="az-select-auto text-xs" data-auto-submit="1">
+        {% for s in sites %}
+        <option value="{{ s.id }}" {% if s.id == selected_site %}selected{% endif %}>{{ s.display_name }} ({{ s.id }})</option>
+        {% endfor %}
+      </select>
+      <button type="submit" class="az-btn-secondary az-btn-sm shrink-0">Byt</button>
+    </form>
+    {% if can_link_changes %}
+    <div class="az-btn-group">
+      <a class="az-btn-ghost az-btn-sm" href="/wp/{{ selected_site }}">WP-översikt</a>
+      <a class="az-btn-ghost az-btn-sm" href="/wp/{{ selected_site }}/plugins">Plugins &amp; MU</a>
+      <a class="az-btn-ghost az-btn-sm" href="/wp/{{ selected_site }}/changes?category=seo_meta">Change Vault (SEO)</a>
     </div>
+    {% endif %}
   </section>
 
   {% if p.get('kill_switch_active') %}
     {{ ui.flash_banner('error', 'Nödstopp (AZOM_SEO_KILL / AZOM_WP_DEPLOY_KILL) är aktivt. Alla SEO-skrivningar och återställningar är spärrade.', dismissible=False) }}
+  {% endif %}
+
+  <!-- Promoted Weekly Digest when visiting /seo/digest -->
+  {% if digest_focus and dig and dig.get('ok') %}
+  <section class="az-card space-y-4 ring-1 ring-steel-500/40" data-seo-drift-digest="true">
+    {% call ui.card_header(
+      'Veckovis SEO- & Plugin-driftdigest (' ~ selected_site ~ ')',
+      'Samlad översikt av SEO-trend, GSC quick-wins, nordisk paritet och väntande pluginuppdateringar.'
+    ) %}
+      <a class="az-btn-secondary az-btn-sm" href="/seo/digest?site={{ selected_site }}&amp;format=json">
+        {{ icon('download', 'xs') }}
+        <span>JSON</span>
+      </a>
+      <a class="az-btn-secondary az-btn-sm" href="/seo?site={{ selected_site }}">Tillbaka till översikt</a>
+    {% endcall %}
+    {% set plug_sum = dig.get('plugin_summary') if dig.get('plugin_summary') is mapping else {} %}
+    {% set gsc_sum = dig.get('gsc_summary') if dig.get('gsc_summary') is mapping else {} %}
+    {% set par_sum = dig.get('parity_summary') if dig.get('parity_summary') is mapping else {} %}
+    <dl class="grid gap-3 text-xs sm:grid-cols-2 lg:grid-cols-4">
+      <div class="az-inset">
+        <dt class="text-mist-400">GSC Quick-Wins</dt>
+        <dd class="mt-1 font-mono text-base font-semibold tabular-nums text-mist-100">{{ gsc_sum.get('strike_distance_count', gsc_sum.get('opportunities', 0)) }}</dd>
+      </div>
+      <div class="az-inset">
+        <dt class="text-mist-400">Paritetsavvikelser</dt>
+        <dd class="mt-1 font-mono text-base font-semibold tabular-nums text-mist-100">{{ par_sum.get('total_issues', par_sum.get('issue_count', par_sum.get('issues_count', 0))) }}</dd>
+      </div>
+      <div class="az-inset">
+        <dt class="text-mist-400">Väntande pluginuppdateringar</dt>
+        <dd class="mt-1 font-mono text-base font-semibold tabular-nums text-mist-100">{{ plug_sum.get('pending_updates', plug_sum.get('updates_available', 0)) }}</dd>
+      </div>
+      <div class="az-inset">
+        <dt class="text-mist-400">Kritiska pluginuppdateringar</dt>
+        <dd class="mt-1 font-mono text-base font-semibold tabular-nums text-mist-100">{{ plug_sum.get('critical_updates', 0) }}</dd>
+      </div>
+    </dl>
+    {% if dig.get('markdown') %}
+    {% call ui.disclosure('Visa Messenger/Telegram Markdown-sammanfattning', open=True) %}
+      <pre class="az-pre-scroll">{{ dig.get('markdown') }}</pre>
+    {% endcall %}
+    {% endif %}
+  </section>
   {% endif %}
 
   <!-- GSC transparency notice -->
@@ -94,37 +149,38 @@
   <!-- Audit Trend Delta Strip -->
   {% set diff = audit_diff | default({}) %}
   {% if diff and diff.get('ok') %}
-  <section class="az-card p-3.5" data-seo-audit-diff="true">
-    <div class="flex flex-wrap items-center justify-between gap-3 text-xs">
-      <div class="flex flex-wrap items-center gap-2">
-        <span class="font-semibold text-mist-100">Audit-trend (Delta):</span>
-        {% if diff.get('has_previous') %}
-          {% set delta = diff.get('score_delta', 0) %}
-          {{ ui.status_badge('ok' if delta > 0 else ('error' if delta < 0 else 'neutral'), ('+' ~ delta if delta > 0 else delta) ~ ' poäng') }}
-          <span class="text-mist-300">Nya fynd: <strong class="text-mist-100">{{ (diff.get('new_issues') or []) | length }}</strong></span>
-          <span class="text-mist-300">Lösta fynd: <strong class="text-mist-100">{{ (diff.get('resolved_issues') or []) | length }}</strong></span>
-          <span class="font-mono text-mist-400">({{ diff.get('previous_id') }} → {{ diff.get('latest_id') }})</span>
-        {% else %}
-          <span class="text-mist-400">Första registrerade auditen för {{ selected_site }} — kör ytterligare en audit för att se trenddelta.</span>
-        {% endif %}
-      </div>
-      {% if diff.get('latest_id') %}
-      <a class="az-btn-secondary az-btn-sm" href="/seo/audit/{{ diff.get('latest_id') }}">Öppna senaste audit</a>
+  <section class="az-toolbar text-xs" data-seo-audit-diff="true">
+    <div class="flex flex-wrap items-center gap-2">
+      <span class="font-semibold text-mist-100">Audit-trend (Delta):</span>
+      {% if diff.get('has_previous') %}
+        {% set delta = diff.get('score_delta', 0) %}
+        {{ ui.status_badge('ok' if delta > 0 else ('error' if delta < 0 else 'neutral'), ('+' ~ delta if delta > 0 else delta) ~ ' poäng') }}
+        <span class="text-mist-300">Nya fynd: <strong class="text-mist-100">{{ (diff.get('new_issues') or []) | length }}</strong></span>
+        <span class="text-mist-300">Lösta fynd: <strong class="text-mist-100">{{ (diff.get('resolved_issues') or []) | length }}</strong></span>
+        <span class="font-mono text-mist-400">({{ diff.get('previous_id') }} → {{ diff.get('latest_id') }})</span>
+      {% else %}
+        <span class="text-mist-400">Första registrerade auditen för {{ selected_site }} — kör ytterligare en audit för att se trenddelta.</span>
       {% endif %}
     </div>
+    {% if diff.get('latest_id') %}
+    <a class="az-btn-secondary az-btn-sm" href="/seo/audit/{{ diff.get('latest_id') }}">Öppna senaste audit</a>
+    {% endif %}
   </section>
   {% endif %}
 
   <!-- Executive KPI summary cards -->
   <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
+    {% set l_score = k.get('latest_score') %}
     {{ ui.kpi_card(
       'Senaste SEO-poäng',
-      (k.get('latest_score') ~ '/100') if k.get('latest_score') is not none else '—',
+      (l_score ~ '/100') if l_score is not none else '—',
       hint=('Betyg: ' ~ k.get('latest_grade')) if k.get('latest_grade') else 'Kör en audit nedan',
-      tone='ok' if (k.get('latest_score') is not none and k.get('latest_score') >= 80) else ('warn' if k.get('latest_score') is not none else 'neutral'),
+      tone='ok' if (l_score is not none and l_score >= 80) else ('warn' if l_score is not none else 'neutral'),
       href=('/seo/audit/' ~ k.get('latest_audit_id')) if k.get('latest_audit_id') else None,
       link_label='Visa senaste',
-      icon_name='activity'
+      icon_name='activity',
+      progress_pct=l_score if l_score is not none else None,
+      progress_tone='ok' if (l_score is not none and l_score >= 80) else ('warn' if (l_score is not none and l_score >= 60) else 'danger')
     ) }}
     {{ ui.kpi_card(
       'Kritiska / Höga fynd',
@@ -145,7 +201,7 @@
       (k.get('strategies_count', 0) ~ ' / ' ~ k.get('campaigns_count', 0)),
       hint='Aktiva nordiska SEO-planer',
       tone='info',
-      href='/seo/strategies',
+      href='/seo/strategies?site=' ~ selected_site,
       link_label='Öppna studio',
       icon_name='trending-up'
     ) }}
@@ -154,25 +210,21 @@
       k.get('link_packages_count', 0),
       hint=(k.get('ready_links_count', 0) ~ ' för granskning · ' ~ k.get('approved_links_count', 0) ~ ' godkända'),
       tone='info',
-      href='/seo/link-packages',
+      href='/seo/link-packages?site=' ~ selected_site,
       link_label='Länkpaket-studio',
-      icon_name='globe'
+      icon_name='link'
     ) }}
   </div>
 
   <!-- Autonomous SEO Pipeline (Autopilot) -->
   {% if can_run_autopilot %}
   <section class="az-card space-y-4 border-steel-500/35" data-seo-autopilot-card="true">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <div>
-        <h2 class="az-section-title mb-1">Autonom SEO-pipeline (Research → Strategi → Kampanj → Valda SEO-butiker)</h2>
-        <p class="az-muted text-xs">Kör helhetskedjan på ett klick: audit + GSC + webbresearch → strategi (<code class="az-code">seos-*</code>) → kampanj (<code class="az-code">seoc-*</code>) → kvalitetssäkrade SEO-butiker → beställningsklart utkast (<code class="az-code">seol-*</code>). Strikt HITL — inga automatiska köp eller live-ändringar.</p>
-      </div>
-      <a class="az-btn-secondary az-btn-sm" href="/seo/vendors?site={{ selected_site }}">
-        {{ icon('shield', 'xs') }}
-        <span>Kvalitetssäkrade SEO-butiker</span>
-      </a>
-    </div>
+    {% call ui.card_header(
+      'Autonom SEO-pipeline (Research → Strategi → Kampanj → Valda SEO-butiker)',
+      'Kör helhetskedjan på ett klick: audit + GSC + webbresearch → strategi (seos-*) → kampanj (seoc-*) → kvalitetssäkrade SEO-butiker → beställningsklart utkast (seol-*). Strikt HITL — inga automatiska köp eller live-ändringar.'
+    ) %}
+      {{ ui.status_badge('info', 'Strikt HITL', show_icon=True) }}
+    {% endcall %}
 
     <form method="post" action="/seo/autopilot" class="space-y-3">
       <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
@@ -223,16 +275,13 @@
 
   <!-- Quick SEO Scanner -->
   <section class="az-card space-y-4">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <div>
-        <h2 class="az-section-title mb-1">Snabbskanner — Kör ny SEO-audit</h2>
-        <p class="az-muted text-xs">Skrivskyddad analys av teknisk SEO, on-page, media/alt-texter, internlänkar och kannibalisering.</p>
-      </div>
-      <div class="flex flex-wrap items-center gap-1.5">
-        {{ ui.status_badge('ok' if p.get('mock_mode') else ('ok' if p.get('seo_write_enabled') else 'neutral'), 'SEO-skrivning: ' ~ ('Mock' if p.get('mock_mode') else ('På' if p.get('seo_write_enabled') else 'Av'))) }}
-        {{ ui.status_badge('info', 'Roll: ' ~ role) }}
-      </div>
-    </div>
+    {% call ui.card_header(
+      'Snabbskanner — Kör ny SEO-audit',
+      'Skrivskyddad analys av teknisk SEO, on-page, media/alt-texter, internlänkar och kannibalisering.'
+    ) %}
+      {{ ui.status_badge('ok' if p.get('mock_mode') else ('ok' if p.get('seo_write_enabled') else 'neutral'), 'SEO-skrivning: ' ~ ('Mock' if p.get('mock_mode') else ('På' if p.get('seo_write_enabled') else 'Av'))) }}
+      {{ ui.status_badge('info', 'Roll: ' ~ role) }}
+    {% endcall %}
 
     <form method="post" action="/seo/audit" class="grid gap-3 sm:grid-cols-2 lg:grid-cols-5 lg:items-end">
       <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
@@ -253,7 +302,7 @@
         </select>
       </div>
       <div>
-        <label class="az-label" for="seo-scan-scope">Omfattning (scope)</label>
+        <label class="az-label" for="seo-scan-scope">Omfattning</label>
         <select id="seo-scan-scope" name="scope" class="az-select">
           <option value="site" selected>Hel sajt (site)</option>
           <option value="technical">Teknisk SEO (technical)</option>
@@ -279,9 +328,7 @@
 
   <!-- Latest Audits Table -->
   <section class="az-card space-y-4">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <h2 class="az-section-title mb-0">Senaste SEO-audits ({{ audits | length }})</h2>
-    </div>
+    {{ ui.card_header('Senaste SEO-audits (' ~ (audits | length) ~ ')') }}
 
     {% if audits %}
     <div class="az-table-wrap" tabindex="0" role="region" aria-label="Senaste SEO-audits">
@@ -292,7 +339,7 @@
             <th scope="col">Webbplats &amp; Marknad</th>
             <th scope="col">Omfattning</th>
             <th scope="col">Poäng</th>
-            <th scope="col">Fynd</th>
+            <th scope="col" class="az-num">Fynd</th>
             <th scope="col">Skapad</th>
             <th scope="col">Åtgärd</th>
           </tr>
@@ -300,19 +347,20 @@
         <tbody>
           {% for a in audits %}
           {% set a_score = a.get('score', 0) %}
+          {% set a_scope = a.get('scope') or 'site' %}
           <tr>
-            <td class="font-mono text-xs">{{ a.get('audit_id') }}</td>
+            <td class="whitespace-nowrap font-mono text-xs">{{ a.get('audit_id') }}</td>
             <td>
               <span class="font-medium text-mist-100">{{ a.get('site_id') }}</span>
-              <span class="az-badge az-badge-neutral uppercase">{{ a.get('market') or 'no' }}</span>
+              <span class="az-badge az-badge-neutral ml-1 uppercase">{{ a.get('market') or 'no' }}</span>
             </td>
-            <td class="font-mono text-xs text-mist-300">{{ a.get('scope') or 'site' }}</td>
-            <td>
+            <td class="text-xs text-mist-300" title="{{ a_scope }}">{{ scope_labels.get(a_scope, a_scope) }}</td>
+            <td class="whitespace-nowrap">
               {{ ui.status_badge('ok' if a_score >= 80 else ('warn' if a_score >= 60 else 'error'), a_score ~ '/100 · ' ~ (a.get('grade') or '')) }}
             </td>
-            <td class="tabular-nums text-xs text-mist-300">{{ (a.get('issues') or []) | length }} st</td>
-            <td class="text-xs text-mist-400 tabular-nums">{{ a.get('created_at_fmt') or a.get('created_at') or '—' }}</td>
-            <td>
+            <td class="az-num text-xs text-mist-300">{{ (a.get('issues') or []) | length }} st</td>
+            <td class="whitespace-nowrap text-xs text-mist-400 tabular-nums">{{ a.get('created_at_fmt') or a.get('created_at') or '—' }}</td>
+            <td class="whitespace-nowrap">
               <a class="az-btn-secondary az-btn-sm" href="/seo/audit/{{ a.get('audit_id') }}">Öppna rapport</a>
             </td>
           </tr>
@@ -333,42 +381,38 @@
   {% set parity = parity_data | default({}) %}
   {% set dcrawl = deep_crawl_data | default({}) %}
   <div class="grid gap-5 lg:grid-cols-2">
-    <section class="az-card space-y-3" data-seo-gsc-card="true">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h2 class="az-section-title mb-0">GSC Strike-Distance Quick-Wins</h2>
-          <p class="az-muted text-xs">Sökfrågor på position 4–15 med höga visningar samt låg-CTR-möjligheter.</p>
-        </div>
-        {% set gsc_mode = (gsc_st.get('mode') or ('mock' if p.get('mock_mode') else 'disconnected')) | lower %}
+    <section class="az-card min-w-0 space-y-3" data-seo-gsc-card="true">
+      {% set gsc_mode = (gsc_st.get('mode') or ('mock' if p.get('mock_mode') else 'disconnected')) | lower %}
+      {% call ui.card_header('GSC Strike-Distance Quick-Wins', 'Sökfrågor på position 4–15 med höga visningar samt låg-CTR-möjligheter.') %}
         {{ ui.status_badge('ok' if gsc_mode == 'live' else ('warn' if gsc_mode == 'mock' else 'neutral'), 'GSC: ' ~ ('Live (read-only)' if gsc_mode == 'live' else ('Mock' if gsc_mode == 'mock' else 'Ej ansluten'))) }}
-      </div>
+      {% endcall %}
       {% if gsc_strike %}
       <div class="az-table-wrap" tabindex="0" role="region" aria-label="GSC Strike-Distance">
-        <table class="az-table">
+        <table class="az-table az-table-compact">
           <thead>
             <tr>
               <th scope="col">Sökfråga &amp; Sida</th>
-              <th scope="col">Pos</th>
-              <th scope="col">Visningar</th>
-              <th scope="col">CTR</th>
+              <th scope="col" class="az-num">Pos</th>
+              <th scope="col" class="az-num">Visn.</th>
+              <th scope="col" class="az-num">CTR</th>
             </tr>
           </thead>
           <tbody>
             {% for row in gsc_strike[:6] %}
             <tr>
-              <td class="text-xs">
-                <div class="font-medium text-mist-100">{{ row.get('query') }}</div>
-                <div class="truncate font-mono text-mist-400">{{ row.get('page') or row.get('url') or '' }}</div>
+              <td class="min-w-0 max-w-xs text-xs">
+                <div class="font-medium text-mist-100 break-words">{{ row.get('query') }}</div>
+                <div class="truncate font-mono text-mist-400 max-w-xs" title="{{ row.get('page') or row.get('url') or '' }}">{{ row.get('page') or row.get('url') or '' }}</div>
               </td>
-              <td class="font-mono text-xs tabular-nums">{{ row.get('position') }}</td>
-              <td class="font-mono text-xs tabular-nums">{{ row.get('impressions') }}</td>
-              <td class="font-mono text-xs tabular-nums">{{ row.get('ctr_pct') if row.get('ctr_pct') is not none else row.get('ctr') }}</td>
+              <td class="az-num text-xs">{{ row.get('position') }}</td>
+              <td class="az-num text-xs">{{ row.get('impressions') }}</td>
+              <td class="az-num text-xs">{{ row.get('ctr_pct') if row.get('ctr_pct') is not none else row.get('ctr') }}</td>
             </tr>
             {% endfor %}
           </tbody>
         </table>
       </div>
-      <div class="flex flex-wrap gap-2 text-xs text-mist-400">
+      <div class="flex flex-wrap gap-3 text-xs text-mist-400">
         <span>Strike-distance: <strong class="text-mist-200">{{ gsc_strike | length }}</strong></span>
         <span>Låg CTR: <strong class="text-mist-200">{{ gsc_low_ctr | length }}</strong></span>
         <span>GSC-kannibalisering: <strong class="text-mist-200">{{ (gsc.get('cannibalization') or []) | length }}</strong></span>
@@ -378,32 +422,26 @@
       {% endif %}
     </section>
 
-    <section class="az-card space-y-3" data-seo-parity-crawl-card="true">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h2 class="az-section-title mb-0">Nordisk SE/NO/DK-paritet &amp; Djup crawl</h2>
-          <p class="az-muted text-xs">Kontrollera hreflang, språkläckage (SE→NO/DK), valuta och sitemap-status.</p>
-        </div>
-        <div class="flex flex-wrap gap-1.5">
-          <form method="post" action="/seo/parity">
-            <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
-            <input type="hidden" name="site_id" value="{{ selected_site }}" />
-            <input type="hidden" name="next_url" value="/seo?site={{ selected_site }}" />
-            <button type="submit" class="az-btn-secondary az-btn-sm" data-busy-label="Kontrollerar...">Kör SE/NO/DK-paritet</button>
-          </form>
-          <form method="post" action="/seo/deep-crawl">
-            <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
-            <input type="hidden" name="site_id" value="{{ selected_site }}" />
-            <input type="hidden" name="max_pages" value="10" />
-            <input type="hidden" name="next_url" value="/seo?site={{ selected_site }}" />
-            <button type="submit" class="az-btn-secondary az-btn-sm" data-busy-label="Crawlar...">Kör djup crawl</button>
-          </form>
-        </div>
-      </div>
+    <section class="az-card min-w-0 space-y-3" data-seo-parity-crawl-card="true">
+      {% call ui.card_header('Nordisk SE/NO/DK-paritet & Djup crawl', 'Kontrollera hreflang, språkläckage (SE→NO/DK), valuta och sitemap-status.') %}
+        <form method="post" action="/seo/parity">
+          <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
+          <input type="hidden" name="site_id" value="{{ selected_site }}" />
+          <input type="hidden" name="next_url" value="/seo?site={{ selected_site }}" />
+          <button type="submit" class="az-btn-secondary az-btn-sm" data-busy-label="Kontrollerar...">Kör SE/NO/DK-paritet</button>
+        </form>
+        <form method="post" action="/seo/deep-crawl">
+          <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
+          <input type="hidden" name="site_id" value="{{ selected_site }}" />
+          <input type="hidden" name="max_pages" value="10" />
+          <input type="hidden" name="next_url" value="/seo?site={{ selected_site }}" />
+          <button type="submit" class="az-btn-secondary az-btn-sm" data-busy-label="Crawlar...">Kör djup crawl</button>
+        </form>
+      {% endcall %}
 
       {% if parity and parity.get('ok') %}
       {% set p_issues = parity.get('issues') or [] %}
-      <div class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3 text-xs space-y-1.5">
+      <div class="az-inset space-y-1.5 text-xs">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <span class="font-semibold text-mist-100">Nordisk paritet ({{ (parity.get('markets') or ['se', 'no', 'dk']) | join('/') | upper }})</span>
           {{ ui.status_badge('ok' if (p_issues | length) == 0 else 'warn', (p_issues | length) ~ ' avvikelser') }}
@@ -425,7 +463,7 @@
       {% if dcrawl and dcrawl.get('ok') %}
       {% set dc_crawled = dcrawl.get('crawled') or [] %}
       {% set dc_issues = dcrawl.get('issues') or [] %}
-      <div class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3 text-xs space-y-1.5">
+      <div class="az-inset space-y-1.5 text-xs">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <span class="font-semibold text-mist-100">Senaste djupa crawl</span>
           {{ ui.status_badge('ok' if (dc_issues | length) == 0 else 'warn', (dc_crawled | length) ~ ' sidor · ' ~ (dc_issues | length) ~ ' fynd') }}
@@ -442,58 +480,12 @@
     </section>
   </div>
 
-  <!-- Weekly SEO & Plugin Drift Digest Preview -->
-  {% set dig = digest_data | default({}) %}
-  {% if dig and dig.get('ok') %}
-  <section class="az-card space-y-3 {{ 'ring-1 ring-steel-500/40' if digest_focus else '' }}" data-seo-drift-digest="true">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <div>
-        <h2 class="az-section-title mb-0">Veckovis SEO- &amp; Plugin-driftdigest ({{ selected_site }})</h2>
-        <p class="az-muted text-xs">Samlad översikt av SEO-trend, GSC quick-wins, nordisk paritet och väntande pluginuppdateringar.</p>
-      </div>
-      <div class="flex flex-wrap gap-1.5">
-        <a class="az-btn-secondary az-btn-sm" href="/seo/digest?site={{ selected_site }}">Öppna digest-vy</a>
-        <a class="az-btn-secondary az-btn-sm" href="/seo/digest?site={{ selected_site }}&amp;format=json">JSON</a>
-      </div>
-    </div>
-    {% set plug_sum = dig.get('plugin_summary') if dig.get('plugin_summary') is mapping else {} %}
-    {% set gsc_sum = dig.get('gsc_summary') if dig.get('gsc_summary') is mapping else {} %}
-    {% set par_sum = dig.get('parity_summary') if dig.get('parity_summary') is mapping else {} %}
-    <dl class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
-      <div class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3">
-        <dt class="text-mist-400">GSC Quick-Wins</dt>
-        <dd class="mt-1 font-mono text-base font-semibold tabular-nums text-mist-100">{{ gsc_sum.get('strike_distance_count', gsc_sum.get('opportunities', 0)) }}</dd>
-      </div>
-      <div class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3">
-        <dt class="text-mist-400">Paritetsavvikelser</dt>
-        <dd class="mt-1 font-mono text-base font-semibold tabular-nums text-mist-100">{{ par_sum.get('total_issues', par_sum.get('issue_count', par_sum.get('issues_count', 0))) }}</dd>
-      </div>
-      <div class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3">
-        <dt class="text-mist-400">Väntande pluginuppdateringar</dt>
-        <dd class="mt-1 font-mono text-base font-semibold tabular-nums text-mist-100">{{ plug_sum.get('pending_updates', plug_sum.get('updates_available', 0)) }}</dd>
-      </div>
-      <div class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3">
-        <dt class="text-mist-400">Kritiska pluginuppdateringar</dt>
-        <dd class="mt-1 font-mono text-base font-semibold tabular-nums text-mist-100">{{ plug_sum.get('critical_updates', 0) }}</dd>
-      </div>
-    </dl>
-    {% if dig.get('markdown') %}
-    <details class="rounded-lg border border-ink-700/70 bg-ink-950/50 p-3 text-xs" {% if digest_focus %}open{% endif %}>
-      <summary class="cursor-pointer font-medium text-steel-300">Visa Messenger/Telegram Markdown-sammanfattning</summary>
-      <pre class="mt-2 max-h-72 overflow-x-auto overflow-y-auto whitespace-pre-wrap font-mono text-xs text-mist-200">{{ dig.get('markdown') }}</pre>
-    </details>
-    {% endif %}
-  </section>
-  {% endif %}
-
   <!-- Pending & Recent Batch Fix Plans (seob-*) -->
   {% set batches = fix_batches | default([]) %}
   <section class="az-card space-y-4" data-seo-batches-section="true">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <div>
-        <h2 class="az-section-title mb-1">Batch-fixplaner (<code class="az-code">seob-*</code>) ({{ batches | length }})</h2>
-        <p class="az-muted text-xs">Granska flera alt-texter eller meta-förbättringar samlat med SHA-256-manifest och 1-klicks batch-återställning i Change Vault.</p>
-      </div>
+    <div>
+      <h2 class="az-section-title mb-1">Batch-fixplaner (<span class="normal-case"><code class="az-code">seob-*</code></span>) ({{ batches | length }})</h2>
+      <p class="az-muted text-xs">Granska flera alt-texter eller meta-förbättringar samlat med SHA-256-manifest och 1-klicks batch-återställning i Change Vault.</p>
     </div>
 
     {% if batches %}
@@ -512,43 +504,43 @@
           {% for fb in batches %}
           {% set fb_st = (fb.get('status') or 'pending') | lower %}
           {% set fb_id = fb.get('batch_id') %}
+          {% set fb_scope = fb.get('scope') or 'all' %}
           <tr data-seo-batch-row="{{ fb_id }}">
-            <td class="font-mono text-xs">
+            <td class="whitespace-nowrap font-mono text-xs">
               <div>{{ fb_id }}</div>
               <div class="text-mist-400">{{ fb.get('site_id') }}</div>
             </td>
-            <td class="text-xs">
-              {{ ui.status_badge('info', fb.get('scope') or 'all') }}
+            <td class="whitespace-nowrap text-xs">
+              {{ ui.status_badge('info', scope_labels.get(fb_scope, fb_scope), title=fb_scope) }}
               <div class="mt-1 font-mono tabular-nums text-mist-300">{{ fb.get('item_count', (fb.get('items') or []) | length) }} objekt</div>
             </td>
-            <td class="text-xs text-mist-200">
+            <td class="min-w-0 text-xs text-mist-200">
               <div>{{ fb.get('summary') or 'Batch-fixplan från audit ' ~ (fb.get('audit_id') or '') }}</div>
               {% if fb.get('items') %}
-              <details class="mt-1.5 rounded border border-ink-700/60 bg-ink-950/60 p-2">
-                <summary class="cursor-pointer font-medium text-steel-300">Före vs. Föreslaget ({{ (fb.get('items') or []) | length }} poster)</summary>
-                <div class="mt-2 space-y-2">
+              {% call ui.disclosure('Före vs. Föreslaget (' ~ ((fb.get('items') or []) | length) ~ ' poster)', extra_class='mt-2') %}
+                <div class="space-y-2">
                   {% for it in (fb.get('items') or [])[:8] %}
-                  <div class="rounded border border-ink-700/60 p-2">
+                  <div class="az-inset space-y-1">
                     <div class="font-mono text-mist-300">{{ it.get('fix_type') or 'seo_meta' }} · {{ it.get('target_type') }} #{{ it.get('target_id') }}</div>
                     {% for dr in (it.get('diff_rows') or []) %}
-                    <div class="mt-1 grid grid-cols-3 gap-2">
-                      <span class="font-mono text-mist-400">{{ dr.field }}</span>
-                      <span class="text-mist-400">Före: {{ dr.before }}</span>
-                      <span class="text-teal-400">Efter: {{ dr.after }}</span>
+                    <div class="grid grid-cols-1 gap-1.5 border-t border-ink-700/60 pt-1 sm:grid-cols-3">
+                      <span class="min-w-0 break-words font-mono text-mist-400">{{ dr.field }}</span>
+                      <span class="min-w-0 break-words text-mist-400">Före: {{ dr.before }}</span>
+                      <span class="min-w-0 break-words text-teal-400">Efter: {{ dr.after }}</span>
                     </div>
                     {% endfor %}
                   </div>
                   {% endfor %}
                 </div>
-              </details>
+              {% endcall %}
               {% endif %}
             </td>
-            <td class="text-xs">
-              {{ ui.status_badge('ok' if fb_st == 'applied' else ('warn' if fb_st == 'pending' else 'neutral'), fb_st) }}
+            <td class="whitespace-nowrap text-xs">
+              {{ ui.status_badge('ok' if fb_st == 'applied' else ('warn' if fb_st == 'pending' else 'neutral'), plan_status_labels.get(fb_st, fb_st), title=fb_st) }}
               <div class="mt-1 font-mono text-mist-400" title="{{ fb.get('plan_sha256') or '' }}">{{ (fb.get('plan_sha256') or '')[:12] }}</div>
             </td>
             <td class="whitespace-nowrap">
-              <div class="flex flex-wrap items-center gap-1.5">
+              <div class="az-btn-group">
                 {% if fb_st == 'pending' and can_apply_fix %}
                 <form method="post" action="/seo/batches/{{ fb_id }}/apply">
                   <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
@@ -577,7 +569,7 @@
                   <input type="hidden" name="next_url" value="/seo?site={{ selected_site }}" />
                   <button
                     type="submit"
-                    class="az-btn-danger az-btn-sm"
+                    class="az-btn-danger-outline az-btn-sm"
                     data-confirm="Återställ hela batch {{ fb_id }} i Change Vault till före-snapshots?"
                     data-confirm-title="Batch-återställning (Oscar)"
                     data-confirm-ok="Återställ batch"
@@ -605,17 +597,9 @@
 
   <!-- Pending & Recent SEO Fix Plans (seom-*) -->
   <section class="az-card space-y-4">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <div>
-        <h2 class="az-section-title mb-1">Pågående SEO-fixplaner (<code class="az-code">seom-*</code>)</h2>
-        <p class="az-muted text-xs">Varje SEO-ändring är hash-pinnad, kräver Oscar-godkännande och loggar återställningsbar snapshot i Change Vault.</p>
-      </div>
-      {% if can_link_changes %}
-      <a class="az-btn-secondary az-btn-sm" href="/wp/{{ selected_site }}/changes">
-        {{ icon('clipboard-list', 'xs') }}
-        <span>Öppna Change Vault</span>
-      </a>
-      {% endif %}
+    <div>
+      <h2 class="az-section-title mb-1">Pågående SEO-fixplaner (<span class="normal-case"><code class="az-code">seom-*</code></span>) ({{ fix_plans | length }})</h2>
+      <p class="az-muted text-xs">Varje SEO-ändring är hash-pinnad, kräver Oscar-godkännande och loggar återställningsbar snapshot i Change Vault.</p>
     </div>
 
     {% if not can_apply_fix %}
@@ -637,48 +621,47 @@
         <tbody>
           {% for fp in fix_plans %}
           {% set fp_status = (fp.get('status') or 'pending') | lower %}
+          {% set fp_type = fp.get('fix_type') or 'seo_meta' %}
           <tr>
-            <td class="font-mono text-xs">{{ fp.get('plan_id') }}</td>
-            <td class="text-xs">
+            <td class="whitespace-nowrap font-mono text-xs">{{ fp.get('plan_id') }}</td>
+            <td class="whitespace-nowrap text-xs">
               <div class="flex flex-wrap items-center gap-1.5">
-                {{ ui.status_badge('info', fp.get('fix_type') or 'seo_meta') }}
+                {{ ui.status_badge('info', fix_type_labels.get(fp_type, fp_type), title=fp_type) }}
                 <span class="font-mono text-mist-300">{{ fp.get('target_type') }} #{{ fp.get('target_id') }}</span>
               </div>
               <div class="mt-1 text-mist-400">{{ fp.get('site_id') }} · {{ (fp.get('market') or 'no') | upper }}</div>
             </td>
-            <td class="text-xs text-mist-200">
+            <td class="min-w-0 text-xs text-mist-200">
               <div>{{ fp.get('summary') or 'SEO-ändringsförslag' }}</div>
               {% if fp.get('diff_rows') %}
-              <details class="mt-1.5 rounded border border-ink-700/60 bg-ink-950/60 p-2">
-                <summary class="cursor-pointer font-medium text-steel-300">Före vs. Föreslaget ({{ (fp.get('diff_rows') or []) | length }} fält)</summary>
-                <div class="mt-1.5 space-y-1">
+              {% call ui.disclosure('Före vs. Föreslaget (' ~ ((fp.get('diff_rows') or []) | length) ~ ' fält)', extra_class='mt-2') %}
+                <div class="space-y-1.5">
                   {% for dr in fp.get('diff_rows') %}
-                  <div class="grid grid-cols-3 gap-2 border-t border-ink-700/60 pt-1">
-                    <span class="font-mono text-mist-400">{{ dr.field }}</span>
-                    <span class="text-mist-400">Före: {{ dr.before }}</span>
-                    <span class="text-teal-400">Efter: {{ dr.after }}</span>
+                  <div class="grid grid-cols-1 gap-1.5 border-t border-ink-700/60 pt-1 first:border-t-0 first:pt-0 sm:grid-cols-3">
+                    <span class="min-w-0 break-words font-mono text-mist-400">{{ dr.field }}</span>
+                    <span class="min-w-0 break-words text-mist-400">Före: {{ dr.before }}</span>
+                    <span class="min-w-0 break-words text-teal-400">Efter: {{ dr.after }}</span>
                   </div>
                   {% endfor %}
                 </div>
-              </details>
+              {% endcall %}
               {% elif fp.get('proposed') %}
-              <details class="mt-1.5 rounded border border-ink-700/60 bg-ink-950/60 p-2">
-                <summary class="cursor-pointer font-medium text-steel-300">Visa föreslagna fält</summary>
-                <pre class="mt-1.5 overflow-x-auto whitespace-pre-wrap font-mono text-xs text-mist-300">{{ fmt_json(fp.get('proposed')) }}</pre>
-              </details>
+              {% call ui.disclosure('Visa föreslagna fält', extra_class='mt-2') %}
+                <pre class="az-pre">{{ fmt_json(fp.get('proposed')) }}</pre>
+              {% endcall %}
               {% endif %}
             </td>
-            <td class="text-xs">
-              {{ ui.status_badge('ok' if fp_status == 'applied' else ('warn' if fp_status == 'pending' else 'neutral'), fp_status) }}
+            <td class="whitespace-nowrap text-xs">
+              {{ ui.status_badge('ok' if fp_status == 'applied' else ('warn' if fp_status == 'pending' else 'neutral'), plan_status_labels.get(fp_status, fp_status), title=fp_status) }}
               <div class="mt-1 font-mono text-mist-400" title="{{ fp.get('plan_sha256') or '' }}">{{ (fp.get('plan_sha256') or '')[:12] }}</div>
             </td>
-            <td>
+            <td class="whitespace-nowrap">
               {% if fp_status == 'pending' and can_apply_fix %}
               <form method="post" action="/seo/fixes/{{ fp.get('plan_id') }}/apply">
                 <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
                 <input type="hidden" name="site_id" value="{{ fp.get('site_id') }}" />
                 <input type="hidden" name="expected_sha256" value="{{ fp.get('plan_sha256') }}" />
-                <input type="hidden" name="next_url" value="/seo" />
+                <input type="hidden" name="next_url" value="/seo?site={{ selected_site }}" />
                 <button
                   type="submit"
                   class="az-btn-oscar az-btn-sm"
@@ -711,21 +694,53 @@
     {% endif %}
   </section>
 
+  <!-- Secondary Panels (Progressive Disclosure to reduce clutter on /seo) -->
+  {% if not digest_focus and dig and dig.get('ok') %}
+  <section class="az-card space-y-3" data-seo-drift-digest="true">
+    {% call ui.card_header('Veckovis SEO- & Plugin-driftdigest (' ~ selected_site ~ ')', 'Samlad översikt av SEO-trend, GSC quick-wins, nordisk paritet och väntande pluginuppdateringar.') %}
+      <a class="az-btn-secondary az-btn-sm" href="/seo/digest?site={{ selected_site }}">Öppna digest-vy</a>
+      <a class="az-btn-secondary az-btn-sm" href="/seo/digest?site={{ selected_site }}&amp;format=json">JSON</a>
+    {% endcall %}
+    {% set plug_sum = dig.get('plugin_summary') if dig.get('plugin_summary') is mapping else {} %}
+    {% set gsc_sum = dig.get('gsc_summary') if dig.get('gsc_summary') is mapping else {} %}
+    {% set par_sum = dig.get('parity_summary') if dig.get('parity_summary') is mapping else {} %}
+    <dl class="grid gap-3 text-xs sm:grid-cols-2 lg:grid-cols-4">
+      <div class="az-inset">
+        <dt class="text-mist-400">GSC Quick-Wins</dt>
+        <dd class="mt-1 font-mono text-base font-semibold tabular-nums text-mist-100">{{ gsc_sum.get('strike_distance_count', gsc_sum.get('opportunities', 0)) }}</dd>
+      </div>
+      <div class="az-inset">
+        <dt class="text-mist-400">Paritetsavvikelser</dt>
+        <dd class="mt-1 font-mono text-base font-semibold tabular-nums text-mist-100">{{ par_sum.get('total_issues', par_sum.get('issue_count', par_sum.get('issues_count', 0))) }}</dd>
+      </div>
+      <div class="az-inset">
+        <dt class="text-mist-400">Väntande pluginuppdateringar</dt>
+        <dd class="mt-1 font-mono text-base font-semibold tabular-nums text-mist-100">{{ plug_sum.get('pending_updates', plug_sum.get('updates_available', 0)) }}</dd>
+      </div>
+      <div class="az-inset">
+        <dt class="text-mist-400">Kritiska pluginuppdateringar</dt>
+        <dd class="mt-1 font-mono text-base font-semibold tabular-nums text-mist-100">{{ plug_sum.get('critical_updates', 0) }}</dd>
+      </div>
+    </dl>
+    {% if dig.get('markdown') %}
+    {% call ui.disclosure('Visa Messenger/Telegram Markdown-sammanfattning') %}
+      <pre class="az-pre-scroll">{{ dig.get('markdown') }}</pre>
+    {% endcall %}
+    {% endif %}
+  </section>
+  {% endif %}
+
   <!-- Inline Recent SEO Changes in Change Vault Strip -->
   {% set seo_ch = recent_seo_changes | default([]) %}
   <section class="az-card space-y-3" data-seo-change-vault-strip="true">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <div>
-        <h2 class="az-section-title mb-0">Senaste SEO-ändringar i Change Vault</h2>
-        <p class="az-muted text-xs">Direktlänkar till SHA-256-verifierade snapshots och 1-klicks återställning.</p>
-      </div>
+    {% call ui.card_header('Senaste SEO-ändringar i Change Vault', 'Direktlänkar till SHA-256-verifierade snapshots och 1-klicks återställning.') %}
       {% if can_link_changes %}
       <a class="az-btn-secondary az-btn-sm" href="/wp/{{ selected_site }}/changes?category=seo_meta">Visa alla i Change Vault</a>
       {% endif %}
-    </div>
+    {% endcall %}
     {% if seo_ch %}
     <div class="az-table-wrap" tabindex="0" role="region" aria-label="Senaste SEO-ändringar i Change Vault">
-      <table class="az-table">
+      <table class="az-table az-table-compact">
         <thead>
           <tr>
             <th scope="col">Change-ID</th>
@@ -737,9 +752,10 @@
         </thead>
         <tbody>
           {% for ch in seo_ch %}
+          {% set ch_st = (ch.get('status') or 'applied') | lower %}
           <tr>
-            <td class="font-mono text-xs">{{ ch.get('change_id') }}</td>
-            <td class="font-mono text-xs text-mist-300">
+            <td class="whitespace-nowrap font-mono text-xs">{{ ch.get('change_id') }}</td>
+            <td class="whitespace-nowrap font-mono text-xs text-mist-300">
               <span>{{ ch.get('category') }}</span>
               {% set ch_batch = ch.get('batch_id') or (ch.get('metadata') or {}).get('batch_id') %}
               {% if ch_batch %}
@@ -747,8 +763,8 @@
               {% endif %}
             </td>
             <td class="text-xs text-mist-200">{{ ch.get('summary') }}</td>
-            <td>{{ ui.status_badge('ok' if ch.get('status') == 'applied' else 'warn', ch.get('status') or 'applied') }}</td>
-            <td>
+            <td class="whitespace-nowrap">{{ ui.status_badge('ok' if ch_st == 'applied' else 'warn', plan_status_labels.get(ch_st, ch_st), title=ch_st) }}</td>
+            <td class="whitespace-nowrap">
               <a class="az-btn-secondary az-btn-sm" href="/wp/{{ selected_site }}/changes/{{ ch.get('change_id') }}">Detaljer / Rollback</a>
             </td>
           </tr>
@@ -763,19 +779,18 @@
 
   <!-- Contextual SEO Web Research panel -->
   <section class="az-card space-y-4">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <div>
-        <h2 class="az-section-title mb-1">SEO-innehållsradar &amp; Sökresearch</h2>
-        <p class="az-muted text-xs">Starta en nordisk SEO-research (<code class="az-code">seo_content_radar</code>) kopplad till SEO Studio.</p>
-      </div>
-      <a class="az-btn-secondary az-btn-sm" href="/research">Öppna Research-hubb</a>
-    </div>
+    {% call ui.card_header('SEO-innehållsradar & Sökresearch', 'Starta en nordisk SEO-research kopplad till SEO Studio.') %}
+      <a class="az-btn-secondary az-btn-sm" href="/research">
+        {{ icon('search', 'xs') }}
+        <span>Öppna Research-hubb</span>
+      </a>
+    {% endcall %}
 
-    <form method="post" action="/research/jobs" class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 lg:items-end">
+    <form method="post" action="/research/jobs" class="grid gap-3 sm:grid-cols-2 lg:grid-cols-12 lg:items-end">
       <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
       <input type="hidden" name="target_ref" value="seo:{{ selected_site }}" />
-      <input type="hidden" name="next_url" value="/seo" />
-      <div class="sm:col-span-2">
+      <input type="hidden" name="next_url" value="/seo?site={{ selected_site }}" />
+      <div class="sm:col-span-2 lg:col-span-5">
         <label class="az-label" for="seo-research-topic">SEO-ämne eller sökordskluster</label>
         <input
           id="seo-research-topic"
@@ -783,26 +798,29 @@
           type="text"
           maxlength="300"
           required
-          class="az-input text-xs"
+          class="az-input"
           placeholder="T.ex. trådlös CarPlay Volvo köpguide och sökintention NO/SE"
         />
       </div>
-      <div>
+      <div class="lg:col-span-3">
         <label class="az-label" for="seo-research-profile">Profil</label>
-        <select id="seo-research-profile" name="profile_id" class="az-select text-xs">
+        <select id="seo-research-profile" name="profile_id" class="az-select">
           <option value="auto">Automatisk (rekommenderad)</option>
-          <option value="seo_content_radar" selected>seo_content_radar</option>
-          <option value="competitor_market">competitor_market</option>
-          <option value="product_spec_deep">product_spec_deep</option>
+          <option value="seo_content_radar" selected>SEO-innehållsradar (seo_content_radar)</option>
+          <option value="competitor_market">Konkurrenter (competitor_market)</option>
+          <option value="product_spec_deep">Produktspec (product_spec_deep)</option>
         </select>
       </div>
-      <div class="flex gap-2">
-        <select name="market" aria-label="Marknad" class="az-select text-xs">
-          <option value="NO" selected>NO</option>
-          <option value="SE">SE</option>
-          <option value="DK">DK</option>
+      <div class="lg:col-span-2">
+        <label class="az-label" for="seo-research-market">Marknad</label>
+        <select id="seo-research-market" name="market" class="az-select">
+          <option value="NO" selected>NO (Norge)</option>
+          <option value="SE">SE (Sverige)</option>
+          <option value="DK">DK (Danmark)</option>
         </select>
-        <button type="submit" class="az-btn-primary az-btn-sm shrink-0" data-busy-label="Startar...">
+      </div>
+      <div class="lg:col-span-2">
+        <button type="submit" class="az-btn-primary w-full" data-busy-label="Startar...">
           {{ icon('search', 'xs') }}
           <span>Starta</span>
         </button>
@@ -814,12 +832,12 @@
       <p class="text-xs font-semibold text-mist-300">Kopplade SEO-researchjobb</p>
       <ul class="space-y-1.5 text-xs">
         {% for rj in seo_research_jobs %}
-        <li class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-ink-700/70 bg-ink-950/60 px-3 py-2">
+        <li class="az-inset flex flex-wrap items-center justify-between gap-2">
           <div class="min-w-0">
-            <a class="font-medium text-steel-200 hover:text-mist-100" href="/research/{{ rj.id }}">{{ rj.topic or rj.id }}</a>
+            <a class="font-medium text-steel-200 hover:text-mist-100 hover:underline" href="/research/{{ rj.id }}">{{ rj.topic or rj.id }}</a>
             <span class="font-mono text-mist-500"> · {{ rj.id }}</span>
           </div>
-          {{ ui.status_badge('ok' if rj.status == 'completed' else ('warn' if rj.status in ('partial', 'cancelled') else ('error' if rj.status == 'failed' else 'info')), rj.status) }}
+          {{ ui.status_badge(rj.status, rj_status_labels.get(rj.status, rj.status), title=rj.status) }}
         </li>
         {% endfor %}
       </ul>

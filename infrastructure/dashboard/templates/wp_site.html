@@ -11,10 +11,11 @@
   ]) }}
 
   {% if site %}
+  {% set env_label = 'Produktion' if site.environment == 'production' else ('Staging' if site.environment == 'staging' else site.environment) %}
   {% call ui.page_header(
     site.display_name,
-    site.environment ~ ' · ' ~ site.canonical_url ~ ' · underhåll ' ~ site.maintenance_window ~ ' · hemlighet ' ~ site.secret_ref ~ ' (' ~ ('finns' if site.credential_present else 'saknas') ~ ')',
-    badge_text=site.environment,
+    env_label ~ ' · ' ~ site.canonical_url ~ ' · underhåll ' ~ site.maintenance_window ~ ' · hemlighet ' ~ site.secret_ref ~ ' (' ~ ('finns' if site.credential_present else 'saknas') ~ ')',
+    badge_text=env_label,
     badge_tone='warn' if site.environment == 'production' else 'info'
   ) %}
     {% if can_run %}
@@ -29,13 +30,14 @@
     {% endif %}
   {% endcall %}
 
-  <nav aria-label="Webbplatsflikar" class="flex flex-wrap gap-2 border-b border-ink-700/80 pb-3">
-    <a class="az-btn-secondary az-btn-sm bg-ink-800 ring-1 ring-steel-500/35 text-steel-200" href="{{ url_for('wp_site_detail', site_id=site.id) }}" aria-current="page">Översikt</a>
-    <a class="az-btn-secondary az-btn-sm" href="{{ url_for('wp_plugins', site_id=site.id) }}">Plugins &amp; MU</a>
-    <a class="az-btn-secondary az-btn-sm" href="{{ url_for('wp_files', site_id=site.id) }}">Tema- och pluginfiler</a>
-    <a class="az-btn-secondary az-btn-sm" href="{{ url_for('wp_ssh', site_id=site.id) }}">SSH-inställningar</a>
-    <a class="az-btn-secondary az-btn-sm" href="{{ url_for('wp_changes', site_id=site.id) }}">Ändringar &amp; Återställning</a>
-  </nav>
+  {{ ui.tab_bar([
+    {'label': 'Översikt', 'href': url_for('wp_site_detail', site_id=site.id), 'active': True},
+    {'label': 'Plugins & MU', 'href': url_for('wp_plugins', site_id=site.id), 'active': False},
+    {'label': 'Tema- och pluginfiler', 'href': url_for('wp_files', site_id=site.id), 'active': False},
+    {'label': 'SSH-inställningar', 'href': url_for('wp_ssh', site_id=site.id), 'active': False},
+    {'label': 'Ändringar & Återställning', 'href': url_for('wp_changes', site_id=site.id), 'active': False},
+    {'label': 'SEO Studio', 'href': '/seo?site=' ~ site.id, 'active': False},
+  ], label='Webbplatsflikar') }}
   {% else %}
     {{ ui.page_header("Webbplats", "Ingen webbplats hittades.") }}
   {% endif %}
@@ -152,8 +154,13 @@
             </td>
             <td class="whitespace-nowrap">
               <div class="flex flex-wrap items-center gap-1.5">
-                {{ ui.status_badge('info', item.status or '—') }}
-                {{ ui.status_badge('warn' if item.risk == 'high' else 'neutral', 'risk: ' ~ (item.risk or 'low')) }}
+                {% set st_low = (item.status or '') | lower %}
+                {% set st_tone = 'ok' if st_low in ['tests_passed', 'staged', 'deployed', 'applied', 'passed'] else ('error' if st_low in ['failed', 'rejected', 'expired', 'blocked'] else ('warn' if st_low in ['pending', 'production_review'] else 'info')) %}
+                {% set st_labels = {'open': 'Öppen', 'draft': 'Utkast', 'tests_passed': 'Kontroller ok', 'staged': 'På staging', 'deployed': 'Deployad', 'applied': 'Tillämpad', 'failed': 'Misslyckad', 'rejected': 'Avvisad', 'expired': 'Utgången', 'production_review': 'Prod-granskning'} %}
+                {{ ui.status_badge(st_tone, st_labels.get(st_low, item.status or '—')) }}
+                {% set risk_low = (item.risk or 'low') | lower %}
+                {% set risk_labels = {'low': 'låg', 'medium': 'medel', 'high': 'hög', 'critical': 'kritisk'} %}
+                {{ ui.status_badge('error' if risk_low == 'critical' else ('warn' if risk_low in ['high', 'medium'] else 'neutral'), 'risk: ' ~ risk_labels.get(risk_low, risk_low)) }}
                 {% if item.is_standalone_page %}
                 <span data-standalone-badge="true">{{ ui.status_badge('info', 'Ny sida') }}</span>
                 {% endif %}
@@ -309,15 +316,15 @@
         <label class="az-label" for="wp-site-research-profile">Profil</label>
         <select id="wp-site-research-profile" name="profile_id" class="az-select text-xs">
           <option value="auto">Automatisk (rekommenderad)</option>
-          <option value="design_inspiration" selected>design_inspiration</option>
-          <option value="technical_docs">technical_docs</option>
-          <option value="conversion_teardown">conversion_teardown</option>
+          <option value="design_inspiration" selected>Designinspiration</option>
+          <option value="technical_docs">Teknisk dokumentation</option>
+          <option value="conversion_teardown">Konverteringsanalys</option>
         </select>
       </div>
       <div class="flex gap-2">
         <select name="depth" aria-label="Djup" class="az-select text-xs">
-          <option value="quick">quick</option>
-          <option value="standard" selected>standard</option>
+          <option value="quick">Snabb</option>
+          <option value="standard" selected>Standard</option>
         </select>
         <button type="submit" class="az-btn-oscar az-btn-sm shrink-0" data-busy-label="Startar...">Starta</button>
       </div>

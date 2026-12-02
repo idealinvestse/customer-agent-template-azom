@@ -12,6 +12,15 @@
 {% set has_active_filter = (cur_status != 'open,escalated') or mailbox_filter or category_filter or suggest_filter %}
 {% set allow_bulk = cur_status in ('open,escalated', 'open', 'escalated') %}
 
+{% set status_tabs = [
+  {'label': 'Kö', 'href': '/cases?status=open,escalated' ~ q_mailbox ~ q_category, 'active': (cur_status == 'open,escalated' and not suggest_filter)},
+  {'label': 'Öppna', 'href': '/cases?status=open' ~ q_mailbox ~ q_category, 'active': (cur_status == 'open' and not suggest_filter)},
+  {'label': 'Eskalerade', 'href': '/cases?status=escalated' ~ q_mailbox ~ q_category, 'active': (cur_status == 'escalated' and not suggest_filter)},
+  {'label': 'Besvarade', 'href': '/cases?status=replied' ~ q_mailbox ~ q_category, 'active': (cur_status == 'replied' and not suggest_filter)},
+  {'label': 'Stängda', 'href': '/cases?status=closed' ~ q_mailbox ~ q_category, 'active': (cur_status == 'closed' and not suggest_filter)},
+  {'label': 'Alla', 'href': '/cases?status=all' ~ q_mailbox ~ q_category, 'active': (cur_status == 'all' and not suggest_filter)},
+] %}
+
 <div class="space-y-5">
   {% if request.args.get('from') == 'messenger' %}
   {{ ui.info_callout('info', 'Öppnad från Messenger', 'Full triage, mail-poll och bulk-stäng finns här. Öppna ett ärende för att granska och godkänna utkast.') }}
@@ -33,28 +42,14 @@
 
   <!-- Unified Queue Filter Bar -->
   <section class="az-card space-y-4">
-    <div class="flex flex-wrap items-center gap-2" role="navigation" aria-label="Statusfilter">
-      {% for st_val, st_lbl in [
-        ('open,escalated', 'Kö'),
-        ('open', 'Öppna'),
-        ('escalated', 'Eskalerade'),
-        ('replied', 'Besvarade'),
-        ('closed', 'Stängda'),
-        ('all', 'Alla'),
-      ] %}
-      <a
-        class="{{ 'az-btn-primary az-btn-sm' if (cur_status == st_val and not suggest_filter) else 'az-btn-secondary az-btn-sm' }}"
-        href="/cases?status={{ st_val }}{{ q_mailbox }}{{ q_category }}"
-      >{{ st_lbl }}</a>
-      {% endfor %}
-
-      <a
-        class="{{ 'az-btn-primary az-btn-sm' if suggest_filter else 'az-btn-secondary az-btn-sm' }}"
-        href="/cases?status=open,escalated{{ q_mailbox }}{{ q_category }}{% if not suggest_filter %}&amp;suggest=1{% endif %}"
-      >
-        {{ icon('star', 'xs') }}
-        <span>Föreslå godkänn</span>
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      {{ ui.tab_bar(status_tabs, label='Statusfilter') }}
+      {% if has_active_filter %}
+      <a class="az-btn-ghost az-btn-sm" href="/cases">
+        {{ icon('x', 'xs') }}
+        <span>Rensa filter</span>
       </a>
+      {% endif %}
     </div>
 
     <form method="get" action="/cases" class="grid gap-3 border-t border-ink-700/70 pt-3 sm:grid-cols-2 lg:grid-cols-5 lg:items-end">
@@ -74,12 +69,12 @@
         <select class="az-select" id="category-filter" name="category" data-auto-submit="1">
           <option value="">Alla kategorier</option>
           {% for cat in categories or [] %}
-          <option value="{{ cat }}" {% if category_filter == cat %}selected{% endif %}>{{ cat }}</option>
+          <option value="{{ cat }}" {% if category_filter == cat %}selected{% endif %}>{{ sv_category(cat) }}</option>
           {% endfor %}
         </select>
       </div>
 
-      <label class="flex items-center gap-2.5 pb-2 text-sm text-mist-200 cursor-pointer">
+      <label class="flex cursor-pointer items-center gap-2.5 text-sm text-mist-200 lg:pb-2">
         <input
           type="checkbox"
           id="suggest"
@@ -92,28 +87,22 @@
         <span>Endast ★ Föreslå godkänn</span>
       </label>
 
-      <div class="flex flex-wrap items-center gap-2 lg:col-span-2 lg:justify-end">
+      <div class="az-btn-group lg:col-span-2 lg:justify-end">
         <button class="az-btn-secondary az-btn-sm" type="submit">
           {{ icon('filter', 'xs') }}
           <span>Filtrera</span>
         </button>
-        {% if has_active_filter %}
-        <a class="az-btn-secondary az-btn-sm" href="/cases">Rensa filter</a>
-        {% endif %}
       </div>
     </form>
   </section>
 
   <!-- Queue List -->
   <section class="az-card">
-    <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
-      <h2 id="cases-queue-heading" class="az-section-title mb-0">
-        Ärendekö ({{ cases | length }}{% if truncated %} av {{ total_matching }}{% endif %})
-      </h2>
+    {% call ui.card_header('Ärendekö (' ~ (cases | length) ~ (' av ' ~ total_matching if truncated else '') ~ ')', heading_id='cases-queue-heading') %}
       {% if suggest_filter %}
       {{ ui.status_badge('info', '★ Föreslå godkänn') }}
       {% endif %}
-    </div>
+    {% endcall %}
 
     {% if truncated %}
     <div class="mb-4">
@@ -130,12 +119,12 @@
       {% if category_filter %}<input type="hidden" name="q_category" value="{{ category_filter }}" />{% endif %}
       {% if suggest_filter %}<input type="hidden" name="q_suggest" value="1" />{% endif %}
 
-      <div class="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-ink-700/80 bg-ink-900/70 px-3 py-2">
+      <div class="az-toolbar mb-3 justify-between">
         <span class="text-xs text-mist-300">
           Valda: <strong class="font-mono tabular-nums text-mist-100" data-bulk-count="cases">0</strong>
         </span>
         <button
-          class="az-btn-secondary az-btn-sm"
+          class="az-btn-danger-outline az-btn-sm"
           type="submit"
           data-bulk-submit="cases"
           data-confirm="Stäng markerade ärenden utan kundsvar? Om eskalerade ärenden är markerade stängs även de."
@@ -190,8 +179,8 @@
                 />
               </td>
               {% endif %}
-              <td class="min-w-[14rem]">
-                <a class="font-medium text-mist-100 hover:text-steel-200 hover:underline" href="/cases/{{ c.id }}?{{ detail_qs }}">
+              <td class="min-w-56 max-w-md">
+                <a class="break-words font-medium text-mist-100 hover:text-steel-200 hover:underline" href="/cases/{{ c.id }}?{{ detail_qs }}">
                   {{ c.subject }}
                 </a>
                 <div class="mt-1 flex flex-wrap items-center gap-1.5">
@@ -201,25 +190,27 @@
                   {% if c.suggest_approve %}
                     {{ ui.status_badge('info', '★ Föreslå godkänn', title='Låg friktion — du bekräftar fortfarande innan utskick') }}
                   {% elif c.category in ['return', 'billing'] %}
-                    {{ ui.status_badge('warn', 'Path B2 (manuell)') }}
+                    {{ ui.status_badge('warn', 'Manuell granskning', title='Retur/fakturering kräver alltid manuell kontroll') }}
                   {% endif %}
                   {% if c.shadow_hint() %}
                     {{ ui.status_badge('neutral', c.shadow_hint(), title='FU9 skuggbeslut — inget mail skickat') }}
                   {% endif %}
                 </div>
-                <p class="mt-1 text-xs text-mist-400 md:hidden">
+                <p class="mt-1 truncate text-xs text-mist-400 md:hidden" title="{{ c.from_addr }}">
                   {{ c.from_addr }} · <span class="font-mono tabular-nums">{{ case_age(c.created_at) }}</span>
                 </p>
               </td>
-              <td class="hidden md:table-cell text-xs text-mist-300">{{ c.from_addr }}</td>
-              <td><code class="az-code">{{ c.category }}</code></td>
-              <td>
+              <td class="hidden max-w-56 truncate text-xs text-mist-300 md:table-cell" title="{{ c.from_addr }}">{{ c.from_addr }}</td>
+              <td class="whitespace-nowrap">
+                {{ ui.status_badge('neutral', sv_category(c.category), title=c.category) }}
+              </td>
+              <td class="whitespace-nowrap">
                 {% if c.status == 'escalated' %}
-                  {{ ui.status_badge('warn', 'Eskalerad') }}
+                  {{ ui.status_badge('warn', 'Eskalerad', show_icon=True) }}
                 {% elif c.status == 'open' %}
                   {{ ui.status_badge('info', 'Öppen') }}
                 {% elif c.status == 'replied' %}
-                  {{ ui.status_badge('ok', 'Besvarad') }}
+                  {{ ui.status_badge('ok', 'Besvarad', show_icon=True) }}
                 {% elif c.status == 'closed' %}
                   {{ ui.status_badge('neutral', 'Stängd') }}
                 {% elif c.status == 'sending' %}
@@ -228,9 +219,9 @@
                   {{ ui.status_badge('neutral', c.status) }}
                 {% endif %}
               </td>
-              <td class="hidden lg:table-cell whitespace-nowrap font-mono text-xs tabular-nums text-mist-400">{{ case_age(c.created_at) }}</td>
-              <td class="hidden xl:table-cell whitespace-nowrap font-mono text-xs tabular-nums text-mist-400">{{ fmt_dt(c.created_at) }}</td>
-              <td class="hidden xl:table-cell text-xs text-mist-400">{{ c.assignee or '—' }}</td>
+              <td class="hidden whitespace-nowrap font-mono text-xs tabular-nums text-mist-400 lg:table-cell">{{ case_age(c.created_at) }}</td>
+              <td class="hidden whitespace-nowrap font-mono text-xs tabular-nums text-mist-400 xl:table-cell">{{ fmt_dt(c.created_at) }}</td>
+              <td class="hidden text-xs text-mist-400 xl:table-cell">{{ c.assignee or '—' }}</td>
               <td class="whitespace-nowrap text-right">
                 <a class="az-btn-secondary az-btn-sm" href="/cases/{{ c.id }}?{{ detail_qs }}">Öppna</a>
               </td>
@@ -243,20 +234,23 @@
     </form>
     {% endif %}
     {% else %}
-    <div class="space-y-4">
-      {{ ui.empty_state('Inga ärenden i kön för detta filter', 'Hämta nya mail eller rensa filtren för att se andra ärenden.', icon_name='inbox') }}
-      <div class="flex flex-wrap justify-center gap-2">
-        <form method="post" action="/cases/poll">
-          <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
-          <input type="hidden" name="q_status" value="{{ cur_status }}" />
-          <button class="az-btn-primary az-btn-sm" type="submit" data-busy-label="Hämtar mail...">Hämta nya mail</button>
-        </form>
-        {% if has_active_filter %}
-        <a class="az-btn-secondary az-btn-sm" href="/cases">Rensa filter</a>
-        {% endif %}
-        <a class="az-btn-secondary az-btn-sm" href="/onboarding">Kolla onboarding / mail</a>
-      </div>
-    </div>
+    {% call ui.empty_state('Inga ärenden i kön för detta filter', 'Hämta nya mail eller rensa filtren för att se andra ärenden.', icon_name='inbox') %}
+      <form method="post" action="/cases/poll">
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
+        <input type="hidden" name="q_status" value="{{ cur_status }}" />
+        {% if mailbox_filter %}<input type="hidden" name="q_mailbox" value="{{ mailbox_filter }}" />{% endif %}
+        {% if category_filter %}<input type="hidden" name="q_category" value="{{ category_filter }}" />{% endif %}
+        {% if suggest_filter %}<input type="hidden" name="q_suggest" value="1" />{% endif %}
+        <button class="az-btn-primary az-btn-sm" type="submit" data-busy-label="Hämtar mail...">
+          {{ icon('refresh', 'xs') }}
+          <span>Hämta nya mail</span>
+        </button>
+      </form>
+      {% if has_active_filter %}
+      <a class="az-btn-secondary az-btn-sm" href="/cases">Rensa filter</a>
+      {% endif %}
+      <a class="az-btn-ghost az-btn-sm" href="/onboarding">Kolla onboarding / mail</a>
+    {% endcall %}
     {% endif %}
   </section>
 </div>

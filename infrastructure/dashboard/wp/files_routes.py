@@ -77,27 +77,35 @@ def _render_files(
     content = draft
     file_error = None
     ssh = False
-    if selected_kind and not selected_slug:
-        listed = svc.list_components(site_id, selected_kind, actor=actor)
-        blocked = file_block(site_id, listed)
-        if blocked is not None:
-            return blocked
-        if listed.ok:
-            slugs = list((listed.data or {}).get("slugs") or [])
-            ssh = bool((listed.data or {}).get("ssh"))
-        else:
-            file_error = listed.message
-    elif selected_kind and selected_slug and not selected_path:
-        listed = svc.list_files(site_id, selected_kind, selected_slug, actor=actor)
-        blocked = file_block(site_id, listed)
-        if blocked is not None:
-            return blocked
-        if listed.ok:
-            files = list((listed.data or {}).get("files") or [])
-            ssh = bool((listed.data or {}).get("ssh"))
-        else:
-            file_error = listed.message
-    elif selected_kind and selected_slug and selected_path and draft is None:
+    if selected_kind:
+        listed_comp = svc.list_components(site_id, selected_kind, actor=actor)
+        if not selected_slug:
+            blocked = file_block(site_id, listed_comp)
+            if blocked is not None:
+                return blocked
+            if listed_comp.ok:
+                slugs = list((listed_comp.data or {}).get("slugs") or [])
+                ssh = bool((listed_comp.data or {}).get("ssh"))
+            else:
+                file_error = listed_comp.message
+        elif listed_comp.ok:
+            slugs = list((listed_comp.data or {}).get("slugs") or [])
+            ssh = ssh or bool((listed_comp.data or {}).get("ssh"))
+    if selected_kind and selected_slug:
+        listed_files = svc.list_files(site_id, selected_kind, selected_slug, actor=actor)
+        if not selected_path:
+            blocked = file_block(site_id, listed_files)
+            if blocked is not None:
+                return blocked
+            if listed_files.ok:
+                files = list((listed_files.data or {}).get("files") or [])
+                ssh = bool((listed_files.data or {}).get("ssh"))
+            else:
+                file_error = listed_files.message
+        elif listed_files.ok:
+            files = list((listed_files.data or {}).get("files") or [])
+            ssh = ssh or bool((listed_files.data or {}).get("ssh"))
+    if selected_kind and selected_slug and selected_path and draft is None:
         loaded = svc.read_file(
             site_id,
             selected_kind,
@@ -129,6 +137,7 @@ def _render_files(
             file_error=file_error,
             ssh=ssh,
             can_edit=can_edit(site),
+            can_admin=bool(file_admin() and g.actor.get("is_oscar")),
             error=None if shown.ok else shown.message,
         ),
     )

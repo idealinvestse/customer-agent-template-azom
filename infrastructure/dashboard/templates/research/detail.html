@@ -22,6 +22,24 @@
 {% set allow_mutate = can_mutate if can_mutate is defined else true %}
 {% set pmeta = profile_meta if (profile_meta is defined and profile_meta is mapping) else {} %}
 {% set pmeta_label = pmeta.get('title') or rj_profile %}
+{% set status_labels = {
+  'queued': 'Köad',
+  'planning': 'Planerar',
+  'searching': 'Söker',
+  'fetching': 'Hämtar',
+  'evaluating': 'Granskar',
+  'synthesizing': 'Sammanställer',
+  'running': 'Pågår',
+  'completed': 'Klar',
+  'partial': 'Delvis',
+  'cancelled': 'Avbruten',
+  'failed': 'Misslyckad'
+} %}
+{% set vis_labels = {'private': 'Privat', 'team': 'Team'} %}
+{% set claim_labels = {'fact': 'Fakta', 'opinion': 'Bedömning', 'spec': 'Specifikation', 'pricing': 'Pris', 'policy': 'Regelverk'} %}
+{% set ev_labels = {'verified': 'Verifierad', 'partial': 'Delvis verifierad', 'insufficient': 'Otillräcklig', 'mock': 'Mock'} %}
+{% set phase_order = {'queued': 1, 'planning': 2, 'searching': 3, 'fetching': 4, 'evaluating': 5, 'synthesizing': 6, 'completed': 7} %}
+{% set cur_phase = phase_order.get(rj_status, 3 if rj_active else 7) %}
 
 <script type="application/json" id="research-events-init">
   {{ rj_events | tojson }}
@@ -45,50 +63,56 @@
     {'label': rj_id}
   ]) }}
 
-  {% call ui.page_header(
-    rj_topic,
-    rj_id ~ " · " ~ pmeta_label ~ ( (" (" ~ pmeta.get('combination_mode') ~ " / " ~ pmeta.get('fetch_strategy') ~ ")") if pmeta.get('combination_mode') else "" ) ~ " · " ~ rj_depth ~ " · " ~ rj_country ~ "/" ~ rj_locale,
-    badge_text=rj_status,
-    badge_tone='ok' if rj_status == 'completed' else ('warn' if rj_status in ['partial', 'cancelled'] else ('error' if rj_status == 'failed' else 'info'))
-  ) %}
-    <a class="az-btn-secondary az-btn-sm" href="/research?profile={{ rj_profile }}">
-      {{ icon('search', 'xs') }}
-      <span>Ny liknande i Hub</span>
-    </a>
-    <a class="az-btn-secondary az-btn-sm" href="/research/{{ rj_id }}/export?format=md">
-      <span>Exportera MD</span>
-    </a>
-    <a class="az-btn-secondary az-btn-sm" href="/research/{{ rj_id }}/export?format=json">
-      <span>Exportera JSON</span>
-    </a>
-    {% if allow_mutate and rj_active %}
-    <form
-      method="post"
-      action="/research/{{ rj_id }}/cancel"
-      x-show="isActive"
-      data-confirm="Avbryta pågående research-jobb?"
-      data-confirm-title="Avbryt research"
-      data-confirm-ok="Avbryt jobb"
-      data-confirm-danger="1"
-    >
-      <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
-      <button type="submit" class="az-btn-danger az-btn-sm" data-busy-label="Avbryter...">
-        {{ icon('x', 'xs') }}
-        <span>Avbryt jobb</span>
-      </button>
-    </form>
-    {% endif %}
-    <a class="az-btn-secondary az-btn-sm" href="/research">
-      {{ icon('arrow-left', 'xs') }}
-      <span>Tillbaka</span>
-    </a>
-  {% endcall %}
+  <!-- Page Header with live-synced Alpine status badge -->
+  <div class="flex flex-wrap items-end justify-between gap-3">
+    <div class="min-w-0">
+      <div class="flex flex-wrap items-center gap-2.5">
+        <h1 class="az-page-title">{{ rj_topic }}</h1>
+        <span x-show="notMounted">
+          {{ ui.status_badge(rj_status, status_labels.get(rj_status, rj_status), title=rj_status) }}
+        </span>
+        <span x-show="mounted" x-cloak :class="statusBadgeClass" x-text="status"></span>
+      </div>
+      <p class="az-muted mt-1">{{ rj_id }} · {{ pmeta_label }}{% if pmeta.get('combination_mode') %} ({{ pmeta.get('combination_mode') }} / {{ pmeta.get('fetch_strategy') }}){% endif %} · {{ rj_depth }} · {{ rj_country }}/{{ rj_locale }}</p>
+    </div>
+    <div class="az-btn-group">
+      <a class="az-btn-secondary az-btn-sm" href="/research?profile={{ rj_profile }}">
+        {{ icon('search', 'xs') }}
+        <span>Ny liknande i Hub</span>
+      </a>
+      <a class="az-btn-secondary az-btn-sm" href="/research/{{ rj_id }}/export?format=md">
+        {{ icon('download', 'xs') }}
+        <span>Exportera MD</span>
+      </a>
+      <a class="az-btn-secondary az-btn-sm" href="/research/{{ rj_id }}/export?format=json">
+        {{ icon('download', 'xs') }}
+        <span>Exportera JSON</span>
+      </a>
+      {% if allow_mutate and rj_active %}
+      <form
+        method="post"
+        action="/research/{{ rj_id }}/cancel"
+        x-show="isActive"
+        data-confirm="Avbryta pågående research-jobb?"
+        data-confirm-title="Avbryt research"
+        data-confirm-ok="Avbryt jobb"
+        data-confirm-danger="1"
+      >
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
+        <button type="submit" class="az-btn-danger-outline az-btn-sm" data-busy-label="Avbryter...">
+          {{ icon('x', 'xs') }}
+          <span>Avbryt jobb</span>
+        </button>
+      </form>
+      {% endif %}
+    </div>
+  </div>
 
   <!-- Live polling notice when job transitions to terminal state -->
   <div x-show="reloadReady" x-cloak class="az-callout az-callout-ok" role="status">
     <span class="mt-0.5 shrink-0">{{ icon('check-circle', 'sm') }}</span>
-    <div class="flex flex-wrap items-center justify-between gap-3 min-w-0 flex-1">
-      <span>Research-jobbet har slutförts (<span class="font-mono" x-text="status"></span>). Ladda om sidan för att läsa full brief och källor.</span>
+    <div class="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-3">
+      <span class="az-callout-body">Research-jobbet har slutförts (<span class="font-mono" x-text="status"></span>). Ladda om sidan för att läsa full brief och källor.</span>
       <a class="az-btn-primary az-btn-sm shrink-0" href="/research/{{ rj_id }}">Ladda om vy</a>
     </div>
   </div>
@@ -102,51 +126,70 @@
   <div x-show="mounted" x-cloak>
     <div x-show="hasError" class="az-callout az-callout-danger" role="alert">
       <span class="mt-0.5 shrink-0">{{ icon('alert-circle', 'sm') }}</span>
-      <span x-text="errorMessage"></span>
+      <span class="az-callout-body" x-text="errorMessage"></span>
     </div>
   </div>
 
-  <!-- Job metadata -->
+  <!-- Job metadata & phase stepper -->
   <section class="az-card space-y-4">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <h2 class="az-section-title mb-0">Jobbstatus &amp; Resursförbrukning</h2>
       <div class="flex flex-wrap items-center gap-2">
         <span x-show="notMounted">
-          {{ ui.status_badge('info', rj_status) }}
+          {{ ui.status_badge(rj_status, status_labels.get(rj_status, rj_status), title=rj_status) }}
         </span>
         <span x-show="mounted" x-cloak :class="statusBadgeClass" x-text="status"></span>
-        {% if job.evidence_status or rj_brief.get('evidence_status') %}
-        <span x-show="notMounted">{{ ui.status_badge('neutral', job.evidence_status or rj_brief.get('evidence_status')) }}</span>
+        {% set init_ev = job.evidence_status or rj_brief.get('evidence_status') %}
+        {% if init_ev %}
+        <span x-show="notMounted">{{ ui.status_badge('neutral', ev_labels.get(init_ev, init_ev), title=init_ev) }}</span>
         {% endif %}
-        <span x-show="hasEvidence" x-cloak class="az-badge az-badge-neutral" x-text="evidenceStatus"></span>
+        <span x-show="showEvidence" x-cloak class="az-badge az-badge-neutral" x-text="evidenceStatus"></span>
       </div>
     </div>
 
-    <dl class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
-      <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3">
+    {% if rj_active %}
+    <ol class="az-stepper" aria-label="Research-faser">
+      {% for pnum, plbl in [
+        (1, 'Köad'),
+        (2, 'Planerar'),
+        (3, 'Söker'),
+        (4, 'Hämtar'),
+        (5, 'Granskar'),
+        (6, 'Sammanställer')
+      ] %}
+      <li class="az-step {{ 'az-step-done' if cur_phase > pnum else ('az-step-active' if cur_phase == pnum else '') }}">
+        {% if cur_phase > pnum %}{{ icon('check', 'xs') }}{% endif %}
+        <span>{{ plbl }}</span>
+      </li>
+      {% endfor %}
+    </ol>
+    {% endif %}
+
+    <dl class="grid gap-3 text-xs sm:grid-cols-2 lg:grid-cols-4">
+      <div class="az-inset">
         <dt class="text-mist-400">Aktör &amp; Synlighet</dt>
-        <dd class="mt-1 font-mono text-mist-100">{{ job.actor }} · {{ job.visibility | default('private') }}</dd>
+        <dd class="mt-1 font-mono text-mist-100">{{ job.actor }} · {{ vis_labels.get(job.visibility | default('private'), job.visibility | default('private')) }}</dd>
       </div>
-      <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3">
+      <div class="az-inset">
         <dt class="text-mist-400">Rundor / Sök / Hämtningar</dt>
-        <dd class="mt-1 font-mono text-mist-100 tabular-nums">
+        <dd class="mt-1 font-mono tabular-nums text-mist-100">
           <span x-text="roundsCompleted">{{ rj_rounds }}</span> rundor ·
           <span x-text="queriesUsed">{{ job.queries_used | default(0) }}</span> sök ·
           <span x-text="fetchesUsed">{{ job.fetches_used | default(0) }}</span> sidor
         </dd>
       </div>
-      <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3">
+      <div class="az-inset">
         <dt class="text-mist-400">Skapad / Slutförd</dt>
-        <dd class="mt-1 font-mono text-mist-200 tabular-nums">
+        <dd class="mt-1 font-mono tabular-nums text-mist-200">
           {{ fmt_dt(job.created_at) or job.created_at or '—' }}
           {% if job.completed_at %}
           <div class="text-mist-400">Klar: {{ fmt_dt(job.completed_at) or job.completed_at }}</div>
           {% endif %}
         </dd>
       </div>
-      <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3">
+      <div class="az-inset">
         <dt class="text-mist-400">Målreferens &amp; Kostnad</dt>
-        <dd class="mt-1 font-mono text-mist-200 tabular-nums">
+        <dd class="mt-1 font-mono tabular-nums text-mist-200">
           {{ job.target_ref or '—' }} · {{ fmt_usd(job.estimated_search_usd | default(0.0)) }}
         </dd>
       </div>
@@ -156,20 +199,22 @@
   <!-- 2-column: Brief/Findings + Timeline/Steer -->
   <div class="grid items-start gap-5 lg:grid-cols-12">
     <!-- Left: Brief & Sources -->
-    <div class="space-y-5 lg:col-span-7">
+    <div class="min-w-0 space-y-5 lg:col-span-7">
       <section class="az-card space-y-4" data-research-brief="true">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <h2 class="az-section-title mb-0">Syntetiserad Brief</h2>
+        {% call ui.card_header('Syntetiserad Brief') %}
+          {% if rj_brief.get('summary') %}
+          {{ ui.copy_btn(target='#research-brief-summary', label='Kopiera sammanfattning') }}
+          {% endif %}
           {% if rj_brief.get('provenance') %}
           {{ ui.status_badge('neutral', rj_brief.get('provenance')) }}
           {% endif %}
-        </div>
+        {% endcall %}
 
         {% if rj_brief %}
           {% if rj_brief.get('summary') %}
-          <div class="rounded-lg border border-ink-700/80 bg-ink-950/60 p-4">
+          <div class="az-subcard">
             <h3 class="az-section-heading mb-1.5">Sammanfattning</h3>
-            <p class="whitespace-pre-wrap text-sm leading-relaxed text-mist-100">{{ rj_brief.get('summary') }}</p>
+            <p id="research-brief-summary" class="whitespace-pre-wrap text-sm leading-relaxed text-mist-100">{{ rj_brief.get('summary') }}</p>
           </div>
           {% endif %}
 
@@ -178,14 +223,15 @@
             <h3 class="az-section-heading mb-1">Resultat &amp; Påståenden</h3>
             <ul class="space-y-2 text-sm">
               {% for item in rj_brief.get('findings') %}
-              <li class="rounded-lg border border-ink-700/70 bg-ink-950/50 p-3 space-y-1">
+              {% set ik = (item.get('claim_kind') or 'fact') | lower %}
+              <li class="az-inset space-y-1">
                 <div class="flex flex-wrap items-center gap-2">
-                  {{ ui.status_badge('info', item.get('claim_kind') or 'fact') }}
+                  {{ ui.status_badge('info', claim_labels.get(ik, ik), title=ik) }}
                   {% if item.get('citations') %}
                   <span class="font-mono text-xs text-mist-400">[{{ item.get('citations') | join(', ') }}]</span>
                   {% endif %}
                 </div>
-                <p class="text-mist-100 leading-relaxed">{{ item.get('claim') }}</p>
+                <p class="leading-relaxed text-mist-100">{{ item.get('claim') }}</p>
               </li>
               {% endfor %}
             </ul>
@@ -230,7 +276,7 @@
         {% endif %}
       </section>
 
-      <!-- Verified Sources Table -->
+      <!-- Verified Sources Table (compact, zero horizontal overflow inside lg:col-span-7) -->
       <section class="az-card space-y-4" data-research-sources="true">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <h2 id="research-sources-heading" class="az-section-title mb-0">Källor ({{ rj_sources | length }})</h2>
@@ -238,27 +284,28 @@
 
         {% if rj_sources %}
         <div class="az-table-wrap" tabindex="0" role="region" aria-labelledby="research-sources-heading">
-          <table class="az-table">
+          <table class="az-table az-table-compact">
             <thead>
               <tr>
                 <th scope="col">ID</th>
                 <th scope="col">Källa &amp; Utdrag</th>
-                <th scope="col">Typ / Proveniens</th>
-                <th scope="col">Poäng</th>
+                <th scope="col">Typ</th>
+                <th scope="col" class="az-num">Poäng</th>
               </tr>
             </thead>
             <tbody>
               {% for src in rj_sources %}
+              {% set sck = (src.get('claim_kind') or '') | lower %}
               <tr>
-                <td class="font-mono text-xs text-mist-300 whitespace-nowrap">{{ src.get('source_id') or ('S' ~ loop.index) }}</td>
-                <td class="text-xs space-y-1 max-w-md">
-                  <div>
+                <td class="whitespace-nowrap font-mono text-xs text-mist-300">{{ src.get('source_id') or ('S' ~ loop.index) }}</td>
+                <td class="min-w-0 space-y-1 text-xs">
+                  <div class="break-words">
                     {% if src.get('safe_url') %}
                     <a
                       href="{{ src.get('safe_url') }}"
                       target="_blank"
                       rel="noopener noreferrer"
-                      class="font-semibold text-steel-300 hover:text-steel-200 hover:underline inline-flex items-center gap-1"
+                      class="inline-flex items-center gap-1 font-semibold text-steel-300 hover:text-steel-200 hover:underline"
                     >
                       <span>{{ src.get('title') or src.get('domain') or src.get('safe_url') }}</span>
                       {{ icon('external-link', 'xs') }}
@@ -269,18 +316,20 @@
                     {% endif %}
                   </div>
                   {% if src.get('domain') %}
-                  <div><code class="az-code font-mono">{{ src.get('domain') }}</code></div>
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <code class="az-code">{{ src.get('domain') }}</code>
+                    {% if src.get('provenance') %}<span class="font-mono text-mist-500">{{ src.get('provenance') }}</span>{% endif %}
+                  </div>
                   {% endif %}
                   {% if src.get('snippet') %}
-                  <p class="text-mist-300 leading-relaxed">{{ src.get('snippet') }}</p>
+                  <p class="leading-relaxed text-mist-300 break-words">{{ src.get('snippet') }}</p>
                   {% endif %}
                 </td>
-                <td class="text-xs whitespace-nowrap space-y-1">
-                  {% if src.get('claim_kind') %}<div>{{ ui.status_badge('info', src.get('claim_kind')) }}</div>{% endif %}
-                  {% if src.get('source_type') %}<div class="text-mist-300">{{ src.get('source_type') }}</div>{% endif %}
-                  {% if src.get('provenance') %}<div class="font-mono text-mist-400">{{ src.get('provenance') }}</div>{% endif %}
+                <td class="space-y-1 text-xs">
+                  {% if sck %}<div>{{ ui.status_badge('info', claim_labels.get(sck, sck), title=sck) }}</div>{% endif %}
+                  {% if src.get('source_type') %}<div class="text-mist-400">{{ src.get('source_type') }}</div>{% endif %}
                 </td>
-                <td class="font-mono text-xs tabular-nums whitespace-nowrap">{{ '%.2f'|format((src.get('score') or 0)|float) }}</td>
+                <td class="az-num text-xs">{{ '%.2f'|format((src.get('score') or 0)|float) }}</td>
               </tr>
               {% endfor %}
             </tbody>
@@ -293,7 +342,7 @@
     </div>
 
     <!-- Right: Phase Timeline & Steer -->
-    <div class="space-y-5 lg:col-span-5">
+    <div class="min-w-0 space-y-5 lg:col-span-5">
       <section class="az-card space-y-4" data-research-timeline="true">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <h2 class="az-section-title mb-0">Händelseförlopp</h2>
@@ -302,10 +351,10 @@
 
         <ul class="space-y-2 text-xs" x-show="notMounted">
           {% for ev in rj_events %}
-          <li class="rounded-lg border border-ink-700/70 bg-ink-950/60 px-3 py-2 space-y-0.5">
+          <li class="az-inset space-y-0.5 py-2">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <span class="font-mono font-semibold text-steel-300">{{ ev.get('phase') }}</span>
-              <span class="font-mono text-mist-400 tabular-nums">{{ fmt_dt(ev.get('created_at')) or ev.get('created_at') or '' }}</span>
+              <span class="font-mono tabular-nums text-mist-400">{{ fmt_dt(ev.get('created_at')) or ev.get('created_at') or '' }}</span>
             </div>
             <p class="text-mist-200">{{ ev.get('message') }}</p>
           </li>
@@ -316,10 +365,10 @@
 
         <ul class="space-y-2 text-xs" x-show="mounted" x-cloak>
           <template x-for="ev in events" :key="ev.seq">
-            <li class="rounded-lg border border-ink-700/70 bg-ink-950/60 px-3 py-2 space-y-0.5">
+            <li class="az-inset space-y-0.5 py-2">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <span class="font-mono font-semibold text-steel-300" x-text="ev.phase"></span>
-                <span class="font-mono text-mist-400 tabular-nums" x-text="ev.created_at_fmt"></span>
+                <span class="font-mono tabular-nums text-mist-400" x-text="ev.created_at_fmt"></span>
               </div>
               <p class="text-mist-200" x-text="ev.message"></p>
             </li>
@@ -332,7 +381,7 @@
       <section class="az-card space-y-4" data-research-steer="true">
         <h2 class="az-section-title mb-0">Styrning (Steer)</h2>
         {% if allow_mutate and rj_active %}
-        <form method="post" action="/research/{{ rj_id }}/steer" class="space-y-3">
+        <form method="post" action="/research/{{ rj_id }}/steer" class="space-y-3" x-show="isActive">
           <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
           <div>
             <label class="az-label" for="research-steer-note">Styrningsnotering till nästa runda</label>
@@ -358,7 +407,7 @@
           <h3 class="az-section-heading mb-1">Tidigare styrningar</h3>
           <ul class="space-y-1.5 text-xs">
             {% for st_item in rj_steers %}
-            <li class="rounded-lg border border-ink-700/70 bg-ink-950/60 px-3 py-2">
+            <li class="az-inset py-2">
               <div class="flex items-center justify-between gap-2 text-mist-400">
                 <span class="font-mono">{{ st_item.get('actor') or '—' }}</span>
                 <span class="tabular-nums">{{ fmt_dt(st_item.get('created_at')) or st_item.get('created_at') or '' }}</span>

@@ -261,6 +261,7 @@ def _redirect_next_or_list(
     *,
     filt: dict[str, str | bool],
     msg: str,
+    empty_msg: str | None = None,
 ) -> Response:
     from ecom_ops.cases.service import CaseService
 
@@ -273,12 +274,15 @@ def _redirect_next_or_list(
         suggest_only=bool(filt.get("suggest_only")),
     )
     if nxt:
+        _flash(msg, "info")
         q = _case_queue_query(filt)
         return redirect(
-            url_for("case_detail", case_id=nxt.id) + f"?{q}&{_flash_q(msg)}"
+            url_for("case_detail", case_id=nxt.id) + f"?{q}&{_flash_q(info=msg)}"
         )
+    done_msg = empty_msg or "Inga fler ärenden i kön"
+    _flash(done_msg, "info")
     return redirect(
-        url_for("cases_list") + f"?{_case_queue_query(filt)}&{_flash_q(msg)}"
+        url_for("cases_list") + f"?{_case_queue_query(filt)}&{_flash_q(info=done_msg)}"
     )
 
 

@@ -68,13 +68,17 @@
         </div>
       </dl>
 
+      {% set probe_labels = {'ok': 'OK', 'warn': 'Varning', 'error': 'Fel', 'missing': 'Saknas', 'skipped': 'Överhoppad'} %}
       {% if ga4_probe %}
-      <div class="rounded-lg border border-ink-700/80 bg-ink-950/70 p-3 text-xs space-y-1">
+      <div class="az-inset text-xs space-y-1">
         <div class="flex flex-wrap items-center gap-2">
           <span class="font-semibold text-mist-300">Senaste GA4-probe:</span>
-          {{ ui.status_badge(ga4_probe.status, ga4_probe.status) }}
+          {{ ui.status_badge(ga4_probe.status, probe_labels.get((ga4_probe.status or '') | lower, ga4_probe.status)) }}
           <span class="text-mist-200">{{ ga4_probe.message }}</span>
         </div>
+        {% if ga4_probe.checked_at %}
+        <div class="text-mist-400 tabular-nums">Kontrollerad: {{ fmt_dt(ga4_probe.checked_at) or ga4_probe.checked_at }}</div>
+        {% endif %}
       </div>
       {% endif %}
 
@@ -216,7 +220,7 @@
         </div>
 
         <div class="pt-1">
-          <button type="submit" class="az-btn-primary az-btn-sm" data-busy-label="Sparar...">Spara GA4/Ads-inställningar</button>
+          <button type="submit" class="az-btn-oscar az-btn-sm" data-busy-label="Sparar...">Spara GA4/Ads-inställningar</button>
         </div>
       </form>
     </section>
@@ -276,12 +280,15 @@
       </dl>
 
       {% if gsc_probe %}
-      <div class="rounded-lg border border-ink-700/80 bg-ink-950/70 p-3 text-xs space-y-1">
+      <div class="az-inset text-xs space-y-1">
         <div class="flex flex-wrap items-center gap-2">
           <span class="font-semibold text-mist-300">Senaste GSC-probe:</span>
-          {{ ui.status_badge(gsc_probe.status, gsc_probe.status) }}
+          {{ ui.status_badge(gsc_probe.status, probe_labels.get((gsc_probe.status or '') | lower, gsc_probe.status)) }}
           <span class="text-mist-200">{{ gsc_probe.message }}</span>
         </div>
+        {% if gsc_probe.checked_at %}
+        <div class="text-mist-400 tabular-nums">Kontrollerad: {{ fmt_dt(gsc_probe.checked_at) or gsc_probe.checked_at }}</div>
+        {% endif %}
       </div>
       {% endif %}
 
@@ -385,9 +392,12 @@
           />
         </div>
 
-        <div class="grid gap-3 sm:grid-cols-3">
+        <div class="space-y-3">
           <div>
-            <label class="az-label" for="gsc-prop-no">AZOM_GSC_PROPERTY_URL_NO</label>
+            <label class="az-label flex flex-wrap items-center justify-between gap-2" for="gsc-prop-no">
+              <span>Norge (azom.no)</span>
+              <code class="az-code font-mono">AZOM_GSC_PROPERTY_URL_NO</code>
+            </label>
             <input
               id="gsc-prop-no"
               name="AZOM_GSC_PROPERTY_URL_NO"
@@ -399,7 +409,10 @@
             />
           </div>
           <div>
-            <label class="az-label" for="gsc-prop-se">AZOM_GSC_PROPERTY_URL_SE</label>
+            <label class="az-label flex flex-wrap items-center justify-between gap-2" for="gsc-prop-se">
+              <span>Sverige (azom.se)</span>
+              <code class="az-code font-mono">AZOM_GSC_PROPERTY_URL_SE</code>
+            </label>
             <input
               id="gsc-prop-se"
               name="AZOM_GSC_PROPERTY_URL_SE"
@@ -411,7 +424,10 @@
             />
           </div>
           <div>
-            <label class="az-label" for="gsc-prop-dk">AZOM_GSC_PROPERTY_URL_DK</label>
+            <label class="az-label flex flex-wrap items-center justify-between gap-2" for="gsc-prop-dk">
+              <span>Danmark (azom.dk)</span>
+              <code class="az-code font-mono">AZOM_GSC_PROPERTY_URL_DK</code>
+            </label>
             <input
               id="gsc-prop-dk"
               name="AZOM_GSC_PROPERTY_URL_DK"
@@ -425,7 +441,7 @@
         </div>
 
         <div class="pt-1">
-          <button type="submit" class="az-btn-primary az-btn-sm" data-busy-label="Sparar...">Spara GSC-inställningar</button>
+          <button type="submit" class="az-btn-oscar az-btn-sm" data-busy-label="Sparar...">Spara GSC-inställningar</button>
         </div>
       </form>
     </section>
@@ -433,12 +449,10 @@
 
   <!-- Collapsible Google Cloud Console Setup Guide -->
   <section class="az-card">
-    <details class="space-y-3" data-google-setup-guide="true">
-      <summary class="cursor-pointer font-display text-sm font-semibold text-mist-100">
-        Steg-för-steg-guide: Google Cloud Console (GA4, Ads &amp; Search Console)
-      </summary>
-      <div class="space-y-3 border-t border-ink-700/80 pt-3 text-xs text-mist-300 leading-relaxed">
-        <ol class="list-disc space-y-2 pl-5">
+    <details class="az-disclosure" data-google-setup-guide="true">
+      <summary>Steg-för-steg-guide: Google Cloud Console (GA4, Ads &amp; Search Console)</summary>
+      <div class="az-disclosure-body space-y-3 text-xs text-mist-300 leading-relaxed">
+        <ol class="list-decimal space-y-2 pl-5">
           <li>
             Öppna <strong class="text-mist-100">Google Cloud Console → APIs &amp; Services → Library</strong> och aktivera:
             <code class="az-code font-mono">Google Analytics Data API</code>,

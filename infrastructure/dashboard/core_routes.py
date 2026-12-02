@@ -245,7 +245,7 @@ def register_core_routes(app: Flask) -> None:
                 telemetry=_telemetry_rows(
                     telemetry, action_filter="", route_filter="", errors_only=False
                 ),
-                escalations=[_normalize_escalation(e) for e in escalations],
+                escalations=[_sanitize_escalation_json(e) for e in escalations if isinstance(e, dict)],
                 cost_usd=round(cost, 4),
                 openrouter_cap=runtime.get("openrouter_cap", 100),
                 budget_cap_llm=runtime.get("budget_cap_llm", 80),
@@ -317,11 +317,36 @@ def register_core_routes(app: Flask) -> None:
                     warn_msg = "Sparat, men mock-läge är låst i live-drift (AZOM_USE_MOCK=0)"
                     _flash(warn_msg, "warn")
                     return redirect(url_for("settings") + f"?{_flash_q(warn=warn_msg)}")
-                _flash("Sparat", "ok")
-                return redirect(url_for("settings") + f"?{_flash_q('Sparat')}")
+                _flash("Inställningar sparade", "ok")
+                return redirect(url_for("settings") + f"?{_flash_q('Inställningar sparade')}")
             except (ValueError, TypeError) as exc:
-                _flash(str(exc), "error")
-                return redirect(url_for("settings") + f"?{_flash_q(err=str(exc))}")
+                merged = load_settings_view()
+                for field in ("customer", "domains", "openrouter_cap", "mail_provider"):
+                    if field in form:
+                        merged[field] = form[field]
+                for flag in (
+                    "email_enabled",
+                    "email_smtp",
+                    "email_imap",
+                    "email_pop3",
+                    "mailcow",
+                    "order_api",
+                    "selenium",
+                    "woocommerce_api",
+                    "wordpress_api",
+                    "smart_handling",
+                    "full_agent_tools",
+                ):
+                    merged[flag] = form.get(flag) == "1"
+                if g.actor.get("is_oscar") and not merged.get("live_locked"):
+                    merged["mock_mode"] = form.get("mock_mode") == "1"
+                return render_template(
+                    "settings.html",
+                    **_dashboard_context(
+                        settings=merged,
+                        flash=f"error:{exc}",
+                    ),
+                )
         return render_template(
             "settings.html",
             **_dashboard_context(settings=load_settings_view()),
@@ -330,17 +355,49 @@ def register_core_routes(app: Flask) -> None:
     @app.route("/secrets", methods=["GET", "POST"])
     @_auth_required
     def secrets_page():
+        def _secrets_ctx(
+            *,
+            only_missing: bool = False,
+            submitted_note: str = "",
+            flash_msg: str | None = None,
+        ) -> dict:
+            all_secs = secrets_status()
+            total_count = len(all_secs)
+            present_count = sum(1 for s in all_secs if s.get("present"))
+            missing_count = total_count - present_count
+            pct_configured = int(round((present_count / total_count) * 100)) if total_count else 0
+            shown = [s for s in all_secs if not s.get("present")] if only_missing else all_secs
+            extra: dict = {
+                "secrets": shown,
+                "only_missing": only_missing,
+                "total_count": total_count,
+                "present_count": present_count,
+                "missing_count": missing_count,
+                "pct_configured": pct_configured,
+                "submitted_note": submitted_note,
+            }
+            if flash_msg:
+                extra["flash"] = flash_msg
+            return _dashboard_context(**extra)
+
         if request.method == "POST":
             if g.actor.get("is_oscar"):
                 return redirect(url_for("oscar_secrets"))
+            only_missing = request.form.get("only_missing") == "1"
             keys_raw = request.form.get("keys", "")
             note = request.form.get("note", "").strip()[:500]
             keys = [k.strip() for k in keys_raw.replace(";", ",").split(",") if k.strip()]
             if not keys:
                 keys = [k for k in request.form.getlist("key") if k]
             if not keys:
-                _flash("Välj minst en nyckel", "error")
-                return redirect(url_for("secrets_page") + f"?{_flash_q(err='Välj minst en nyckel')}")
+                return render_template(
+                    "secrets.html",
+                    **_secrets_ctx(
+                        only_missing=only_missing,
+                        submitted_note=note,
+                        flash_msg="error:Välj minst en nyckel innan du skickar begäran.",
+                    ),
+                )
             from ecom_ops.escalation import EscalationService
 
             EscalationService().escalate_critical(
@@ -352,10 +409,13 @@ def register_core_routes(app: Flask) -> None:
                 },
             )
             _flash("Begäran skickad till Oscar", "ok")
-            return redirect(url_for("secrets_page") + f"?{_flash_q('Begäran skickad till Oscar')}")
+            target = url_for("secrets_page")
+            qs = f"only_missing=1&{_flash_q('Begäran skickad till Oscar')}" if only_missing else _flash_q("Begäran skickad till Oscar")
+            return redirect(f"{target}?{qs}")
+        only_missing = request.args.get("only_missing") == "1"
         return render_template(
             "secrets.html",
-            **_dashboard_context(secrets=secrets_status()),
+            **_secrets_ctx(only_missing=only_missing),
         )
 
     @app.route("/data/telemetry")
@@ -436,8 +496,10 @@ def register_core_routes(app: Flask) -> None:
                 continue
             rows.append(r)
         error_count = sum(1 for r in rows if not bool(r.get("success", True)))
+        success_count = len(rows) - error_count
         summary = {
             "count": len(rows),
+            "success_count": success_count,
             "error_count": error_count,
             "cap": 200,
             "capped": len(raw_rows) >= 200,
@@ -450,6 +512,7 @@ def register_core_routes(app: Flask) -> None:
                 action_filter=action_filter,
                 only_failed=only_failed,
                 summary=summary,
+                success_count=success_count,
                 error_count=error_count,
                 row_cap=200,
                 capped=summary["capped"],
@@ -463,7 +526,7 @@ def register_core_routes(app: Flask) -> None:
         if show not in {"open", "resolved", "all"}:
             show = "open"
         raw_rows = _tail_jsonl(_data_dir() / "escalations.jsonl", 200)
-        all_rows = [_normalize_escalation(e) for e in raw_rows if isinstance(e, dict)]
+        all_rows = [_sanitize_escalation_json(e) for e in raw_rows if isinstance(e, dict)]
         open_count = sum(1 for e in all_rows if e["status"] == "open")
         resolved_count = sum(1 for e in all_rows if e["status"] == "resolved")
         if show == "open":
@@ -529,7 +592,7 @@ def register_core_routes(app: Flask) -> None:
                     result["note"] = (
                         "Sandlådeutkast — kundmail skickas aldrig härifrån."
                         if g.actor.get("is_oscar")
-                        else "Draft only; send kräver operator/Oscar."
+                        else "Endast utkast — kundmail skickas bara via ärendevyn efter godkännande."
                     )
                     if request.is_json:
                         return jsonify(result)

@@ -31,14 +31,14 @@
   ) }}
 
   {% if site %}
-  <nav aria-label="Webbplatsflikar" class="flex flex-wrap gap-2 border-b border-ink-700/80 pb-3">
-    <a class="az-btn-secondary az-btn-sm" href="{{ url_for('wp_site_detail', site_id=site.id) }}">Översikt</a>
-    <a class="az-btn-secondary az-btn-sm" href="{{ url_for('wp_plugins', site_id=site.id) }}">Plugins &amp; MU</a>
-    <a class="az-btn-secondary az-btn-sm bg-ink-800 ring-1 ring-steel-500/35 text-steel-200" href="{{ url_for('wp_files', site_id=site.id) }}" aria-current="page">Tema- och pluginfiler</a>
-    <a class="az-btn-secondary az-btn-sm" href="{{ url_for('wp_ssh', site_id=site.id) }}">SSH-inställningar</a>
-    <a class="az-btn-secondary az-btn-sm" href="{{ url_for('wp_changes', site_id=site.id) }}">Ändringar &amp; Återställning</a>
-    <a class="az-btn-secondary az-btn-sm" href="/seo?site={{ site.id }}">SEO Studio</a>
-  </nav>
+  {{ ui.tab_bar([
+    {'label': 'Översikt', 'href': url_for('wp_site_detail', site_id=site.id), 'active': False},
+    {'label': 'Plugins & MU', 'href': url_for('wp_plugins', site_id=site.id), 'active': False},
+    {'label': 'Tema- och pluginfiler', 'href': url_for('wp_files', site_id=site.id), 'active': True},
+    {'label': 'SSH-inställningar', 'href': url_for('wp_ssh', site_id=site.id), 'active': False},
+    {'label': 'Ändringar & Återställning', 'href': url_for('wp_changes', site_id=site.id), 'active': False},
+    {'label': 'SEO Studio', 'href': '/seo?site=' ~ site.id, 'active': False},
+  ], label='Webbplatsflikar') }}
   {% endif %}
 
   {% if error %}
@@ -68,30 +68,31 @@
         <a class="az-btn-secondary az-btn-sm {{ 'ring-1 ring-steel-500/40 bg-ink-800 text-steel-200' if kind == 'plugin' else '' }}" href="{{ url_for('wp_files', site_id=site.id, kind='plugin') }}">Plugin</a>
       </div>
 
-      {% if kind and not slug %}
-        {% if slugs %}
+      {% if kind and slugs %}
+      <div class="space-y-1.5">
+        <p class="text-[0.7rem] font-semibold uppercase tracking-wider text-mist-400">{{ 'Teman' if kind == 'theme' else 'Plugins' }}</p>
         <ul class="space-y-1 text-sm">
           {% for name in slugs %}
           <li>
-            <a class="block rounded-lg px-2.5 py-1.5 font-mono text-xs text-steel-300 hover:bg-ink-800 hover:text-mist-100 break-all" href="{{ url_for('wp_files', site_id=site.id, kind=kind, slug=name) }}">{{ name }}</a>
+            <a class="block rounded-lg px-2.5 py-1.5 font-mono text-xs {{ 'bg-ink-800 font-medium text-steel-200 ring-1 ring-inset ring-steel-500/30' if name == slug else 'text-steel-300 hover:bg-ink-800 hover:text-mist-100' }} break-all" href="{{ url_for('wp_files', site_id=site.id, kind=kind, slug=name) }}">{{ name }}</a>
           </li>
           {% endfor %}
         </ul>
-        {% else %}
+      </div>
+      {% elif kind and not slug %}
         <p class="az-muted text-xs">Inga {{ 'teman' if kind == 'theme' else 'plugins' }} hittades.</p>
-        {% endif %}
       {% endif %}
 
       {% if slug %}
       <div class="border-t border-ink-700/80 pt-3 space-y-2">
         <p class="text-xs text-mist-400">
-          Vald komponent: <a class="font-mono text-steel-300 hover:underline break-all" href="{{ url_for('wp_files', site_id=site.id, kind=kind, slug=slug) }}">{{ slug }}</a>
+          Filer i <a class="font-mono text-steel-300 hover:underline break-all" href="{{ url_for('wp_files', site_id=site.id, kind=kind, slug=slug) }}">{{ slug }}</a>
         </p>
         {% if files %}
         <ul class="space-y-1 text-sm">
           {% for name in files %}
           <li>
-            <a class="block rounded-lg px-2.5 py-1.5 font-mono text-xs {{ 'bg-ink-800 text-steel-200' if name == relative_path else 'text-steel-300 hover:bg-ink-800 hover:text-mist-100' }} break-all" href="{{ url_for('wp_files', site_id=site.id, kind=kind, slug=slug, path=name) }}">{{ name }}</a>
+            <a class="block rounded-lg px-2.5 py-1.5 font-mono text-xs {{ 'bg-ink-800 font-medium text-steel-200 ring-1 ring-inset ring-steel-500/30' if name == relative_path else 'text-steel-300 hover:bg-ink-800 hover:text-mist-100' }} break-all" href="{{ url_for('wp_files', site_id=site.id, kind=kind, slug=slug, path=name) }}"{% if name == relative_path %} aria-current="page"{% endif %}>{{ name }}</a>
           </li>
           {% endfor %}
         </ul>
@@ -111,7 +112,7 @@
       {% if relative_path %}
       <div class="flex flex-wrap items-center justify-between gap-2">
         <h2 class="az-section-heading mb-0 font-mono break-all">{{ kind }} / {{ slug }} / {{ relative_path }}</h2>
-        {% if plan %}
+        {% if plan and (can_admin | default(false)) %}
         <a class="az-btn-secondary az-btn-sm" href="{{ url_for('wp_file_plan', site_id=site.id, plan_id=plan) }}">Granska plan {{ plan }}</a>
         {% endif %}
       </div>
@@ -136,13 +137,15 @@
       </form>
 
       {% if plan and notice != 'applied' %}
-      <div class="rounded-xl border border-oscar-600/35 bg-ink-950/70 p-4 space-y-3">
+      <div class="az-subcard border-oscar-500/35 space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 class="text-sm font-semibold text-mist-100">Bekräfta och skriv filändring</h3>
             <p class="az-muted text-xs">Plan <code class="az-code font-mono">{{ plan }}</code> binder exakt föreslaget innehåll med hash-kontroll.</p>
           </div>
+          {% if can_admin | default(false) %}
           <a class="az-btn-secondary az-btn-sm" href="{{ url_for('wp_file_plan', site_id=site.id, plan_id=plan) }}">Visa sparad diffplan →</a>
+          {% endif %}
         </div>
         <form method="post" action="{{ url_for('wp_file_apply', site_id=site.id) }}">
           <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
@@ -166,7 +169,7 @@
 
       {% elif content is not none %}
         {{ ui.info_callout('info', 'Skrivskyddad förhandsvisning', 'Du kan läsa filinnehållet här, men saknar behörighet att föreslå eller skriva ändringar på den här miljön.') }}
-        <pre class="overflow-x-auto rounded-lg border border-ink-700 bg-ink-950 p-4 font-mono text-xs text-mist-100 whitespace-pre-wrap break-words">{{ content }}</pre>
+        <pre class="az-pre-scroll">{{ content }}</pre>
       {% else %}
         <p class="az-muted">Filen kan inte visas.</p>
       {% endif %}

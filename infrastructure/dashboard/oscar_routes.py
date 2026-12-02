@@ -116,6 +116,7 @@ def _model_panel() -> dict:
         "open_breakers_count": open_breakers_count,
         "model_profiles": catalog_profiles.profiles,
         "model_recommended": catalog_profiles.recommended_models,
+        "active_profile": (request.args.get("profile") or "").strip(),
         "reasoning_effort_options": ["", "none", "minimal", "low", "medium", "high", "xhigh"],
         "xai_login": device_login_status(),
         "model_query": query,
@@ -318,7 +319,7 @@ def register_oscar_routes(app: Flask) -> None:
             saved = save_profile_override(profile_id, payload)
         except (ValueError, TypeError) as exc:
             _flash(str(exc), "error")
-            return redirect(url_for("oscar_home", err=str(exc)) + "#model-profiles")
+            return redirect(url_for("oscar_home", err=str(exc), profile=profile_id) + "#model-profiles")
         log_action(
             actor=g.actor["name"],
             action="model_profile_save",
@@ -330,7 +331,7 @@ def register_oscar_routes(app: Flask) -> None:
         )
         msg = f"Profil {saved.profile_id} sparad"
         _flash(msg, "ok")
-        return redirect(url_for("oscar_home", msg=msg) + "#model-profiles")
+        return redirect(url_for("oscar_home", msg=msg, profile=saved.profile_id) + "#model-profiles")
 
     @app.route("/oscar/models/profiles/test", methods=["POST"])
     @_oscar_required
@@ -364,7 +365,10 @@ def register_oscar_routes(app: Flask) -> None:
                 provider="",
             )
             _flash("Slottest misslyckades", "error")
-            return redirect(url_for("oscar_home", err="Slottest misslyckades") + "#model-profiles")
+            return redirect(
+                url_for("oscar_home", err="Slottest misslyckades", profile=profile_id)
+                + "#model-profiles"
+            )
         save_last_test(
             route_id=result.route_id,
             ok=True,
@@ -392,7 +396,7 @@ def register_oscar_routes(app: Flask) -> None:
             )
         msg = f"Slot {profile_id}/{slot_id} ok utan fallback"
         _flash(msg, "ok")
-        return redirect(url_for("oscar_home", msg=msg) + "#model-profiles")
+        return redirect(url_for("oscar_home", msg=msg, profile=profile_id) + "#model-profiles")
 
     @app.route("/oscar/models/profiles/reset", methods=["POST"])
     @_oscar_required
@@ -698,7 +702,7 @@ def register_oscar_routes(app: Flask) -> None:
     def oscar_escalations():
         if request.method == "POST":
             ticket_id = request.form.get("ticket_id", "").strip()
-            show = (request.args.get("show") or "open").strip().lower()
+            show = (request.args.get("show") or request.form.get("show") or "open").strip().lower()
             if show not in {"open", "resolved", "all"}:
                 show = "open"
             if ticket_id and resolve_escalation(ticket_id, resolved_by=g.actor["name"]):

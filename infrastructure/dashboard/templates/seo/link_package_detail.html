@@ -10,11 +10,60 @@
 {% set qc = pkg.get('quality_criteria') if pkg.get('quality_criteria') is mapping else {} %}
 {% set drip = pkg.get('drip_plan') if pkg.get('drip_plan') is sequence and pkg.get('drip_plan') is not string else [] %}
 {% set targets = pkg.get('targets') if pkg.get('targets') is sequence and pkg.get('targets') is not string else [] %}
+{% set status_order = {
+  'draft': 1,
+  'ready_for_review': 2,
+  'approved_for_manual_order': 3,
+  'ordered_external': 4,
+  'delivered': 5
+} %}
+{% set cur_step_num = status_order.get(st, 0) %}
+{% set lp_status_labels = {
+  'draft': 'Utkast (draft)',
+  'ready_for_review': 'För granskning (ready_for_review)',
+  'approved_for_manual_order': 'Godkänd för manuell order (approved_for_manual_order)',
+  'ordered_external': 'Beställd externt (ordered_external)',
+  'delivered': 'Levererad (delivered)',
+  'cancelled': 'Avbruten (cancelled)'
+} %}
+{% set qc_labels = {
+  'min_dr': 'Min. Domain Rating (DR)',
+  'min_domain_rating': 'Min. Domain Rating (DR)',
+  'min_organic_traffic': 'Min. organisk trafik',
+  'min_referring_domains': 'Min. hänvisande domäner',
+  'required_languages': 'Krävda språk',
+  'content_language': 'Innehållsspråk',
+  'allowed_tlds': 'Tillåtna toppdomäner',
+  'max_spam_score': 'Max spam-poäng',
+  'require_real_traffic': 'Kräv verklig trafik',
+  'require_disclosure': 'Kräv reklammarkering',
+  'forbid_pbn': 'Förbjud PBN / länkfarmar',
+  'editorial_only': 'Endast redaktionellt',
+  'min_word_count': 'Min. antal ord',
+  'dofollow_target': 'Länkattribut',
+  'topic_relevance': 'Ämnesrelevans',
+  'max_outbound_links': 'Max utgående länkar'
+} %}
+{% set anchor_labels = {
+  'brand': 'Varumärke',
+  'naked_url': 'Naken URL',
+  'generic': 'Generisk',
+  'partial': 'Partial-match',
+  'partial_match': 'Partial-match',
+  'exact': 'Exact-match',
+  'exact_match': 'Exact-match'
+} %}
+{% set model_labels = {
+  'marketplace': 'Marknadsplats',
+  'agency_outreach': 'Byrå / Outreach',
+  'digital_pr': 'Digital PR',
+  'hybrid': 'Hybrid'
+} %}
 
 <div class="space-y-5" data-seo-studio="true" data-seo-page="link_package_detail">
   {{ ui.breadcrumb([
-    {'label': 'SEO Studio', 'href': '/seo'},
-    {'label': 'Länkpaket', 'href': '/seo/link-packages'},
+    {'label': 'SEO Studio', 'href': '/seo?site=' ~ selected_site},
+    {'label': 'Länkpaket', 'href': '/seo/link-packages?site=' ~ selected_site},
     {'label': pkg.get('package_id') or 'Detalj'}
   ]) }}
 
@@ -23,7 +72,7 @@
   {% call ui.page_header(
     pkg.get('name') or pkg.get('package_id'),
     "Paket " ~ (pkg.get('package_id') or '') ~ " · " ~ (pkg.get('site_id') or '') ~ " · Marknad " ~ ((pkg.get('market') or 'no') | upper) ~ " · " ~ _safe_b ~ " SEK · " ~ pkg.get('link_count', 0) ~ " länkar",
-    badge_text=st,
+    badge_text=lp_status_labels.get(st, st),
     badge_tone='ok' if st in ('approved_for_manual_order', 'ordered_external', 'delivered') else ('warn' if st == 'ready_for_review' else ('error' if st == 'cancelled' else 'info'))
   ) %}
     <a class="az-btn-secondary az-btn-sm" href="/seo/vendors?site={{ selected_site }}&amp;market={{ pkg.get('market') or 'no' }}&amp;budget={{ _safe_b if _safe_b >= 1000 else 15000 }}&amp;links={{ pkg.get('link_count', 6) }}">
@@ -43,6 +92,8 @@
       <span>CSV</span>
     </a>
   {% endcall %}
+
+  {{ ui.tab_bar(seo_nav_tabs, label='SEO Studio flikar') }}
 
   {% if autopilot_banner %}
   {{ ui.info_callout(
@@ -67,7 +118,7 @@
   {% set cum_warns = cum.get('warnings') or cum.get('guardrail_warnings') or [] %}
   {% set cum_exact = cum.get('exact_match_pct') if cum.get('exact_match_pct') is not none else cum_pct.get('exact', cum_pct.get('exact_match', 0)) %}
   {% set cum_natural = cum.get('brand_url_generic_pct') if cum.get('brand_url_generic_pct') is not none else cum.get('natural_pct') %}
-  <section class="az-card p-3.5 space-y-2" data-seo-cumulative-anchor="true">
+  <section class="az-card-compact space-y-2" data-seo-cumulative-anchor="true">
     <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
       <div class="flex flex-wrap items-center gap-2">
         <span class="font-semibold text-mist-100">Kumulativ sajt-ankarprofil ({{ pkg.get('site_id') }}):</span>
@@ -91,22 +142,31 @@
 
   <!-- HITL Status Chain & Controls -->
   <section class="{{ 'az-card-oscar' if can_approve_links else 'az-card' }} space-y-4">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <h2 class="az-section-title mb-0 {{ 'text-oscar-300' if can_approve_links else '' }}">HITL-statuskedja</h2>
-      <div class="flex flex-wrap items-center gap-1.5 text-xs">
-        {% for step_key, step_lbl in [
-          ('draft', '1. Utkast'),
-          ('ready_for_review', '2. Granskning'),
-          ('approved_for_manual_order', '3. Godkänd (Oscar)'),
-          ('ordered_external', '4. Beställd externt'),
-          ('delivered', '5. Levererad')
-        ] %}
-          {{ ui.status_badge('ok' if st == step_key else 'neutral', step_lbl) }}
-        {% endfor %}
+    <div class="space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <h2 class="az-section-title mb-0 {{ 'text-oscar-400' if can_approve_links else '' }}">HITL-statuskedja</h2>
+        {% if st == 'cancelled' %}
+        {{ ui.status_badge('error', 'Avbrutet paket (cancelled)', show_icon=True) }}
+        {% endif %}
       </div>
+      <ol class="az-stepper" aria-label="HITL-steg">
+        {% for step_num, step_key, step_lbl in [
+          (1, 'draft', '1. Utkast'),
+          (2, 'ready_for_review', '2. Granskning'),
+          (3, 'approved_for_manual_order', '3. Godkänd (Oscar)'),
+          (4, 'ordered_external', '4. Beställd externt'),
+          (5, 'delivered', '5. Levererad')
+        ] %}
+          {% set step_cls = 'az-step-active' if st == step_key else ('az-step-done' if (cur_step_num > step_num) else '') %}
+          <li class="az-step {{ step_cls }}" {% if st == step_key %}aria-current="step"{% endif %}>
+            {% if cur_step_num > step_num %}{{ icon('check', 'xs') }}{% endif %}
+            <span>{{ step_lbl }}</span>
+          </li>
+        {% endfor %}
+      </ol>
     </div>
 
-    <div class="flex flex-wrap items-center gap-2">
+    <div class="az-btn-group">
       {% if st == 'draft' and can_suggest %}
       <form method="post" action="/seo/link-packages/{{ pkg.get('package_id') }}/status" class="flex flex-wrap items-center gap-2">
         <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
@@ -181,7 +241,7 @@
           <input type="hidden" name="new_status" value="cancelled" />
           <button
             type="submit"
-            class="az-btn-danger az-btn-sm"
+            class="az-btn-danger-outline az-btn-sm"
             data-confirm="Avbryt länkpaket {{ pkg.get('package_id') }}?"
             data-confirm-title="Avbryt länkpaket"
             data-confirm-ok="Avbryt paket"
@@ -199,21 +259,21 @@
   <!-- Anchor Mix Visual + Anti-Spam Guardrails -->
   <div class="grid gap-5 lg:grid-cols-2">
     <section class="az-card space-y-4">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <h2 class="az-section-title mb-0">Ankartext-mix &amp; Anti-spam-guardrails</h2>
+      {% call ui.card_header('Ankartext-mix & Anti-spam-guardrails') %}
         {{ ui.status_badge('error' if guardrail_tone == 'danger' else guardrail_tone, guardrail_label, show_icon=True) }}
-      </div>
+      {% endcall %}
 
       <div class="space-y-3">
         {% for row in anchor_rows %}
-        <div class="space-y-1">
+        {% set p_tone = 'az-progress-danger' if row.key == 'exact' else ('az-progress-warn' if row.key == 'partial' else ('az-progress-ok' if row.key in ('brand', 'naked_url') else '')) %}
+        <div class="space-y-1.5">
           <div class="flex items-center justify-between text-xs">
             <span class="font-medium text-mist-200">{{ row.label }}</span>
             <span class="font-mono tabular-nums text-mist-300">
               {{ row.pct }}%{% if row.count is not none %} ({{ row.count }} st){% endif %}
             </span>
           </div>
-          <progress class="az-progress w-full" max="100" value="{{ row.pct }}">{{ row.pct }}%</progress>
+          <progress class="az-progress {{ p_tone }}" max="100" value="{{ row.pct }}" aria-label="{{ row.label }} {{ row.pct }}%">{{ row.pct }}%</progress>
         </div>
         {% endfor %}
       </div>
@@ -224,7 +284,7 @@
         <span class="mt-0.5 shrink-0">{{ icon('alert-triangle', 'sm') }}</span>
         <div class="min-w-0 flex-1 space-y-1 text-xs">
           <p class="font-semibold">{{ 'Blockerande guardrail-varningar' if blocked else 'Guardrail-noteringar' }}</p>
-          <ul class="list-disc space-y-0.5 pl-4">
+          <ul class="az-callout-body list-disc space-y-0.5 pl-4">
             {% for b in block_reasons %}
             <li>{{ b }}</li>
             {% endfor %}
@@ -241,13 +301,13 @@
 
     <!-- Quality Criteria & Drip Plan -->
     <section class="az-card space-y-4">
-      <h2 class="az-section-title mb-0">Kvalitetskriterier &amp; Droppplan</h2>
+      {{ ui.card_header('Kvalitetskriterier & Droppplan') }}
 
       {% if qc %}
       <dl class="grid grid-cols-2 gap-3 text-xs">
         {% for qk, qv in qc.items() %}
-        <div class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3">
-          <dt class="text-mist-400">{{ qk }}</dt>
+        <div class="az-inset">
+          <dt class="text-mist-400" title="{{ qk }}">{{ qc_labels.get(qk, qk | replace('_', ' ') | capitalize) }}</dt>
           <dd class="mt-1 font-medium text-mist-100">
             {% if qv is sequence and qv is not string %}
               {{ qv | join(', ') }}
@@ -266,19 +326,19 @@
       <div class="space-y-2 border-t border-ink-700/70 pt-3">
         <p class="text-xs font-semibold uppercase tracking-wider text-mist-400">Droppplan (publiceringstakt)</p>
         <div class="az-table-wrap" tabindex="0" role="region" aria-label="Droppplan">
-          <table class="az-table">
+          <table class="az-table az-table-compact">
             <thead>
               <tr>
                 <th scope="col">Period</th>
-                <th scope="col">Länkar</th>
+                <th scope="col" class="az-num">Länkar</th>
                 <th scope="col">Fokus</th>
               </tr>
             </thead>
             <tbody>
               {% for step in drip %}
               <tr>
-                <td class="font-mono text-xs">{{ ('Vecka ' ~ step.get('week')) if (step is mapping and step.get('week')) else (step.get('period') or ('Steg ' ~ loop.index) if step is mapping else step) }}</td>
-                <td class="font-mono text-xs tabular-nums">{{ step.get('links_scheduled') or step.get('links') or step.get('count') or '—' if step is mapping else '—' }}</td>
+                <td class="whitespace-nowrap font-mono text-xs">{{ ('Vecka ' ~ step.get('week')) if (step is mapping and step.get('week')) else (step.get('period') or ('Steg ' ~ loop.index) if step is mapping else step) }}</td>
+                <td class="az-num text-xs">{{ step.get('links_scheduled') or step.get('links') or step.get('count') or '—' if step is mapping else '—' }}</td>
                 <td class="text-xs text-mist-300">{{ step.get('velocity_note') or step.get('focus') or step.get('note') or '' if step is mapping else '' }}</td>
               </tr>
               {% endfor %}
@@ -298,29 +358,26 @@
   {% set v_checklist = vs.get('disclosure_checklist') if vs.get('disclosure_checklist') is sequence and vs.get('disclosure_checklist') is not string else [] %}
   {% set v_citations = vs.get('citations') if vs.get('citations') is sequence and vs.get('citations') is not string else [] %}
   <section class="az-card space-y-4" data-seo-vendor-selection="true">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <div>
-        <h2 class="az-section-title mb-1">Vald kvalitetssäkrad SEO-butik &amp; jämförelse</h2>
-        <p class="az-muted text-xs">Objektiv white-hat vetting-matris (0–100) med anti-PBN-kontroll och nordisk reklammarkering. Endast manuell extern beställning efter Oscars godkännande.</p>
-      </div>
-      <div class="flex flex-wrap items-center gap-1.5">
-        {% if sel_vid %}
-        {{ ui.status_badge('ok', 'Vald butik: ' ~ (sel_vobj.get('name') or sel_vid) ~ ' (' ~ sel_vid ~ ')', show_icon=True) }}
-        {% else %}
-        {{ ui.status_badge('neutral', 'Ingen SEO-butik vald') }}
-        {% endif %}
-        {% if vs.get('recommended_tier') %}
-        {{ ui.status_badge('info', 'Nivå: ' ~ vs.get('recommended_tier')) }}
-        {% endif %}
-      </div>
-    </div>
+    {% call ui.card_header(
+      'Vald kvalitetssäkrad SEO-butik & jämförelse',
+      'Objektiv white-hat vetting-matris (0–100) med anti-PBN-kontroll och nordisk reklammarkering. Endast manuell extern beställning efter Oscars godkännande.'
+    ) %}
+      {% if sel_vid %}
+      {{ ui.status_badge('ok', 'Vald butik: ' ~ (sel_vobj.get('name') or sel_vid) ~ ' (' ~ sel_vid ~ ')', show_icon=True) }}
+      {% else %}
+      {{ ui.status_badge('neutral', 'Ingen SEO-butik vald') }}
+      {% endif %}
+      {% if vs.get('recommended_tier') %}
+      {{ ui.status_badge('info', 'Nivå: ' ~ vs.get('recommended_tier')) }}
+      {% endif %}
+    {% endcall %}
 
     {% if vs.get('budget_warning') %}
     {{ ui.info_callout('warn', 'Budgetvarning (White-Hat golv)', vs.get('budget_warning')) }}
     {% endif %}
 
     {% if st == 'draft' and can_suggest and vcands %}
-    <form method="post" action="/seo/link-packages/{{ pkg.get('package_id') }}/vendor" class="flex flex-wrap items-end gap-3 rounded-lg border border-ink-700/70 bg-ink-950/60 p-3">
+    <form method="post" action="/seo/link-packages/{{ pkg.get('package_id') }}/vendor" class="az-toolbar items-end">
       <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
       <div class="min-w-0 flex-1">
         <label class="az-label" for="seo-pkg-vendor-select">Välj / byt kvalitetssäkrad SEO-butik (endast utkast)</label>
@@ -331,7 +388,7 @@
           {% endfor %}
         </select>
       </div>
-      <button type="submit" class="az-btn-primary az-btn-sm" data-busy-label="Sparar butik...">
+      <button type="submit" class="az-btn-primary az-btn-sm shrink-0" data-busy-label="Sparar butik...">
         {{ icon('check', 'xs') }}
         <span>Spara vald SEO-butik</span>
       </button>
@@ -342,13 +399,13 @@
 
     {% if vcands %}
     <div class="az-table-wrap" tabindex="0" role="region" aria-label="Jämförelse av kvalitetssäkrade SEO-butiker">
-      <table class="az-table">
+      <table class="az-table az-table-compact">
         <thead>
           <tr>
             <th scope="col">SEO-butik &amp; Domän</th>
             <th scope="col">Vetting-poäng</th>
             <th scope="col">Nivå / Modell</th>
-            <th scope="col">Est. pris (SEK)</th>
+            <th scope="col" class="az-num">Est. pris (SEK)</th>
             <th scope="col">Garanti &amp; Språk</th>
           </tr>
         </thead>
@@ -358,6 +415,7 @@
           {% set vscore = vc.get('vetting_score') if vc.get('vetting_score') is not none else (vc.get('score') or 0) %}
           {% set u_rng = vc.get('estimated_unit_sek_range') if vc.get('estimated_unit_sek_range') is sequence and vc.get('estimated_unit_sek_range') is not string else [] %}
           {% set vest = (u_rng[0] ~ '–' ~ u_rng[1] ~ ' SEK/länk') if (u_rng | length) == 2 else (vc.get('estimated_sek_range') or vc.get('price_range_sek') or '—') %}
+          {% set vmod = (vc.get('business_model') or vc.get('archetype') or vc.get('tier') or '') | lower %}
           <tr>
             <td class="text-xs">
               <div class="flex flex-wrap items-center gap-1.5">
@@ -368,11 +426,11 @@
               </div>
               <div class="font-mono text-mist-400">{{ vc.get('domain') or vcid }}</div>
             </td>
-            <td class="font-mono text-xs tabular-nums">
+            <td class="whitespace-nowrap font-mono text-xs tabular-nums">
               {{ ui.status_badge('ok' if vscore >= 85 else ('warn' if vscore >= 70 else 'error'), vscore ~ '/100') }}
             </td>
-            <td class="font-mono text-xs text-mist-300">{{ vc.get('business_model') or vc.get('archetype') or vc.get('tier') or '—' }}</td>
-            <td class="font-mono text-xs tabular-nums text-mist-200">{{ vest }}</td>
+            <td class="text-xs text-mist-300" title="{{ vmod }}">{{ model_labels.get(vmod, vmod or '—') }}</td>
+            <td class="az-num text-xs text-mist-200">{{ vest }}</td>
             <td class="text-xs text-mist-300">{{ (vc.get('guarantee_months') or 12) ~ ' mån · ' ~ ('Modersmålsskribent' if vc.get('native_copywriting') else 'Egen copy') }}</td>
           </tr>
           {% endfor %}
@@ -382,7 +440,7 @@
     {% endif %}
 
     <div class="grid gap-4 lg:grid-cols-2">
-      <div class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3 space-y-1.5 text-xs">
+      <div class="az-inset space-y-1.5 text-xs">
         <p class="font-semibold text-mist-100">Nordisk disclosure-checklista (Annons / Annonse / Annonce)</p>
         {% if v_checklist %}
         <ul class="list-disc space-y-0.5 pl-4 text-mist-300">
@@ -400,7 +458,7 @@
       </div>
 
       {% if v_citations %}
-      <div class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3 space-y-1.5 text-xs">
+      <div class="az-inset space-y-1.5 text-xs">
         <p class="font-semibold text-mist-100">Webb-vetting källor ({{ v_citations | length }})</p>
         <ul class="space-y-1 text-mist-300">
           {% for cit in v_citations[:4] %}
@@ -418,10 +476,7 @@
   <!-- In-Place Draft Edit Form (only while status == draft) -->
   {% if st == 'draft' and can_suggest %}
   <section class="az-card space-y-4" data-seo-link-draft-edit="true">
-    <div>
-      <h2 class="az-section-title mb-1">Redigera utkast</h2>
-      <p class="az-muted text-xs">Justera namn, budget, mål-rader eller anteckningar direkt på utkastet. Anti-spam-guardrails och kumulativ ankarprofil räknas om automatiskt.</p>
-    </div>
+    {{ ui.card_header('Redigera utkast', 'Justera namn, budget, mål-rader eller anteckningar direkt på utkastet. Anti-spam-guardrails och kumulativ ankarprofil räknas om automatiskt.') }}
     <form method="post" action="/seo/link-packages/{{ pkg.get('package_id') }}/edit" class="space-y-3">
       <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
       <div class="grid gap-3 sm:grid-cols-2">
@@ -451,8 +506,7 @@
   <!-- Target Rows Table + Delivery Tracking & Live Placement Verification -->
   {% if targets %}
   <section class="az-card space-y-3" data-seo-link-targets="true">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <h2 class="az-section-title mb-0">Mål-URL:er, Leverans &amp; Verifiering ({{ targets | length }})</h2>
+    {% call ui.card_header('Mål-URL:er, Leverans & Verifiering (' ~ (targets | length) ~ ')') %}
       <form method="post" action="/seo/link-packages/{{ pkg.get('package_id') }}/verify">
         <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
         <button type="submit" class="az-btn-secondary az-btn-sm" data-busy-label="Verifierar...">
@@ -460,7 +514,7 @@
           <span>Verifiera placeringar</span>
         </button>
       </form>
-    </div>
+    {% endcall %}
     <div class="az-table-wrap" tabindex="0" role="region" aria-label="Länkmål">
       <table class="az-table">
         <thead>
@@ -479,14 +533,14 @@
           {% set ver = t.get('verification') if t.get('verification') is mapping else (ver_by_idx.get(idx) if ver_by_idx is mapping and idx in ver_by_idx else (ver_by_url.get(pub_url) if ver_by_url is mapping and pub_url in ver_by_url else {})) %}
           <tr>
             <td class="text-xs">
-              <div class="font-mono text-mist-100">{{ t.get('target_url') or t.get('url') }}</div>
+              <div class="font-mono text-mist-100 break-all">{{ t.get('target_url') or t.get('url') }}</div>
               <div class="text-mist-400">{{ t.get('primary_keyword') or t.get('keyword') or '—' }}</div>
             </td>
             <td class="text-xs">
-              {{ ui.status_badge('danger' if at in ('exact', 'exact_match') else ('warn' if at in ('partial', 'partial_match') else 'ok'), at) }}
+              {{ ui.status_badge('danger' if at in ('exact', 'exact_match') else ('warn' if at in ('partial', 'partial_match') else 'ok'), anchor_labels.get(at, at), title=at) }}
               <div class="mt-1 text-mist-200">{{ t.get('anchor_text') or '—' }}</div>
             </td>
-            <td class="text-xs space-y-1.5">
+            <td class="min-w-0 text-xs space-y-1.5">
               {% if pub_url %}
               <div class="font-mono text-steel-300 break-all">{{ pub_url }}</div>
               {% if t.get('published_at') %}
@@ -503,7 +557,7 @@
                   type="url"
                   name="published_url"
                   required
-                  class="az-input text-xs font-mono"
+                  class="az-input-auto flex-1 font-mono text-xs"
                   value="{{ pub_url }}"
                   placeholder="https://publisher.no/artikel/"
                   aria-label="Publicerad URL för mål {{ idx }}"
@@ -542,27 +596,14 @@
 
   <!-- Supplier Order Brief (Markdown) with Copy + Export -->
   <section class="az-card space-y-3">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <div>
-        <h2 class="az-section-title mb-0">Fullständigt leverantörsunderlag</h2>
-        <p class="az-muted text-xs">Kopiera eller ladda ner som Markdown, JSON eller CSV för manuell beställning efter Oscars godkännande.</p>
-      </div>
-      <div class="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          class="az-btn-secondary az-btn-sm"
-          data-copy-target="#link-pack-brief-text"
-        >
-          {{ icon('copy', 'xs') }}
-          <span data-copy-label>Kopiera underlag</span>
-        </button>
-        <a class="az-btn-secondary az-btn-sm" href="/seo/link-packages/{{ pkg.get('package_id') }}/export.md">Ladda ner .md</a>
-        <a class="az-btn-secondary az-btn-sm" href="/seo/link-packages/{{ pkg.get('package_id') }}/export.json">Ladda ner .json</a>
-        <a class="az-btn-secondary az-btn-sm" href="/seo/link-packages/{{ pkg.get('package_id') }}/export.csv">Ladda ner .csv</a>
-      </div>
-    </div>
+    {% call ui.card_header('Fullständigt leverantörsunderlag', 'Kopiera eller ladda ner som Markdown, JSON eller CSV för manuell beställning efter Oscars godkännande.') %}
+      {{ ui.copy_btn(target='#link-pack-brief-text', label='Kopiera underlag') }}
+      <a class="az-btn-secondary az-btn-sm" href="/seo/link-packages/{{ pkg.get('package_id') }}/export.md">Ladda ner .md</a>
+      <a class="az-btn-secondary az-btn-sm" href="/seo/link-packages/{{ pkg.get('package_id') }}/export.json">Ladda ner .json</a>
+      <a class="az-btn-secondary az-btn-sm" href="/seo/link-packages/{{ pkg.get('package_id') }}/export.csv">Ladda ner .csv</a>
+    {% endcall %}
 
-    <pre id="link-pack-brief-text" class="max-h-72 overflow-x-auto overflow-y-auto whitespace-pre-wrap rounded-lg border border-ink-700/70 bg-ink-950/60 p-4 font-mono text-xs text-mist-200">{{ pkg.get('brief_markdown') or '' }}</pre>
+    <pre id="link-pack-brief-text" class="az-pre-scroll">{{ pkg.get('brief_markdown') or '' }}</pre>
   </section>
 </div>
 {% endblock %}

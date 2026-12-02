@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from flask import Flask, Response, g, redirect, render_template, request, url_for
+from flask import Flask, abort, g, redirect, render_template, request, url_for
 
 from auth import _auth_required, _dashboard_actor
 from support import (
@@ -211,7 +211,13 @@ def register_cases_routes(app: Flask) -> None:
             body = request.form.get("body") or ""
             go_next = action in {"reply_next", "close_next", "next_only"}
             if action == "next_only":
-                return _redirect_next_or_list(svc, case_id, filt=filt, msg="Nästa")
+                return _redirect_next_or_list(
+                    svc,
+                    case_id,
+                    filt=filt,
+                    msg="Nästa ärende i kön",
+                    empty_msg="Inga fler ärenden i kön",
+                )
             if action in {"reply", "reply_next"}:
                 if not body.strip():
                     err_msg = "Svarstext saknas — fyll i ett svar innan du skickar."
@@ -257,10 +263,10 @@ def register_cases_routes(app: Flask) -> None:
             if action == "save_draft":
                 result = svc.save_draft(case_id, body, actor=g.actor["name"])
                 if result.ok:
-                    _flash("Draft sparad", "ok")
+                    _flash("Utkast sparat", "ok")
                     return redirect(
                         url_for("case_detail", case_id=case_id)
-                        + f"?{_case_queue_query(filt)}&{_flash_q('Draft sparad')}"
+                        + f"?{_case_queue_query(filt)}&{_flash_q('Utkast sparat')}"
                     )
                 _flash(result.message, "error")
                 return redirect(
@@ -318,10 +324,10 @@ def register_cases_routes(app: Flask) -> None:
                 try:
                     require_permission(_dashboard_actor(g.actor), Permission.CASE_REPLY)
                 except AccessDenied:
-                    return Response("Saknar behörighet", 403)
+                    abort(403)
                 case_obj = svc.get(case_id)
                 if not case_obj:
-                    return Response("Case not found", 404)
+                    abort(404)
                 reason = (request.form.get("reason") or "dashboard-escalate").strip()[:200]
                 ticket = svc.escalation.escalate_critical(
                     f"Case escalated from dashboard: {case_obj.subject[:80]}",
@@ -351,10 +357,10 @@ def register_cases_routes(app: Flask) -> None:
                 try:
                     require_permission(_dashboard_actor(g.actor), Permission.CASE_REPLY)
                 except AccessDenied:
-                    return Response("Saknar behörighet", 403)
+                    abort(403)
                 case_obj = svc.get(case_id)
                 if not case_obj:
-                    return Response("Case not found", 404)
+                    abort(404)
                 if case_obj.status == "sending":
                     err_msg = "Kan inte återöppna ett ärende som håller på att skickas."
                     _flash(err_msg, "error")
@@ -393,7 +399,7 @@ def register_cases_routes(app: Flask) -> None:
                 if q:
                     target = f"{target}?{q}"
                 return redirect(target)
-            return Response("Case not found", 404)
+            abort(404)
         msgs = svc.store.messages(case_id)
         order_panel = None
         if case.order_id:

@@ -632,6 +632,55 @@ def _build_gsc_note(audits: list[dict[str, Any]], gsc_data: dict[str, Any]) -> s
     )
 
 
+def _seo_nav_tabs(
+    selected_site: str,
+    active_section: str,
+    kpis: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    k = kpis if isinstance(kpis, dict) else {}
+    return [
+        {
+            "label": "Översikt & Audit",
+            "href": f"/seo?site={selected_site}",
+            "active": active_section == "hub",
+            "icon": "activity",
+        },
+        {
+            "label": "Strategier",
+            "href": f"/seo/strategies?site={selected_site}",
+            "active": active_section == "strategies",
+            "icon": "trending-up",
+            "count": k.get("strategies_count"),
+        },
+        {
+            "label": "Kampanjer",
+            "href": f"/seo/campaigns?site={selected_site}",
+            "active": active_section == "campaigns",
+            "icon": "sliders",
+            "count": k.get("campaigns_count"),
+        },
+        {
+            "label": "Länkpaket",
+            "href": f"/seo/link-packages?site={selected_site}",
+            "active": active_section == "link_packages",
+            "icon": "link",
+            "count": k.get("link_packages_count"),
+        },
+        {
+            "label": "Kvalitetssäkrade SEO-butiker",
+            "href": f"/seo/vendors?site={selected_site}",
+            "active": active_section == "vendors",
+            "icon": "shield",
+        },
+        {
+            "label": "Veckodigest",
+            "href": f"/seo/digest?site={selected_site}",
+            "active": active_section == "digest",
+            "icon": "clipboard-list",
+        },
+    ]
+
+
 def _seo_common_ctx(
     *,
     active_section: str,
@@ -641,8 +690,10 @@ def _seo_common_ctx(
     **extra: Any,
 ) -> dict[str, Any]:
     known_site_ids = {s["id"] for s in sites}
+    kpis_val = extra.get("kpis") if isinstance(extra.get("kpis"), dict) else None
     return _dashboard_context(
         active_seo_section=active_section,
+        seo_nav_tabs=_seo_nav_tabs(selected_site, active_section, kpis_val),
         sites=sites,
         selected_site=selected_site,
         selected_site_registered=selected_site in known_site_ids,
@@ -1445,7 +1496,7 @@ def seo_strategies():
         title = (request.form.get("title") or "").strip()
         if not title:
             _flash("Ange en titel för SEO-strategin.", "error")
-            return redirect(url_for("seo.seo_strategies"))
+            return redirect(url_for("seo.seo_strategies", site=site_id))
         market = (request.form.get("market") or "no").strip().lower()
         if market not in _VALID_MARKETS:
             market = "no"
@@ -1466,23 +1517,25 @@ def seo_strategies():
             return Response("Saknar behörighet", 403)
         except Exception as exc:
             _flash(f"Kunde inte skapa strategi: {exc}", "error")
-            return redirect(url_for("seo.seo_strategies"))
+            return redirect(url_for("seo.seo_strategies", site=site_id))
 
         if not res.get("ok"):
             _flash(str(res.get("message") or "Kunde inte skapa strategi."), "error")
         else:
             sid = str((res.get("strategy") or {}).get("strategy_id") or "")
             _flash(f"SEO-strategi {sid} skapad.", "ok")
-        return redirect(url_for("seo.seo_strategies"))
+        return redirect(url_for("seo.seo_strategies", site=site_id))
 
     if not _can_read(actor_obj):
         return Response("Saknar behörighet", 403)
 
     sites = _load_sites_list()
-    selected_site = _resolve_site_id(sites, request.args.get("site"))
+    requested_site = (request.args.get("site") or "").strip().lower()
+    selected_site = _resolve_site_id(sites, requested_site)
+    site_filter = requested_site if requested_site and requested_site in {s["id"] for s in sites} else None
     svc = _seo_service()
-    strategies = _decorate_timestamps(svc.list_strategies(limit=30))
-    campaigns = _decorate_timestamps(svc.list_campaigns(limit=30))
+    strategies = _decorate_timestamps(svc.list_strategies(site_id=site_filter, limit=30))
+    campaigns = _decorate_timestamps(svc.list_campaigns(site_id=site_filter, limit=30))
     briefs = _load_recent_research_briefs(g.actor["name"])
     return render_template(
         "seo/strategy_campaign.html",
@@ -1492,6 +1545,7 @@ def seo_strategies():
             selected_site=selected_site,
             actor_obj=actor_obj,
             active_tab="strategies",
+            kpis={"strategies_count": len(strategies), "campaigns_count": len(campaigns)},
             strategies=strategies,
             campaigns=campaigns,
             research_briefs=briefs,
@@ -1511,7 +1565,7 @@ def seo_campaigns():
         name = (request.form.get("name") or "").strip()
         if not name:
             _flash("Ange ett namn för SEO-kampanjen.", "error")
-            return redirect(url_for("seo.seo_campaigns"))
+            return redirect(url_for("seo.seo_campaigns", site=site_id))
         market = (request.form.get("market") or "no").strip().lower()
         if market not in _VALID_MARKETS:
             market = "no"
@@ -1541,23 +1595,25 @@ def seo_campaigns():
             return Response("Saknar behörighet", 403)
         except Exception as exc:
             _flash(f"Kunde inte skapa kampanj: {exc}", "error")
-            return redirect(url_for("seo.seo_campaigns"))
+            return redirect(url_for("seo.seo_campaigns", site=site_id))
 
         if not res.get("ok"):
             _flash(str(res.get("message") or "Kunde inte skapa kampanj."), "error")
         else:
             cid = str((res.get("campaign") or {}).get("campaign_id") or "")
             _flash(f"SEO-kampanj {cid} skapad.", "ok")
-        return redirect(url_for("seo.seo_campaigns"))
+        return redirect(url_for("seo.seo_campaigns", site=site_id))
 
     if not _can_read(actor_obj):
         return Response("Saknar behörighet", 403)
 
     sites = _load_sites_list()
-    selected_site = _resolve_site_id(sites, request.args.get("site"))
+    requested_site = (request.args.get("site") or "").strip().lower()
+    selected_site = _resolve_site_id(sites, requested_site)
+    site_filter = requested_site if requested_site and requested_site in {s["id"] for s in sites} else None
     svc = _seo_service()
-    strategies = _decorate_timestamps(svc.list_strategies(limit=30))
-    campaigns = _decorate_timestamps(svc.list_campaigns(limit=30))
+    strategies = _decorate_timestamps(svc.list_strategies(site_id=site_filter, limit=30))
+    campaigns = _decorate_timestamps(svc.list_campaigns(site_id=site_filter, limit=30))
     briefs = _load_recent_research_briefs(g.actor["name"])
     return render_template(
         "seo/strategy_campaign.html",
@@ -1567,6 +1623,7 @@ def seo_campaigns():
             selected_site=selected_site,
             actor_obj=actor_obj,
             active_tab="campaigns",
+            kpis={"strategies_count": len(strategies), "campaigns_count": len(campaigns)},
             strategies=strategies,
             campaigns=campaigns,
             research_briefs=briefs,
@@ -1771,7 +1828,7 @@ def seo_link_packages():
         name = (request.form.get("name") or "").strip()
         if not name:
             _flash("Ange ett namn för länkpaketet.", "error")
-            return redirect(url_for("seo.seo_link_packages"))
+            return redirect(url_for("seo.seo_link_packages", site=site_id))
         market = (request.form.get("market") or "no").strip().lower()
         if market not in _VALID_MARKETS:
             market = "no"
@@ -1779,14 +1836,14 @@ def seo_link_packages():
         budget_sek, link_count, err_msg = _parse_budget_and_links(request.form)
         if err_msg or budget_sek is None or link_count is None:
             _flash(err_msg or "Ogiltig budget eller antal länkar.", "error")
-            return redirect(url_for("seo.seo_link_packages"))
+            return redirect(url_for("seo.seo_link_packages", site=site_id))
         notes = (request.form.get("notes") or "").strip()
         selected_vendor_id = (
             request.form.get("selected_vendor_id") or request.form.get("vendor_id") or ""
         ).strip().lower() or None
         if selected_vendor_id and not VENDOR_ID_RE.fullmatch(selected_vendor_id):
             _flash("Ogiltigt leverantörs-ID för SEO-butik.", "error")
-            return redirect(url_for("seo.seo_link_packages"))
+            return redirect(url_for("seo.seo_link_packages", site=site_id))
 
         try:
             targets = _parse_link_targets(
@@ -1795,7 +1852,7 @@ def seo_link_packages():
             )
         except Exception as exc:
             _flash(f"Ogiltiga mål-rader för länkpaketet: {exc}", "error")
-            return redirect(url_for("seo.seo_link_packages"))
+            return redirect(url_for("seo.seo_link_packages", site=site_id))
 
         svc = _seo_service()
         create_kwargs: dict[str, Any] = {
@@ -1822,11 +1879,11 @@ def seo_link_packages():
             return Response("Saknar behörighet", 403)
         except Exception as exc:
             _flash(f"Kunde inte skapa länkpaket: {exc}", "error")
-            return redirect(url_for("seo.seo_link_packages"))
+            return redirect(url_for("seo.seo_link_packages", site=site_id))
 
         if not res.get("ok"):
             _flash(str(res.get("message") or "Kunde inte skapa länkpaket."), "error")
-            return redirect(url_for("seo.seo_link_packages"))
+            return redirect(url_for("seo.seo_link_packages", site=site_id))
 
         pkg = res.get("package") or {}
         pkg_id = str(pkg.get("package_id") or "")
@@ -1859,13 +1916,15 @@ def seo_link_packages():
             _flash(f"Länkpaket {pkg_id} skapat som utkast (inga externa köp görs automatiskt).", "ok")
         if SEO_LINK_ID_RE.fullmatch(pkg_id):
             return redirect(url_for("seo.seo_link_package_detail", pkg_id=pkg_id))
-        return redirect(url_for("seo.seo_link_packages"))
+        return redirect(url_for("seo.seo_link_packages", site=site_id))
 
     if not _can_read(actor_obj):
         return Response("Saknar behörighet", 403)
 
     sites = _load_sites_list()
-    selected_site = _resolve_site_id(sites, request.args.get("site"))
+    requested_site = (request.args.get("site") or "").strip().lower()
+    selected_site = _resolve_site_id(sites, requested_site)
+    site_filter = requested_site if requested_site and requested_site in {s["id"] for s in sites} else None
     prefill_market = (request.args.get("market") or "no").strip().lower()
     if prefill_market not in _VALID_MARKETS:
         prefill_market = "no"
@@ -1877,8 +1936,8 @@ def seo_link_packages():
         prefill_vendor = ""
 
     svc = _seo_service()
-    packages = _decorate_timestamps(svc.list_link_packages(limit=30))
-    campaigns = _decorate_timestamps(svc.list_campaigns(limit=30))
+    packages = _decorate_timestamps(svc.list_link_packages(site_id=site_filter, limit=30))
+    campaigns = _decorate_timestamps(svc.list_campaigns(site_id=site_filter, limit=30))
     cumulative_anchor_mix = _safe_service_call(
         svc,
         "evaluate_site_cumulative_anchor_mix",
@@ -1908,6 +1967,7 @@ def seo_link_packages():
             sites=sites,
             selected_site=selected_site,
             actor_obj=actor_obj,
+            kpis={"link_packages_count": len(packages), "campaigns_count": len(campaigns)},
             packages=packages,
             campaigns=campaigns,
             cumulative_anchor_mix=cumulative_anchor_mix,
@@ -1992,7 +2052,7 @@ def seo_link_package_detail(pkg_id: str):
         if isinstance(t_idx, int):
             ver_by_idx[t_idx] = entry
         else:
-            ver_by_idx[idx_i] = entry
+            ver_by_idx[idx_i + 1] = entry
         p_url = str(entry.get("published_url") or "").strip()
         if p_url:
             ver_by_url[p_url] = entry

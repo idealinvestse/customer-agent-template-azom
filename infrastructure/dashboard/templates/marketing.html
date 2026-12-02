@@ -5,37 +5,82 @@
 {% block page_subtitle %}Google Ads + GA4{% endblock %}
 {% block content %}
 {% set cur_days = days | default(7) %}
+{% set kind_labels = {
+  'negative': 'Negativt sökord',
+  'negative_keyword': 'Negativt sökord',
+  'budget_pace': 'Budgettempo',
+  'budget': 'Budgetjustering',
+  'pause_keyword': 'Pausa sökord',
+  'bid_adjust': 'Budjustering',
+  'waste': 'Kostnadsspill'
+} %}
+{% set rj_status_labels = {
+  'queued': 'Köad',
+  'planning': 'Planerar',
+  'searching': 'Söker',
+  'fetching': 'Hämtar',
+  'evaluating': 'Granskar',
+  'synthesizing': 'Sammanställer',
+  'running': 'Pågår',
+  'completed': 'Klar',
+  'partial': 'Delvis',
+  'cancelled': 'Avbruten',
+  'failed': 'Misslyckad'
+} %}
+{% set period_tabs = [] %}
+{% for d in days_options | default([7, 14, 30]) %}
+  {% set _ = period_tabs.append({'label': d ~ ' dagar', 'href': '/marketing?days=' ~ d, 'active': cur_days == d}) %}
+{% endfor %}
 <div class="space-y-5">
-  {% call ui.page_header("Marketing ledger", "WooCommerce är order-sanning. Ads ROAS och GA-intäkt är märkta rapporteringsvyer.") %}
-    <div class="flex items-center gap-1 rounded-lg border border-ink-700/80 bg-ink-900/70 p-1" role="navigation" aria-label="Tidsperiod">
-      {% for d in days_options | default([7, 14, 30]) %}
-      <a
-        href="/marketing?days={{ d }}"
-        class="rounded-md px-2.5 py-1 text-xs font-semibold tabular-nums transition {{ 'bg-steel-600 text-white' if cur_days == d else 'text-mist-300 hover:bg-ink-800 hover:text-mist-100' }}"
-      >{{ d }}d</a>
-      {% endfor %}
-    </div>
+  {% call ui.page_header(
+    "Marknadsföring · Marketing ledger",
+    "WooCommerce är order-sanning. Ads ROAS och GA-intäkt är märkta rapporteringsvyer."
+  ) %}
+    {{ ui.tab_bar(period_tabs, label='Tidsperiod') }}
   {% endcall %}
 
-  <!-- Status & Kill-switch strip -->
-  <section class="az-card">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <h2 class="az-section-title mb-0">Driftläge &amp; säkerhetsspärrar</h2>
+  <!-- Status, Kill-switches & Oscar Google OAuth -->
+  <section class="{{ 'az-card-oscar' if is_oscar else 'az-card' }} space-y-3">
+    {% call ui.card_header(
+      'Driftläge & säkerhetsspärrar',
+      'Ads och GA4 kör skrivskyddade läsningar när Google OAuth är ansluten. Mutationer och Measurement Protocol styrs av serverns säkerhetsspärrar.',
+      oscar=is_oscar
+    ) %}
       {% if is_oscar %}
-      <a class="az-btn-oscar az-btn-sm" href="/oscar/google">Hantera Google OAuth (GA4 &amp; GSC)</a>
+      <a class="az-btn-oscar az-btn-sm" href="/oauth/google/start">
+        {{ icon('key', 'xs') }}
+        <span>{{ 'Återanslut Google' if google_oauth_connected else 'Anslut Google' }}</span>
+      </a>
+      <a class="az-btn-secondary az-btn-sm" href="/oscar/google">
+        <span>OAuth-hubb (GA4 &amp; GSC)</span>
+      </a>
       {% endif %}
-    </div>
-    <div class="mt-2 flex flex-wrap items-center gap-2">
+    {% endcall %}
+    <div class="flex flex-wrap items-center gap-2">
       {% if runtime and runtime.mock_mode %}
         {{ ui.status_badge('warn', 'Mock-läge aktivt', show_icon=True) }}
       {% else %}
         {{ ui.status_badge('ok', 'Live läsläge', show_icon=True) }}
       {% endif %}
 
-      {% if kill_switches and kill_switches.ads_mutate_allowed %}
-        {{ ui.status_badge('warn', 'Ads-mutationer: Tillåten', title=kill_switches.ads_mutate_reason) }}
+      {% if google_oauth_connected %}
+        {{ ui.status_badge('ok', 'Google OAuth: Ansluten', show_icon=True) }}
+      {% elif google_oauth_configured %}
+        {{ ui.status_badge('warn', 'Google OAuth: Ej ansluten') }}
       {% else %}
-        {{ ui.status_badge('neutral', 'Ads-mutationer: Spärrade (läsläge)', title=kill_switches.ads_mutate_reason if kill_switches else '') }}
+        {{ ui.status_badge('neutral', 'Google OAuth: Ej konfigurerad') }}
+      {% endif %}
+
+      {% if kill_switches and kill_switches.ads_mutate_allowed %}
+        {{ ui.status_badge('warn', 'Ads-mutationer: Tillåtna', title=kill_switches.ads_mutate_reason) }}
+      {% else %}
+        {{ ui.status_badge('neutral', 'Ads-mutationer: Spärrade', title=kill_switches.ads_mutate_reason if kill_switches else '') }}
+      {% endif %}
+
+      {% if kill_switches and kill_switches.ga_mutate_allowed %}
+        {{ ui.status_badge('warn', 'GA4-mutationer: Tillåtna', title=kill_switches.ga_mutate_reason) }}
+      {% else %}
+        {{ ui.status_badge('neutral', 'GA4-mutationer: Spärrade', title=kill_switches.ga_mutate_reason if kill_switches else '') }}
       {% endif %}
 
       {% if kill_switches and kill_switches.mp_allowed %}
@@ -43,22 +88,11 @@
       {% else %}
         {{ ui.status_badge('neutral', 'MP: Spärrad', title=kill_switches.mp_reason if kill_switches else '') }}
       {% endif %}
-
-      {% if google_oauth_connected %}
-        {{ ui.status_badge('ok', 'Google OAuth: Ansluten', show_icon=True) }}
-      {% elif google_oauth_configured %}
-        {{ ui.status_badge('warn', 'Google OAuth: Konfigurerad (ej ansluten)') }}
-      {% else %}
-        {{ ui.status_badge('neutral', 'Google OAuth: Ej konfigurerad') }}
-      {% endif %}
     </div>
-    <p class="az-muted mt-2 text-xs">
-      Ads/GA4 kör live läsningar när ansluten. Mutationer och Measurement Protocol styrs av <code class="az-code">docs/MARKETING_GOOGLE.md</code>.
-    </p>
   </section>
 
   {% if section_errors %}
-  {% call ui.info_callout('warn', 'Vissa marketing-sektioner gav fel') %}
+  {% call ui.info_callout('warn', 'Vissa sektioner kunde inte laddas') %}
     <ul class="mt-1 list-disc space-y-0.5 pl-4 text-xs">
       {% for sec, msg in section_errors.items() %}
       <li><span class="font-mono">{{ sec }}</span>: {{ msg }}</li>
@@ -66,44 +100,48 @@
     </ul>
   {% endcall %}
   {% elif error %}
-  {{ ui.info_callout('warn', 'Marketing-varning', error) }}
+  {{ ui.info_callout('warn', 'Marknadsföringsvarning', error) }}
   {% endif %}
 
   {% if digest %}
   <section class="az-card">
-    <h2 class="az-section-title">Digest ({{ digest.days }}d)</h2>
-    <dl class="mt-2 grid gap-4 text-sm sm:grid-cols-2 lg:grid-cols-5">
-      <div>
+    {{ ui.card_header('Nyckeltal (' ~ digest.days ~ ' dagar)', 'Summering från Google Ads och GA4 för vald period.') }}
+    <dl class="grid gap-3 text-sm sm:grid-cols-2 lg:grid-cols-5">
+      <div class="az-inset">
         <dt class="text-xs text-mist-400">Ads kostnad</dt>
-        <dd class="mt-1 font-mono text-lg font-semibold tabular-nums text-mist-100">{{ digest.ads.cost }} {{ digest.currency }}</dd>
+        <dd class="mt-1 font-mono text-lg font-semibold tabular-nums text-mist-100">
+          {{ fmt_sv_amount(digest.ads.cost) if fmt_sv_amount is defined else digest.ads.cost }} {{ digest.currency }}
+        </dd>
       </div>
-      <div>
+      <div class="az-inset">
         <dt class="text-xs text-mist-400">Ads ROAS (märkt)</dt>
         <dd class="mt-1 font-mono text-lg font-semibold tabular-nums text-mist-100">
           {% if digest.ads.roas_ads_reported is not none %}
-          {{ ('%.2f'|format(digest.ads.roas_ads_reported|float))|replace('.', ',') }}
+          {{ ('%.2f'|format(digest.ads.roas_ads_reported|float))|replace('.', ',') }}×
           {% else %}
           —
           {% endif %}
         </dd>
       </div>
-      <div>
+      <div class="az-inset">
         <dt class="text-xs text-mist-400">MER (GA / Ads)</dt>
         <dd class="mt-1 font-mono text-lg font-semibold tabular-nums text-mist-100">
           {% if mer is not none %}
-          {{ ('%.2f'|format(mer|float))|replace('.', ',') }}
+          {{ ('%.2f'|format(mer|float))|replace('.', ',') }}×
           {% else %}
           —
           {% endif %}
         </dd>
       </div>
-      <div>
+      <div class="az-inset">
         <dt class="text-xs text-mist-400">GA köp</dt>
         <dd class="mt-1 font-mono text-lg font-semibold tabular-nums text-mist-100">{{ digest.ga4.ecommerce_purchases }}</dd>
       </div>
-      <div>
+      <div class="az-inset">
         <dt class="text-xs text-mist-400">GA intäkt (märkt)</dt>
-        <dd class="mt-1 font-mono text-lg font-semibold tabular-nums text-mist-100">{{ digest.ga4.purchase_revenue }} {{ digest.currency }}</dd>
+        <dd class="mt-1 font-mono text-lg font-semibold tabular-nums text-mist-100">
+          {{ fmt_sv_amount(digest.ga4.purchase_revenue) if fmt_sv_amount is defined else digest.ga4.purchase_revenue }} {{ digest.currency }}
+        </dd>
       </div>
     </dl>
   </section>
@@ -112,19 +150,19 @@
   <div class="grid gap-5 lg:grid-cols-2">
     {% if health %}
     <section class="az-card">
-      <h2 class="az-section-title">Spårningshälsa</h2>
+      {{ ui.card_header('Spårningshälsa', 'Kontroll av köphändelser, kontolänkning och tratt.') }}
       <dl class="space-y-2.5 text-sm">
-        <div class="flex items-center justify-between gap-2">
-          <dt class="text-mist-300">Purchase key event</dt>
-          <dd>{{ ui.status_badge('ok' if health.labels.purchase_key_event else 'warn', fmt_sv_bool(health.labels.purchase_key_event)) }}</dd>
+        <div class="az-inset flex items-center justify-between gap-2">
+          <dt class="text-mist-200">Köphändelse (Purchase key event)</dt>
+          <dd>{{ ui.status_badge('ok' if health.labels.purchase_key_event else 'warn', fmt_sv_bool(health.labels.purchase_key_event), show_icon=True) }}</dd>
         </div>
-        <div class="flex items-center justify-between gap-2">
-          <dt class="text-mist-300">Ads ↔ GA-länk</dt>
-          <dd>{{ ui.status_badge('ok' if health.labels.ads_linked else 'warn', fmt_sv_bool(health.labels.ads_linked)) }}</dd>
+        <div class="az-inset flex items-center justify-between gap-2">
+          <dt class="text-mist-200">Ads ↔ GA4-länkning</dt>
+          <dd>{{ ui.status_badge('ok' if health.labels.ads_linked else 'warn', fmt_sv_bool(health.labels.ads_linked), show_icon=True) }}</dd>
         </div>
-        <div class="flex items-center justify-between gap-2">
-          <dt class="text-mist-300">Funnel ok</dt>
-          <dd>{{ ui.status_badge('ok' if health.labels.funnel_ok else 'warn', fmt_sv_bool(health.labels.funnel_ok)) }}</dd>
+        <div class="az-inset flex items-center justify-between gap-2">
+          <dt class="text-mist-200">E-handelstratt komplett</dt>
+          <dd>{{ ui.status_badge('ok' if health.labels.funnel_ok else 'warn', fmt_sv_bool(health.labels.funnel_ok), show_icon=True) }}</dd>
         </div>
       </dl>
       {% if health.ecommerce_events and health.ecommerce_events.missing_expected %}
@@ -137,37 +175,36 @@
 
     {% if consistency %}
     <section class="az-card">
-      <h2 class="az-section-title">Konsistens Woo ↔ GA ↔ Ads</h2>
-      <p class="az-muted text-xs">{{ consistency.truth_note }}</p>
-      <dl class="mt-3 grid grid-cols-3 gap-3 text-sm">
-        <div class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3">
-          <dt class="text-xs text-mist-400">Woo (sanning)</dt>
+      {{ ui.card_header('Konsistens Woo ↔ GA4 ↔ Ads', consistency.truth_note) }}
+      <dl class="grid grid-cols-1 gap-3 text-sm sm:grid-cols-3">
+        <div class="az-inset">
+          <dt class="text-xs text-mist-400">WooCommerce (sanning)</dt>
           <dd class="mt-1 font-mono text-lg font-semibold tabular-nums text-mist-100">{{ consistency.counts.woo_purchases }}</dd>
         </div>
-        <div class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3">
-          <dt class="text-xs text-mist-400">GA4</dt>
+        <div class="az-inset">
+          <dt class="text-xs text-mist-400">GA4 köp</dt>
           <dd class="mt-1 font-mono text-lg font-semibold tabular-nums text-mist-100">{{ consistency.counts.ga_ecommerce_purchases }}</dd>
         </div>
-        <div class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3">
-          <dt class="text-xs text-mist-400">Ads</dt>
+        <div class="az-inset">
+          <dt class="text-xs text-mist-400">Ads konverteringar</dt>
           <dd class="mt-1 font-mono text-lg font-semibold tabular-nums text-mist-100">{{ consistency.counts.ads_conversions }}</dd>
         </div>
       </dl>
       <div class="mt-3 flex flex-wrap gap-2">
         {% for band_lbl, band_val in [
-          ('Woo/GA', consistency.divergence.woo_vs_ga),
+          ('Woo/GA4', consistency.divergence.woo_vs_ga),
           ('Woo/Ads', consistency.divergence.woo_vs_ads),
-          ('GA/Ads', consistency.divergence.ga_vs_ads),
+          ('GA4/Ads', consistency.divergence.ga_vs_ads),
         ] %}
           {% set bv = (band_val or '') | string | lower %}
           {% if bv in ('ok', 'green', 'low', 'aligned') %}
-            {{ ui.status_badge('ok', band_lbl ~ ': ' ~ band_val) }}
+            {{ ui.status_badge('ok', band_lbl ~ ': I linje', title=band_val) }}
           {% elif bv in ('warn', 'yellow', 'medium', 'moderate') %}
-            {{ ui.status_badge('warn', band_lbl ~ ': ' ~ band_val) }}
+            {{ ui.status_badge('warn', band_lbl ~ ': Måttlig avvikelse', title=band_val) }}
           {% elif bv in ('high', 'red', 'error', 'critical') %}
-            {{ ui.status_badge('error', band_lbl ~ ': ' ~ band_val) }}
+            {{ ui.status_badge('error', band_lbl ~ ': Hög avvikelse', title=band_val) }}
           {% else %}
-            {{ ui.status_badge('neutral', band_lbl ~ ': ' ~ band_val) }}
+            {{ ui.status_badge('neutral', band_lbl ~ ': ' ~ (band_val or 'Okänd')) }}
           {% endif %}
         {% endfor %}
       </div>
@@ -175,104 +212,114 @@
     {% endif %}
   </div>
 
-  <!-- Open Suggests (always includes Build button) -->
+  <!-- Open Suggests -->
   <section class="az-card space-y-4">
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <h2 class="az-section-title mb-0">Öppna förslag ({{ suggests | length }})</h2>
+    {% call ui.card_header('Öppna förslag (' ~ (suggests | length) ~ ')', 'Förslag på negativa sökord och budgettempo som granskas innan körning.') %}
+      {% if can_suggest %}
       <form method="post" action="/marketing/suggests/build">
         <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
-        <button type="submit" class="az-btn-secondary az-btn-sm" data-busy-label="Bygger förslag...">
+        <input type="hidden" name="days" value="{{ cur_days }}" />
+        <button type="submit" class="{{ 'az-btn-primary' if not suggests else 'az-btn-secondary' }} az-btn-sm" data-busy-label="Bygger förslag...">
           {{ icon('refresh', 'xs') }}
           <span>Bygg förslag</span>
         </button>
       </form>
-    </div>
+      {% endif %}
+    {% endcall %}
 
     {% if not can_mutate %}
-    {{ ui.info_callout('info', 'Rollbegränsning (viewer)', 'Jonatan kan bygga förslag, neka eller godkänna negativa sökord (MARKETING_SUGGEST). Övriga Ads-mutationer kräver Oscar (MARKETING_MUTATE) samt öppen kill-switch.') }}
+    {{ ui.info_callout('info', 'Rollbegränsning (läsare)', 'Jonatan kan bygga förslag, neka eller godkänna negativa sökord (MARKETING_SUGGEST). Övriga Ads-mutationer kräver Oscar (MARKETING_MUTATE) samt öppen kill-switch.') }}
     {% endif %}
 
     {% if suggests %}
     <ul class="space-y-3 text-sm">
       {% for s in suggests %}
-      <li class="rounded-lg border border-ink-700/80 bg-ink-950/60 p-4 space-y-2.5">
+      {% set skind = (s.kind or '') | lower %}
+      <li class="az-subcard space-y-3">
         <div class="flex flex-wrap items-start justify-between gap-2">
-          <div>
+          <div class="min-w-0">
             <div class="flex flex-wrap items-center gap-2">
               <strong class="text-mist-100">{{ s.title }}</strong>
-              {{ ui.status_badge('info', s.kind) }}
+              {{ ui.status_badge('info', kind_labels.get(skind, s.kind or 'Förslag'), title=s.kind) }}
             </div>
             <p class="az-muted mt-1 text-xs">{{ s.reason }}</p>
           </div>
-          <span class="font-mono text-xs text-mist-400">{{ s.id[:8] }}</span>
+          <code class="az-code shrink-0">{{ s.id[:8] }}</code>
         </div>
 
         {% if s.evidence or s.payload %}
-        <details class="rounded border border-ink-700/60 bg-ink-900/60 p-2.5 text-xs">
-          <summary class="cursor-pointer font-medium text-steel-300">Visa evidens &amp; payload</summary>
-          <div class="mt-2 grid gap-3 md:grid-cols-2">
+        {% call ui.disclosure('Visa evidens & tekniska detaljer') %}
+          <div class="grid gap-3 md:grid-cols-2">
             {% if s.evidence %}
-            <div>
-              <p class="mb-1 font-semibold text-mist-300">Evidens</p>
-              <pre class="overflow-x-auto whitespace-pre-wrap font-mono text-xs text-mist-300">{{ fmt_json(s.evidence) }}</pre>
+            <div class="min-w-0">
+              <p class="mb-1 text-xs font-semibold text-mist-300">Evidens</p>
+              <pre class="az-pre">{{ fmt_json(s.evidence) }}</pre>
             </div>
             {% endif %}
             {% if s.payload %}
-            <div>
-              <p class="mb-1 font-semibold text-mist-300">Payload</p>
-              <pre class="overflow-x-auto whitespace-pre-wrap font-mono text-xs text-mist-300">{{ fmt_json(s.payload) }}</pre>
+            <div class="min-w-0">
+              <p class="mb-1 text-xs font-semibold text-mist-300">Teknisk data</p>
+              <pre class="az-pre">{{ fmt_json(s.payload) }}</pre>
             </div>
             {% endif %}
           </div>
-        </details>
+        {% endcall %}
         {% endif %}
 
-        <div class="flex flex-wrap items-center gap-2 pt-1">
-          <form method="post" action="/marketing/suggests/{{ s.id }}/deny">
-            <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
-            <button type="submit" class="az-btn-secondary az-btn-sm" data-busy-label="Nekar...">Neka</button>
-          </form>
-
+        {% if can_suggest or can_mutate or is_oscar %}
+        <div class="az-btn-group pt-1">
           {% if is_oscar or can_mutate or (can_suggest and s.kind == 'negative') %}
           <form method="post" action="/marketing/suggests/{{ s.id }}/approve">
             <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
+            <input type="hidden" name="days" value="{{ cur_days }}" />
             <button
               type="submit"
-              class="az-btn-primary az-btn-sm"
+              class="{{ 'az-btn-oscar' if (is_oscar and s.kind != 'negative') else 'az-btn-primary' }} az-btn-sm"
               data-confirm="Godkänn och kör mutation för '{{ s.title }}'? Kill-switch och behörighet kontrolleras på servern."
               data-confirm-title="Godkänn marketing-mutation"
               data-confirm-ok="Godkänn &amp; kör"
               data-confirm-danger="1"
               data-busy-label="Kör..."
-            >Godkänn &amp; kör</button>
+            >
+              {{ icon('check', 'xs') }}
+              <span>Godkänn &amp; kör</span>
+            </button>
           </form>
           {% else %}
-          <span class="text-xs text-mist-400">Kräver Oscar för att godkänna ({{ s.kind }})</span>
+          <span class="text-xs text-mist-400">Kräver Oscar för att godkänna ({{ kind_labels.get(skind, s.kind) }})</span>
+          {% endif %}
+
+          {% if can_suggest %}
+          <form method="post" action="/marketing/suggests/{{ s.id }}/deny">
+            <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
+            <input type="hidden" name="days" value="{{ cur_days }}" />
+            <button type="submit" class="az-btn-secondary az-btn-sm" data-busy-label="Nekar...">Neka</button>
+          </form>
           {% endif %}
         </div>
+        {% endif %}
       </li>
       {% endfor %}
     </ul>
     {% else %}
-    {{ ui.empty_state('Inga öppna marketing-förslag', 'Klicka på "Bygg förslag" ovan för att analysera waste och pacing.', icon_name='trending-up') }}
+    {{ ui.empty_state('Inga öppna marknadsföringsförslag', 'Klicka på "Bygg förslag" ovan för att analysera kostnadsspill och budgettempo.', icon_name='trending-up') }}
     {% endif %}
   </section>
 
   <!-- Marknads- & konkurrentresearch -->
   <section class="az-card space-y-4" data-marketing-research="true">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <div>
-        <h2 class="az-section-title mb-1">Marknads- &amp; konkurrentresearch</h2>
-        <p class="az-muted text-xs">Kör extern research för Google Ads/GA4-uppdateringar, säsongstrender eller nordiska konkurrenter (skrivskyddat).</p>
-      </div>
-      <a class="az-btn-secondary az-btn-sm" href="/research">Öppna Research-hubb</a>
-    </div>
+    {% call ui.card_header('Marknads- & konkurrentresearch', 'Kör extern research för Google Ads/GA4-uppdateringar, säsongstrender eller nordiska konkurrenter (skrivskyddat).') %}
+      <a class="az-btn-secondary az-btn-sm" href="/research">
+        {{ icon('search', 'xs') }}
+        <span>Öppna Research-hubb</span>
+      </a>
+    {% endcall %}
 
-    <form method="post" action="/research/jobs" class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 lg:items-end">
+    <form method="post" action="/research/jobs" class="grid gap-3 sm:grid-cols-2 lg:grid-cols-12 lg:items-end">
       <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
       <input type="hidden" name="target_ref" value="marketing:general" />
-      <input type="hidden" name="next_url" value="/marketing" />
-      <div class="sm:col-span-2">
+      <input type="hidden" name="next_url" value="/marketing{{ ('?days=' ~ cur_days) if cur_days != 7 else '' }}" />
+      <div class="sm:col-span-2 lg:col-span-5">
         <label class="az-label" for="mkt-research-topic">Ämne</label>
         <input
           id="mkt-research-topic"
@@ -280,26 +327,29 @@
           type="text"
           maxlength="300"
           required
-          class="az-input text-xs"
+          class="az-input"
           placeholder="T.ex. Google Ads Consent Mode v2 krav Sverige 2026"
         />
       </div>
-      <div>
+      <div class="lg:col-span-3">
         <label class="az-label" for="mkt-research-profile">Profil</label>
-        <select id="mkt-research-profile" name="profile_id" class="az-select text-xs">
+        <select id="mkt-research-profile" name="profile_id" class="az-select">
           <option value="auto">Automatisk (rekommenderad)</option>
-          <option value="marketing_intel" selected>marketing_intel</option>
-          <option value="competitor_market">competitor_market</option>
-          <option value="seo_content_radar">seo_content_radar</option>
+          <option value="marketing_intel" selected>Marknadsanalys (marketing_intel)</option>
+          <option value="competitor_market">Konkurrenter (competitor_market)</option>
+          <option value="seo_content_radar">SEO-radar (seo_content_radar)</option>
         </select>
       </div>
-      <div class="flex gap-2">
-        <select name="market" aria-label="Marknad" class="az-select text-xs">
-          <option value="SE" selected>SE</option>
-          <option value="NO">NO</option>
-          <option value="DK">DK</option>
+      <div class="lg:col-span-2">
+        <label class="az-label" for="mkt-research-market">Marknad</label>
+        <select id="mkt-research-market" name="market" class="az-select">
+          <option value="SE" selected>SE (Sverige)</option>
+          <option value="NO">NO (Norge)</option>
+          <option value="DK">DK (Danmark)</option>
         </select>
-        <button type="submit" class="az-btn-primary az-btn-sm shrink-0" data-busy-label="Startar...">
+      </div>
+      <div class="lg:col-span-2">
+        <button type="submit" class="az-btn-primary w-full" data-busy-label="Startar...">
           {{ icon('search', 'xs') }}
           <span>Starta</span>
         </button>
@@ -313,15 +363,15 @@
       {% set rj_id = rj.research_id or rj.id %}
       {% set rj_topic = (rj.topic if (rj.topic is defined and rj.topic) else none) or (rj.spec.topic if (rj.spec is defined and rj.spec and rj.spec.topic is defined) else rj_id) %}
       {% set rj_profile = (rj.profile_id if (rj.profile_id is defined and rj.profile_id) else none) or (rj.spec.profile_id if (rj.spec is defined and rj.spec and rj.spec.profile_id is defined) else 'marketing_intel') %}
-      <li class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-ink-700/70 bg-ink-950/60 px-3 py-2">
+      <li class="az-inset flex flex-wrap items-center justify-between gap-2">
         <div class="min-w-0">
-          <a class="font-medium text-steel-300 hover:underline" href="/research/{{ rj_id }}">
+          <a class="font-medium text-steel-300 hover:text-steel-200 hover:underline" href="/research/{{ rj_id }}">
             {{ rj_topic }}
           </a>
           <div class="font-mono text-mist-400">{{ rj_id }} · {{ rj_profile }}</div>
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
-          {{ ui.status_badge('ok' if rj.status == 'completed' else ('warn' if rj.status in ['partial', 'cancelled'] else ('error' if rj.status == 'failed' else 'info')), rj.status) }}
+          {{ ui.status_badge(rj.status, rj_status_labels.get(rj.status, rj.status), title=rj.status) }}
           {% if rj.evidence_status %}
           {{ ui.status_badge('neutral', rj.evidence_status) }}
           {% endif %}
@@ -333,25 +383,5 @@
     <p class="az-muted text-xs">Inga marknadsresearch-jobb startade ännu.</p>
     {% endif %}
   </section>
-
-  {% if is_oscar %}
-  <section class="az-card-oscar flex flex-wrap items-center justify-between gap-3">
-    <div>
-      <h2 class="az-section-title mb-1 text-oscar-400">Oscar · Google Marketing OAuth</h2>
-      <p class="az-muted text-xs">
-        Status:
-        {% if google_oauth_connected %}Ansluten (tokens lagrade)
-        {% elif google_oauth_configured %}Konfigurerad — ej ansluten ännu
-        {% else %}Ej konfigurerad i secrets.env{% endif %}
-      </p>
-    </div>
-    <div class="flex flex-wrap items-center gap-2">
-      <a class="az-btn-oscar az-btn-sm" href="/oauth/google/start">
-        {{ 'Återanslut Google marketing' if google_oauth_connected else 'Anslut Google marketing' }}
-      </a>
-      <a class="az-btn-secondary az-btn-sm" href="/oscar/google">Google OAuth-hubb</a>
-    </div>
-  </section>
-  {% endif %}
 </div>
 {% endblock %}

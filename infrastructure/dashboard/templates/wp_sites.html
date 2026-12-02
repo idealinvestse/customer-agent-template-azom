@@ -17,7 +17,7 @@
   {% endif %}
 
   <section class="az-card space-y-4">
-    <h2 class="font-display text-base font-semibold text-mist-100">Registrerade webbplatser</h2>
+    {{ ui.card_header("Registrerade webbplatser", (sites | length) ~ " sajter i registret") }}
     {% if sites %}
     <div class="az-table-wrap" tabindex="0" role="region" aria-label="WordPress-webbplatser">
       <table class="az-table">
@@ -40,10 +40,10 @@
               <div class="font-mono text-xs text-mist-400">{{ site.id }}</div>
             </td>
             <td>
-              {{ ui.status_badge('warn' if site.environment == 'production' else 'info', site.environment) }}
+              {{ ui.status_badge('warn' if site.environment == 'production' else 'info', 'Produktion' if site.environment == 'production' else ('Staging' if site.environment == 'staging' else site.environment)) }}
             </td>
-            <td class="text-xs text-mist-300 tabular-nums">{{ fmt_dt(site.last_check) or site.last_check or 'ingen' }}</td>
-            <td class="font-mono text-xs text-mist-200">WP {{ site.wordpress_version or 'okänd' }} · PHP {{ site.php_version or 'okänd' }}</td>
+            <td class="text-xs text-mist-300 tabular-nums whitespace-nowrap">{{ fmt_dt(site.last_check) or site.last_check or 'ingen' }}</td>
+            <td class="font-mono text-xs text-mist-200 whitespace-nowrap">WP {{ site.wordpress_version or 'okänd' }} · PHP {{ site.php_version or 'okänd' }}</td>
             <td>{{ ui.status_badge('neutral', 'okänd') }}</td>
             <td>
               {% if site.backup.result == 'verified' %}
@@ -56,7 +56,7 @@
               <span class="az-badge az-badge-neutral" data-tone="attention" data-backup="{{ site.backup.result }}">okänd</span>
               {% endif %}
             </td>
-            <td class="tabular-nums">
+            <td class="tabular-nums whitespace-nowrap">
               {% if site.open_incidents %}
                 {{ ui.status_badge('error', site.open_incidents ~ (' · nere' if site.down else ' öppna')) }}
               {% elif site.down %}

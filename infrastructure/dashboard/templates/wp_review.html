@@ -14,10 +14,12 @@
   data-label="{{ label }}"
   data-status="{{ plan.status if plan else '' }}"
 >
+  {% set plan_st_low = (plan.status if plan else '') | lower %}
+  {% set plan_st_tone = 'ok' if plan_st_low in ['tests_passed', 'staged', 'deployed', 'applied', 'passed'] else ('error' if plan_st_low in ['failed', 'rejected', 'expired', 'blocked'] else ('warn' if plan_st_low in ['pending', 'production_review'] else 'info')) %}
   {% if plan %}
   {{ ui.breadcrumb([
     {'label': 'Webbplatser', 'href': url_for('wp_sites')},
-    {'label': plan.site_id, 'href': url_for('wp_site_detail', site_id=plan.site_id)},
+    {'label': site_display_name | default(plan.site_id), 'href': url_for('wp_site_detail', site_id=plan.site_id)},
     {'label': 'Granskning ' ~ plan.plan_id}
   ]) }}
   {% endif %}
@@ -26,7 +28,7 @@
     "Granskning av arbetsyta",
     "Länken kräver inloggning och ger inte i sig behörighet. Datat i en förhandsvisning är syntetiskt och är inte live-sajten. Produktion skriver inte förrän backup och återställning är verifierade.",
     badge_text=plan.status if plan else none,
-    badge_tone='info'
+    badge_tone=plan_st_tone
   ) %}
     {% if plan %}
     {% if has_interactive_preview %}
@@ -41,6 +43,25 @@
     <a class="az-btn-secondary az-btn-sm" href="{{ url_for('wp_site_detail', site_id=plan.site_id) }}">{{ icon('arrow-left', 'xs') }}<span>Tillbaka till sajt</span></a>
     {% endif %}
   {% endcall %}
+
+  {% if plan %}
+  {{ ui.tab_bar([
+    {'label': 'Översikt', 'href': url_for('wp_site_detail', site_id=plan.site_id), 'active': True},
+    {'label': 'Plugins & MU', 'href': url_for('wp_plugins', site_id=plan.site_id), 'active': False},
+    {'label': 'Tema- och pluginfiler', 'href': url_for('wp_files', site_id=plan.site_id), 'active': False},
+    {'label': 'SSH-inställningar', 'href': url_for('wp_ssh', site_id=plan.site_id), 'active': False},
+    {'label': 'Ändringar & Återställning', 'href': url_for('wp_changes', site_id=plan.site_id), 'active': False},
+    {'label': 'SEO Studio', 'href': '/seo?site=' ~ plan.site_id, 'active': False},
+  ], label='Webbplatsflikar') }}
+
+  <nav aria-label="Hoppa till sektion" class="flex flex-wrap items-center gap-1.5">
+    <a class="az-pill" href="#review-status">Status &amp; Kontroller</a>
+    {% if can_review %}<a class="az-pill" href="#review-diff">Diff</a>{% endif %}
+    {% if can_review or comments %}<a class="az-pill" href="#review-comments">Synpunkter ({{ (comments or []) | length }})</a>{% endif %}
+    {% if can_drill or can_review %}<a class="az-pill" href="#review-actions">Åtgärder &amp; Beslut</a>{% endif %}
+    {% if (has_live_overlay_preview and live_overlay_screenshots) or (has_sandbox_smoke and sandbox_screenshots) %}<a class="az-pill" href="#review-preview">Förhandsvisning</a>{% endif %}
+  </nav>
+  {% endif %}
 
   {% if review_feedback and review_feedback.message %}
     {{ ui.flash_banner('ok' if review_feedback.ok else 'error', review_feedback.message, dismissible=False) }}
@@ -110,9 +131,9 @@
   {% endif %}
 
   <!-- Status header card -->
-  <section class="az-card space-y-4">
+  <section id="review-status" class="az-card space-y-4">
     <div class="flex flex-wrap items-center gap-2">
-      {{ ui.status_badge('info', 'Status: ' ~ (plan.status or '—')) }}
+      {{ ui.status_badge(plan_st_tone, 'Status: ' ~ (plan.status or '—')) }}
       {{ ui.status_badge('ok' if plan.check_run and plan.check_run.published else 'neutral', 'Publicerade kontroller: ' ~ ('Ja' if plan.check_run and plan.check_run.published else 'Nej')) }}
       {{ ui.status_badge('warn', 'Läge: ' ~ (label or 'mock')) }}
       {{ ui.status_badge('neutral', 'Giltig till: ' ~ (expires_at_fmt or fmt_dt(plan.expires_at) or '—')) }}
@@ -294,10 +315,10 @@
   </section>
 
   {% if can_review %}
-  <section class="az-card space-y-3">
-    <h2 class="font-display text-base font-semibold text-mist-100">Diff</h2>
+  <section id="review-diff" class="az-card space-y-3">
+    {{ ui.card_header("Diff") }}
     {% if diff %}
-    <pre class="overflow-x-auto rounded-lg border border-ink-700 bg-ink-950 p-4 font-mono text-xs text-mist-100 whitespace-pre-wrap">{{ diff }}</pre>
+    <pre class="az-pre-scroll">{{ diff }}</pre>
     {% else %}
     <p class="az-muted">Ingen diff finns för den här planen.</p>
     {% endif %}
@@ -306,7 +327,7 @@
 
   <!-- Synpunkter (visas när can_review eller kommentarer finns) -->
   {% if can_review or comments %}
-  <section class="az-card space-y-4">
+  <section id="review-comments" class="az-card space-y-4">
     <h2 class="font-display text-base font-semibold text-mist-100">Synpunkter ({{ (comments or []) | length }})</h2>
     {% if comments %}
     <ul class="space-y-2">
@@ -351,18 +372,18 @@
 
   <!-- Åtgärdspanel: Kontroller & Förhandsvisning (can_drill) + Godkännande (can_review) -->
   {% if can_drill or can_review %}
-  <div class="grid gap-5 md:grid-cols-2">
+  <div id="review-actions" class="grid gap-5 md:grid-cols-2">
     {% if can_drill %}
     <section class="az-card space-y-4">
-      <h2 class="font-display text-base font-semibold text-mist-100">Kontroller &amp; Förhandsvisning</h2>
-      <div class="space-y-3 border-b border-ink-700/80 pb-4">
+      {{ ui.card_header("Kontroller & Förhandsvisning") }}
+      <div class="az-subcard space-y-3">
         <p class="az-muted text-xs">Körningen bokför serverns katalog. Ett saknat verktyg blir inte godkänt.</p>
         <form method="post" action="{{ url_for('wp_review_checks', site_id=plan.site_id, plan_id=plan.plan_id) }}">
           <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
           <button class="az-btn-primary az-btn-sm" type="submit" data-review-action="checks" data-busy-label="Kör kontroller...">Kör kontroller</button>
         </form>
       </div>
-      <div class="space-y-3">
+      <div class="az-subcard space-y-3">
         <p class="az-muted text-xs">Skapar en isolerad lokal sandlådeförhandsvisning om alla nödvändiga kontroller har passerat.</p>
         <form method="post" action="{{ url_for('wp_review_preview', site_id=plan.site_id, plan_id=plan.plan_id) }}">
           <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
@@ -374,65 +395,65 @@
 
     {% if can_review %}
     <section class="az-card-oscar space-y-4">
-      <h2 class="font-display text-base font-semibold text-oscar-300">Granskningsbeslut &amp; Tid (Oscar)</h2>
-      <div class="flex flex-wrap gap-2">
-        <form method="post" action="{{ url_for('wp_review_staging', site_id=plan.site_id, plan_id=plan.plan_id) }}">
-          <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
-          <input type="hidden" name="base_sha256" value="{{ plan.base_sha256 }}" />
-          <input type="hidden" name="work_sha256" value="{{ plan.work_sha256 }}" />
-          <button
-            class="az-btn-oscar az-btn-sm"
-            type="submit"
-            data-review-action="staging"
-            data-confirm="Tillämpa ändringarna i {{ plan.plan_id }} till lokal staging?"
-            data-confirm-title="Godkänn lokal staging"
-            data-confirm-ok="Godkänn staging"
-            data-busy-label="Godkänner..."
-          >Godkänn lokal staging</button>
-        </form>
+      {{ ui.card_header("Granskningsbeslut & Tid (Oscar)", oscar=True) }}
 
-        <form method="post" action="{{ url_for('wp_review_extend', site_id=plan.site_id, plan_id=plan.plan_id) }}">
-          <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
-          <button class="az-btn-secondary az-btn-sm" type="submit" data-review-action="extend" data-busy-label="Förlänger...">Förläng tolv timmar</button>
-        </form>
+      <div class="az-subcard space-y-2.5">
+        <h3 class="text-xs font-semibold uppercase tracking-wider text-mist-300">1. Staging &amp; giltighet</h3>
+        <div class="az-btn-group">
+          <form method="post" action="{{ url_for('wp_review_staging', site_id=plan.site_id, plan_id=plan.plan_id) }}">
+            <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
+            <input type="hidden" name="base_sha256" value="{{ plan.base_sha256 }}" />
+            <input type="hidden" name="work_sha256" value="{{ plan.work_sha256 }}" />
+            <button
+              class="az-btn-oscar az-btn-sm"
+              type="submit"
+              data-review-action="staging"
+              data-confirm="Tillämpa ändringarna i {{ plan.plan_id }} till lokal staging?"
+              data-confirm-title="Godkänn lokal staging"
+              data-confirm-ok="Godkänn staging"
+              data-busy-label="Godkänner..."
+            >Godkänn lokal staging</button>
+          </form>
+
+          <form method="post" action="{{ url_for('wp_review_extend', site_id=plan.site_id, plan_id=plan.plan_id) }}">
+            <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
+            <button class="az-btn-secondary az-btn-sm" type="submit" data-review-action="extend" data-busy-label="Förlänger...">Förläng tolv timmar</button>
+          </form>
+        </div>
       </div>
 
-      <div class="border-t border-ink-700/80 pt-3 space-y-2">
-        <p class="az-muted text-xs">Produktion är spärrad tills verifierad backup och återställning finns (<code class="az-code font-mono">RestoreNotInMvp</code>).</p>
-        <form method="post" action="{{ url_for('wp_review_production', site_id=plan.site_id, plan_id=plan.plan_id) }}">
-          <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
-          <input type="hidden" name="base_sha256" value="{{ plan.base_sha256 }}" />
-          <input type="hidden" name="work_sha256" value="{{ plan.work_sha256 }}" />
-          <button class="az-btn-secondary az-btn-sm border-warn/40 text-warn hover:bg-warn/10" type="submit" data-review-action="production" data-busy-label="Kontrollerar...">Begär produktion</button>
-        </form>
-      </div>
-
-      <div class="border-t border-ink-700/80 pt-3 space-y-2" data-deploy-live-panel="true">
-        <p class="az-muted text-xs">Kontrollerad deploy via <strong>Azom Ops Bridge</strong> eller <strong>*-wp-deployer SFTP</strong> med automatiskt snapshot i <a class="text-steel-300 hover:underline" href="{{ url_for('wp_changes', site_id=plan.site_id) }}">Ändringsloggen</a>.</p>
+      {% set can_deploy_live = plan.status in ['tests_passed', 'staged', 'production_review'] %}
+      <div class="az-subcard space-y-2.5" data-deploy-live-panel="true">
+        <h3 class="text-xs font-semibold uppercase tracking-wider text-oscar-300">2. Kontrollerad deploy med snapshot</h3>
+        <p class="az-muted text-xs">Deploy via <strong>Azom Ops Bridge</strong> eller <strong>*-wp-deployer SFTP</strong> med automatiskt före-snapshot i <a class="text-steel-300 hover:underline" href="{{ url_for('wp_changes', site_id=plan.site_id) }}">Ändringsloggen</a>.</p>
         <form method="post" action="{{ url_for('wp_review_deploy_live', site_id=plan.site_id, plan_id=plan.plan_id) }}" class="flex flex-wrap items-center gap-2">
           <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
           <input type="hidden" name="base_sha256" value="{{ plan.base_sha256 }}" />
           <input type="hidden" name="work_sha256" value="{{ plan.work_sha256 }}" />
-          <select name="transport_mode" aria-label="Deploy-transport" class="az-select text-xs">
+          <select name="transport_mode" aria-label="Deploy-transport" class="az-select-auto text-xs">
             <option value="auto" selected>Auto (Bridge / SFTP)</option>
             <option value="bridge">Azom Ops Bridge</option>
             <option value="sftp_deploy">*-wp-deployer SFTP</option>
           </select>
           <button
-            class="az-btn-oscar az-btn-sm"
+            class="az-btn-oscar az-btn-sm shrink-0"
             type="submit"
             data-review-action="deploy-live"
-            {% if plan.status not in ['tests_passed', 'staged', 'production_review'] %}disabled aria-disabled="true"{% endif %}
+            {% if not can_deploy_live %}disabled aria-disabled="true"{% endif %}
             data-confirm="Deploya {{ plan.plan_id }} med automatiskt före-snapshot och hälsokontroll?"
             data-confirm-title="Deploya med snapshot"
             data-confirm-ok="Deploya"
             data-busy-label="Deployar..."
           >Deploya med snapshot</button>
         </form>
+        {% if not can_deploy_live %}
+        <p class="text-xs text-warn">Kräver godkända kontroller eller staging först (aktuell status: <code class="az-code font-mono">{{ plan.status or '—' }}</code>).</p>
+        {% endif %}
       </div>
 
       {% if (page_draft or is_standalone_page) and not (draft_page and draft_page.get('id')) %}
-      <div class="border-t border-ink-700/80 pt-3 space-y-2.5" data-push-draft-section="true">
+      <div class="az-subcard space-y-2.5" data-push-draft-section="true">
+        <h3 class="text-xs font-semibold uppercase tracking-wider text-mist-300">Sidutkast till WordPress</h3>
         <p class="az-muted text-xs">Skapar endast ett WordPress-utkast (<code class="az-code font-mono">status="draft"</code>) — publicerar aldrig automatiskt.</p>
         <form method="post" action="{{ url_for('wp_review_push_draft', site_id=plan.site_id, plan_id=plan.plan_id) }}">
           <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
@@ -450,6 +471,20 @@
         </form>
       </div>
       {% endif %}
+
+      <div class="az-inset border-warn/30 space-y-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h3 class="text-xs font-semibold uppercase tracking-wider text-warn">Legacy produktionsspärr</h3>
+          {{ ui.status_badge('warn', 'RestoreNotInMvp') }}
+        </div>
+        <p class="az-muted text-xs">Direkt produktionsbegäran är spärrad tills verifierad off-site backup och full återställning finns.</p>
+        <form method="post" action="{{ url_for('wp_review_production', site_id=plan.site_id, plan_id=plan.plan_id) }}">
+          <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
+          <input type="hidden" name="base_sha256" value="{{ plan.base_sha256 }}" />
+          <input type="hidden" name="work_sha256" value="{{ plan.work_sha256 }}" />
+          <button class="az-btn-secondary az-btn-sm border-warn/40 text-warn hover:bg-warn/10" type="submit" data-review-action="production" data-busy-label="Kontrollerar...">Begär produktion</button>
+        </form>
+      </div>
 
       {% if draft_page %}
       <div class="rounded-xl border border-ok/30 bg-teal-500/15 p-3.5 space-y-2" data-draft-page-card="true">
@@ -484,6 +519,7 @@
 
   {% if has_live_overlay_preview and live_overlay_screenshots %}
   <section
+    id="review-preview"
     class="az-card space-y-5"
     data-live-overlay-gallery="true"
     {% if is_standalone_page %}data-standalone-gallery="true"{% endif %}
@@ -673,15 +709,15 @@
         <label class="az-label" for="wp-review-research-profile">Profil</label>
         <select id="wp-review-research-profile" name="profile_id" class="az-select text-xs">
           <option value="auto">Automatisk (rekommenderad)</option>
-          <option value="design_inspiration" selected>design_inspiration</option>
-          <option value="technical_docs">technical_docs</option>
-          <option value="conversion_teardown">conversion_teardown</option>
+          <option value="design_inspiration" selected>Designinspiration</option>
+          <option value="technical_docs">Teknisk dokumentation</option>
+          <option value="conversion_teardown">Konverteringsanalys</option>
         </select>
       </div>
       <div class="flex gap-2">
         <select name="depth" aria-label="Djup" class="az-select text-xs">
-          <option value="quick">quick</option>
-          <option value="standard" selected>standard</option>
+          <option value="quick">Snabb</option>
+          <option value="standard" selected>Standard</option>
         </select>
         <button type="submit" class="az-btn-oscar az-btn-sm shrink-0" data-busy-label="Startar...">Starta</button>
       </div>
@@ -714,19 +750,33 @@
   {% endif %}
 
   {% if has_sandbox_smoke and sandbox_screenshots %}
-  <section class="az-card space-y-3" data-sandbox-smoke-gallery="true">
-    <h2 class="font-display text-base font-semibold text-mist-100">Syntetiska skärmdumpar (sandlåda)</h2>
-    <p class="az-muted text-sm">Isolerad lokal loopback-rendering, inte live-sajten.</p>
+  <section {% if not (has_live_overlay_preview and live_overlay_screenshots) %}id="review-preview" {% endif %}class="az-card space-y-3" data-sandbox-smoke-gallery="true">
+    {{ ui.card_header("Syntetiska skärmdumpar (sandlåda)", "Isolerad lokal loopback-rendering, inte live-sajten.") }}
     <div class="grid gap-4 md:grid-cols-2">
       {% for name in sandbox_screenshots %}
-      <figure class="space-y-1.5">
-        <figcaption class="font-mono text-xs text-mist-400">{{ name }}</figcaption>
-        <img
-          class="w-full rounded-lg border border-ink-700 bg-ink-950"
-          loading="lazy"
-          src="{{ url_for('wp_review_artifact', site_id=plan.site_id, plan_id=plan.plan_id, name=name) }}"
-          alt="{{ name }}"
-        />
+      <figure class="az-subcard space-y-2">
+        <figcaption class="flex items-center justify-between gap-2 text-xs">
+          <code class="font-mono text-mist-300 truncate">{{ name }}</code>
+          <a
+            href="{{ url_for('wp_review_artifact', site_id=plan.site_id, plan_id=plan.plan_id, name=name) }}"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="text-steel-300 hover:underline shrink-0"
+          >Öppna fullstorlek</a>
+        </figcaption>
+        <a
+          href="{{ url_for('wp_review_artifact', site_id=plan.site_id, plan_id=plan.plan_id, name=name) }}"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="block"
+        >
+          <img
+            class="w-full rounded-lg border border-ink-700 bg-ink-950"
+            loading="lazy"
+            src="{{ url_for('wp_review_artifact', site_id=plan.site_id, plan_id=plan.plan_id, name=name) }}"
+            alt="{{ name }}"
+          />
+        </a>
       </figure>
       {% endfor %}
     </div>

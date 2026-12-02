@@ -31,14 +31,14 @@
   {% endcall %}
 
   {% if site %}
-  <nav aria-label="Webbplatsflikar" class="flex flex-wrap gap-2 border-b border-ink-700/80 pb-3">
-    <a class="az-btn-secondary az-btn-sm" href="{{ url_for('wp_site_detail', site_id=site.id) }}">Översikt</a>
-    <a class="az-btn-secondary az-btn-sm" href="{{ url_for('wp_plugins', site_id=site.id) }}">Plugins &amp; MU</a>
-    <a class="az-btn-secondary az-btn-sm" href="{{ url_for('wp_files', site_id=site.id) }}">Tema- och pluginfiler</a>
-    <a class="az-btn-secondary az-btn-sm bg-ink-800 ring-1 ring-steel-500/35 text-steel-200" href="{{ url_for('wp_ssh', site_id=site.id) }}" aria-current="page">SSH-inställningar</a>
-    <a class="az-btn-secondary az-btn-sm" href="{{ url_for('wp_changes', site_id=site.id) }}">Ändringar &amp; Återställning</a>
-    <a class="az-btn-secondary az-btn-sm" href="/seo?site={{ site.id }}">SEO Studio</a>
-  </nav>
+  {{ ui.tab_bar([
+    {'label': 'Översikt', 'href': url_for('wp_site_detail', site_id=site.id), 'active': False},
+    {'label': 'Plugins & MU', 'href': url_for('wp_plugins', site_id=site.id), 'active': False},
+    {'label': 'Tema- och pluginfiler', 'href': url_for('wp_files', site_id=site.id), 'active': False},
+    {'label': 'SSH-inställningar', 'href': url_for('wp_ssh', site_id=site.id), 'active': True},
+    {'label': 'Ändringar & Återställning', 'href': url_for('wp_changes', site_id=site.id), 'active': False},
+    {'label': 'SEO Studio', 'href': '/seo?site=' ~ site.id, 'active': False},
+  ], label='Webbplatsflikar') }}
   {% endif %}
 
   {{ ui.info_callout(
@@ -69,39 +69,39 @@
   {% endif %}
 
   {% if ssh %}
-  <section class="az-card space-y-5">
-    <h2 class="font-display text-base font-semibold text-mist-100">Aktuell SSH-konfiguration</h2>
-    <dl class="grid gap-4 sm:grid-cols-2 text-sm">
-      <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3.5">
+  <section class="{{ 'az-card-oscar' if can_save else 'az-card' }} space-y-5">
+    {{ ui.card_header("Aktuell SSH-konfiguration (*-wp-reader)", oscar=can_save) }}
+    <dl class="grid gap-3.5 sm:grid-cols-2 text-sm">
+      <div class="az-inset">
         <dt class="text-xs font-semibold uppercase tracking-wider text-mist-400">Rot på servern</dt>
         <dd class="mt-1 font-mono text-xs text-mist-100 break-all">
           {{ ssh.files_root or 'saknas' }}
           <span class="font-sans text-mist-400">({{ 'datakatalogen' if ssh.files_root_source == 'overlay' else 'registret' }})</span>
         </dd>
       </div>
-      <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3.5">
+      <div class="az-inset">
         <dt class="text-xs font-semibold uppercase tracking-wider text-mist-400">Registrets rot</dt>
         <dd class="mt-1 font-mono text-xs text-mist-100 break-all">{{ ssh.registry_files_root or 'saknas' }}</dd>
       </div>
-      <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3.5">
+      <div class="az-inset">
         <dt class="text-xs font-semibold uppercase tracking-wider text-mist-400">Värd</dt>
         <dd class="mt-1 font-mono text-xs text-mist-100 break-all">
           {{ ssh.ssh_host or 'saknas' }}
           <span class="font-sans text-mist-400">({{ 'datakatalogen' if ssh.ssh_host_source == 'overlay' else 'registret' }})</span>
         </dd>
       </div>
-      <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3.5">
+      <div class="az-inset">
         <dt class="text-xs font-semibold uppercase tracking-wider text-mist-400">Användare &amp; Port</dt>
         <dd class="mt-1 font-mono text-xs text-mist-100 tabular-nums">
           {{ ssh.ssh_user or 'saknas' }}:{{ ssh.ssh_port if ssh.ssh_port else 22 }}
           <span class="font-sans text-mist-400">(måste sluta på -wp-reader)</span>
         </dd>
       </div>
-      <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3.5">
+      <div class="az-inset">
         <dt class="text-xs font-semibold uppercase tracking-wider text-mist-400">Privat nyckel</dt>
         <dd class="mt-1">{{ ui.status_badge('ok' if ssh.ssh_key_stored else 'neutral', 'nyckel sparad' if ssh.ssh_key_stored else 'ingen nyckel sparad') }}</dd>
       </div>
-      <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3.5">
+      <div class="az-inset">
         <dt class="text-xs font-semibold uppercase tracking-wider text-mist-400">Publik värdnyckel</dt>
         <dd class="mt-1 space-y-1">
           {{ ui.status_badge('ok' if ssh.host_key_present else 'neutral', 'satt' if ssh.host_key_present else 'saknas') }}
@@ -151,11 +151,11 @@
       </div>
 
       <label class="flex cursor-pointer items-center gap-2.5 text-sm text-mist-100" for="clear_ssh_key">
-        <input id="clear_ssh_key" class="az-checkbox" type="checkbox" name="clear_ssh_key" value="1" />
-        <span>Ta bort den sparade nyckeln (om rutan nedan är tom)</span>
+        <input id="clear_ssh_key" class="az-checkbox accent-oscar-500" type="checkbox" name="clear_ssh_key" value="1" />
+        <span>Ta bort den sparade nyckeln (om rutan ovan är tom)</span>
       </label>
 
-      <button class="az-btn-primary" type="submit" data-busy-label="Sparar...">Spara SSH-inställningar</button>
+      <button class="az-btn-oscar az-btn-sm" type="submit" data-busy-label="Sparar...">Spara SSH-inställningar</button>
     </form>
     {% endif %}
   </section>

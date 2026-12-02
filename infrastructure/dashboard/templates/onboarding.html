@@ -4,21 +4,24 @@
 {% block title %}Onboarding – Azom Agent Dashboard{% endblock %}
 {% block page_subtitle %}Onboarding{% endblock %}
 {% block content %}
-{% set step1_ok = bool(runtime.customer and runtime.domains) if bool is defined else (runtime.customer and runtime.domains) %}
+{% set step1_ok = true if (runtime.customer and runtime.domains) else false %}
 {% set step2_ok = true %}
 {% set step3_ok = (secrets_missing | default(0)) == 0 %}
-{% set step4_ok = gmail_connected | default(runtime.gmail_tokens_stored) %}
-{% set step5_ok = health_ok | default(health.ok if health else false) %}
+{% set step4_ok = true if (gmail_connected | default(runtime.gmail_tokens_stored)) else false %}
+{% set step5_ok = true if (health_ok | default(health.ok if health else false)) else false %}
 {% set done_count = (1 if step1_ok else 0) + (1 if step2_ok else 0) + (1 if step3_ok else 0) + (1 if step4_ok else 0) + (1 if step5_ok else 0) %}
 {% set pct_done = (done_count * 20) %}
+{% set check_list = checks | default(health.checks if health else []) %}
 
 <script type="application/json" id="onboarding-init">
   {{ {
+    "step1Ok": step1_ok,
+    "step2Ok": step2_ok,
     "healthOk": step5_ok,
     "gmailConnected": step4_ok,
     "gmailEmail": "",
     "secrets": secrets | default([]),
-    "checks": checks | default(health.checks if health else [])
+    "checks": check_list
   } | tojson }}
 </script>
 
@@ -34,6 +37,7 @@
       class="az-btn-secondary"
       @click="refresh"
       :disabled="loading"
+      :aria-busy="loading"
     >
       {{ icon('refresh', 'sm') }}
       <span x-text="refreshLabel">Uppdatera status</span>
@@ -42,33 +46,45 @@
 
   <div x-show="hasError" x-cloak class="az-callout az-callout-danger" role="alert">
     <span class="mt-0.5 shrink-0">{{ icon('alert-circle', 'sm') }}</span>
-    <span x-text="errorMsg">Kunde inte uppdatera status.</span>
+    <span class="az-callout-body" x-text="errorMsg">Kunde inte uppdatera status.</span>
   </div>
 
   <section class="az-card">
     <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
       <h2 class="az-section-title mb-0">Onboarding wizard</h2>
-      <span class="az-badge {{ 'az-badge-ok' if done_count == 5 else 'az-badge-info' }} tabular-nums">{{ done_count }}/5 klart</span>
+      <span x-show="notMounted" class="az-badge {{ 'az-badge-ok' if done_count == 5 else 'az-badge-info' }} tabular-nums">{{ done_count }}/5 klart</span>
+      <span x-show="mounted" x-cloak :class="doneBadgeClass" x-text="doneLabel">{{ done_count }}/5 klart</span>
     </div>
-    <div class="az-progress mb-4" aria-label="Onboarding-framsteg {{ done_count }} av 5">
-      <span style="width: {{ pct_done }}%"></span>
+    <div
+      class="az-progress mb-4"
+      role="progressbar"
+      aria-valuemin="0"
+      aria-valuemax="100"
+      aria-valuenow="{{ pct_done }}"
+      :aria-valuenow="pctDone"
+      aria-label="Onboarding-framsteg {{ done_count }} av 5"
+      :aria-label="progressAriaLabel"
+    >
+      <span style="width: {{ pct_done }}%" :style="progressStyle"></span>
     </div>
 
     <ol class="divide-y divide-ink-700/80">
-      <li class="flex flex-wrap items-center justify-between gap-2 py-3.5 first:pt-0">
-        <div class="flex flex-wrap items-center gap-2">
+      <li class="flex flex-wrap items-center justify-between gap-3 py-3.5 first:pt-0">
+        <div class="flex min-w-0 flex-wrap items-center gap-2.5">
+          <span class="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-ink-800 font-mono text-xs font-semibold text-mist-200 ring-1 ring-ink-600/80">1</span>
+          <strong class="text-mist-100">Kund &amp; domäner</strong>
           {{ ui.status_badge('ok' if step1_ok else 'warn', 'Klar' if step1_ok else 'Krävs', show_icon=True) }}
-          <strong class="text-mist-100">1. Kund &amp; domäner</strong>
-          <span class="az-muted">— {{ runtime.customer }} (<span class="font-mono text-xs">{{ runtime.domains | join(', ') }}</span>)</span>
+          <span class="az-muted text-xs">— {{ runtime.customer }} (<span class="font-mono">{{ runtime.domains | join(', ') }}</span>)</span>
         </div>
         <a class="az-btn-secondary az-btn-sm" href="/settings">Redigera</a>
       </li>
 
-      <li class="flex flex-wrap items-center justify-between gap-2 py-3.5">
-        <div class="flex flex-wrap items-center gap-2">
+      <li class="flex flex-wrap items-center justify-between gap-3 py-3.5">
+        <div class="flex min-w-0 flex-wrap items-center gap-2.5">
+          <span class="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-ink-800 font-mono text-xs font-semibold text-mist-200 ring-1 ring-ink-600/80">2</span>
+          <strong class="text-mist-100">Mock vs live</strong>
           {{ ui.status_badge('warn' if runtime.mock_mode else 'ok', 'Mock-läge' if runtime.mock_mode else 'Live-drift', show_icon=True) }}
-          <strong class="text-mist-100">2. Mock vs live</strong>
-          <span class="az-muted">— {% if runtime.mock_mode %}Mock-läge aktivt{% else %}Live-drift aktiv{% endif %}</span>
+          <span class="az-muted text-xs">— {% if runtime.mock_mode %}Mock-läge aktivt (lokal testdrift){% else %}Live-drift aktiv{% endif %}</span>
         </div>
         {% if is_oscar %}
         <a class="az-btn-secondary az-btn-sm" href="/settings">Växla</a>
@@ -77,13 +93,17 @@
         {% endif %}
       </li>
 
-      <li class="flex flex-wrap items-center justify-between gap-2 py-3.5">
-        <div class="flex flex-wrap items-center gap-2">
-          {{ ui.status_badge('ok' if step3_ok else 'warn', 'Klar' if step3_ok else 'Saknas', show_icon=True) }}
-          <strong class="text-mist-100">3. Secrets</strong>
-          <span class="az-muted">— <span x-text="secretsHint">{% if secrets_missing %}{{ secrets_missing }} saknas{% else %}alla konfigurerade{% endif %}</span></span>
+      <li class="flex flex-wrap items-center justify-between gap-3 py-3.5">
+        <div class="flex min-w-0 flex-wrap items-center gap-2.5">
+          <span class="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-ink-800 font-mono text-xs font-semibold text-mist-200 ring-1 ring-ink-600/80">3</span>
+          <strong class="text-mist-100">Secrets</strong>
+          <span x-show="notMounted">
+            {{ ui.status_badge('ok' if step3_ok else 'warn', 'Klar' if step3_ok else 'Saknas', show_icon=True) }}
+          </span>
+          <span x-show="mounted" x-cloak :class="secretsBadgeClass" x-text="secretsBadgeText"></span>
+          <span class="az-muted text-xs">— <span x-text="secretsHint">{% if secrets_missing %}{{ secrets_missing }} saknas{% else %}alla konfigurerade{% endif %}</span></span>
         </div>
-        <div class="flex flex-wrap items-center gap-2">
+        <div class="az-btn-group">
           {% if is_oscar %}
           <a class="az-btn-oscar az-btn-sm" href="/oscar/secrets">Oscar secrets-editor</a>
           {% else %}
@@ -92,8 +112,10 @@
         </div>
       </li>
 
-      <li class="flex flex-wrap items-center justify-between gap-2 py-3.5">
-        <div class="flex flex-wrap items-center gap-2">
+      <li class="flex flex-wrap items-center justify-between gap-3 py-3.5">
+        <div class="flex min-w-0 flex-wrap items-center gap-2.5">
+          <span class="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-ink-800 font-mono text-xs font-semibold text-mist-200 ring-1 ring-ink-600/80">4</span>
+          <strong class="text-mist-100">Gmail OAuth</strong>
           <span x-show="notMounted">
             {% if step4_ok %}
               {{ ui.status_badge('ok', 'Ansluten', show_icon=True) }}
@@ -101,8 +123,7 @@
               {{ ui.status_badge('error', 'Inte ansluten', show_icon=True) }}
             {% endif %}
           </span>
-          <span x-show="mounted" x-cloak :class="gmailStatusClass" x-text="gmailStatusText"></span>
-          <strong class="text-mist-100">4. Gmail OAuth</strong>
+          <span x-show="mounted" x-cloak :class="gmailBadgeClass" x-text="gmailStatusText"></span>
         </div>
         <div>
           {% if is_oscar %}
@@ -123,8 +144,10 @@
         </div>
       </li>
 
-      <li class="flex flex-wrap items-center justify-between gap-2 py-3.5 last:pb-0">
-        <div class="flex flex-wrap items-center gap-2">
+      <li class="flex flex-wrap items-center justify-between gap-3 py-3.5 last:pb-0">
+        <div class="flex min-w-0 flex-wrap items-center gap-2.5">
+          <span class="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-ink-800 font-mono text-xs font-semibold text-mist-200 ring-1 ring-ink-600/80">5</span>
+          <strong class="text-mist-100">Hälsokontroll</strong>
           <span x-show="notMounted">
             {% if step5_ok %}
               {{ ui.status_badge('ok', 'OK', show_icon=True) }}
@@ -132,28 +155,33 @@
               {{ ui.status_badge('error', 'Problem', show_icon=True) }}
             {% endif %}
           </span>
-          <span x-show="mounted" x-cloak :class="healthStatusClass" x-text="healthStatusText"></span>
-          <strong class="text-mist-100">5. Hälsokontroll</strong>
-          <span class="az-muted">— automatisk verifiering av lokal driftstatus</span>
+          <span x-show="mounted" x-cloak :class="healthBadgeClass" x-text="healthStatusText"></span>
+          <span class="az-muted text-xs">— automatisk verifiering av lokal driftstatus</span>
         </div>
       </li>
     </ol>
   </section>
 
   <section class="az-card">
-    <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
-      <h2 id="secrets-checklist-heading" class="az-section-title mb-0">Secrets checklist</h2>
-      <div class="flex flex-wrap items-center gap-2">
-        <span class="text-xs text-mist-400 tabular-nums">{{ secrets_missing | default(0) }} saknas av {{ secrets_total | default(secrets | length) }}</span>
-        {% if is_oscar %}
-        <a class="text-xs font-medium text-oscar-300 hover:underline" href="/oscar/secrets">Hantera i Oscar secrets →</a>
-        {% else %}
-        <a class="text-xs font-medium text-steel-300 hover:underline" href="/secrets">Öppna Secrets →</a>
-        {% endif %}
-      </div>
-    </div>
+    {% call ui.card_header('Secrets checklist', heading_id='secrets-checklist-heading') %}
+      <span x-show="notMounted" class="text-xs text-mist-400 tabular-nums">{{ secrets_missing | default(0) }} saknas av {{ secrets_total | default(secrets | length) }}</span>
+      <span x-show="mounted" x-cloak class="text-xs text-mist-400 tabular-nums" x-text="secretsSummaryText"></span>
+      {% if is_oscar %}
+      <a class="inline-flex items-center gap-1 text-xs font-medium text-oscar-300 hover:underline" href="/oscar/secrets">
+        <span>Hantera i Oscar secrets</span>
+        {{ icon('arrow-right', 'xs') }}
+      </a>
+      {% else %}
+      <a class="inline-flex items-center gap-1 text-xs font-medium text-steel-300 hover:underline" href="/secrets">
+        <span>Öppna Secrets</span>
+        {{ icon('arrow-right', 'xs') }}
+      </a>
+      {% endif %}
+    {% endcall %}
+
+    {% if secrets %}
     <div class="az-table-wrap" tabindex="0" role="region" aria-labelledby="secrets-checklist-heading">
-      <table class="az-table">
+      <table class="az-table az-table-compact">
         <thead>
           <tr>
             <th scope="col">Grupp</th>
@@ -168,9 +196,9 @@
             <td><code class="az-code">{{ s.name }}</code></td>
             <td>
               {% if s.present %}
-              <span class="az-present">present</span>
+                {{ ui.status_badge('ok', 'Konfigurerad') }}
               {% else %}
-              <span class="az-missing">missing</span>
+                {{ ui.status_badge('error', 'Saknas') }}
               {% endif %}
             </td>
           </tr>
@@ -189,12 +217,16 @@
         </tbody>
       </table>
     </div>
+    {% else %}
+    {{ ui.empty_state('Inga variabler i checklistan', 'Klicka på Uppdatera status för att hämta aktuell konfiguration.', icon_name='key') }}
+    {% endif %}
   </section>
 
   <section class="az-card">
-    <h2 id="health-checks-heading" class="az-section-title">Health checks</h2>
+    <h2 id="health-checks-heading" class="az-section-title">Hälsokontroller</h2>
+    {% if check_list %}
     <div class="az-table-wrap" tabindex="0" role="region" aria-labelledby="health-checks-heading">
-      <table class="az-table">
+      <table class="az-table az-table-compact">
         <thead>
           <tr>
             <th scope="col">Kontroll</th>
@@ -203,14 +235,14 @@
           </tr>
         </thead>
         <tbody x-show="notMounted">
-          {% for c in checks | default(health.checks if health else []) %}
+          {% for c in check_list %}
           <tr>
             <td>{{ c.name }}</td>
             <td>
               {% if c.ok %}
-              <span class="az-present">ok</span>
+                {{ ui.status_badge('ok', 'OK') }}
               {% else %}
-              <span class="az-missing">fail</span>
+                {{ ui.status_badge('error', 'Fel') }}
               {% endif %}
             </td>
             <td class="az-muted font-mono text-xs">{{ c.detail }}</td>
@@ -230,6 +262,9 @@
         </tbody>
       </table>
     </div>
+    {% else %}
+    {{ ui.empty_state('Inga hälsokontroller registrerade', 'Klicka på Uppdatera status för att köra kontrollerna.', icon_name='server') }}
+    {% endif %}
   </section>
 </div>
 {% endblock %}

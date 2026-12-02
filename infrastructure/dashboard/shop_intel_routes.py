@@ -336,11 +336,15 @@ def shop_intel_index():
     else:
         visible_domain_cards = domain_cards
 
+    domain_titles = {item["id"]: item["title"] for item in _DOMAIN_META}
+    known_site_ids = {s["id"] for s in sites}
+
     return render_template(
         "shop_intel/index.html",
         **_dashboard_context(
             sites=sites,
             selected_site=selected_site,
+            selected_site_registered=selected_site in known_site_ids,
             selected_domain=selected_domain or "",
             search_q=search_q or "",
             selected_severity=selected_severity or "",
@@ -358,6 +362,7 @@ def shop_intel_index():
             schedule=schedule,
             domain_cards=visible_domain_cards,
             domain_meta=_DOMAIN_META,
+            domain_titles=domain_titles,
             can_run=_can_run(actor_obj),
             can_schedule=_can_schedule(actor_obj),
         ),

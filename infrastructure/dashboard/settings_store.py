@@ -278,7 +278,7 @@ def save_settings(form: dict[str, Any]) -> dict[str, Any]:
     """Save allowlisted non-secret settings. Raises ValueError on bad input."""
     for key in form:
         if key.upper() in SECRET_KEYS or key in SECRET_KEYS:
-            raise ValueError(f"Secret key not editable here: {key}")
+            raise ValueError(f"Hemlig nyckel kan inte ändras här: {key}")
 
     sites = _load_yaml("sites.yaml")
     limits = _load_yaml("limits.yaml")
@@ -288,32 +288,32 @@ def save_settings(form: dict[str, Any]) -> dict[str, Any]:
     if "customer" in form:
         customer = str(form["customer"]).strip().lower()
         if not customer or len(customer) > 64:
-            raise ValueError("Invalid customer")
+            raise ValueError("Ogiltigt kundnamn (ange 1–64 tecken)")
         sites["customer"] = customer
 
     if "domains" in form:
         raw = str(form["domains"])
         domains = [d.strip() for d in raw.replace(";", ",").split(",") if d.strip()]
         if not domains:
-            raise ValueError("At least one domain required")
+            raise ValueError("Minst en domän krävs")
         # Quote "no" for YAML boolean safety
         sites["domains"] = domains
 
     if "budget_cap_llm" in form:
-        _parse_positive_cap(form["budget_cap_llm"], "LLM budget cap")
+        _parse_positive_cap(form["budget_cap_llm"], "LLM-budgettak")
     if "openrouter_cap" in form:
-        cap = _parse_positive_cap(form["openrouter_cap"], "OpenRouter cap")
+        cap = _parse_positive_cap(form["openrouter_cap"], "OpenRouter-budgettak")
         limits["openrouter_cap"] = cap
         sites["budget_cap_llm"] = cap
     elif "budget_cap_llm" in form:
-        cap = _parse_positive_cap(form["budget_cap_llm"], "LLM budget cap")
+        cap = _parse_positive_cap(form["budget_cap_llm"], "LLM-budgettak")
         limits["openrouter_cap"] = cap
         sites["budget_cap_llm"] = cap
 
     if "mail_provider" in form:
         prov = str(form["mail_provider"]).strip().lower()
         if prov not in MAIL_PROVIDERS:
-            raise ValueError(f"Invalid mail_provider: {prov}")
+            raise ValueError(f"Ogiltig mailleverantör: {prov}")
         email["default_provider"] = prov
         _write_env_file(
             _data_dir() / "runtime.env",
@@ -511,8 +511,8 @@ _SECRET_FIELD_META: dict[str, dict[str, Any]] = {
     "BRAVE_SEARCH_API_KEY": {"secret": True, "input_type": "password", "label": "Brave Search API-nyckel", "hint": "Snabbsökning (BSA...)"},
     "TAVILY_API_KEY": {"secret": True, "input_type": "password", "label": "Tavily API-nyckel", "hint": "Sök & innehåll (tvly-...)"},
     "SEARXNG_API_KEY": {"secret": True, "input_type": "password", "label": "SearXNG API-nyckel", "hint": "Valfri Bearer-token för SearXNG"},
-    "DASHBOARD_PASSWORD": {"secret": True, "input_type": "password", "label": "Dashboard-lösenord (Jonatan)", "hint": "Basic Auth-lösenord"},
-    "DASHBOARD_OSCAR_PASSWORD": {"secret": True, "input_type": "password", "label": "Dashboard-lösenord (Oscar)", "hint": "Admin Basic Auth-lösenord"},
+    "DASHBOARD_PASSWORD": {"secret": True, "input_type": "password", "label": "Dashboard-lösenord (Jonatan)", "hint": "Inloggningslösenord (session / Basic Auth)"},
+    "DASHBOARD_OSCAR_PASSWORD": {"secret": True, "input_type": "password", "label": "Dashboard-lösenord (Oscar)", "hint": "Admin-lösenord (session / Basic Auth)"},
 }
 
 _SECRET_GROUPS: list[tuple[str, list[str]]] = [

@@ -15,16 +15,30 @@
   ]) }}
   {% endif %}
 
+  {% set fp_st = (plan.status if plan else '') | lower %}
+  {% set fp_tone = 'ok' if fp_st in ['applied', 'executed'] else ('error' if fp_st in ['failed', 'blocked', 'rejected', 'expired'] else 'warn') %}
   {% call ui.page_header(
     "Granskning av diffplan",
     "Planen är granskningsdata. Den här sidan skriver inte produktion; backup och återställning är inte verifierade.",
     badge_text=plan.status if plan else none,
-    badge_tone='warn'
+    badge_tone=fp_tone
   ) %}
     {% if plan %}
     <a class="az-btn-secondary az-btn-sm" href="{{ url_for('wp_files', site_id=plan.site_id, kind=plan.kind, slug=plan.slug, path=plan.relative_path) }}">{{ icon('arrow-left', 'xs') }}<span>Tillbaka till filen</span></a>
     {% endif %}
   {% endcall %}
+
+  {% if site or plan %}
+  {% set nav_sid = site.id if site else plan.site_id %}
+  {{ ui.tab_bar([
+    {'label': 'Översikt', 'href': url_for('wp_site_detail', site_id=nav_sid), 'active': False},
+    {'label': 'Plugins & MU', 'href': url_for('wp_plugins', site_id=nav_sid), 'active': False},
+    {'label': 'Tema- och pluginfiler', 'href': url_for('wp_files', site_id=nav_sid), 'active': True},
+    {'label': 'SSH-inställningar', 'href': url_for('wp_ssh', site_id=nav_sid), 'active': False},
+    {'label': 'Ändringar & Återställning', 'href': url_for('wp_changes', site_id=nav_sid), 'active': False},
+    {'label': 'SEO Studio', 'href': '/seo?site=' ~ nav_sid, 'active': False},
+  ], label='Webbplatsflikar') }}
+  {% endif %}
 
   {% if error_class %}
     <div data-deploy="{{ error_class }}">
@@ -80,9 +94,9 @@
   {% endif %}
 
   <section class="az-card space-y-3">
-    <h2 class="font-display text-base font-semibold text-mist-100">Sparad diff</h2>
+    {{ ui.card_header("Sparad diff") }}
     {% if diff %}
-    <pre class="overflow-x-auto rounded-lg border border-ink-700 bg-ink-950 p-4 font-mono text-xs text-mist-100 whitespace-pre-wrap">{{ diff }}</pre>
+    <pre class="az-pre-scroll">{{ diff }}</pre>
     {% else %}
     <p class="az-muted">Ingen diff finns kvar för den här planen.</p>
     {% endif %}

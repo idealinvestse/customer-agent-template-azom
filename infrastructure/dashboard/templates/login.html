@@ -13,8 +13,9 @@
     <!-- Top bar -->
     <header class="mx-auto flex w-full max-w-5xl flex-wrap items-center justify-between gap-3">
       <div class="flex items-center gap-3">
-        <span class="flex h-9 w-9 items-center justify-center rounded-xl bg-ink-850 ring-1 ring-steel-500/40 font-display text-base font-bold text-steel-300 shadow-panel">
+        <span class="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-ink-950 ring-1 ring-steel-500/40 font-display text-base font-bold text-mist-100 shadow-panel">
           A
+          <span class="absolute -top-0.5 -right-0.5 h-2.5 w-2.5 rounded-full bg-teal-400 ring-2 ring-ink-950" aria-hidden="true"></span>
         </span>
         <div>
           <p class="font-display text-sm font-semibold tracking-tight text-mist-100">{{ brand_name }} Ops Control</p>
@@ -24,9 +25,9 @@
 
       <div class="flex flex-wrap items-center gap-2">
         {% if mock_mode %}
-        <span class="az-badge az-badge-warn">MOCK-LÄGE</span>
+        <span class="az-badge az-badge-warn">Mock-läge</span>
         {% else %}
-        <span class="az-badge az-badge-ok">PRODUKTION</span>
+        <span class="az-badge az-badge-ok">Produktion</span>
         {% endif %}
         <span class="az-badge {{ 'az-badge-ok' if is_https else 'az-badge-info' }}">
           {{ icon('lock', 'xs') }}
@@ -38,7 +39,7 @@
           title="Live-kontroll mot dashboard-processen"
         >
           {{ icon('activity', 'xs') }}
-          <span data-health-label>Kontrollerar...</span>
+          <span data-health-label>Kontrollerar…</span>
         </span>
       </div>
     </header>
@@ -52,19 +53,17 @@
           aria-labelledby="login-heading"
         >
           <div>
-            <div class="flex flex-wrap items-start justify-between gap-3">
-              <div>
-                <p class="text-xs font-semibold uppercase tracking-[0.14em] text-steel-300">Säker inloggning</p>
-                <h1 id="login-heading" class="mt-1 font-display text-2xl font-semibold tracking-tight text-mist-100 sm:text-[1.75rem]">
-                  Logga in till {{ brand_name }}
-                </h1>
-                <p class="mt-1.5 text-sm text-mist-400">
-                  Hantera kundärenden, WooCommerce, WordPress, SEO och modellrouter i realtid.
-                </p>
-              </div>
-              <span class="hidden sm:inline-flex h-10 w-10 items-center justify-center rounded-xl bg-steel-600/15 text-steel-300 ring-1 ring-steel-500/30">
-                {{ icon('shield', 'md') }}
-              </span>
+            <div>
+              <p class="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-[0.14em] text-steel-300">
+                {{ icon('shield', 'xs') }}
+                <span>Säker inloggning</span>
+              </p>
+              <h1 id="login-heading" class="mt-1.5 font-display text-2xl font-semibold tracking-tight text-mist-100 sm:text-[1.75rem]">
+                Logga in till {{ brand_name }}
+              </h1>
+              <p class="mt-1.5 text-sm text-mist-400">
+                Hantera kundärenden, WooCommerce, WordPress, SEO och modellrouter i realtid.
+              </p>
             </div>
 
             {% if error_message %}
@@ -76,13 +75,13 @@
               <span class="mt-0.5 shrink-0">{{ icon('alert-circle', 'sm') }}</span>
               <div class="min-w-0">
                 <p class="font-semibold">Inloggningen misslyckades</p>
-                <p class="opacity-95" data-retry-message>{{ error_message }}</p>
+                <p class="az-callout-body" data-retry-message>{{ error_message }}</p>
               </div>
             </div>
             {% elif info_message %}
             <div class="mt-5 az-callout az-callout-info" role="status">
               <span class="mt-0.5 shrink-0">{{ icon('info', 'sm') }}</span>
-              <div class="min-w-0">
+              <div class="min-w-0 az-callout-body">
                 <p>{{ info_message }}</p>
               </div>
             </div>
@@ -98,13 +97,13 @@
                   aria-pressed="{{ 'true' if (username | lower) == (admin_name | lower) else 'false' }}"
                   class="az-account-pill {{ 'az-account-pill-oscar-active' if (username | lower) == (admin_name | lower) else '' }}"
                 >
-                  <span class="flex items-center gap-2 min-w-0">
-                    <span class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-oscar-600/25 text-oscar-300 ring-1 ring-oscar-500/35">
+                  <span class="flex items-center gap-2.5 min-w-0">
+                    <span class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-oscar-600/25 text-oscar-300 ring-1 ring-oscar-500/35">
                       {{ icon('shield', 'xs') }}
                     </span>
                     <span class="min-w-0 text-left">
                       <span class="block truncate text-sm font-semibold text-mist-100">{{ admin_name | capitalize }}</span>
-                      <span class="block truncate text-[0.7rem] text-oscar-300">Full Admin</span>
+                      <span class="block truncate text-[0.72rem] text-oscar-300">Full admin</span>
                     </span>
                   </span>
                 </button>
@@ -114,13 +113,13 @@
                   aria-pressed="{{ 'true' if (username | lower) == (viewer_name | lower) else 'false' }}"
                   class="az-account-pill {{ 'az-account-pill-viewer-active' if (username | lower) == (viewer_name | lower) else '' }}"
                 >
-                  <span class="flex items-center gap-2 min-w-0">
-                    <span class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-steel-600/25 text-steel-300 ring-1 ring-steel-500/35">
+                  <span class="flex items-center gap-2.5 min-w-0">
+                    <span class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-steel-600/25 text-steel-300 ring-1 ring-steel-500/35">
                       {{ icon('user', 'xs') }}
                     </span>
                     <span class="min-w-0 text-left">
                       <span class="block truncate text-sm font-semibold text-mist-100">{{ viewer_name | capitalize }}</span>
-                      <span class="block truncate text-[0.7rem] text-steel-300">Operatör</span>
+                      <span class="block truncate text-[0.72rem] text-steel-300">Granskare</span>
                     </span>
                   </span>
                 </button>
@@ -132,7 +131,7 @@
               action="/login"
               class="mt-5 space-y-4"
               data-login-form
-              data-busy-label="Loggar in..."
+              data-busy-label="Loggar in…"
             >
               <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
               <input type="hidden" name="next" value="{{ next_url }}" />
@@ -160,7 +159,7 @@
                   {% if not username %}autofocus{% endif %}
                 />
                 <p id="login-username-error" class="az-field-error">
-                  <span role="img" aria-label="Fel">!</span> Ange ditt användarnamn ({{ admin_name }} eller {{ viewer_name }}).
+                  <span role="img" aria-label="Fel" class="mr-1 inline-flex h-4 w-4 items-center justify-center rounded-full bg-danger/20 text-[0.68rem] font-bold">!</span>Ange ditt användarnamn ({{ admin_name }} eller {{ viewer_name }}).
                 </p>
               </div>
 
@@ -187,7 +186,7 @@
                   />
                   <button
                     type="button"
-                    class="absolute inset-y-0 right-0 flex items-center px-3 text-mist-400 transition hover:text-mist-100 focus-visible:outline-none focus-visible:text-steel-300"
+                    class="absolute inset-y-0 right-0 flex items-center rounded-r-lg px-3 text-mist-400 transition hover:text-mist-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-steel-400"
                     data-password-toggle="login-password"
                     aria-pressed="false"
                     aria-label="Visa lösenord"
@@ -198,7 +197,7 @@
                   </button>
                 </div>
                 <p id="login-password-error" class="az-field-error">
-                  <span role="img" aria-label="Fel">!</span> Ange ditt lösenord för att logga in.
+                  <span role="img" aria-label="Fel" class="mr-1 inline-flex h-4 w-4 items-center justify-center rounded-full bg-danger/20 text-[0.68rem] font-bold">!</span>Ange ditt lösenord för att logga in.
                 </p>
               </div>
 
@@ -233,15 +232,31 @@
             </form>
           </div>
 
-          <details class="mt-6 rounded-xl border border-ink-700/70 bg-ink-900/55 px-4 py-3 text-xs text-mist-400">
-            <summary class="cursor-pointer font-medium text-mist-300 hover:text-mist-100 select-none">
-              Behöver du återställa lösenord eller kontrollera servern?
+          <details class="az-disclosure mt-6 text-xs text-mist-400">
+            <summary class="px-3.5 py-2.5 text-xs">
+              <span>Behöver du återställa lösenord eller kontrollera servern?</span>
             </summary>
-            <div class="mt-2.5 space-y-1.5 leading-relaxed">
-              <p>Kontrollera installationsuppgifter på servern som root/sudo:</p>
-              <p><code class="az-code">sudo cat /root/azom-install-credentials.txt</code></p>
-              <p>Verifiera status &amp; hälsa via CLI:</p>
-              <p><code class="az-code">sudo -u azom /opt/azom-agent/bin/healthcheck.sh --check-public</code></p>
+            <div class="az-disclosure-body p-3.5 space-y-2.5 leading-relaxed">
+              <div class="space-y-1">
+                <p>Kontrollera installationsuppgifter på servern som root/sudo:</p>
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <code class="az-code">sudo cat /root/azom-install-credentials.txt</code>
+                  <button type="button" class="az-btn-ghost az-btn-sm py-1" data-copy="sudo cat /root/azom-install-credentials.txt">
+                    {{ icon('copy', 'xs') }}
+                    <span data-copy-label>Kopiera</span>
+                  </button>
+                </div>
+              </div>
+              <div class="space-y-1">
+                <p>Verifiera status &amp; hälsa via CLI:</p>
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <code class="az-code">sudo -u azom /opt/azom-agent/bin/healthcheck.sh --check-public</code>
+                  <button type="button" class="az-btn-ghost az-btn-sm py-1" data-copy="sudo -u azom /opt/azom-agent/bin/healthcheck.sh --check-public">
+                    {{ icon('copy', 'xs') }}
+                    <span data-copy-label>Kopiera</span>
+                  </button>
+                </div>
+              </div>
             </div>
           </details>
         </section>
@@ -250,7 +265,7 @@
         <aside class="order-2 lg:order-1 lg:col-span-5 flex flex-col justify-between gap-5 rounded-2xl border border-ink-700/80 bg-ink-900/70 p-6 shadow-panel backdrop-blur-md sm:p-7">
           <div class="space-y-4">
             <div class="inline-flex items-center gap-2 rounded-full border border-steel-500/30 bg-steel-600/10 px-3 py-1 text-xs font-medium text-steel-200">
-              <span class="h-2 w-2 rounded-full bg-ok animate-pulse" aria-hidden="true"></span>
+              <span class="h-2 w-2 rounded-full bg-ok motion-safe:animate-pulse" aria-hidden="true"></span>
               <span>Nordic Ops Control Room</span>
             </div>
 
@@ -263,7 +278,7 @@
           </div>
 
           <div class="space-y-3">
-            <div class="rounded-xl border border-ink-700/80 bg-ink-850/80 p-3.5">
+            <div class="az-subcard">
               <div class="flex items-start gap-3">
                 <span class="mt-0.5 rounded-lg bg-ok/15 p-1.5 text-ok">{{ icon('lock', 'sm') }}</span>
                 <div>
@@ -273,7 +288,7 @@
               </div>
             </div>
 
-            <div class="rounded-xl border border-ink-700/80 bg-ink-850/80 p-3.5">
+            <div class="az-subcard">
               <div class="flex items-start gap-3">
                 <span class="mt-0.5 rounded-lg bg-steel-600/20 p-1.5 text-steel-300">{{ icon('check-circle', 'sm') }}</span>
                 <div>
@@ -283,12 +298,12 @@
               </div>
             </div>
 
-            <div class="rounded-xl border border-ink-700/80 bg-ink-850/80 p-3.5">
+            <div class="az-subcard">
               <div class="flex items-start gap-3">
-                <span class="mt-0.5 rounded-lg bg-oscar-600/20 p-1.5 text-oscar-300">{{ icon('sliders', 'sm') }}</span>
+                <span class="mt-0.5 rounded-lg bg-oscar-600/25 p-1.5 text-oscar-300">{{ icon('sliders', 'sm') }}</span>
                 <div>
                   <p class="text-sm font-semibold text-mist-100">Rollbaserad åtkomst (RBAC)</p>
-                  <p class="mt-0.5 text-xs text-mist-400">Operatörsvy för {{ viewer_name | capitalize }} och full admin-/modellkontroll för {{ admin_name | capitalize }}.</p>
+                  <p class="mt-0.5 text-xs text-mist-400">Granskar- och supportvy för {{ viewer_name | capitalize }} samt full admin-/modellkontroll för {{ admin_name | capitalize }}.</p>
                 </div>
               </div>
             </div>
@@ -304,10 +319,11 @@
 
     <footer class="mx-auto flex w-full max-w-5xl flex-wrap items-center justify-between gap-2 text-xs text-mist-500">
       <span>{{ brand_name }} Ops Agent v{{ version }}</span>
-      <span>Hetzner Ubuntu 26.04 · Single-Tenant Security Posture</span>
+      <span>Hetzner · Single-tenant driftmiljö</span>
     </footer>
   </div>
 
+  <div id="az-live-region" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
   <script defer src="{{ url_for('static', filename='js/dashboard.js') }}"></script>
 </body>
 </html>

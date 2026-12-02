@@ -89,7 +89,7 @@ def health_probe() -> dict[str, Any]:
         {
             "name": "config",
             "ok": runtime.get("ok", False),
-            "detail": "sites.yaml + rbac loaded" if runtime.get("ok") else runtime.get("error", "fail"),
+            "detail": "sites.yaml + rbac inlästa" if runtime.get("ok") else runtime.get("error", "misslyckades"),
         }
     )
 
@@ -114,7 +114,7 @@ def health_probe() -> dict[str, Any]:
                 {
                     "name": "ssh_health",
                     "ok": ssh_ok,
-                    "detail": f"{sum(1 for r in results if r.ok)}/{len(results)} commands ok",
+                    "detail": f"{sum(1 for r in results if r.ok)}/{len(results)} kommandon OK",
                 }
             )
         except Exception as exc:
@@ -124,7 +124,7 @@ def health_probe() -> dict[str, Any]:
         from ecom_ops.integrations.mail import client_from_env
 
         client_from_env(use_mock=True)
-        checks.append({"name": "mail_mock", "ok": True, "detail": "mock client ok"})
+        checks.append({"name": "mail_mock", "ok": True, "detail": "Mock-klient OK"})
     except Exception as exc:
         checks.append({"name": "mail_mock", "ok": False, "detail": _safe_error(exc)})
 

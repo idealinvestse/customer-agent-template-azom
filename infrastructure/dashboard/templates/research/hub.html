@@ -19,6 +19,24 @@
 {% set rs = research_settings | default({}) %}
 {% set live_gates = rs.get('live_gates') if rs.get('live_gates') is mapping else {} %}
 {% set keys_present = rs.get('provider_keys_present') if rs.get('provider_keys_present') is mapping else {} %}
+{% set amb_labels = {'quick': 'Snabb', 'standard': 'Standard', 'deep': 'Djup'} %}
+{% set status_labels = {
+  'queued': 'Köad',
+  'planning': 'Planerar',
+  'searching': 'Söker',
+  'fetching': 'Hämtar',
+  'evaluating': 'Granskar',
+  'synthesizing': 'Sammanställer',
+  'running': 'Pågår',
+  'completed': 'Klar',
+  'partial': 'Delvis',
+  'cancelled': 'Avbruten',
+  'failed': 'Misslyckad'
+} %}
+{% set claim_labels = {'fact': 'Fakta', 'opinion': 'Bedömning', 'spec': 'Specifikation', 'pricing': 'Pris', 'policy': 'Regelverk'} %}
+{% set ev_labels = {'verified': 'Verifierad', 'partial': 'Delvis verifierad', 'insufficient': 'Otillräcklig', 'mock': 'Mock'} %}
+{% set cur_status_filt = job_status_filter | default('') %}
+{% set cur_job_q = job_query_filter | default('') %}
 
 <div class="space-y-5" data-research-hub="true">
   {% call ui.page_header(
@@ -26,7 +44,7 @@
     "Verifierad webbsökning (PII-tvättad) och asynkron djupresearch med källcitat."
   ) %}
     {% if is_oscar %}
-    <a class="az-btn-secondary az-btn-sm" href="#research-setup">
+    <a class="az-btn-oscar az-btn-sm" href="#research-setup">
       {{ icon('key', 'xs') }}
       <span>API-nycklar &amp; Setup</span>
     </a>
@@ -38,7 +56,7 @@
   {% endcall %}
 
   <!-- Provider & budget readiness bar -->
-  <section class="az-card space-y-3" data-search-readiness="true">
+  <section class="az-card-compact space-y-3" data-search-readiness="true">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="flex flex-wrap items-center gap-2">
         <h2 class="az-section-title mb-0">Sökstatus &amp; Dagsbudget</h2>
@@ -53,7 +71,7 @@
           {{ ui.status_badge('error', 'Kill-switch aktiv', show_icon=True) }}
         {% endif %}
       </div>
-      <div class="flex flex-wrap items-center gap-4 text-xs text-mist-300 font-mono tabular-nums">
+      <div class="flex flex-wrap items-center gap-4 font-mono text-xs tabular-nums text-mist-300">
         <span>Frågor idag: <strong class="text-mist-100">{{ q_used }}</strong> / {{ q_cap }}</span>
         <span>Månadsbudget: <strong class="text-mist-100">{{ fmt_usd(usd_used) }}</strong> / {{ fmt_usd(usd_cap) }}</span>
       </div>
@@ -75,14 +93,87 @@
     {% endif %}
 
     <p class="az-muted text-xs">
-      Kunden behöver bara ange API-nycklar — automatiskt läge väljer rätt motorer och djup per fråga.
+      Automatiskt läge väljer rätt sökmotorer och djup per fråga baserat på konfigurerade API-nycklar.
       {% if st.get('message') %} {{ st.get('message') }}{% endif %}
     </p>
   </section>
 
+  <!-- Promoted Quick Search Results (immediately visible above the fold after POST /research/search) -->
+  {% if quick_result %}
+  <section class="az-card space-y-4 border-steel-500/35" data-quick-search-results="true">
+    {% call ui.card_header('Sökresultat', ((quick_result.get('sources') or []) | length) ~ ' träffar för "' ~ (quick_query | default('')) ~ '"') %}
+      {% if quick_result.get('auto_selected') %}
+      <span class="az-badge az-badge-info">Auto: {{ quick_result.get('resolved_profile_title') or quick_result.get('resolved_profile_id') }}</span>
+      {% endif %}
+      {{ ui.status_badge('info', ev_labels.get(quick_result.get('evidence_status') or 'mock', quick_result.get('evidence_status') or 'mock')) }}
+      {% if quick_result.get('provider') %}
+      <span class="az-badge az-badge-neutral font-mono">{{ quick_result.get('provider') }}</span>
+      {% endif %}
+      {% if quick_result.get('cached') %}
+      {{ ui.status_badge('ok', 'Cache') }}
+      {% endif %}
+    {% endcall %}
+
+    {% if quick_result.get('conflicts') %}
+    {% call ui.info_callout('warn', 'Källkonflikter upptäckta') %}
+      <ul class="mt-1 list-disc space-y-1 pl-4 text-xs">
+        {% for c in quick_result.get('conflicts') %}
+        <li><strong>{{ c.get('topic') or 'Konflikt' }}:</strong> {{ c.get('summary') }}</li>
+        {% endfor %}
+      </ul>
+    {% endcall %}
+    {% endif %}
+
+    {% set q_sources = quick_result.get('sources') or [] %}
+    {% if q_sources %}
+    <div class="space-y-3">
+      {% for src in q_sources %}
+      {% set ck = (src.get('claim_kind') or 'fact') | lower %}
+      <article class="az-subcard space-y-1.5">
+        <div class="flex flex-wrap items-start justify-between gap-2">
+          <div class="min-w-0 space-y-1">
+            <div class="flex flex-wrap items-center gap-2">
+              {% if src.get('safe_url') %}
+              <a
+                href="{{ src.get('safe_url') }}"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="inline-flex items-center gap-1 text-sm font-semibold text-steel-300 hover:text-steel-200 hover:underline"
+              >
+                <span>{{ src.get('title') or src.get('domain') or src.get('url') }}</span>
+                {{ icon('external-link', 'xs') }}
+              </a>
+              {% else %}
+              <span class="text-sm font-semibold text-mist-100">{{ src.get('title') or src.get('domain') or 'Källa' }}</span>
+              <span class="font-mono text-xs text-mist-400 break-all">{{ src.get('url') }}</span>
+              {% endif %}
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5 text-xs">
+              {% if src.get('domain') %}<code class="az-code">{{ src.get('domain') }}</code>{% endif %}
+              {{ ui.status_badge('info', claim_labels.get(ck, ck), title=ck) }}
+              {% if src.get('source_type') %}<span class="text-mist-400">{{ src.get('source_type') }}</span>{% endif %}
+              <span class="font-mono text-mist-500">{{ src.get('provenance') or quick_result.get('provenance') or 'mock' }}</span>
+            </div>
+          </div>
+          {% if src.get('score') is not none %}
+          <span class="az-badge az-badge-neutral shrink-0 font-mono tabular-nums">{{ '%.2f'|format((src.get('score') or 0)|float) }}</span>
+          {% endif %}
+        </div>
+        {% if src.get('snippet') %}
+        <p class="text-xs leading-relaxed text-mist-200">{{ src.get('snippet') }}</p>
+        {% endif %}
+      </article>
+      {% endfor %}
+    </div>
+    {% else %}
+    {{ ui.empty_state('Inga träffar hittades', 'Prova att justera sökfrågan eller sökprofilen.', icon_name='search') }}
+    {% endif %}
+  </section>
+  {% endif %}
+
   <!-- 1-Click Snabbstarter -->
   {% if presets %}
-  <section class="az-card space-y-2.5">
+  <section class="az-card-compact space-y-2.5">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <h2 class="az-section-title mb-0">Snabbstarter (1-klick)</h2>
       <span class="text-xs text-mist-400">Fyller i rekommenderad profil och djup utan att radera din text</span>
@@ -91,7 +182,7 @@
       {% for pr in presets %}
       <button
         type="button"
-        class="az-btn-secondary az-btn-sm"
+        class="az-pill"
         data-research-preset="{{ pr.id }}"
         data-preset-mode="{{ pr.mode or 'research' }}"
         data-preset-profile="{{ pr.profile_id or 'auto' }}"
@@ -108,10 +199,7 @@
   <div class="grid gap-5 lg:grid-cols-2">
     <!-- Quick Search panel -->
     <section class="az-card space-y-4">
-      <div>
-        <h2 class="az-section-title mb-1">Snabbsökning (synkron)</h2>
-        <p class="az-muted text-xs">Kör en begränsad webbsökning (max 8s) utan kund-PII och visar poängsatta träffar.</p>
-      </div>
+      {{ ui.card_header('Snabbsökning', 'Kör en begränsad webbsökning (max 8s) utan kund-PII och visar poängsatta träffar.') }}
 
       <form method="post" action="/research/search" class="space-y-3">
         <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
@@ -132,10 +220,10 @@
           <div>
             <label class="az-label" for="quick-search-profile">Sökprofil</label>
             <select id="quick-search-profile" name="profile_id" class="az-select">
-              <option value="auto" {% if cur_profile in ('', 'auto') %}selected{% endif %}>Automatisk (rekommenderad)</option>
+              <option value="auto"{% if cur_profile in ('', 'auto') %} selected{% endif %}>Automatisk (rekommenderad)</option>
               {% if profile_list %}
                 {% for prof in profile_list %}
-                <option value="{{ prof.id }}" {% if cur_profile == prof.id %}selected{% endif %}>{{ prof.title or prof.id }} — {{ prof.ambition }} · {{ prof.combination_mode }}</option>
+                <option value="{{ prof.id }}" {% if cur_profile == prof.id %}selected{% endif %}>{{ prof.title or prof.id }} ({{ amb_labels.get(prof.ambition, prof.ambition) }})</option>
                 {% endfor %}
               {% else %}
                 {% for pid in ['deep_general', 'support_fact_check', 'marketing_intel', 'competitor_market', 'design_inspiration', 'technical_docs', 'quick_pulse', 'product_spec_deep', 'seo_content_radar', 'regulatory_compliance', 'conversion_teardown', 'metasearch_triangulation'] %}
@@ -163,10 +251,7 @@
 
     <!-- Launch Async Deep Research panel -->
     <section class="az-card space-y-4">
-      <div>
-        <h2 class="az-section-title mb-1">Starta djupresearch (asynkron)</h2>
-        <p class="az-muted text-xs">Köar ett flerstegs research-jobb (<code class="az-code">res-*</code>) med källhämtning och syntes.</p>
-      </div>
+      {{ ui.card_header('Starta djupresearch', 'Köar ett flerstegs research-jobb (res-*) med källhämtning och syntes.') }}
 
       <form method="post" action="/research/jobs" class="space-y-3">
         <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
@@ -182,37 +267,37 @@
             placeholder="Beskriv vad som ska undersökas (utan kunddata eller hemligheter)..."
           ></textarea>
         </div>
-        <div class="grid gap-3 sm:grid-cols-3">
-          <div>
-            <label class="az-label" for="deep-research-profile">Profil</label>
-            <select id="deep-research-profile" name="profile_id" class="az-select">
-              <option value="auto" {% if cur_profile in ('', 'auto') %}selected{% endif %}>Automatisk (rekommenderad)</option>
-              {% if profile_list %}
-                {% for prof in profile_list %}
-                <option value="{{ prof.id }}" {% if cur_profile == prof.id %}selected{% endif %}>{{ prof.title or prof.id }} — {{ prof.ambition }} · {{ prof.combination_mode }}</option>
-                {% endfor %}
-              {% else %}
-                {% for pid in ['deep_general', 'support_fact_check', 'marketing_intel', 'competitor_market', 'design_inspiration', 'technical_docs', 'quick_pulse', 'product_spec_deep', 'seo_content_radar', 'regulatory_compliance', 'conversion_teardown', 'metasearch_triangulation'] %}
-                <option value="{{ pid }}" {% if cur_profile == pid %}selected{% endif %}>{{ pid }}</option>
-                {% endfor %}
-              {% endif %}
-            </select>
-          </div>
+        <div>
+          <label class="az-label" for="deep-research-profile">Profil</label>
+          <select id="deep-research-profile" name="profile_id" class="az-select">
+            <option value="auto"{% if cur_profile in ('', 'auto') %} selected{% endif %}>Automatisk (rekommenderad)</option>
+            {% if profile_list %}
+              {% for prof in profile_list %}
+              <option value="{{ prof.id }}" {% if cur_profile == prof.id %}selected{% endif %}>{{ prof.title or prof.id }} ({{ amb_labels.get(prof.ambition, prof.ambition) }})</option>
+              {% endfor %}
+            {% else %}
+              {% for pid in ['deep_general', 'support_fact_check', 'marketing_intel', 'competitor_market', 'design_inspiration', 'technical_docs', 'quick_pulse', 'product_spec_deep', 'seo_content_radar', 'regulatory_compliance', 'conversion_teardown', 'metasearch_triangulation'] %}
+              <option value="{{ pid }}" {% if cur_profile == pid %}selected{% endif %}>{{ pid }}</option>
+              {% endfor %}
+            {% endif %}
+          </select>
+        </div>
+        <div class="grid gap-3 sm:grid-cols-2">
           <div>
             <label class="az-label" for="deep-research-depth">Djup</label>
             <select id="deep-research-depth" name="depth" class="az-select">
               <option value="auto" selected>Automatisk (följer profil)</option>
-              <option value="quick">quick</option>
-              <option value="standard">standard</option>
-              <option value="deep">deep</option>
+              <option value="quick">Snabb (quick)</option>
+              <option value="standard">Standard (standard)</option>
+              <option value="deep">Djup (deep)</option>
             </select>
           </div>
           <div>
             <label class="az-label" for="deep-research-market">Marknad</label>
             <select id="deep-research-market" name="market" class="az-select">
-              <option value="SE" selected>SE</option>
-              <option value="NO">NO</option>
-              <option value="DK">DK</option>
+              <option value="SE" selected>SE (Sverige)</option>
+              <option value="NO">NO (Norge)</option>
+              <option value="DK">DK (Danmark)</option>
             </select>
           </div>
         </div>
@@ -236,89 +321,54 @@
     </section>
   </div>
 
-  <!-- Quick Search Results -->
-  {% if quick_result %}
-  <section class="az-card space-y-4" data-quick-search-results="true">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <div class="flex flex-wrap items-center gap-2">
-        <h2 class="az-section-title mb-0">Sökresultat</h2>
-        {{ ui.status_badge('info', quick_result.get('evidence_status') or 'mock') }}
-        {{ ui.status_badge('neutral', quick_result.get('provenance') or 'mock') }}
-        {% if quick_result.get('auto_selected') %}
-        <span class="az-badge az-badge-info">Auto: {{ quick_result.get('resolved_profile_title') or quick_result.get('resolved_profile_id') }}</span>
-        {% endif %}
-        {% if quick_result.get('provider') %}
-        <span class="az-badge az-badge-neutral font-mono">{{ quick_result.get('provider') }}</span>
-        {% endif %}
-        {% if quick_result.get('cached') %}
-        {{ ui.status_badge('ok', 'cache') }}
-        {% endif %}
-      </div>
-      <span class="text-xs text-mist-400 tabular-nums">{{ (quick_result.get('sources') or []) | length }} träffar</span>
-    </div>
-
-    {% if quick_result.get('conflicts') %}
-    {% call ui.info_callout('warn', 'Källkonflikter upptäckta') %}
-      <ul class="mt-1 list-disc space-y-1 pl-4 text-xs">
-        {% for c in quick_result.get('conflicts') %}
-        <li><strong>{{ c.get('topic') or 'Konflikt' }}:</strong> {{ c.get('summary') }}</li>
-        {% endfor %}
-      </ul>
-    {% endcall %}
-    {% endif %}
-
-    {% set q_sources = quick_result.get('sources') or [] %}
-    {% if q_sources %}
-    <div class="space-y-3">
-      {% for src in q_sources %}
-      <article class="rounded-lg border border-ink-700/80 bg-ink-950/60 p-3.5 space-y-1.5">
-        <div class="flex flex-wrap items-start justify-between gap-2">
-          <div class="min-w-0 space-y-1">
-            <div class="flex flex-wrap items-center gap-2">
-              {% if src.get('safe_url') %}
-              <a
-                href="{{ src.get('safe_url') }}"
-                target="_blank"
-                rel="noopener noreferrer"
-                class="font-semibold text-sm text-steel-300 hover:text-steel-200 hover:underline inline-flex items-center gap-1"
-              >
-                <span>{{ src.get('title') or src.get('domain') or src.get('url') }}</span>
-                {{ icon('external-link', 'xs') }}
-              </a>
-              {% else %}
-              <span class="font-semibold text-sm text-mist-100">{{ src.get('title') or src.get('domain') or 'Källa' }}</span>
-              <span class="font-mono text-xs text-mist-400 break-all">{{ src.get('url') }}</span>
-              {% endif %}
-            </div>
-            <div class="flex flex-wrap items-center gap-1.5 text-xs">
-              {% if src.get('domain') %}<code class="az-code font-mono">{{ src.get('domain') }}</code>{% endif %}
-              {{ ui.status_badge('info', src.get('claim_kind') or 'fact') }}
-              {{ ui.status_badge('neutral', src.get('evidence_status') or quick_result.get('evidence_status') or 'mock') }}
-              {{ ui.status_badge('neutral', src.get('provenance') or quick_result.get('provenance') or 'mock') }}
-              {% if src.get('source_type') %}<span class="text-mist-400">{{ src.get('source_type') }}</span>{% endif %}
-            </div>
-          </div>
-          {% if src.get('score') is not none %}
-          <span class="az-badge az-badge-neutral font-mono tabular-nums shrink-0">{{ '%.2f'|format((src.get('score') or 0)|float) }}</span>
-          {% endif %}
-        </div>
-        {% if src.get('snippet') %}
-        <p class="text-xs leading-relaxed text-mist-200">{{ src.get('snippet') }}</p>
-        {% endif %}
-      </article>
-      {% endfor %}
-    </div>
-    {% else %}
-    {{ ui.empty_state('Inga träffar hittades', 'Prova att justera sökfrågan eller sökprofilen.', icon_name='search') }}
-    {% endif %}
-  </section>
-  {% endif %}
-
-  <!-- Research Jobs Ledger Table -->
+  <!-- Research Jobs Ledger Table with Filter Toolbar -->
   <section class="az-card space-y-4" data-research-ledger="true">
     <div class="flex flex-wrap items-center justify-between gap-2">
-      <h2 id="research-ledger-heading" class="az-section-title mb-0">Research-jobb ({{ job_list | length }})</h2>
+      <h2 id="research-ledger-heading" class="az-section-title mb-0">
+        Research-jobb ({{ job_list | length }}{% if total_jobs_count is defined and total_jobs_count != (job_list | length) %} av {{ total_jobs_count }}{% endif %})
+      </h2>
     </div>
+
+    {% if total_jobs_count | default(job_list | length) > 0 %}
+    <div class="az-toolbar">
+      <div class="flex flex-wrap items-center gap-1.5" role="navigation" aria-label="Filtrera research-jobb">
+        {% for st_key, st_lbl in [
+          ('', 'Alla'),
+          ('active', 'Pågående'),
+          ('completed', 'Klara'),
+          ('partial', 'Delvis / Avbrutna'),
+          ('failed', 'Misslyckade')
+        ] %}
+        <a
+          href="/research{% if st_key or cur_job_q %}?{% if st_key %}status={{ st_key }}{% endif %}{% if st_key and cur_job_q %}&amp;{% endif %}{% if cur_job_q %}q={{ cur_job_q | url_quote }}{% endif %}{% endif %}"
+          class="az-pill {{ 'az-pill-active' if cur_status_filt == st_key else '' }}"
+          {% if cur_status_filt == st_key %}aria-current="page"{% endif %}
+        >{{ st_lbl }}</a>
+        {% endfor %}
+      </div>
+      <form method="get" action="/research" class="flex flex-wrap items-center gap-2">
+        {% if cur_status_filt %}
+        <input type="hidden" name="status" value="{{ cur_status_filt }}" />
+        {% endif %}
+        <input
+          type="search"
+          name="q"
+          value="{{ cur_job_q }}"
+          maxlength="120"
+          class="az-input-auto text-xs"
+          placeholder="Sök jobb, ämne eller ID..."
+          aria-label="Sök i research-jobb"
+        />
+        <button type="submit" class="az-btn-secondary az-btn-sm">
+          {{ icon('filter', 'xs') }}
+          <span>Filtrera</span>
+        </button>
+        {% if cur_status_filt or cur_job_q %}
+        <a class="az-btn-ghost az-btn-sm" href="/research">Rensa</a>
+        {% endif %}
+      </form>
+    </div>
+    {% endif %}
 
     {% if job_list %}
     <div class="az-table-wrap" tabindex="0" role="region" aria-labelledby="research-ledger-heading">
@@ -329,7 +379,7 @@
             <th scope="col">Ämne</th>
             <th scope="col">Profil / Djup</th>
             <th scope="col">Status</th>
-            <th scope="col">Rundor</th>
+            <th scope="col" class="az-num">Rundor</th>
             <th scope="col">Skapad</th>
           </tr>
         </thead>
@@ -347,109 +397,97 @@
             <td class="whitespace-nowrap">
               <a class="font-mono text-xs text-steel-300 hover:underline" href="/research/{{ rj_id }}">{{ rj_id }}</a>
             </td>
-            <td class="text-sm text-mist-100 max-w-md">
+            <td class="max-w-md text-sm text-mist-100">
               <a class="hover:text-steel-200 hover:underline" href="/research/{{ rj_id }}">{{ rj_topic }}</a>
               {% if rj.target_ref %}
               <div class="mt-0.5 font-mono text-xs text-mist-400">{{ rj.target_ref }}</div>
               {% endif %}
             </td>
             <td class="whitespace-nowrap text-xs">
-              <code class="az-code font-mono">{{ rj_profile }}</code>
-              <span class="ml-1 text-mist-400">{{ rj_depth }}</span>
+              <code class="az-code">{{ rj_profile }}</code>
+              <span class="ml-1 text-mist-400" title="{{ rj_depth }}">{{ amb_labels.get(rj_depth, rj_depth) }}</span>
             </td>
             <td class="whitespace-nowrap">
-              {% if rj_status in ['completed'] %}
-                {{ ui.status_badge('ok', rj_status, show_icon=True) }}
-              {% elif rj_status in ['partial', 'cancelled'] %}
-                {{ ui.status_badge('warn', rj_status) }}
-              {% elif rj_status in ['failed'] %}
-                {{ ui.status_badge('error', rj_status) }}
-              {% else %}
-                {{ ui.status_badge('info', rj_status) }}
-              {% endif %}
+              {{ ui.status_badge(rj_status, status_labels.get(rj_status, rj_status), title=rj_status, show_icon=(rj_status == 'completed')) }}
               {% if rj.evidence_status %}
-              <span class="ml-1 text-xs text-mist-400">{{ rj.evidence_status }}</span>
+              <span class="ml-1 text-xs text-mist-400" title="{{ rj.evidence_status }}">{{ ev_labels.get(rj.evidence_status, rj.evidence_status) }}</span>
               {% endif %}
             </td>
-            <td class="font-mono text-xs text-mist-300 tabular-nums whitespace-nowrap">{{ rj_rounds }}</td>
-            <td class="font-mono text-xs text-mist-400 tabular-nums whitespace-nowrap">{{ rj_created }}</td>
+            <td class="az-num text-xs text-mist-300">{{ rj_rounds }}</td>
+            <td class="whitespace-nowrap font-mono text-xs tabular-nums text-mist-400">{{ rj_created }}</td>
           </tr>
           {% endfor %}
         </tbody>
       </table>
     </div>
+    {% elif cur_status_filt or cur_job_q %}
+    {{ ui.empty_state('Inga jobb matchade filtret', 'Prova att rensa status- eller textfiltret ovan.', action_label='Visa alla jobb', action_href='/research', icon_name='filter') }}
     {% else %}
-    {{ ui.empty_state('Inga research-jobb ännu', 'Starta en asynkron djupresearch ovan för att samla in och verifiera källor.', icon_name='search') }}
+    {{ ui.empty_state('Inga research-jobb ännu', 'Starta en djupresearch ovan för att samla in och verifiera källor.', icon_name='search') }}
     {% endif %}
   </section>
 
-  <!-- Search Profiles & Skill Playbooks Catalog -->
+  <!-- Search Profiles & Skill Playbooks Catalog (Progressive Disclosure to keep page scannable) -->
   {% if profile_list %}
-  <section class="az-card space-y-4" data-research-profiles-catalog="true">
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div>
-        <h2 class="az-section-title mb-1">Sökprofiler &amp; Research-skills ({{ profile_list | length }})</h2>
-        <p class="az-muted text-xs">Förkonfigurerade kombinationer av Parallel, Exa, Brave, Tavily, opt-in SearXNG och sidextraktion efter mål och ambition.</p>
-      </div>
-      <div class="flex flex-wrap gap-1.5" role="group" aria-label="Filtrera profiler efter ambition">
-        <button type="button" class="az-btn-secondary az-btn-sm bg-ink-800 ring-1 ring-steel-500/35 text-steel-200" data-profile-ambition-filter="all" aria-pressed="true">Alla</button>
-        <button type="button" class="az-btn-secondary az-btn-sm" data-profile-ambition-filter="quick" aria-pressed="false">Snabb</button>
-        <button type="button" class="az-btn-secondary az-btn-sm" data-profile-ambition-filter="standard" aria-pressed="false">Standard</button>
-        <button type="button" class="az-btn-secondary az-btn-sm" data-profile-ambition-filter="deep" aria-pressed="false">Djup</button>
-      </div>
-    </div>
-    <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-      {% for prof in profile_list %}
-      <article class="rounded-lg border border-ink-700/80 bg-ink-950/60 p-3.5 space-y-2 flex flex-col justify-between" data-profile-card="true" data-ambition="{{ prof.ambition or 'standard' }}">
-        <div class="space-y-2">
-          <div class="flex flex-wrap items-center justify-between gap-1.5">
-            <h3 class="text-sm font-semibold text-mist-100">{{ prof.title or prof.id }}</h3>
-            <code class="az-code font-mono">{{ prof.id }}</code>
-          </div>
-          <div class="flex flex-wrap items-center gap-1.5 text-xs">
-            {{ ui.status_badge('info', prof.ambition or 'standard') }}
-            {{ ui.status_badge('neutral', prof.combination_mode or 'failover') }}
-            <span class="az-badge az-badge-neutral font-mono">{{ prof.fetch_strategy or 'direct' }}</span>
-          </div>
-          {% if prof.goal or prof.description %}
-          <p class="text-xs leading-relaxed text-mist-200">{{ prof.goal or prof.description }}</p>
-          {% endif %}
-          <div class="text-xs text-mist-400 font-mono">
-            {{ (prof.preferred_providers or []) | join(' → ') }}
+  <section data-research-profiles-catalog="true">
+    {% call ui.disclosure('Sökprofiler & Research-skills (' ~ (profile_list | length) ~ ' profiler)', badge_text='Katalog', badge_tone='info') %}
+      <div class="space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <p class="az-muted text-xs">Förkonfigurerade kombinationer av Parallel, Exa, Brave, Tavily, opt-in SearXNG och sidextraktion efter mål och ambition.</p>
+          <div class="flex flex-wrap gap-1.5" role="group" aria-label="Filtrera profiler efter ambition">
+            <button type="button" class="az-pill az-pill-active" data-profile-ambition-filter="all" aria-pressed="true">Alla</button>
+            <button type="button" class="az-pill" data-profile-ambition-filter="quick" aria-pressed="false">Snabb</button>
+            <button type="button" class="az-pill" data-profile-ambition-filter="standard" aria-pressed="false">Standard</button>
+            <button type="button" class="az-pill" data-profile-ambition-filter="deep" aria-pressed="false">Djup</button>
           </div>
         </div>
-        <div class="flex flex-wrap gap-1.5 border-t border-ink-700/70 pt-2">
-          <button
-            type="button"
-            class="az-btn-secondary az-btn-sm"
-            data-apply-profile-search="{{ prof.id }}"
-          >Använd i snabbsök</button>
-          <button
-            type="button"
-            class="az-btn-secondary az-btn-sm"
-            data-apply-profile-deep="{{ prof.id }}"
-            data-profile-ambition="{{ prof.ambition or 'standard' }}"
-          >Välj för djupresearch</button>
+        <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {% for prof in profile_list %}
+          <article class="az-subcard flex flex-col justify-between space-y-2.5" data-profile-card="true" data-ambition="{{ prof.ambition or 'standard' }}">
+            <div class="space-y-2">
+              <div class="flex flex-wrap items-center justify-between gap-1.5">
+                <h3 class="text-sm font-semibold text-mist-100">{{ prof.title or prof.id }}</h3>
+                {{ ui.status_badge('info', amb_labels.get(prof.ambition or 'standard', prof.ambition or 'standard')) }}
+              </div>
+              <div class="flex flex-wrap items-center gap-1.5 text-xs">
+                <code class="az-code">{{ prof.id }}</code>
+                <span class="font-mono text-mist-400">{{ prof.combination_mode or 'failover' }} · {{ prof.fetch_strategy or 'direct' }}</span>
+              </div>
+              {% if prof.goal or prof.description %}
+              <p class="text-xs leading-relaxed text-mist-200">{{ prof.goal or prof.description }}</p>
+              {% endif %}
+              <div class="font-mono text-xs text-mist-400">
+                {{ (prof.preferred_providers or []) | join(' → ') }}
+              </div>
+            </div>
+            <div class="az-btn-group border-t border-ink-700/70 pt-2">
+              <button
+                type="button"
+                class="az-btn-secondary az-btn-sm"
+                data-apply-profile-search="{{ prof.id }}"
+              >Använd i snabbsök</button>
+              <button
+                type="button"
+                class="az-btn-ghost az-btn-sm"
+                data-apply-profile-deep="{{ prof.id }}"
+                data-profile-ambition="{{ prof.ambition or 'standard' }}"
+              >Välj för djupresearch</button>
+            </div>
+          </article>
+          {% endfor %}
         </div>
-      </article>
-      {% endfor %}
-    </div>
+      </div>
+    {% endcall %}
   </section>
   {% endif %}
 
   <!-- Configuration & API Keys -->
   <section id="research-setup" class="{{ 'az-card-oscar' if is_oscar else 'az-card' }} space-y-5 scroll-mt-20" data-research-config="true">
-    <div class="flex flex-wrap items-start justify-between gap-3">
-      <div>
-        <h2 class="az-section-title mb-1 {{ 'text-oscar-300' if is_oscar else '' }}">Konfiguration &amp; API-nycklar</h2>
-        <p class="az-muted text-xs">
-          {% if is_oscar %}
-            Klistra in API-nycklar nedan — automatiskt läge använder de konfigurerade motorerna per profil. Sparas till <code class="az-code font-mono">secrets.env</code> (0600) och returneras aldrig i klartext.
-          {% else %}
-            Lässtatus för sökmotorer. Oscar hanterar API-nycklar och servergates under <code class="az-code font-mono">/oscar/secrets</code> &amp; <code class="az-code font-mono">#research-setup</code>.
-          {% endif %}
-        </p>
-      </div>
+    {% call ui.card_header(
+      'Konfiguration & API-nycklar',
+      'Klistra in API-nycklar nedan — automatiskt läge använder de konfigurerade motorerna per profil. Sparas till secrets.env (0600) och returneras aldrig i klartext.' if is_oscar else 'Lässtatus för sökmotorer. Oscar hanterar API-nycklar och servergates.',
+      oscar=is_oscar
+    ) %}
       {% if is_oscar %}
       <form method="post" action="/research/config/test">
         <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
@@ -460,7 +498,7 @@
         </button>
       </form>
       {% endif %}
-    </div>
+    {% endcall %}
 
     {% set key_specs = p_cards if p_cards else [
       {'id': 'parallel', 'label': 'Parallel', 'env_key': 'PARALLEL_API_KEY', 'role_hint': 'Parallel: web search + extract', 'configured': keys_present.get('parallel', false)},
@@ -471,33 +509,28 @@
     ] %}
 
     {% if is_oscar %}
-    <!-- Per-provider quick test strip (separate forms, never nested) -->
-    <div class="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
-      {% for kp in key_specs %}
-      <div class="flex items-center justify-between gap-2 rounded-lg border border-ink-700/80 bg-ink-950/60 px-3 py-2">
-        <div class="min-w-0">
-          <div class="text-xs font-semibold text-mist-100">{{ kp.label or kp.id }}</div>
-          {% if kp.configured %}
-            {{ ui.status_badge('ok', 'Konfigurerad') }}
-          {% else %}
-            {{ ui.status_badge('neutral', 'Saknas') }}
-          {% endif %}
-        </div>
-        <form method="post" action="/research/config/test" class="shrink-0">
+    <!-- Compact Per-provider quick test bar (separate non-nested forms) -->
+    <div class="az-toolbar">
+      <span class="text-xs font-medium text-mist-300">Snabbtest per motor:</span>
+      <div class="az-btn-group">
+        {% for kp in key_specs %}
+        <form method="post" action="/research/config/test">
           <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
           <input type="hidden" name="route_id" value="{{ kp.id }}" />
-          <button type="submit" class="az-btn-secondary az-btn-sm" data-busy-label="Testar...">Testa</button>
+          <button type="submit" class="az-btn-secondary az-btn-sm" data-busy-label="Testar...">
+            <span>Testa {{ kp.label or kp.id }}</span>
+          </button>
         </form>
+        {% endfor %}
       </div>
-      {% endfor %}
     </div>
 
     <!-- Primary Card: Paste API Keys -->
-    <form method="post" action="/research/config/keys" class="rounded-xl border border-ink-700/80 bg-ink-950/55 p-4 space-y-4">
+    <form method="post" action="/research/config/keys" class="az-subcard space-y-4">
       <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
       <div>
         <h3 class="font-display text-sm font-semibold text-oscar-300">Snabbsetup: Klistra in API-nycklar</h3>
-        <p class="text-xs text-mist-400 mt-0.5">Tomt fält lämnar nuvarande nyckel oförändrad.</p>
+        <p class="mt-0.5 text-xs text-mist-400">Tomt fält lämnar nuvarande nyckel oförändrad.</p>
       </div>
 
       <div class="grid gap-4 sm:grid-cols-2">
@@ -507,7 +540,7 @@
           <label class="az-label flex flex-wrap items-center justify-between gap-2" for="research-key-{{ kp.env_key }}">
             <span>
               <span class="text-mist-100">{{ kp.label or kp.id }}</span>
-              <code class="az-code font-mono ml-1">{{ kp.env_key }}</code>
+              <code class="az-code ml-1">{{ kp.env_key }}</code>
             </span>
             {% if is_ok %}
               {{ ui.status_badge('ok', 'Konfigurerad') }}
@@ -526,7 +559,7 @@
             />
             <button
               type="button"
-              class="az-btn-secondary shrink-0 px-2.5 py-2"
+              class="az-btn-icon"
               data-toggle-secret="research-key-{{ kp.env_key }}"
               aria-pressed="false"
               aria-label="Visa värde för {{ kp.env_key }}"
@@ -543,7 +576,7 @@
         {% endfor %}
       </div>
 
-      <div class="flex flex-wrap items-center gap-2 pt-1">
+      <div class="az-btn-group pt-1">
         <button type="submit" class="az-btn-oscar az-btn-sm" data-busy-label="Sparar...">
           {{ icon('key', 'xs') }}
           <span>Spara API-nycklar</span>
@@ -552,11 +585,8 @@
     </form>
 
     <!-- Collapsible Advanced Settings -->
-    <details class="rounded-xl border border-ink-700/80 bg-ink-950/55 p-4">
-      <summary class="cursor-pointer font-display text-sm font-semibold text-mist-200">
-        Valfri finjustering (motorordning, marknad, dagsbudget &amp; cache)
-      </summary>
-      <div class="mt-4 space-y-4">
+    {% call ui.disclosure('Valfri finjustering (motorordning, marknad, dagsbudget & cache)') %}
+      <div class="space-y-4">
         <form method="post" action="/research/config/settings" class="space-y-4">
           <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
           <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
@@ -575,8 +605,8 @@
               <label class="az-label" for="cfg-default-country">Standardland (AZOM_RESEARCH_DEFAULT_COUNTRY)</label>
               {% set cur_c = rs.get('default_country', 'SE') %}
               <select id="cfg-default-country" name="AZOM_RESEARCH_DEFAULT_COUNTRY" class="az-select">
-                {% for c_opt in ['SE', 'NO', 'DK', 'EN'] %}
-                <option value="{{ c_opt }}" {% if cur_c == c_opt %}selected{% endif %}>{{ c_opt }}</option>
+                {% for c_opt, c_lbl in [('SE', 'SE (Sverige)'), ('NO', 'NO (Norge)'), ('DK', 'DK (Danmark)'), ('EN', 'EN (Internationellt)')] %}
+                <option value="{{ c_opt }}" {% if cur_c == c_opt %}selected{% endif %}>{{ c_lbl }}</option>
                 {% endfor %}
               </select>
             </div>
@@ -584,8 +614,8 @@
               <label class="az-label" for="cfg-default-lang">Standardspråk (AZOM_RESEARCH_DEFAULT_LANG)</label>
               {% set cur_l = rs.get('default_lang', 'sv') %}
               <select id="cfg-default-lang" name="AZOM_RESEARCH_DEFAULT_LANG" class="az-select">
-                {% for l_opt in ['sv', 'nb', 'da', 'en'] %}
-                <option value="{{ l_opt }}" {% if cur_l == l_opt %}selected{% endif %}>{{ l_opt }}</option>
+                {% for l_opt, l_lbl in [('sv', 'sv (Svenska)'), ('nb', 'nb (Norska)'), ('da', 'da (Danska)'), ('en', 'en (Engelska)')] %}
+                <option value="{{ l_opt }}" {% if cur_l == l_opt %}selected{% endif %}>{{ l_lbl }}</option>
                 {% endfor %}
               </select>
             </div>
@@ -640,14 +670,14 @@
               class="az-checkbox"
               {% if rs.get('cache_enabled', true) %}checked{% endif %}
             />
-            <span>Aktivera lokal cache för webbsök &amp; hämtningar (<code class="az-code font-mono">cache_enabled</code>)</span>
+            <span>Aktivera lokal cache för webbsök &amp; hämtningar (<code class="az-code">cache_enabled</code>)</span>
           </label>
 
           <button type="submit" class="az-btn-oscar az-btn-sm" data-busy-label="Sparar...">Spara research-inställningar</button>
         </form>
 
         <!-- Read-only server/systemd gates -->
-        <div class="border-t border-ink-700/70 pt-3 space-y-2">
+        <div class="space-y-2 border-t border-ink-700/70 pt-3">
           <p class="text-xs font-medium text-mist-300">Server- &amp; systemd-styrda säkerhetsgates (skrivskyddade i UI)</p>
           <div class="flex flex-wrap gap-2 text-xs">
             {{ ui.status_badge('warn' if live_gates.get('mock_mode', st.get('mock_mode')) else 'ok', 'AZOM_USE_MOCK: ' ~ ('1' if live_gates.get('mock_mode', st.get('mock_mode')) else '0')) }}
@@ -659,11 +689,11 @@
           </div>
         </div>
       </div>
-    </details>
+    {% endcall %}
     {% else %}
     <!-- Non-Oscar read-only provider readiness -->
     <div class="az-table-wrap" tabindex="0" role="region" aria-label="Sökmotorstatus">
-      <table class="az-table">
+      <table class="az-table az-table-compact">
         <thead>
           <tr>
             <th scope="col">Motor</th>

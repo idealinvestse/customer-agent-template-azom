@@ -14,10 +14,11 @@
   ]) }}
   {% endif %}
 
+  {% set ch_lbl = 'Tillämpad' if change.status == 'applied' else ('Återställd' if change.status == 'rolled_back' else change.status) %}
   {% call ui.page_header(
     "Ändring " ~ change.change_id,
     change.summary,
-    badge_text=change.status,
+    badge_text=ch_lbl,
     badge_tone='ok' if change.status == 'applied' else 'warn'
   ) %}
     {% if site %}
@@ -29,33 +30,44 @@
     {% endif %}
   {% endcall %}
 
+  {% if site %}
+  {{ ui.tab_bar([
+    {'label': 'Översikt', 'href': url_for('wp_site_detail', site_id=site.id), 'active': False},
+    {'label': 'Plugins & MU', 'href': url_for('wp_plugins', site_id=site.id), 'active': False},
+    {'label': 'Tema- och pluginfiler', 'href': url_for('wp_files', site_id=site.id), 'active': False},
+    {'label': 'SSH-inställningar', 'href': url_for('wp_ssh', site_id=site.id), 'active': False},
+    {'label': 'Ändringar & Återställning', 'href': url_for('wp_changes', site_id=site.id), 'active': True},
+    {'label': 'SEO Studio', 'href': '/seo?site=' ~ site.id, 'active': False},
+  ], label='Webbplatsflikar') }}
+  {% endif %}
+
   {% if preview.drift_detected %}
     {{ ui.flash_banner('warn', 'Drift upptäckt: ' ~ preview.drift_note, dismissible=False) }}
   {% endif %}
 
   <section class="az-card space-y-4">
     <dl class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 text-xs">
-      <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3">
+      <div class="az-inset">
         <dt class="font-semibold uppercase tracking-wider text-mist-400">Kategori &amp; Transport</dt>
         <dd class="mt-1 font-mono text-mist-100">{{ change.category }} · {{ change.transport }}</dd>
       </div>
-      <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3">
+      <div class="az-inset">
         <dt class="font-semibold uppercase tracking-wider text-mist-400">Aktör &amp; Tid</dt>
         <dd class="mt-1 text-mist-100 tabular-nums">{{ change.actor }} · {{ change.created_at_fmt or change.created_at }}</dd>
       </div>
-      <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3">
+      <div class="az-inset">
         <dt class="font-semibold uppercase tracking-wider text-mist-400">Snapshot-integritet</dt>
         <dd class="mt-1">{{ ui.status_badge('ok' if preview.verified else 'error', 'Verifierad SHA-256' if preview.verified else 'Fel i snapshot') }}</dd>
       </div>
-      <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3">
+      <div class="az-inset">
         <dt class="font-semibold uppercase tracking-wider text-mist-400">Före SHA-256</dt>
         <dd class="mt-1 font-mono text-mist-300 break-all">{{ change.before_sha256 }}</dd>
       </div>
-      <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3">
+      <div class="az-inset">
         <dt class="font-semibold uppercase tracking-wider text-mist-400">Efter SHA-256</dt>
         <dd class="mt-1 font-mono text-mist-300 break-all">{{ change.after_sha256 }}</dd>
       </div>
-      <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3">
+      <div class="az-inset">
         <dt class="font-semibold uppercase tracking-wider text-mist-400">Målreferens</dt>
         <dd class="mt-1 font-mono text-mist-100 break-all">{{ change.target_ref }}</dd>
       </div>
@@ -64,9 +76,9 @@
 
   {% if can_see_diff %}
   <section class="az-card space-y-3">
-    <h2 class="font-display text-base font-semibold text-mist-100">Före / Efter-diff</h2>
+    {{ ui.card_header("Före / Efter-diff") }}
     {% if preview.diff and preview.diff.get('diff') %}
-    <pre class="overflow-x-auto rounded-lg border border-ink-700 bg-ink-950 p-4 font-mono text-xs text-mist-100 whitespace-pre-wrap">{{ preview.diff.get('diff') }}</pre>
+    <pre class="az-pre-scroll">{{ preview.diff.get('diff') }}</pre>
     {% elif preview.diff and preview.diff.get('fields') %}
     <div class="az-table-wrap">
       <table class="az-table">

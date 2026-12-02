@@ -5,7 +5,29 @@
   var lgMq = window.matchMedia('(min-width: 1024px)');
 
   /* ------------------------------------------------------------------ */
-  /* 1. Mobile Navigation Drawer                                        */
+  /* 0. Shared Polite Live Region Announcer                             */
+  /* ------------------------------------------------------------------ */
+  var liveAnnounceTimer = null;
+  function announce(message) {
+    if (!message) return;
+    var region = document.getElementById('az-live-region');
+    if (!region) {
+      region = document.createElement('div');
+      region.id = 'az-live-region';
+      region.className = 'visually-hidden';
+      region.setAttribute('aria-live', 'polite');
+      region.setAttribute('aria-atomic', 'true');
+      document.body.appendChild(region);
+    }
+    if (liveAnnounceTimer) window.clearTimeout(liveAnnounceTimer);
+    region.textContent = '';
+    liveAnnounceTimer = window.setTimeout(function () {
+      region.textContent = String(message);
+    }, 40);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 1. Mobile Navigation Drawer + Hash Nav Active Sync                 */
   /* ------------------------------------------------------------------ */
   function initDrawer() {
     var drawer = document.getElementById('navDrawer');
@@ -18,11 +40,20 @@
     var isOpen = false;
 
     function syncInert(open) {
-      if (!mainCol) return;
-      if (open && !lgMq.matches) {
-        mainCol.setAttribute('inert', '');
+      var isDesktop = lgMq.matches;
+      if (mainCol) {
+        if (open && !isDesktop) mainCol.setAttribute('inert', '');
+        else mainCol.removeAttribute('inert');
+      }
+      if (!isDesktop && !open) {
+        drawer.setAttribute('inert', '');
       } else {
-        mainCol.removeAttribute('inert');
+        drawer.removeAttribute('inert');
+      }
+      if (!isDesktop && open) {
+        document.body.classList.add('overflow-hidden');
+      } else {
+        document.body.classList.remove('overflow-hidden');
       }
     }
 
@@ -59,6 +90,9 @@
       if (restoreFocus && !lgMq.matches) openBtn.focus();
     }
 
+    // Initial state: keep off-screen mobile drawer inert until opened
+    syncInert(false);
+
     openBtn.addEventListener('click', function () {
       if (isOpen) closeDrawer(true);
       else openDrawer();
@@ -73,6 +107,11 @@
         closeDrawer(true);
       });
     }
+    drawer.querySelectorAll('nav a[href]').forEach(function (link) {
+      link.addEventListener('click', function () {
+        if (isOpen && !lgMq.matches) closeDrawer(false);
+      });
+    });
     document.addEventListener('keydown', function (e) {
       if (e.key === 'Escape' && isOpen) {
         e.preventDefault();
@@ -82,8 +121,39 @@
     if (lgMq.addEventListener) {
       lgMq.addEventListener('change', function (e) {
         if (e.matches) closeDrawer(false);
+        else syncInert(isOpen);
       });
     }
+  }
+
+  function initHashNav() {
+    var rootLink = document.querySelector('#navDrawer a[data-hash-nav="root"]');
+    var hashLinks = Array.prototype.slice.call(
+      document.querySelectorAll('#navDrawer a[data-hash-nav]')
+    ).filter(function (a) {
+      var v = a.getAttribute('data-hash-nav') || '';
+      return v.indexOf('#') === 0;
+    });
+    if (!rootLink || !hashLinks.length) return;
+
+    function syncHashActive() {
+      if (window.location.pathname !== '/oscar') return;
+      var h = window.location.hash || '';
+      var matched = null;
+      hashLinks.forEach(function (a) {
+        var isMatch = a.getAttribute('data-hash-nav') === h;
+        if (isMatch) matched = a;
+        a.classList.toggle('az-nav-link-oscar-active', isMatch);
+        if (isMatch) a.setAttribute('aria-current', 'location');
+        else a.removeAttribute('aria-current');
+      });
+      rootLink.classList.toggle('az-nav-link-oscar-active', !matched);
+      if (!matched) rootLink.setAttribute('aria-current', 'page');
+      else rootLink.removeAttribute('aria-current');
+    }
+
+    syncHashActive();
+    window.addEventListener('hashchange', syncHashActive);
   }
 
   /* ------------------------------------------------------------------ */
@@ -153,14 +223,20 @@
 
       if (visibleItems.length === 0) {
         if (empty) empty.classList.remove('hidden');
+        input.removeAttribute('aria-activedescendant');
         return;
       }
       if (empty) empty.classList.add('hidden');
 
       visibleItems.forEach(function (item, idx) {
         var li = document.createElement('li');
+        li.setAttribute('role', 'presentation');
         var a = document.createElement('a');
+        var optId = 'az-cmd-opt-' + idx;
+        a.id = optId;
         a.href = item.href;
+        a.setAttribute('role', 'option');
+        a.setAttribute('aria-selected', idx === activeIdx ? 'true' : 'false');
         a.className =
           'flex items-center justify-between gap-3 rounded-lg px-3 py-2 text-sm transition ' +
           (idx === activeIdx
@@ -187,19 +263,32 @@
 
         a.appendChild(left);
         a.appendChild(path);
+        a.addEventListener('mouseenter', function () {
+          if (activeIdx !== idx) {
+            activeIdx = idx;
+            highlight(activeIdx, false);
+          }
+        });
+        a.addEventListener('click', function () {
+          dialog.close();
+        });
         li.appendChild(a);
         list.appendChild(li);
       });
+      input.setAttribute('aria-activedescendant', 'az-cmd-opt-' + activeIdx);
     }
 
-    function highlight(idx) {
+    function highlight(idx, scrollIntoView) {
       var links = list.querySelectorAll('a[data-cmd-idx]');
       links.forEach(function (a, i) {
         if (i === idx) {
+          a.setAttribute('aria-selected', 'true');
           a.className =
             'flex items-center justify-between gap-3 rounded-lg px-3 py-2 text-sm transition bg-ink-800 text-steel-200 ring-1 ring-steel-500/30';
-          a.scrollIntoView({ block: 'nearest' });
+          input.setAttribute('aria-activedescendant', a.id);
+          if (scrollIntoView !== false) a.scrollIntoView({ block: 'nearest' });
         } else {
+          a.setAttribute('aria-selected', 'false');
           a.className =
             'flex items-center justify-between gap-3 rounded-lg px-3 py-2 text-sm transition text-mist-200 hover:bg-ink-800/80 hover:text-mist-100';
         }
@@ -258,11 +347,14 @@
   /* ------------------------------------------------------------------ */
   /* 4. HITL Confirmation Dialog + Busy-Label Submit Guard              */
   /* ------------------------------------------------------------------ */
+  var origButtonNodes = new WeakMap();
+
   function applyBusyState(form, submitter) {
     var busyLabel =
       (submitter && submitter.getAttribute('data-busy-label')) ||
       form.getAttribute('data-busy-label');
-    if (!busyLabel) return;
+    var isPost = (form.getAttribute('method') || 'get').toLowerCase() === 'post';
+    if (!busyLabel && !isPost) return;
 
     if (submitter && submitter.name && !form.querySelector('input[data-busy-injected="1"]')) {
       var hidden = document.createElement('input');
@@ -273,15 +365,49 @@
       form.appendChild(hidden);
     }
 
-    form.querySelectorAll('button[type="submit"], input[type="submit"]').forEach(function (btn) {
+    form.querySelectorAll('button[type="submit"], input[type="submit"], button:not([type])').forEach(function (btn) {
+      if (btn.disabled) return;
       if (btn === submitter) {
-        if (!btn.hasAttribute('data-orig-label')) {
-          btn.setAttribute('data-orig-label', btn.textContent || '');
+        if (busyLabel && btn.tagName === 'BUTTON') {
+          if (!origButtonNodes.has(btn)) {
+            origButtonNodes.set(
+              btn,
+              Array.prototype.slice.call(btn.childNodes).map(function (n) {
+                return n.cloneNode(true);
+              })
+            );
+          }
+          btn.textContent = busyLabel;
+        } else if (busyLabel && btn.tagName === 'INPUT') {
+          if (!btn.hasAttribute('data-orig-value')) {
+            btn.setAttribute('data-orig-value', btn.value || '');
+          }
+          btn.value = busyLabel;
         }
-        btn.textContent = busyLabel;
+        btn.setAttribute('aria-busy', 'true');
       }
+      btn.setAttribute('data-az-busy-disabled', '1');
       btn.disabled = true;
-      btn.setAttribute('aria-busy', 'true');
+    });
+  }
+
+  function restoreBusyButtons() {
+    document.querySelectorAll('input[data-busy-injected="1"], input[data-confirm-injected="1"]').forEach(function (el) {
+      el.remove();
+    });
+    document.querySelectorAll('[data-az-busy-disabled="1"]').forEach(function (btn) {
+      var savedNodes = origButtonNodes.get(btn);
+      if (savedNodes) {
+        btn.textContent = '';
+        savedNodes.forEach(function (node) {
+          btn.appendChild(node.cloneNode(true));
+        });
+      } else if (btn.hasAttribute('data-orig-value')) {
+        btn.value = btn.getAttribute('data-orig-value') || '';
+      }
+      btn.disabled = false;
+      btn.removeAttribute('aria-busy');
+      btn.removeAttribute('data-az-busy-disabled');
     });
   }
 
@@ -291,6 +417,30 @@
     var msgEl = document.getElementById('az-confirm-msg');
     var okBtn = document.getElementById('az-confirm-ok');
     var pendingSubmit = null;
+
+    function dispatchConfirmedSubmit(form, submitter) {
+      form.setAttribute('data-az-confirmed', '1');
+      if (typeof form.requestSubmit === 'function' && (!submitter || !submitter.disabled)) {
+        form.requestSubmit(submitter || undefined);
+      } else {
+        applyBusyState(form, submitter);
+        if (
+          submitter &&
+          submitter.name &&
+          !form.querySelector('input[data-busy-injected="1"]') &&
+          !form.querySelector('input[data-confirm-injected="1"]')
+        ) {
+          var hidden = document.createElement('input');
+          hidden.type = 'hidden';
+          hidden.name = submitter.name;
+          hidden.value = submitter.value || '';
+          hidden.setAttribute('data-confirm-injected', '1');
+          form.appendChild(hidden);
+        }
+        form.removeAttribute('data-az-confirmed');
+        HTMLFormElement.prototype.submit.call(form);
+      }
+    }
 
     document.addEventListener('click', function (e) {
       var closeTrigger = e.target.closest('[data-dialog-close]');
@@ -313,27 +463,7 @@
           var form = pendingSubmit.form;
           var submitter = pendingSubmit.submitter;
           pendingSubmit = null;
-          form.setAttribute('data-az-confirmed', '1');
-          applyBusyState(form, submitter);
-          if (
-            submitter &&
-            submitter.name &&
-            !form.querySelector('input[data-busy-injected="1"]') &&
-            !form.querySelector('input[data-confirm-injected="1"]')
-          ) {
-            var hidden = document.createElement('input');
-            hidden.type = 'hidden';
-            hidden.name = submitter.name;
-            hidden.value = submitter.value || '';
-            hidden.setAttribute('data-confirm-injected', '1');
-            form.appendChild(hidden);
-          }
-          if (typeof form.requestSubmit === 'function' && (!submitter || !submitter.disabled)) {
-            form.requestSubmit(submitter || undefined);
-          } else {
-            form.removeAttribute('data-az-confirmed');
-            HTMLFormElement.prototype.submit.call(form);
-          }
+          dispatchConfirmedSubmit(form, submitter);
         } else {
           pendingSubmit = null;
         }
@@ -392,14 +522,7 @@
           pendingSubmit = { form: form, submitter: submitter };
           dialog.showModal();
         } else if (window.confirm(confirmMsg)) {
-          form.setAttribute('data-az-confirmed', '1');
-          applyBusyState(form, submitter);
-          if (typeof form.requestSubmit === 'function' && (!submitter || !submitter.disabled)) {
-            form.requestSubmit(submitter || undefined);
-          } else {
-            form.removeAttribute('data-az-confirmed');
-            HTMLFormElement.prototype.submit.call(form);
-          }
+          dispatchConfirmedSubmit(form, submitter);
         }
         return;
       }
@@ -413,14 +536,7 @@
         f.removeAttribute('data-az-confirmed');
       });
       if (!e.persisted) return;
-      document.querySelectorAll('input[data-busy-injected="1"], input[data-confirm-injected="1"]').forEach(function (el) {
-        el.remove();
-      });
-      document.querySelectorAll('button[data-orig-label]').forEach(function (btn) {
-        btn.textContent = btn.getAttribute('data-orig-label');
-        btn.disabled = false;
-        btn.removeAttribute('aria-busy');
-      });
+      restoreBusyButtons();
     });
   }
 
@@ -464,7 +580,8 @@
       }
     });
 
-    // Copy to clipboard
+    // Copy to clipboard (debounced timer + live-region announcement)
+    var copyTimers = new WeakMap();
     document.addEventListener('click', function (e) {
       var btn = e.target.closest('[data-copy], [data-copy-target]');
       if (!btn) return;
@@ -496,10 +613,17 @@
           orig = (textTarget.textContent || '').trim();
           btn.setAttribute('data-orig-copy', orig);
         }
+        var prevTimer = copyTimers.get(btn);
+        if (prevTimer) window.clearTimeout(prevTimer);
         textTarget.textContent = 'Kopierad';
-        window.setTimeout(function () {
+        btn.classList.add('text-ok');
+        announce('Kopierat till urklipp');
+        var tid = window.setTimeout(function () {
           textTarget.textContent = btn.getAttribute('data-orig-copy') || '';
+          btn.classList.remove('text-ok');
+          copyTimers.delete(btn);
         }, 1800);
+        copyTimers.set(btn, tid);
       }
       function fallbackCopy() {
         var ta = document.createElement('textarea');
@@ -541,12 +665,29 @@
       }
     });
 
-    // Auto-submit select
+    // Auto-submit select and checkbox controls
     document.addEventListener('change', function (e) {
-      var sel = e.target.closest('select[data-auto-submit]');
-      if (!sel || !sel.form) return;
-      if (typeof sel.form.requestSubmit === 'function') sel.form.requestSubmit();
-      else sel.form.submit();
+      var ctrl = e.target.closest('select[data-auto-submit], input[type="checkbox"][data-auto-submit]');
+      if (!ctrl || !ctrl.form) return;
+      if (typeof ctrl.form.requestSubmit === 'function') ctrl.form.requestSubmit();
+      else ctrl.form.submit();
+    });
+
+    // CSP-safe quick-fill trigger ([data-fill-target][data-fill-value])
+    document.addEventListener('click', function (e) {
+      var btn = e.target.closest('[data-fill-target][data-fill-value]');
+      if (!btn) return;
+      var targetSel = btn.getAttribute('data-fill-target') || '';
+      var fillVal = btn.getAttribute('data-fill-value') || '';
+      if (!targetSel) return;
+      var field =
+        (targetSel.charAt(0) === '#' || targetSel.charAt(0) === '.' || targetSel.charAt(0) === '[')
+          ? document.querySelector(targetSel)
+          : document.getElementById(targetSel);
+      if (!field) return;
+      field.value = fillVal;
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      field.focus();
     });
 
     // Bulk select-all checkbox with indeterminate state
@@ -652,7 +793,12 @@
           var st = String(body.status || '');
           box.setAttribute('data-status', st);
           setText('xai-login-state', st);
-          setText('xai-login-code', body.user_code || '');
+          var codeNode = document.getElementById('xai-login-code');
+          if (codeNode) {
+            var codeVal = body.user_code ? String(body.user_code) : '';
+            codeNode.textContent = codeVal;
+            codeNode.classList.toggle('hidden', !codeVal);
+          }
           var link = document.getElementById('xai-login-link');
           var uri = String(body.verification_uri || '');
           if (link) {
@@ -699,6 +845,8 @@
         notMounted: true,
         errorMsg: '',
         hasError: false,
+        step1Ok: true,
+        step2Ok: true,
         healthOk: true,
         notHealthOk: false,
         gmailConnected: false,
@@ -706,12 +854,25 @@
         gmailEmail: '',
         secrets: [],
         checks: [],
+        secretsMissing: 0,
+        secretsTotal: 0,
         secretsHint: 'checklista',
+        secretsSummaryText: '',
+        secretsBadgeText: 'Klar',
+        secretsBadgeClass: 'az-badge az-badge-ok',
+        doneCount: 0,
+        pctDone: 0,
+        doneLabel: '0/5 klart',
+        doneBadgeClass: 'az-badge az-badge-info tabular-nums',
+        progressStyle: 'width: 0%',
+        progressAriaLabel: 'Onboarding-framsteg 0 av 5',
         refreshLabel: 'Uppdatera status',
         gmailStatusText: 'Inte ansluten',
+        gmailBadgeClass: 'az-badge az-badge-danger',
         healthStatusText: 'OK',
-        healthStatusClass: 'az-present',
-        gmailStatusClass: 'az-missing',
+        healthBadgeClass: 'az-badge az-badge-ok',
+        healthStatusClass: 'az-badge az-badge-ok',
+        gmailStatusClass: 'az-badge az-badge-danger',
         statusUrl: '/onboarding/status',
         gmailUrl: '/oauth/gmail/status',
 
@@ -723,8 +884,8 @@
               name: (s && s.name) || '',
               present: present,
               notPresent: !present,
-              statusLabel: present ? 'present' : 'missing',
-              statusClass: present ? 'az-present' : 'az-missing',
+              statusLabel: present ? 'Konfigurerad' : 'Saknas',
+              statusClass: present ? 'az-badge az-badge-ok' : 'az-badge az-badge-danger',
             };
           });
         },
@@ -737,8 +898,8 @@
               ok: ok,
               notOk: !ok,
               detail: (c && c.detail) || '',
-              statusLabel: ok ? 'ok' : 'fail',
-              statusClass: ok ? 'az-present' : 'az-missing',
+              statusLabel: ok ? 'OK' : 'Fel',
+              statusClass: ok ? 'az-badge az-badge-ok' : 'az-badge az-badge-danger',
             };
           });
         },
@@ -752,13 +913,35 @@
           this.gmailStatusText = this.gmailConnected
             ? (this.gmailEmail ? 'Ansluten · ' + this.gmailEmail : 'Ansluten')
             : 'Inte ansluten';
-          this.gmailStatusClass = this.gmailConnected ? 'az-present' : 'az-missing';
+          this.gmailBadgeClass = this.gmailConnected ? 'az-badge az-badge-ok' : 'az-badge az-badge-danger';
+          this.gmailStatusClass = this.gmailBadgeClass;
           this.healthStatusText = this.healthOk ? 'OK' : 'Problem';
-          this.healthStatusClass = this.healthOk ? 'az-present' : 'az-missing';
+          this.healthBadgeClass = this.healthOk ? 'az-badge az-badge-ok' : 'az-badge az-badge-danger';
+          this.healthStatusClass = this.healthBadgeClass;
+          var total = this.secrets.length;
           var missing = this.secrets.filter(function (s) {
             return !s.present;
           }).length;
+          this.secretsMissing = missing;
+          this.secretsTotal = total;
           this.secretsHint = missing ? missing + ' saknas' : 'alla konfigurerade';
+          this.secretsSummaryText = missing + ' saknas av ' + total;
+          var step3Ok = missing === 0;
+          this.secretsBadgeText = step3Ok ? 'Klar' : 'Saknas';
+          this.secretsBadgeClass = step3Ok ? 'az-badge az-badge-ok' : 'az-badge az-badge-warn';
+          var done =
+            (this.step1Ok ? 1 : 0) +
+            (this.step2Ok ? 1 : 0) +
+            (step3Ok ? 1 : 0) +
+            (this.gmailConnected ? 1 : 0) +
+            (this.healthOk ? 1 : 0);
+          this.doneCount = done;
+          this.pctDone = done * 20;
+          this.doneLabel = done + '/5 klart';
+          this.doneBadgeClass =
+            done === 5 ? 'az-badge az-badge-ok tabular-nums' : 'az-badge az-badge-info tabular-nums';
+          this.progressStyle = 'width: ' + this.pctDone + '%';
+          this.progressAriaLabel = 'Onboarding-framsteg ' + done + ' av 5';
         },
 
         init: function () {
@@ -770,6 +953,8 @@
           if (raw) {
             try {
               var parsed = JSON.parse(raw);
+              if (typeof parsed.step1Ok === 'boolean') this.step1Ok = parsed.step1Ok;
+              if (typeof parsed.step2Ok === 'boolean') this.step2Ok = parsed.step2Ok;
               if (typeof parsed.healthOk === 'boolean') this.healthOk = parsed.healthOk;
               if (typeof parsed.gmailConnected === 'boolean') this.gmailConnected = parsed.gmailConnected;
               if (parsed.gmailEmail) this.gmailEmail = String(parsed.gmailEmail);
@@ -783,7 +968,6 @@
           }
           this.mounted = true;
           this._syncComputed();
-          this.refresh();
         },
 
         refresh: async function () {
@@ -801,6 +985,9 @@
             var data = await Promise.all([responses[0].json(), responses[1].json()]);
             var st = data[0] || {};
             var gm = data[1] || {};
+            if (st.runtime) {
+              this.step1Ok = Boolean(st.runtime.customer && Array.isArray(st.runtime.domains) && st.runtime.domains.length);
+            }
             this.healthOk = Boolean(st.health && st.health.ok);
             if (st.health && Array.isArray(st.health.checks)) {
               this.checks = this._normalizeChecks(st.health.checks);
@@ -810,6 +997,7 @@
             }
             this.gmailConnected = Boolean(gm.connected);
             this.gmailEmail = gm.email ? String(gm.email) : '';
+            announce('Onboarding-status uppdaterad');
           } catch (err) {
             this.errorMsg = 'Kunde inte uppdatera status just nu. Försök igen om en stund.';
           }
@@ -925,6 +1113,7 @@
         noEvents: true,
         hasError: false,
         hasEvidence: false,
+        showEvidence: false,
         reloadReady: false,
         statusBadgeClass: 'az-badge az-badge-info',
         statusUrl: '',
@@ -939,6 +1128,7 @@
           this.noEvents = !this.hasEvents;
           this.hasError = Boolean(this.errorMessage);
           this.hasEvidence = Boolean(this.evidenceStatus);
+          this.showEvidence = Boolean(this.mounted && this.hasEvidence);
           if (this.status === 'completed') {
             this.statusBadgeClass = 'az-badge az-badge-ok';
           } else if (this.status === 'partial' || this.status === 'cancelled') {
@@ -1243,10 +1433,13 @@
         filterBtns.forEach(function (other) {
           var active = other === btn;
           other.setAttribute('aria-pressed', active ? 'true' : 'false');
-          other.classList.toggle('bg-ink-800', active);
-          other.classList.toggle('ring-1', active);
-          other.classList.toggle('ring-steel-500/35', active);
-          other.classList.toggle('text-steel-200', active);
+          other.classList.toggle('az-pill-active', active);
+          if (!other.classList.contains('az-pill')) {
+            other.classList.toggle('bg-ink-800', active);
+            other.classList.toggle('ring-1', active);
+            other.classList.toggle('ring-steel-500/35', active);
+            other.classList.toggle('text-steel-200', active);
+          }
         });
         profileCards.forEach(function (card) {
           var cardAmb = card.getAttribute('data-ambition') || '';
@@ -1436,10 +1629,13 @@
           modeBtns.forEach(function (other) {
             var active = other === btn;
             other.setAttribute('aria-pressed', active ? 'true' : 'false');
-            other.classList.toggle('bg-ink-800', active);
-            other.classList.toggle('ring-1', active);
-            other.classList.toggle('ring-steel-500/35', active);
-            other.classList.toggle('text-steel-200', active);
+            other.classList.toggle('az-pill-active', active);
+            if (!other.classList.contains('az-pill')) {
+              other.classList.toggle('bg-ink-800', active);
+              other.classList.toggle('ring-1', active);
+              other.classList.toggle('ring-steel-500/35', active);
+              other.classList.toggle('text-steel-200', active);
+            }
           });
           renderSerpPreview();
         });
@@ -1487,10 +1683,13 @@
           issueFilterBtns.forEach(function (other) {
             var active = other === btn;
             other.setAttribute('aria-pressed', active ? 'true' : 'false');
-            other.classList.toggle('bg-ink-800', active);
-            other.classList.toggle('ring-1', active);
-            other.classList.toggle('ring-steel-500/35', active);
-            other.classList.toggle('text-steel-200', active);
+            other.classList.toggle('az-pill-active', active);
+            if (!other.classList.contains('az-pill')) {
+              other.classList.toggle('bg-ink-800', active);
+              other.classList.toggle('ring-1', active);
+              other.classList.toggle('ring-steel-500/35', active);
+              other.classList.toggle('text-steel-200', active);
+            }
           });
           applyIssueFilters();
         });
@@ -1907,6 +2106,10 @@
   function initLogoutButtons() {
     document.querySelectorAll('[data-logout-action]').forEach(function (btn) {
       btn.addEventListener('click', function () {
+        if (btn.disabled) return;
+        btn.disabled = true;
+        btn.setAttribute('aria-busy', 'true');
+        btn.setAttribute('data-az-busy-disabled', '1');
         var action = btn.getAttribute('data-logout-action') || '/logout';
         var csrf = btn.getAttribute('data-logout-csrf') || '';
         var f = document.createElement('form');
@@ -1926,6 +2129,7 @@
 
   function boot() {
     initDrawer();
+    initHashNav();
     initDialogLightDismiss();
     initCommandPalette();
     initConfirmAndBusy();

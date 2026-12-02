@@ -13,18 +13,27 @@
 
   {% call ui.page_header(
     "Plugins & MU-plugins",
-    site.display_name ~ " · " ~ site.environment ~ " · " ~ active_count ~ " aktiva plugins · " ~ pending_count ~ " väntande uppdateringar · " ~ (mu_plugins | length) ~ " MU-plugins",
+    site.display_name ~ " · " ~ ('Produktion' if site.environment == 'production' else ('Staging' if site.environment == 'staging' else site.environment)) ~ " · " ~ active_count ~ " aktiva plugins · " ~ pending_count ~ " väntande uppdateringar · " ~ (mu_plugins | length) ~ " MU-plugins",
     badge_text="Mock-läge" if posture.mock_mode else "Live-läge",
     badge_tone="warn" if posture.mock_mode else "info"
   ) %}{% endcall %}
 
-  <nav aria-label="Webbplatsflikar" class="flex flex-wrap gap-2 border-b border-ink-700/80 pb-3">
-    <a class="az-btn-secondary az-btn-sm" href="{{ url_for('wp_site_detail', site_id=site.id) }}">Översikt</a>
-    <a class="az-btn-secondary az-btn-sm bg-ink-800 ring-1 ring-steel-500/35 text-steel-200" href="{{ url_for('wp_plugins', site_id=site.id) }}" aria-current="page">Plugins &amp; MU</a>
-    <a class="az-btn-secondary az-btn-sm" href="{{ url_for('wp_files', site_id=site.id) }}">Tema- och pluginfiler</a>
-    <a class="az-btn-secondary az-btn-sm" href="{{ url_for('wp_ssh', site_id=site.id) }}">SSH-inställningar</a>
-    <a class="az-btn-secondary az-btn-sm" href="{{ url_for('wp_changes', site_id=site.id) }}">Ändringar &amp; Återställning</a>
-    <a class="az-btn-secondary az-btn-sm" href="/seo?site={{ site.id }}">SEO Studio</a>
+  {{ ui.tab_bar([
+    {'label': 'Översikt', 'href': url_for('wp_site_detail', site_id=site.id), 'active': False},
+    {'label': 'Plugins & MU', 'href': url_for('wp_plugins', site_id=site.id), 'active': True},
+    {'label': 'Tema- och pluginfiler', 'href': url_for('wp_files', site_id=site.id), 'active': False},
+    {'label': 'SSH-inställningar', 'href': url_for('wp_ssh', site_id=site.id), 'active': False},
+    {'label': 'Ändringar & Återställning', 'href': url_for('wp_changes', site_id=site.id), 'active': False},
+    {'label': 'SEO Studio', 'href': '/seo?site=' ~ site.id, 'active': False},
+  ], label='Webbplatsflikar') }}
+
+  <nav aria-label="Hoppa till sektion" class="flex flex-wrap items-center gap-1.5">
+    <a class="az-pill" href="#wp-plugins-inventory">Inventering ({{ plugins | length }})</a>
+    {% if can_admin %}<a class="az-pill" href="#wp-plugin-updates">Uppdateringar</a>{% endif %}
+    <a class="az-pill" href="#wp-autoupdate">Auto-uppdatering</a>
+    <a class="az-pill" href="#wp-mu-dropins">MU &amp; Drop-ins</a>
+    {% if can_admin %}<a class="az-pill" href="#wp-plugin-recovery">Diagnostik &amp; Karantän</a>{% endif %}
+    <a class="az-pill" href="#wp-plugin-history">Historik ({{ plugin_changes | length }})</a>
   </nav>
 
   {% if posture.kill_switch_active %}
@@ -73,7 +82,7 @@
   </section>
 
   <!-- Plugin-inventering -->
-  <section class="az-card space-y-4" data-wp-plugins-inventory="true">
+  <section id="wp-plugins-inventory" class="az-card space-y-4" data-wp-plugins-inventory="true">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div>
         <h2 class="font-display text-base font-semibold text-mist-100">Plugin-inventering</h2>
@@ -157,7 +166,7 @@
 
   {% if can_admin %}
   <!-- Oscar: Planera & Kör Pluginuppdateringar (plu-*) -->
-  <section class="az-card-oscar space-y-4" data-oscar-plugin-updates="true">
+  <section id="wp-plugin-updates" class="az-card-oscar space-y-4" data-oscar-plugin-updates="true">
     <div>
       <h2 class="font-display text-base font-semibold text-oscar-300">Säkra pluginuppdateringar (Oscar HITL)</h2>
       <p class="az-muted text-xs">
@@ -171,19 +180,19 @@
       <div>
         <label class="az-label" for="plu-mode">Urvalsläge</label>
         <select id="plu-mode" name="selection_mode" class="az-select text-xs">
-          <option value="policy" selected>policy (rekommenderad)</option>
-          <option value="single">single (ett plugin)</option>
-          <option value="selected">selected (valda slugs)</option>
-          <option value="all">all (alla uppdateringar)</option>
+          <option value="policy" selected>Policy (rekommenderad)</option>
+          <option value="single">Enstaka (ett plugin)</option>
+          <option value="selected">Valda slugs</option>
+          <option value="all">Alla uppdateringar</option>
         </select>
       </div>
       <div>
         <label class="az-label" for="plu-policy">Uppdateringspolicy</label>
         <select id="plu-policy" name="policy" class="az-select text-xs">
-          <option value="non_critical_only" selected>non_critical_only</option>
-          <option value="security_only">security_only</option>
-          <option value="patch_only">patch_only</option>
-          <option value="minor_safe">minor_safe</option>
+          <option value="non_critical_only" selected>Ej kritiska (non_critical_only)</option>
+          <option value="security_only">Endast säkerhet (security_only)</option>
+          <option value="patch_only">Endast patch (patch_only)</option>
+          <option value="minor_safe">Säkra minor (minor_safe)</option>
         </select>
       </div>
       <div>
@@ -195,8 +204,8 @@
         <input id="plu-exclude" name="exclude_slugs" type="text" class="az-input text-xs font-mono" placeholder="t.ex. woocommerce" />
       </div>
       <div class="sm:col-span-2 flex flex-wrap items-center gap-3">
-        <label class="flex items-center gap-2 text-xs text-mist-200">
-          <input type="checkbox" name="include_critical" value="1" />
+        <label class="flex cursor-pointer items-center gap-2 text-xs text-mist-200">
+          <input type="checkbox" class="az-checkbox accent-oscar-500" name="include_critical" value="1" />
           <span>Tillåt kritiska Woo/betal-plugins i planen</span>
         </label>
       </div>
@@ -269,12 +278,12 @@
                 <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
                 <input type="hidden" name="plan_id" value="{{ up.plan_id }}" />
                 <input type="hidden" name="expected_sha256" value="{{ up.plan_sha256 }}" />
-                <label class="flex items-center gap-1 text-xs text-mist-300">
-                  <input type="checkbox" name="allow_critical" value="1" />
+                <label class="flex cursor-pointer items-center gap-1.5 text-xs text-mist-300">
+                  <input type="checkbox" class="az-checkbox accent-oscar-500" name="allow_critical" value="1" />
                   <span>Kritiska ok</span>
                 </label>
                 <button
-                  class="az-btn-primary az-btn-sm"
+                  class="az-btn-oscar az-btn-sm"
                   type="submit"
                   data-confirm="Köra hash-låst pluginuppdateringsplan {{ up.plan_id }} med förhandsbackup och loopback-kontroll?"
                   data-confirm-title="Bekräfta pluginuppdatering"
@@ -296,7 +305,7 @@
   {% endif %}
 
   <!-- Auto-uppdateringspolicy & Drift -->
-  <section class="az-card space-y-4" data-wp-autoupdate-section="true">
+  <section id="wp-autoupdate" class="az-card space-y-4" data-wp-autoupdate-section="true">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div>
         <h2 class="font-display text-base font-semibold text-mist-100">Auto-uppdateringspolicy &amp; Drift</h2>
@@ -381,7 +390,7 @@
                 <input type="hidden" name="plan_id" value="{{ ap.plan_id }}" />
                 <input type="hidden" name="expected_sha256" value="{{ ap.plan_sha256 }}" />
                 <button
-                  class="az-btn-primary az-btn-sm"
+                  class="az-btn-oscar az-btn-sm"
                   type="submit"
                   data-confirm="Tillämpa hash-låst auto-uppdateringsplan {{ ap.plan_id }}?"
                   data-confirm-title="Bekräfta auto-uppdatering"
@@ -403,7 +412,7 @@
   </section>
 
   <!-- MU-plugins & Skrivskyddade Drop-ins -->
-  <div class="grid gap-5 lg:grid-cols-2">
+  <div id="wp-mu-dropins" class="grid gap-5 lg:grid-cols-2">
     <section class="az-card space-y-3" data-wp-mu-plugins-section="true">
       <div>
         <h2 class="font-display text-base font-semibold text-mist-100">MU-plugins (<code class="az-code font-mono">wp-content/mu-plugins/</code>)</h2>
@@ -488,34 +497,34 @@
 
   {% if can_admin %}
   <!-- Oscar: Diagnostik & Nödåterställning (WSOD / SFTP-karantän / Change Vault) -->
-  <section class="az-card-oscar space-y-4" data-oscar-plugin-recovery="true">
-    <div class="flex flex-wrap items-center justify-between gap-2">
+  <section id="wp-plugin-recovery" class="az-card-oscar space-y-4" data-oscar-plugin-recovery="true">
+    <div class="flex flex-wrap items-start justify-between gap-3">
       <div>
         <h2 class="font-display text-base font-semibold text-oscar-300">Diagnostik, Rollback &amp; Nödkarantän (Oscar)</h2>
         <p class="az-muted text-xs">Kör skrubbad PHP-felsökning, skapa hash-låst återställningsplan (<code class="az-code font-mono">plr-*</code>) eller kör out-of-band SFTP-karantän vid WSOD.</p>
       </div>
       <form method="post" action="{{ url_for('wp_plugins_diagnostics', site_id=site.id) }}" class="flex flex-wrap items-center gap-2">
         <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
-        <input type="text" name="hooks" class="az-input text-xs font-mono" placeholder="Hooks (valfritt, t.ex. init,plugins_loaded)" />
-        <button class="az-btn-secondary az-btn-sm" type="submit" data-busy-label="Analyserar...">Kör plugindiagnostik</button>
+        <input type="text" name="hooks" aria-label="WordPress-hooks" class="az-input-auto w-52 text-xs font-mono" placeholder="Hooks (t.ex. init,plugins_loaded)" />
+        <button class="az-btn-secondary az-btn-sm shrink-0" type="submit" data-busy-label="Analyserar...">Kör plugindiagnostik</button>
       </form>
     </div>
 
     {% if diagnostics %}
-    <div class="rounded-xl border border-ink-700/70 bg-ink-950/50 p-3.5 text-xs space-y-2" data-plugin-diagnostics="true">
+    <div class="az-subcard text-xs space-y-2" data-plugin-diagnostics="true">
       <div class="font-semibold text-mist-100">Senaste diagnostik</div>
       {% set paused = diagnostics.get('paused_plugins') or [] %}
       <div class="text-mist-300">Pausade plugins: <code class="az-code font-mono">{{ paused | length }}</code> · Tillgängliga plugin-backuper: <code class="az-code font-mono">{{ (diagnostics.get('available_backups') or []) | length }}</code></div>
       {% set log_tail = diagnostics.get('debug_log_tail') or [] %}
       {% if log_tail %}
-      <pre class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3 font-mono text-xs text-mist-200 break-all">{{ log_tail | join('\n') }}</pre>
+      <pre class="az-pre-scroll">{{ log_tail | join('\n') }}</pre>
       {% endif %}
     </div>
     {% endif %}
 
     {% if can_restore %}
     <div class="grid gap-4 lg:grid-cols-2 border-t border-ink-700/80 pt-4">
-      <form method="post" action="{{ url_for('wp_plugins_recovery_plan', site_id=site.id) }}" class="space-y-3">
+      <form method="post" action="{{ url_for('wp_plugins_recovery_plan', site_id=site.id) }}" class="az-subcard space-y-3">
         <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
         <h3 class="text-sm font-semibold text-mist-100">Planera återställning (<code class="az-code font-mono">plr-*</code>)</h3>
         <div class="grid gap-3 sm:grid-cols-2">
@@ -526,10 +535,10 @@
           <div>
             <label class="az-label" for="plr-action">Åtgärd</label>
             <select id="plr-action" name="action" class="az-select text-xs">
-              <option value="rollback_snapshot">rollback_snapshot (ZIP-backup)</option>
-              <option value="deactivate">deactivate (via Bridge)</option>
-              <option value="quarantine_sftp">quarantine_sftp (WSOD SFTP)</option>
-              <option value="restore_from_quarantine">restore_from_quarantine</option>
+              <option value="rollback_snapshot">Återställ ZIP-backup (rollback_snapshot)</option>
+              <option value="deactivate">Avaktivera via Bridge (deactivate)</option>
+              <option value="quarantine_sftp">SFTP-karantän vid WSOD (quarantine_sftp)</option>
+              <option value="restore_from_quarantine">Återställ från karantän (restore_from_quarantine)</option>
             </select>
           </div>
         </div>
@@ -540,13 +549,19 @@
         <button class="az-btn-oscar az-btn-sm" type="submit" data-busy-label="Planerar...">Skapa återställningsplan (plr-*)</button>
       </form>
 
-      <div class="space-y-3">
-        <h3 class="text-sm font-semibold text-mist-100">Direkt out-of-band SFTP-karantän (WSOD-räddning)</h3>
-        <form method="post" action="{{ url_for('wp_plugins_quarantine', site_id=site.id) }}" class="grid gap-2 sm:grid-cols-2">
+      <div class="az-subcard space-y-4">
+        <div>
+          <h3 class="text-sm font-semibold text-mist-100">Direkt out-of-band SFTP-karantän (WSOD-räddning)</h3>
+          <p class="az-muted text-xs mt-0.5">Flyttar ett trasigt plugin ur drift via <code class="az-code font-mono">*-wp-deployer</code> även om WP Admin är nere.</p>
+        </div>
+        <form method="post" action="{{ url_for('wp_plugins_quarantine', site_id=site.id) }}" class="space-y-2 border-t border-ink-700/70 pt-3">
           <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
-          <input name="slug" type="text" required class="az-input text-xs font-mono" placeholder="plugin-slug eller fil.php" />
-          <div class="flex gap-2">
-            <select name="kind" aria-label="Typ" class="az-select text-xs">
+          <div>
+            <label class="az-label text-xs" for="quar-slug">Sätt i karantän (slug)</label>
+            <input id="quar-slug" name="slug" type="text" required class="az-input text-xs font-mono" placeholder="plugin-slug eller fil.php" />
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <select id="quar-kind" name="kind" aria-label="Typ" class="az-select-auto text-xs">
               <option value="plugin">plugin</option>
               <option value="mu_plugin">mu_plugin</option>
             </select>
@@ -561,12 +576,20 @@
             >Karantän</button>
           </div>
         </form>
-        <form method="post" action="{{ url_for('wp_plugins_unquarantine', site_id=site.id) }}" class="grid gap-2 sm:grid-cols-2">
+        <form method="post" action="{{ url_for('wp_plugins_unquarantine', site_id=site.id) }}" class="space-y-2 border-t border-ink-700/70 pt-3">
           <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
-          <input name="slug" type="text" required class="az-input text-xs font-mono" placeholder="plugin-slug" />
-          <div class="flex gap-2">
-            <input name="quarantine_name" type="text" class="az-input text-xs font-mono" placeholder="karantännamn (valfritt)" />
-            <select name="kind" aria-label="Typ" class="az-select text-xs">
+          <div class="grid gap-2 sm:grid-cols-2">
+            <div>
+              <label class="az-label text-xs" for="unquar-slug">Återställ från karantän (slug)</label>
+              <input id="unquar-slug" name="slug" type="text" required class="az-input text-xs font-mono" placeholder="plugin-slug" />
+            </div>
+            <div>
+              <label class="az-label text-xs" for="unquar-name">Karantännamn (valfritt)</label>
+              <input id="unquar-name" name="quarantine_name" type="text" class="az-input text-xs font-mono" placeholder="t.ex. broken-plugin.2026..." />
+            </div>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <select name="kind" aria-label="Typ" class="az-select-auto text-xs">
               <option value="plugin">plugin</option>
               <option value="mu_plugin">mu_plugin</option>
             </select>
@@ -628,7 +651,7 @@
   {% endif %}
 
   <!-- Senaste plugin-ändringar i Change Vault -->
-  <section class="az-card space-y-3" data-wp-plugin-changes="true">
+  <section id="wp-plugin-history" class="az-card space-y-3" data-wp-plugin-changes="true">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <h2 class="font-display text-base font-semibold text-mist-100">Senaste plugin-ändringar i Change Vault</h2>
       <a class="az-btn-secondary az-btn-sm" href="{{ url_for('wp_changes', site_id=site.id) }}">Alla ändringar</a>

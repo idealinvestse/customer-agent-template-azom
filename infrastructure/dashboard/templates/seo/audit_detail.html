@@ -11,10 +11,36 @@
 {% set cannib = audit.get('cannibalization') if audit.get('cannibalization') is sequence and audit.get('cannibalization') is not string else [] %}
 {% set issues = audit.get('issues') if audit.get('issues') is sequence and audit.get('issues') is not string else [] %}
 {% set score = audit.get('score', 0) %}
+{% set known_site_ids = sites | map(attribute='id') | list %}
+{% set can_link_changes = (audit.get('site_id') or selected_site) in known_site_ids %}
+{% set sev_labels = {
+  'critical': 'Kritisk',
+  'high': 'Hög',
+  'medium': 'Medel',
+  'warn': 'Varning',
+  'warning': 'Varning',
+  'low': 'Låg',
+  'info': 'Info'
+} %}
+{% set cat_labels = {
+  'technical': 'Teknisk',
+  'on_page': 'On-Page',
+  'on-page': 'On-Page',
+  'media': 'Media',
+  'links': 'Internlänkar',
+  'cannibalization': 'Kannibalisering',
+  'content': 'Innehåll',
+  'meta': 'Meta'
+} %}
+{% set status_labels = {
+  'pending': 'Väntar',
+  'applied': 'Applicerad (applied)',
+  'rolled_back': 'Återställd'
+} %}
 
 <div class="space-y-5" data-seo-studio="true" data-seo-page="audit_detail">
   {{ ui.breadcrumb([
-    {'label': 'SEO Studio', 'href': '/seo'},
+    {'label': 'SEO Studio', 'href': '/seo?site=' ~ selected_site},
     {'label': audit.get('audit_id') or 'Audit'}
   ]) }}
 
@@ -52,27 +78,29 @@
       {{ icon('plus', 'xs') }}
       <span>Skapa fixplan</span>
     </a>
+    {% if can_link_changes %}
     <a class="az-btn-secondary az-btn-sm" href="/wp/{{ audit.get('site_id') }}/changes">
       {{ icon('clipboard-list', 'xs') }}
       <span>Change Vault</span>
     </a>
+    {% endif %}
   {% endcall %}
+
+  {{ ui.tab_bar(seo_nav_tabs, label='SEO Studio flikar') }}
 
   {% set diff = audit_diff | default({}) %}
   {% if diff and diff.get('ok') and diff.get('has_previous') %}
-  <section class="az-card p-3.5" data-seo-audit-diff="true">
-    <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-      <div class="flex flex-wrap items-center gap-2">
-        <span class="font-semibold text-mist-100">Jämförelse mot föregående audit ({{ diff.get('previous_id') }}):</span>
-        {% set delta = diff.get('score_delta', 0) %}
-        {{ ui.status_badge('ok' if delta > 0 else ('error' if delta < 0 else 'neutral'), ('+' ~ delta if delta > 0 else delta) ~ ' poäng') }}
-        <span class="text-mist-300">Nya fynd: <strong class="text-mist-100">{{ (diff.get('new_issues') or []) | length }}</strong></span>
-        <span class="text-mist-300">Lösta fynd: <strong class="text-mist-100">{{ (diff.get('resolved_issues') or []) | length }}</strong></span>
-      </div>
-      {% if diff.get('previous_id') %}
-      <a class="az-btn-secondary az-btn-sm" href="/seo/audit/{{ diff.get('previous_id') }}">Öppna föregående</a>
-      {% endif %}
+  <section class="az-toolbar text-xs" data-seo-audit-diff="true">
+    <div class="flex flex-wrap items-center gap-2">
+      <span class="font-semibold text-mist-100">Jämförelse mot föregående audit ({{ diff.get('previous_id') }}):</span>
+      {% set delta = diff.get('score_delta', 0) %}
+      {{ ui.status_badge('ok' if delta > 0 else ('error' if delta < 0 else 'neutral'), ('+' ~ delta if delta > 0 else delta) ~ ' poäng') }}
+      <span class="text-mist-300">Nya fynd: <strong class="text-mist-100">{{ (diff.get('new_issues') or []) | length }}</strong></span>
+      <span class="text-mist-300">Lösta fynd: <strong class="text-mist-100">{{ (diff.get('resolved_issues') or []) | length }}</strong></span>
     </div>
+    {% if diff.get('previous_id') %}
+    <a class="az-btn-secondary az-btn-sm" href="/seo/audit/{{ diff.get('previous_id') }}">Öppna föregående</a>
+    {% endif %}
   </section>
   {% endif %}
 
@@ -82,7 +110,15 @@
 
   <!-- Summary KPIs -->
   <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-    {{ ui.kpi_card('Total SEO-poäng', score ~ '/100', hint='Betyg: ' ~ (audit.get('grade') or '—'), tone='ok' if score >= 80 else ('warn' if score >= 60 else 'danger'), icon_name='activity') }}
+    {{ ui.kpi_card(
+      'Total SEO-poäng',
+      score ~ '/100',
+      hint='Betyg: ' ~ (audit.get('grade') or '—'),
+      tone='ok' if score >= 80 else ('warn' if score >= 60 else 'danger'),
+      icon_name='activity',
+      progress_pct=score,
+      progress_tone='ok' if score >= 80 else ('warn' if score >= 60 else 'danger')
+    ) }}
     {{ ui.kpi_card('Identifierade fynd', issues | length, hint='Teknisk, on-page, media & länkar', tone='warn' if (issues | length) > 0 else 'ok', icon_name='alert-triangle') }}
     {{ ui.kpi_card('Saknade alt-texter', media.get('missing_alt_count', 0), hint='Av ' ~ media.get('total_media', media.get('total', 0)) ~ ' granskade media', tone='warn' if media.get('missing_alt_count', 0) > 0 else 'ok', icon_name='search') }}
     {{ ui.kpi_card('Kannibaliseringsgrupper', cannib | length, hint='Konkurrerande URL:er på samma sökord', tone='danger' if (cannib | length) > 0 else 'ok', icon_name='globe') }}
@@ -90,39 +126,36 @@
 
   <!-- 1. Teknisk SEO -->
   <section class="az-card space-y-4">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <h2 class="az-section-title mb-0">Teknisk SEO (Robots, Sitemap, Canonical, Hreflang &amp; JSON-LD)</h2>
+    {% call ui.card_header('Teknisk SEO (Robots, Sitemap, Canonical, Hreflang & JSON-LD)') %}
       {% if audit.get('data_sources') %}
-      <div class="flex flex-wrap gap-1.5">
         {% for src in audit.get('data_sources') %}
           {{ ui.status_badge('neutral', src) }}
         {% endfor %}
-      </div>
       {% endif %}
-    </div>
+    {% endcall %}
 
     {% set html_tech = tech.get('html') if tech.get('html') is mapping else {} %}
     {% set robots_tech = tech.get('robots') if tech.get('robots') is mapping else {} %}
     {% set sitemap_tech = tech.get('sitemap') if tech.get('sitemap') is mapping else {} %}
     {% set hreflang_tech = tech.get('hreflang') if tech.get('hreflang') is mapping else {} %}
     {% set robots_ok = (not robots_tech.get('blocks_entire_site') and not robots_tech.get('blocks_products') and not robots_tech.get('issues')) if robots_tech else tech.get('robots_ok', true) %}
-    <dl class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
-      <div class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3 space-y-1">
+    <dl class="grid gap-3 text-xs sm:grid-cols-2 lg:grid-cols-4">
+      <div class="az-inset space-y-1">
         <dt class="text-mist-400">SEO-plugin &amp; Indexering</dt>
         <dd class="font-mono text-sm text-mist-100">{{ tech.get('seo_plugin') or 'okänd' }}</dd>
-        <dd class="text-mist-300">blog_public: {{ fmt_sv_bool(tech.get('blog_public')) }}</dd>
+        <dd class="text-mist-300">Synlig för sökmotorer: {{ fmt_sv_bool(tech.get('blog_public')) }}</dd>
       </div>
-      <div class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3 space-y-1">
+      <div class="az-inset space-y-1">
         <dt class="text-mist-400">Robots.txt &amp; Sitemap</dt>
         <dd>{{ ui.status_badge('ok' if robots_ok else 'error', 'robots.txt ' ~ ('OK' if robots_ok else 'Problem')) }}</dd>
         <dd class="text-mist-300">Sitemap-URL:er: {{ sitemap_tech.get('url_count', (sitemap_tech.get('urls') or tech.get('sitemap_urls') or []) | length) }}</dd>
       </div>
-      <div class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3 space-y-1">
+      <div class="az-inset space-y-1">
         <dt class="text-mist-400">Canonical &amp; Meta Robots</dt>
         <dd class="truncate font-mono text-mist-200" title="{{ html_tech.get('canonical') or tech.get('canonical') or '' }}">{{ html_tech.get('canonical') or tech.get('canonical') or '—' }}</dd>
         <dd class="text-mist-300">Robots: {{ html_tech.get('meta_robots') or tech.get('meta_robots') or 'index, follow' }}</dd>
       </div>
-      <div class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3 space-y-1">
+      <div class="az-inset space-y-1">
         <dt class="text-mist-400">Hreflang (SE/NO/DK) &amp; JSON-LD</dt>
         <dd class="text-mist-200">Hreflang-taggar: {{ (html_tech.get('hreflang') or html_tech.get('hreflangs') or tech.get('hreflangs') or []) | length }}</dd>
         <dd class="text-mist-300">Schema-typer: {{ (html_tech.get('json_ld_types') or html_tech.get('schema_types') or tech.get('schema_types') or []) | join(', ') or 'inga' }}</dd>
@@ -154,26 +187,26 @@
       {% endif %}
     </div>
     {% if issues %}
-    <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-ink-700/70 bg-ink-950/50 p-3">
+    <div class="az-toolbar">
       <div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filtrera SEO-fynd">
         {% for f_val, f_lbl in [
           ('all', 'Alla'),
-          ('critical', 'critical'),
-          ('high', 'high'),
-          ('media', 'media'),
-          ('on_page', 'on_page'),
-          ('technical', 'technical'),
-          ('cannibalization', 'cannibalization')
+          ('critical', 'Kritiska'),
+          ('high', 'Höga'),
+          ('media', 'Media'),
+          ('on_page', 'On-Page'),
+          ('technical', 'Teknisk'),
+          ('cannibalization', 'Kannibalisering')
         ] %}
         <button
           type="button"
-          class="az-btn-secondary az-btn-sm {{ 'bg-ink-800 ring-1 ring-steel-500/35 text-steel-200' if f_val == 'all' else '' }}"
+          class="az-pill {{ 'az-pill-active' if f_val == 'all' else '' }}"
           data-seo-issue-filter="{{ f_val }}"
           aria-pressed="{{ 'true' if f_val == 'all' else 'false' }}"
         >{{ f_lbl }}</button>
         {% endfor %}
       </div>
-      <div class="w-full max-w-md">
+      <div class="w-full max-w-sm">
         <label class="sr-only" for="seo-issue-search">Sök i SEO-fynd</label>
         <input
           id="seo-issue-search"
@@ -206,11 +239,11 @@
             data-category="{{ cat }}"
             data-issue-text="{{ (sev ~ ' ' ~ cat ~ ' ' ~ (iss.get('title') or iss.get('message') or '') ~ ' ' ~ (iss.get('detail') or '') ~ ' ' ~ (iss.get('url') or '') ~ ' ' ~ (iss.get('target_id') or '')) | lower }}"
           >
-            <td>
-              {{ ui.status_badge('error' if sev in ('critical', 'high', 'error') else ('warn' if sev in ('medium', 'warn', 'warning') else 'info'), sev) }}
+            <td class="whitespace-nowrap">
+              {{ ui.status_badge('error' if sev in ('critical', 'high', 'error') else ('warn' if sev in ('medium', 'warn', 'warning') else 'info'), sev_labels.get(sev, sev), title=sev) }}
             </td>
-            <td class="font-mono text-xs text-mist-300">{{ iss.get('category') or iss.get('code') or 'seo' }}</td>
-            <td class="text-xs">
+            <td class="whitespace-nowrap text-xs text-mist-300" title="{{ cat }}">{{ cat_labels.get(cat, iss.get('category') or iss.get('code') or 'seo') }}</td>
+            <td class="min-w-0 text-xs">
               <div class="font-medium text-mist-100">{{ iss.get('title') or iss.get('message') }}</div>
               {% if iss.get('detail') %}
               <div class="mt-0.5 text-mist-300">{{ iss.get('detail') }}</div>
@@ -219,11 +252,11 @@
               <div class="mt-0.5 text-mist-400">{{ iss.get('suggestion') or iss.get('recommendation') }}</div>
               {% endif %}
             </td>
-            <td class="font-mono text-xs text-mist-300">
+            <td class="max-w-xs font-mono text-xs text-mist-300">
               {{ iss.get('target_type') or 'page' }}{% if iss.get('target_id') %} #{{ iss.get('target_id') }}{% endif %}
-              {% if iss.get('url') %}<div class="truncate text-mist-500">{{ iss.get('url') }}</div>{% endif %}
+              {% if iss.get('url') %}<div class="truncate text-mist-500" title="{{ iss.get('url') }}">{{ iss.get('url') }}</div>{% endif %}
             </td>
-            <td>
+            <td class="whitespace-nowrap">
               {% if can_propose_fix %}
               {% set iss_target_type = (iss.get('target_type') or 'site') | lower %}
               <button
@@ -265,31 +298,31 @@
       {% set missing_kw_count = on_page.get('missing_focus_keyphrase') if on_page.get('missing_focus_keyphrase') is not none else op_ns.missing_kw %}
       <h2 class="az-section-title mb-0">On-Page SEO (Produkter, Sidor &amp; Poster)</h2>
       <dl class="grid grid-cols-2 gap-3 text-xs">
-        <div class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3">
+        <div class="az-inset">
           <dt class="text-mist-400">Granskade objekt</dt>
           <dd class="mt-1 font-mono text-base font-semibold tabular-nums text-mist-100">{{ on_page.get('entities_audited', on_page.get('entities_checked', on_page_items | length)) }}</dd>
         </div>
-        <div class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3">
+        <div class="az-inset">
           <dt class="text-mist-400">Saknar meta-beskrivning</dt>
           <dd class="mt-1 font-mono text-base font-semibold tabular-nums text-mist-100">{{ missing_desc_count }}</dd>
         </div>
-        <div class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3">
+        <div class="az-inset">
           <dt class="text-mist-400">Saknar fokusnyckelord</dt>
           <dd class="mt-1 font-mono text-base font-semibold tabular-nums text-mist-100">{{ missing_kw_count }}</dd>
         </div>
-        <div class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3">
+        <div class="az-inset">
           <dt class="text-mist-400">Tunt innehåll</dt>
           <dd class="mt-1 font-mono text-base font-semibold tabular-nums text-mist-100">{{ on_page.get('thin_content_count', 0) }}</dd>
         </div>
       </dl>
       {% if on_page_items %}
       <div class="az-table-wrap" tabindex="0" role="region" aria-label="On-page objekt">
-        <table class="az-table">
+        <table class="az-table az-table-compact">
           <thead>
             <tr>
               <th scope="col">Objekt</th>
               <th scope="col">Meta-titel</th>
-              <th scope="col">Ord</th>
+              <th scope="col" class="az-num">Ord</th>
             </tr>
           </thead>
           <tbody>
@@ -300,7 +333,7 @@
                 <div class="font-medium text-mist-100">{{ ent.get('title') or ent.get('slug') }}</div>
               </td>
               <td class="text-xs text-mist-300">{{ ent.get('meta_title') or 'Saknas' }}</td>
-              <td class="font-mono text-xs tabular-nums text-mist-300">{{ ent.get('word_count', 0) }}</td>
+              <td class="az-num text-xs text-mist-300">{{ ent.get('word_count', 0) }}</td>
             </tr>
             {% endfor %}
           </tbody>
@@ -312,19 +345,19 @@
     <section class="az-card space-y-3">
       <h2 class="az-section-title mb-0">Bild- &amp; Media-SEO</h2>
       <dl class="grid grid-cols-2 gap-3 text-xs">
-        <div class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3">
+        <div class="az-inset">
           <dt class="text-mist-400">Totalt media</dt>
           <dd class="mt-1 font-mono text-base font-semibold tabular-nums text-mist-100">{{ media.get('total_media', media.get('total', 0)) }}</dd>
         </div>
-        <div class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3">
+        <div class="az-inset">
           <dt class="text-mist-400">Saknar alt-text</dt>
           <dd class="mt-1 font-mono text-base font-semibold tabular-nums text-mist-100">{{ media.get('missing_alt_count', 0) }}</dd>
         </div>
-        <div class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3">
+        <div class="az-inset">
           <dt class="text-mist-400">Svaga filnamn</dt>
           <dd class="mt-1 font-mono text-base font-semibold tabular-nums text-mist-100">{{ media.get('generic_filename_count', 0) }}</dd>
         </div>
-        <div class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3">
+        <div class="az-inset">
           <dt class="text-mist-400">Stora / saknar dimensioner</dt>
           <dd class="mt-1 font-mono text-base font-semibold tabular-nums text-mist-100">{{ media.get('oversized_count', 0) }}</dd>
         </div>
@@ -332,12 +365,12 @@
       {% set media_rows = media.get('items') or media.get('issues') or [] %}
       {% if media_rows %}
       <div class="az-table-wrap" tabindex="0" role="region" aria-label="Media-SEO">
-        <table class="az-table">
+        <table class="az-table az-table-compact">
           <thead>
             <tr>
               <th scope="col">Media-ID &amp; Fil</th>
               <th scope="col">Alt-text</th>
-              <th scope="col">Storlek</th>
+              <th scope="col" class="az-num">Storlek</th>
             </tr>
           </thead>
           <tbody>
@@ -345,7 +378,7 @@
             <tr>
               <td class="font-mono text-xs">#{{ m.get('media_id') or m.get('id') }} {{ m.get('filename') or '' }}</td>
               <td class="text-xs">{{ m.get('alt_text') or 'Saknas' }}</td>
-              <td class="font-mono text-xs tabular-nums text-mist-400">{{ m.get('width', 0) }}×{{ m.get('height', 0) }}</td>
+              <td class="az-num text-xs text-mist-400">{{ m.get('width', 0) }}×{{ m.get('height', 0) }}</td>
             </tr>
             {% endfor %}
           </tbody>
@@ -360,15 +393,15 @@
     <section class="az-card space-y-3">
       <h2 class="az-section-title mb-0">Internlänkgraf &amp; Föräldralösa sidor</h2>
       <dl class="grid grid-cols-3 gap-3 text-xs">
-        <div class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3">
+        <div class="az-inset">
           <dt class="text-mist-400">Noder</dt>
           <dd class="mt-1 font-mono text-base font-semibold tabular-nums text-mist-100">{{ links.get('total_nodes', links.get('total_pages', links.get('nodes_count', 0))) }}</dd>
         </div>
-        <div class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3">
+        <div class="az-inset">
           <dt class="text-mist-400">Interna länkar</dt>
           <dd class="mt-1 font-mono text-base font-semibold tabular-nums text-mist-100">{{ links.get('total_internal_links', links.get('edges_count', 0)) }}</dd>
         </div>
-        <div class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3">
+        <div class="az-inset">
           <dt class="text-mist-400">Föräldralösa</dt>
           <dd class="mt-1 font-mono text-base font-semibold tabular-nums text-mist-100">{{ (links.get('orphan_pages') or links.get('orphans') or []) | length }}</dd>
         </div>
@@ -377,7 +410,7 @@
       {% if orphans %}
       <ul class="space-y-1 text-xs">
         {% for op in orphans[:10] %}
-        <li class="rounded border border-ink-700/60 bg-ink-950/60 px-2.5 py-1.5 font-mono text-mist-200">
+        <li class="az-inset py-1.5 font-mono text-mist-200 break-all">
           {{ op.get('url') or op.get('slug') or op if op is mapping else op }}
         </li>
         {% endfor %}
@@ -391,7 +424,7 @@
       <h2 class="az-section-title mb-0">Kannibaliseringsmatris</h2>
       {% if cannib %}
       <div class="az-table-wrap" tabindex="0" role="region" aria-label="Kannibaliseringsmatris">
-        <table class="az-table">
+        <table class="az-table az-table-compact">
           <thead>
             <tr>
               <th scope="col">Sökord / Tema</th>
@@ -401,14 +434,15 @@
           </thead>
           <tbody>
             {% for row in cannib %}
+            {% set rsev = (row.get('severity') or 'medium') | lower %}
             <tr>
-              <td class="font-medium text-xs text-mist-100">{{ row.get('keyword') or row.get('term') }}</td>
+              <td class="text-xs font-medium text-mist-100">{{ row.get('keyword') or row.get('term') }}</td>
               <td class="font-mono text-xs text-mist-300">
                 {% for u in (row.get('competing_urls') or row.get('urls') or row.get('pages') or []) %}
-                <div>{{ u.get('url') or u.get('slug') if u is mapping else u }}</div>
+                <div class="break-all">{{ u.get('url') or u.get('slug') if u is mapping else u }}</div>
                 {% endfor %}
               </td>
-              <td>{{ ui.status_badge('warn' if (row.get('severity') or 'medium') != 'high' else 'error', row.get('severity') or 'medium') }}</td>
+              <td class="whitespace-nowrap">{{ ui.status_badge('warn' if rsev != 'high' else 'error', sev_labels.get(rsev, rsev), title=rsev) }}</td>
             </tr>
             {% endfor %}
           </tbody>
@@ -424,7 +458,7 @@
   {% if can_propose_fix %}
   <section id="seo-fix-propose-section" class="az-card space-y-4">
     <div>
-      <h2 class="az-section-title mb-1">Skapa granskningsbar SEO-fixplan (<code class="az-code">seom-*</code>)</h2>
+      <h2 class="az-section-title mb-1">Skapa granskningsbar SEO-fixplan (<span class="normal-case"><code class="az-code">seom-*</code></span>)</h2>
       <p class="az-muted text-xs">Skapar endast en hash-pinnad plan (exekveras aldrig automatiskt). Oscar godkänner och applicerar med Change Vault-snapshot.</p>
     </div>
 
@@ -438,11 +472,11 @@
         <div>
           <label class="az-label" for="seo-fix-type">Fix-typ</label>
           <select id="seo-fix-type" name="fix_type" class="az-select">
-            <option value="seo_meta">seo_meta (Meta titel/beskrivning/keyphrase)</option>
-            <option value="media_alt">media_alt (Bild alt-text/titel)</option>
-            <option value="product_seo">product_seo (Produkt-SEO)</option>
-            <option value="page_seo">page_seo (Sid-SEO)</option>
-            <option value="schema_jsonld">schema_jsonld (Strukturerad data)</option>
+            <option value="seo_meta">Meta-SEO (titel, beskrivning, nyckelord)</option>
+            <option value="media_alt">Bild alt-text (media_alt)</option>
+            <option value="product_seo">Produkt-SEO (product_seo)</option>
+            <option value="page_seo">Sid-SEO (page_seo)</option>
+            <option value="schema_jsonld">Strukturerad data (schema_jsonld)</option>
           </select>
         </div>
         <div>
@@ -468,9 +502,8 @@
 
       <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
         <div>
-          <label class="az-label" for="seo-fix-meta-title">Meta-titel (<= 60 tecken)</label>
-          <input id="seo-fix-meta-title" name="meta_title" type="text" class="az-input" maxlength="120" data-char-count="#seo-title-count" />
-          <span id="seo-title-count" class="text-xs text-mist-500"></span>
+          <label class="az-label" for="seo-fix-meta-title">Meta-titel (rekommenderat &le; 60 tecken)</label>
+          <input id="seo-fix-meta-title" name="meta_title" type="text" class="az-input" maxlength="120" />
         </div>
         <div>
           <label class="az-label" for="seo-fix-focus">Fokusnyckelord</label>
@@ -483,52 +516,50 @@
       </div>
 
       <div>
-        <label class="az-label" for="seo-fix-meta-desc">Meta-beskrivning (&lt;= 158 tecken)</label>
-        <textarea id="seo-fix-meta-desc" name="meta_description" rows="2" class="az-textarea" maxlength="320" data-char-count="#seo-desc-count"></textarea>
-        <span id="seo-desc-count" class="text-xs text-mist-500"></span>
+        <label class="az-label" for="seo-fix-meta-desc">Meta-beskrivning (rekommenderat &le; 158 tecken)</label>
+        <textarea id="seo-fix-meta-desc" name="meta_description" rows="2" class="az-textarea" maxlength="320"></textarea>
       </div>
 
-      <!-- Live Google SERP Desktop/Mobile Preview (CSP-safe, updated via dashboard.js) -->
-      <div class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3.5 space-y-2" data-serp-preview="1">
+      <!-- Live Google SERP Desktop/Mobile Preview (CSP-safe, single authoritative char meter) -->
+      <div class="az-subcard space-y-3" data-serp-preview="1">
         <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
           <span class="font-semibold text-mist-200">Google SERP förhandsvisning</span>
-          <div class="flex flex-wrap items-center gap-1.5">
+          <div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="SERP-läge">
             <button
               type="button"
-              class="az-btn-secondary az-btn-sm bg-ink-800 ring-1 ring-steel-500/35 text-steel-200"
+              class="az-pill az-pill-active"
               data-serp-mode="desktop"
               aria-pressed="true"
             >Desktop</button>
             <button
               type="button"
-              class="az-btn-secondary az-btn-sm"
+              class="az-pill"
               data-serp-mode="mobile"
               aria-pressed="false"
             >Mobil</button>
           </div>
         </div>
-        <div id="seo-serp-card" class="rounded border border-ink-700/60 bg-ink-900 p-3 space-y-1">
-          <div id="seo-serp-url" class="truncate font-mono text-xs text-mist-400">https://{{ site_domain | default(audit.get('site_id') or 'azom.example') }}/</div>
-          <div id="seo-serp-title" class="text-base font-medium text-steel-300">Skriv en meta-titel för att förhandsvisa Google-resultatet</div>
-          <div id="seo-serp-desc" class="text-xs text-mist-300">Skriv en meta-beskrivning (rekommenderat upp till 158 tecken) för att se utdraget i sökresultatet.</div>
+        <div id="seo-serp-card" class="az-serp-card">
+          <div id="seo-serp-url" class="truncate font-mono text-xs text-teal-400">https://{{ site_domain | default(audit.get('site_id') or 'azom.example') }}/</div>
+          <div id="seo-serp-title" class="az-serp-title">Skriv en meta-titel för att förhandsvisa Google-resultatet</div>
+          <div id="seo-serp-desc" class="az-serp-desc">Skriv en meta-beskrivning (rekommenderat upp till 158 tecken) för att se utdraget i sökresultatet.</div>
         </div>
-        <div class="flex flex-wrap items-center gap-3 text-xs">
+        <div class="flex flex-wrap items-center gap-4 text-xs">
           <span id="seo-serp-title-meter" class="font-mono text-mist-400">Titel: 0 / 60 tecken</span>
           <span id="seo-serp-desc-meter" class="font-mono text-mist-400">Beskrivning: 0 / 158 tecken</span>
         </div>
       </div>
 
-      <details class="rounded-lg border border-ink-700/70 bg-ink-950/50 p-3 text-xs">
-        <summary class="cursor-pointer font-medium text-steel-300">Avancerat: ange föreslagna fält som JSON (ersätter fälten ovan)</summary>
-        <div class="mt-2">
-          <textarea id="seo-fix-proposed-json" name="proposed_json" rows="3" class="az-textarea font-mono text-xs" placeholder='{"meta_title": "...", "meta_description": "...", "canonical": "..."}'></textarea>
-        </div>
-      </details>
+      {% call ui.disclosure('Avancerat: ange föreslagna fält som JSON (ersätter fälten ovan)') %}
+        <textarea id="seo-fix-proposed-json" name="proposed_json" rows="3" class="az-textarea font-mono text-xs" placeholder='{"meta_title": "...", "meta_description": "...", "canonical": "..."}'></textarea>
+      {% endcall %}
 
-      <button type="submit" class="az-btn-primary az-btn-sm" data-busy-label="Skapar plan...">
-        {{ icon('plus', 'xs') }}
-        <span>Skapa granskningsbar fixplan</span>
-      </button>
+      <div class="az-btn-group">
+        <button type="submit" class="az-btn-primary az-btn-sm" data-busy-label="Skapar plan...">
+          {{ icon('plus', 'xs') }}
+          <span>Skapa granskningsbar fixplan</span>
+        </button>
+      </div>
     </form>
   </section>
   {% endif %}
@@ -538,24 +569,25 @@
   {% set pending_batches = fix_batches | default([]) %}
   {% if pending_plans or pending_batches %}
   <section class="az-card space-y-4" data-seo-audit-pending-plans="true">
-    <h2 class="az-section-title mb-0">Aktuella fixplaner &amp; batcher (Före vs. Föreslaget)</h2>
+    {{ ui.card_header('Aktuella fixplaner & batcher (Före vs. Föreslaget)') }}
     {% if pending_batches %}
     <div class="space-y-2">
-      <p class="text-xs font-semibold uppercase tracking-wider text-mist-400">Batch-planer (seob-*)</p>
+      <p class="text-xs font-semibold uppercase tracking-wider text-mist-400">Batch-planer (<span class="normal-case">seob-*</span>)</p>
       {% for fb in pending_batches[:5] %}
-      <div class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3 text-xs space-y-2">
+      {% set fbst = (fb.get('status') or 'pending') | lower %}
+      <div class="az-subcard space-y-2 text-xs">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <span class="font-mono font-semibold text-mist-100">{{ fb.get('batch_id') }} · {{ fb.get('scope') or 'all' }} ({{ fb.get('item_count', (fb.get('items') or []) | length) }} objekt)</span>
-          {{ ui.status_badge('ok' if fb.get('status') == 'applied' else 'warn', fb.get('status') or 'pending') }}
+          {{ ui.status_badge('ok' if fbst == 'applied' else 'warn', status_labels.get(fbst, fbst), title=fbst) }}
         </div>
         {% for it in (fb.get('items') or [])[:5] %}
-        <div class="rounded border border-ink-700/60 p-2 space-y-1">
+        <div class="az-inset space-y-1">
           <div class="font-mono text-mist-300">{{ it.get('fix_type') }} · {{ it.get('target_type') }} #{{ it.get('target_id') }}</div>
           {% for dr in (it.get('diff_rows') or []) %}
-          <div class="grid grid-cols-3 gap-2">
-            <span class="font-mono text-mist-400">{{ dr.field }}</span>
-            <span class="text-mist-400">Före: {{ dr.before }}</span>
-            <span class="text-teal-400">Efter: {{ dr.after }}</span>
+          <div class="grid grid-cols-1 gap-1.5 border-t border-ink-700/60 pt-1 sm:grid-cols-3">
+            <span class="min-w-0 break-words font-mono text-mist-400">{{ dr.field }}</span>
+            <span class="min-w-0 break-words text-mist-400">Före: {{ dr.before }}</span>
+            <span class="min-w-0 break-words text-teal-400">Efter: {{ dr.after }}</span>
           </div>
           {% endfor %}
         </div>
@@ -566,18 +598,19 @@
     {% endif %}
     {% if pending_plans %}
     <div class="space-y-2">
-      <p class="text-xs font-semibold uppercase tracking-wider text-mist-400">Enskilda fixplaner (seom-*)</p>
+      <p class="text-xs font-semibold uppercase tracking-wider text-mist-400">Enskilda fixplaner (<span class="normal-case">seom-*</span>)</p>
       {% for fp in pending_plans[:6] %}
-      <div class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-3 text-xs space-y-1.5">
+      {% set fpst = (fp.get('status') or 'pending') | lower %}
+      <div class="az-subcard space-y-1.5 text-xs">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <span class="font-mono text-mist-100">{{ fp.get('plan_id') }} · {{ fp.get('fix_type') }} · {{ fp.get('target_type') }} #{{ fp.get('target_id') }}</span>
-          {{ ui.status_badge('ok' if fp.get('status') == 'applied' else 'warn', fp.get('status') or 'pending') }}
+          {{ ui.status_badge('ok' if fpst == 'applied' else 'warn', status_labels.get(fpst, fpst), title=fpst) }}
         </div>
         {% for dr in (fp.get('diff_rows') or []) %}
-        <div class="grid grid-cols-3 gap-2 border-t border-ink-700/60 pt-1">
-          <span class="font-mono text-mist-400">{{ dr.field }}</span>
-          <span class="text-mist-400">Före: {{ dr.before }}</span>
-          <span class="text-teal-400">Efter: {{ dr.after }}</span>
+        <div class="grid grid-cols-1 gap-1.5 border-t border-ink-700/60 pt-1 sm:grid-cols-3">
+          <span class="min-w-0 break-words font-mono text-mist-400">{{ dr.field }}</span>
+          <span class="min-w-0 break-words text-mist-400">Före: {{ dr.before }}</span>
+          <span class="min-w-0 break-words text-teal-400">Efter: {{ dr.after }}</span>
         </div>
         {% endfor %}
       </div>

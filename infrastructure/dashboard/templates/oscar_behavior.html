@@ -19,21 +19,29 @@
     {{ ui.flash_banner('error', error, dismissible=False) }}
   {% endif %}
 
+  {% set prompt_specs = [
+    ('chat', 'Chatt', 'Intern ops-chatt i Messenger, Telegram och utkast-sandlådan.'),
+    ('classify', 'Klassificering', 'Kategorisering och språk-/riskbedömning av inkommande kundärenden.'),
+    ('draft', 'Kundutkast', 'Svarsutkast som alltid kräver mänskligt godkännande före utskick.'),
+    ('product_desc', 'Produkttext', 'Generering och förbättring av produktbeskrivningar.'),
+    ('wp_coder', 'WP-kodare', 'Föreslagna ändringar i WordPress-teman och plugins (granskningsdata).'),
+    ('research_planner', 'Research-planerare', 'Frågeuppdelning och luckanalys (strikt JSON) för webbresearch.'),
+    ('research_synthesizer', 'Research-syntes', 'Citerad svensk sammanställning av externa källor med [S#]-referenser.')
+  ] %}
+
+  <nav aria-label="Hoppa till prompt" class="flex flex-wrap items-center gap-1.5">
+    {% for name, label, _desc in prompt_specs %}
+    <a class="az-pill" href="#prompt-{{ name }}">{{ label }}</a>
+    {% endfor %}
+  </nav>
+
   <form method="post" action="/oscar/behavior" class="space-y-5">
     <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
 
-    {% for name, label, desc in [
-      ('chat', 'Chatt', 'Intern ops-chatt i Messenger, Telegram och utkast-sandlådan.'),
-      ('classify', 'Klassificering', 'Kategorisering och språk-/riskbedömning av inkommande kundärenden.'),
-      ('draft', 'Kundutkast', 'Svarsutkast som alltid kräver mänskligt godkännande före utskick.'),
-      ('product_desc', 'Produkttext', 'Generering och förbättring av produktbeskrivningar.'),
-      ('wp_coder', 'WP-kodare', 'Föreslagna ändringar i WordPress-teman och plugins (granskningsdata).'),
-      ('research_planner', 'Research-planerare', 'Frågeuppdelning och luckanalys (strikt JSON) för webbresearch.'),
-      ('research_synthesizer', 'Research-syntes', 'Citerad svensk sammanställning av externa källor med [S#]-referenser.')
-    ] %}
+    {% for name, label, desc in prompt_specs %}
     {% set row = prompts.get(name, {}) %}
     {% set text_val = row.get('system', '') %}
-    <section id="prompt-{{ name }}" class="az-card-oscar scroll-mt-20 space-y-3">
+    <section id="prompt-{{ name }}" class="az-card-oscar space-y-3">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap items-center gap-2">
           <h2 class="font-display text-base font-semibold text-oscar-300">{{ label }}</h2>
@@ -60,19 +68,21 @@
         </div>
       </div>
 
-      {% if row.get('default_system') %}
-      <details class="rounded-lg border border-ink-700/80 bg-ink-950/60 p-3">
-        <summary class="cursor-pointer text-xs font-medium text-mist-300 hover:text-mist-100">Visa sparad version</summary>
-        <pre class="mt-2 whitespace-pre-wrap font-mono text-xs text-mist-300">{{ row.get('default_system', '') }}</pre>
-      </details>
+      {% if error and row.get('default_system') and row.get('default_system') != text_val %}
+      {% call ui.disclosure('Visa senast sparad version') %}
+        <pre class="az-pre-scroll">{{ row.get('default_system', '') }}</pre>
+      {% endcall %}
       {% endif %}
     </section>
     {% endfor %}
 
-    <div class="flex flex-wrap gap-2">
-      <button class="az-btn-oscar" type="submit" data-busy-label="Sparar...">Spara beteende</button>
-      <a class="az-btn-secondary" href="/settings">Flaggor i Inställningar</a>
-      <a class="az-btn-secondary" href="/oscar">Tillbaka</a>
+    <div class="az-sticky-actions">
+      <span class="text-xs text-mist-400">Ändrade prompter versionshanteras automatiskt i <code class="az-code font-mono">prompts.yaml</code>.</span>
+      <div class="az-btn-group">
+        <a class="az-btn-secondary az-btn-sm" href="/settings">Flaggor</a>
+        <a class="az-btn-secondary az-btn-sm" href="/oscar">Tillbaka</a>
+        <button class="az-btn-oscar az-btn-sm" type="submit" data-busy-label="Sparar...">Spara beteende</button>
+      </div>
     </div>
   </form>
 </div>

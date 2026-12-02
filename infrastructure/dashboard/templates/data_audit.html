@@ -6,17 +6,17 @@
 {% block content %}
 {% set has_filter = actor_filter or action_filter or only_failed %}
 <div class="space-y-5">
-  {{ ui.page_header("Granskningslogg", "Skrivande åtgärder. Detaljer är maskerade. Prompttext och tokens visas inte.") }}
+  {{ ui.page_header("Granskningslogg", "Skrivande åtgärder. Detaljer är maskerade — prompttext och tokens visas aldrig.") }}
 
   <!-- Summary KPI Strip -->
   <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-    {{ ui.kpi_card('Visade rader', (rows | length) ~ (' / ' ~ row_cap if capped else ''), 'Max ' ~ row_cap ~ ' senaste poster' if capped else 'Alla matchande poster visas', icon_name='clipboard-list') }}
-    {{ ui.kpi_card('Misslyckade åtgärder', error_count | default(0), 'Åtgärder där success = nej', tone='error' if (error_count | default(0)) > 0 else 'ok', icon_name='alert-circle') }}
-    {{ ui.kpi_card('Maskering', 'Aktiv', 'Tokens och hemligheter loggas aldrig', tone='ok', icon_name='shield') }}
+    {{ ui.kpi_card('Visade rader', rows | length, ('Urval av senaste ' ~ row_cap ~ ' granskningsposter') if capped else 'Alla matchande poster visas', icon_name='clipboard-list') }}
+    {{ ui.kpi_card('Lyckade åtgärder', success_count | default(0), 'Godkända och genomförda skrivningar', tone='ok', icon_name='check-circle') }}
+    {{ ui.kpi_card('Misslyckade åtgärder', error_count | default(0), 'Misslyckade eller nekade åtgärder', tone='error' if (error_count | default(0)) > 0 else 'ok', icon_name='alert-circle') }}
   </div>
 
   {% if capped %}
-  {{ ui.info_callout('info', 'Radtak aktivt (' ~ row_cap ~ ' rader)', 'Loggen visar de senaste ' ~ row_cap ~ ' granskningsposterna.') }}
+  {{ ui.info_callout('info', 'Radtak aktivt (' ~ row_cap ~ ' rader)', 'Loggen läser de senaste ' ~ row_cap ~ ' granskningsposterna. Filtrera på aktör eller åtgärd vid behov.') }}
   {% endif %}
 
   <!-- Filter Bar -->
@@ -35,7 +35,7 @@
         />
       </div>
       <div>
-        <label class="az-label" for="action">Åtgärd (action)</label>
+        <label class="az-label" for="action">Åtgärd</label>
         <input
           class="az-input font-mono"
           id="action"
@@ -43,20 +43,20 @@
           name="action"
           maxlength="80"
           value="{{ action_filter }}"
-          placeholder="t.ex. åtgärdsnamn"
+          placeholder="t.ex. case_reply, settings_save"
         />
       </div>
-      <label class="flex items-center gap-2.5 pb-2 text-sm text-mist-200 cursor-pointer">
+      <label class="flex cursor-pointer items-center gap-2.5 text-sm text-mist-200 lg:pb-2">
         <input class="az-checkbox" type="checkbox" id="only_failed" name="only_failed" value="1" {% if only_failed %}checked{% endif %} />
         <span>Bara misslyckade</span>
       </label>
-      <div class="flex flex-wrap items-center gap-2 lg:justify-end">
-        <button class="az-btn-primary az-btn-sm" type="submit">
+      <div class="az-btn-group lg:justify-end">
+        <button class="az-btn-secondary az-btn-sm" type="submit">
           {{ icon('filter', 'xs') }}
           <span>Filtrera</span>
         </button>
         {% if has_filter %}
-        <a class="az-btn-secondary az-btn-sm" href="/data/audit">Rensa filter</a>
+        <a class="az-btn-ghost az-btn-sm" href="/data/audit">Rensa filter</a>
         {% endif %}
       </div>
     </form>
@@ -64,9 +64,7 @@
 
   <!-- Audit Table -->
   <section class="az-card">
-    <h2 id="audit-table-heading" class="az-section-title">
-      Rader ({{ rows | length }}{% if capped %} / max {{ row_cap }}{% endif %})
-    </h2>
+    {{ ui.card_header('Poster (' ~ (rows | length) ~ ')', ('Läser max ' ~ row_cap ~ ' senaste poster') if capped else '', heading_id='audit-table-heading') }}
     {% if rows %}
     <div class="az-table-wrap" tabindex="0" role="region" aria-labelledby="audit-table-heading">
       <table class="az-table">
@@ -83,15 +81,45 @@
         <tbody>
           {% for e in rows %}
           {% set det_json = fmt_json(e.get('details')) %}
+          {% set target_val = e.get('target') or '' %}
+          {% set target_id = e.get('target_id') or '' %}
           <tr>
-            <td class="whitespace-nowrap font-mono text-xs tabular-nums text-mist-300">{{ fmt_dt(e.get('created_at')) }}</td>
-            <td class="font-medium text-mist-200">{{ e.get('actor', '') }}</td>
-            <td><code class="az-code">{{ e.get('action', '') }}</code></td>
+            <td class="whitespace-nowrap font-mono text-xs tabular-nums text-mist-300">{{ fmt_dt(e.get('created_at')) or '—' }}</td>
+            <td class="whitespace-nowrap font-medium text-mist-200">{{ e.get('actor') or '—' }}</td>
+            <td><code class="az-code">{{ e.get('action') or '—' }}</code></td>
             <td class="text-xs">
-              {% if e.get('target') in ('case', 'cases') and e.get('target_id') %}
-              <a class="font-mono text-steel-300 hover:underline" href="/cases/{{ e.get('target_id') }}">{{ e.get('target_id') }}</a>
+              {% if target_val in ('case', 'cases') and target_id %}
+              <div class="inline-flex items-center gap-1">
+                <a class="font-mono text-steel-300 hover:underline" href="/cases/{{ target_id }}" title="{{ target_id }}">{{ target_id[:8] if target_id|length > 12 else target_id }}</a>
+                {% if target_id|length > 12 %}
+                <button
+                  type="button"
+                  class="az-btn-icon text-xs text-mist-400 hover:text-mist-100"
+                  data-copy="{{ target_id }}"
+                  title="Kopiera fullständigt mål-ID"
+                  aria-label="Kopiera ID {{ target_id }}"
+                >{{ icon('copy', 'xs') }}</button>
+                {% endif %}
+              </div>
+              {% elif target_val or target_id %}
+              <div class="inline-flex flex-wrap items-center gap-1">
+                {% if target_val %}<span class="text-mist-200">{{ target_val }}</span>{% endif %}
+                {% if target_val and target_id %}<span class="text-mist-500">·</span>{% endif %}
+                {% if target_id %}
+                <code class="az-code" title="{{ target_id }}">{{ target_id[:12] ~ '…' if target_id|length > 16 else target_id }}</code>
+                {% if target_id|length > 16 %}
+                <button
+                  type="button"
+                  class="az-btn-icon text-xs text-mist-400 hover:text-mist-100"
+                  data-copy="{{ target_id }}"
+                  title="Kopiera fullständigt mål-ID"
+                  aria-label="Kopiera ID {{ target_id }}"
+                >{{ icon('copy', 'xs') }}</button>
+                {% endif %}
+                {% endif %}
+              </div>
               {% else %}
-              <span class="text-mist-200">{{ e.get('target', '') }}</span>{% if e.get('target_id') %} · <code class="az-code">{{ e.get('target_id') }}</code>{% endif %}
+              <span class="text-mist-500">—</span>
               {% endif %}
             </td>
             <td class="whitespace-nowrap">
@@ -101,12 +129,11 @@
                 {{ ui.status_badge('error', 'Misslyckad', show_icon=True) }}
               {% endif %}
             </td>
-            <td>
+            <td class="max-w-xs">
               {% if det_json %}
-              <details>
-                <summary class="cursor-pointer text-xs font-medium text-steel-300 hover:underline">Visa detaljer</summary>
-                <pre class="mt-2 max-w-md overflow-x-auto whitespace-pre-wrap rounded border border-ink-700/70 bg-ink-950/70 p-2 font-mono text-xs text-mist-300">{{ det_json }}</pre>
-              </details>
+              {% call ui.disclosure('Visa detaljer') %}
+                <pre class="az-pre-scroll max-h-56 text-xs">{{ det_json }}</pre>
+              {% endcall %}
               {% else %}
               <span class="text-mist-500">—</span>
               {% endif %}

@@ -6,6 +6,9 @@
 {% block content %}
 {% set prov = run.get('provenance') or 'mock' %}
 {% set score = run.get('security_score', 100) %}
+{% set sev_labels = {'critical': 'Kritisk', 'high': 'Hög', 'medium': 'Medel', 'low': 'Låg', 'info': 'Info'} %}
+{% set mode_labels = {'full': 'Full', 'quick': 'Snabb', 'security': 'Säkerhet'} %}
+{% set r_mode = run.get('mode') or 'full' %}
 
 <div class="space-y-5" data-shop-intel="true" data-shop-intel-page="run_detail">
   {{ ui.breadcrumb([
@@ -15,21 +18,17 @@
 
   {% call ui.page_header(
     "Körning " ~ (run.get('run_id') or ''),
-    "Webbplats: " ~ site_id ~ " · Läge: " ~ (run.get('mode') or 'full') ~ " · Aktör: " ~ (run.get('actor') or '—') ~ " · Tid: " ~ (run.get('created_at_fmt') or run.get('created_at') or '—'),
+    "Webbplats: " ~ site_id ~ " · Läge: " ~ mode_labels.get(r_mode, r_mode) ~ " · Aktör: " ~ (run.get('actor') or '—') ~ " · Tid: " ~ (run.get('created_at_fmt') or run.get('created_at') or '—'),
     badge_text=prov ~ " · " ~ score ~ "/100",
     badge_tone="warn" if prov == "mock" else ("ok" if score >= 85 else "error")
   ) %}
-    <a class="az-btn-secondary az-btn-sm" href="/shop-intel/export?site_id={{ site_id | url_quote }}&amp;format=md">
+    <a class="az-btn-secondary az-btn-sm" href="/shop-intel/export?site_id={{ site_id | url_quote }}&amp;format=md" title="Exporterar senaste dossier för webbplatsen">
       {{ icon('download', 'xs') }}
-      <span>Exportera Markdown</span>
+      <span>Senaste dossier (MD)</span>
     </a>
-    <a class="az-btn-secondary az-btn-sm" href="/shop-intel/export?site_id={{ site_id | url_quote }}&amp;format=json">
+    <a class="az-btn-secondary az-btn-sm" href="/shop-intel/export?site_id={{ site_id | url_quote }}&amp;format=json" title="Exporterar senaste dossier för webbplatsen">
       {{ icon('download', 'xs') }}
-      <span>Exportera JSON</span>
-    </a>
-    <a class="az-btn-secondary az-btn-sm" href="/shop-intel?site_id={{ site_id | url_quote }}">
-      {{ icon('arrow-left', 'xs') }}
-      <span>Tillbaka</span>
+      <span>Senaste dossier (JSON)</span>
     </a>
   {% endcall %}
 
@@ -40,7 +39,9 @@
       score ~ '/100',
       hint='Källa: ' ~ prov,
       tone='ok' if score >= 85 else ('warn' if score >= 60 else 'danger'),
-      icon_name='shield'
+      icon_name='shield',
+      progress_pct=score,
+      progress_tone='ok' if score >= 85 else ('warn' if score >= 60 else 'danger')
     ) }}
     {{ ui.kpi_card(
       'Inlärda fakta',
@@ -71,16 +72,17 @@
 
   <!-- Diff vs previous run -->
   <section class="az-card space-y-4" data-run-diffs="true">
-    <h2 class="az-section-title mb-0">Drift jämfört med föregående körning ({{ diffs | length }})</h2>
+    {{ ui.card_header('Drift jämfört med föregående körning (' ~ (diffs | length) ~ ')') }}
     {% if diffs %}
     <div class="space-y-3">
       {% for diff in diffs %}
       {% set dsev = (diff.get('severity') or 'info') | lower %}
-      <div class="rounded-xl border border-ink-700/80 bg-ink-950/55 p-3.5 space-y-2">
+      {% set ddom = diff.get('domain') or '' %}
+      <div class="az-subcard space-y-2">
         <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
           <div class="flex flex-wrap items-center gap-2">
-            {{ ui.status_badge('error' if dsev in ['critical', 'high'] else ('warn' if dsev == 'medium' else 'info'), dsev) }}
-            <span class="font-mono text-mist-300">{{ diff.get('domain') }}</span>
+            {{ ui.status_badge('error' if dsev in ['critical', 'high'] else ('warn' if dsev == 'medium' else 'info'), sev_labels.get(dsev, dsev), title=dsev) }}
+            <span class="font-medium text-mist-300" title="{{ ddom }}">{{ domain_titles.get(ddom, ddom) }}</span>
             <span class="font-semibold text-mist-100">{{ diff.get('summary') }}</span>
           </div>
           {% if diff.get('prev_run_id') %}
@@ -88,10 +90,9 @@
           {% endif %}
         </div>
         {% if diff.get('changes') %}
-        <details class="rounded border border-ink-700/60 bg-ink-900/50 p-2">
-          <summary class="cursor-pointer text-xs font-semibold text-steel-300">Visa ändringsdetaljer ({{ (diff.get('changes') or []) | length }})</summary>
-          <pre class="mt-2 whitespace-pre-wrap break-words font-mono text-[11px] text-mist-300">{{ fmt_json(diff.get('changes')) }}</pre>
-        </details>
+        {% call ui.disclosure('Visa ändringsdetaljer (' ~ ((diff.get('changes') or []) | length) ~ ')') %}
+          <pre class="az-pre">{{ fmt_json(diff.get('changes')) }}</pre>
+        {% endcall %}
         {% endif %}
       </div>
       {% endfor %}
@@ -103,7 +104,7 @@
 
   <!-- Security findings -->
   <section class="az-card space-y-4" data-run-findings="true">
-    <h2 class="az-section-title mb-0">Säkerhetsfynd ({{ findings | length }})</h2>
+    {{ ui.card_header('Säkerhetsfynd (' ~ (findings | length) ~ ')') }}
     {% if findings %}
     <div class="az-table-wrap" tabindex="0" role="region" aria-label="Säkerhetsfynd för körning">
       <table class="az-table">
@@ -119,8 +120,8 @@
           {% for f in findings %}
           {% set fsev = (f.get('severity') or 'info') | lower %}
           <tr>
-            <td>{{ ui.status_badge('error' if fsev in ['critical', 'high'] else ('warn' if fsev == 'medium' else 'info'), fsev) }}</td>
-            <td class="font-mono text-xs text-mist-200">{{ f.get('code') }}</td>
+            <td class="whitespace-nowrap">{{ ui.status_badge('error' if fsev in ['critical', 'high'] else ('warn' if fsev == 'medium' else 'info'), sev_labels.get(fsev, fsev), title=fsev) }}</td>
+            <td class="whitespace-nowrap font-mono text-xs text-mist-200">{{ f.get('code') }}</td>
             <td class="text-xs">
               <div class="font-semibold text-mist-100">{{ f.get('title') }}</div>
               <div class="text-mist-300">{{ f.get('detail') }}</div>
@@ -145,13 +146,18 @@
 
     <div class="grid gap-4 md:grid-cols-2">
       {% for cp in context_previews %}
-      <div class="rounded-xl border border-ink-700/80 bg-ink-950/55 p-3.5 space-y-2" data-context-purpose="{{ cp.purpose }}">
-        <div class="flex items-center justify-between gap-2">
+      <div class="az-subcard space-y-2.5" data-context-purpose="{{ cp.purpose }}">
+        <div class="flex flex-wrap items-center justify-between gap-2">
           <h3 class="text-xs font-semibold text-mist-100">{{ cp.label }}</h3>
-          {{ ui.status_badge('ok' if cp.content else 'neutral', (cp.content | length ~ ' tecken') if cp.content else 'Inaktiv / tom') }}
+          <div class="flex items-center gap-1.5">
+            {{ ui.status_badge('ok' if cp.content else 'neutral', (cp.content | length ~ ' tecken') if cp.content else 'Inaktiv / tom') }}
+            {% if cp.content %}
+            {{ ui.copy_btn(target='#ctx-preview-' ~ cp.purpose, label='Kopiera') }}
+            {% endif %}
+          </div>
         </div>
         {% if cp.content %}
-        <pre class="max-h-56 overflow-y-auto whitespace-pre-wrap break-words rounded border border-ink-700/60 bg-ink-900/70 p-2.5 font-mono text-[11px] text-mist-200">{{ cp.content }}</pre>
+        <pre id="ctx-preview-{{ cp.purpose }}" class="az-pre-scroll max-h-56 text-xs">{{ cp.content }}</pre>
         {% else %}
         <p class="text-xs text-mist-500">Ingen aktiv kontext (kontrollera att AZOM_SHOP_INTEL_INJECT inte är 0).</p>
         {% endif %}
@@ -162,27 +168,31 @@
 
   <!-- Snapshot Facts -->
   <section class="az-card space-y-4" data-run-facts="true">
-    <h2 class="az-section-title mb-0">Snapshot-fakta per domän ({{ facts | length }})</h2>
+    {{ ui.card_header('Snapshot-fakta per domän (' ~ (facts | length) ~ ')') }}
     {% if facts_by_domain %}
     <div class="space-y-3">
       {% for dom, dom_facts in facts_by_domain.items() %}
-      <details class="rounded-xl border border-ink-700/80 bg-ink-950/55 p-3.5" {% if loop.first %}open{% endif %}>
-        <summary class="cursor-pointer flex items-center justify-between gap-2 text-xs font-semibold text-mist-100">
-          <span>{{ domain_titles.get(dom, dom) }} <span class="font-mono text-mist-400">({{ dom }})</span></span>
-          <span class="az-badge az-badge-neutral">{{ dom_facts | length }} fakta</span>
-        </summary>
-        <div class="mt-3 space-y-2">
+      {% call ui.disclosure(domain_titles.get(dom, dom) ~ ' (' ~ dom ~ ')', open=loop.first, badge_text=(dom_facts | length) ~ ' fakta') %}
+        <div class="space-y-2">
           {% for fact in dom_facts %}
-          <div class="rounded border border-ink-700/60 bg-ink-900/55 p-2.5 text-xs space-y-1">
+          {% set fval = fact.get('value') %}
+          {% set is_complex = (fval is mapping) or (fval is sequence and fval is not string) %}
+          <div class="az-inset space-y-1 text-xs">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <span class="font-mono font-semibold text-steel-200">{{ fact.get('key') }}</span>
               <span class="text-mist-400">{{ fact.get('source') }}</span>
             </div>
-            <pre class="whitespace-pre-wrap break-words font-mono text-[11px] text-mist-300">{{ fmt_json(fact.get('value')) or fact.get('value') }}</pre>
+            {% if is_complex %}
+            <pre class="az-pre text-xs">{{ fmt_json(fval) }}</pre>
+            {% elif fval is boolean %}
+            <div class="font-mono text-mist-200">{{ fmt_sv_bool(fval) }}</div>
+            {% else %}
+            <div class="break-words font-mono text-mist-200">{{ fval if fval is not none else '—' }}</div>
+            {% endif %}
           </div>
           {% endfor %}
         </div>
-      </details>
+      {% endcall %}
       {% endfor %}
     </div>
     {% else %}

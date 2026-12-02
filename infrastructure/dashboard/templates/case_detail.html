@@ -21,9 +21,9 @@
   <!-- Case header + metadata strip -->
   <section class="az-card {% if case.suggest_approve %}border-steel-500/45{% endif %}">
     <div class="flex flex-wrap items-start justify-between gap-3">
-      <div class="min-w-0 space-y-2">
+      <div class="min-w-0 flex-1 space-y-2">
         <div class="flex flex-wrap items-center gap-2">
-          <h1 class="az-page-title">{{ case.subject }}</h1>
+          <h1 class="az-page-title break-words">{{ case.subject }}</h1>
           {% if case.status == 'escalated' %}
             {{ ui.status_badge('warn', 'Eskalerad', show_icon=True) }}
           {% elif case.status == 'open' %}
@@ -40,7 +40,7 @@
           {% if case.suggest_approve %}
             {{ ui.status_badge('info', '★ Föreslå godkänn', show_icon=True) }}
           {% elif case.category in ['return', 'billing'] %}
-            {{ ui.status_badge('warn', 'Path B2 (manuell)') }}
+            {{ ui.status_badge('warn', 'Manuell granskning', title='Retur/fakturering kräver alltid manuell kontroll') }}
           {% endif %}
           {% if case.shadow_hint() %}
             {{ ui.status_badge('neutral', case.shadow_hint(), title='FU9 skuggbeslut — inget mail skickat') }}
@@ -48,9 +48,9 @@
         </div>
 
         <dl class="flex flex-wrap gap-x-5 gap-y-1.5 text-xs text-mist-300">
-          <div><dt class="inline text-mist-400">Från:</dt> <dd class="inline font-medium text-mist-100">{{ case.from_addr }}</dd></div>
+          <div><dt class="inline text-mist-400">Från:</dt> <dd class="inline break-all font-medium text-mist-100">{{ case.from_addr }}</dd></div>
           <div><dt class="inline text-mist-400">Brevlåda:</dt> <dd class="inline"><code class="az-code">{{ case.mailbox_id }}</code></dd></div>
-          <div><dt class="inline text-mist-400">Kategori:</dt> <dd class="inline"><code class="az-code">{{ case.category }}</code></dd></div>
+          <div><dt class="inline text-mist-400">Kategori:</dt> <dd class="inline font-medium text-mist-100" title="{{ case.category }}">{{ sv_category(case.category) }}</dd></div>
           {% if case_language or case_market or case_site %}
           <div>
             <dt class="inline text-mist-400">Kontext:</dt>
@@ -63,16 +63,16 @@
             <dd class="inline font-mono tabular-nums">{{ '%.0f'|format((case.classify_confidence or 0) * 100) }}%{% if classify_method %} · {{ classify_method }}{% endif %}</dd>
           </div>
           {% endif %}
-          <div><dt class="inline text-mist-400">Prio:</dt> <dd class="inline">{{ case.priority or 'normal' }}</dd></div>
+          <div><dt class="inline text-mist-400">Prio:</dt> <dd class="inline font-medium text-mist-100">{{ sv_priority(case.priority) }}</dd></div>
           <div><dt class="inline text-mist-400">Handläggare:</dt> <dd class="inline">{{ case.assignee or '—' }}</dd></div>
           {% if case.order_id %}
-          <div><dt class="inline text-mist-400">Order:</dt> <dd class="inline font-mono tabular-nums font-semibold text-mist-100">{{ case.order_id }}</dd></div>
+          <div><dt class="inline text-mist-400">Order:</dt> <dd class="inline font-mono tabular-nums font-semibold text-mist-100">#{{ case.order_id }}</dd></div>
           {% endif %}
           {% if case.escalation_id %}
           <div>
             <dt class="inline text-mist-400">Eskalering:</dt>
             <dd class="inline font-mono">
-              <a class="text-oscar-300 hover:underline" href="/data/escalations">{{ case.escalation_id }}</a>
+              <a class="text-oscar-300 hover:underline" href="/data/escalations?show=all#esc-{{ case.escalation_id }}" title="Visa eskalering">{{ case.escalation_id[:8] }}</a>
             </dd>
           </div>
           {% endif %}
@@ -90,23 +90,18 @@
 
   <!-- 2-column desktop workspace -->
   <div class="grid items-start gap-5 lg:grid-cols-12">
-    <!-- Left column: Order panel + Message thread -->
-    <div class="space-y-5 lg:col-span-7">
+    <!-- Left column: Order panel + Message thread + Fact-check -->
+    <div class="min-w-0 space-y-5 lg:col-span-7">
       {% if case.order_id %}
       <section class="az-card border-steel-700/50" data-order-panel>
-        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <h2 class="az-section-title mb-0">Order <span class="font-mono tabular-nums text-mist-200">{{ case.order_id }}</span></h2>
+        {% call ui.card_header('Order #' ~ case.order_id) %}
           {% if order_panel and order_panel.ok %}
-            {{ ui.status_badge('info', order_panel.status) }}
+            {{ ui.status_badge('info', sv_order_status(order_panel.status), title=order_panel.status) }}
           {% endif %}
-        </div>
+        {% endcall %}
 
         {% if order_panel and order_panel.ok %}
         <dl class="grid gap-3 text-sm sm:grid-cols-2">
-          <div>
-            <dt class="text-xs text-mist-400">Status</dt>
-            <dd class="mt-0.5 font-medium text-mist-100">{{ order_panel.status }}</dd>
-          </div>
           <div>
             <dt class="text-xs text-mist-400">Summa</dt>
             <dd class="mt-0.5 font-mono tabular-nums font-semibold text-mist-100">{{ order_panel.total }} {{ order_panel.currency }}</dd>
@@ -136,9 +131,12 @@
           </div>
           {% endif %}
           {% if order_panel.tracking or order_panel.tracking_link %}
-          <div class="sm:col-span-2 flex flex-wrap items-center gap-2">
+          <div class="flex flex-wrap items-center gap-2 sm:col-span-2">
             <span class="text-xs text-mist-400">Spårning:</span>
-            {% if order_panel.tracking %}<code class="az-code">{{ order_panel.tracking }}</code>{% endif %}
+            {% if order_panel.tracking %}
+            <code class="az-code">{{ order_panel.tracking }}</code>
+            {{ ui.copy_btn(text=order_panel.tracking, label='Kopiera') }}
+            {% endif %}
             {% if order_panel.tracking_link %}
             <a class="inline-flex items-center gap-1 text-xs font-medium text-steel-300 hover:text-steel-200 hover:underline" href="{{ order_panel.tracking_link }}" target="_blank" rel="noopener noreferrer">
               <span>Spåra försändelse</span>
@@ -174,26 +172,26 @@
       {% endif %}
 
       <section class="az-card">
-        <h2 class="az-section-title">Konversationstråd ({{ messages | length }})</h2>
+        {{ ui.card_header('Konversationstråd (' ~ (messages | length) ~ ')') }}
         {% if messages %}
         <div class="space-y-3">
           {% for m in messages %}
           {% set is_inbound = (m.direction == 'inbound') %}
-          <article class="rounded-lg border p-4 {{ 'border-ink-700/80 border-l-2 border-l-steel-500/80 bg-ink-950/75' if is_inbound else 'border-ink-700/70 border-l-2 border-l-teal-500/80 bg-ink-900/70' }}">
+          <article class="az-subcard border-l-2 {{ 'border-l-steel-500/80 bg-ink-950/75' if is_inbound else 'border-l-teal-500/80 bg-ink-900/70' }}">
             <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div class="flex flex-wrap items-center gap-2">
+              <div class="flex min-w-0 flex-wrap items-center gap-2">
                 {% if is_inbound %}
                   {{ ui.status_badge('info', 'Kund') }}
                 {% else %}
                   {{ ui.status_badge('ok', 'Azom') }}
                 {% endif %}
                 {% if m.from_addr %}
-                <span class="font-medium text-mist-200">{{ m.from_addr }}</span>
+                <span class="truncate font-medium text-mist-200">{{ m.from_addr }}</span>
                 {% endif %}
               </div>
               <span class="font-mono tabular-nums text-mist-400">{{ fmt_dt(m.created_at) }}</span>
             </div>
-            <pre class="mt-2.5 whitespace-pre-wrap font-sans text-sm leading-relaxed text-mist-100">{{ m.body }}</pre>
+            <pre class="mt-2.5 overflow-x-auto whitespace-pre-wrap break-words font-sans text-sm leading-relaxed text-mist-100">{{ m.body }}</pre>
           </article>
           {% endfor %}
         </div>
@@ -204,42 +202,41 @@
 
       <!-- Faktakoll / Research (entity-only, zero customer PII) -->
       <section class="az-card space-y-4" data-case-research="true">
-        <div>
-          <h2 class="az-section-title mb-1">Faktakoll / Research</h2>
-          <p class="az-muted text-xs">Starta en PII-tvättad faktakoll (t.ex. transportör, konsumenträtt eller produktpassform). Kundnamn, e-post och order-ID skickas aldrig.</p>
-        </div>
+        {{ ui.card_header('Faktakoll / Research', 'Starta en PII-tvättad faktakoll (t.ex. transportör, konsumenträtt eller produktpassform). Kundnamn, e-post och order-ID skickas aldrig.') }}
 
         <form method="post" action="/research/jobs" class="space-y-3">
           <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
           <input type="hidden" name="target_ref" value="case:{{ case.id }}" />
           <input type="hidden" name="depth" value="quick" />
           <input type="hidden" name="market" value="{{ case_market or 'SE' }}" />
-          <input type="hidden" name="next_url" value="/cases/{{ case.id }}" />
-          <div class="grid gap-2 sm:grid-cols-3">
-            <div class="sm:col-span-2">
-              <input
-                type="text"
-                name="topic"
-                maxlength="300"
-                required
-                aria-label="Faktakoll-fråga"
-                class="az-input text-xs"
-                value="{{ case_research_query | default('') }}"
-                placeholder="Entitetsbaserad fråga (t.ex. PostNord driftstörning eller konsumentköplagen)"
-              />
-            </div>
-            <div class="flex gap-2">
-              <select name="profile_id" aria-label="Sökprofil" class="az-select text-xs">
+          <input type="hidden" name="next_url" value="/cases/{{ case.id }}?{{ back_qs }}" />
+          <div>
+            <label class="az-label text-xs" for="case-research-topic">Fråga</label>
+            <input
+              id="case-research-topic"
+              type="text"
+              name="topic"
+              maxlength="300"
+              required
+              class="az-input"
+              value="{{ case_research_query | default('') }}"
+              placeholder="Entitetsbaserad fråga (t.ex. PostNord driftstörning eller konsumentköplagen)"
+            />
+          </div>
+          <div class="flex flex-wrap items-end gap-2">
+            <div class="min-w-52 flex-1">
+              <label class="az-label text-xs" for="case-research-profile">Sökprofil</label>
+              <select id="case-research-profile" name="profile_id" class="az-select">
                 <option value="auto">Automatisk (rekommenderad)</option>
-                <option value="support_fact_check" selected>support_fact_check</option>
-                <option value="regulatory_compliance">regulatory_compliance</option>
-                <option value="product_spec_deep">product_spec_deep</option>
+                <option value="support_fact_check" selected>Support — faktakoll</option>
+                <option value="regulatory_compliance">Regelverk &amp; konsumenträtt</option>
+                <option value="product_spec_deep">Produktspecifikation &amp; passform</option>
               </select>
-              <button type="submit" class="az-btn-secondary az-btn-sm shrink-0" data-busy-label="Startar...">
-                {{ icon('search', 'xs') }}
-                <span>Starta faktakoll</span>
-              </button>
             </div>
+            <button type="submit" class="az-btn-secondary shrink-0" data-busy-label="Startar...">
+              {{ icon('search', 'xs') }}
+              <span>Starta faktakoll</span>
+            </button>
           </div>
         </form>
 
@@ -249,17 +246,17 @@
           {% for rj in case_jobs %}
           {% set rj_id = rj.research_id or rj.id %}
           {% set rj_topic = (rj.topic if (rj.topic is defined and rj.topic) else none) or (rj.spec.topic if (rj.spec is defined and rj.spec and rj.spec.topic is defined) else rj_id) %}
-          <li class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-ink-700/70 bg-ink-950/60 px-3 py-2">
-            <div class="min-w-0">
-              <a class="font-medium text-steel-300 hover:underline" href="/research/{{ rj_id }}">
+          <li class="az-subcard flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+            <div class="min-w-0 flex-1">
+              <a class="break-words font-medium text-steel-300 hover:underline" href="/research/{{ rj_id }}">
                 {{ rj_topic }}
               </a>
               <div class="font-mono text-mist-400">{{ rj_id }}</div>
             </div>
-            <div class="flex items-center gap-1.5 shrink-0">
-              {{ ui.status_badge('ok' if rj.status == 'completed' else ('warn' if rj.status in ['partial', 'cancelled'] else ('error' if rj.status == 'failed' else 'info')), rj.status) }}
+            <div class="flex shrink-0 items-center gap-1.5">
+              {{ ui.status_badge(rj.status, sv_research_status(rj.status), title=rj.status) }}
               {% if rj.evidence_status %}
-              {{ ui.status_badge('neutral', rj.evidence_status) }}
+              {{ ui.status_badge('neutral', sv_evidence_status(rj.evidence_status), title=rj.evidence_status) }}
               {% endif %}
             </div>
           </li>
@@ -272,7 +269,7 @@
     </div>
 
     <!-- Right column: Sticky HITL reply workbench -->
-    <div class="space-y-5 lg:col-span-5 lg:sticky lg:top-20">
+    <div class="min-w-0 space-y-5 lg:col-span-5 lg:sticky lg:top-20">
       {% if case.status in ('open', 'escalated') %}
       <section class="az-card space-y-4 {% if case.suggest_approve %}border-steel-500/50 bg-steel-950/30{% endif %}">
         <div class="space-y-1">
@@ -282,7 +279,7 @@
           {% if case.suggest_approve %}
           <p class="text-xs text-steel-200">Klassningen ser rutinmässig ut. Mänsklig bekräftelse krävs fortfarande före utskick.</p>
           {% elif case.category in ['return', 'billing'] %}
-          <p class="text-xs text-warn">Path B2 (retur/fakturering): granska utkastet manuellt innan godkännande.</p>
+          <p class="text-xs text-warn">Retur/fakturering: granska utkastet manuellt innan godkännande.</p>
           {% endif %}
         </div>
 
@@ -306,7 +303,7 @@
               class="az-textarea font-sans leading-relaxed"
               id="draft-body"
               name="body"
-              rows="10"
+              rows="9"
               required
               data-approve-guard="confirm('{{ confirm_text }}')"
               data-approve-confirm="{{ confirm_text }}"
@@ -315,29 +312,28 @@
           </div>
 
           {% if case.draft_before_regen %}
-          <details class="rounded-lg border border-ink-700/80 bg-ink-950/60 p-3" open>
-            <summary class="cursor-pointer text-xs font-semibold text-mist-200">Utkast-diff efter regenerering</summary>
-            <div class="mt-3 grid gap-3 sm:grid-cols-2">
-              <div class="rounded border border-ink-700/70 bg-ink-900/70 p-2.5">
+          {% call ui.disclosure('Utkast-diff efter regenerering', open=True) %}
+            <div class="grid gap-3 sm:grid-cols-2">
+              <div class="az-inset">
                 <p class="mb-1 text-xs font-medium text-mist-400">Föregående utkast</p>
-                <pre class="whitespace-pre-wrap font-sans text-xs text-mist-300">{{ case.draft_before_regen }}</pre>
+                <pre class="max-h-56 overflow-auto whitespace-pre-wrap break-words font-sans text-xs text-mist-300">{{ case.draft_before_regen }}</pre>
               </div>
-              <div class="rounded border border-steel-600/40 bg-steel-950/40 p-2.5">
+              <div class="az-inset border-steel-600/40 bg-steel-950/40">
                 <p class="mb-1 text-xs font-medium text-steel-200">Nytt utkast</p>
-                <pre class="whitespace-pre-wrap font-sans text-xs text-mist-100">{{ case.draft_reply or '' }}</pre>
+                <pre class="max-h-56 overflow-auto whitespace-pre-wrap break-words font-sans text-xs text-mist-100">{{ case.draft_reply or '' }}</pre>
               </div>
             </div>
-          </details>
+          {% endcall %}
           {% endif %}
 
           <!-- Recipient & subject confirmation box -->
-          <div class="rounded-lg border border-ink-700/80 bg-ink-950/70 px-3 py-2 text-xs text-mist-300">
-            <div class="truncate"><span class="text-mist-400">Mottagare:</span> <strong class="text-mist-100">{{ case.from_addr }}</strong></div>
-            <div class="mt-0.5 truncate"><span class="text-mist-400">Ämne:</span> <span class="text-mist-200">Re: {{ case.subject }}</span></div>
+          <div class="az-inset space-y-0.5 text-xs text-mist-300">
+            <div class="truncate" title="{{ case.from_addr }}"><span class="text-mist-400">Mottagare:</span> <strong class="text-mist-100">{{ case.from_addr }}</strong></div>
+            <div class="truncate" title="Re: {{ case.subject }}"><span class="text-mist-400">Ämne:</span> <span class="text-mist-200">Re: {{ case.subject }}</span></div>
           </div>
 
           <!-- Primary HITL Send Actions -->
-          <div class="flex flex-wrap gap-2">
+          <div class="az-btn-group">
             <button
               class="{{ 'az-btn-secondary' if null_send_active else 'az-btn-primary' }}"
               type="submit"
@@ -353,76 +349,84 @@
             </button>
 
             <button
-              class="az-btn border border-teal-500/40 bg-teal-500/15 text-teal-400 hover:bg-teal-500/25 focus-visible:ring-teal-400/50"
+              class="{{ 'az-btn-secondary' if null_send_active else 'az-btn-teal' }}"
               type="submit"
               name="action"
               value="reply_next"
               title="Skicka svar och öppna nästa ärende i kön"
               data-confirm="{{ confirm_text }}"
-              data-confirm-title="{{ 'Null-send aktiv' if null_send_active else 'Godkänn, skicka &amp; nästa' }}"
-              data-confirm-ok="{{ 'Simulera &amp; nästa' if null_send_active else 'Skicka &amp; nästa' }}"
+              data-confirm-title="{{ 'Null-send aktiv' if null_send_active else 'Godkänn, skicka & nästa' }}"
+              data-confirm-ok="{{ 'Simulera & nästa' if null_send_active else 'Skicka & nästa' }}"
               data-busy-label="Skickar..."
             >
-              <span>Godkänn &amp; nästa</span>
+              <span>{% if null_send_active %}Godkänn &amp; nästa (null-send){% else %}Godkänn &amp; nästa{% endif %}</span>
               {{ icon('arrow-right', 'xs') }}
             </button>
           </div>
 
-          <!-- Draft & Queue Secondary Actions -->
-          <div class="flex flex-wrap gap-2 border-t border-ink-700/70 pt-3">
-            <button
-              class="az-btn-secondary az-btn-sm"
-              type="submit"
-              name="action"
-              value="save_draft"
-              data-busy-label="Sparar..."
-            >Spara utkast</button>
+          <!-- Draft & Queue Actions -->
+          <div class="space-y-2.5 border-t border-ink-700/70 pt-3">
+            <div class="az-btn-group">
+              <button
+                class="az-btn-secondary az-btn-sm"
+                type="submit"
+                name="action"
+                value="save_draft"
+                data-busy-label="Sparar..."
+              >Spara utkast</button>
 
-            <button
-              class="az-btn-secondary az-btn-sm"
-              type="submit"
-              name="action"
-              value="regenerate"
-              formnovalidate
-              data-confirm="Regenerera svarsutkast? Osparade ändringar i textrutan ersätts."
-              data-confirm-title="Regenerera utkast"
-              data-confirm-ok="Regenerera"
-              data-busy-label="Regenererar..."
-            >Regenerera utkast</button>
+              <button
+                class="az-btn-secondary az-btn-sm"
+                type="submit"
+                name="action"
+                value="regenerate"
+                formnovalidate
+                data-confirm="Regenerera svarsutkast? Osparade ändringar i textrutan ersätts."
+                data-confirm-title="Regenerera utkast"
+                data-confirm-ok="Regenerera"
+                data-busy-label="Regenererar..."
+              >Regenerera utkast</button>
 
-            <button
-              class="az-btn-secondary az-btn-sm"
-              type="submit"
-              name="action"
-              value="next_only"
-              formnovalidate
-            >Nästa i kö</button>
+              <button
+                class="az-btn-ghost az-btn-sm"
+                type="submit"
+                name="action"
+                value="next_only"
+                formnovalidate
+              >
+                <span>Nästa i kö</span>
+                {{ icon('arrow-right', 'xs') }}
+              </button>
+            </div>
 
-            <button
-              class="az-btn-secondary az-btn-sm"
-              type="submit"
-              name="action"
-              value="close"
-              formnovalidate
-              data-confirm="Stäng ärendet utan att skicka svar till kunden?"
-              data-confirm-title="Stäng utan svar"
-              data-confirm-ok="Stäng ärende"
-              data-confirm-danger="1"
-              data-busy-label="Stänger..."
-            >Stäng utan svar</button>
+            <!-- Close without reply (destructive) -->
+            <div class="az-btn-group border-t border-ink-700/50 pt-2.5">
+              <button
+                class="az-btn-danger-outline az-btn-sm"
+                type="submit"
+                name="action"
+                value="close"
+                formnovalidate
+                data-confirm="Stäng ärendet utan att skicka svar till kunden?"
+                data-confirm-title="Stäng utan svar"
+                data-confirm-ok="Stäng ärende"
+                data-confirm-danger="1"
+                data-busy-label="Stänger..."
+              >Stäng utan svar</button>
 
-            <button
-              class="az-btn-secondary az-btn-sm"
-              type="submit"
-              name="action"
-              value="close_next"
-              formnovalidate
-              data-confirm="Stäng ärendet utan svar och öppna nästa i kön?"
-              data-confirm-title="Stäng &amp; nästa"
-              data-confirm-ok="Stäng &amp; nästa"
-              data-confirm-danger="1"
-              data-busy-label="Stänger..."
-            >Stäng &amp; nästa</button>
+              <button
+                class="az-btn-danger-outline az-btn-sm"
+                type="submit"
+                name="action"
+                value="close_next"
+                formnovalidate
+                data-confirm="Stäng ärendet utan svar och öppna nästa i kön?"
+                data-confirm-title="Stäng &amp; nästa"
+                data-confirm-ok="Stäng &amp; nästa"
+                data-confirm-danger="1"
+                data-busy-label="Stänger..."
+              >Stäng &amp; nästa</button>
+            </div>
           </div>
         </form>
 
@@ -436,7 +440,7 @@
           <label class="az-label text-xs" for="escalate-reason">Eskalera till Oscar</label>
           <div class="flex flex-wrap gap-2">
             <input
-              class="az-input flex-1 text-xs"
+              class="az-input min-w-40 flex-1 text-xs"
               id="escalate-reason"
               type="text"
               name="reason"
@@ -468,7 +472,7 @@
       <section class="az-card space-y-4">
         <h2 class="az-section-title mb-0">Ärendet är {{ 'besvarat' if case.status == 'replied' else 'stängt' }}</h2>
         <p class="az-muted text-xs">Detta ärende är avslutat. Du kan återöppna det om kunden har följt upp eller om utkastet behöver bearbetas igen.</p>
-        <div class="flex flex-wrap gap-2">
+        <div class="az-btn-group">
           <form method="post" action="/cases/{{ case.id }}">
             <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
             <input type="hidden" name="q_status" value="{{ q_status }}" />

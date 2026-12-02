@@ -94,7 +94,7 @@ def _case_age(iso: str | None) -> str:
         if created.tzinfo is None:
             created = created.replace(tzinfo=UTC)
         delta = datetime.now(UTC) - created
-        secs = int(delta.total_seconds())
+        secs = max(0, int(delta.total_seconds()))
         if secs < 60:
             return f"{secs}s"
         if secs < 3600:
@@ -104,6 +104,103 @@ def _case_age(iso: str | None) -> str:
         return f"{secs // 86400}d"
     except Exception:
         return ""
+
+
+_SV_CATEGORY_LABELS = {
+    "order_status": "Orderstatus",
+    "shipping": "Frakt & leverans",
+    "return": "Retur",
+    "warranty": "Garanti & reklamation",
+    "billing": "Fakturering",
+    "technical": "Teknisk support",
+    "product": "Produktfråga",
+    "general": "Allmänt",
+    "other": "Övrigt",
+}
+
+_SV_PRIORITY_LABELS = {
+    "urgent": "Brådskande",
+    "critical": "Kritisk",
+    "high": "Hög",
+    "medium": "Medel",
+    "normal": "Normal",
+    "low": "Låg",
+}
+
+_SV_SEVERITY_LABELS = {
+    "critical": "Kritisk",
+    "high": "Hög",
+    "error": "Fel",
+    "warn": "Varning",
+    "warning": "Varning",
+    "medium": "Medel",
+    "low": "Låg",
+    "info": "Info",
+}
+
+_SV_ORDER_STATUS_LABELS = {
+    "pending": "Väntar på betalning",
+    "processing": "Behandlas",
+    "on-hold": "Pausad",
+    "completed": "Slutförd",
+    "cancelled": "Avbruten",
+    "refunded": "Återbetald",
+    "failed": "Misslyckad",
+    "shipped": "Skickad",
+}
+
+_SV_RESEARCH_STATUS_LABELS = {
+    "queued": "Köad",
+    "running": "Pågår",
+    "planning": "Planerar",
+    "searching": "Söker",
+    "fetching": "Hämtar",
+    "evaluating": "Utvärderar",
+    "synthesizing": "Sammanfattar",
+    "completed": "Klar",
+    "partial": "Delvis klar",
+    "cancelled": "Avbruten",
+    "failed": "Misslyckad",
+}
+
+_SV_EVIDENCE_LABELS = {
+    "grounded": "Verifierad",
+    "partial": "Delvis styrkt",
+    "ungrounded": "Ostyrkt",
+    "insufficient": "Otillräcklig",
+    "conflicting": "Motstridig",
+}
+
+
+def _sv_label(mapping: dict[str, str], value: Any, fallback: str = "—") -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return fallback
+    return mapping.get(raw.lower(), raw)
+
+
+def _sv_category(value: Any) -> str:
+    return _sv_label(_SV_CATEGORY_LABELS, value)
+
+
+def _sv_priority(value: Any) -> str:
+    return _sv_label(_SV_PRIORITY_LABELS, value, fallback="Normal")
+
+
+def _sv_severity(value: Any) -> str:
+    return _sv_label(_SV_SEVERITY_LABELS, value)
+
+
+def _sv_order_status(value: Any) -> str:
+    return _sv_label(_SV_ORDER_STATUS_LABELS, value)
+
+
+def _sv_research_status(value: Any) -> str:
+    return _sv_label(_SV_RESEARCH_STATUS_LABELS, value)
+
+
+def _sv_evidence_status(value: Any) -> str:
+    return _sv_label(_SV_EVIDENCE_LABELS, value)
 
 
 def create_app() -> Flask:
@@ -129,6 +226,12 @@ def create_app() -> Flask:
         "fmt_json": _fmt_json,
         "fmt_sv_bool": _fmt_sv_bool,
         "url_quote": _url_quote,
+        "sv_category": _sv_category,
+        "sv_priority": _sv_priority,
+        "sv_severity": _sv_severity,
+        "sv_order_status": _sv_order_status,
+        "sv_research_status": _sv_research_status,
+        "sv_evidence_status": _sv_evidence_status,
     }
     application.jinja_env.globals.update(helpers)
     application.jinja_env.filters.update(helpers)

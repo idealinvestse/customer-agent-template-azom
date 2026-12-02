@@ -4,9 +4,23 @@
 {% block title %}Länkpaket-studio – SEO Studio – Azom Agent Dashboard{% endblock %}
 {% block page_subtitle %}Länkpaket &amp; Anti-spam-guardrails{% endblock %}
 {% block content %}
+{% set lp_status_labels = {
+  'draft': 'Utkast (draft)',
+  'ready_for_review': 'För granskning (ready_for_review)',
+  'approved_for_manual_order': 'Godkänd för order (approved_for_manual_order)',
+  'ordered_external': 'Beställd externt (ordered_external)',
+  'delivered': 'Levererad (delivered)',
+  'cancelled': 'Avbruten (cancelled)'
+} %}
+{% set model_labels = {
+  'marketplace': 'Marknadsplats',
+  'agency_outreach': 'Byrå / Outreach',
+  'digital_pr': 'Digital PR',
+  'hybrid': 'Hybrid'
+} %}
 <div class="space-y-5" data-seo-studio="true" data-seo-page="link_packages">
   {{ ui.breadcrumb([
-    {'label': 'SEO Studio', 'href': '/seo'},
+    {'label': 'SEO Studio', 'href': '/seo?site=' ~ selected_site},
     {'label': 'Länkpaket-studio'}
   ]) }}
 
@@ -14,34 +28,14 @@
     "Länkpaket-studio (Off-Page Briefs)",
     "Designa säkra, naturliga nordiska länkpaket med automatisk ankartext-mix, droppplan, anti-PBN-krav och exporterbart leverantörsunderlag."
   ) %}
-    <a class="az-btn-secondary az-btn-sm" href="/seo/campaigns">
+    <a class="az-btn-secondary az-btn-sm" href="/seo/campaigns?site={{ selected_site }}">
       {{ icon('sliders', 'xs') }}
       <span>SEO-kampanjer</span>
     </a>
   {% endcall %}
 
-  <nav aria-label="SEO Studio flikar" class="flex flex-wrap gap-2 border-b border-ink-700/80 pb-3">
-    <a class="az-btn-secondary az-btn-sm" href="/seo">
-      {{ icon('activity', 'xs') }}
-      <span>Översikt &amp; Audit</span>
-    </a>
-    <a class="az-btn-secondary az-btn-sm" href="/seo/strategies">
-      {{ icon('trending-up', 'xs') }}
-      <span>Strategier</span>
-    </a>
-    <a class="az-btn-secondary az-btn-sm" href="/seo/campaigns">
-      {{ icon('sliders', 'xs') }}
-      <span>Kampanjer</span>
-    </a>
-    <a class="az-btn-secondary az-btn-sm bg-ink-800 ring-1 ring-steel-500/35 text-steel-200" href="/seo/link-packages" aria-current="page">
-      {{ icon('globe', 'xs') }}
-      <span>Länkpaket ({{ packages | length }})</span>
-    </a>
-    <a class="az-btn-secondary az-btn-sm" href="/seo/vendors?site={{ selected_site }}">
-      {{ icon('shield', 'xs') }}
-      <span>Kvalitetssäkrade SEO-butiker</span>
-    </a>
-  </nav>
+  <!-- Unified 6-tab SEO Studio sub-navigation -->
+  {{ ui.tab_bar(seo_nav_tabs, label='SEO Studio flikar') }}
 
   <!-- Strict Zero Auto-Purchase Warning -->
   {{ ui.info_callout(
@@ -58,7 +52,7 @@
   {% set cum_warns = cum.get('warnings') or cum.get('guardrail_warnings') or [] %}
   {% set cum_exact = cum.get('exact_match_pct') if cum.get('exact_match_pct') is not none else cum_pct.get('exact', cum_pct.get('exact_match', 0)) %}
   {% set cum_natural = cum.get('brand_url_generic_pct') if cum.get('brand_url_generic_pct') is not none else cum.get('natural_pct') %}
-  <section class="az-card p-3.5 space-y-2" data-seo-cumulative-anchor="true">
+  <section class="az-card-compact space-y-2" data-seo-cumulative-anchor="true">
     <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
       <div class="flex flex-wrap items-center gap-2">
         <span class="font-semibold text-mist-100">Kumulativ ankarprofil ({{ selected_site }}):</span>
@@ -84,7 +78,7 @@
   {% if can_suggest %}
   <section class="az-card space-y-4">
     <div>
-      <h2 class="az-section-title mb-1">Designa nytt länkpaket (<code class="az-code">seol-*</code>)</h2>
+      <h2 class="az-section-title mb-1">Designa nytt länkpaket (<span class="normal-case"><code class="az-code">seol-*</code></span>)</h2>
       <p class="az-muted text-xs">Guardrails kräver naturlig ankartext-mix (varumärke + naken URL + generisk &gt;= 60%, exact-match &lt;= 10% (varning &gt; 10%, blockering &gt; 20%)).</p>
     </div>
 
@@ -179,24 +173,23 @@
   {% set vs_cands = vs_top.get('candidates') if vs_top.get('candidates') is sequence and vs_top.get('candidates') is not string else [] %}
   {% if vs_cands %}
   <section class="az-card space-y-3" data-seo-vendors-summary="true">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <div>
-        <h2 class="az-section-title mb-0">Topp {{ vs_cands[:3] | length }} kvalitetssäkrade SEO-butiker ({{ (prefill_market | default('no')) | upper }})</h2>
-        <p class="az-muted text-xs">Förhandsvalda efter 0–100 white-hat vetting, anti-PBN-kontroll och nordisk reklammarkering (Annons/Annonse/Annonce).</p>
-      </div>
+    {% call ui.card_header(
+      'Topp ' ~ (vs_cands[:3] | length) ~ ' kvalitetssäkrade SEO-butiker (' ~ ((prefill_market | default('no')) | upper) ~ ')',
+      'Förhandsvalda efter 0–100 white-hat vetting, anti-PBN-kontroll och nordisk reklammarkering (Annons/Annonse/Annonce).'
+    ) %}
       <a class="az-btn-secondary az-btn-sm" href="/seo/vendors?site={{ selected_site }}&amp;market={{ prefill_market | default('no') }}&amp;budget={{ prefill_budget | default(15000) }}&amp;links={{ prefill_links | default(6) }}">
         {{ icon('shield', 'xs') }}
         <span>Öppna hela butiksmatrisen</span>
       </a>
-    </div>
+    {% endcall %}
     <div class="az-table-wrap" tabindex="0" role="region" aria-label="Rekommenderade SEO-butiker">
-      <table class="az-table">
+      <table class="az-table az-table-compact">
         <thead>
           <tr>
             <th scope="col">SEO-butik</th>
             <th scope="col">Poäng</th>
-            <th scope="col">Nivå</th>
-            <th scope="col">Est. SEK</th>
+            <th scope="col">Nivå / Modell</th>
+            <th scope="col" class="az-num">Est. SEK</th>
           </tr>
         </thead>
         <tbody>
@@ -204,14 +197,15 @@
           {% set vscore = vc.get('vetting_score') if vc.get('vetting_score') is not none else (vc.get('score') or 0) %}
           {% set u_rng = vc.get('estimated_unit_sek_range') if vc.get('estimated_unit_sek_range') is sequence and vc.get('estimated_unit_sek_range') is not string else [] %}
           {% set vest = (u_rng[0] ~ '–' ~ u_rng[1] ~ ' SEK/länk') if (u_rng | length) == 2 else (vc.get('estimated_sek_range') or vc.get('price_range_sek') or '—') %}
+          {% set vmod = (vc.get('business_model') or vc.get('archetype') or vc.get('tier') or vs_top.get('recommended_tier') or '') | lower %}
           <tr>
             <td class="text-xs">
               <span class="font-medium text-mist-100">{{ vc.get('name') or vc.get('vendor_id') }}</span>
               <span class="font-mono text-mist-400"> · {{ vc.get('domain') or vc.get('vendor_id') }}</span>
             </td>
-            <td class="font-mono text-xs tabular-nums">{{ ui.status_badge('ok' if vscore >= 85 else 'warn', vscore ~ '/100') }}</td>
-            <td class="font-mono text-xs text-mist-300">{{ vc.get('business_model') or vc.get('archetype') or vc.get('tier') or vs_top.get('recommended_tier') or '—' }}</td>
-            <td class="font-mono text-xs tabular-nums text-mist-200">{{ vest }}</td>
+            <td class="whitespace-nowrap font-mono text-xs tabular-nums">{{ ui.status_badge('ok' if vscore >= 85 else 'warn', vscore ~ '/100') }}</td>
+            <td class="text-xs text-mist-300" title="{{ vmod }}">{{ model_labels.get(vmod, vmod or '—') }}</td>
+            <td class="az-num text-xs text-mist-200">{{ vest }}</td>
           </tr>
           {% endfor %}
         </tbody>
@@ -222,7 +216,7 @@
 
   <!-- Existing Link Packages Table -->
   <section class="az-card space-y-4">
-    <h2 class="az-section-title mb-0">Länkpaket ({{ packages | length }})</h2>
+    {{ ui.card_header('Länkpaket (' ~ (packages | length) ~ ')') }}
     {% if packages %}
     <div class="az-table-wrap" tabindex="0" role="region" aria-label="Länkpaket">
       <table class="az-table">
@@ -242,7 +236,7 @@
           {% set blocked = lp.get('guardrail_blocked') %}
           {% set warns = lp.get('guardrail_warnings') or [] %}
           <tr>
-            <td class="font-mono text-xs">{{ lp.get('package_id') }}</td>
+            <td class="whitespace-nowrap font-mono text-xs">{{ lp.get('package_id') }}</td>
             <td>
               <div class="font-medium text-mist-100">{{ lp.get('name') }}</div>
               <div class="flex flex-wrap items-center gap-1.5 text-xs text-mist-400">
@@ -252,12 +246,12 @@
                 {% endif %}
               </div>
             </td>
-            <td class="font-mono text-xs tabular-nums text-mist-200">
+            <td class="whitespace-nowrap font-mono text-xs tabular-nums text-mist-200">
               {% set _raw_b = lp.get('budget_sek_int') if lp.get('budget_sek_int') is not none else lp.get('budget_sek', 0) %}
               {% set _safe_b = (_raw_b | int) if (_raw_b is number and -1000000000000 < _raw_b < 1000000000000) else 0 %}
               {{ _safe_b }} SEK · {{ lp.get('link_count', 0) }} länkar
             </td>
-            <td>
+            <td class="whitespace-nowrap">
               {% if blocked %}
                 {{ ui.status_badge('error', 'Blockerad', show_icon=True) }}
               {% elif warns %}
@@ -266,12 +260,14 @@
                 {{ ui.status_badge('ok', 'Naturlig mix', show_icon=True) }}
               {% endif %}
             </td>
-            <td>
-              {{ ui.status_badge('ok' if st in ('approved_for_manual_order', 'ordered_external', 'delivered') else ('warn' if st == 'ready_for_review' else ('error' if st == 'cancelled' else 'info')), st) }}
+            <td class="whitespace-nowrap">
+              {{ ui.status_badge('ok' if st in ('approved_for_manual_order', 'ordered_external', 'delivered') else ('warn' if st == 'ready_for_review' else ('error' if st == 'cancelled' else 'info')), lp_status_labels.get(st, st), title=st) }}
             </td>
-            <td class="flex flex-wrap gap-1.5">
-              <a class="az-btn-secondary az-btn-sm" href="/seo/link-packages/{{ lp.get('package_id') }}">Öppna brief</a>
-              <a class="az-btn-secondary az-btn-sm" href="/seo/link-packages/{{ lp.get('package_id') }}/export.md">MD</a>
+            <td class="whitespace-nowrap">
+              <div class="az-btn-group">
+                <a class="az-btn-secondary az-btn-sm" href="/seo/link-packages/{{ lp.get('package_id') }}">Öppna brief</a>
+                <a class="az-btn-ghost az-btn-sm" href="/seo/link-packages/{{ lp.get('package_id') }}/export.md" title="Ladda ner Markdown">MD</a>
+              </div>
             </td>
           </tr>
           {% endfor %}
@@ -279,7 +275,7 @@
       </table>
     </div>
     {% else %}
-    {{ ui.empty_state('Inga länkpaket ännu', 'Designa ditt första nordiska länkpaket med formuläret ovan.', icon_name='globe') }}
+    {{ ui.empty_state('Inga länkpaket ännu', 'Designa ditt första nordiska länkpaket med formuläret ovan.', icon_name='link') }}
     {% endif %}
   </section>
 </div>
