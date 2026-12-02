@@ -53,8 +53,15 @@
   {% endif %}
 
   {% if site and bridge_version_drift %}
-  <div data-bridge-version-drift="true">
+  <div class="space-y-2" data-bridge-version-drift="true">
     {{ ui.flash_banner('warn', 'azom-ops-bridge på webbplatsen (' ~ bridge_version ~ ') är äldre än förväntad paketversion (' ~ expected_bridge_version ~ '). Uppdatera pluginpaketet via Ändringar & Återställning.', dismissible=False) }}
+    {% if can_admin %}
+    <div class="flex flex-wrap items-center gap-2">
+      <a class="az-btn-primary az-btn-sm" href="{{ url_for('wp_bridge_download_zip', site_id=site.id) }}">
+        {{ icon('download', 'xs') }}<span>Ladda ner azom-ops-bridge.zip</span>
+      </a>
+    </div>
+    {% endif %}
   </div>
   {% endif %}
 
@@ -87,6 +94,9 @@
         {% if bridge_health.get('vault_in_uploads') %}
         {{ ui.status_badge('warn', 'Vault i uploads') }}
         {% endif %}
+        {% if bridge_health.get('zip_archive_available') is sameas false %}
+        <span data-zip-archive-missing="true">{{ ui.status_badge('warn', 'ZipArchive saknas') }}</span>
+        {% endif %}
       </div>
       {% endif %}
     </div>
@@ -114,6 +124,9 @@
       </form>
       {% endif %}
       {% if can_admin %}
+      <a class="az-btn-secondary az-btn-sm" href="{{ url_for('wp_bridge_download_zip', site_id=site.id) }}">
+        {{ icon('download', 'xs') }}<span>Ladda ner azom-ops-bridge.zip</span>
+      </a>
       <form method="post" action="{{ url_for('wp_bridge_gc', site_id=site.id) }}">
         <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
         <input type="hidden" name="next_url" value="{{ url_for('wp_site_detail', site_id=site.id) }}" />

@@ -39,8 +39,15 @@
   {% endif %}
 
   {% if bridge_version_drift %}
-  <div data-bridge-version-drift="true">
+  <div class="space-y-2" data-bridge-version-drift="true">
     {{ ui.flash_banner('warn', 'azom-ops-bridge på webbplatsen (' ~ bridge_version ~ ') är äldre än förväntad paketversion (' ~ expected_bridge_version ~ '). Ladda ner senaste pluginpaketet ovan och uppdatera.', dismissible=False) }}
+    {% if can_admin %}
+    <div class="flex flex-wrap items-center gap-2">
+      <a class="az-btn-primary az-btn-sm" href="{{ url_for('wp_bridge_download_zip', site_id=site.id) }}">
+        {{ icon('download', 'xs') }}<span>Ladda ner azom-ops-bridge.zip</span>
+      </a>
+    </div>
+    {% endif %}
   </div>
   {% endif %}
 
@@ -109,9 +116,41 @@
         {% if bridge_health.get('vault_in_uploads') is not none %}
         <span>Valv: {{ ui.status_badge('warn' if bridge_health.get('vault_in_uploads') else 'ok', 'uploads (varning)' if bridge_health.get('vault_in_uploads') else 'azom-ops-vault') }}</span>
         {% endif %}
+        {% if bridge_health.get('zip_archive_available') is sameas false %}
+        <span data-zip-archive-missing="true">ZIP: {{ ui.status_badge('warn', 'ZipArchive saknas') }}</span>
+        {% endif %}
       </div>
     </div>
     {% endif %}
+
+    {% set pkg = bridge_pkg | default({}) %}
+    <div class="rounded-xl border border-ink-700/70 bg-ink-950/50 p-3.5 text-xs space-y-2" data-bridge-package-meta="true">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="font-semibold text-mist-100">Pluginpaket: <code class="az-code font-mono">azom-ops-bridge.zip</code></span>
+          {{ ui.status_badge('ok' if pkg.get('available') else 'warn', 'v' ~ (pkg.get('version') or expected_bridge_version | default('2.0.0'))) }}
+          <span class="text-mist-300 tabular-nums">{{ pkg.get('size_kb') or 0 }} KB</span>
+          {% if pkg.get('sha256') %}
+          <span class="text-mist-400">SHA-256: <code class="az-code font-mono break-all">{{ pkg.get('sha256') }}</code></span>
+          {% endif %}
+        </div>
+        {% if can_admin and pkg.get('available') %}
+        <a class="az-btn-secondary az-btn-sm" href="{{ url_for('wp_bridge_download_zip', site_id=site.id, versioned=1) }}">
+          {{ icon('download', 'xs') }}<span>{{ pkg.get('versioned_filename') or ('azom-ops-bridge-' ~ (pkg.get('version') or '2.0.0') ~ '.zip') }}</span>
+        </a>
+        {% endif %}
+      </div>
+      <details class="rounded-lg border border-ink-700/70 bg-ink-950/60 p-2.5 space-y-2" data-bridge-install-guide="true">
+        <summary class="cursor-pointer font-medium text-steel-300 hover:underline">
+          Installations- &amp; uppgraderingsguide för WordPress (Tillägg → Ladda upp tillägg → wp-config.php)
+        </summary>
+        <div class="space-y-2 pt-2 text-mist-300">
+          <p><strong class="text-mist-100">1. Ladda upp &amp; aktivera:</strong> <code class="az-code font-mono">Tillägg → Lägg till nytt → Ladda upp tillägg</code>, välj <code class="az-code font-mono">azom-ops-bridge.zip</code> och aktivera (ersätt befintligt tillägg vid uppgradering).</p>
+          <p><strong class="text-mist-100">2. wp-config.php:</strong> Konfigurera <code class="az-code font-mono">AZOM_BRIDGE_SECRET</code>, valfritt <code class="az-code font-mono">AZOM_BRIDGE_ALLOWED_IPS</code> och vid rotation <code class="az-code font-mono">AZOM_BRIDGE_SECRET_PREVIOUS</code>.</p>
+          <p><strong class="text-mist-100">3. Verifiera:</strong> Kontrollera <code class="az-code font-mono">Verktyg → Azom Ops Bridge</code> i WP Admin och kör <em>Kör Bridge-hälsokontroll</em> ovan.</p>
+        </div>
+      </details>
+    </div>
 
     {% if bridge_canary %}
     <div class="rounded-xl border border-ink-700/70 bg-ink-950/50 p-3.5 text-xs space-y-1.5" data-bridge-canary="true">

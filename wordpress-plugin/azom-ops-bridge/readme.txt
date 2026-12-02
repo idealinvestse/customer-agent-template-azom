@@ -22,6 +22,16 @@ Key features in 2.0.0:
 * Zero-PII WooCommerce, performance, log-summary, cron, security audit, and Shop Intel bundle endpoints (`/woo/config`, `/woo/diagnostics`, `/diagnostics/performance`, `/diagnostics/log-summary`, `/cron/status`, `/security/audit`, `/shop-intel/bundle`).
 * Bounded async job runner (`/jobs`, `/jobs/<job_id>`).
 
+== Installation ==
+
+1. In WordPress admin, open **Plugins -> Add New -> Upload Plugin**, select `azom-ops-bridge.zip` (or upload a newer version to upgrade an existing install), and click **Install Now** followed by **Activate Plugin** (or **Replace current with uploaded** when upgrading).
+2. Open **Tools -> Azom Ops Bridge** (or click **Inställningar & Status** directly from the Plugins list) to verify your REST health URL (`wp-json/azom-ops/v1/health`), WordPress/PHP/WooCommerce/HPOS readiness, `ZipArchive` & `OPcache` status, and vault directory writability.
+3. Add the fail-closed configuration constants shown on **Tools -> Azom Ops Bridge** to `wp-config.php` above `/* That's all, stop editing! */`:
+   * `AZOM_BRIDGE_SECRET` (required, minimum 32 characters; 64-character random hex recommended).
+   * `AZOM_BRIDGE_SECRET_PREVIOUS` (optional, for zero-downtime dual-secret key rotation).
+   * `AZOM_BRIDGE_ALLOWED_IPS` (recommended, comma-separated IPv4/IPv6 addresses or CIDR ranges for your AzomOps-Agent host).
+4. Refresh **Tools -> Azom Ops Bridge** to confirm `AZOM_BRIDGE_SECRET` shows as configured and the vault path is writable outside `uploads/`.
+
 == Changelog ==
 
 = 2.0.0 =

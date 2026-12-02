@@ -139,12 +139,14 @@ final class Azom_Ops_Bridge_Health {
             'cache_plugins'        => $cache_plugins,
             'multilingual'         => $multilingual,
             'maintenance_active'   => $maintenance_active,
-            'vault_in_uploads'     => $vault_in_uploads,
-            'opcache_enabled'      => $opcache_enabled,
-            'opcache_restricted'   => $opcache_restricted,
-            'memory_limit'         => (string) ini_get('memory_limit'),
-            'site_url'             => (string) site_url(),
-            'home_url'             => (string) home_url(),
+            'vault_in_uploads'      => $vault_in_uploads,
+            'opcache_enabled'       => $opcache_enabled,
+            'opcache_restricted'    => $opcache_restricted,
+            'zip_archive_available' => class_exists('ZipArchive'),
+            'memory_limit'          => (string) ini_get('memory_limit'),
+            'site_url'              => (string) site_url(),
+            'home_url'              => (string) home_url(),
+            'rest_url'              => function_exists('rest_url') ? (string) rest_url('azom-ops/v1/') : '',
         ];
     }
 

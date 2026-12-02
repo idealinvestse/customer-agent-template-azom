@@ -6,6 +6,8 @@ import hashlib
 import importlib.util
 import io
 import json
+import re
+import shutil
 import subprocess
 import zipfile
 from pathlib import Path
@@ -109,6 +111,64 @@ def test_bridge_packager_v2_manifest_and_php_lint_failure(monkeypatch: pytest.Mo
     assert failed["ok"] is False
     assert failed["php_lint"] == "failed"
     assert "php -l failed" in failed["error"]
+
+
+def test_bridge_packager_wordpress_zip_structure_version_match_and_package_metadata(
+    tmp_path: Path,
+) -> None:
+    mod = _load_bridge_builder()
+
+    raw1, meta1 = mod.build_plugin_zip_bytes()
+    raw2, meta2 = mod.build_plugin_zip_bytes()
+    assert raw1 == raw2
+    assert meta1 == meta2
+
+    with zipfile.ZipFile(io.BytesIO(raw1), "r") as zf:
+        assert zf.testzip() is None
+        by_name = {info.filename: info for info in zf.infolist()}
+        for dir_name in ("azom-ops-bridge/", "azom-ops-bridge/includes/"):
+            assert dir_name in by_name
+            info = by_name[dir_name]
+            assert info.is_dir() is True
+            assert info.create_system == 3
+            assert (info.external_attr >> 16) & 0o777 == 0o755
+        main_info = by_name["azom-ops-bridge/azom-ops-bridge.php"]
+        assert main_info.is_dir() is False
+        assert main_info.create_system == 3
+        assert (main_info.external_attr >> 16) & 0o777 == 0o644
+
+    pkg = mod.package_metadata()
+    assert pkg["ok"] is True
+    assert pkg["version"] == "2.0.0"
+    assert pkg["schema_version"] == 2
+    assert pkg["filename"] == "azom-ops-bridge.zip"
+    assert pkg["versioned_filename"] == "azom-ops-bridge-2.0.0.zip"
+    assert pkg["bytes"] == len(raw1) == meta1["bytes"]
+    assert pkg["sha256"] == meta1["sha256"] == hashlib.sha256(raw1).hexdigest()
+    assert pkg["manifest_sha256"] == meta1["manifest_sha256"]
+    assert pkg["php_files"] == 11
+    assert pkg["file_count"] == meta1["file_count"] >= 13
+    assert pkg["requires_wp"] == "6.4"
+    assert pkg["requires_php"] == "8.1"
+
+    copied = tmp_path / "azom-ops-bridge"
+    shutil.copytree(mod._PLUGIN_DIR, copied)
+    main_php = copied / "azom-ops-bridge.php"
+    orig_text = main_php.read_text(encoding="utf-8")
+    bad_text = re.sub(
+        r"(\*\s*Version:\s*)([^\s]+)",
+        r"\g<1>9.9.9",
+        orig_text,
+        count=1,
+    )
+    assert bad_text != orig_text
+    main_php.write_text(bad_text, encoding="utf-8")
+
+    mismatch = mod.validate_plugin_source(copied)
+    assert mismatch["ok"] is False
+    assert "does not match" in mismatch["error"]
+    with pytest.raises(ValueError, match="does not match"):
+        mod.build_plugin_zip_bytes(copied)
 
 
 def test_rfc3986_canonical_query_and_signed_target_parity() -> None:

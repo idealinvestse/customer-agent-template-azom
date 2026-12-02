@@ -144,6 +144,7 @@ $GLOBALS['wp_version'] = '6.7.2';
 $GLOBALS['wp_filter'] = [];
 $GLOBALS['__wp_actions'] = [];
 $GLOBALS['__wp_rest_routes'] = [];
+$GLOBALS['__wp_deactivation_hooks'] = [];
 $GLOBALS['__wp_options'] = [
     'blog_public'                         => '1',
     'blogname'                            => 'Azom Test Shop',
@@ -729,6 +730,15 @@ function plugin_dir_path(string $file): string {
     return rtrim(dirname($file), '/\\') . '/';
 }
 
+function plugin_basename(string $file): string {
+    $norm = str_replace('\\', '/', $file);
+    $plugins = rtrim(str_replace('\\', '/', WP_PLUGIN_DIR), '/');
+    if (strpos($norm, $plugins . '/') === 0) {
+        return substr($norm, strlen($plugins) + 1);
+    }
+    return basename(dirname($norm)) . '/' . basename($norm);
+}
+
 function trailingslashit(string $str): string {
     return rtrim($str, '/\\') . '/';
 }
@@ -785,6 +795,10 @@ function esc_url_raw(string $url, ?array $protocols = null): string {
         }
     }
     return $u;
+}
+
+function esc_url(string $url, ?array $protocols = null): string {
+    return htmlspecialchars(esc_url_raw($url, $protocols), ENT_QUOTES, 'UTF-8');
 }
 
 function wp_strip_all_tags(string $text): string {
@@ -853,6 +867,10 @@ function content_url(string $path = ''): string {
 
 function rest_url(string $path = ''): string {
     return home_url('wp-json/' . ltrim($path, '/'));
+}
+
+function admin_url(string $path = ''): string {
+    return home_url('wp-admin/' . ltrim($path, '/'));
 }
 
 function add_query_arg($key, $val = '', string $url = ''): string {
@@ -1004,6 +1022,10 @@ function apply_filters(string $hook, $value, ...$args) {
 
 function register_activation_hook(string $file, $callback): void {
     unset($file, $callback);
+}
+
+function register_deactivation_hook(string $file, $callback): void {
+    $GLOBALS['__wp_deactivation_hooks'][plugin_basename($file)] = $callback;
 }
 
 function register_rest_route(string $namespace, string $route, array $args): void {
@@ -1555,6 +1577,21 @@ run_test('plugin_registers_44_authenticated_routes', static function (): void {
     }
 });
 
+run_test('plugin_registers_deactivation_hook_and_action_links', static function () use ($plugin_src_dir): void {
+    $basename = plugin_basename($plugin_src_dir . '/azom-ops-bridge.php');
+    assert_same('azom-ops-bridge/azom-ops-bridge.php', $basename, 'plugin_basename format');
+    assert_same(
+        [Azom_Ops_Bridge_Ops::class, 'clear_maintenance_on_deactivation'],
+        $GLOBALS['__wp_deactivation_hooks'][$basename] ?? null,
+        'deactivation hook clears maintenance state'
+    );
+
+    $links = apply_filters('plugin_action_links_' . $basename, ['deactivate' => '<a href="#">Deactivate</a>']);
+    assert_true(is_array($links) && count($links) === 2, 'plugin_action_links prepends settings link');
+    assert_contains('tools.php?page=azom-ops-bridge', (string) $links[0], 'action link points to tools.php');
+    assert_contains('Inställningar & Status', (string) $links[0], 'action link label');
+});
+
 run_test('auth_hmac_rfc3986_query_skew_replay_dual_secret_cidr_and_rate_limit', static function (): void {
     // Canonical query signing with nested path='inc/foo.php' (%2F) and excluded WP routing vars.
     $req = new WP_REST_Request('GET', '/azom-ops/v1/snapshot');
@@ -1676,7 +1713,14 @@ run_test('health_capabilities_etag_304_and_translations_404', static function ()
     assert_same(2, $hdata['schema_version'], 'schema_version 2');
     assert_same('2.0.0', $hdata['bridge_version'], 'bridge_version 2.0.0');
     assert_same(false, $hdata['vault_in_uploads'], 'vault outside uploads');
+    assert_true(array_key_exists('zip_archive_available', $hdata), 'zip_archive_available present');
+    assert_same(class_exists('ZipArchive'), $hdata['zip_archive_available'], 'zip_archive_available matches ZipArchive');
+    assert_same(rest_url('azom-ops/v1/'), $hdata['rest_url'], 'rest_url matches azom-ops/v1/');
     assert_true(in_array('async_jobs', $hdata['capabilities'], true), 'async_jobs capability');
+
+    $direct_health = Azom_Ops_Bridge_Health::build_health_payload();
+    assert_same(class_exists('ZipArchive'), $direct_health['zip_archive_available'], 'build_health_payload zip_archive_available');
+    assert_same(rest_url('azom-ops/v1/'), $direct_health['rest_url'], 'build_health_payload rest_url');
 
     $etag = $health_resp->get_headers()['ETag'] ?? '';
     assert_true($etag !== '', 'ETag header set');
@@ -1805,6 +1849,40 @@ run_test('ops_maintenance_blocks_woo_cache_flush_canary_and_options', static fun
     ]));
     assert_same(200, $opts_ok->get_status(), 'options apply 200');
     assert_same('Updated Azom Shop', get_option('blogname'), 'blogname updated');
+});
+
+run_test('ops_clear_maintenance_on_deactivation_preserves_core_maintenance', static function (): void {
+    $until = time() + 300;
+    update_option('azom_ops_maintenance_until', $until);
+    update_option('azom_ops_apply_lock', 'chg-lock-deact');
+    set_transient('azom_ops_apply_lock', 'chg-lock-deact', 60);
+    $GLOBALS['__wp_site_transients']['azom_ops_apply_lock'] = 'chg-lock-deact';
+    $ts = time() + 120;
+    wp_schedule_single_event($ts, 'azom_ops_run_job', ['job-deact-1']);
+    wp_schedule_single_event($ts, 'other_unrelated_cron_hook', []);
+
+    $core_maint_file = ABSPATH . '.maintenance';
+    $core_maint_body = "<?php\n\$upgrading = " . time() . ";\n";
+    file_put_contents($core_maint_file, $core_maint_body);
+
+    try {
+        Azom_Ops_Bridge_Ops::clear_maintenance_on_deactivation();
+
+        assert_same(null, get_option('azom_ops_maintenance_until', null), 'maintenance option deleted');
+        assert_same(null, get_option('azom_ops_apply_lock', null), 'apply_lock option deleted');
+        assert_same(false, get_transient('azom_ops_apply_lock'), 'apply_lock transient deleted');
+        assert_same(false, get_site_transient('azom_ops_apply_lock'), 'apply_lock site transient deleted');
+
+        foreach ($GLOBALS['__wp_cron'] as $hooks) {
+            assert_true(!isset($hooks['azom_ops_run_job']), 'azom_ops_run_job unscheduled');
+        }
+        assert_true(isset($GLOBALS['__wp_cron'][$ts]['other_unrelated_cron_hook']), 'unrelated cron preserved');
+        assert_true(is_file($core_maint_file), 'core .maintenance file preserved');
+        assert_same($core_maint_body, file_get_contents($core_maint_file), 'core .maintenance content preserved');
+    } finally {
+        @unlink($core_maint_file);
+        wp_clear_scheduled_hook('other_unrelated_cron_hook');
+    }
 });
 
 // ---------------------------------------------------------------------------

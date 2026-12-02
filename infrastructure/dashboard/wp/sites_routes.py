@@ -7,6 +7,7 @@ from flask import Flask, Response, g, redirect, render_template, request, url_fo
 from auth import _auth_required
 from support import _dashboard_context, _flash, _flash_q
 
+from .changes_routes import bridge_package_info
 from .common import can_drill, can_run, file_admin, is_denied, redirect_site, wp_service
 from .review_routes import site_review_plans
 
@@ -21,7 +22,12 @@ def register_sites_routes(app: Flask) -> None:
         sites = (result.data or {}).get("sites") or []
         return render_template(
             "wp_sites.html",
-            **_dashboard_context(sites=sites, error=None if result.ok else result.message),
+            **_dashboard_context(
+                sites=sites,
+                bridge_pkg=bridge_package_info(),
+                can_admin=file_admin() and bool(g.actor.get("is_oscar")),
+                error=None if result.ok else result.message,
+            ),
         )
 
     @app.route("/wp/<site_id>")

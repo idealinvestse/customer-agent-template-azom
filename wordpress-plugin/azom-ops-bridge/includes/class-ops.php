@@ -570,6 +570,25 @@ final class Azom_Ops_Bridge_Ops {
         ], 200);
     }
 
+    public static function clear_maintenance_on_deactivation(): void {
+        if (function_exists('delete_option')) {
+            delete_option(self::MAINTENANCE_OPTION);
+            delete_option('azom_ops_apply_lock');
+        }
+        if (function_exists('delete_transient')) {
+            delete_transient('azom_ops_apply_lock');
+        }
+        if (function_exists('delete_site_transient')) {
+            delete_site_transient('azom_ops_apply_lock');
+        }
+        if (function_exists('wp_unschedule_hook')) {
+            wp_unschedule_hook('azom_ops_run_job');
+        } elseif (function_exists('wp_clear_scheduled_hook')) {
+            wp_clear_scheduled_hook('azom_ops_run_job');
+        }
+        // Intentionally leave ABSPATH . '.maintenance' untouched; WordPress core manages that file.
+    }
+
     public static function handle_canary_probe(WP_REST_Request $request): WP_REST_Response {
         $payload = $request->get_json_params();
         if (!is_array($payload)) {

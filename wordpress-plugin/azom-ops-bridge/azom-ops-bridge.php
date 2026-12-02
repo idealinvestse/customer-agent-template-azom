@@ -31,6 +31,15 @@ require_once AZOM_OPS_BRIDGE_DIR . 'includes/class-diagnostics.php';
 require_once AZOM_OPS_BRIDGE_DIR . 'includes/class-jobs.php';
 
 register_activation_hook(__FILE__, [Azom_Ops_Bridge_Auth::class, 'install_table']);
+register_deactivation_hook(__FILE__, [Azom_Ops_Bridge_Ops::class, 'clear_maintenance_on_deactivation']);
+
+add_filter('plugin_action_links_' . plugin_basename(__FILE__), static function ($links): array {
+    $links = is_array($links) ? $links : [];
+    $url = function_exists('admin_url') ? admin_url('tools.php?page=azom-ops-bridge') : 'tools.php?page=azom-ops-bridge';
+    $settings_link = '<a href="' . esc_url($url) . '">' . esc_html__('Inställningar & Status', 'azom-ops-bridge') . '</a>';
+    array_unshift($links, $settings_link);
+    return $links;
+});
 
 add_action('before_woocommerce_init', static function (): void {
     if (class_exists(\Automattic\WooCommerce\Utilities\FeaturesUtil::class)) {
@@ -382,38 +391,78 @@ add_action('admin_menu', static function (): void {
             if (!current_user_can('manage_options')) {
                 wp_die(esc_html__('Access denied.', 'azom-ops-bridge'));
             }
+            $health = Azom_Ops_Bridge_Health::build_health_payload();
+            $rest_health_url = function_exists('rest_url') ? (string) rest_url('azom-ops/v1/health') : '';
             $secret_ok = Azom_Ops_Bridge_Auth::is_secret_configured();
             $prev_ok = Azom_Ops_Bridge_Auth::is_previous_secret_configured();
-            $ips = defined('AZOM_BRIDGE_ALLOWED_IPS') ? (string) AZOM_BRIDGE_ALLOWED_IPS : '';
-            $schema_version = Azom_Ops_Bridge_Health::SCHEMA_VERSION;
+            $ips = defined('AZOM_BRIDGE_ALLOWED_IPS') ? trim((string) AZOM_BRIDGE_ALLOWED_IPS) : '';
+            $schema_version = (int) ($health['schema_version'] ?? Azom_Ops_Bridge_Health::SCHEMA_VERSION);
+            $wp_ver = (string) ($health['wordpress_version'] ?? '');
+            $php_ver = (string) ($health['php_version'] ?? PHP_VERSION);
+            $woo_ver = (string) ($health['woocommerce_version'] ?? '');
+            $hpos_enabled = !empty($health['hpos_enabled']);
+            $zip_ok = !empty($health['zip_archive_available']);
+            $opcache_ok = !empty($health['opcache_enabled']);
+            $opcache_restricted = !empty($health['opcache_restricted']);
             $vault_in_uploads = Azom_Ops_Bridge_Snapshots::is_vault_in_uploads();
             $snapshot_dir = Azom_Ops_Bridge_Snapshots::snapshot_dir();
+            $vault_writable = $snapshot_dir !== '' && is_dir($snapshot_dir) && is_writable($snapshot_dir);
             $audit_rows = Azom_Ops_Bridge_Auth::get_audit_log(20);
 
             echo '<div class="wrap"><h1>Azom Ops Bridge (' . esc_html(AZOM_OPS_BRIDGE_VERSION) . ')</h1>';
-            echo '<p><strong>Schema Version:</strong> ' . esc_html((string) $schema_version) . '</p>';
-            echo '<p><strong>HMAC Secret (<code>AZOM_BRIDGE_SECRET</code>):</strong> ' . ($secret_ok ? 'Configured (&gt;=32 chars)' : 'MISSING or too short (fail-closed)') . '</p>';
-            echo '<p><strong>Key Rotation (<code>AZOM_BRIDGE_SECRET_PREVIOUS</code>):</strong> ' . ($prev_ok ? 'Active (dual-secret rotation enabled)' : 'Inactive (single primary secret)') . '</p>';
-            echo '<p><strong>IP Allowlist:</strong> ' . ($ips !== '' ? esc_html($ips) : 'Not set (HMAC + DB nonce + IP rate limit)') . '</p>';
-            echo '<p><strong>Vault Storage:</strong> <code>' . esc_html($snapshot_dir) . '</code> — ';
-            if ($vault_in_uploads) {
-                echo '<span style="color:#b32d2e;font-weight:bold;">WARNING: vault_in_uploads=true (wp-content was not writable; ensure Nginx/Apache blocks direct access to uploads/azom-ops-snapshots)</span>';
+            echo '<p>Fail-closed HMAC-SHA256 authenticated control plane for WordPress &amp; WooCommerce operations.</p>';
+
+            echo '<h2>Status &amp; Readiness</h2>';
+            echo '<table class="widefat striped" style="max-width:960px;"><tbody>';
+            echo '<tr><th scope="row" style="width:260px;">Bridge Version / Schema</th><td><code>' . esc_html(AZOM_OPS_BRIDGE_VERSION) . '</code> &middot; <code>schema_version=' . esc_html((string) $schema_version) . '</code></td></tr>';
+            echo '<tr><th scope="row">REST Health URL</th><td>' . ($rest_health_url !== '' ? '<code>' . esc_html($rest_health_url) . '</code>' : '<em>Unavailable</em>') . '</td></tr>';
+            echo '<tr><th scope="row">WordPress / PHP</th><td>WP <code>' . esc_html($wp_ver !== '' ? $wp_ver : 'unknown') . '</code> &middot; PHP <code>' . esc_html($php_ver) . '</code></td></tr>';
+            echo '<tr><th scope="row">WooCommerce / HPOS</th><td>';
+            if ($woo_ver !== '') {
+                echo 'WooCommerce <code>' . esc_html($woo_ver) . '</code> &middot; HPOS: <strong>' . ($hpos_enabled ? 'Enabled' : 'Legacy CPT') . '</strong>';
             } else {
-                echo 'Isolated outside <code>uploads/</code> (OK)';
+                echo 'WooCommerce not active';
             }
-            echo '</p>';
+            echo '</td></tr>';
+            echo '<tr><th scope="row">ZipArchive / OPcache</th><td>ZipArchive: <strong>' . ($zip_ok ? 'Available' : 'Missing') . '</strong> &middot; OPcache: <strong>';
+            if ($opcache_restricted) {
+                echo 'Restricted (opcache.restrict_api)';
+            } else {
+                echo $opcache_ok ? 'Enabled' : 'Disabled';
+            }
+            echo '</strong></td></tr>';
+            echo '<tr><th scope="row">HMAC Secret (<code>AZOM_BRIDGE_SECRET</code>)</th><td>' . ($secret_ok ? '<span style="color:#007017;font-weight:600;">Configured (&gt;=32 chars)</span>' : '<span style="color:#b32d2e;font-weight:600;">MISSING or too short (fail-closed)</span>') . '</td></tr>';
+            echo '<tr><th scope="row">Key Rotation (<code>AZOM_BRIDGE_SECRET_PREVIOUS</code>)</th><td>' . ($prev_ok ? 'Active (dual-secret rotation enabled)' : 'Inactive (single primary secret)') . '</td></tr>';
+            echo '<tr><th scope="row">IP Allowlist (<code>AZOM_BRIDGE_ALLOWED_IPS</code>)</th><td>' . ($ips !== '' ? '<code>' . esc_html($ips) . '</code>' : 'Not set (HMAC + DB nonce + IP rate limit)') . '</td></tr>';
+            echo '<tr><th scope="row">Vault Storage</th><td>';
+            if ($snapshot_dir !== '') {
+                echo '<code>' . esc_html($snapshot_dir) . '</code> &mdash; ';
+                echo $vault_writable ? '<strong>Writable</strong>' : '<span style="color:#b32d2e;font-weight:600;">Not writable</span>';
+                echo ' &middot; ';
+                if ($vault_in_uploads) {
+                    echo '<span style="color:#b32d2e;font-weight:600;">WARNING: vault_in_uploads=true (wp-content was not writable; ensure Nginx/Apache blocks direct access to uploads/azom-ops-snapshots)</span>';
+                } else {
+                    echo 'Isolated outside <code>uploads/</code> (OK)';
+                }
+            } else {
+                echo '<span style="color:#b32d2e;font-weight:600;">Unavailable (vault directory could not be initialized)</span>';
+            }
+            echo '</td></tr>';
+            echo '</tbody></table>';
 
             echo '<h2>wp-config.php configuration</h2>';
-            echo '<pre>define(\'AZOM_BRIDGE_SECRET\', \'&lt;64-char-random-hex&gt;\');' . "\n";
-            echo '// Optional during zero-downtime key rotation:' . "\n";
-            echo '// define(\'AZOM_BRIDGE_SECRET_PREVIOUS\', \'&lt;previous-64-char-random-hex&gt;\');' . "\n";
-            echo 'define(\'AZOM_BRIDGE_ALLOWED_IPS\', \'&lt;azom-agent-ipv4&gt;/32\');</pre>';
+            echo '<p>Place these constants above <code>/* That\'s all, stop editing! */</code> in <code>wp-config.php</code> (secret values are never echoed here):</p>';
+            $snippet = "define('AZOM_BRIDGE_SECRET', '<64-char-random-hex>');\n"
+                . "// Optional during zero-downtime key rotation:\n"
+                . "// define('AZOM_BRIDGE_SECRET_PREVIOUS', '<previous-64-char-random-hex>');\n"
+                . "define('AZOM_BRIDGE_ALLOWED_IPS', '<azom-agent-ipv4>/32');";
+            echo '<pre style="max-width:960px;background:#f6f7f7;border:1px solid #dcdcde;padding:12px;overflow:auto;user-select:all;">' . esc_html($snippet) . '</pre>';
 
             echo '<h2>Recent Bridge Audit Log (Scrubbed)</h2>';
             if (empty($audit_rows)) {
                 echo '<p>No audit events recorded yet.</p>';
             } else {
-                echo '<table class="widefat striped"><thead><tr>';
+                echo '<table class="widefat striped" style="max-width:960px;"><thead><tr>';
                 echo '<th>Time (UTC)</th><th>Method</th><th>Route</th><th>Status</th><th>Key Slot</th><th>Change ID</th>';
                 echo '</tr></thead><tbody>';
                 foreach ($audit_rows as $row) {

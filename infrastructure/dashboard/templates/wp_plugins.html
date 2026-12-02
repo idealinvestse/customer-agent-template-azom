@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% import "_ui.html" as ui %}
+{% from "_icons.html" import icon %}
 {% block title %}Plugins &amp; MU-plugins – {{ site.display_name if site else 'Webbplats' }} – Azom{% endblock %}
 {% block page_subtitle %}Plugin-livscykel, Auto-uppdatering, MU-plugins &amp; Nödåterställning{% endblock %}
 {% block content %}
@@ -16,7 +17,13 @@
     site.display_name ~ " · " ~ site.environment ~ " · " ~ active_count ~ " aktiva plugins · " ~ pending_count ~ " väntande uppdateringar · " ~ (mu_plugins | length) ~ " MU-plugins",
     badge_text="Mock-läge" if posture.mock_mode else "Live-läge",
     badge_tone="warn" if posture.mock_mode else "info"
-  ) %}{% endcall %}
+  ) %}
+    {% if can_admin %}
+    <a class="az-btn-secondary az-btn-sm" href="{{ url_for('wp_bridge_download_zip', site_id=site.id) }}">
+      {{ icon('download', 'xs') }}<span>Ladda ner azom-ops-bridge.zip</span>
+    </a>
+    {% endif %}
+  {% endcall %}
 
   <nav aria-label="Webbplatsflikar" class="flex flex-wrap gap-2 border-b border-ink-700/80 pb-3">
     <a class="az-btn-secondary az-btn-sm" href="{{ url_for('wp_site_detail', site_id=site.id) }}">Översikt</a>
@@ -32,8 +39,15 @@
   {% endif %}
 
   {% if bridge_version_drift %}
-  <div data-bridge-version-drift="true">
+  <div class="space-y-2" data-bridge-version-drift="true">
     {{ ui.flash_banner('warn', 'azom-ops-bridge på webbplatsen (' ~ bridge_version ~ ') är äldre än förväntad paketversion (' ~ expected_bridge_version ~ '). Uppdatera pluginet via Ändringar & Återställning.', dismissible=False) }}
+    {% if can_admin %}
+    <div class="flex flex-wrap items-center gap-2">
+      <a class="az-btn-primary az-btn-sm" href="{{ url_for('wp_bridge_download_zip', site_id=site.id) }}">
+        {{ icon('download', 'xs') }}<span>Ladda ner azom-ops-bridge.zip</span>
+      </a>
+    </div>
+    {% endif %}
   </div>
   {% endif %}
 

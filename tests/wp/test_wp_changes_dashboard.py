@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
+import json
 import re
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -409,4 +413,116 @@ def test_changes_batch_id_filter_batch_rollback_and_plugins_funnel_canary_displa
     assert "/shop/" in p_html
     assert "/cart/" in p_html
     assert "/checkout/" in p_html
+
+
+def test_global_bridge_zip_download_package_info_ux_surfaces_and_zip_archive_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _setup_app(tmp_path, monkeypatch)
+    jonatan = dashboard_auth_headers(client, "jonatan")
+    oscar = dashboard_auth_headers(client, "oscar")
+
+    # 1. Global GET /wp/bridge/download-zip: Jonatan 403, Oscar 200 with exact headers + valid ZIP
+    assert client.get("/wp/bridge/download-zip", headers=jonatan).status_code == 403
+    assert client.get("/wp/bridge/download-zip?versioned=1", headers=jonatan).status_code == 403
+
+    dl = client.get("/wp/bridge/download-zip", headers=oscar)
+    assert dl.status_code == 200
+    assert dl.mimetype == "application/zip"
+    assert dl.headers.get("Content-Disposition") == 'attachment; filename="azom-ops-bridge.zip"'
+    assert dl.headers.get("Content-Length") == str(len(dl.data))
+    assert dl.headers.get("Cache-Control") == "no-store"
+    assert dl.headers.get("X-Content-Type-Options") == "nosniff"
+    assert dl.headers.get("X-Azom-Bridge-Version") == "2.0.0"
+    expected_sha = hashlib.sha256(dl.data).hexdigest()
+    assert dl.headers.get("X-Azom-Bridge-SHA256") == expected_sha
+    assert dl.headers.get("ETag") == f'"{expected_sha}"'
+    with zipfile.ZipFile(io.BytesIO(dl.data), "r") as zf:
+        assert zf.testzip() is None
+        assert "azom-ops-bridge/azom-ops-bridge.php" in zf.namelist()
+
+    dl_ver = client.get("/wp/bridge/download-zip?versioned=1", headers=oscar)
+    assert dl_ver.status_code == 200
+    assert (
+        dl_ver.headers.get("Content-Disposition")
+        == 'attachment; filename="azom-ops-bridge-2.0.0.zip"'
+    )
+    assert dl_ver.data == dl.data
+
+    # 2. GET /wp/bridge/package-info: Jonatan + Oscar 200 JSON, zero secrets, Cache-Control: no-store
+    for role_headers in (jonatan, oscar):
+        pkg_resp = client.get("/wp/bridge/package-info", headers=role_headers)
+        assert pkg_resp.status_code == 200
+        assert pkg_resp.headers.get("Cache-Control") == "no-store"
+        pkg = pkg_resp.get_json()
+        assert pkg is not None
+        assert pkg["ok"] is True
+        assert pkg["available"] is True
+        assert pkg["version"] == "2.0.0"
+        assert pkg["schema_version"] == 2
+        assert pkg["filename"] == "azom-ops-bridge.zip"
+        assert pkg["versioned_filename"] == "azom-ops-bridge-2.0.0.zip"
+        assert pkg["bytes"] == len(dl.data)
+        assert pkg["size_kb"] > 0
+        assert pkg["sha256"] == expected_sha
+        assert len(pkg["manifest_sha256"]) == 64
+        assert pkg["php_files"] == 11
+        assert pkg["file_count"] >= 13
+        assert pkg["requires_wp"] == "6.4"
+        assert pkg["requires_php"] == "8.1"
+        raw_text = pkg_resp.get_data(as_text=True).lower()
+        assert "mock-staging-secret" not in raw_text
+        assert "test-dashboard-secret" not in raw_text
+
+    # 3. Download card, install guide, and Oscar-only download links across WP surfaces
+    wp_o = client.get("/wp", headers=oscar).get_data(as_text=True)
+    wp_j = client.get("/wp", headers=jonatan).get_data(as_text=True)
+    assert 'data-bridge-download-card="true"' in wp_o
+    assert 'data-bridge-install-guide="true"' in wp_o
+    assert 'href="/wp/bridge/download-zip"' in wp_o
+    assert 'href="/wp/bridge/download-zip?versioned=1"' in wp_o
+    assert "Ladda ner azom-ops-bridge.zip" in wp_o
+    assert 'data-bridge-download-card="true"' in wp_j
+    assert 'data-bridge-install-guide="true"' in wp_j
+    assert "/wp/bridge/download-zip" not in wp_j
+    assert "Ladda ner azom-ops-bridge.zip" not in wp_j
+
+    for path in (
+        "/wp/mock-staging",
+        "/wp/mock-staging/plugins",
+        "/wp/mock-staging/changes",
+    ):
+        html_o = client.get(path, headers=oscar).get_data(as_text=True)
+        html_j = client.get(path, headers=jonatan).get_data(as_text=True)
+        assert 'href="/wp/mock-staging/bridge/download-zip"' in html_o
+        assert "Ladda ner azom-ops-bridge.zip" in html_o
+        assert "/bridge/download-zip" not in html_j
+        assert "Ladda ner azom-ops-bridge.zip" not in html_j
+        assert 'data-zip-archive-missing="true"' not in html_o
+
+    changes_o = client.get("/wp/mock-staging/changes", headers=oscar).get_data(as_text=True)
+    assert 'data-bridge-install-guide="true"' in changes_o
+    assert 'href="/wp/mock-staging/bridge/download-zip?versioned=1"' in changes_o
+
+    # 4. zip_archive_available=False warning badge on /wp/<site_id> and /wp/<site_id>/changes
+    (tmp_path / "wp_bridge_health.json").write_text(
+        json.dumps(
+            {
+                "mock-staging": {
+                    "mock_mode": True,
+                    "checked_at": "2026-12-02T00:00:00+00:00",
+                    "health": {
+                        "bridge_version": "2.0.0",
+                        "schema_version": 2,
+                        "zip_archive_available": False,
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    site_warn = client.get("/wp/mock-staging", headers=oscar).get_data(as_text=True)
+    changes_warn = client.get("/wp/mock-staging/changes", headers=oscar).get_data(as_text=True)
+    assert 'data-zip-archive-missing="true"' in site_warn
+    assert 'data-zip-archive-missing="true"' in changes_warn
 

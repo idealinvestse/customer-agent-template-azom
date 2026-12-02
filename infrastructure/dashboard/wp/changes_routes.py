@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import re
@@ -29,10 +30,56 @@ from .common import (
 BATCH_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 _SEMVER_PREFIX_RE = re.compile(r"^\s*v?(\d+(?:\.\d+)*)")
+_REQUIRES_WP_RE = re.compile(r"^\s*\*\s*Requires at least:\s*([^\s]+)", re.MULTILINE)
+_REQUIRES_PHP_RE = re.compile(r"^\s*\*\s*Requires PHP:\s*([^\s]+)", re.MULTILINE)
+_BRIDGE_PKG_CACHE: dict[str, Any] = {"sig": None, "info": None}
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[3]
 
 
 def _repo_bin_dir() -> Path:
-    return Path(__file__).resolve().parents[3] / "bin"
+    return _repo_root() / "bin"
+
+
+def _bridge_plugin_dir() -> Path:
+    return _repo_root() / "wordpress-plugin" / "azom-ops-bridge"
+
+
+def _read_plugin_headers() -> tuple[str, str]:
+    main_php = _bridge_plugin_dir() / "azom-ops-bridge.php"
+    if not main_php.is_file():
+        return "6.4", "8.1"
+    try:
+        text = main_php.read_text(encoding="utf-8")
+    except Exception:
+        return "6.4", "8.1"
+    wp_m = _REQUIRES_WP_RE.search(text)
+    php_m = _REQUIRES_PHP_RE.search(text)
+    return (
+        wp_m.group(1).strip() if wp_m else "6.4",
+        php_m.group(1).strip() if php_m else "8.1",
+    )
+
+
+def _bridge_source_mtime_sig() -> tuple[tuple[str, int, int], ...] | None:
+    builder_path = _repo_bin_dir() / "build-wp-bridge-plugin.py"
+    plugin_dir = _bridge_plugin_dir()
+    if not builder_path.is_file() or not plugin_dir.is_dir():
+        return None
+    entries: list[tuple[str, int, int]] = []
+    try:
+        st = builder_path.stat()
+        entries.append(("bin/build-wp-bridge-plugin.py", st.st_mtime_ns, st.st_size))
+        for path in sorted(plugin_dir.rglob("*")):
+            if not path.is_file() or "__pycache__" in path.parts or path.name.startswith("."):
+                continue
+            pst = path.stat()
+            entries.append((path.relative_to(plugin_dir).as_posix(), pst.st_mtime_ns, pst.st_size))
+    except OSError:
+        return None
+    return tuple(entries)
 
 
 def _load_bridge_builder() -> Any | None:
@@ -47,6 +94,122 @@ def _load_bridge_builder() -> Any | None:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+_DEFAULT_LOAD_BRIDGE_BUILDER = _load_bridge_builder
+
+
+def bridge_package_info() -> dict[str, Any]:
+    """Return metadata for the packaged ``azom-ops-bridge`` plugin ZIP (cached by source mtime)."""
+    fallback_ver = expected_bridge_version()
+    req_wp, req_php = _read_plugin_headers()
+    use_cache = _load_bridge_builder is _DEFAULT_LOAD_BRIDGE_BUILDER
+    sig = _bridge_source_mtime_sig() if use_cache else None
+    if use_cache and sig is not None and _BRIDGE_PKG_CACHE.get("sig") == sig:
+        cached = _BRIDGE_PKG_CACHE.get("info")
+        if isinstance(cached, dict):
+            return dict(cached)
+
+    unavailable = {
+        "available": False,
+        "version": fallback_ver,
+        "schema_version": 2,
+        "filename": "azom-ops-bridge.zip",
+        "versioned_filename": f"azom-ops-bridge-{fallback_ver}.zip",
+        "bytes": 0,
+        "size_kb": 0.0,
+        "sha256": "",
+        "manifest_sha256": "",
+        "php_files": 0,
+        "file_count": 0,
+        "requires_wp": req_wp,
+        "requires_php": req_php,
+    }
+    mod = _load_bridge_builder()
+    if mod is None:
+        return unavailable
+
+    raw_bytes: bytes | None = None
+    report: dict[str, Any] | None = None
+    try:
+        pkg_meta_fn = getattr(mod, "package_metadata", None)
+        if callable(pkg_meta_fn):
+            candidate = pkg_meta_fn()
+            if isinstance(candidate, dict):
+                report = dict(candidate)
+        if report is None:
+            raw_bytes, built = mod.build_plugin_zip_bytes()
+            report = dict(built) if isinstance(built, dict) else {}
+    except Exception:
+        return unavailable
+
+    ver = str(report.get("version") or fallback_ver).strip() or fallback_ver
+    safe_ver = re.sub(r"[^A-Za-z0-9._-]", "", ver) or "2.0.0"
+    num_bytes = int(report.get("bytes") or (len(raw_bytes) if raw_bytes is not None else 0))
+    size_kb = (
+        float(report["size_kb"])
+        if report.get("size_kb") is not None
+        else round(num_bytes / 1024, 1)
+    )
+    files_list = report.get("files") if isinstance(report.get("files"), list) else []
+    file_count = (
+        int(report["file_count"])
+        if report.get("file_count") is not None
+        else len(files_list)
+    )
+    sha256 = str(report.get("sha256") or "")
+    if not sha256 and raw_bytes is not None:
+        sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    available = bool(report.get("available", report.get("ok", num_bytes > 0)))
+    info = {
+        "available": available,
+        "version": safe_ver,
+        "schema_version": int(report.get("schema_version") or 2),
+        "filename": str(report.get("filename") or "azom-ops-bridge.zip"),
+        "versioned_filename": str(
+            report.get("versioned_filename") or f"azom-ops-bridge-{safe_ver}.zip"
+        ),
+        "bytes": num_bytes,
+        "size_kb": size_kb,
+        "sha256": sha256,
+        "manifest_sha256": str(report.get("manifest_sha256") or ""),
+        "php_files": int(report.get("php_files") or 0),
+        "file_count": file_count,
+        "requires_wp": str(report.get("requires_wp") or req_wp),
+        "requires_php": str(report.get("requires_php") or req_php),
+    }
+    if use_cache and sig is not None:
+        _BRIDGE_PKG_CACHE["sig"] = sig
+        _BRIDGE_PKG_CACHE["info"] = info
+    return dict(info)
+
+
+def _build_zip_download_response(versioned: bool = False) -> Response:
+    mod = _load_bridge_builder()
+    if mod is None:
+        return Response("Pluginpaket saknas i denna installation.", 503)
+    try:
+        raw, meta = mod.build_plugin_zip_bytes()
+    except Exception:
+        return Response("Kunde inte bygga pluginpaket.", 503)
+    meta_dict = meta if isinstance(meta, dict) else {}
+    raw_ver = str(meta_dict.get("version") or expected_bridge_version()).strip()
+    safe_ver = re.sub(r"[^A-Za-z0-9._-]", "", raw_ver) or "2.0.0"
+    sha256 = str(meta_dict.get("sha256") or "") or hashlib.sha256(raw).hexdigest()
+    filename = f"azom-ops-bridge-{safe_ver}.zip" if versioned else "azom-ops-bridge.zip"
+    return Response(
+        raw,
+        mimetype="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Content-Length": str(len(raw)),
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "X-Azom-Bridge-Version": safe_ver,
+            "X-Azom-Bridge-SHA256": sha256,
+            "ETag": f'"{sha256}"',
+        },
+    )
 
 
 def expected_bridge_version() -> str:
@@ -502,6 +665,7 @@ def _render_wp_changes_page(
             bridge_health=bridge_health,
             bridge_diagnostics=diagnostics,
             bridge_canary=bridge_canary,
+            bridge_pkg=bridge_package_info(),
             **version_ctx,
             can_read=can_read_wp(),
             can_restore=is_oscar_admin,
@@ -526,6 +690,7 @@ def register_changes_routes(app: Flask) -> None:
             return {
                 "bridge_health": bridge_health,
                 "bridge_canary": bridge_canary,
+                "bridge_pkg": bridge_package_info(),
                 **_bridge_version_context(bridge_health),
                 "can_read_wp": can_read_wp(),
                 "can_admin": file_admin() and bool(g.actor.get("is_oscar")),
@@ -860,6 +1025,29 @@ def register_changes_routes(app: Flask) -> None:
             return Response("Saknar behörighet", 403)
         return _redirect_changes(site_id, ok=res.ok, message=res.message)
 
+    @app.route("/wp/bridge/download-zip")
+    @_auth_required
+    def wp_bridge_download_zip_global():
+        if not (file_admin() and g.actor.get("is_oscar")):
+            return Response("Saknar behörighet", 403)
+        versioned = (request.args.get("versioned") or "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+        return _build_zip_download_response(versioned=versioned)
+
+    @app.route("/wp/bridge/package-info")
+    @_auth_required
+    def wp_bridge_package_info():
+        if not can_read_wp():
+            return Response("Saknar behörighet", 403)
+        info = bridge_package_info()
+        resp = jsonify({"ok": bool(info.get("available")), **info})
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
+
     @app.route("/wp/<site_id>/bridge/download-zip")
     @_auth_required
     def wp_bridge_download_zip(site_id: str):
@@ -867,25 +1055,17 @@ def register_changes_routes(app: Flask) -> None:
             return Response("Okänd webbplats", 404)
         if not (file_admin() and g.actor.get("is_oscar")):
             return Response("Saknar behörighet", 403)
-        mod = _load_bridge_builder()
-        if mod is None:
-            return Response("Pluginpaket saknas i denna installation.", 503)
-        try:
-            raw, _meta = mod.build_plugin_zip_bytes()
-        except Exception:
-            return Response("Kunde inte bygga pluginpaket.", 503)
-        return Response(
-            raw,
-            mimetype="application/zip",
-            headers={
-                "Content-Disposition": 'attachment; filename="azom-ops-bridge.zip"',
-                "Cache-Control": "no-store",
-                "X-Content-Type-Options": "nosniff",
-            },
-        )
+        versioned = (request.args.get("versioned") or "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+        return _build_zip_download_response(versioned=versioned)
 
 
 __all__ = [
+    "bridge_package_info",
     "bridge_version_drifted",
     "expected_bridge_version",
     "register_changes_routes",

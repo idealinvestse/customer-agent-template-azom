@@ -39,8 +39,27 @@ _ABSPATH_RE = re.compile(r"defined\s*\(\s*['\"](?:ABSPATH|WP_UNINSTALL_PLUGIN)['
 _DEFINE_VERSION_RE = re.compile(
     r"define\s*\(\s*['\"]AZOM_OPS_BRIDGE_VERSION['\"]\s*,\s*['\"]([^'\"]+)['\"]\s*\)"
 )
+_HEADER_PLUGIN_NAME_RE = re.compile(r"^\s*\*\s*Plugin Name:\s*(.+?)\s*$", re.MULTILINE)
 _HEADER_VERSION_RE = re.compile(r"^\s*\*\s*Version:\s*([^\s]+)", re.MULTILINE)
+_HEADER_REQUIRES_WP_RE = re.compile(r"^\s*\*\s*Requires at least:\s*([^\s]+)", re.MULTILINE)
+_HEADER_REQUIRES_PHP_RE = re.compile(r"^\s*\*\s*Requires PHP:\s*([^\s]+)", re.MULTILINE)
 _FIXED_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
+
+
+def _parse_plugin_headers(main_php_text: str) -> dict[str, str]:
+    """Extract standard WordPress plugin header fields and constant version."""
+    plugin_name_m = _HEADER_PLUGIN_NAME_RE.search(main_php_text)
+    header_ver_m = _HEADER_VERSION_RE.search(main_php_text)
+    define_ver_m = _DEFINE_VERSION_RE.search(main_php_text)
+    req_wp_m = _HEADER_REQUIRES_WP_RE.search(main_php_text)
+    req_php_m = _HEADER_REQUIRES_PHP_RE.search(main_php_text)
+    return {
+        "plugin_name": plugin_name_m.group(1).strip() if plugin_name_m else "",
+        "header_version": header_ver_m.group(1).strip() if header_ver_m else "",
+        "define_version": define_ver_m.group(1).strip() if define_ver_m else "",
+        "requires_wp": req_wp_m.group(1).strip() if req_wp_m else "",
+        "requires_php": req_php_m.group(1).strip() if req_php_m else "",
+    }
 
 
 def expected_bridge_version(plugin_dir: Path = _PLUGIN_DIR) -> str:
@@ -48,14 +67,8 @@ def expected_bridge_version(plugin_dir: Path = _PLUGIN_DIR) -> str:
     main_file = plugin_dir / "azom-ops-bridge.php"
     if not main_file.is_file():
         return "0.0.0"
-    text = main_file.read_text(encoding="utf-8")
-    match = _DEFINE_VERSION_RE.search(text)
-    if match:
-        return match.group(1).strip()
-    header_match = _HEADER_VERSION_RE.search(text)
-    if header_match:
-        return header_match.group(1).strip()
-    return "0.0.0"
+    headers = _parse_plugin_headers(main_file.read_text(encoding="utf-8"))
+    return headers["define_version"] or headers["header_version"] or "0.0.0"
 
 
 def _strip_php_comments_and_strings(text: str) -> str:
@@ -75,17 +88,41 @@ def _strip_php_comments_and_strings(text: str) -> str:
 
 
 def validate_plugin_source(plugin_dir: Path = _PLUGIN_DIR) -> dict[str, Any]:
-    """Validate required files, ABSPATH guards, absence of banned PHP functions, and ``php -l`` when available."""
+    """Validate required files, plugin headers, ABSPATH guards, banned PHP calls, and ``php -l``."""
     if not plugin_dir.is_dir():
         return {"ok": False, "error": f"Plugin directory missing: {plugin_dir}"}
     missing = [rel for rel in _REQUIRED_FILES if not (plugin_dir / rel).is_file()]
     if missing:
         return {"ok": False, "error": f"Missing required files: {', '.join(missing)}"}
 
+    main_text = (plugin_dir / "azom-ops-bridge.php").read_text(encoding="utf-8")
+    headers = _parse_plugin_headers(main_text)
+
     php_bin = shutil.which("php")
     php_lint = "passed" if php_bin else "skipped_no_php"
     php_files = sorted(plugin_dir.rglob("*.php"))
     violations: list[str] = []
+
+    if not headers["plugin_name"]:
+        violations.append("azom-ops-bridge.php: missing Plugin Name header")
+    if not headers["header_version"]:
+        violations.append("azom-ops-bridge.php: missing Version header")
+    if not headers["define_version"]:
+        violations.append("azom-ops-bridge.php: missing AZOM_OPS_BRIDGE_VERSION constant")
+    if (
+        headers["header_version"]
+        and headers["define_version"]
+        and headers["header_version"] != headers["define_version"]
+    ):
+        violations.append(
+            "azom-ops-bridge.php: header Version "
+            f"({headers['header_version']}) does not match AZOM_OPS_BRIDGE_VERSION ({headers['define_version']})"
+        )
+    if not headers["requires_wp"]:
+        violations.append("azom-ops-bridge.php: missing Requires at least header")
+    if not headers["requires_php"]:
+        violations.append("azom-ops-bridge.php: missing Requires PHP header")
+
     for pf in php_files:
         rel = pf.relative_to(plugin_dir).as_posix()
         text = pf.read_text(encoding="utf-8")
@@ -112,9 +149,14 @@ def validate_plugin_source(plugin_dir: Path = _PLUGIN_DIR) -> dict[str, Any]:
             "error": "; ".join(violations),
             "php_files": len(php_files),
             "php_lint": php_lint,
+            "requires_wp": headers["requires_wp"],
+            "requires_php": headers["requires_php"],
         }
     return {
         "ok": True,
+        "version": headers["define_version"],
+        "requires_wp": headers["requires_wp"],
+        "requires_php": headers["requires_php"],
         "php_files": len(php_files),
         "php_lint": php_lint,
         "violations": [],
@@ -160,27 +202,72 @@ def build_plugin_zip_bytes(plugin_dir: Path = _PLUGIN_DIR) -> tuple[bytes, dict[
 
     zip_entries = sorted([*file_bytes_map, ("manifest.json", manifest_bytes)], key=lambda item: item[0])
 
+    dir_paths: set[str] = {"azom-ops-bridge/"}
+    for rel, _data in zip_entries:
+        for parent in Path(rel).parents:
+            parent_posix = parent.as_posix()
+            if parent_posix and parent_posix != ".":
+                dir_paths.add(f"azom-ops-bridge/{parent_posix}/")
+
     buf = io.BytesIO()
     included: list[str] = []
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        for dir_arcname in sorted(dir_paths):
+            dir_info = zipfile.ZipInfo(dir_arcname, date_time=_FIXED_ZIP_TIME)
+            dir_info.create_system = 3
+            dir_info.compress_type = zipfile.ZIP_STORED
+            dir_info.external_attr = (0o040755 << 16) | 0x10
+            zf.writestr(dir_info, b"")
+
         for rel, data in zip_entries:
             arcname = f"azom-ops-bridge/{rel}"
             info = zipfile.ZipInfo(arcname, date_time=_FIXED_ZIP_TIME)
+            info.create_system = 3
             info.compress_type = zipfile.ZIP_DEFLATED
-            info.external_attr = 0o644 << 16
+            info.external_attr = 0o100644 << 16
             zf.writestr(info, data)
             included.append(arcname)
+
     raw = buf.getvalue()
+    with zipfile.ZipFile(io.BytesIO(raw), "r") as verify_zf:
+        if verify_zf.testzip() is not None:
+            raise ValueError("Built plugin ZIP failed integrity verification")
+
     return raw, {
         "ok": True,
         "version": version,
         "schema_version": _SCHEMA_VERSION,
+        "requires_wp": check["requires_wp"],
+        "requires_php": check["requires_php"],
         "php_lint": check["php_lint"],
         "php_files": check["php_files"],
+        "file_count": len(included),
         "files": included,
         "bytes": len(raw),
         "sha256": hashlib.sha256(raw).hexdigest(),
         "manifest_sha256": manifest_sha256,
+    }
+
+
+def package_metadata(plugin_dir: Path = _PLUGIN_DIR) -> dict[str, Any]:
+    """Return deterministic packaging metadata and checksums for ``azom-ops-bridge.zip``."""
+    raw, report = build_plugin_zip_bytes(plugin_dir)
+    version = str(report["version"])
+    return {
+        "ok": True,
+        "version": version,
+        "schema_version": report["schema_version"],
+        "filename": "azom-ops-bridge.zip",
+        "versioned_filename": f"azom-ops-bridge-{version}.zip",
+        "bytes": len(raw),
+        "sha256": report["sha256"],
+        "manifest_sha256": report["manifest_sha256"],
+        "php_files": report["php_files"],
+        "file_count": report["file_count"],
+        "files": report["files"],
+        "php_lint": report["php_lint"],
+        "requires_wp": report["requires_wp"],
+        "requires_php": report["requires_php"],
     }
 
 

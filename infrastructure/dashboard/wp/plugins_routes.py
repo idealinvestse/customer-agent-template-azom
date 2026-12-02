@@ -22,6 +22,7 @@ from support import _dashboard_context, _flash, _fmt_dt
 
 from .changes_routes import (
     _load_cached_bridge_health,
+    bridge_package_info,
     bridge_version_drifted,
     expected_bridge_version,
 )
@@ -319,6 +320,7 @@ def register_plugins_routes(app: Flask) -> None:
                 expected_bridge_version=expected_ver,
                 bridge_version=live_bridge_version,
                 bridge_version_drift=version_drift,
+                bridge_pkg=bridge_package_info(),
                 vault_in_uploads=bool(cached_health.get("vault_in_uploads")),
                 pending_count=pending_count,
                 active_count=active_count,
