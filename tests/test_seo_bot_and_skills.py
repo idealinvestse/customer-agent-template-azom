@@ -34,6 +34,7 @@ from ecom_ops.bot.seo_handlers import EXPLICIT_ADS_RE, SEO_INTENT_RE, SEO_META_E
 from ecom_ops.bot.store import ConversationStore
 from ecom_ops.bot.wp_turn import append_wp_guidance_blocks, prepare_wp_turn
 from ecom_ops.prompts import _BUILTIN, _PROMPT_NAMES, get_prompt
+from ecom_ops.rbac import ROLE_PERMISSIONS, Permission, clear_rbac_cache
 from ecom_ops.research.clarifier import build_research_spec
 from ecom_ops.wp_ops.agent_tools import WP_TOOL_GUIDE, WpAgentTools
 from ecom_ops.wp_ops.playbooks import PLAYBOOK_TOPICS, select_playbooks
@@ -285,63 +286,58 @@ def test_wp_seo_agent_tools_rbac_and_preview_only(tmp_path: Path, monkeypatch: p
         assert str(res.data["audit_id"]).startswith("seoa-")
         assert res.data["dashboard_path"].startswith("/seo/audit/seoa-")
 
-    # 2. wp_seo_plan_meta RBAC: viewer denied; agent allowed staging, denied prod; oscar allowed both, NEVER executes
-    v_plan = tools.execute(
-        "wp_seo_plan_meta",
-        {
-            "site_id": "mock-staging",
-            "fix_type": "seo_meta",
-            "target_type": "product",
-            "target_id": 501,
-            "proposed": {"meta_title": "CarPlay Volvo | Azom"},
-        },
-        actor="jonatan",
-    )
-    assert v_plan.data["ok"] is False and v_plan.data["error_class"] == "AccessDenied"
+    # 2. wp_seo_plan_meta RBAC (unified require_seo_propose):
+    #    jonatan (MARKETING_SUGGEST), agent (WP_OPS_OPERATE), oscar (WP_OPS_ADMIN) can propose preview-only plans;
+    #    read-only viewer without MARKETING_SUGGEST/WP_OPS_OPERATE/WP_OPS_ADMIN is denied, NEVER executes
+    for actor, target_site in (
+        ("jonatan", "mock-staging"),
+        ("jonatan", "mock-shop"),
+        ("agent", "mock-staging"),
+        ("agent", "mock-shop"),
+        ("oscar", "mock-staging"),
+        ("oscar", "mock-shop"),
+    ):
+        plan_res = tools.execute(
+            "wp_seo_plan_meta",
+            {
+                "site_id": target_site,
+                "fix_type": "seo_meta" if target_site == "mock-shop" else "media_alt",
+                "target_type": "product" if target_site == "mock-shop" else "media",
+                "target_id": 501 if target_site == "mock-shop" else 101,
+                "proposed": (
+                    {"meta_title": "CarPlay Volvo | Azom"}
+                    if target_site == "mock-shop"
+                    else {"alt_text": "Azom CarPlay trådlös adapter för Volvo"}
+                ),
+                "summary": "Skriv beskrivande SEO-metadata",
+            },
+            actor=actor,
+        )
+        assert plan_res.data["ok"] is True, (actor, target_site, plan_res.data)
+        assert str(plan_res.data["plan_id"]).startswith("seom-")
+        assert plan_res.data["executed"] is False
+        assert plan_res.data["approval_required"] is True
 
-    op_staging = tools.execute(
-        "wp_seo_plan_meta",
-        {
-            "site_id": "mock-staging",
-            "fix_type": "media_alt",
-            "target_type": "media",
-            "target_id": 101,
-            "proposed": {"alt_text": "Azom CarPlay trådlös adapter för Volvo"},
-            "summary": "Skriv beskrivande alt-text",
-        },
-        actor="agent",
-    )
-    assert op_staging.data["ok"] is True, op_staging.data
-    assert str(op_staging.data["plan_id"]).startswith("seom-")
-    assert op_staging.data["executed"] is False
-    assert op_staging.data["approval_required"] is True
-
-    op_prod = tools.execute(
-        "wp_seo_plan_meta",
-        {
-            "site_id": "mock-shop",
-            "fix_type": "seo_meta",
-            "target_type": "product",
-            "target_id": 501,
-            "proposed": {"meta_title": "CarPlay Volvo | Azom"},
-        },
-        actor="agent",
-    )
-    assert op_prod.data["ok"] is False and op_prod.data["error_class"] == "AccessDenied"
-
-    osc_prod = tools.execute(
-        "wp_seo_plan_meta",
-        {
-            "site_id": "mock-shop",
-            "fix_type": "seo_meta",
-            "target_type": "product",
-            "target_id": 501,
-            "proposed": {"meta_title": "CarPlay Volvo | Azom"},
-        },
-        actor="oscar",
-    )
-    assert osc_prod.data["ok"] is True and osc_prod.data["executed"] is False
-    assert osc_prod.data["approval_required"] is True
+    with monkeypatch.context() as mp:
+        mp.setitem(
+            ROLE_PERMISSIONS,
+            "viewer",
+            frozenset({Permission.READ, Permission.WP_OPS_READ, Permission.MARKETING_READ}),
+        )
+        clear_rbac_cache()
+        v_denied = tools.execute(
+            "wp_seo_plan_meta",
+            {
+                "site_id": "mock-staging",
+                "fix_type": "seo_meta",
+                "target_type": "product",
+                "target_id": 501,
+                "proposed": {"meta_title": "CarPlay Volvo | Azom"},
+            },
+            actor="jonatan",
+        )
+        assert v_denied.data["ok"] is False and v_denied.data["error_class"] == "AccessDenied"
+    clear_rbac_cache()
 
     # 3. wp_seo_strategy & wp_seo_campaign
     strat = tools.execute(
@@ -546,7 +542,7 @@ def test_p16_seo_agent_tools_and_bot_subcommands_rbac_and_cards(
     )
     assert dc.data["ok"] is True and dc.data["scope"] == "deep_crawl", dc.data
 
-    # 2. wp_seo_batch_plan RBAC & fail-closed preview-only
+    # 2. wp_seo_batch_plan RBAC (unified require_seo_propose) & fail-closed preview-only
     b_unreg = tools.execute(
         "wp_seo_batch_plan",
         {"site_id": "no-such-site", "audit_id": audit_id},
@@ -554,29 +550,31 @@ def test_p16_seo_agent_tools_and_bot_subcommands_rbac_and_cards(
     )
     assert b_unreg.data["ok"] is False and b_unreg.data["error_class"] == "UnknownSiteOrDenied"
 
-    b_viewer = tools.execute(
-        "wp_seo_batch_plan",
-        {"site_id": "mock-staging", "audit_id": audit_id},
-        actor="jonatan",
-    )
-    assert b_viewer.data["ok"] is False and b_viewer.data["error_class"] == "AccessDenied"
+    for actor in ("jonatan", "agent", "oscar"):
+        b_ok = tools.execute(
+            "wp_seo_batch_plan",
+            {"site_id": "mock-staging", "audit_id": audit_id, "scope": "all"},
+            actor=actor,
+        )
+        assert b_ok.data["ok"] is True, (actor, b_ok.data)
+        assert str(b_ok.data["batch_id"]).startswith("seob-")
+        assert b_ok.data["executed"] is False
+        assert b_ok.data["approval_required"] is True
 
-    b_agent_prod = tools.execute(
-        "wp_seo_batch_plan",
-        {"site_id": "mock-shop", "audit_id": audit_id},
-        actor="agent",
-    )
-    assert b_agent_prod.data["ok"] is False and b_agent_prod.data["error_class"] == "AccessDenied"
-
-    b_agent_stg = tools.execute(
-        "wp_seo_batch_plan",
-        {"site_id": "mock-staging", "audit_id": audit_id, "scope": "all"},
-        actor="agent",
-    )
-    assert b_agent_stg.data["ok"] is True, b_agent_stg.data
-    assert str(b_agent_stg.data["batch_id"]).startswith("seob-")
-    assert b_agent_stg.data["executed"] is False
-    assert b_agent_stg.data["approval_required"] is True
+    with monkeypatch.context() as mp:
+        mp.setitem(
+            ROLE_PERMISSIONS,
+            "viewer",
+            frozenset({Permission.READ, Permission.WP_OPS_READ, Permission.MARKETING_READ}),
+        )
+        clear_rbac_cache()
+        b_denied = tools.execute(
+            "wp_seo_batch_plan",
+            {"site_id": "mock-staging", "audit_id": audit_id},
+            actor="jonatan",
+        )
+        assert b_denied.data["ok"] is False and b_denied.data["error_class"] == "AccessDenied"
+    clear_rbac_cache()
 
     # 3. wp_seo_drift_digest RBAC & fail-closed
     d_unreg = tools.execute("wp_seo_drift_digest", {"site_id": "no-such-site"}, actor="jonatan")
@@ -627,9 +625,19 @@ def test_p16_seo_agent_tools_and_bot_subcommands_rbac_and_cards(
         for btn in row:
             assert btn.url and btn.payload is None
 
-    # /seo batch RBAC: jonatan (101) denied, agent (103) denied on prod, oscar (102) succeeds preview-only
-    assert "Åtkomst nekad" in bot_handler.handle(101, f"/seo batch mock-shop {shop_audit_id}").text
-    assert "Åtkomst nekad" in bot_handler.handle(103, f"/seo batch mock-shop {shop_audit_id}").text
+    # /seo batch RBAC (unified require_seo_propose): jonatan (101), agent (103), oscar (102) succeed preview-only;
+    # read-only role without propose permission is denied
+    with monkeypatch.context() as mp:
+        mp.setitem(
+            ROLE_PERMISSIONS,
+            "viewer",
+            frozenset({Permission.READ, Permission.WP_OPS_READ, Permission.MARKETING_READ}),
+        )
+        clear_rbac_cache()
+        assert "Åtkomst nekad" in bot_handler.handle(101, f"/seo batch mock-shop {shop_audit_id}").text
+    clear_rbac_cache()
+    assert "seob-" in bot_handler.handle(101, f"/seo batch mock-shop {shop_audit_id}").text
+    assert "seob-" in bot_handler.handle(103, f"/seo batch mock-shop {shop_audit_id}").text
     batch_rep = bot_handler.handle(102, f"/seo batch mock-shop {shop_audit_id} media_alt")
     assert "seob-" in batch_rep.text
     assert "executed=False" in batch_rep.text
@@ -720,7 +728,8 @@ def test_seo_autopilot_and_vendors_tools_bot_and_intent(
         assert 2 <= len(vres.data["candidates"]) <= 3
         assert vres.data["selected_vendor_id"]
 
-    # wp_seo_autopilot RBAC: agent denied (no MARKETING_SUGGEST/MARKETING_MUTATE); jonatan denied if include_batch_fixes=True
+    # wp_seo_autopilot RBAC: agent denied (no MARKETING_SUGGEST/MARKETING_MUTATE);
+    # jonatan allowed with include_batch_fixes=True (unified require_seo_propose, preview-only)
     a_agent = tools.execute(
         "wp_seo_autopilot",
         {"site_id": "mock-shop", "topic": "Trådlös CarPlay Volvo", "budget_sek": 15000, "link_count": 6},
@@ -737,7 +746,10 @@ def test_seo_autopilot_and_vendors_tools_bot_and_intent(
         },
         actor="jonatan",
     )
-    assert a_viewer_batch.data["ok"] is False and a_viewer_batch.data["error_class"] == "AccessDenied"
+    assert a_viewer_batch.data["ok"] is True, a_viewer_batch.data
+    assert a_viewer_batch.data["executed"] is False
+    assert a_viewer_batch.data["external_order_placed"] is False
+    assert a_viewer_batch.data["approval_required"] is True
 
     # jonatan & oscar succeed on wp_seo_autopilot with strict HITL guarantees
     a_ok = tools.execute(

@@ -12,6 +12,7 @@ import re
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from ecom_ops.profile import load_profile
 from ecom_ops.seo.models import normalize_market
 from ecom_ops.seo.policy import contains_spam_or_pbn
 
@@ -21,11 +22,27 @@ NO_AUTO_PURCHASE_NOTICE = (
     "Oscar (MARKETING_MUTATE) godkänner och lägger eventuell beställning manuellt."
 )
 
+
+def no_auto_purchase_notice() -> str:
+    prof = load_profile()
+    brand = prof.brand or "Azom"
+    admin = (prof.admin_actor or "oscar").capitalize()
+    return (
+        f"Endast manuellt beställningsunderlag — {brand} utför aldrig automatiska köp, "
+        "registreringar eller betalningar hos externa länkleverantörer. "
+        f"{admin} (MARKETING_MUTATE) godkänner och lägger eventuell beställning manuellt."
+    )
+
+
 MIN_WHITE_HAT_UNIT_SEK: dict[str, float] = {
     "se": 1200.0,
     "dk": 1200.0,
     "no": 1800.0,
 }
+
+
+def min_white_hat_unit_for_market(market: str) -> float:
+    return float(MIN_WHITE_HAT_UNIT_SEK.get(str(market or "").strip().lower(), 1200.0))
 
 NORDIC_DISCLOSURE_CHECKLIST: dict[str, tuple[str, ...]] = {
     "se": (
@@ -47,6 +64,42 @@ NORDIC_DISCLOSURE_CHECKLIST: dict[str, tuple[str, ...]] = {
         "Manuel domænekontrol: verificér reel organisk trafik >= 1.000/md og ren udgående linkprofil før bestilling.",
     ),
 }
+
+_EXTENDED_DISCLOSURE_CHECKLIST: dict[str, tuple[str, ...]] = {
+    "de": (
+        "Tyskland (UWG / DDG): märk betalda redaktionella placeringar tydligt med 'Anzeige' eller 'Werbung'.",
+        "Google spam-policy: använd transparent rel='sponsored' / naturlig länkattribut-mix och undvik dolda nätverk.",
+        "Språk & kvalitet: idiomatisk tyska granskad av modersmålsskribent (ingen rå maskinöversättning).",
+        "Manuell domängranskning: verifiera verklig organisk trafik >= 1 000/mån och ren utlänksprofil före betalning.",
+    ),
+    "at": (
+        "Österrike (MedienG / UWG): märk betalda redaktionella placeringar tydligt med 'Anzeige' eller 'Entgeltliche Einschaltung'.",
+        "Google spam-policy: använd transparent rel='sponsored' / naturlig länkattribut-mix och undvik dolda nätverk.",
+        "Språk & kvalitet: idiomatisk österrikisk/tysk copy granskad av modersmålsskribent.",
+        "Manuell domängranskning: verifiera verklig organisk trafik >= 1 000/mån och ren utlänksprofil före betalning.",
+    ),
+    "ch": (
+        "Schweiz (UWG / Lauterkeitskommission): märk betalda redaktionella placeringar tydligt med 'Anzeige' / 'Publicité'.",
+        "Google spam-policy: använd transparent rel='sponsored' / naturlig länkattribut-mix och undvik dolda nätverk.",
+        "Språk & kvalitet: idiomatisk lokal copy granskad av modersmålsskribent.",
+        "Manuell domängranskning: verifiera verklig organisk trafik >= 1 000/mån och ren utlänksprofil före betalning.",
+    ),
+}
+
+
+def disclosure_checklist_for_market(market: str) -> tuple[str, ...]:
+    mkt = str(market or "").strip().lower()
+    if mkt in NORDIC_DISCLOSURE_CHECKLIST:
+        return NORDIC_DISCLOSURE_CHECKLIST[mkt]
+    if mkt in _EXTENDED_DISCLOSURE_CHECKLIST:
+        return _EXTENDED_DISCLOSURE_CHECKLIST[mkt]
+    label = mkt.upper() if mkt else "EU"
+    return (
+        f"Marknad {label}: märk betalda redaktionella placeringar tydligt enligt lokal marknadsföringslag (Sponsored/Anzeige/Ad).",
+        "Google spam-policy: använd transparent rel='sponsored' / naturlig länkattribut-mix och undvik dolda nätverk.",
+        "Språk & kvalitet: idiomatisk lokal text granskad av modersmålsskribent (ingen rå maskinöversättning).",
+        "Manuell domängranskning: verifiera verklig organisk trafik >= 1 000/mån och ren utlänksprofil före betalning.",
+    )
 
 _BLIND_BUNDLE_RE = re.compile(
     r"(?:\bblind\s+bundle\b|\bhidden\s+inventory\b|\bopaque\s+package\b|"
@@ -561,14 +614,18 @@ def vet_vendor_candidate(
         + (5 if data.get("clean_outbound_ratio", True) else 2)
     )
 
-    # 3. Nordic Market Depth & Native Localization (20 pts)
+    # 3. Market Depth & Native Localization (20 pts)
+    prof = load_profile()
+    is_azom = prof.customer.lower() == "azom"
     inv_map = data.get("market_inventory") or {}
-    raw_inv = int(inv_map.get(mkt, 70 if mkt in (data.get("markets") or ()) else 30))
+    default_inv = 70 if mkt in (data.get("markets") or ()) else (75 if mkt not in {"se", "no", "dk"} else 30)
+    raw_inv = int(inv_map.get(mkt, default_inv))
     tld_pts = round(max(0, min(100, raw_inv)) * 0.10)
+    niche_pts = 4 if not is_azom else (4 if data.get("automotive_tech_inventory", True) else 1)
     nordic_depth_20 = (
         tld_pts
         + (6 if data.get("native_copywriting", False) else 2)
-        + (4 if data.get("automotive_tech_inventory", True) else 1)
+        + niche_pts
     )
 
     # 4. Editorial & Legal Compliance (15 pts)
@@ -615,7 +672,7 @@ def vet_vendor_candidate(
         )
     if not data.get("native_copywriting", False):
         cautions.append(
-            "Leverera egen idiomatisk nordisk artikeltext (SE/NO/DK) för att säkra publicistgodkännande."
+            f"Leverera egen idiomatisk lokal artikeltext ({mkt.upper()}) för att säkra publicistgodkännande."
         )
 
     if total_score >= 85:
@@ -780,8 +837,9 @@ def match_vendors_for_link_package(
     budget = float(budget_sek)
     count = max(1, int(link_count))
     unit_sek = round(budget / count, 2)
-    min_unit = MIN_WHITE_HAT_UNIT_SEK[mkt]
-    disclosure = list(NORDIC_DISCLOSURE_CHECKLIST[mkt])
+    min_unit = min_white_hat_unit_for_market(mkt)
+    disclosure = list(disclosure_checklist_for_market(mkt))
+    notice = no_auto_purchase_notice()
 
     if anchor_guardrail_blocked:
         return {
@@ -804,7 +862,7 @@ def match_vendors_for_link_package(
             "candidates": [],
             "rejected_candidates": [],
             "disclosure_checklist": disclosure,
-            "no_auto_purchase_notice": NO_AUTO_PURCHASE_NOTICE,
+            "no_auto_purchase_notice": notice,
             "citations": [],
         }
 
@@ -964,7 +1022,7 @@ def match_vendors_for_link_package(
         "candidates": top_candidates,
         "rejected_candidates": rejected,
         "disclosure_checklist": disclosure,
-        "no_auto_purchase_notice": NO_AUTO_PURCHASE_NOTICE,
+        "no_auto_purchase_notice": notice,
         "citations": all_citations,
     }
 
@@ -976,8 +1034,11 @@ __all__ = [
     "NORDIC_LINK_VENDORS",
     "NO_AUTO_PURCHASE_NOTICE",
     "determine_campaign_archetype",
+    "disclosure_checklist_for_market",
     "get_vendor",
     "list_vendors",
     "match_vendors_for_link_package",
+    "min_white_hat_unit_for_market",
+    "no_auto_purchase_notice",
     "vet_vendor_candidate",
 ]

@@ -195,13 +195,13 @@ WP_FALLTHROUGH_EXTRA: tuple[str, ...] = (
 # ---------------------------------------------------------------------------
 
 WP_OPS_INTENT_RE = re.compile(
-    r"\b(wordpress|wordpress-sajt|wp[- ]?ops|wp-cli|plugin(?:er|s)?|tema(?:n|t|r)?|"
+    r"\b(wordpress|wordpress-sajt|wp[- ]?ops|wp-cli|plugin(?:er|s)?|till[äa]gg(?:et|en|ens|s)?|tema(?:n|t|r)?|"
     r"theme(?:s)?|backup(?:s)?|säkerhets(?:fynd|skanning|koll)|uppdateringsplan|"
     r"wordpressdrift|wordpress-drift|sajt(?:en|er|erna)?|webbplats(?:en|er)?|"
     r"functions\.php|style\.css|temafil(?:er)?|pluginfil(?:er)?|arbetsyta(?:n)?|hook(?:s|ar)?|"
     r"mu-plugin(?:s)?|mu_plugin(?:s)?|drop-in(?:s)?|object-cache\.php|advanced-cache\.php|"
     r"autouppdater\w*|auto-?update\w*|pluginuppdatering\w*|karant[äa]n\w*|quarantine|"
-    r"wsod|laddningsordning)\b",
+    r"wsod|laddningsordning|plu-[a-f0-9]{4,12}|wp_plugin_\w+|wp_bridge_\w+)\b",
     re.I,
 )
 
@@ -286,9 +286,10 @@ WP_CONTEXT_CONTINUITY_RE = re.compile(
 WP_AFFIRMATIVE_CONTINUE_RE = re.compile(
     r"^\s*(?:"
     r"ok(?:ej|ay|e)?|"
-    r"(?:ja,?\s+)?(?:k[öo]r(?:\s+p[åa])?|forts[äa]tt(?:\s+(?:enligt\s+plan|s[åa]|nu|d[åa]|"
+    r"(?:ja,?\s+)?(?:k[öo]r(?:\s+(?:p[åa]|vidare|tills\s+(?:du\s+är\s+)?klar))?|"
+    r"forts[äa]tt(?:\s+(?:tills\s+(?:du\s+är\s+)?klar|enligt\s+plan|s[åa]|nu|d[åa]|"
     r"med\s+(?:det|planen|sandl[åa]dan|f[öo]rhandsvisningen)))?|"
-    r"g[öo]r\s+(?:det|s[åa])|g[åa]\s+vidare)|"
+    r"g[öo]r\s+(?:det|s[åa]|klart)|g[åa]\s+vidare)|"
     r"(?:men\s+)?b[öo]rja(?:\s+(?:jobbet|arbetet))?(?:\s+(?:nu|d[åa](?:d[åa])?))?|"
     r"japp|absolut|visst|l[åa]ter\s+bra|"
     r"perfekt(?:\s*,?\s*(?:k[öo]r(?:\s+p[åa])?|forts[äa]tt|g[öo]r\s+det))?|"
@@ -309,7 +310,9 @@ NEW_PAGE_CREATE_RE = re.compile(
     r"(?:sid(?:a|an)|tacksid(?:a|an)|thank[- ]?you(?:\s*sida)?|"
     r"landningssid(?:a|an)|kampanjsid(?:a|an)|undersida|uppsell(?:sid(?:a|an))?|mall(?:en)?|page)|"
     r"ny\s+(?:snygg\s+)?(?:sid(?:a|an)|tacksid(?:a|an)|thank[- ]?you(?:\s*sida)?|"
-    r"landningssid(?:a|an)|kampanjsid(?:a|an)|undersida)"
+    r"landningssid(?:a|an)|kampanjsid(?:a|an)|undersida)|"
+    r"(?:tacksid(?:a|an)|thank[- ]?you(?:\s*sida)?|landningssid(?:a|an)|kampanjsid(?:a|an))"
+    r".{0,60}\b(?:skapa|bygg(?:a)?|designa)\s+(?:en\s+|ett\s+)?(?:helt\s+)?ny\b"
     r")\b",
     re.I,
 )

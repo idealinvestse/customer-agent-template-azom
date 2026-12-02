@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from ecom_ops.profile import load_profile
 from ecom_ops.research.models import ResearchSpec
 from ecom_ops.research.profiles import get_profile
 from ecom_ops.research.sanitizer import sanitize_untrusted_text
@@ -93,12 +94,29 @@ _MARKET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("SE", re.compile(r"\b(?:SE|sverige|svensk(?:a|t)?|azom\.se)\b", re.I)),
     ("NO", re.compile(r"\b(?:NO|norge|norsk(?:a|t)?|azom\.no)\b", re.I)),
     ("DK", re.compile(r"\b(?:DK|danmark|dansk(?:a|t)?|azom\.dk)\b", re.I)),
+    ("DE", re.compile(r"\b(?:DE|tyskland|deutschland|tysk(?:a|t)?|deutsch(?:e|land)?)\b", re.I)),
+    ("AT", re.compile(r"\b(?:AT|österrike|österreich|austria)\b", re.I)),
+    ("CH", re.compile(r"\b(?:CH|schweiz|switzerland)\b", re.I)),
+    ("FI", re.compile(r"\b(?:FI|finland|finsk(?:a|t)?|suomi)\b", re.I)),
+    ("FR", re.compile(r"\b(?:FR|frankrike|france|fransk(?:a|t)?)\b", re.I)),
+    ("NL", re.compile(r"\b(?:NL|nederländerna|netherlands|holländsk(?:a|t)?)\b", re.I)),
+    ("UK", re.compile(r"\b(?:UK|GB|storbritannien|britain)\b", re.I)),
+    ("US", re.compile(r"\b(?:US|USA)\b", re.I)),
     ("EN", re.compile(r"\b(?:EN|engelsk(?:a|t)?|internationell(?:a|t)?|global(?:t|a)?)\b", re.I)),
 )
 _MARKET_TO_LOCALE: dict[str, str] = {
     "SE": "sv",
     "NO": "nb",
     "DK": "da",
+    "DE": "de",
+    "AT": "de",
+    "CH": "de",
+    "FI": "fi",
+    "FR": "fr",
+    "NL": "nl",
+    "UK": "en",
+    "GB": "en",
+    "US": "en",
     "EN": "en",
 }
 
@@ -145,7 +163,10 @@ _WP_CONTEXT_RE = re.compile(
     r"tema\w*|theme|layout|ux|ui|checkout|wr-[0-9a-f]{12})\b",
     re.I,
 )
-_PUBLIC_DOMAIN_RE = re.compile(r"\b([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:se|no|dk|com|org|net|io|dev|eu|nu))\b", re.I)
+_PUBLIC_DOMAIN_RE = re.compile(
+    r"\b([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:se|no|dk|de|at|ch|fi|fr|nl|uk|com|org|net|io|dev|eu|nu))\b",
+    re.I,
+)
 _INTERNAL_DOMAIN_SUFFIXES = (".local", ".internal", ".localhost", ".lan", ".home.arpa", ".invalid", ".example", ".test")
 
 
@@ -164,6 +185,14 @@ def _extract_markets_from_text(text: str) -> list[str]:
     found: list[str] = []
     for code, pat in _MARKET_PATTERNS:
         if pat.search(text) and code not in found:
+            found.append(code)
+    prof = load_profile()
+    for mkt in prof.markets:
+        code = mkt.strip().upper()
+        if not code or code in found:
+            continue
+        dom = prof.domain_for_market(mkt)
+        if re.search(rf"\b(?:{re.escape(code)}|{re.escape(dom)})\b", text or "", re.I):
             found.append(code)
     return found
 
@@ -380,30 +409,36 @@ def _parse_markets(
             if code not in markets:
                 markets.append(code)
 
+    prof = load_profile()
+    prof_markets = tuple(m.strip().upper() for m in prof.markets if m.strip()) or ("SE", "NO", "DK")
+    known_suffix_mkts = tuple(
+        dict.fromkeys((*prof.markets, "se", "no", "dk", "de", "at", "ch", "fi", "fr", "nl", "uk", "us"))
+    )
+
     if not markets and site_id:
         low_site = site_id.strip().lower()
-        if low_site.endswith(("_no", "-no", ".no")):
-            markets.append("NO")
-        elif low_site.endswith(("_dk", "-dk", ".dk")):
-            markets.append("DK")
-        elif low_site.endswith(("_se", "-se", ".se")):
-            markets.append("SE")
+        for m in known_suffix_mkts:
+            if low_site.endswith((f"_{m}", f"-{m}", f".{m}")):
+                markets.append(m.upper())
+                break
 
     if not markets:
-        markets = ["SE"]
+        markets = [prof_markets[0]]
 
     raw_country = str(spec_dict.get("country") or "").strip().upper()
     if not markets_overridden and len(raw_country) == 2 and raw_country.isalpha():
         country = raw_country
     else:
-        country = next((m for m in markets if m in {"SE", "NO", "DK"}), "SE")
+        allowed_countries = set(prof_markets) | {"SE", "NO", "DK", "DE", "AT", "CH", "FI", "FR", "NL", "UK", "US"}
+        country = next((m for m in markets if m in allowed_countries), prof_markets[0])
 
     raw_locale = str(spec_dict.get("locale") or "").strip().lower()
     if not markets_overridden and raw_locale:
         locale = raw_locale
     else:
         primary_mkt = markets[0] if markets else country
-        locale = _MARKET_TO_LOCALE.get(primary_mkt, _MARKET_TO_LOCALE.get(country, "sv"))
+        default_loc = prof.languages[0] if prof.languages else "sv"
+        locale = _MARKET_TO_LOCALE.get(primary_mkt, _MARKET_TO_LOCALE.get(country, default_loc))
 
     return markets, locale, country
 

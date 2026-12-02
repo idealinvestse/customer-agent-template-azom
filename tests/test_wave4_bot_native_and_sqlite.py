@@ -486,6 +486,13 @@ def test_non_wp_read_loop_native_tools_and_off_parity(
     schemas = wp_turn.resolve_non_wp_read_native_tools()
     assert schemas is not None
     assert [s["name"] for s in schemas] == list(RESEARCH_TOOL_NAMES)
+    full_schemas = wp_turn.resolve_non_wp_read_native_tools(include_fast_reads=True)
+    assert full_schemas is not None
+    assert len(full_schemas) == (
+        len(RESEARCH_TOOL_NAMES)
+        + len(wp_turn._FAST_READ_TOOL_SCHEMAS)
+        + len(wp_turn.CANONICAL_FAST_READ_WP_TOOLS)
+    )
 
     seen_tools: list[Any] = []
     fulfilled_calls: list[str] = []
@@ -544,7 +551,7 @@ def test_non_wp_read_loop_native_tools_and_off_parity(
     assert "Här är svaret" in text
     assert cost == pytest.approx(0.01)
     assert len(fulfilled_calls) == 1
-    assert seen_tools[0] == schemas
+    assert seen_tools[0] == full_schemas
 
 
 def test_router_records_token_free_native_tool_telemetry(tmp_path: Path) -> None:

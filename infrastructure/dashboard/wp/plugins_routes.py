@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 from datetime import UTC, datetime
@@ -11,11 +12,24 @@ from typing import Any
 from flask import Flask, Response, g, redirect, render_template, request, url_for
 
 from auth import _auth_required
+from ecom_ops.wp_ops.plugin_policy import (
+    AUTOUPDATE_PRESET_CHOICES,
+    evaluate_autoupdate_drift,
+    normalize_autoupdate_preset,
+    normalize_plugin_slug,
+)
 from support import _dashboard_context, _flash, _fmt_dt
 
+from .changes_routes import (
+    _load_cached_bridge_health,
+    bridge_package_info,
+    bridge_version_drifted,
+    expected_bridge_version,
+)
 from .common import (
     CHANGE_ID_RE,
     SITE_ID_RE,
+    can_drill,
     can_read_wp,
     can_restore,
     file_admin,
@@ -29,6 +43,7 @@ PAU_ID_RE = re.compile(r"^pau-[a-f0-9]{12}$")
 PLR_ID_RE = re.compile(r"^plr-[a-f0-9]{12}$")
 SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,120}$", re.I)
+PLUGIN_FILE_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,160}$", re.I)
 
 _PLUGIN_CHANGE_CATEGORIES = frozenset(
     {
@@ -211,22 +226,43 @@ def register_plugins_routes(app: Flask) -> None:
             dict(inv_res.data or {})
         )
 
-        # Ensure MU-plugins & drop-ins are always populated even if inventory omitted them
-        if not mu_plugins and not dropins:
-            mu_res = svc.mu_plugins_and_dropins(site_id, actor=actor)
-            if mu_res.ok:
-                mu_data = dict(mu_res.data or {})
-                mu_plugins = [m for m in (mu_data.get("mu_plugins") or []) if isinstance(m, dict)]
-                dropins = [d for d in (mu_data.get("dropins") or []) if isinstance(d, dict)]
-
         mu_plugins.sort(key=lambda m: (int(m.get("load_order") or 0), str(m.get("file") or "")))
 
         policy_res = svc.get_autoupdate_policy(site_id, actor=actor)
         autoupdate_policy = (
             dict((policy_res.data or {}).get("policy") or {}) if policy_res.ok else {}
         )
-        drift_res = svc.check_autoupdate_drift(site_id, actor=actor)
-        autoupdate_drift = dict(drift_res.data or {}) if drift_res.ok else {}
+        autoupdate_drift: dict[str, Any] = {}
+        if inv_res.ok and autoupdate_policy:
+            drift = evaluate_autoupdate_drift(
+                plugins,
+                autoupdate_policy,
+                constants=constants,
+                autoupdate_filters=autoupdate_filters,
+            )
+            autoupdate_drift = {
+                "site_id": site_id,
+                "policy": autoupdate_policy,
+                **drift,
+            }
+
+        cached_health = _load_cached_bridge_health(svc.data_dir, site_id)
+        bridge_row = next(
+            (
+                p
+                for p in plugins
+                if p.get("is_bridge")
+                or normalize_plugin_slug(str(p.get("slug") or p.get("plugin_file") or "")) == _BRIDGE_SLUG
+            ),
+            None,
+        )
+        live_bridge_version = str(
+            (bridge_row.get("version") if isinstance(bridge_row, dict) else "")
+            or cached_health.get("bridge_version")
+            or ""
+        ).strip()
+        expected_ver = expected_bridge_version()
+        version_drift = bridge_version_drifted(live_bridge_version, expected_ver)
 
         update_plans: list[dict[str, Any]] = []
         plans_res = svc.list_plugin_update_plans(site_id, actor=actor)
@@ -281,6 +317,11 @@ def register_plugins_routes(app: Flask) -> None:
                 recovery_plans=recovery_plans,
                 plugin_changes=plugin_changes[:15],
                 diagnostics=diagnostics,
+                expected_bridge_version=expected_ver,
+                bridge_version=live_bridge_version,
+                bridge_version_drift=version_drift,
+                bridge_pkg=bridge_package_info(),
+                vault_in_uploads=bool(cached_health.get("vault_in_uploads")),
                 pending_count=pending_count,
                 active_count=active_count,
                 critical_count=critical_count,
@@ -294,8 +335,19 @@ def register_plugins_routes(app: Flask) -> None:
     def wp_plugins_plan_update(site_id: str):
         if not SITE_ID_RE.fullmatch(str(site_id or "")):
             return Response("Okänd webbplats", 404)
-        if not _is_oscar_admin():
+        if not can_drill():
             return Response("Saknar behörighet", 403)
+        include_critical = (request.form.get("include_critical") or "") in {"1", "true", "on"}
+        svc = wp_service()
+        actor = g.actor["name"]
+        shown = svc.show_site(site_id, actor=actor)
+        blocked = file_block(site_id, shown)
+        if blocked is not None:
+            return blocked
+        site = (shown.data or {}).get("site") or {}
+        if site.get("environment") == "production" or include_critical:
+            if not _is_oscar_admin():
+                return Response("Saknar behörighet", 403)
         mode = (request.form.get("selection_mode") or "policy").strip().lower()
         if mode not in {"single", "selected", "all", "policy"}:
             mode = "policy"
@@ -309,11 +361,10 @@ def register_plugins_routes(app: Flask) -> None:
             slugs.extend(s.strip() for s in slugs_csv.split(",") if s.strip())
         exclude_csv = (request.form.get("exclude_slugs") or "").strip()
         exclude_slugs = [s.strip() for s in exclude_csv.split(",") if s.strip()] or None
-        include_critical = (request.form.get("include_critical") or "") in {"1", "true", "on"}
 
-        res = wp_service().plan_plugin_updates(
+        res = svc.plan_plugin_updates(
             site_id,
-            actor=g.actor["name"],
+            actor=actor,
             selection_mode=mode,
             slugs=slugs or None,
             policy=policy,
@@ -363,9 +414,14 @@ def register_plugins_routes(app: Flask) -> None:
             return Response("Okänd webbplats", 404)
         if not _is_oscar_admin():
             return Response("Saknar behörighet", 403)
-        preset = (request.form.get("preset") or "non_critical_only").strip().lower()
-        if preset not in {"disable_all", "non_critical_only", "security_only", "custom"}:
-            preset = "non_critical_only"
+        raw_preset = (request.form.get("preset") or "non_critical_only").strip().lower()
+        if raw_preset not in AUTOUPDATE_PRESET_CHOICES:
+            return _redirect_plugins(
+                site_id,
+                ok=False,
+                message=f"Ogiltig auto-uppdateringspreset: {raw_preset}.",
+            )
+        preset = normalize_autoupdate_preset(raw_preset)
         allow_critical = (request.form.get("allow_critical") or "") in {"1", "true", "on"}
         changes: list[dict[str, Any]] | None = None
         raw_changes = (request.form.get("changes_json") or "").strip()
@@ -574,6 +630,58 @@ def register_plugins_routes(app: Flask) -> None:
         )
         if is_denied(res):
             return Response("Saknar behörighet", 403)
+        return _redirect_plugins(site_id, ok=res.ok, message=res.message)
+
+    @app.route("/wp/<site_id>/plugins/toggle", methods=["POST"])
+    @_auth_required
+    def wp_plugins_toggle(site_id: str):
+        if not SITE_ID_RE.fullmatch(str(site_id or "")):
+            return Response("Okänd webbplats", 404)
+        if not _is_oscar_admin():
+            return Response("Saknar behörighet", 403)
+        raw_plugin_file = (request.form.get("plugin_file") or "").strip()
+        raw_slug = (request.form.get("slug") or "").strip()
+        candidate = raw_plugin_file or raw_slug
+        if (
+            not candidate
+            or ".." in candidate
+            or "\\" in candidate
+            or not PLUGIN_FILE_RE.fullmatch(candidate)
+        ):
+            return _redirect_plugins(site_id, ok=False, message="Ange ett giltigt plugin att växla.")
+        norm_slug = normalize_plugin_slug(candidate)
+        if norm_slug == _BRIDGE_SLUG or (raw_slug and normalize_plugin_slug(raw_slug) == _BRIDGE_SLUG):
+            return _redirect_plugins(
+                site_id,
+                ok=False,
+                message="azom-ops-bridge är självskyddat och får inte aktiveras eller avaktiveras.",
+            )
+        raw_active = (request.form.get("active") or "").strip().lower()
+        if raw_active in {"1", "true", "on", "activate"}:
+            active = True
+        elif raw_active in {"0", "false", "off", "deactivate"}:
+            active = False
+        else:
+            return _redirect_plugins(site_id, ok=False, message="Ogiltigt active-värde för plugin-växling.")
+        svc = wp_service()
+        fn = getattr(svc, "bridge_plugin_toggle", None)
+        if not callable(fn):
+            return _redirect_plugins(
+                site_id,
+                ok=False,
+                message="bridge_plugin_toggle är inte tillgänglig i denna version.",
+            )
+        params = inspect.signature(fn).parameters
+        kwargs: dict[str, Any] = {"actor": g.actor["name"], "active": active}
+        if "plugin_file" in params:
+            kwargs["plugin_file"] = candidate
+        elif "slug" in params:
+            kwargs["slug"] = norm_slug
+        res = fn(site_id, **kwargs)
+        if is_denied(res):
+            return Response("Saknar behörighet", 403)
+        if (res.data or {}).get("error_class") == "UnknownSite":
+            return Response("Okänd webbplats", 404)
         return _redirect_plugins(site_id, ok=res.ok, message=res.message)
 
 

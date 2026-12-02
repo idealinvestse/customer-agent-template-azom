@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any
 
+from ecom_ops.profile import load_profile
 from ecom_ops.wp_ops.file_changes import rest_reads_allowed as _default_rest_reads_allowed
 from ecom_ops.wp_ops.models import Site
 from ecom_ops.wp_ops.review_workspace import ReviewError
@@ -16,11 +17,12 @@ from ecom_ops.wp_ops.tools.catalog import infer_site_currency, parse_product_id,
 from ecom_ops.wp_ops.tools.html_parse import strip_html_plain
 from ecom_ops.wp_ops.tools.registry import count_outcome, register_tool
 from ecom_ops.wp_ops.tools.types import (
-    PRODUCT_LINK_PATH_RE,
+    PRODUCT_LINK_PATH_RE,  # noqa: F401
     PRODUCT_SLUG_RE,
     SAMPLE_SCENARIOS,
     ToolContext,
     ToolOutput,
+    product_link_path_re,
 )
 from ecom_ops.wp_ops.tools.validation import error_payload, short_text
 
@@ -104,10 +106,14 @@ def _sample_data_outcome(data: dict[str, Any], _reads: int | None) -> str:
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
-            "search": {"type": "string"},
-            "post_type": {"type": "string", "enum": ["page", "post", "both"]},
-            "per_page": {"type": "integer", "minimum": 1, "maximum": 20},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "search": {"type": "string", "description": "Kort söksträng för sid-/guidefiltrering (max 80 tecken)."},
+            "post_type": {
+                "type": "string",
+                "enum": ["page", "post", "both"],
+                "description": "Innehållstyp att lista: 'page', 'post' eller 'both' (standard 'page').",
+            },
+            "per_page": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Max antal sidor/inlägg att returnera (1–20, standard 10)."},
         },
         "additionalProperties": False,
     },
@@ -217,7 +223,7 @@ def handle_list_pages(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -
                 if parsed.hostname and parsed.hostname.lower() not in allowed_hosts:
                     continue
                 raw_p = parsed.path or ""
-                if not raw_p or raw_p == "/" or PRODUCT_LINK_PATH_RE.fullmatch(raw_p):
+                if not raw_p or raw_p == "/" or product_link_path_re().fullmatch(raw_p):
                     continue
                 try:
                     clean_p = tools._validate_preview_path(raw_p)
@@ -271,10 +277,10 @@ def handle_list_pages(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
-            "page_id": {"type": ["integer", "string"]},
-            "slug": {"type": "string"},
-            "post_type": {"type": "string", "enum": ["page", "post"]},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
+            "page_id": {"type": ["integer", "string"], "description": "WordPress sid-/inläggs-ID (positivt heltal)."},
+            "slug": {"type": "string", "description": "Sidans URL-slug (t.ex. 'setup-guide')."},
+            "post_type": {"type": "string", "enum": ["page", "post"], "description": "Innehållstyp: 'page' eller 'post' (standard 'page')."},
         },
         "additionalProperties": False,
     },
@@ -405,19 +411,21 @@ def handle_get_page(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> 
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string"},
+            "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
             "scenario": {
                 "type": "string",
                 "enum": ["thankyou", "landing", "campaign", "comparison", "upsell", "custom"],
+                "description": "Sidscenario för syntetisk noll-PII exempeldata.",
             },
             "product_ids": {
                 "type": "array",
                 "maxItems": 4,
                 "items": {"type": ["integer", "string"]},
+                "description": "Valfri lista med högst 4 produkt-ID:n att hämta som exempelprodukter.",
             },
-            "product_count": {"type": "integer", "minimum": 1, "maximum": 4},
-            "guide_search": {"type": "string"},
-            "currency": {"type": "string"},
+            "product_count": {"type": "integer", "minimum": 1, "maximum": 4, "description": "Antal produkter i exempelordern (1–4, standard 2)."},
+            "guide_search": {"type": "string", "description": "Valfri sökterm för att matcha befintliga guider/sidor (max 60 tecken)."},
+            "currency": {"type": "string", "description": "Valfri 3-ställig valutakod (t.ex. 'SEK', 'NOK', 'DKK')."},
         },
         "additionalProperties": False,
     },
@@ -579,8 +587,12 @@ def handle_build_sample_data(tools: Any, ctx: ToolContext, arguments: dict[str, 
         enriched.sort(key=_product_rank, reverse=True)
         products.extend(enriched[:needed])
 
+    profile = load_profile()
     guides: list[dict[str, Any]] = []
-    search_terms = [guide_search] if guide_search else ["guide", "setup", "hjelp", "hjälp", "faq"]
+    default_guide_terms = ["guide", "setup", "hjelp", "hjälp", "faq"]
+    if any(m in {"de", "at", "ch"} for m in profile.markets):
+        default_guide_terms.append("hilfe")
+    search_terms = [guide_search] if guide_search else default_guide_terms
     seen_guide_paths: set[str] = set()
 
     def _collect_pages(pages_out: ToolOutput) -> None:
@@ -673,7 +685,8 @@ def handle_build_sample_data(tools: Any, ctx: ToolContext, arguments: dict[str, 
                 + f" {detected_currency}",
             }
         )
-    shipping_num = 0.0 if subtotal >= 1000.0 else 99.0
+    free_shipping_threshold = float(profile.free_shipping_threshold)
+    shipping_num = 0.0 if subtotal >= free_shipping_threshold else 99.0
     total_num = round(subtotal + shipping_num, 2)
 
     def _fmt_amt(val: float) -> str:
@@ -682,15 +695,39 @@ def handle_build_sample_data(tools: Any, ctx: ToolContext, arguments: dict[str, 
         s = f"{int(val)}" if float(val).is_integer() else f"{val:.2f}"
         return f"{s} {detected_currency}"
 
-    is_no = detected_currency == "NOK"
+    cities = profile.sample_cities or ("Oslo", "Stockholm")
+    if cities == ("Oslo", "Stockholm"):
+        shipping_addr = (
+            "Exempelgatan 1, 0150 Oslo" if detected_currency == "NOK" else "Exempelgatan 1, 111 22 Stockholm"
+        )
+    else:
+        city = cities[0]
+        if detected_currency == "NOK":
+            for c in cities:
+                if "oslo" in c.lower():
+                    city = c
+                    break
+        elif detected_currency == "SEK":
+            for c in cities:
+                if "stockholm" in c.lower():
+                    city = c
+                    break
+        street = (
+            "Musterstraße 1"
+            if any(m in {"de", "at", "ch"} for m in profile.markets)
+            else "Exempelgatan 1"
+        )
+        shipping_addr = f"{street}, {city}"
+
+    order_prefix = (profile.sample_order_prefix or "AZ-TEST").strip()
     sample_customer = {
         "name": "Test Kund",
         "email": "test@example.invalid",
-        "shipping_address": "Exempelgatan 1, 0150 Oslo" if is_no else "Exempelgatan 1, 111 22 Stockholm",
+        "shipping_address": shipping_addr,
         "contains_real_pii": False,
     }
     sample_order = {
-        "order_number": "AZ-TEST-1042",
+        "order_number": f"{order_prefix}-1042",
         "order_date": datetime.now(UTC).strftime("%Y-%m-%d"),
         "status": "Behandlas (exempel)",
         "payment_method": "Klarna / Kort (exempel)",

@@ -107,7 +107,7 @@ def cmd_help(ctx: CommandContext) -> str:
         "/status · /whoami · /new · /reset · /stop\n"
         "Telegram har också /jobs, /cancel [job-id] och Oscars /reconcile.\n"
         "/tools · /tasks · /usage · /model · /context\n"
-        "/order · /cases · /wp · /seo · /search · /research · /oauth · /ops · /health · /brief · /marketing · /commands"
+        "/order · /cases · /wp · /seo · /shop-intel · /search · /research · /oauth · /ops · /health · /brief · /marketing · /commands"
     )
 
 
@@ -302,6 +302,14 @@ def cmd_tools(ctx: CommandContext) -> str:
             "wp_seo_audit / wp_seo_plan_meta / wp_seo_batch_plan / wp_seo_drift_digest / wp_seo_strategy / wp_seo_campaign / wp_seo_link_package / wp_seo_autopilot",
             "SEO Studio: audit (GSC/paritet/deep-crawl/diff), meta-/batch-plan, veckodigest, strategi, kampanj, kvalitetssäkrade SEO-butiker, länkpaket & autopilot (HITL)",
         ),
+        (
+            "wp_shop_intel_status / wp_shop_intel_query / wp_shop_intel_security_audit / wp_shop_intel_run",
+            "Webshop Intelligence: butiksdossier, säkerhet & drift (read-only)",
+        ),
+        (
+            "web_search / web_fetch / web_research_start",
+            "Webbsökning, sidhämtning och asynkron research (read-only)",
+        ),
     ]
     slash_tools = [
         (
@@ -311,6 +319,18 @@ def cmd_tools(ctx: CommandContext) -> str:
         (
             "/seo scan | product | page | media | batch | gsc | parity | diff | digest | verify | strategy | campaign | links | vendors | autopilot | plans | plan <id>",
             "SEO Studio: audit, batchplan, GSC, paritet, diff, digest, verifiering, strategi, kampanj, SEO-butiker, autopilot & länkpaket (read-only / utkast)",
+        ),
+        (
+            "/shop-intel run | status | query | security | diff (alias: /store-learn)",
+            "Webshop Intelligence: butiksinlärning, säkerhetspoäng & drift (read-only)",
+        ),
+        (
+            "/search <fråga> [--market SE|NO|DK] [--profile <id>]",
+            "Snabbsök webben (read-only)",
+        ),
+        (
+            "/research start|list|status|show|cancel|steer",
+            "Djupare asynkron research",
         ),
         ("order-status", "Uppdatera Woo-orderstatus (operator/CLI)"),
         ("product-desc", "Generera produktbeskrivning"),
@@ -818,6 +838,17 @@ def cmd_seo(ctx: CommandContext) -> str:
     )
 
 
+def cmd_shop_intel(ctx: CommandContext) -> str:
+    """Shop Intelligence command usage summary (dispatched directly by BotHandler)."""
+    del ctx
+    return (
+        "/shop-intel run [site-id] [full|quick|security] · "
+        "/shop-intel status [site-id] · /shop-intel query [site-id] <domän|sökord> · "
+        "/shop-intel security [site-id] · /shop-intel diff [site-id] "
+        "(alias: /store-learn)"
+    )
+
+
 def cmd_search(ctx: CommandContext) -> str:
     """Quick read-only web search command (dispatched by BotHandler)."""
     arg = ctx.args.strip()
@@ -902,6 +933,12 @@ COMMANDS: list[CommandSpec] = [
         "seo",
         "SEO Studio: scan|autopilot|vendors|batch|gsc|parity|links|plans",
         cmd_seo,
+    ),
+    CommandSpec(
+        "shop-intel",
+        "Webshop Intelligence & säkerhetsdrift",
+        cmd_shop_intel,
+        aliases=("store-learn",),
     ),
     CommandSpec(
         "search",

@@ -273,7 +273,7 @@ profiles:
     workload_class: interactive_tools
     prompt_ref: chat
     runtime_policy_mode: chat_core
-    untrusted_data_isolation: false
+    untrusted_data_isolation: true
     use_global_route_order: true
     generation:
       max_output_tokens: 500
@@ -331,7 +331,7 @@ profiles:
     workload_class: interactive_chat
     prompt_ref: chat
     runtime_policy_mode: chat_core
-    untrusted_data_isolation: false
+    untrusted_data_isolation: true
     use_global_route_order: true
     generation:
       max_output_tokens: 900

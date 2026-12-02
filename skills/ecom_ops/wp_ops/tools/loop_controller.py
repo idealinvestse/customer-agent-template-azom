@@ -85,4 +85,8 @@ class WpLoopController:
         else:
             evidence = "WordPress-uppgiften kunde inte verifieras som klar."
         self.status("failed", "Uppgiften inte klar", f"Nästa: {self.next_step}")
-        return f"{evidence}{' ' + reason if reason else ''}\nNästa steg: {self.next_step}"
+        return (
+            f"{evidence}{' ' + reason if reason else ''}\n"
+            f"Nästa steg: {self.next_step}\n"
+            "⏸️ Arbetet pausades här — svara «fortsätt» så kör jag vidare, eller precisera vad du vill ändra."
+        )

@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from ecom_ops.wp_ops import agent_tools
 from ecom_ops.wp_ops.file_changes import FILE_TOOL_NAMES as LEGACY_FILE_TOOL_NAMES
 from ecom_ops.wp_ops.files import LocalTree
 from ecom_ops.wp_ops.tools.components import walk_component_tree
-from ecom_ops.wp_ops.tools.loops import _BRIDGE_READ_TOOLS
+from ecom_ops.wp_ops.tools.guides import WP_DRIFT_TOOL_GUIDE
+from ecom_ops.wp_ops.tools.loops import _BRIDGE_READ_TOOLS, _WP_DRIFT_ALLOWED_TOOLS
 from ecom_ops.wp_ops.tools.progress import safe_tool_detail, safe_tool_outcome
 from ecom_ops.wp_ops.tools.registry import (
     ALL_FILE_TOOLS,
@@ -17,7 +19,9 @@ from ecom_ops.wp_ops.tools.registry import (
     FE_PLAN_TOOLS,
     FILE_TOOL_NAMES,
     FILE_TOOL_SCHEMAS,
+    PARALLEL_SAFE_TOOLS,
     READ_BUDGET_TOOLS,
+    READ_ONLY_TOOLS,
     SEARCH_BUDGET_TOOLS,
     TOOL_CAPABILITIES,
     TOOL_REGISTRY,
@@ -30,23 +34,41 @@ from ecom_ops.wp_ops.tools.registry import (
     WP_TOOL_NAMES,
     WP_TOOL_SCHEMAS,
     WP_TOOL_SHORT_LABELS,
+    ToolSpec,
+    export_openai_tools,
 )
 
 
 def test_registry_completeness_and_derived_sets() -> None:
-    assert len(TOOL_REGISTRY) == 81
-    assert len(WP_TOOL_SCHEMAS) == 11
-    assert len(WP_TOOL_NAMES) == 11
+    assert len(TOOL_REGISTRY) == 79
+    assert len(WP_TOOL_SCHEMAS) == 16
+    assert len(WP_TOOL_NAMES) == 16
     assert FILE_TOOL_NAMES == LEGACY_FILE_TOOL_NAMES
-    assert len(FILE_TOOL_NAMES) == 21
-    assert len(EXTRA_FILE_TOOLS) == 53
-    assert len(ALL_FILE_TOOLS) == 74
-    assert len(FILE_TOOL_SCHEMAS) == 73
+    assert len(FILE_TOOL_NAMES) == 16
+    assert len(EXTRA_FILE_TOOLS) == 56
+    assert len(ALL_FILE_TOOLS) == 72
+    assert len(FILE_TOOL_SCHEMAS) == 72
     assert WP_TOOL_NAMES | ALL_FILE_TOOLS == frozenset(TOOL_REGISTRY)
-    assert ALL_FILE_TOOLS - set(FILE_TOOL_SCHEMAS) == {"wp_read_theme_plugin_file"}
-    assert len(FE_PLAN_TOOLS) == 6
+    assert ALL_FILE_TOOLS == frozenset(FILE_TOOL_SCHEMAS)
+    assert "wp_read_theme_plugin_file" not in WP_TOOL_NAMES
+    assert "wp_read_theme_plugin_file" in FILE_TOOL_SCHEMAS
+    assert "wp_shop_intel_run" not in WP_TOOL_NAMES
+    assert len(FE_PLAN_TOOLS) == 1
+    assert FE_PLAN_TOOLS == frozenset({"wp_validate_plan"})
+    assert len(TOOL_CAPABILITIES["fe_plan"]) == 3
     assert len(WORKSPACE_TOOLS) == 18
     assert len(WORKSPACE_MUTATING_TOOLS) == 10
+    assert len(READ_ONLY_TOOLS) == 47
+    assert len(PARALLEL_SAFE_TOOLS) == 47
+    assert PARALLEL_SAFE_TOOLS & WORKSPACE_MUTATING_TOOLS == set()
+    assert READ_ONLY_TOOLS & WORKSPACE_MUTATING_TOOLS == set()
+    assert "wp_seo_audit" not in PARALLEL_SAFE_TOOLS
+    assert "wp_seo_audit" not in READ_ONLY_TOOLS
+    assert "wp_shop_intel_run" not in PARALLEL_SAFE_TOOLS
+    assert "wp_shop_intel_run" not in READ_ONLY_TOOLS
+    assert _WP_DRIFT_ALLOWED_TOOLS == WP_TOOL_NAMES
+    drift_guide_tools = set(re.findall(r"\b(?:wp|wc|web)_[a-z0-9_]+\b", WP_DRIFT_TOOL_GUIDE))
+    assert drift_guide_tools == WP_TOOL_NAMES
     assert len(READ_BUDGET_TOOLS) == 6
     assert len(SEARCH_BUDGET_TOOLS) == 2
     assert WEB_SEARCH_BUDGET_TOOLS == frozenset({"web_search"})
@@ -66,11 +88,17 @@ def test_registry_completeness_and_derived_sets() -> None:
         "wp_seo_drift_digest",
         "wp_seo_strategy",
         "wp_seo_campaign",
+        "wp_seo_list_vendors",
+        "wp_seo_verify_link_package",
+        "wp_seo_anchor_mix",
         "wp_seo_link_package",
         "wp_seo_autopilot",
     }
     assert {
+        "wp_plugin_overview",
         "wp_component_intel",
+        "wp_workspace_static_checks",
+        "wp_workspace_run_checks",
         "web_search",
         "web_fetch_extract",
         "web_research_get",
@@ -96,7 +124,7 @@ def test_registry_completeness_and_derived_sets() -> None:
         "wp_seo_autopilot",
     }.issubset(DEEP_PHASE_TOOLS)
     assert "wp_seo_audit" not in DEEP_PHASE_TOOLS
-    assert len(DEEP_PHASE_TOOLS) == 35
+    assert len(DEEP_PHASE_TOOLS) == 34
     assert set(WP_TOOL_LABELS) == set(TOOL_REGISTRY)
     assert set(WP_TOOL_SHORT_LABELS) == set(TOOL_REGISTRY)
     assert all(WP_TOOL_LABELS[name].strip() for name in TOOL_REGISTRY)
@@ -118,11 +146,11 @@ def test_registry_completeness_and_derived_sets() -> None:
         "wp_shop_intel_security_audit",
     }
 
-    # Capability groups cover all 81 tools without duplicates
+    # Capability groups cover all 79 tools without duplicates
     cap_union: list[str] = []
     for tools_in_group in TOOL_CAPABILITIES.values():
         cap_union.extend(tools_in_group)
-    assert len(cap_union) == len(set(cap_union)) == 81
+    assert len(cap_union) == len(set(cap_union)) == 79
 
     # Upgraded schemas: mu_plugin kind + 7 scaffold templates
     for tool_name in (
@@ -315,3 +343,14 @@ def test_walk_component_tree_classifies_extensionless_files_correctly(tmp_path: 
     assert by_path["style.css"] == "file"
     assert by_path["templates"] == "directory"
     assert by_path["templates/front-page.html"] == "file"
+
+
+def test_export_openai_tools_filters_by_read_only_not_parallel_safe(monkeypatch) -> None:
+    from dataclasses import replace
+
+    patched = replace(TOOL_REGISTRY["wp_seo_audit"], parallel_safe=True, read_only=False)
+    monkeypatch.setitem(TOOL_REGISTRY, "wp_seo_audit", patched)
+    exported_names = {entry["name"] for entry in export_openai_tools(read_only_only=True)}
+    assert exported_names == set(READ_ONLY_TOOLS)
+    assert "wp_seo_audit" not in exported_names
+    assert isinstance(patched, ToolSpec)

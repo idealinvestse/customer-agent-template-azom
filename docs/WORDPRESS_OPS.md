@@ -278,8 +278,8 @@ Routes sit behind the existing login:
 | `POST /wp/<site_id>/ssh/deploy` | `WP_OPS_ADMIN` (Oscar only) | Save dedicated `*-wp-deployer` SSH settings & separate private key in `wp_deploy_ssh.json` and `ssh-deploy-keys/`. Does not touch `wp_ssh.json`. |
 | `GET /wp/<site_id>/changes` | `WP_OPS_READ` | Filterable Change Vault timeline (`wp_change_ledger.sqlite3`), Bridge health card, cache flush, timed maintenance, and plugin `.zip` download. |
 | `GET /wp/<site_id>/changes/<change_id>` | `WP_OPS_READ` | Pre/after SHA-256 snapshot verification, secret-scrubbed diff (`WP_OPS_ADMIN` + `CODE_EDIT`), dry-run, and Oscar rollback controls (`WP_OPS_RESTORE` + `AZOM_WP_RESTORE_ENABLED=1` in live). |
-| `GET /wp/<site_id>/plugins` (+ Oscar POST controls) | `WP_OPS_READ` (view) / Oscar (`WP_OPS_ADMIN`, + `WP_OPS_RESTORE` for rollback/quarantine) | Plugin inventory, canary/policy update planning & execution (`plu-*`), auto-update policy & drift (`pau-*`), MU-plugins & read-only drop-ins, diagnostics, and Bridge rollback / out-of-band SFTP quarantine (`plr-*`). |
-| `POST /wp/<site_id>/bridge/health`, `cache-flush`, `maintenance`, `GET /bridge/download-zip` | `WP_OPS_OPERATE` (health) / Oscar (`WP_OPS_ADMIN`) | Companion plugin `azom-ops-bridge` health telemetry, object/page cache flush, timed maintenance window, and deterministic `.zip` download. |
+| `GET /wp/<site_id>/plugins` (+ Oscar POST controls, incl. `/plugins/toggle`) | `WP_OPS_READ` (view) / Oscar (`WP_OPS_ADMIN`, + `WP_OPS_RESTORE` for rollback/quarantine) | Plugin inventory, canary/policy update planning & execution (`plu-*`), auto-update policy & drift (`pau-*`), Oscar-only plugin toggle (with `azom-ops-bridge` self-protection), MU-plugins & read-only drop-ins, diagnostics, and Bridge rollback / out-of-band SFTP quarantine (`plr-*`). |
+| `POST /wp/<site_id>/bridge/health`, `canary`, `cache-flush`, `maintenance`, `gc`, `GET /bridge/diagnostics`, `jobs/<job_id>`, `download-zip` | `WP_OPS_READ` (`health`, `diagnostics`, `jobs/<job_id>`) / `WP_OPS_OPERATE` (`canary`) / Oscar (`WP_OPS_ADMIN` for `cache-flush`, `maintenance`, `gc`, `download-zip`) | Companion plugin `azom-ops-bridge` v2.0.0 (`schema_version: 2`, 44 handlers): health & `vault_in_uploads`/drift status, zero-PII diagnostics, Woo funnel canary probe, scoped/full cache flush, timed maintenance (blocking Woo checkout/Store API), `azom-ops-vault/` GC, async job status, and deterministic `.zip` download (with `manifest.json`). |
 
 Agent read-only bridge, ledger, and plugin lifecycle tools: `wp_bridge_health`, `wp_list_translations`, `wp_change_history`, `wp_plugin_inventory`, `wp_mu_plugins_and_dropins`, `wp_plugin_diagnostics`, `wp_plan_plugin_updates`, `wp_plan_plugin_autoupdate`, `wp_plan_plugin_recovery`.
 
@@ -303,11 +303,11 @@ Operator steps: [`WP_LIVE_BRIDGE_ARCHITECTURE.md`](WP_LIVE_BRIDGE_ARCHITECTURE.m
 | Bot WP glue | `skills/ecom_ops/bot/{wp_intents,wp_session,wp_handlers,wp_turn,page_review_runtime,page_review_job,site_content,change_clarifier}.py` |
 | SSH settings overlay | `skills/ecom_ops/wp_ops/ssh_settings.py` |
 | Live file SSH, off unless enabled | `skills/ecom_ops/integrations/wp_files_ssh.py` (`integrations/wp/sftp_transport.py`) |
-| Companion Bridge, Plugin Lifecycle, Deploy SFTP, Change Vault & Rollback | `wordpress-plugin/azom-ops-bridge/`, `bin/build-wp-bridge-plugin.py`, `integrations/wp/{bridge_client,sftp_deploy_transport}.py`, `wp_ops/{change_ledger,rollback_service,deploy_orchestrator,plugin_policy,plugin_service}.py` |
+| Companion Bridge v2.0.0 (`schema_version: 2`, 44 handlers, `azom-ops-vault/`, `AZOM_BRIDGE_SECRET_PREVIOUS`), Plugin Lifecycle, Deploy SFTP, Change Vault & Rollback | `wordpress-plugin/azom-ops-bridge/`, `bin/build-wp-bridge-plugin.py`, `integrations/wp/{bridge_client,sftp_deploy_transport}.py`, `wp_ops/{change_ledger,rollback_service,deploy_orchestrator,plugin_policy,plugin_service}.py` |
 | Opt-in local WP runtime & render | `skills/ecom_ops/integrations/wp/{process_env,png_composite,http_guard,cdp_browser,sandbox_html,preview_scripts,preview_capture,sandbox_sqlite,local_runtime,sandbox_smoke,php_lint,runtime_fetch,component_reads}.py`, `integrations/wp/templates/*` (facades: `wp_runtime_fetch.py`, `wp_review_process.py`, `wp_local_runtime.py`, `wp_browser_smoke.py`, `wp_live_preview.py`, `wp_component_reads.py`), `bin/fetch-wp-runtime.py` |
 | CLI | `wp` in `skills/ecom_ops/cli.py` |
 | Dashboard | `infrastructure/dashboard/wp/*`, `infrastructure/dashboard/wp_routes.py` (facade) |
-| Tests | `tests/wp/` (feature-named suite + `conftest.py` + `_helpers.py`, incl. `tests/wp/test_wp_runtime_e2e.py`) |
+| Tests | `tests/wp/` (feature-named suite + `conftest.py` + `_helpers.py`, incl. `tests/wp/test_wp_bridge_v2_contracts.py` & `tests/wp/test_wp_runtime_e2e.py`) + `tests/php/run_tests.php` |
 
 ## Do / Do not
 

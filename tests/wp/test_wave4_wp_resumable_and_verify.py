@@ -37,6 +37,7 @@ from ecom_ops.wp_ops.files import LocalTree
 from ecom_ops.wp_ops.models import parse_site
 from ecom_ops.wp_ops.service import WpOpsService
 from ecom_ops.wp_ops.tools.loop_state import FileLoopState
+from ecom_ops.wp_ops.tools.registry import READ_ONLY_TOOLS
 
 
 def _call(name: str, args: dict[str, Any] | None = None) -> str:
@@ -545,9 +546,10 @@ def test_budget_stops_populate_stop_reason_completed_tools_and_resume_cue(
 
 def test_locked_contracts_preserved(monkeypatch: pytest.MonkeyPatch) -> None:
     assert FILE_LOOP_MAX_SECONDS == 60.0
-    assert len(WP_TOOL_SCHEMAS) == 11
-    assert len(TOOL_REGISTRY) == 81
-    assert len(PARALLEL_SAFE_TOOLS) == 45
+    assert len(WP_TOOL_SCHEMAS) == 16
+    assert len(TOOL_REGISTRY) == 79
+    assert len(PARALLEL_SAFE_TOOLS) == 47
+    assert len(READ_ONLY_TOOLS) == 47
     assert len(WP_TOOL_GUIDE) <= 7000
 
     monkeypatch.setenv("AZOM_USE_MOCK", "1")

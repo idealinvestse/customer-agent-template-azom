@@ -24,7 +24,7 @@ from ecom_ops.wp_ops.agent_tools import (
     run_bounded_file_tool_loop,
 )
 from ecom_ops.wp_ops.service import WpOpsService
-from ecom_ops.wp_ops.tools.registry import export_openai_tools
+from ecom_ops.wp_ops.tools.registry import READ_ONLY_TOOLS, export_openai_tools
 
 
 def _setup_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> WpAgentTools:
@@ -290,12 +290,22 @@ def test_catalog_list_products_returns_hints_on_overlong_and_empty_multiword_sea
 
 
 def test_export_openai_tools_and_registry_counts_preserved() -> None:
-    assert len(WP_TOOL_SCHEMAS) == 11
-    assert len(TOOL_REGISTRY) == 81
-    assert len(PARALLEL_SAFE_TOOLS) == 45
+    assert len(WP_TOOL_SCHEMAS) == 16
+    assert len(TOOL_REGISTRY) == 79
+    assert len(PARALLEL_SAFE_TOOLS) == 47
+    assert len(READ_ONLY_TOOLS) == 47
 
     all_exported = export_openai_tools()
-    assert len(all_exported) == 81
+    assert len(all_exported) == 79
+    removed_fe = {
+        "wp_apply_staging",
+        "wp_request_production",
+        "wp_deploy_production",
+        "wp_verify_change",
+        "wp_rollback_file",
+    }
+    assert removed_fe.isdisjoint(TOOL_REGISTRY)
+    assert {e["name"] for e in all_exported} == set(TOOL_REGISTRY)
     for entry in all_exported:
         assert entry["type"] == "function"
         assert isinstance(entry["name"], str) and entry["name"] in TOOL_REGISTRY
@@ -303,8 +313,8 @@ def test_export_openai_tools_and_registry_counts_preserved() -> None:
         assert isinstance(entry["parameters"], dict) and entry["parameters"].get("type") == "object"
 
     ro_exported = export_openai_tools(read_only_only=True)
-    assert len(ro_exported) == 45
-    assert {e["name"] for e in ro_exported} == set(PARALLEL_SAFE_TOOLS)
+    assert len(ro_exported) == 47
+    assert {e["name"] for e in ro_exported} == set(READ_ONLY_TOOLS)
 
     subset = export_openai_tools(
         ["wp_list_products", "wp_open_review_workspace", "wp_list_products", "nonexistent_tool"],

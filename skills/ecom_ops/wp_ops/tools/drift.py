@@ -181,7 +181,13 @@ def handle_list_sites(tools: Any, ctx: ToolContext, _arguments: dict[str, Any], 
     short_label="WordPress-status",
     schema={
         "type": "object",
-        "properties": {"site_id": {"type": "string", "pattern": SITE_ID_RE.pattern}},
+        "properties": {
+            "site_id": {
+                "type": "string",
+                "pattern": SITE_ID_RE.pattern,
+                "description": "Registrerat sajt-ID (t.ex. 'mock-staging' eller 'azom-no').",
+            }
+        },
         "additionalProperties": False,
     },
     outcome=_status_outcome,
@@ -246,7 +252,13 @@ def handle_site_status(
     short_label="Backupstatus",
     schema={
         "type": "object",
-        "properties": {"site_id": {"type": "string", "pattern": SITE_ID_RE.pattern}},
+        "properties": {
+            "site_id": {
+                "type": "string",
+                "pattern": SITE_ID_RE.pattern,
+                "description": "Registrerat sajt-ID (t.ex. 'mock-staging' eller 'azom-no').",
+            }
+        },
         "additionalProperties": False,
     },
     outcome=count_outcome("backups", "backups", "backupstatus läst"),
@@ -301,7 +313,13 @@ def handle_backup_status(tools: Any, ctx: ToolContext, _arguments: dict[str, Any
     short_label="Säkerhetsfynd",
     schema={
         "type": "object",
-        "properties": {"site_id": {"type": "string", "pattern": SITE_ID_RE.pattern}},
+        "properties": {
+            "site_id": {
+                "type": "string",
+                "pattern": SITE_ID_RE.pattern,
+                "description": "Registrerat sajt-ID (t.ex. 'mock-staging' eller 'azom-no').",
+            }
+        },
         "additionalProperties": False,
     },
     outcome=_security_outcome,
@@ -349,12 +367,17 @@ def handle_security_findings(
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string", "pattern": SITE_ID_RE.pattern},
+            "site_id": {
+                "type": "string",
+                "pattern": SITE_ID_RE.pattern,
+                "description": "Registrerat sajt-ID (valfritt om sticky site_id finns).",
+            },
             "component_filter": {
                 "type": "array",
                 "items": {"type": "string", "enum": sorted(COMPONENTS)},
                 "maxItems": 3,
                 "uniqueItems": True,
+                "description": "Komponenter som ingår i förhandsgranskningen ('core', 'plugins', 'themes').",
             },
         },
         "additionalProperties": False,
@@ -401,8 +424,16 @@ def handle_prepare_update_plan(
     schema={
         "type": "object",
         "properties": {
-            "site_id": {"type": "string", "pattern": SITE_ID_RE.pattern},
-            "backup_id": {"type": "string", "pattern": r"^bk-[a-f0-9]{12}$"},
+            "site_id": {
+                "type": "string",
+                "pattern": SITE_ID_RE.pattern,
+                "description": "Registrerat sajt-ID (valfritt om sticky site_id finns).",
+            },
+            "backup_id": {
+                "type": "string",
+                "pattern": r"^bk-[a-f0-9]{12}$",
+                "description": "Backup-ID på formatet 'bk-<12 hextecken>' från wp_backup_status.",
+            },
         },
         "required": ["backup_id"],
         "additionalProperties": False,
@@ -452,7 +483,13 @@ def handle_prepare_restore_plan(
     short_label="Öppna driftärenden",
     schema={
         "type": "object",
-        "properties": {"site_id": {"type": "string", "pattern": SITE_ID_RE.pattern}},
+        "properties": {
+            "site_id": {
+                "type": "string",
+                "pattern": SITE_ID_RE.pattern,
+                "description": "Registrerat sajt-ID (t.ex. 'mock-staging' eller 'azom-no').",
+            }
+        },
         "additionalProperties": False,
     },
     outcome=count_outcome("operations", "öppna driftärenden", "driftärenden listade"),

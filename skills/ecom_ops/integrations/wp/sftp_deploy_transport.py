@@ -160,9 +160,10 @@ class SshDeployTransport:
             raise TransportError("SshIdentityRejected") from exc
 
     def _parse_host_key(self, host: str) -> paramiko.PKey:
+        invalid_host_key = getattr(paramiko.hostkeys, "InvalidHostKey", paramiko.SSHException)
         try:
             entry = HostKeyEntry.from_line(f"{host} {self.host_public_key}", None)
-        except (TypeError, ValueError, paramiko.SSHException) as exc:
+        except (TypeError, ValueError, paramiko.SSHException, invalid_host_key) as exc:
             raise TransportError("SshHostKeyMissing") from exc
         if not entry or not entry.key:
             raise TransportError("SshHostKeyMissing")

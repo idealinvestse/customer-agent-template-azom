@@ -1193,57 +1193,90 @@ def _reply_from_result(value: dict | None) -> BotReply:
     )
 
 
+_IN_FLIGHT_DELIVERIES: set[str] = set()
+_IN_FLIGHT_DELIVERIES_LOCK = threading.Lock()
+
+
+def _try_claim_delivery(job_id: str) -> bool:
+    with _IN_FLIGHT_DELIVERIES_LOCK:
+        if job_id in _IN_FLIGHT_DELIVERIES:
+            return False
+        _IN_FLIGHT_DELIVERIES.add(job_id)
+        return True
+
+
+def _release_delivery(job_id: str) -> None:
+    with _IN_FLIGHT_DELIVERIES_LOCK:
+        _IN_FLIGHT_DELIVERIES.discard(job_id)
+
+
 def _deliver_job_result(token: str, store: TelegramJobStore, job: dict) -> bool:
-    reply = _reply_from_result(job.get("result"))
-    payload = job.get("payload") or {}
-    job_image_paths = [
-        str(p).strip()
-        for p in (payload.get("image_paths") or [])
-        if isinstance(p, str) and str(p).strip()
-    ]
-    title = sanitize_status_fragment(
-        payload.get("text")
-        or payload.get("data")
-        or ("Skärmdump" if job_image_paths else ""),
-        max_len=72,
-    )
-    live = _LiveTelegramTurn(
-        token,
-        job["chat_id"],
-        job_store=store,
-        job_id=job["job_id"],
-        status_message_id=job.get("status_message_id"),
-        answer_message_ids=job.get("answer_message_ids") or [],
-        task_id=job.get("task_id"),
-        kind=str(job.get("kind") or "read_turn"),
-        title=title,
-        reply_to_message_id=payload.get("source_message_id"),
-        rate_limiter=_DEFAULT_RATE_LIMITER,
-    )
+    job_id = str(job["job_id"])
+    if not _try_claim_delivery(job_id):
+        return False
     try:
-        for ev in store.events(job["job_id"], limit=10):
-            summary = str(ev.get("summary") or "").strip()
-            if summary:
-                live.board.record(summary)
-    except Exception:
-        pass
-    job_state = str(job.get("state") or "completed")
-    synced = live.finish(
-        reply,
-        ok=(job_state == "completed"),
-        cancelled=(job_state == "cancelled"),
-        error_class=job.get("failure_class"),
-    )
-    if synced:
-        store.mark_delivered(job["job_id"])
-    else:
-        record_attempt = getattr(store, "record_delivery_attempt", None)
-        if callable(record_attempt):
+        get_job_fn = getattr(store, "get_job", None)
+        if callable(get_job_fn):
             try:
-                _call_supported(record_attempt, job["job_id"])
+                refreshed = get_job_fn(job_id)
             except Exception:
-                pass
-    return synced
+                refreshed = None
+            if isinstance(refreshed, dict):
+                if str(refreshed.get("delivery_state") or "") == "delivered":
+                    return True
+                job = refreshed
+        reply = _reply_from_result(job.get("result"))
+        payload = job.get("payload") or {}
+        job_image_paths = [
+            str(p).strip()
+            for p in (payload.get("image_paths") or [])
+            if isinstance(p, str) and str(p).strip()
+        ]
+        title = sanitize_status_fragment(
+            payload.get("text")
+            or payload.get("data")
+            or ("Skärmdump" if job_image_paths else ""),
+            max_len=72,
+        )
+        live = _LiveTelegramTurn(
+            token,
+            job["chat_id"],
+            job_store=store,
+            job_id=job_id,
+            status_message_id=job.get("status_message_id"),
+            answer_message_ids=job.get("answer_message_ids") or [],
+            task_id=job.get("task_id"),
+            kind=str(job.get("kind") or "read_turn"),
+            title=title,
+            reply_to_message_id=payload.get("source_message_id"),
+            rate_limiter=_DEFAULT_RATE_LIMITER,
+        )
+        try:
+            for ev in store.events(job_id, limit=10):
+                summary = str(ev.get("summary") or "").strip()
+                if summary:
+                    live.board.record(summary)
+        except Exception:
+            pass
+        job_state = str(job.get("state") or "completed")
+        synced = live.finish(
+            reply,
+            ok=(job_state == "completed"),
+            cancelled=(job_state == "cancelled"),
+            error_class=job.get("failure_class"),
+        )
+        if synced:
+            store.mark_delivered(job_id)
+        else:
+            record_attempt = getattr(store, "record_delivery_attempt", None)
+            if callable(record_attempt):
+                try:
+                    _call_supported(record_attempt, job_id)
+                except Exception:
+                    pass
+        return synced
+    finally:
+        _release_delivery(job_id)
 
 
 def _preflight_action_job(
@@ -1368,182 +1401,207 @@ def _process_job(
     finish_ok = True
     finish_cancelled = False
     finish_error_class: str | None = None
+    delivery_claimed = False
     try:
         try:
-            _api(token, "sendChatAction", _http_timeout=4, chat_id=chat_id, action="typing")
-        except Exception:
-            pass
-        progress("Arbetet körs i bakgrunden.")
-        action_started = False
-        if job.get("kind") == "action":
-            # Respect cancellation while the action is queued or waiting for
-            # its serialization lock; after this checkpoint it is too late.
-            checkpoint()
-            lock_key = _action_lock_key(job, handler)
-            acquire_lock = getattr(store, "acquire_resource_lock", None)
-            release_lock = getattr(store, "release_resource_lock", None)
-            with _action_lock(lock_key):
+            try:
+                _api(token, "sendChatAction", _http_timeout=4, chat_id=chat_id, action="typing")
+            except Exception:
+                pass
+            progress("Arbetet körs i bakgrunden.")
+            action_started = False
+            if job.get("kind") == "action":
+                # Respect cancellation while the action is queued or waiting for
+                # its serialization lock; after this checkpoint it is too late.
                 checkpoint()
-                db_lock_acquired = False
-                if callable(acquire_lock):
-                    deadline = time.monotonic() + 30.0
-                    while not db_lock_acquired:
-                        checkpoint()
-                        db_lock_acquired = bool(
-                            _invoke_resource_lock_fn(acquire_lock, lock_key, job_id)
-                        )
-                        if db_lock_acquired or time.monotonic() >= deadline:
-                            break
-                        time.sleep(0.1)
-                try:
-                    if callable(acquire_lock) and not db_lock_acquired:
-                        reply = BotReply(
-                            text=(
-                                "En annan godkänd åtgärd på samma resurs pågår redan. "
-                                "Försök igen om en stund."
+                lock_key = _action_lock_key(job, handler)
+                acquire_lock = getattr(store, "acquire_resource_lock", None)
+                release_lock = getattr(store, "release_resource_lock", None)
+                with _action_lock(lock_key):
+                    checkpoint()
+                    db_lock_acquired = False
+                    if callable(acquire_lock):
+                        deadline = time.monotonic() + 30.0
+                        while not db_lock_acquired:
+                            checkpoint()
+                            db_lock_acquired = bool(
+                                _invoke_resource_lock_fn(acquire_lock, lock_key, job_id)
                             )
-                        )
-                    else:
-                        progress("Kontrollerar åtgärd, behörighet och aktuell bekräftelse.")
-                        preflight_failure = _preflight_action_job(
-                            handler, job, store=store
-                        )
-                        if preflight_failure:
-                            reply = BotReply(text=preflight_failure)
+                            if db_lock_acquired or time.monotonic() >= deadline:
+                                break
+                            time.sleep(0.1)
+                    try:
+                        if callable(acquire_lock) and not db_lock_acquired:
+                            reply = BotReply(
+                                text=(
+                                    "En annan godkänd åtgärd på samma resurs pågår redan. "
+                                    "Försök igen om en stund."
+                                )
+                            )
                         else:
-                            if not store.mark_side_effect_started(job_id):
-                                raise ChatCancelled()
-                            action_started = True
-                            progress("Godkänd åtgärd körs.")
-                            if payload.get("type") == "callback":
-                                reply = as_reply(
-                                    _call_supported(
-                                        handler.handle_callback,
-                                        chat_id,
-                                        str(payload.get("data") or ""),
-                                        on_progress=progress,
-                                        task_id=job.get("task_id"),
-                                    )
-                                )
+                            progress("Kontrollerar åtgärd, behörighet och aktuell bekräftelse.")
+                            preflight_failure = _preflight_action_job(
+                                handler, job, store=store
+                            )
+                            if preflight_failure:
+                                reply = BotReply(text=preflight_failure)
                             else:
-                                reply = as_reply(
-                                    _call_supported(
-                                        handler.handle,
-                                        chat_id,
-                                        str(payload.get("text") or ""),
-                                        on_progress=progress,
-                                        on_stream_clear=live.on_stream_clear,
-                                        on_phase_change=live.on_phase_change,
-                                        task_id=job.get("task_id"),
-                                        image_paths=job_image_paths or None,
+                                if not store.mark_side_effect_started(job_id):
+                                    raise ChatCancelled()
+                                action_started = True
+                                progress("Godkänd åtgärd körs.")
+                                if payload.get("type") == "callback":
+                                    reply = as_reply(
+                                        _call_supported(
+                                            handler.handle_callback,
+                                            chat_id,
+                                            str(payload.get("data") or ""),
+                                            on_progress=progress,
+                                            task_id=job.get("task_id"),
+                                        )
                                     )
-                                )
-                finally:
-                    if db_lock_acquired and callable(release_lock):
-                        try:
-                            _invoke_resource_lock_fn(release_lock, lock_key, job_id)
-                        except Exception:
-                            pass
-        elif job.get("kind") == "page_review":
-            from ecom_ops.bot.page_review_job import run_page_review_job
+                                else:
+                                    reply = as_reply(
+                                        _call_supported(
+                                            handler.handle,
+                                            chat_id,
+                                            str(payload.get("text") or ""),
+                                            on_progress=progress,
+                                            on_stream_clear=live.on_stream_clear,
+                                            on_phase_change=live.on_phase_change,
+                                            task_id=job.get("task_id"),
+                                            image_paths=job_image_paths or None,
+                                        )
+                                    )
+                    finally:
+                        if db_lock_acquired and callable(release_lock):
+                            try:
+                                _invoke_resource_lock_fn(release_lock, lock_key, job_id)
+                            except Exception:
+                                pass
+            elif job.get("kind") == "page_review":
+                from ecom_ops.bot.page_review_job import run_page_review_job
 
-            reply = as_reply(
-                run_page_review_job(
-                    handler,
-                    job,
-                    progress=progress,
-                    on_checkpoint=checkpoint,
+                reply = as_reply(
+                    run_page_review_job(
+                        handler,
+                        job,
+                        progress=progress,
+                        on_checkpoint=checkpoint,
+                    )
                 )
-            )
-        elif payload.get("type") == "callback":
-            reply = as_reply(
-                _call_supported(
-                    handler.handle_callback,
-                    chat_id,
-                    str(payload.get("data") or ""),
-                    on_progress=progress,
-                    on_text_delta=live.on_text_delta,
-                    on_text_reset=live.on_text_reset,
-                    on_stream_clear=live.on_stream_clear,
-                    on_phase_change=live.on_phase_change,
-                    on_checkpoint=checkpoint,
-                    task_id=job.get("task_id"),
+            elif payload.get("type") == "callback":
+                reply = as_reply(
+                    _call_supported(
+                        handler.handle_callback,
+                        chat_id,
+                        str(payload.get("data") or ""),
+                        on_progress=progress,
+                        on_text_delta=live.on_text_delta,
+                        on_text_reset=live.on_text_reset,
+                        on_stream_clear=live.on_stream_clear,
+                        on_phase_change=live.on_phase_change,
+                        on_checkpoint=checkpoint,
+                        task_id=job.get("task_id"),
+                    )
                 )
-            )
-        else:
-            reply = as_reply(
-                _call_supported(
-                    handler.handle,
-                    chat_id,
-                    str(payload.get("text") or ""),
-                    on_progress=progress,
-                    on_text_delta=live.on_text_delta,
-                    on_text_reset=live.on_text_reset,
-                    on_stream_clear=live.on_stream_clear,
-                    on_phase_change=live.on_phase_change,
-                    on_checkpoint=checkpoint,
-                    task_id=job.get("task_id"),
-                    image_paths=job_image_paths or None,
+            else:
+                reply = as_reply(
+                    _call_supported(
+                        handler.handle,
+                        chat_id,
+                        str(payload.get("text") or ""),
+                        on_progress=progress,
+                        on_text_delta=live.on_text_delta,
+                        on_text_reset=live.on_text_reset,
+                        on_stream_clear=live.on_stream_clear,
+                        on_phase_change=live.on_phase_change,
+                        on_checkpoint=checkpoint,
+                        task_id=job.get("task_id"),
+                        image_paths=job_image_paths or None,
+                    )
                 )
+            cancelled = store.cancel_requested(job_id)
+            if cancelled:
+                reply = BotReply(text="Arbetet avbröts vid en säker kontrollpunkt.")
+                state = "cancelled"
+                finish_ok = False
+                finish_cancelled = True
+            elif job.get("kind") == "action" and reply.text.strip().lower().startswith("misslyckades"):
+                state = "needs_reconciliation"
+                finish_ok = False
+            else:
+                state = "completed"
+                finish_ok = True
+            delivery_claimed = _try_claim_delivery(job_id)
+            _call_supported(
+                store.complete_job,
+                job_id,
+                _result_for_reply(reply),
+                state=state,
+                initial_delivery_delay_seconds=15.0,
             )
-        cancelled = store.cancel_requested(job_id)
-        if cancelled:
+        except ChatCancelled:
             reply = BotReply(text="Arbetet avbröts vid en säker kontrollpunkt.")
-            state = "cancelled"
+            if not delivery_claimed:
+                delivery_claimed = _try_claim_delivery(job_id)
+            _call_supported(
+                store.complete_job,
+                job_id,
+                _result_for_reply(reply),
+                state="cancelled",
+                initial_delivery_delay_seconds=15.0,
+            )
             finish_ok = False
             finish_cancelled = True
-        elif job.get("kind") == "action" and reply.text.strip().lower().startswith("misslyckades"):
-            state = "needs_reconciliation"
-            finish_ok = False
-        else:
-            state = "completed"
-            finish_ok = True
-        store.complete_job(job_id, _result_for_reply(reply), state=state)
-    except ChatCancelled:
-        reply = BotReply(text="Arbetet avbröts vid en säker kontrollpunkt.")
-        store.complete_job(job_id, _result_for_reply(reply), state="cancelled")
-        finish_ok = False
-        finish_cancelled = True
-    except Exception as exc:
-        # Keep provider response bodies, arguments, and credentials out of logs.
-        print(f"Telegram job {job_id[:8]} failed ({type(exc).__name__})", file=sys.stderr)
-        uncertain = job.get("kind") == "action" and locals().get("action_started", False)
-        reply = BotReply(
-            text=(
-                "Ett godkänt jobb stoppades efter att åtgärden kan ha startat. "
-                "Utfallet behöver kontrolleras manuellt; systemet kör inte om den automatiskt."
-                if uncertain
-                else "Ett tekniskt fel stoppade jobbet. Försök igen eller kontakta Oscar."
+        except Exception as exc:
+            # Keep provider response bodies, arguments, and credentials out of logs.
+            print(f"Telegram job {job_id[:8]} failed ({type(exc).__name__})", file=sys.stderr)
+            uncertain = job.get("kind") == "action" and locals().get("action_started", False)
+            reply = BotReply(
+                text=(
+                    "Ett godkänt jobb stoppades efter att åtgärden kan ha startat. "
+                    "Utfallet behöver kontrolleras manuellt; systemet kör inte om den automatiskt."
+                    if uncertain
+                    else "Ett tekniskt fel stoppade jobbet. Försök igen eller kontakta Oscar."
+                )
             )
-        )
-        finish_ok = False
-        finish_cancelled = False
-        finish_error_class = type(exc).__name__[:80]
-        store.complete_job(
-            job_id,
-            _result_for_reply(reply),
-            state="needs_reconciliation" if uncertain else "failed",
-            failure_class=finish_error_class,
-        )
-    try:
-        synced = live.finish(
-            reply,
-            ok=finish_ok,
-            cancelled=finish_cancelled,
-            error_class=finish_error_class,
-        )
-        if synced:
-            store.mark_delivered(job_id)
-        else:
-            record_attempt = getattr(store, "record_delivery_attempt", None)
-            if callable(record_attempt):
-                try:
-                    _call_supported(record_attempt, job_id)
-                except Exception:
-                    pass
-    except Exception:
-        # Result and Telegram message ids remain in SQLite for outbox retry.
-        print(f"Telegram job {job_id[:8]} delivery deferred", file=sys.stderr)
+            finish_ok = False
+            finish_cancelled = False
+            finish_error_class = type(exc).__name__[:80]
+            if not delivery_claimed:
+                delivery_claimed = _try_claim_delivery(job_id)
+            _call_supported(
+                store.complete_job,
+                job_id,
+                _result_for_reply(reply),
+                state="needs_reconciliation" if uncertain else "failed",
+                failure_class=finish_error_class,
+                initial_delivery_delay_seconds=15.0,
+            )
+        try:
+            if delivery_claimed:
+                synced = live.finish(
+                    reply,
+                    ok=finish_ok,
+                    cancelled=finish_cancelled,
+                    error_class=finish_error_class,
+                )
+                if synced:
+                    store.mark_delivered(job_id)
+                else:
+                    record_attempt = getattr(store, "record_delivery_attempt", None)
+                    if callable(record_attempt):
+                        try:
+                            _call_supported(record_attempt, job_id)
+                        except Exception:
+                            pass
+        except Exception:
+            # Result and Telegram message ids remain in SQLite for outbox retry.
+            print(f"Telegram job {job_id[:8]} delivery deferred", file=sys.stderr)
+    finally:
+        if delivery_claimed:
+            _release_delivery(job_id)
 
     trigger_txt = str(payload.get("data") or payload.get("text") or "").lower()
     if "oauth" in trigger_txt or "xai" in trigger_txt or "x.ai" in trigger_txt or "grok" in trigger_txt:

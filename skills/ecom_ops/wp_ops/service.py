@@ -9,6 +9,8 @@ sets ``AZOM_WP_FILES_SSH=1``.
 
 from __future__ import annotations
 
+import inspect
+import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -100,6 +102,7 @@ class WpOpsService:
             uptime=self.uptime,
             rest=self.rest,
             clock=self.clock,
+            bridge_factory=self.bridge_factory,
         )
 
     def list_sites(self, *, actor: str) -> WpOpsResult:
@@ -140,6 +143,7 @@ class WpOpsService:
             uptime=self.uptime,
             rest=self.rest,
             clock=self.clock,
+            bridge_factory=self.bridge_factory,
         )
         state = health.safe_state()
         if isinstance(state, WpOpsResult):
@@ -657,6 +661,7 @@ class WpOpsService:
         actor: str,
         category: str | None = None,
         status: str | None = None,
+        batch_id: str | None = None,
         limit: int = 50,
     ) -> WpOpsResult:
         denied = self._policy().require(actor, Permission.WP_OPS_READ, action="wp_ops_changes_list")
@@ -665,7 +670,7 @@ class WpOpsService:
         from ecom_ops.wp_ops.change_ledger import ChangeLedger
 
         rows = ChangeLedger(data_dir=self.data_dir).list_changes(
-            site_id, category=category, status=status, limit=limit
+            site_id, category=category, status=status, batch_id=batch_id, limit=limit
         )
         return WpOpsResult(ok=True, message="changes", data={"changes": rows, "live_calls": False})
 
@@ -766,106 +771,397 @@ class WpOpsService:
 
         return bridge_client_for_site(site)
 
-    def bridge_health(self, site_id: str, *, actor: str) -> WpOpsResult:
-        denied = self._policy().require(actor, Permission.WP_OPS_READ, action="wp_ops_bridge_health")
+    def _bridge_resolve(
+        self,
+        site_id: str,
+        *,
+        actor: str,
+        permission: Permission,
+        action: str,
+        check_deploy_kill: bool = False,
+        check_plugin_kill: bool = False,
+    ) -> tuple[Site | None, Any | None, WpOpsResult | None]:
+        if check_deploy_kill and env_flag("AZOM_WP_DEPLOY_KILL"):
+            return (
+                None,
+                None,
+                WpOpsResult(
+                    ok=False,
+                    message="Nödstopp (AZOM_WP_DEPLOY_KILL) är aktivt.",
+                    data={"error_class": "DeployKillSwitchActive", "live_calls": False},
+                ),
+            )
+        if check_plugin_kill and env_flag("AZOM_WP_PLUGIN_MUTATE_KILL"):
+            return (
+                None,
+                None,
+                WpOpsResult(
+                    ok=False,
+                    message="Nödstopp för plugin-ändringar (AZOM_WP_PLUGIN_MUTATE_KILL) är aktivt.",
+                    data={"error_class": "PluginMutateKillSwitchActive", "live_calls": False},
+                ),
+            )
+        denied = self._policy().require(actor, permission, action=action)
         if denied is not None:
-            return denied
+            return None, None, denied
         sites, config_err = self._policy().load_all_sites()
         if config_err is not None:
-            return config_err
+            return None, None, config_err
         site = site_by_id(sites, site_id)
         if site is None:
-            return WpOpsResult(ok=False, message="Unknown site", data={"error_class": "UnknownSite"})
-
+            return (
+                None,
+                None,
+                WpOpsResult(
+                    ok=False,
+                    message="Unknown site",
+                    data={"error_class": "UnknownSite", "site_id": site_id, "live_calls": False},
+                ),
+            )
         client = self._bridge_client_for_site(site)
         if client is None:
-            return WpOpsResult(
+            return (
+                None,
+                None,
+                WpOpsResult(
+                    ok=False,
+                    message="Azom Ops Bridge är inte aktiverad eller saknar hemlighet.",
+                    data={"error_class": "BridgeUnconfigured", "site_id": site.id, "live_calls": False},
+                ),
+            )
+        return site, client, None
+
+    def _bridge_read(
+        self,
+        site_id: str,
+        *,
+        actor: str,
+        action: str,
+        fn: Callable[[Any], Any],
+        result_key: str,
+        ok_message: str,
+        err_prefix: str,
+        extra_data: dict[str, Any] | None = None,
+    ) -> WpOpsResult:
+        site, client, err = self._bridge_resolve(
+            site_id,
+            actor=actor,
+            permission=Permission.WP_OPS_READ,
+            action=action,
+        )
+        if err is not None or site is None or client is None:
+            return err or WpOpsResult(
                 ok=False,
                 message="Azom Ops Bridge är inte aktiverad eller saknar hemlighet.",
                 data={"error_class": "BridgeUnconfigured", "live_calls": False},
             )
+        live_calls = bool(getattr(client, "is_live", False))
         try:
-            health = client.health()
+            payload = fn(client)
         except Exception as exc:
             return WpOpsResult(
                 ok=False,
-                message=f"Bridge-hälsokontroll misslyckades: {str(exc)[:160]}",
-                data={"error_class": "BridgeError", "live_calls": client.is_live},
+                message=f"{err_prefix}: {str(exc)[:160]}",
+                data={"error_class": "BridgeError", "site_id": site.id, "live_calls": live_calls},
             )
-        return WpOpsResult(
-            ok=True,
-            message="Bridge-hälsokontroll klar",
-            data={"health": health, "site_id": site.id, "live_calls": client.is_live},
+        data: dict[str, Any] = {
+            result_key: payload,
+            "site_id": site.id,
+            "live_calls": live_calls,
+        }
+        if extra_data:
+            data.update(extra_data)
+        return WpOpsResult(ok=True, message=ok_message, data=data)
+
+    def bridge_health(self, site_id: str, *, actor: str) -> WpOpsResult:
+        return self._bridge_read(
+            site_id,
+            actor=actor,
+            action="wp_ops_bridge_health",
+            fn=lambda client: client.health(),
+            result_key="health",
+            ok_message="Bridge-hälsokontroll klar",
+            err_prefix="Bridge-hälsokontroll misslyckades",
         )
 
     def bridge_translations(
         self, site_id: str, *, post_id: int | None = None, actor: str
     ) -> WpOpsResult:
-        denied = self._policy().require(
-            actor, Permission.WP_OPS_READ, action="wp_ops_bridge_translations"
+        return self._bridge_read(
+            site_id,
+            actor=actor,
+            action="wp_ops_bridge_translations",
+            fn=lambda client: client.translations(post_id=post_id),
+            result_key="translations",
+            ok_message="Översättningar hämtade",
+            err_prefix="Översättningsläsning misslyckades",
         )
-        if denied is not None:
-            return denied
-        sites, config_err = self._policy().load_all_sites()
-        if config_err is not None:
-            return config_err
-        site = site_by_id(sites, site_id)
-        if site is None:
-            return WpOpsResult(ok=False, message="Unknown site", data={"error_class": "UnknownSite"})
 
-        client = self._bridge_client_for_site(site)
-        if client is None:
-            return WpOpsResult(
+    def bridge_capabilities(self, site_id: str, *, actor: str) -> WpOpsResult:
+        return self._bridge_read(
+            site_id,
+            actor=actor,
+            action="wp_ops_bridge_capabilities",
+            fn=lambda client: client.capabilities(),
+            result_key="capabilities",
+            ok_message="Bridge-kapaciteter hämtade",
+            err_prefix="Läsning av Bridge-kapaciteter misslyckades",
+        )
+
+    def bridge_revisions(
+        self, site_id: str, post_id: int | None = None, *, actor: str
+    ) -> WpOpsResult:
+        pid = int(post_id) if post_id is not None else None
+        return self._bridge_read(
+            site_id,
+            actor=actor,
+            action="wp_ops_bridge_revisions",
+            fn=lambda client: client.revisions(post_id=pid),
+            result_key="revisions",
+            ok_message="Revisioner hämtade",
+            err_prefix="Läsning av revisioner misslyckades",
+            extra_data={"post_id": pid},
+        )
+
+    def bridge_canary_probe(
+        self, site_id: str, *, actor: str, canary_paths: list[str] | None = None
+    ) -> WpOpsResult:
+        return self._bridge_read(
+            site_id,
+            actor=actor,
+            action="wp_ops_bridge_canary_probe",
+            fn=lambda client: client.canary_probe(canary_paths=canary_paths),
+            result_key="canary",
+            ok_message="Canary-probe körd via Azom Ops Bridge.",
+            err_prefix="Canary-probe misslyckades",
+        )
+
+    def bridge_files_tree(
+        self,
+        site_id: str,
+        *,
+        kind: str,
+        slug: str,
+        depth: int = 3,
+        max_entries: int = 250,
+        actor: str,
+    ) -> WpOpsResult:
+        return self._bridge_read(
+            site_id,
+            actor=actor,
+            action="wp_ops_bridge_files_tree",
+            fn=lambda client: client.files_tree(
+                kind=kind, slug=slug, depth=depth, max_entries=max_entries
+            ),
+            result_key="tree",
+            ok_message="Filträd hämtat via Bridge.",
+            err_prefix="Hämtning av filträd misslyckades",
+        )
+
+    def bridge_files_search(
+        self,
+        site_id: str,
+        *,
+        kind: str,
+        slug: str,
+        query: str,
+        mode: str = "literal",
+        max_matches: int = 50,
+        context_lines: int = 1,
+        actor: str,
+    ) -> WpOpsResult:
+        return self._bridge_read(
+            site_id,
+            actor=actor,
+            action="wp_ops_bridge_files_search",
+            fn=lambda client: client.files_search(
+                kind=kind,
+                slug=slug,
+                query=query,
+                mode=mode,
+                max_matches=max_matches,
+                context_lines=context_lines,
+            ),
+            result_key="search",
+            ok_message="Filsökning klar via Bridge.",
+            err_prefix="Filsökning via Bridge misslyckades",
+        )
+
+    def bridge_theme_architecture(
+        self, site_id: str, *, include_theme_json: bool = True, actor: str
+    ) -> WpOpsResult:
+        return self._bridge_read(
+            site_id,
+            actor=actor,
+            action="wp_ops_bridge_theme_architecture",
+            fn=lambda client: client.theme_architecture(include_theme_json=include_theme_json),
+            result_key="theme_architecture",
+            ok_message="Temaarkitektur hämtad via Bridge.",
+            err_prefix="Läsning av temaarkitektur misslyckades",
+        )
+
+    def bridge_woo_config(self, site_id: str, *, actor: str) -> WpOpsResult:
+        return self._bridge_read(
+            site_id,
+            actor=actor,
+            action="wp_ops_bridge_woo_config",
+            fn=lambda client: client.woo_config(),
+            result_key="woo_config",
+            ok_message="WooCommerce-konfiguration hämtad via Bridge.",
+            err_prefix="Läsning av WooCommerce-konfiguration misslyckades",
+        )
+
+    def bridge_woo_diagnostics(
+        self, site_id: str, *, log_lines: int = 80, actor: str
+    ) -> WpOpsResult:
+        return self._bridge_read(
+            site_id,
+            actor=actor,
+            action="wp_ops_bridge_woo_diagnostics",
+            fn=lambda client: client.woo_diagnostics(log_lines=log_lines),
+            result_key="woo_diagnostics",
+            ok_message="WooCommerce-diagnostik hämtad via Bridge.",
+            err_prefix="WooCommerce-diagnostik misslyckades",
+        )
+
+    def bridge_performance_diagnostics(self, site_id: str, *, actor: str) -> WpOpsResult:
+        return self._bridge_read(
+            site_id,
+            actor=actor,
+            action="wp_ops_bridge_performance",
+            fn=lambda client: client.performance_diagnostics(),
+            result_key="performance",
+            ok_message="Prestandadiagnostik hämtad via Bridge.",
+            err_prefix="Prestandadiagnostik misslyckades",
+        )
+
+    def bridge_log_summary(
+        self, site_id: str, *, log_lines: int = 150, actor: str
+    ) -> WpOpsResult:
+        return self._bridge_read(
+            site_id,
+            actor=actor,
+            action="wp_ops_bridge_log_summary",
+            fn=lambda client: client.log_summary(log_lines=log_lines),
+            result_key="log_summary",
+            ok_message="Loggsammanfattning hämtad via Bridge.",
+            err_prefix="Läsning av loggsammanfattning misslyckades",
+        )
+
+    def bridge_cron_status(self, site_id: str, *, actor: str) -> WpOpsResult:
+        return self._bridge_read(
+            site_id,
+            actor=actor,
+            action="wp_ops_bridge_cron",
+            fn=lambda client: client.cron_status(),
+            result_key="cron",
+            ok_message="WP-Cron-status hämtad via Bridge.",
+            err_prefix="Läsning av WP-Cron-status misslyckades",
+        )
+
+    def bridge_security_audit(
+        self, site_id: str, *, include_checksums: bool = False, actor: str
+    ) -> WpOpsResult:
+        return self._bridge_read(
+            site_id,
+            actor=actor,
+            action="wp_ops_bridge_security_audit",
+            fn=lambda client: client.security_audit(include_checksums=include_checksums),
+            result_key="security_audit",
+            ok_message="Säkerhetsgranskning hämtad via Bridge.",
+            err_prefix="Säkerhetsgranskning misslyckades",
+        )
+
+    def bridge_options_get(
+        self, site_id: str, *, keys: list[str] | None = None, actor: str
+    ) -> WpOpsResult:
+        return self._bridge_read(
+            site_id,
+            actor=actor,
+            action="wp_ops_bridge_options_get",
+            fn=lambda client: client.get_options(keys=keys),
+            result_key="options",
+            ok_message="WordPress-inställningar hämtade via Bridge.",
+            err_prefix="Läsning av WordPress-inställningar misslyckades",
+        )
+
+    def bridge_custom_styles_get(
+        self, site_id: str, *, kind: str = "custom_css", actor: str
+    ) -> WpOpsResult:
+        return self._bridge_read(
+            site_id,
+            actor=actor,
+            action="wp_ops_bridge_custom_styles_get",
+            fn=lambda client: client.get_custom_styles(kind=kind),
+            result_key="custom_styles",
+            ok_message="Anpassade stilar hämtade via Bridge.",
+            err_prefix="Läsning av anpassade stilar misslyckades",
+        )
+
+    def bridge_job_get(self, site_id: str, job_id: str, *, actor: str) -> WpOpsResult:
+        return self._bridge_read(
+            site_id,
+            actor=actor,
+            action="wp_ops_bridge_job_get",
+            fn=lambda client: client.get_job(job_id),
+            result_key="job",
+            ok_message="Jobbstatus hämtad via Bridge.",
+            err_prefix="Läsning av jobbstatus misslyckades",
+        )
+
+    def bridge_job_list(self, site_id: str, *, actor: str) -> WpOpsResult:
+        return self._bridge_read(
+            site_id,
+            actor=actor,
+            action="wp_ops_bridge_job_list",
+            fn=lambda client: client.list_jobs(),
+            result_key="jobs",
+            ok_message="Jobblista hämtad via Bridge.",
+            err_prefix="Läsning av jobblista misslyckades",
+        )
+
+    def bridge_cache_flush(
+        self,
+        site_id: str,
+        *,
+        scope: str = "all",
+        targets: list[Any] | None = None,
+        actor: str,
+    ) -> WpOpsResult:
+        site, client, err = self._bridge_resolve(
+            site_id,
+            actor=actor,
+            permission=Permission.WP_OPS_ADMIN,
+            action="wp_ops_bridge_cache",
+            check_deploy_kill=True,
+        )
+        if err is not None or site is None or client is None:
+            return err or WpOpsResult(
                 ok=False,
                 message="Azom Ops Bridge är inte aktiverad eller saknar hemlighet.",
                 data={"error_class": "BridgeUnconfigured", "live_calls": False},
             )
-        try:
-            payload = client.translations(post_id=post_id)
-        except Exception as exc:
-            return WpOpsResult(
-                ok=False,
-                message=f"Översättningsläsning misslyckades: {str(exc)[:160]}",
-                data={"error_class": "BridgeError", "live_calls": client.is_live},
-            )
-        return WpOpsResult(
-            ok=True,
-            message="Översättningar hämtade",
-            data={"translations": payload, "site_id": site.id, "live_calls": client.is_live},
-        )
-
-    def bridge_cache_flush(self, site_id: str, *, actor: str) -> WpOpsResult:
-        if env_flag("AZOM_WP_DEPLOY_KILL"):
-            return WpOpsResult(
-                ok=False,
-                message="Nödstopp (AZOM_WP_DEPLOY_KILL) är aktivt.",
-                data={"error_class": "DeployKillSwitchActive", "live_calls": False},
-            )
-        denied = self._policy().require(actor, Permission.WP_OPS_ADMIN, action="wp_ops_bridge_cache")
-        if denied is not None:
-            return denied
-        sites, config_err = self._policy().load_all_sites()
-        if config_err is not None:
-            return config_err
-        site = site_by_id(sites, site_id)
-        if site is None:
-            return WpOpsResult(ok=False, message="Unknown site", data={"error_class": "UnknownSite"})
         from ecom_ops.wp_ops.change_ledger import safe_record_change
 
-        client = self._bridge_client_for_site(site)
-        if client is None:
-            return WpOpsResult(
-                ok=False,
-                message="Azom Ops Bridge är inte aktiverad eller saknar hemlighet.",
-                data={"error_class": "BridgeUnconfigured", "live_calls": False},
-            )
+        live_calls = bool(getattr(client, "is_live", False))
         try:
-            res = client.flush_cache()
+            flush_fn = client.flush_cache
+            try:
+                params = inspect.signature(flush_fn).parameters
+            except (TypeError, ValueError):
+                params = {}
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if scope == "all" and targets is None and not (has_varkw or "scope" in params):
+                res = flush_fn()
+            elif has_varkw or ("scope" in params and "targets" in params):
+                res = flush_fn(scope=scope, targets=targets)
+            else:
+                res = flush_fn()
         except Exception as exc:
             return WpOpsResult(
                 ok=False,
                 message=f"Cache-rensning misslyckades: {str(exc)[:160]}",
-                data={"error_class": "BridgeError", "live_calls": client.is_live},
+                data={"error_class": "BridgeError", "live_calls": live_calls},
             )
         safe_record_change(
             data_dir=self.data_dir,
@@ -876,49 +1172,41 @@ class WpOpsService:
             actor=actor,
             summary=f"Cache rensad ({', '.join(res.get('flushed') or [])})",
             target_ref=f"cache:{site.id}",
-            before_data={"flushed": False},
+            before_data={"flushed": False, "scope": scope},
             after_data=res,
         )
         return WpOpsResult(
             ok=True,
             message="Cache rensad via Azom Ops Bridge.",
-            data={"result": res, "live_calls": client.is_live},
+            data={"result": res, "site_id": site.id, "live_calls": live_calls},
         )
 
     def bridge_maintenance(
         self, site_id: str, *, enabled: bool, duration_seconds: int = 300, actor: str
     ) -> WpOpsResult:
-        if env_flag("AZOM_WP_DEPLOY_KILL"):
-            return WpOpsResult(
-                ok=False,
-                message="Nödstopp (AZOM_WP_DEPLOY_KILL) är aktivt.",
-                data={"error_class": "DeployKillSwitchActive", "live_calls": False},
-            )
-        denied = self._policy().require(actor, Permission.WP_OPS_ADMIN, action="wp_ops_bridge_maint")
-        if denied is not None:
-            return denied
-        sites, config_err = self._policy().load_all_sites()
-        if config_err is not None:
-            return config_err
-        site = site_by_id(sites, site_id)
-        if site is None:
-            return WpOpsResult(ok=False, message="Unknown site", data={"error_class": "UnknownSite"})
-        from ecom_ops.wp_ops.change_ledger import safe_record_change
-
-        client = self._bridge_client_for_site(site)
-        if client is None:
-            return WpOpsResult(
+        site, client, err = self._bridge_resolve(
+            site_id,
+            actor=actor,
+            permission=Permission.WP_OPS_ADMIN,
+            action="wp_ops_bridge_maint",
+            check_deploy_kill=True,
+        )
+        if err is not None or site is None or client is None:
+            return err or WpOpsResult(
                 ok=False,
                 message="Azom Ops Bridge är inte aktiverad eller saknar hemlighet.",
                 data={"error_class": "BridgeUnconfigured", "live_calls": False},
             )
+        from ecom_ops.wp_ops.change_ledger import safe_record_change
+
+        live_calls = bool(getattr(client, "is_live", False))
         try:
             res = client.set_maintenance(enabled=enabled, duration_seconds=duration_seconds)
         except Exception as exc:
             return WpOpsResult(
                 ok=False,
                 message=f"Underhållsläge misslyckades: {str(exc)[:160]}",
-                data={"error_class": "BridgeError", "live_calls": client.is_live},
+                data={"error_class": "BridgeError", "live_calls": live_calls},
             )
         safe_record_change(
             data_dir=self.data_dir,
@@ -935,7 +1223,441 @@ class WpOpsService:
         return WpOpsResult(
             ok=True,
             message=f"Underhållsläge {'aktiverat' if enabled else 'avaktiverat'}.",
-            data={"result": res, "live_calls": client.is_live},
+            data={"result": res, "site_id": site.id, "live_calls": live_calls},
+        )
+
+    def bridge_vault_gc(
+        self,
+        site_id: str,
+        *,
+        max_snapshots: int = 50,
+        max_backup_bytes: int = 262_144_000,
+        actor: str,
+    ) -> WpOpsResult:
+        site, client, err = self._bridge_resolve(
+            site_id,
+            actor=actor,
+            permission=Permission.WP_OPS_ADMIN,
+            action="wp_ops_bridge_vault_gc",
+            check_deploy_kill=True,
+        )
+        if err is not None or site is None or client is None:
+            return err or WpOpsResult(
+                ok=False,
+                message="Azom Ops Bridge är inte aktiverad eller saknar hemlighet.",
+                data={"error_class": "BridgeUnconfigured", "live_calls": False},
+            )
+        live_calls = bool(getattr(client, "is_live", False))
+        try:
+            res = client.vault_gc(max_snapshots=max_snapshots, max_backup_bytes=max_backup_bytes)
+        except Exception as exc:
+            self._audit_raw(
+                actor,
+                action="wp_ops_bridge_vault_gc",
+                target_id=site.id,
+                success=False,
+                details={"error": str(exc)[:160], "live_calls": live_calls},
+            )
+            return WpOpsResult(
+                ok=False,
+                message=f"Valvrensning misslyckades: {str(exc)[:160]}",
+                data={"error_class": "BridgeError", "site_id": site.id, "live_calls": live_calls},
+            )
+        self._audit_raw(
+            actor,
+            action="wp_ops_bridge_vault_gc",
+            target_id=site.id,
+            success=True,
+            details={"max_snapshots": max_snapshots, "max_backup_bytes": max_backup_bytes, "live_calls": live_calls},
+        )
+        return WpOpsResult(
+            ok=True,
+            message="Bridge-valv rensat (GC).",
+            data={"result": res, "site_id": site.id, "live_calls": live_calls},
+        )
+
+    def bridge_options_apply(
+        self,
+        site_id: str,
+        *,
+        options: dict[str, Any],
+        expected_before_sha256: str = "",
+        actor: str,
+    ) -> WpOpsResult:
+        site, client, err = self._bridge_resolve(
+            site_id,
+            actor=actor,
+            permission=Permission.WP_OPS_ADMIN,
+            action="wp_ops_bridge_options_apply",
+            check_deploy_kill=True,
+        )
+        if err is not None or site is None or client is None:
+            return err or WpOpsResult(
+                ok=False,
+                message="Azom Ops Bridge är inte aktiverad eller saknar hemlighet.",
+                data={"error_class": "BridgeUnconfigured", "live_calls": False},
+            )
+        if not isinstance(options, dict) or not options:
+            return WpOpsResult(
+                ok=False,
+                message="options måste vara en icke-tom ordbok.",
+                data={"error_class": "InvalidOptions", "site_id": site.id, "live_calls": False},
+            )
+        from ecom_ops.wp_ops.change_ledger import safe_record_change
+
+        live_calls = bool(getattr(client, "is_live", False))
+        req_id = "chg-" + uuid.uuid4().hex[:12]
+        try:
+            res = client.apply_options(
+                change_id=req_id,
+                options=dict(options),
+                expected_before_sha256=str(expected_before_sha256 or "").strip(),
+            )
+        except Exception as exc:
+            self._audit_raw(
+                actor,
+                action="wp_ops_bridge_options_apply",
+                target_id=site.id,
+                success=False,
+                details={"keys": sorted(str(k) for k in options), "error": str(exc)[:160], "live_calls": live_calls},
+            )
+            return WpOpsResult(
+                ok=False,
+                message=f"Uppdatering av WordPress-inställningar misslyckades: {str(exc)[:160]}",
+                data={"error_class": "BridgeError", "site_id": site.id, "live_calls": live_calls},
+            )
+        if not isinstance(res, dict) or not res.get("ok"):
+            return WpOpsResult(
+                ok=False,
+                message=str((res or {}).get("error") or "Bridge nekade uppdatering av inställningar.")[:160],
+                data={"error_class": "BridgeError", "result": res, "site_id": site.id, "live_calls": live_calls},
+            )
+        before_opts = dict(res.get("before") or {})
+        after_opts = dict(res.get("after") or options)
+        before_sha = str(res.get("before_sha256") or "")
+        after_sha = str(res.get("after_sha256") or "")
+        ledger_row = safe_record_change(
+            data_dir=self.data_dir,
+            site_id=site.id,
+            environment=site.environment,
+            category="wp_option",
+            transport="bridge",
+            actor=actor,
+            summary=f"WP-inställningar uppdaterade ({', '.join(sorted(str(k) for k in options))})",
+            target_ref=f"wp_option:{','.join(sorted(str(k) for k in options))[:80]}",
+            before_data={"options": before_opts, "sha256": before_sha},
+            after_data={"options": after_opts, "sha256": after_sha},
+            metadata={
+                "bridge_change_id": req_id,
+                "keys": sorted(str(k) for k in options),
+                "before_sha256": before_sha,
+                "after_sha256": after_sha,
+            },
+        )
+        cid = str((ledger_row or {}).get("change_id") or "")
+        self._audit_raw(
+            actor,
+            action="wp_ops_bridge_options_apply",
+            target_id=site.id,
+            success=True,
+            details={"keys": sorted(str(k) for k in options), "change_id": cid, "live_calls": live_calls},
+        )
+        return WpOpsResult(
+            ok=True,
+            message=f"WordPress-inställningar uppdaterade (snapshot {cid or req_id}).",
+            data={"result": res, "change_id": cid, "site_id": site.id, "live_calls": live_calls},
+        )
+
+    def bridge_custom_styles_apply(
+        self,
+        site_id: str,
+        *,
+        kind: str = "custom_css",
+        content: str = "",
+        expected_before_sha256: str = "",
+        probe_health: bool = True,
+        actor: str,
+    ) -> WpOpsResult:
+        site, client, err = self._bridge_resolve(
+            site_id,
+            actor=actor,
+            permission=Permission.WP_OPS_ADMIN,
+            action="wp_ops_bridge_custom_styles_apply",
+            check_deploy_kill=True,
+        )
+        if err is not None or site is None or client is None:
+            return err or WpOpsResult(
+                ok=False,
+                message="Azom Ops Bridge är inte aktiverad eller saknar hemlighet.",
+                data={"error_class": "BridgeUnconfigured", "live_calls": False},
+            )
+        from ecom_ops.wp_ops.change_ledger import safe_record_change
+
+        style_kind = str(kind or "custom_css").strip() or "custom_css"
+        live_calls = bool(getattr(client, "is_live", False))
+        req_id = "chg-" + uuid.uuid4().hex[:12]
+        try:
+            res = client.apply_custom_styles(
+                change_id=req_id,
+                kind=style_kind,
+                content=content,
+                expected_before_sha256=str(expected_before_sha256 or "").strip(),
+                probe_health=bool(probe_health),
+            )
+        except Exception as exc:
+            self._audit_raw(
+                actor,
+                action="wp_ops_bridge_custom_styles_apply",
+                target_id=site.id,
+                success=False,
+                details={"kind": style_kind, "error": str(exc)[:160], "live_calls": live_calls},
+            )
+            return WpOpsResult(
+                ok=False,
+                message=f"Uppdatering av anpassade stilar misslyckades: {str(exc)[:160]}",
+                data={"error_class": "BridgeError", "site_id": site.id, "live_calls": live_calls},
+            )
+        if not isinstance(res, dict) or not res.get("ok"):
+            return WpOpsResult(
+                ok=False,
+                message=str((res or {}).get("error") or "Bridge nekade uppdatering av anpassade stilar.")[:160],
+                data={"error_class": "BridgeError", "result": res, "site_id": site.id, "live_calls": live_calls},
+            )
+        stylesheet = str(res.get("stylesheet") or site.id)
+        before_content = str(res.get("before") or "")
+        after_content = str(res.get("after") if res.get("after") is not None else content)
+        before_sha = str(res.get("before_sha256") or "")
+        after_sha = str(res.get("after_sha256") or "")
+        ledger_row = safe_record_change(
+            data_dir=self.data_dir,
+            site_id=site.id,
+            environment=site.environment,
+            category="theme_styles",
+            transport="bridge",
+            actor=actor,
+            summary=f"Temastilar ({style_kind}) uppdaterade för {stylesheet}",
+            target_ref=f"theme_styles:{style_kind}:{stylesheet}",
+            before_data={
+                "kind": style_kind,
+                "stylesheet": stylesheet,
+                "content": before_content,
+                "sha256": before_sha,
+            },
+            after_data={
+                "kind": style_kind,
+                "stylesheet": stylesheet,
+                "content": after_content,
+                "sha256": after_sha,
+            },
+            metadata={
+                "kind": style_kind,
+                "stylesheet": stylesheet,
+                "bridge_change_id": req_id,
+                "before_sha256": before_sha,
+                "after_sha256": after_sha,
+            },
+        )
+        cid = str((ledger_row or {}).get("change_id") or "")
+        self._audit_raw(
+            actor,
+            action="wp_ops_bridge_custom_styles_apply",
+            target_id=site.id,
+            success=True,
+            details={"kind": style_kind, "stylesheet": stylesheet, "change_id": cid, "live_calls": live_calls},
+        )
+        return WpOpsResult(
+            ok=True,
+            message=f"Temastilar ({style_kind}) uppdaterade (snapshot {cid or req_id}).",
+            data={"result": res, "change_id": cid, "site_id": site.id, "live_calls": live_calls},
+        )
+
+    def bridge_plugin_toggle(
+        self,
+        site_id: str,
+        *,
+        plugin_file: str,
+        active: bool,
+        probe_health: bool = True,
+        actor: str,
+    ) -> WpOpsResult:
+        from ecom_ops.wp_ops.plugin_policy import is_bridge_plugin
+
+        clean_plugin = str(plugin_file or "").strip()
+        if not clean_plugin or ".." in clean_plugin:
+            return WpOpsResult(
+                ok=False,
+                message="Ogiltig plugin_file.",
+                data={"error_class": "InvalidTarget", "site_id": site_id, "executed": False, "live_calls": False},
+            )
+        if is_bridge_plugin(clean_plugin):
+            return WpOpsResult(
+                ok=False,
+                message="azom-ops-bridge är självskyddad och kan aldrig växlas.",
+                data={
+                    "error_class": "BridgeSelfProtectionRefused",
+                    "site_id": site_id,
+                    "executed": False,
+                    "live_calls": False,
+                },
+            )
+        site, client, err = self._bridge_resolve(
+            site_id,
+            actor=actor,
+            permission=Permission.WP_OPS_ADMIN,
+            action="wp_ops_bridge_plugin_toggle",
+            check_deploy_kill=True,
+            check_plugin_kill=True,
+        )
+        if err is not None or site is None or client is None:
+            return err or WpOpsResult(
+                ok=False,
+                message="Azom Ops Bridge är inte aktiverad eller saknar hemlighet.",
+                data={"error_class": "BridgeUnconfigured", "live_calls": False},
+            )
+        from ecom_ops.wp_ops.change_ledger import safe_record_change
+
+        live_calls = bool(getattr(client, "is_live", False))
+        try:
+            res = client.toggle_plugin(
+                plugin_file=clean_plugin,
+                active=bool(active),
+                probe_health=bool(probe_health),
+            )
+        except Exception as exc:
+            self._audit_raw(
+                actor,
+                action="wp_ops_bridge_plugin_toggle",
+                target_id=f"{site.id}:{clean_plugin}",
+                success=False,
+                details={"active": bool(active), "error": str(exc)[:160], "live_calls": live_calls},
+            )
+            return WpOpsResult(
+                ok=False,
+                message=f"Plugin-växling misslyckades: {str(exc)[:160]}",
+                data={"error_class": "BridgeError", "site_id": site.id, "executed": False, "live_calls": live_calls},
+            )
+        if not isinstance(res, dict) or not res.get("ok"):
+            self._audit_raw(
+                actor,
+                action="wp_ops_bridge_plugin_toggle",
+                target_id=f"{site.id}:{clean_plugin}",
+                success=False,
+                details={"active": bool(active), "result": res, "live_calls": live_calls},
+            )
+            return WpOpsResult(
+                ok=False,
+                message=str((res or {}).get("error") or "Bridge rapporterade misslyckad plugin-växling.")[:160],
+                data={
+                    "error_class": "BridgePluginToggleFailed",
+                    "result": res,
+                    "site_id": site.id,
+                    "executed": False,
+                    "live_calls": live_calls,
+                },
+            )
+        was_active = not bool(active)
+        ledger_row = safe_record_change(
+            data_dir=self.data_dir,
+            site_id=site.id,
+            environment=site.environment,
+            category="plugin_toggle",
+            transport="bridge",
+            actor=actor,
+            summary=f"Plugin {clean_plugin} {'aktiverad' if active else 'avaktiverad'} via Bridge",
+            target_ref=f"plugin:{clean_plugin}",
+            before_data={
+                "plugin_file": clean_plugin,
+                "active": was_active,
+                "status": "active" if was_active else "inactive",
+            },
+            after_data={
+                "plugin_file": clean_plugin,
+                "active": bool(active),
+                "status": "active" if active else "inactive",
+                "http_status": int(res.get("http_status") or 200),
+            },
+            metadata={"plugin_file": clean_plugin, "active": bool(active)},
+        )
+        cid = str((ledger_row or {}).get("change_id") or "")
+        self._audit_raw(
+            actor,
+            action="wp_ops_bridge_plugin_toggle",
+            target_id=f"{site.id}:{clean_plugin}",
+            success=True,
+            details={"active": bool(active), "change_id": cid, "live_calls": live_calls},
+        )
+        return WpOpsResult(
+            ok=True,
+            message=f"Plugin {clean_plugin} {'aktiverad' if active else 'avaktiverad'} (snapshot {cid or 'ingen'}).",
+            data={"result": res, "change_id": cid, "site_id": site.id, "executed": True, "live_calls": live_calls},
+        )
+
+    def bridge_job_create(
+        self,
+        site_id: str,
+        *,
+        kind: str,
+        params: dict[str, Any] | None = None,
+        sync_fallback: bool = False,
+        actor: str,
+    ) -> WpOpsResult:
+        from ecom_ops.wp_ops.plugin_policy import is_bridge_plugin
+
+        clean_kind = str(kind or "").strip()
+        clean_params = dict(params or {})
+        if clean_kind == "plugin_update":
+            target_pf = str(clean_params.get("plugin_file") or clean_params.get("slug") or "")
+            if target_pf and is_bridge_plugin(target_pf):
+                return WpOpsResult(
+                    ok=False,
+                    message="azom-ops-bridge kan aldrig uppdateras via jobb.",
+                    data={"error_class": "BridgeSelfProtectionRefused", "site_id": site_id, "live_calls": False},
+                )
+        site, client, err = self._bridge_resolve(
+            site_id,
+            actor=actor,
+            permission=Permission.WP_OPS_ADMIN,
+            action="wp_ops_bridge_job_create",
+            check_deploy_kill=True,
+            check_plugin_kill=(clean_kind == "plugin_update"),
+        )
+        if err is not None or site is None or client is None:
+            return err or WpOpsResult(
+                ok=False,
+                message="Azom Ops Bridge är inte aktiverad eller saknar hemlighet.",
+                data={"error_class": "BridgeUnconfigured", "live_calls": False},
+            )
+        live_calls = bool(getattr(client, "is_live", False))
+        try:
+            res = client.create_job(
+                kind=clean_kind,
+                params=clean_params,
+                sync_fallback=bool(sync_fallback),
+            )
+        except Exception as exc:
+            self._audit_raw(
+                actor,
+                action="wp_ops_bridge_job_create",
+                target_id=site.id,
+                success=False,
+                details={"kind": clean_kind, "error": str(exc)[:160], "live_calls": live_calls},
+            )
+            return WpOpsResult(
+                ok=False,
+                message=f"Skapande av Bridge-jobb misslyckades: {str(exc)[:160]}",
+                data={"error_class": "BridgeError", "site_id": site.id, "live_calls": live_calls},
+            )
+        self._audit_raw(
+            actor,
+            action="wp_ops_bridge_job_create",
+            target_id=site.id,
+            success=True,
+            details={"kind": clean_kind, "job_id": (res or {}).get("job_id") if isinstance(res, dict) else "", "live_calls": live_calls},
+        )
+        return WpOpsResult(
+            ok=True,
+            message="Bridge-jobb skapat.",
+            data={"job": res, "site_id": site.id, "live_calls": live_calls},
         )
 
     # --- Plugin lifecycle, policy, auto-updates, diagnostics & recovery -- #

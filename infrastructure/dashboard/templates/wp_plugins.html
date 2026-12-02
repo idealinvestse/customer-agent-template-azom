@@ -1,5 +1,6 @@
 {% extends "base.html" %}
 {% import "_ui.html" as ui %}
+{% from "_icons.html" import icon %}
 {% block title %}Plugins &amp; MU-plugins – {{ site.display_name if site else 'Webbplats' }} – Azom{% endblock %}
 {% block page_subtitle %}Plugin-livscykel, Auto-uppdatering, MU-plugins &amp; Nödåterställning{% endblock %}
 {% block content %}
@@ -16,7 +17,13 @@
     site.display_name ~ " · " ~ ('Produktion' if site.environment == 'production' else ('Staging' if site.environment == 'staging' else site.environment)) ~ " · " ~ active_count ~ " aktiva plugins · " ~ pending_count ~ " väntande uppdateringar · " ~ (mu_plugins | length) ~ " MU-plugins",
     badge_text="Mock-läge" if posture.mock_mode else "Live-läge",
     badge_tone="warn" if posture.mock_mode else "info"
-  ) %}{% endcall %}
+  ) %}
+    {% if can_admin %}
+    <a class="az-btn-secondary az-btn-sm" href="{{ url_for('wp_bridge_download_zip', site_id=site.id) }}">
+      {{ icon('download', 'xs') }}<span>Ladda ner azom-ops-bridge.zip</span>
+    </a>
+    {% endif %}
+  {% endcall %}
 
   {{ ui.tab_bar([
     {'label': 'Översikt', 'href': url_for('wp_site_detail', site_id=site.id), 'active': False},
@@ -38,6 +45,19 @@
 
   {% if posture.kill_switch_active %}
     {{ ui.flash_banner('error', 'Nödstopp aktivt (AZOM_WP_DEPLOY_KILL / AZOM_WP_PLUGIN_MUTATE_KILL). Alla live-uppdateringar, auto-uppdateringsändringar och karantänåtgärder är spärrade.', dismissible=False) }}
+  {% endif %}
+
+  {% if bridge_version_drift %}
+  <div class="space-y-2" data-bridge-version-drift="true">
+    {{ ui.flash_banner('warn', 'azom-ops-bridge på webbplatsen (' ~ bridge_version ~ ') är äldre än förväntad paketversion (' ~ expected_bridge_version ~ '). Uppdatera pluginet via Ändringar & Återställning.', dismissible=False) }}
+    {% if can_admin %}
+    <div class="flex flex-wrap items-center gap-2">
+      <a class="az-btn-primary az-btn-sm" href="{{ url_for('wp_bridge_download_zip', site_id=site.id) }}">
+        {{ icon('download', 'xs') }}<span>Ladda ner azom-ops-bridge.zip</span>
+      </a>
+    </div>
+    {% endif %}
+  </div>
   {% endif %}
 
   {% if not can_admin %}
@@ -104,6 +124,7 @@
             <th scope="col">Status</th>
             <th scope="col">HPOS &amp; Skydd</th>
             <th scope="col">Auto-uppdatering</th>
+            {% if can_admin %}<th scope="col">Åtgärd</th>{% endif %}
           </tr>
         </thead>
         <tbody>
@@ -154,6 +175,28 @@
             <td class="whitespace-nowrap">
               {{ ui.status_badge('info' if p.auto_update else 'neutral', 'På' if p.auto_update else 'Av') }}
             </td>
+            {% if can_admin %}
+            <td class="whitespace-nowrap">
+              {% if p.is_bridge %}
+                {{ ui.status_badge('oscar', 'Låst') }}
+              {% else %}
+              <form method="post" action="{{ url_for('wp_plugins_toggle', site_id=site.id) }}">
+                <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
+                <input type="hidden" name="plugin_file" value="{{ p.plugin_file or p.slug }}" />
+                <input type="hidden" name="slug" value="{{ p.slug }}" />
+                <input type="hidden" name="active" value="{{ '0' if p.active else '1' }}" />
+                <button
+                  class="az-btn-secondary az-btn-sm"
+                  type="submit"
+                  data-confirm="{{ 'Avaktivera plugin ' ~ (p.name or p.slug) ~ '?' if p.active else 'Aktivera plugin ' ~ (p.name or p.slug) ~ '?' }}"
+                  data-confirm-title="Bekräfta plugin-växling"
+                  data-confirm-ok="{{ 'Avaktivera' if p.active else 'Aktivera' }}"
+                  data-busy-label="Växlar..."
+                >{{ 'Avaktivera' if p.active else 'Aktivera' }}</button>
+              </form>
+              {% endif %}
+            </td>
+            {% endif %}
           </tr>
           {% endfor %}
         </tbody>
@@ -233,7 +276,24 @@
               <div class="text-mist-400 tabular-nums">{{ up.created_at_fmt or up.created_at }}</div>
             </td>
             <td class="text-xs text-mist-200">
-              <div class="font-mono">{{ up.selection_mode or 'policy' }} · {{ up.policy or 'non_critical_only' }}</div>
+              <div class="flex flex-wrap items-center gap-1.5 font-mono">
+                <span>{{ up.selection_mode or 'policy' }} · {{ up.policy or 'non_critical_only' }}</span>
+                {% if up.has_critical %}
+                <span data-has-critical="true">{{ ui.status_badge('warn', 'Innehåller kritiska') }}</span>
+                {% endif %}
+              </div>
+              {% if up.batches %}
+              <div class="mt-1 space-y-1" data-update-batches="true">
+                {% for batch in up.batches %}
+                <div class="flex flex-wrap items-center gap-1">
+                  <span class="text-mist-400">Batch {{ batch.batch_index or loop.index }} ({{ batch.stage or 'ordered' }}):</span>
+                  {% for bp in batch.plugins or [] %}
+                  <code class="az-code font-mono">{{ bp.slug }}{% if bp.from_version or bp.to_version %} {{ bp.from_version or '?' }}→{{ bp.to_version or '?' }}{% endif %}</code>
+                  {% endfor %}
+                </div>
+                {% endfor %}
+              </div>
+              {% endif %}
               {% set c_paths = up.canary_paths or (up.execution.get('canary_paths') if up.execution is mapping else []) or [] %}
               {% if c_paths %}
               <div class="mt-1 flex flex-wrap items-center gap-1" data-canary-paths="true">
@@ -278,10 +338,12 @@
                 <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
                 <input type="hidden" name="plan_id" value="{{ up.plan_id }}" />
                 <input type="hidden" name="expected_sha256" value="{{ up.plan_sha256 }}" />
+                {% if up.has_critical %}
                 <label class="flex cursor-pointer items-center gap-1.5 text-xs text-mist-300">
                   <input type="checkbox" class="az-checkbox accent-oscar-500" name="allow_critical" value="1" />
                   <span>Kritiska ok</span>
                 </label>
+                {% endif %}
                 <button
                   class="az-btn-oscar az-btn-sm"
                   type="submit"

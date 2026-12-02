@@ -34,9 +34,9 @@ logger = logging.getLogger(__name__)
 
 _FILE_CATEGORIES = frozenset({"file_edit", "workspace_deploy", "mu_plugin_deploy"})
 _PLUGIN_MUTATE_CATEGORIES = frozenset(
-    {"plugin_update", "plugin_autoupdate", "plugin_quarantine", "plugin_rollback"}
+    {"plugin_update", "plugin_autoupdate", "plugin_quarantine", "plugin_rollback", "plugin_toggle"}
 )
-_SEO_CATEGORIES = frozenset({"seo_meta", "media_alt"})
+_SEO_CATEGORIES = frozenset({"seo_meta", "media_alt", "seo_redirect"})
 _SEO_META_ROLLBACK_FIELDS = (
     "meta_title",
     "meta_description",
@@ -1087,13 +1087,184 @@ class ChangeRollbackService:
                 return {"transport": "wp_rest", "live_calls": not use_mock}
 
             if cat in {"plugin_toggle", "plugin"}:
+                from ecom_ops.integrations.wp.bridge_client import (
+                    bridge_client_for_site,
+                    bridge_enabled,
+                )
+
+                plugin_id = str(
+                    meta.get("plugin_file")
+                    or before.get("plugin_file")
+                    or meta.get("plugin")
+                    or before.get("plugin")
+                    or record["target_ref"].split(":")[-1]
+                ).strip()
+                if isinstance(before.get("active"), bool):
+                    want_active = bool(before["active"])
+                else:
+                    prev_status = str(before.get("status") or "").strip()
+                    if prev_status not in {"active", "inactive"}:
+                        raise ValueError("Missing previous plugin status in snapshot")
+                    want_active = prev_status == "active"
+
+                orig_transport = str(record.get("transport") or "").strip().lower()
+                bc = bridge_client
+                if bc is None and site is not None and (
+                    orig_transport == "bridge" or (not use_mock and bridge_enabled())
+                ):
+                    bc = bridge_client_for_site(site)
+
+                if bc is not None:
+                    try:
+                        res = bc.toggle_plugin(
+                            plugin_file=plugin_id,
+                            active=want_active,
+                            probe_health=True,
+                        )
+                    except Exception:
+                        if orig_transport == "bridge" or bridge_client is not None:
+                            raise
+                        bc = None
+                    else:
+                        if not isinstance(res, dict) or not res.get("ok"):
+                            raise ValueError(
+                                str((res or {}).get("error") or "Bridge plugin toggle rollback failed")
+                            )
+                        return {
+                            "transport": "bridge",
+                            "live_calls": bool(getattr(bc, "is_live", not use_mock)),
+                        }
+
                 wp = wp_client or self._wp_client(site, domain=domain, use_mock=use_mock)
-                plugin_id = str(meta.get("plugin") or record["target_ref"].split(":")[-1])
-                prev_status = str(before.get("status") or "").strip()
-                if prev_status not in {"active", "inactive"}:
-                    raise ValueError("Missing previous plugin status in snapshot")
-                wp.set_plugin_status(plugin_id, prev_status)
+                wp.set_plugin_status(plugin_id, "active" if want_active else "inactive")
                 return {"transport": "wp_rest", "live_calls": not use_mock}
+
+            if cat == "wp_option":
+                bc = self._resolve_bridge_client(
+                    site, bridge_client, use_mock=use_mock, missing_msg="Bridge krävs för återställning av wp_option."
+                )
+                options = (
+                    dict(before["options"])
+                    if isinstance(before.get("options"), dict)
+                    else {
+                        k: v
+                        for k, v in before.items()
+                        if k not in {"sha256", "before_sha256", "after_sha256"}
+                    }
+                )
+                if not options:
+                    raise ValueError("MissingBeforeSnapshot")
+                after_snap = dict(snap.get("after") or {})
+                expected_sha = str(
+                    after_snap.get("sha256")
+                    or after_snap.get("after_sha256")
+                    or meta.get("after_sha256")
+                    or ""
+                ).strip()
+                if not expected_sha and hasattr(bc, "get_options"):
+                    cur_opts = bc.get_options(keys=list(options.keys()))
+                    expected_sha = str((cur_opts or {}).get("sha256") or "").strip()
+                res = bc.apply_options(
+                    change_id=f"rb-{record['change_id']}",
+                    options=options,
+                    expected_before_sha256=expected_sha,
+                )
+                if not isinstance(res, dict) or not res.get("ok"):
+                    raise ValueError(
+                        str((res or {}).get("error") or "Bridge wp_option rollback failed")
+                    )
+                return {
+                    "transport": "bridge",
+                    "live_calls": bool(getattr(bc, "is_live", not use_mock)),
+                }
+
+            if cat == "seo_redirect":
+                bc = self._resolve_bridge_client(
+                    site,
+                    bridge_client,
+                    use_mock=use_mock,
+                    missing_msg="Bridge krävs för återställning av SEO-omdirigeringar.",
+                )
+                before_rules = list(before.get("rules") or before.get("redirects") or [])
+                after_snap = dict(snap.get("after") or {})
+                after_rules = list(after_snap.get("rules") or after_snap.get("redirects") or [])
+                reverse_rules: list[dict[str, Any]] = []
+                before_sources: set[str] = set()
+                for entry in before_rules:
+                    if not isinstance(entry, dict) or not entry.get("source"):
+                        continue
+                    src = str(entry["source"])
+                    before_sources.add(src)
+                    reverse_rules.append(
+                        {
+                            "op": str(entry.get("op") or "upsert"),
+                            "source": src,
+                            "target": str(entry.get("target") or ""),
+                            "status_code": int(entry.get("status_code") or 301),
+                            "enabled": bool(entry.get("enabled", True)),
+                        }
+                    )
+                for entry in after_rules:
+                    if not isinstance(entry, dict) or not entry.get("source"):
+                        continue
+                    src = str(entry["source"])
+                    if src not in before_sources:
+                        reverse_rules.append({"op": "delete", "source": src})
+                if not reverse_rules:
+                    raise ValueError("MissingBeforeSnapshot")
+                expected_sha = str(
+                    after_snap.get("after_sha256")
+                    or after_snap.get("sha256")
+                    or meta.get("after_sha256")
+                    or ""
+                ).strip()
+                res = bc.seo_apply_redirects(
+                    change_id=f"rb-{record['change_id']}",
+                    rules=reverse_rules,
+                    expected_before_sha256=expected_sha,
+                )
+                if not isinstance(res, dict) or not res.get("ok"):
+                    raise ValueError(
+                        str((res or {}).get("error") or "Bridge seo_redirect rollback failed")
+                    )
+                return {
+                    "transport": "bridge",
+                    "live_calls": bool(getattr(bc, "is_live", not use_mock)),
+                }
+
+            if cat == "theme_styles":
+                bc = self._resolve_bridge_client(
+                    site,
+                    bridge_client,
+                    use_mock=use_mock,
+                    missing_msg="Bridge krävs för återställning av temastilar.",
+                )
+                style_kind = str(meta.get("kind") or before.get("kind") or "custom_css").strip() or "custom_css"
+                if "content" not in before and "css" not in before:
+                    raise ValueError("MissingBeforeSnapshot")
+                before_content = str(before["content"] if "content" in before else before.get("css") or "")
+                after_snap = dict(snap.get("after") or {})
+                expected_sha = str(
+                    after_snap.get("sha256")
+                    or after_snap.get("after_sha256")
+                    or meta.get("after_sha256")
+                    or ""
+                ).strip()
+                res = bc.apply_custom_styles(
+                    change_id=f"rb-{record['change_id']}",
+                    kind=style_kind,
+                    content=before_content,
+                    expected_before_sha256=expected_sha,
+                    probe_health=True,
+                )
+                if not isinstance(res, dict) or not res.get("ok"):
+                    raise ValueError(
+                        str((res or {}).get("error") or "Bridge theme_styles rollback failed")
+                    )
+                return {
+                    "transport": "bridge",
+                    "live_calls": bool(getattr(bc, "is_live", not use_mock)),
+                }
 
             if cat == "plugin_update":
                 from ecom_ops.integrations.wp.bridge_client import bridge_client_for_site
@@ -1472,6 +1643,28 @@ class ChangeRollbackService:
                 return {"transport": "bridge", "live_calls": True, "reverse_entries": reverse_entries}
 
         raise ValueError("Ingen live-rollbacktransport (AZOM_WP_DEPLOY_SSH / AZOM_WP_BRIDGE_ENABLED) är aktiverad.")
+
+    @staticmethod
+    def _resolve_bridge_client(
+        site: Site | None,
+        bridge_client: Any,
+        *,
+        use_mock: bool,
+        missing_msg: str,
+    ) -> Any:
+        from ecom_ops.integrations.wp.bridge_client import (
+            bridge_client_for_site,
+            bridge_enabled,
+        )
+
+        bc = bridge_client or (
+            bridge_client_for_site(site)
+            if (site is not None and (use_mock or bridge_enabled()))
+            else None
+        )
+        if bc is None:
+            raise ValueError(missing_msg)
+        return bc
 
     @staticmethod
     def _wp_client(site: Site | None, *, domain: str | None, use_mock: bool) -> Any:

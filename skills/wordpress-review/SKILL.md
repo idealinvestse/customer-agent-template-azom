@@ -13,13 +13,13 @@ version: "3.0.0"
 
 **Purpose:** Tell an agent how to review the homepage source without treating a page lookup, a file, and the rendered page as the same evidence.  
 **Audience:** Coding agents running a homepage source review.  
-**Read this first:** `docs/WP_SKILL_GUARDRAILS.md`, `skills/ecom-ops/SKILL.md`, `skills/wordpress-theme-dev/SKILL.md`, `skills/wordpress-plugin-dev/SKILL.md`, `skills/wordpress-ui-iteration/SKILL.md`, then `ecom_ops.wp_ops.review_knowledge`.
+**Read this first:** `docs/WP_SKILL_GUARDRAILS.md`, `skills/ecom-ops/SKILL.md`, `skills/wordpress-theme-dev/SKILL.md`, `skills/wordpress-plugin-dev/SKILL.md`, `skills/wordpress-ui-iteration/SKILL.md`, then `ecom_ops.wp_ops.review.knowledge` (`skills/ecom_ops/wp_ops/review/knowledge.py`).
 
 **What you get:** A source review that keeps the editor's content, the theme files, and the rendered page as three different facts. It can name what is wrong. It cannot approve a deploy.
 
 ## Task
 
-A request such as "granska startsidans källkod" is this task. The server runs four site-bound tools, in order:
+A request such as `"granska startsidans källkod"` or `"granska sidan <slug|id> källkod"` is this task. The server runs four site-bound tools, in order:
 
 1. `wp_page_review_home` — the registered site's real front page and template hierarchy.
 2. `wp_page_review_content` — that page's editor/block content from the database.
@@ -66,7 +66,7 @@ Keep these apart in every finding:
 | `source_file` | A theme or plugin file the server actually read, with its path. | Proof of what the browser painted. |
 | `rendered_dom` | A browser preview that really ran, with its screenshot and console or network evidence. | Metadata, `content.rendered`, or a file. |
 
-The candidate order is `hierarchy_candidates()` in `ecom_ops.wp_ops.review_knowledge`. Do not invent another order. If `show_on_front` is missing, stop. Do not pick the newest page.
+The candidate order is `hierarchy_candidates()` in `ecom_ops.wp_ops.review.knowledge` (`skills/ecom_ops/wp_ops/review/knowledge.py`). Do not invent another order. If `show_on_front` is missing, stop. Do not pick the newest page.
 
 ## Themes and WooCommerce
 

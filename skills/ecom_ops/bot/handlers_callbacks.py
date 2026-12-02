@@ -1,0 +1,1306 @@
+"""Callback-routing, inline-confirmation, pending-action, and escalation mixin."""
+
+from __future__ import annotations
+
+import inspect
+import re
+import sys
+import time
+from collections.abc import Callable
+from typing import Any
+
+from ecom_ops.bot.actors import ChannelActorDenied, TelegramActorDenied
+from ecom_ops.bot.catalog import execute_page_update, execute_product_update
+from ecom_ops.bot.chat_agent import _provenance
+from ecom_ops.bot.dialog_actions import (
+    PendingAction,
+    execute_case_regenerate,
+    execute_order_status,
+    execute_product_desc,
+)
+from ecom_ops.bot.progress_events import ProgressCallback, ProgressEvent, emit_progress
+from ecom_ops.bot.recovery import FOOTER_UNKNOWN_CALLBACK, with_recovery
+from ecom_ops.bot.reply import (
+    BotReply,
+    as_reply,
+    bot_reply,
+    order_status_confirm_actions,
+    product_desc_confirm_actions,
+    proposal_confirm_actions,
+    telegram_markup_to_actions,
+    yes_no_actions,
+)
+from ecom_ops.bot.site_content import (
+    execute_plugin_status,
+    execute_post_update,
+    execute_site_update,
+)
+from ecom_ops.bot.telegram_oauth import handle_oauth_callback_query
+from ecom_ops.bot.wp_handlers import handle_wpfile_callback, handle_wpreview_callback
+from ecom_ops.bot.wp_session import drop_review_hash as _drop_review_hash
+from ecom_ops.bot.wp_session import with_review_hashes as _with_review_hashes
+from ecom_ops.rbac import AccessDenied, Actor, Permission, require_permission, resolve_actor
+from ecom_ops.research import get_research_service
+from ecom_ops.research.models import RESEARCH_ID_RE
+
+_FILE_PLAN_ID = re.compile(r"fe-[a-f0-9]{12}")
+_REVIEW_PLAN_ID = re.compile(r"wr-[a-f0-9]{12}")
+_BOUND_LEGACY_CALLBACK_RE = re.compile(
+    r"^(?:order:set:([^:]+):[^:]+|cases:approve:([^:]+)|product:desc:([^:]+):[01])$",
+    re.I,
+)
+_PROPOSAL_YES_RE = re.compile(r"^proposal:yes:(pr-[0-9a-f]{12})$", re.I)
+_PROPOSAL_NO_RE = re.compile(r"^proposal:no:(pr-[0-9a-f]{12})$", re.I)
+
+_PENDING_PROGRESS_LABELS: dict[str, tuple[str, str, str]] = {
+    "order_status": ("Orderstatus", "Uppdaterar orderstatus i Woo", "Orderstatus uppdaterad"),
+    "product_desc": ("Produktbeskrivning", "Genererar produktbeskrivning", "Produktbeskrivning klar"),
+    "product_update": ("Produktuppdatering", "Uppdaterar produkt i Woo", "Produkt uppdaterad"),
+    "page_update": ("Siduppdatering", "Uppdaterar sida i WordPress", "Sida uppdaterad"),
+    "post_update": ("Inläggsuppdatering", "Uppdaterar inlägg i WordPress", "Inlägg uppdaterat"),
+    "site_update": ("Sajtinställningar", "Uppdaterar sajtinställningar", "Sajtinställningar uppdaterade"),
+    "plugin_status": ("WordPress-plugin", "Ändrar plugin-status", "Plugin-status uppdaterad"),
+    "case_regenerate": ("Ärendeutkast", "Skapar nytt svarsutkast", "Nytt utkast sparat"),
+}
+
+_UNSET = object()
+_ORIG_TIME = time
+_ORIG_PROVENANCE = _provenance
+_ORIG_EMIT_PROGRESS = emit_progress
+_ORIG_WITH_RECOVERY = with_recovery
+_ORIG_AS_REPLY = as_reply
+_ORIG_BOT_REPLY = bot_reply
+_ORIG_ORDER_STATUS_CONFIRM_ACTIONS = order_status_confirm_actions
+_ORIG_PRODUCT_DESC_CONFIRM_ACTIONS = product_desc_confirm_actions
+_ORIG_PROPOSAL_CONFIRM_ACTIONS = proposal_confirm_actions
+_ORIG_TELEGRAM_MARKUP_TO_ACTIONS = telegram_markup_to_actions
+_ORIG_YES_NO_ACTIONS = yes_no_actions
+_ORIG_EXECUTE_ORDER_STATUS = execute_order_status
+_ORIG_EXECUTE_PRODUCT_DESC = execute_product_desc
+_ORIG_EXECUTE_PRODUCT_UPDATE = execute_product_update
+_ORIG_EXECUTE_PAGE_UPDATE = execute_page_update
+_ORIG_EXECUTE_POST_UPDATE = execute_post_update
+_ORIG_EXECUTE_SITE_UPDATE = execute_site_update
+_ORIG_EXECUTE_PLUGIN_STATUS = execute_plugin_status
+_ORIG_EXECUTE_CASE_REGENERATE = execute_case_regenerate
+_ORIG_HANDLE_WPFILE_CALLBACK = handle_wpfile_callback
+_ORIG_HANDLE_WPREVIEW_CALLBACK = handle_wpreview_callback
+_ORIG_HANDLE_OAUTH_CALLBACK_QUERY = handle_oauth_callback_query
+_ORIG_DROP_REVIEW_HASH = _drop_review_hash
+_ORIG_WITH_REVIEW_HASHES = _with_review_hashes
+_ORIG_RESOLVE_ACTOR = resolve_actor
+_ORIG_REQUIRE_PERMISSION = require_permission
+_ORIG_GET_RESEARCH_SERVICE = get_research_service
+_ORIG_PENDING_ACTION = PendingAction
+_ORIG_BOT_REPLY_CLS = BotReply
+_ORIG_FILE_PLAN_ID = _FILE_PLAN_ID
+_ORIG_REVIEW_PLAN_ID = _REVIEW_PLAN_ID
+_ORIG_BOUND_LEGACY_CALLBACK_RE = _BOUND_LEGACY_CALLBACK_RE
+_ORIG_PROPOSAL_YES_RE = _PROPOSAL_YES_RE
+_ORIG_PROPOSAL_NO_RE = _PROPOSAL_NO_RE
+_ORIG_PENDING_PROGRESS_LABELS = _PENDING_PROGRESS_LABELS
+_ORIG_FOOTER_UNKNOWN_CALLBACK = FOOTER_UNKNOWN_CALLBACK
+_ORIG_RESEARCH_ID_RE = RESEARCH_ID_RE
+
+
+def _resolve_handler_attr(name: str, local_val: Any, orig_val: Any = _UNSET) -> Any:
+    """Prefer a monkeypatched attribute on ``ecom_ops.bot.handlers`` when patched."""
+    mod = sys.modules.get("ecom_ops.bot.handlers")
+    if mod is not None and hasattr(mod, name):
+        mod_val = getattr(mod, name)
+        if orig_val is _UNSET or mod_val is not orig_val:
+            return mod_val
+    return local_val
+
+
+class CallbacksMixin:
+    """Callback routing, inline button confirms, pending actions, and escalations."""
+
+    def _pending_allowed(self, actor: Actor, pending: PendingAction) -> bool:
+        if pending.kind == "order_status":
+            return actor.has(Permission.ORDER_STATUS_UPDATE)
+        if pending.kind in {"product_desc", "product_update"}:
+            return actor.has(Permission.PRODUCT_DESC_WRITE)
+        if pending.kind == "page_update":
+            return actor.has(Permission.WP_OPS_OPERATE)
+        if pending.kind in {"post_update", "site_update"}:
+            return actor.has(Permission.WP_OPS_OPERATE)
+        if pending.kind == "plugin_status":
+            return actor.has(Permission.WP_OPS_ADMIN)
+        if pending.kind == "case_regenerate":
+            return actor.has(Permission.CASE_REPLY)
+        return True
+
+    def _deny_pending_reply(self, pending: PendingAction) -> str:
+        if pending.kind == "order_status":
+            return (
+                "Orderstatus-ändring kräver operator eller Oscar "
+                "(Jonatan har CASE_REPLY men inte order write)."
+            )
+        if pending.kind in {"product_desc", "product_update"}:
+            return (
+                "Produktändring kräver operator eller Oscar "
+                "(Jonatan har inte PRODUCT_DESC_WRITE)."
+            )
+        if pending.kind == "page_update":
+            return (
+                "Sidändring kräver operator eller Oscar "
+                "(Jonatan har inte WP_OPS_OPERATE)."
+            )
+        if pending.kind == "post_update":
+            return (
+                "Inläggsändring kräver operator eller Oscar "
+                "(Jonatan har inte WP_OPS_OPERATE)."
+            )
+        if pending.kind == "site_update":
+            return (
+                "Sajttitel och tagline kräver operator eller Oscar "
+                "(Jonatan har inte WP_OPS_OPERATE)."
+            )
+        if pending.kind == "plugin_status":
+            return "Plugin på eller av kräver Oscar (WP_OPS_ADMIN)."
+        return "Du saknar behörighet för den här åtgärden."
+
+    def _persist_review_hashes(
+        self, chat_id: str | int, session: dict[str, Any]
+    ) -> None:
+        remaining = session.get("wp_review_hashes")
+        if isinstance(remaining, dict) and remaining:
+            self._update_session_atomic(
+                chat_id,
+                session_updates={"wp_review_hashes": dict(remaining)},
+            )
+        else:
+            self._update_session_atomic(
+                chat_id,
+                pop_session_keys=("wp_review_hashes",),
+            )
+
+    def _bind_actions_in_reply(
+        self,
+        chat_id: str | int,
+        reply: BotReply,
+        *,
+        actor: str | None = None,
+        domain: str | None = None,
+    ) -> BotReply:
+        """Bind legacy action callbacks in ``proposal_store`` with actor, domain, and expiry."""
+        if self.proposal_store is None or not hasattr(
+            self.proposal_store, "bind_callback_proposal"
+        ):
+            return reply
+        to_actions = _resolve_handler_attr(
+            "telegram_markup_to_actions",
+            telegram_markup_to_actions,
+            _ORIG_TELEGRAM_MARKUP_TO_ACTIONS,
+        )
+        bound_re = _resolve_handler_attr(
+            "_BOUND_LEGACY_CALLBACK_RE",
+            _BOUND_LEGACY_CALLBACK_RE,
+            _ORIG_BOUND_LEGACY_CALLBACK_RE,
+        )
+        actions = reply.actions
+        if actions is None and reply.reply_markup:
+            actions = to_actions(reply.reply_markup)
+        if actions is None:
+            return reply
+        resolved_actor = actor
+        if not resolved_actor:
+            try:
+                resolved_actor = self._resolve_actor(chat_id)
+            except (TelegramActorDenied, ChannelActorDenied):
+                return reply
+        pinned_domain = (
+            domain if domain is not None else self._session_market(chat_id)
+        )
+        for row in actions.rows:
+            for btn in row:
+                cb_data = str(btn.payload or "").strip()
+                if not cb_data:
+                    continue
+                match = bound_re.fullmatch(cb_data)
+                if not match:
+                    continue
+                target_id = next((g for g in match.groups() if g), "")
+                self.proposal_store.bind_callback_proposal(
+                    chat_id,
+                    cb_data,
+                    actor=resolved_actor,
+                    domain=pinned_domain,
+                    target_id=target_id,
+                    payload={
+                        "callback": cb_data,
+                        "domain": pinned_domain,
+                        "target_id": target_id,
+                    },
+                    ttl_seconds=1800,
+                )
+        return reply
+
+    def _consume_bound_legacy_callback(
+        self,
+        chat_id: str | int,
+        raw: str,
+        *,
+        actor: str,
+    ) -> tuple[BotReply | None, dict[str, Any] | None]:
+        """Verify and atomically consume a bound legacy callback if stored."""
+        reply_cls = _resolve_handler_attr("BotReply", BotReply, _ORIG_BOT_REPLY_CLS)
+        if self.proposal_store is None or not hasattr(
+            self.proposal_store, "consume_callback_proposal"
+        ):
+            return None, None
+        status, bound = self.proposal_store.consume_callback_proposal(
+            chat_id, raw, actor=actor
+        )
+        if status == "unbound":
+            return (
+                reply_cls(
+                    text="Bekräftelsen saknas eller har löpt ut. Skapa ett nytt förslag vid behov."
+                ),
+                None,
+            )
+        if status == "already_used":
+            return (
+                reply_cls(
+                    text="Knappen är redan använd eller förbrukad. Skapa ett nytt förslag vid behov."
+                ),
+                None,
+            )
+        if status == "expired":
+            return (
+                reply_cls(
+                    text="Bekräftelsen har gått ut. Skapa ett nytt förslag vid behov."
+                ),
+                None,
+            )
+        if status == "wrong_actor":
+            return (
+                reply_cls(
+                    text="Knappen tillhör en annan användare. Ingen ändring utfördes."
+                ),
+                None,
+            )
+        return None, bound
+
+    def _pin_review_hashes(
+        self,
+        chat_id: str | int,
+        session: dict[str, Any],
+        *,
+        actor: str,
+        plan: dict[str, Any],
+    ) -> None:
+        with_hashes = _resolve_handler_attr(
+            "_with_review_hashes", _with_review_hashes, _ORIG_WITH_REVIEW_HASHES
+        )
+        review_plan_re = _resolve_handler_attr(
+            "_REVIEW_PLAN_ID", _REVIEW_PLAN_ID, _ORIG_REVIEW_PLAN_ID
+        )
+        with_hashes(session, actor=actor, plan=plan)
+        plan_id = str(plan.get("plan_id") or "")
+        site_id = str(plan.get("site_id") or "")
+        base_sha = str(plan.get("base_sha256") or "")
+        work_sha = str(plan.get("work_sha256") or "")
+        if (
+            self.proposal_store is not None
+            and hasattr(self.proposal_store, "pin_review_hashes")
+            and review_plan_re.fullmatch(plan_id)
+            and site_id
+            and base_sha
+            and work_sha
+        ):
+            self.proposal_store.pin_review_hashes(
+                chat_id,
+                actor=actor,
+                site_id=site_id,
+                plan_id=plan_id,
+                base_sha256=base_sha,
+                work_sha256=work_sha,
+            )
+
+    def _clear_review_tracking(
+        self,
+        chat_id: str | int,
+        session: dict[str, Any],
+        plan_id: str,
+    ) -> None:
+        review_plan_re = _resolve_handler_attr(
+            "_REVIEW_PLAN_ID", _REVIEW_PLAN_ID, _ORIG_REVIEW_PLAN_ID
+        )
+        drop_hash = _resolve_handler_attr(
+            "_drop_review_hash", _drop_review_hash, _ORIG_DROP_REVIEW_HASH
+        )
+        if (
+            self.proposal_store is not None
+            and hasattr(self.proposal_store, "drop_pinned_review_hashes")
+            and review_plan_re.fullmatch(plan_id)
+        ):
+            self.proposal_store.drop_pinned_review_hashes(chat_id, plan_id)
+        pop_keys = ["active_wp_review"] if "active_wp_review" in session else []
+        updates: dict[str, Any] = {}
+        if drop_hash(session, plan_id):
+            remaining = session.get("wp_review_hashes")
+            if isinstance(remaining, dict) and remaining:
+                updates["wp_review_hashes"] = dict(remaining)
+            else:
+                pop_keys.append("wp_review_hashes")
+        if updates or pop_keys:
+            self._update_session_atomic(
+                chat_id,
+                session_updates=updates or None,
+                pop_session_keys=pop_keys,
+            )
+
+    def handle_callback(
+        self,
+        chat_id: str | int,
+        data: str,
+        *,
+        on_progress: ProgressCallback | None = None,
+        on_text_delta: Callable[[str], None] | None = None,
+        on_text_reset: Callable[[], None] | None = None,
+        on_stream_clear: Callable[[], None] | None = None,
+        on_phase_change: Callable[[dict[str, Any]], None] | None = None,
+        on_checkpoint: Callable[[], list[str]] | None = None,
+        task_id: str | None = None,
+    ) -> BotReply:
+        if not self._peer_allowed(chat_id):
+            return self._deny_allowlist()
+        try:
+            actor = self._resolve_actor(chat_id)
+        except (TelegramActorDenied, ChannelActorDenied):
+            return self._deny_actor()
+        self._clear_mismatched_wp_context(chat_id, actor)
+        raw = (data or "").strip()
+
+        clarify_reply = self._handle_clarify_callback(
+            chat_id,
+            raw,
+            on_progress=on_progress,
+            on_text_delta=on_text_delta,
+            on_text_reset=on_text_reset,
+            on_stream_clear=on_stream_clear,
+            on_phase_change=on_phase_change,
+            on_checkpoint=on_checkpoint,
+            task_id=task_id,
+        )
+        if clarify_reply is not None:
+            return clarify_reply
+
+        reply_cls = _resolve_handler_attr("BotReply", BotReply, _ORIG_BOT_REPLY_CLS)
+        recover = _resolve_handler_attr("with_recovery", with_recovery, _ORIG_WITH_RECOVERY)
+        to_reply = _resolve_handler_attr("as_reply", as_reply, _ORIG_AS_REPLY)
+        footer_unknown = _resolve_handler_attr(
+            "FOOTER_UNKNOWN_CALLBACK",
+            FOOTER_UNKNOWN_CALLBACK,
+            _ORIG_FOOTER_UNKNOWN_CALLBACK,
+        )
+        pending_cls = _resolve_handler_attr(
+            "PendingAction", PendingAction, _ORIG_PENDING_ACTION
+        )
+        prop_yes_re = _resolve_handler_attr(
+            "_PROPOSAL_YES_RE", _PROPOSAL_YES_RE, _ORIG_PROPOSAL_YES_RE
+        )
+        prop_no_re = _resolve_handler_attr(
+            "_PROPOSAL_NO_RE", _PROPOSAL_NO_RE, _ORIG_PROPOSAL_NO_RE
+        )
+
+        prop_yes = prop_yes_re.fullmatch(raw)
+        if prop_yes:
+            proposal_id = prop_yes.group(1).lower()
+            if self.proposal_store is None:
+                return reply_cls(
+                    text=recover(
+                        "Förslagslagring är inte aktiverad.",
+                        footer=footer_unknown,
+                    )
+                )
+            prop = self.proposal_store.consume_proposal(proposal_id, chat_id=chat_id)
+            if prop is None:
+                return reply_cls(
+                    text="Förslaget är redan hanterat eller utgånget. Ingen ändring utfördes."
+                )
+            if str(prop.get("kind") or "") == "escalate":
+                payload = dict(prop.get("payload") or {})
+                return to_reply(
+                    self._execute_escalate(
+                        chat_id,
+                        message=str(payload.get("message") or ""),
+                        draft=str(payload.get("reply") or ""),
+                        proposal_id=proposal_id,
+                        on_progress=on_progress,
+                    )
+                )
+            pending = pending_cls.from_dict(prop.get("payload"))
+            if pending is None:
+                return reply_cls(text="Ogiltigt förslag. Ingen ändring utfördes.")
+            if prop.get("domain") and not pending.payload.get("domain"):
+                pending.payload["domain"] = str(prop["domain"])
+            if prop.get("site_id") and not pending.payload.get("site_id"):
+                pending.payload["site_id"] = str(prop["site_id"])
+            return self._exec_pending(
+                chat_id,
+                pending,
+                on_progress=on_progress,
+                proposal_id=proposal_id,
+            )
+
+        prop_no = prop_no_re.fullmatch(raw)
+        if prop_no:
+            proposal_id = prop_no.group(1).lower()
+            if self.proposal_store is not None:
+                self.proposal_store.cancel_proposal(proposal_id, chat_id=chat_id)
+            self._clear_pending(chat_id, proposal_id=proposal_id)
+            return reply_cls(text="Avbrutet — ingen ändring utförd.")
+
+        if raw == "escalate:yes":
+            return to_reply(
+                self._confirm_escalate(chat_id, yes=True, on_progress=on_progress)
+            )
+        if raw == "escalate:no":
+            return to_reply(self._confirm_escalate(chat_id, yes=False))
+        if raw == "cases:list":
+            return to_reply(
+                self._dispatch_oc_with_progress(
+                    chat_id, "/cases list", on_progress=on_progress
+                )
+                or recover("Kunde inte lista ärenden.")
+            )
+        if raw.startswith("cases:show:"):
+            id8 = raw.split(":", 2)[2].strip()
+            self._touch_session_case(chat_id, id8)
+            return to_reply(
+                self._dispatch_oc_with_progress(
+                    chat_id, f"/cases show {id8}", on_progress=on_progress
+                )
+                or recover(f"Hittade inte {id8}.")
+            )
+        if raw.startswith("cases:approve:"):
+            blocked = self._mutations_blocked_reply()
+            if blocked:
+                return blocked
+            err_reply, bound = self._consume_bound_legacy_callback(
+                chat_id, raw, actor=actor
+            )
+            if err_reply is not None:
+                return err_reply
+            pinned_target = (
+                str((bound.get("payload") or {}).get("target_id") or "").strip()
+                if isinstance(bound, dict)
+                else ""
+            )
+            id8 = pinned_target or raw.split(":", 2)[2].strip()
+            return to_reply(
+                self._dispatch_oc_with_progress(
+                    chat_id,
+                    f"/cases approve {id8}",
+                    on_progress=on_progress,
+                )
+                or recover("Kunde inte godkänna.")
+            )
+        if raw.startswith("cases:regen:"):
+            id8 = raw.split(":", 2)[2].strip()
+            return self._exec_pending(
+                chat_id,
+                pending_cls(kind="case_regenerate", payload={"case_id": id8}),
+                on_progress=on_progress,
+            )
+        if raw.startswith("order:set:"):
+            blocked = self._mutations_blocked_reply()
+            if blocked:
+                return blocked
+            # order:set:{oid}:{status}
+            parts = raw.split(":")
+            if len(parts) >= 4:
+                err_reply, bound = self._consume_bound_legacy_callback(
+                    chat_id, raw, actor=actor
+                )
+                if err_reply is not None:
+                    return err_reply
+                oid, status = parts[2], parts[3]
+                if isinstance(bound, dict):
+                    domain = bound.get("domain") or (
+                        (bound.get("payload") or {}).get("domain")
+                    )
+                else:
+                    domain = self._session_market(chat_id)
+                return self._exec_pending(
+                    chat_id,
+                    pending_cls(
+                        kind="order_status",
+                        payload={
+                            "order_id": oid,
+                            "status": status,
+                            "domain": domain,
+                        },
+                    ),
+                    on_progress=on_progress,
+                )
+        if raw == "order:cancel":
+            self._clear_pending(chat_id)
+            return reply_cls(text="Avbrutet — ingen orderstatus ändrad.")
+        if raw.startswith("product:desc:"):
+            blocked = self._mutations_blocked_reply()
+            if blocked:
+                return blocked
+            parts = raw.split(":")
+            # product:desc:{pid}:{publish_flag}
+            if len(parts) >= 4:
+                err_reply, bound = self._consume_bound_legacy_callback(
+                    chat_id, raw, actor=actor
+                )
+                if err_reply is not None:
+                    return err_reply
+                pid, flag = parts[2], parts[3]
+                pinned_target = (
+                    str((bound.get("payload") or {}).get("target_id") or "").strip()
+                    if isinstance(bound, dict)
+                    else ""
+                )
+                resolved_pid = pinned_target or (pid if pid != "0" else "")
+                return self._exec_pending(
+                    chat_id,
+                    pending_cls(
+                        kind="product_desc",
+                        payload={
+                            "product_id": resolved_pid if resolved_pid != "0" else "",
+                            "publish": flag == "1",
+                            "language": "sv",
+                            "domain": self._session_market(chat_id),
+                        },
+                    ),
+                    on_progress=on_progress,
+                )
+        if raw == "product:cancel":
+            self._clear_pending(chat_id)
+            return reply_cls(text="Avbrutet — ingen produktbeskrivning genererad.")
+        if raw == "wpfile:no" or raw.startswith(("wpfile:no:", "wpfile:stage:")):
+            if raw.startswith("wpfile:stage:"):
+                blocked = self._mutations_blocked_reply()
+                if blocked:
+                    return blocked
+            wpfile_cb = _resolve_handler_attr(
+                "handle_wpfile_callback",
+                handle_wpfile_callback,
+                _ORIG_HANDLE_WPFILE_CALLBACK,
+            )
+            return wpfile_cb(actor, raw, on_progress=on_progress)
+        if raw == "wpreview:no" or raw.startswith(
+            ("wpreview:no:", "wpreview:stage:", "wpreview:push_draft:")
+        ):
+            return self._handle_wpreview_callback(
+                chat_id, actor, raw, on_progress=on_progress
+            )
+        if raw == "action:yes":
+            blocked = self._mutations_blocked_reply()
+            if blocked:
+                state = self.store.get(chat_id) or {}
+                slots = dict(state.get("slots") or {})
+                pending = pending_cls.from_dict(slots.get("pending"))
+                if pending and pending.kind in {
+                    "order_status",
+                    "product_desc",
+                    "product_update",
+                    "page_update",
+                    "post_update",
+                    "site_update",
+                    "plugin_status",
+                }:
+                    return blocked
+            return self._confirm_pending_text(
+                chat_id, yes=True, on_progress=on_progress
+            )
+        if raw == "action:no":
+            return self._confirm_pending_text(chat_id, yes=False)
+        if raw.startswith("oauth:"):
+            oauth_cb = _resolve_handler_attr(
+                "handle_oauth_callback_query",
+                handle_oauth_callback_query,
+                _ORIG_HANDLE_OAUTH_CALLBACK_QUERY,
+            )
+            oauth_reply = oauth_cb(chat_id, raw, channel=self.channel)
+            if oauth_reply is not None:
+                return oauth_reply
+        if raw.startswith("research:"):
+            return self._handle_research_callback(
+                chat_id, actor, raw, on_progress=on_progress
+            )
+        return reply_cls(
+            text=recover("Okänd knapp.", footer=footer_unknown)
+        )
+
+    def _clear_pending(
+        self, chat_id: str | int, *, proposal_id: str | None = None
+    ) -> None:
+        prev = self.store.get(chat_id) or {}
+        if proposal_id is not None:
+            slots = dict(prev.get("slots") or {})
+            stored_pid = str(slots.get("proposal_id") or "").strip().lower()
+            if stored_pid and stored_pid != proposal_id.strip().lower():
+                return
+        session = dict(prev.get("session") or {})
+        self._merge_state(
+            chat_id,
+            flow=None,
+            step=None,
+            slots={},
+            session=session,
+            messages=prev.get("messages"),
+            tool_digest=prev.get("tool_digest"),
+        )
+
+    def _start_escalate_confirm(
+        self,
+        chat_id: str | int,
+        message: str,
+        *,
+        task_id: str | None = None,
+        prompt_text: str | None = None,
+        attachments: tuple[str, ...] = (),
+    ) -> BotReply:
+        make_reply = _resolve_handler_attr("bot_reply", bot_reply, _ORIG_BOT_REPLY)
+        prop_actions = _resolve_handler_attr(
+            "proposal_confirm_actions",
+            proposal_confirm_actions,
+            _ORIG_PROPOSAL_CONFIRM_ACTIONS,
+        )
+        yn_actions = _resolve_handler_attr(
+            "yes_no_actions", yes_no_actions, _ORIG_YES_NO_ACTIONS
+        )
+        prev = self.store.get(chat_id) or {}
+        session = dict(prev.get("session") or {})
+        attachment_kwargs = {"attachments": attachments} if attachments else {}
+        body = prompt_text or (
+            "Eskalera till Oscar?\n\n"
+            f"Meddelande: {message[:300]}\n\n"
+            "Bekräfta med Ja/Nej."
+        )
+        if self.proposal_store is not None:
+            domain = self._session_market(chat_id)
+            wp_ctx = session.get("wp_ops_context")
+            site_id = (
+                str(wp_ctx.get("site_id")).strip()
+                if isinstance(wp_ctx, dict) and wp_ctx.get("site_id")
+                else None
+            )
+            prop = self.proposal_store.create_proposal(
+                chat_id,
+                kind="escalate",
+                payload={"message": message[:500]},
+                task_id=task_id,
+                domain=domain,
+                site_id=site_id,
+            )
+            proposal_id = str(prop.get("proposal_id") or "")
+            self._merge_state(
+                chat_id,
+                flow="escalate_confirm",
+                step="confirm",
+                slots={"message": message[:500], "proposal_id": proposal_id},
+                session=session,
+                messages=prev.get("messages"),
+                tool_digest=prev.get("tool_digest"),
+            )
+            return make_reply(
+                body,
+                actions=prop_actions(proposal_id),
+                needs_typing=True,
+                **attachment_kwargs,
+            )
+        self._merge_state(
+            chat_id,
+            flow="escalate_confirm",
+            step="confirm",
+            slots={"message": message[:500]},
+            session=session,
+            messages=prev.get("messages"),
+            tool_digest=prev.get("tool_digest"),
+        )
+        return make_reply(
+            body,
+            actions=yn_actions(yes_data="escalate:yes", no_data="escalate:no"),
+            needs_typing=True,
+            **attachment_kwargs,
+        )
+
+    def _execute_escalate(
+        self,
+        chat_id: str | int,
+        *,
+        message: str,
+        draft: str = "",
+        proposal_id: str | None = None,
+        on_progress: ProgressCallback | None = None,
+    ) -> str:
+        try:
+            actor = self._resolve_actor(chat_id)
+        except (TelegramActorDenied, ChannelActorDenied):
+            return (
+                "Din chat saknar actor-mapping. "
+                "Be Oscar uppdatera actor-map för kanalen."
+            )
+        prov_fn = _resolve_handler_attr("_provenance", _provenance, _ORIG_PROVENANCE)
+        emit = _resolve_handler_attr("emit_progress", emit_progress, _ORIG_EMIT_PROGRESS)
+        time_mod = _resolve_handler_attr("time", time, _ORIG_TIME)
+        prov = prov_fn()
+        step_id = "action:escalate"
+        emit(
+            on_progress,
+            ProgressEvent(
+                step_id=step_id,
+                tool="escalate",
+                phase="started",
+                label="Eskalering",
+                detail="Skickar eskalering till Oscar",
+                provenance=prov,
+                legacy_text="Eskalerar till Oscar...",
+            ),
+        )
+        t0 = time_mod.monotonic()
+        try:
+            ticket = self.escalation.escalate_critical(
+                f"{self.channel} escalation by {actor}",
+                details={
+                    "channel": self.channel,
+                    "chat_id": str(chat_id),
+                    "actor": actor,
+                    "message": message[:500],
+                    "draft": draft[:500],
+                },
+            )
+        except Exception:
+            elapsed_ms = int((time_mod.monotonic() - t0) * 1000)
+            emit(
+                on_progress,
+                ProgressEvent(
+                    step_id=step_id,
+                    tool="escalate",
+                    phase="failed",
+                    label="Eskalering",
+                    outcome="eskalering misslyckades",
+                    elapsed_ms=elapsed_ms,
+                    provenance=prov,
+                    legacy_text="Eskalering misslyckades.",
+                ),
+            )
+            raise
+        elapsed_ms = int((time_mod.monotonic() - t0) * 1000)
+        emit(
+            on_progress,
+            ProgressEvent(
+                step_id=step_id,
+                tool="escalate",
+                phase="completed",
+                label="Eskalering",
+                outcome="eskalerad till Oscar",
+                elapsed_ms=elapsed_ms,
+                provenance=prov,
+                legacy_text="Eskalerat till Oscar.",
+            ),
+        )
+        self._clear_pending(chat_id, proposal_id=proposal_id)
+        return f"Eskalerat till Oscar. Ticket: {ticket.id}"
+
+    def _confirm_escalate(
+        self,
+        chat_id: str | int,
+        *,
+        yes: bool,
+        on_progress: ProgressCallback | None = None,
+    ) -> str:
+        state = self.store.get(chat_id) or {}
+        slots = dict(state.get("slots") or {})
+        session = dict(state.get("session") or {})
+        if yes:
+            return self._execute_escalate(
+                chat_id,
+                message=str(slots.get("message") or ""),
+                draft=str(slots.get("reply") or ""),
+                on_progress=on_progress,
+            )
+        self._merge_state(chat_id, flow=None, step=None, slots={}, session=session)
+        return "Inte eskalerad. Fortsätt chatta — eller /cases · /help"
+
+    def _actions_for_pending(
+        self, pending: PendingAction | None, *, actor: Actor | None = None
+    ) -> Any:
+        yn_actions = _resolve_handler_attr(
+            "yes_no_actions", yes_no_actions, _ORIG_YES_NO_ACTIONS
+        )
+        order_actions = _resolve_handler_attr(
+            "order_status_confirm_actions",
+            order_status_confirm_actions,
+            _ORIG_ORDER_STATUS_CONFIRM_ACTIONS,
+        )
+        prod_actions = _resolve_handler_attr(
+            "product_desc_confirm_actions",
+            product_desc_confirm_actions,
+            _ORIG_PRODUCT_DESC_CONFIRM_ACTIONS,
+        )
+        if not pending:
+            return yn_actions(yes_data="action:yes", no_data="action:no")
+        if actor is not None and not self._pending_allowed(actor, pending):
+            return None
+        if pending.kind == "order_status":
+            return order_actions(
+                str(pending.payload.get("order_id") or ""),
+                str(pending.payload.get("status") or ""),
+            )
+        if pending.kind == "product_desc":
+            return prod_actions(
+                str(pending.payload.get("product_id") or "0"),
+                publish=bool(pending.payload.get("publish")),
+            )
+        if pending.kind == "case_regenerate":
+            id8 = str(pending.payload.get("case_id") or "")[:8]
+            return yn_actions(yes_data=f"cases:regen:{id8}", no_data="action:no")
+        return yn_actions(yes_data="action:yes", no_data="action:no")
+
+    def _start_pending(
+        self,
+        chat_id: str | int,
+        pending: PendingAction,
+        text: str,
+        *,
+        actor: Actor,
+        task_id: str | None = None,
+        attachments: tuple[str, ...] = (),
+    ) -> BotReply:
+        reply_cls = _resolve_handler_attr("BotReply", BotReply, _ORIG_BOT_REPLY_CLS)
+        make_reply = _resolve_handler_attr("bot_reply", bot_reply, _ORIG_BOT_REPLY)
+        prop_actions = _resolve_handler_attr(
+            "proposal_confirm_actions",
+            proposal_confirm_actions,
+            _ORIG_PROPOSAL_CONFIRM_ACTIONS,
+        )
+        pending_cls = _resolve_handler_attr(
+            "PendingAction", PendingAction, _ORIG_PENDING_ACTION
+        )
+        if not self._pending_allowed(actor, pending):
+            return reply_cls(text=f"{text}\n\n{self._deny_pending_reply(pending)}")
+        attachment_kwargs = {"attachments": attachments} if attachments else {}
+        prev = self.store.get(chat_id) or {}
+        session = dict(prev.get("session") or {})
+        if pending.kind == "order_status" and pending.payload.get("order_id"):
+            session["last_order_id"] = str(pending.payload["order_id"])
+        if pending.kind == "case_regenerate" and pending.payload.get("case_id"):
+            session["last_case_id8"] = str(pending.payload["case_id"])[:8]
+        if pending.kind == "product_update" and pending.payload.get("product_id"):
+            session["last_product_id"] = str(pending.payload["product_id"])
+        if pending.kind == "page_update" and pending.payload.get("page_id"):
+            session["last_page_id"] = str(pending.payload["page_id"])
+        if pending.kind == "post_update" and pending.payload.get("post_id"):
+            session["last_post_id"] = str(pending.payload["post_id"])
+
+        if self.proposal_store is not None:
+            raw_domain = pending.payload.get("domain") or self._session_market(chat_id)
+            domain = str(raw_domain).strip() if raw_domain else None
+            wp_ctx = session.get("wp_ops_context")
+            site_id = (
+                str(wp_ctx.get("site_id")).strip()
+                if isinstance(wp_ctx, dict) and wp_ctx.get("site_id")
+                else None
+            )
+            frozen_payload = dict(pending.payload)
+            if domain and not frozen_payload.get("domain"):
+                frozen_payload["domain"] = domain
+            if site_id and not frozen_payload.get("site_id"):
+                frozen_payload["site_id"] = site_id
+            frozen_pending = pending_cls(kind=pending.kind, payload=frozen_payload)
+            prop = self.proposal_store.create_proposal(
+                chat_id,
+                kind=pending.kind,
+                payload=frozen_pending.to_dict(),
+                task_id=task_id,
+                domain=domain,
+                site_id=site_id,
+            )
+            proposal_id = str(prop.get("proposal_id") or "")
+            self._merge_state(
+                chat_id,
+                flow="pending_action",
+                step="confirm",
+                slots={
+                    "pending": frozen_pending.to_dict(),
+                    "proposal_id": proposal_id,
+                    "prompt": text[:500],
+                },
+                session=session,
+                messages=prev.get("messages"),
+                tool_digest=prev.get("tool_digest"),
+            )
+            return make_reply(
+                text,
+                actions=prop_actions(proposal_id),
+                needs_typing=True,
+                **attachment_kwargs,
+            )
+
+        self._merge_state(
+            chat_id,
+            flow="pending_action",
+            step="confirm",
+            slots={"pending": pending.to_dict(), "prompt": text[:500]},
+            session=session,
+            messages=prev.get("messages"),
+            tool_digest=prev.get("tool_digest"),
+        )
+        return self._bind_actions_in_reply(
+            chat_id,
+            make_reply(
+                text,
+                actions=self._actions_for_pending(pending, actor=actor),
+                needs_typing=True,
+                **attachment_kwargs,
+            ),
+            actor=actor.name,
+        )
+
+    def _confirm_pending_text(
+        self,
+        chat_id: str | int,
+        *,
+        yes: bool,
+        on_progress: ProgressCallback | None = None,
+    ) -> BotReply:
+        reply_cls = _resolve_handler_attr("BotReply", BotReply, _ORIG_BOT_REPLY_CLS)
+        pending_cls = _resolve_handler_attr(
+            "PendingAction", PendingAction, _ORIG_PENDING_ACTION
+        )
+        state = self.store.get(chat_id) or {}
+        slots = dict(state.get("slots") or {})
+        pending = pending_cls.from_dict(slots.get("pending"))
+        if not yes or not pending:
+            self._clear_pending(chat_id)
+            return reply_cls(text="Avbrutet — ingen ändring utförd.")
+        return self._exec_pending(chat_id, pending, on_progress=on_progress)
+
+    def _exec_pending(
+        self,
+        chat_id: str | int,
+        pending: PendingAction,
+        *,
+        on_progress: ProgressCallback | None = None,
+        proposal_id: str | None = None,
+    ) -> BotReply:
+        reply_cls = _resolve_handler_attr("BotReply", BotReply, _ORIG_BOT_REPLY_CLS)
+        resolve_actor_fn = _resolve_handler_attr(
+            "resolve_actor", resolve_actor, _ORIG_RESOLVE_ACTOR
+        )
+        prov_fn = _resolve_handler_attr("_provenance", _provenance, _ORIG_PROVENANCE)
+        emit = _resolve_handler_attr("emit_progress", emit_progress, _ORIG_EMIT_PROGRESS)
+        time_mod = _resolve_handler_attr("time", time, _ORIG_TIME)
+        progress_labels = _resolve_handler_attr(
+            "_PENDING_PROGRESS_LABELS",
+            _PENDING_PROGRESS_LABELS,
+            _ORIG_PENDING_PROGRESS_LABELS,
+        )
+        try:
+            actor = self._resolve_actor(chat_id)
+        except (TelegramActorDenied, ChannelActorDenied):
+            self._clear_pending(chat_id, proposal_id=proposal_id)
+            return self._deny_actor()
+        try:
+            actor_obj = resolve_actor_fn(actor)
+        except Exception:
+            self._clear_pending(chat_id, proposal_id=proposal_id)
+            return self._deny_actor()
+        if not self._pending_allowed(actor_obj, pending):
+            self._clear_pending(chat_id, proposal_id=proposal_id)
+            return reply_cls(text=self._deny_pending_reply(pending))
+        if pending.kind in {
+            "order_status",
+            "product_desc",
+            "product_update",
+            "page_update",
+            "post_update",
+            "site_update",
+            "plugin_status",
+        }:
+            blocked = self._mutations_blocked_reply()
+            if blocked:
+                return blocked
+        label, detail, ok_outcome = progress_labels.get(
+            pending.kind, ("Åtgärd", "Utför godkänd åtgärd", "Åtgärd utförd")
+        )
+        prov = prov_fn()
+        step_id = f"action:{pending.kind}"
+        emit(
+            on_progress,
+            ProgressEvent(
+                step_id=step_id,
+                tool=pending.kind,
+                phase="started",
+                label=label,
+                detail=detail,
+                provenance=prov,
+                legacy_text=f"{detail}...",
+            ),
+        )
+        t0 = time_mod.monotonic()
+        ok = False
+        msg = "Okänd action"
+        try:
+            if pending.kind == "order_status":
+                exec_order = _resolve_handler_attr(
+                    "execute_order_status",
+                    execute_order_status,
+                    _ORIG_EXECUTE_ORDER_STATUS,
+                )
+                domain = pending.payload.get("domain") or self._session_market(chat_id)
+                ok, msg = exec_order(
+                    order_id=str(pending.payload.get("order_id") or ""),
+                    status=str(pending.payload.get("status") or ""),
+                    actor=actor,
+                    domain=str(domain) if domain else None,
+                )
+                if ok and pending.payload.get("order_id"):
+                    self._touch_session_order(chat_id, str(pending.payload["order_id"]))
+            elif pending.kind == "product_desc":
+                exec_prod_desc = _resolve_handler_attr(
+                    "execute_product_desc",
+                    execute_product_desc,
+                    _ORIG_EXECUTE_PRODUCT_DESC,
+                )
+                domain = pending.payload.get("domain") or self._session_market(chat_id)
+                pd_kwargs: dict[str, Any] = {
+                    "product_id": str(pending.payload.get("product_id") or ""),
+                    "language": str(pending.payload.get("language") or "sv"),
+                    "publish": bool(pending.payload.get("publish")),
+                    "actor": actor,
+                }
+                try:
+                    sig = inspect.signature(exec_prod_desc)
+                    accepts_domain = "domain" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in sig.parameters.values()
+                    )
+                except (TypeError, ValueError):
+                    accepts_domain = False
+                if domain and accepts_domain:
+                    pd_kwargs["domain"] = str(domain)
+                ok, msg = exec_prod_desc(**pd_kwargs)
+            elif pending.kind == "product_update":
+                exec_prod_upd = _resolve_handler_attr(
+                    "execute_product_update",
+                    execute_product_update,
+                    _ORIG_EXECUTE_PRODUCT_UPDATE,
+                )
+                domain = pending.payload.get("domain") or self._session_market(chat_id)
+                ok, msg = exec_prod_upd(
+                    product_id=str(pending.payload.get("product_id") or ""),
+                    fields=dict(pending.payload.get("fields") or {}),
+                    actor=actor,
+                    domain=str(domain) if domain else None,
+                )
+            elif pending.kind == "page_update":
+                exec_page_upd = _resolve_handler_attr(
+                    "execute_page_update",
+                    execute_page_update,
+                    _ORIG_EXECUTE_PAGE_UPDATE,
+                )
+                domain = pending.payload.get("domain") or self._session_market(chat_id)
+                ok, msg = exec_page_upd(
+                    page_id=str(pending.payload.get("page_id") or ""),
+                    fields=dict(pending.payload.get("fields") or {}),
+                    actor=actor,
+                    domain=str(domain) if domain else None,
+                )
+            elif pending.kind == "post_update":
+                exec_post_upd = _resolve_handler_attr(
+                    "execute_post_update",
+                    execute_post_update,
+                    _ORIG_EXECUTE_POST_UPDATE,
+                )
+                domain = pending.payload.get("domain") or self._session_market(chat_id)
+                ok, msg = exec_post_upd(
+                    post_id=str(pending.payload.get("post_id") or ""),
+                    fields=dict(pending.payload.get("fields") or {}),
+                    actor=actor,
+                    domain=str(domain) if domain else None,
+                )
+            elif pending.kind == "site_update":
+                exec_site_upd = _resolve_handler_attr(
+                    "execute_site_update",
+                    execute_site_update,
+                    _ORIG_EXECUTE_SITE_UPDATE,
+                )
+                domain = pending.payload.get("domain") or self._session_market(chat_id)
+                ok, msg = exec_site_upd(
+                    fields=dict(pending.payload.get("fields") or {}),
+                    actor=actor,
+                    domain=str(domain) if domain else None,
+                )
+            elif pending.kind == "plugin_status":
+                exec_plugin_st = _resolve_handler_attr(
+                    "execute_plugin_status",
+                    execute_plugin_status,
+                    _ORIG_EXECUTE_PLUGIN_STATUS,
+                )
+                domain = pending.payload.get("domain") or self._session_market(chat_id)
+                ok, msg = exec_plugin_st(
+                    plugin=str(pending.payload.get("plugin") or ""),
+                    status=str(pending.payload.get("status") or ""),
+                    actor=actor,
+                    domain=str(domain) if domain else None,
+                )
+            elif pending.kind == "case_regenerate":
+                exec_case_regen = _resolve_handler_attr(
+                    "execute_case_regenerate",
+                    execute_case_regenerate,
+                    _ORIG_EXECUTE_CASE_REGENERATE,
+                )
+                # Prefer full id via store if only id8
+                case_key = str(pending.payload.get("case_id") or "")
+                case = None
+                try:
+                    from ecom_ops.cases.service import CaseService
+
+                    svc = CaseService()
+                    case = svc.store.resolve_id_prefix(case_key) or svc.get(case_key)
+                    if case:
+                        case_key = case.id
+                except Exception:
+                    pass
+                ok, msg = exec_case_regen(case_id=case_key, actor=actor)
+                if ok:
+                    self._touch_session_case(chat_id, case_key[:8])
+                    try:
+                        from ecom_ops.order_context import woo_domain_from_market
+
+                        if case and getattr(case, "market", None):
+                            market = woo_domain_from_market(case.market)
+                            if market:
+                                self._update_session_atomic(
+                                    chat_id, session_updates={"last_market": market}
+                                )
+                    except Exception:
+                        pass
+        except Exception:
+            elapsed_ms = int((time_mod.monotonic() - t0) * 1000)
+            emit(
+                on_progress,
+                ProgressEvent(
+                    step_id=step_id,
+                    tool=pending.kind,
+                    phase="failed",
+                    label=label,
+                    outcome="misslyckades",
+                    elapsed_ms=elapsed_ms,
+                    provenance=prov,
+                    legacy_text=f"{label}: misslyckades.",
+                ),
+            )
+            raise
+        elapsed_ms = int((time_mod.monotonic() - t0) * 1000)
+        emit(
+            on_progress,
+            ProgressEvent(
+                step_id=step_id,
+                tool=pending.kind,
+                phase="completed" if ok else "failed",
+                label=label,
+                outcome=ok_outcome if ok else "misslyckades",
+                elapsed_ms=elapsed_ms,
+                provenance=prov,
+                legacy_text=f"{label}: {ok_outcome if ok else 'misslyckades'}.",
+            ),
+        )
+        self._clear_pending(chat_id, proposal_id=proposal_id)
+        prefix = "Klart." if ok else "Misslyckades."
+        # RBAC denies are common for jonatan on order update
+        if not ok and ("lacks permission" in msg.lower() or "access" in msg.lower()):
+            map_hint = (
+                "MESSENGER_ACTOR_MAP"
+                if self.channel == "messenger"
+                else "TELEGRAM_ACTOR_MAP"
+            )
+            msg = (
+                f"{msg}\n\n"
+                f"Tips: mappa din chat till en operator/Oscar via {map_hint} "
+                "(Jonatan har CASE_REPLY men inte order/product write)."
+            )
+        return reply_cls(text=f"{prefix}\n{msg}")
+
+    def _handle_wpreview_callback(
+        self,
+        chat_id: str | int,
+        actor: str,
+        raw: str,
+        *,
+        on_progress: ProgressCallback | None = None,
+    ) -> BotReply:
+        wpreview_cb = _resolve_handler_attr(
+            "handle_wpreview_callback",
+            handle_wpreview_callback,
+            _ORIG_HANDLE_WPREVIEW_CALLBACK,
+        )
+        return wpreview_cb(
+            self, chat_id, actor, raw, on_progress=on_progress
+        )
+
+    def _handle_research_callback(
+        self,
+        chat_id: str | int,
+        actor: str,
+        raw: str,
+        *,
+        on_progress: ProgressCallback | None = None,
+    ) -> BotReply:
+        del on_progress
+        reply_cls = _resolve_handler_attr("BotReply", BotReply, _ORIG_BOT_REPLY_CLS)
+        recover = _resolve_handler_attr("with_recovery", with_recovery, _ORIG_WITH_RECOVERY)
+        footer_unknown = _resolve_handler_attr(
+            "FOOTER_UNKNOWN_CALLBACK",
+            FOOTER_UNKNOWN_CALLBACK,
+            _ORIG_FOOTER_UNKNOWN_CALLBACK,
+        )
+        res_id_re = _resolve_handler_attr(
+            "RESEARCH_ID_RE", RESEARCH_ID_RE, _ORIG_RESEARCH_ID_RE
+        )
+        resolve_actor_fn = _resolve_handler_attr(
+            "resolve_actor", resolve_actor, _ORIG_RESOLVE_ACTOR
+        )
+        req_perm = _resolve_handler_attr(
+            "require_permission", require_permission, _ORIG_REQUIRE_PERMISSION
+        )
+        get_res_svc = _resolve_handler_attr(
+            "get_research_service", get_research_service, _ORIG_GET_RESEARCH_SERVICE
+        )
+        parts = raw.split(":", 2)
+        if len(parts) != 3:
+            return reply_cls(text=recover("Ogiltig research-knapp.", footer=footer_unknown))
+        action = parts[1].strip().lower()
+        rid = parts[2].strip().lower()
+        if not res_id_re.fullmatch(rid):
+            return reply_cls(text="Ogiltigt research-id.")
+        try:
+            actor_obj = resolve_actor_fn(actor)
+            if action in {"status", "show", "list"}:
+                req_perm(actor_obj, Permission.WEB_SEARCH)
+            elif action == "cancel":
+                req_perm(actor_obj, Permission.RESEARCH_RUN)
+            else:
+                return reply_cls(text=recover("Okänd knapp.", footer=footer_unknown))
+        except AccessDenied:
+            return reply_cls(text="Åtkomst nekad för research-åtgärden.")
+
+        if action == "status":
+            return self._format_research_status_reply(rid, actor=actor_obj.name)
+        if action == "show":
+            return self._format_research_brief_reply(chat_id, rid, actor=actor_obj.name)
+        if action == "list":
+            return self._handle_research_command(chat_id, "list")
+        service = get_res_svc()
+        try:
+            res = service.cancel_research(rid, actor=actor_obj.name)
+        except AccessDenied:
+            return reply_cls(
+                text=f"Hittade inget research-jobb med id {rid} (eller saknar behörighet)."
+            )
+        if not res.get("ok"):
+            return reply_cls(
+                text=f"Hittade inget research-jobb med id {rid} (eller saknar behörighet)."
+            )
+        return reply_cls(text=f"Avbrott begärt för {rid} ({res.get('result')}).")

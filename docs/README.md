@@ -50,6 +50,8 @@ Product story for humans (Swedish): [`FUNKTIONER.md`](FUNKTIONER.md). GitHub lan
 | [`WP_LIVE_BRIDGE_ARCHITECTURE.md`](WP_LIVE_BRIDGE_ARCHITECTURE.md) | Developers / Oscar | Live REST audit fixes, `azom-ops-bridge` companion plugin, `*-wp-deployer` SFTP, Change Vault & rollback |
 | [`runbooks/wp-ops-bridge-and-deploy.md`](runbooks/wp-ops-bridge-and-deploy.md) | Oscar / ops | Setup `azom-ops-bridge.zip`, deploy-SFTP och återställning i `/wp/<site_id>/changes` (SV) |
 | [`WP_SKILL_GUARDRAILS.md`](WP_SKILL_GUARDRAILS.md) | Coding agents | Shared budgets, HITL gates, URL/zero-PII rules for WordPress skill cards |
+| [`TOOLCHAIN_REVIEW_FRAMEWORK.md`](TOOLCHAIN_REVIEW_FRAMEWORK.md) | Coding agents / reviewers | Kanoniskt granskningsramverk (`P1`–`P8`, skala `1–5`, `P0`–`P3`, anti-patterns, Release Gates & Review Card) (SV) |
+| [`TOOLCHAIN_AUDIT_REPORT.md`](TOOLCHAIN_AUDIT_REPORT.md) | Coding agents / Oscar / Jonatan | Fullständig granskningsrapport för toolchains (`A`–`D`), 81 `TOOL_REGISTRY`-verktyg, 17 chattverktyg, 16 skills, 22 playbooks & åtgärdsplan (SV) |
 | [`MARKETING_GOOGLE.md`](MARKETING_GOOGLE.md) | Developers / Oscar | Google Ads + GA4 mock-first HITL |
 | [`MODEL_ROUTER.md`](MODEL_ROUTER.md) | Developers / Oscar | Model routes, ChatGPT OAuth, xAI, OpenRouter |
 | [`WEB_SEARCH_RESEARCH.md`](WEB_SEARCH_RESEARCH.md) | Developers / Oscar | Web search providers, Deep Research worker, PII/SSRF firewall, `/research` |
@@ -80,6 +82,7 @@ Each major surface has one **primary** living doc:
 | Model router | [`MODEL_ROUTER.md`](MODEL_ROUTER.md) · [`runbooks/model-oauth.md`](runbooks/model-oauth.md) |
 | Web search & Deep Research | [`WEB_SEARCH_RESEARCH.md`](WEB_SEARCH_RESEARCH.md) |
 | Webshop Intelligence (`shop_intel`) | [`SHOP_INTEL.md`](SHOP_INTEL.md) |
+| Toolchain & skill audit | [`TOOLCHAIN_REVIEW_FRAMEWORK.md`](TOOLCHAIN_REVIEW_FRAMEWORK.md) · [`TOOLCHAIN_AUDIT_REPORT.md`](TOOLCHAIN_AUDIT_REPORT.md) |
 | Telegram | [`TELEGRAM_OPENCLAW.md`](TELEGRAM_OPENCLAW.md) |
 | Messenger | [`MESSENGER_OPENCLAW.md`](MESSENGER_OPENCLAW.md) |
 | Woo / WordPress content API | [`WOO_WORDPRESS.md`](WOO_WORDPRESS.md) |

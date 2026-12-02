@@ -16,6 +16,71 @@
     {{ ui.flash_banner('error', error, dismissible=False) }}
   {% endif %}
 
+  {% set pkg = bridge_pkg | default({}) %}
+  <section class="az-card space-y-4" data-bridge-download-card="true">
+    <div class="flex flex-wrap items-start justify-between gap-3">
+      <div>
+        <div class="flex flex-wrap items-center gap-2">
+          <h2 class="font-display text-base font-semibold text-mist-100">Azom Ops Bridge (WordPress-plugin)</h2>
+          {{ ui.status_badge('ok' if pkg.get('available') else 'warn', 'v' ~ (pkg.get('version') or '2.0.0')) }}
+          {{ ui.status_badge('info', 'Schema v' ~ (pkg.get('schema_version') or 2)) }}
+          {% if not pkg.get('available') %}
+          {{ ui.status_badge('warn', 'Paket saknas') }}
+          {% endif %}
+        </div>
+        <p class="az-muted mt-1 text-xs">
+          Säker, autentiserad WordPress-brygga för Change Vault, plugin-livscykel, SEO Studio och live-diagnostik.
+        </p>
+      </div>
+      {% if can_admin and pkg.get('available') %}
+      <div class="flex flex-wrap items-center gap-2">
+        <a class="az-btn-primary az-btn-sm" href="{{ url_for('wp_bridge_download_zip_global') }}">
+          {{ icon('download', 'xs') }}<span>Ladda ner azom-ops-bridge.zip</span>
+        </a>
+        <a class="az-btn-secondary az-btn-sm" href="{{ url_for('wp_bridge_download_zip_global', versioned=1) }}">
+          {{ icon('download', 'xs') }}<span>{{ pkg.get('versioned_filename') or ('azom-ops-bridge-' ~ (pkg.get('version') or '2.0.0') ~ '.zip') }}</span>
+        </a>
+      </div>
+      {% elif not can_admin %}
+      <span class="az-muted text-xs">Nedladdning av pluginpaket kräver Oscar-behörighet.</span>
+      {% endif %}
+    </div>
+
+    <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
+      <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3 space-y-1">
+        <div class="font-semibold uppercase tracking-wider text-mist-400">Paketversion</div>
+        <div class="font-mono text-mist-100">v{{ pkg.get('version') or '2.0.0' }} · Schema v{{ pkg.get('schema_version') or 2 }}</div>
+      </div>
+      <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3 space-y-1">
+        <div class="font-semibold uppercase tracking-wider text-mist-400">Storlek &amp; Innehåll</div>
+        <div class="font-mono text-mist-100 tabular-nums">{{ pkg.get('size_kb') or 0 }} KB · {{ pkg.get('file_count') or 0 }} filer ({{ pkg.get('php_files') or 0 }} PHP)</div>
+      </div>
+      <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3 space-y-1">
+        <div class="font-semibold uppercase tracking-wider text-mist-400">Systemkrav</div>
+        <div class="font-mono text-mist-100">WP {{ pkg.get('requires_wp') or '6.4' }}+ · PHP {{ pkg.get('requires_php') or '8.1' }}+</div>
+      </div>
+      <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3 space-y-1">
+        <div class="font-semibold uppercase tracking-wider text-mist-400">SHA-256</div>
+        <div class="font-mono text-mist-200 break-all">{{ pkg.get('sha256') or 'ej tillgänglig' }}</div>
+      </div>
+    </div>
+
+    <details class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3 text-xs space-y-2" data-bridge-install-guide="true">
+      <summary class="cursor-pointer font-medium text-steel-300 hover:underline">
+        Installations- &amp; uppgraderingsguide för WordPress (wp-admin + wp-config.php)
+      </summary>
+      <div class="space-y-2 pt-2 text-mist-300">
+        <p><strong class="text-mist-100">1. Ladda upp &amp; aktivera:</strong> Gå till <code class="az-code font-mono">Tillägg → Lägg till nytt → Ladda upp tillägg</code> i WP Admin, välj <code class="az-code font-mono">azom-ops-bridge.zip</code> och klicka <em>Installera nu</em> (bekräfta <em>Ersätt nuvarande med uppladdad</em> vid uppgradering). Aktivera tillägget.</p>
+        <p><strong class="text-mist-100">2. Konfigurera wp-config.php:</strong> Lägg till följande konstanter ovanför <code class="az-code font-mono">/* That's all, stop editing! */</code>:</p>
+        <pre class="overflow-x-auto rounded-lg border border-ink-700/70 bg-ink-950 p-2 font-mono text-xs text-mist-200">define('AZOM_BRIDGE_SECRET', 'minst-32-slumpade-tecken');
+define('AZOM_BRIDGE_ALLOWED_IPS', '203.0.113.10'); // valfritt IP-filter
+// Vid nyckelrotation utan avbrott:
+// define('AZOM_BRIDGE_SECRET_PREVIOUS', 'tidigare-hemlighet');</pre>
+        <p><strong class="text-mist-100">3. Verifiera:</strong> Öppna <code class="az-code font-mono">Verktyg → Azom Ops Bridge</code> i WP Admin och kör sedan <em>Bridge Health</em> i Azom Dashboard.</p>
+      </div>
+    </details>
+  </section>
+
   <section class="az-card space-y-4">
     {{ ui.card_header("Registrerade webbplatser", (sites | length) ~ " sajter i registret") }}
     {% if sites %}

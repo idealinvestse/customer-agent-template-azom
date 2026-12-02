@@ -1617,8 +1617,14 @@ class TelegramJobStore:
         *,
         state: str = "completed",
         failure_class: str | None = None,
+        initial_delivery_delay_seconds: float = 0.0,
     ) -> list[dict[str, Any]]:
         now = _now()
+        next_delivery_at = (
+            now + max(0.0, float(initial_delivery_delay_seconds))
+            if initial_delivery_delay_seconds
+            else 0
+        )
         with self._connection() as conn:
             self._begin(conn)
             row = conn.execute(
@@ -1633,8 +1639,8 @@ class TelegramJobStore:
             conn.execute(
                 "UPDATE bot_jobs SET state=?,result_json=?,failure_class=?,"
                 "lease_owner=NULL,lease_until=NULL,completed_at=?,updated_at=?,"
-                "delivery_state='pending',next_delivery_at=0 WHERE job_id=?",
-                (state, _json(result), failure_class, now, now, job_id),
+                "delivery_state='pending',next_delivery_at=? WHERE job_id=?",
+                (state, _json(result), failure_class, now, now, next_delivery_at, job_id),
             )
             conn.execute("DELETE FROM bot_resource_locks WHERE job_id=?", (job_id,))
             if row["source_update_id"] is not None:

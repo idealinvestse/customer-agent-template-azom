@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +16,43 @@ from ecom_ops.shop_intel.models import VALID_PURPOSES
 from ecom_ops.shop_intel.store import ShopIntelStore, scrub_text
 
 _FRAMING_OVERHEAD_CHARS = 120
+DEFAULT_STALE_AFTER_HOURS = 168.0
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _resolve_stale_after_hours(
+    cfg: Any,
+    stale_after_hours: float | None,
+) -> float:
+    if stale_after_hours is not None:
+        return max(0.0, float(stale_after_hours))
+    env_raw = os.environ.get("AZOM_SHOP_INTEL_STALE_AFTER_HOURS")
+    if env_raw is not None and str(env_raw).strip():
+        try:
+            return max(0.0, float(str(env_raw).strip()))
+        except ValueError:
+            pass
+    cfg_val = getattr(cfg, "stale_after_hours", None)
+    if cfg_val is not None:
+        try:
+            return max(0.0, float(cfg_val))
+        except (TypeError, ValueError):
+            pass
+    return DEFAULT_STALE_AFTER_HOURS
 
 
 def _format_support_draft(dossier: dict[str, Any]) -> list[str]:
@@ -185,6 +224,7 @@ def build_tailored_context(
     purpose: str,
     data_dir: Path | None = None,
     max_chars: int | None = None,
+    stale_after_hours: float | None = None,
 ) -> str | None:
     """Build a bounded, nonce-framed ``SHOP_INTEL_CONTEXT`` block or return ``None``."""
     clean_purpose = str(purpose or "").strip().lower()
@@ -197,6 +237,16 @@ def build_tailored_context(
     run = store.get_latest_run(site_id)
     if not run:
         return None
+
+    cfg = load_shop_intel_config()
+    ttl_hours = _resolve_stale_after_hours(cfg, stale_after_hours)
+    observed_raw = run.get("observed_at") or run.get("created_at")
+    observed_dt = _parse_iso_utc(observed_raw)
+    age_hours: float | None = None
+    is_stale = False
+    if observed_dt is not None:
+        age_hours = max(0.0, (datetime.now(UTC) - observed_dt).total_seconds() / 3600.0)
+        is_stale = age_hours > ttl_hours
 
     dossier = run.get("dossier") if isinstance(run.get("dossier"), dict) else {}
     formatter_map = {
@@ -211,11 +261,18 @@ def build_tailored_context(
     header = (
         f"[site_id={run.get('site_id')} purpose={clean_purpose} "
         f"provenance={run.get('provenance')} run_id={run.get('run_id')} "
-        f"observed_at={run.get('created_at')}]"
+        f"observed_at={observed_raw}]"
     )
-    raw_text = "\n".join([header, *body_lines])
+    header_lines = [header]
+    if is_stale and age_hours is not None:
+        age_days = age_hours / 24.0
+        ttl_disp = int(ttl_hours) if float(ttl_hours).is_integer() else round(ttl_hours, 1)
+        header_lines.append(
+            f"WARNING (STALE SNAPSHOT): Snapshot is {int(age_hours)}h ({age_days:.1f}d) old, "
+            f"exceeding {ttl_disp}h TTL; treat facts as potentially outdated and verify with live tools."
+        )
+    raw_text = "\n".join([*header_lines, *body_lines])
 
-    cfg = load_shop_intel_config()
     budget = cfg.context_budgets.get(clean_purpose, 2200)
     if max_chars is not None:
         limit = max(64, int(max_chars))
@@ -227,4 +284,4 @@ def build_tailored_context(
     return frame_untrusted_web_data(safe_inner, label="SHOP_INTEL_CONTEXT", max_chars=inner_limit)
 
 
-__all__ = ["build_tailored_context"]
+__all__ = ["DEFAULT_STALE_AFTER_HOURS", "build_tailored_context"]

@@ -300,6 +300,16 @@ def _should_use_quick_replies(actions: ActionMarkup | None) -> bool:
 
 
 _MESSENGER_CHUNK_LIMIT = 1950
+FALLBACK_NOTICE = "ℹ️ (Svar via förenklad reservväg)"
+
+
+def _fallback_used(reply: BotReply | str, explicit: bool = False) -> bool:
+    if explicit:
+        return True
+    if getattr(reply, "fallback_used", False):
+        return True
+    meta = getattr(reply, "meta", None)
+    return isinstance(meta, dict) and bool(meta.get("fallback_used"))
 
 
 def _chunk_messenger_text(text: str, *, limit: int = _MESSENGER_CHUNK_LIMIT) -> list[str]:
@@ -327,13 +337,19 @@ def _chunk_messenger_text(text: str, *, limit: int = _MESSENGER_CHUNK_LIMIT) -> 
     return chunks
 
 
-def reply_to_messenger_messages(reply: BotReply | str) -> list[dict[str, Any]]:
+def reply_to_messenger_messages(
+    reply: BotReply | str,
+    *,
+    fallback_used: bool = False,
+) -> list[dict[str, Any]]:
     """Build Send API message objects from BotReply with paragraph-aware chunking."""
     from ecom_ops.bot.dashboard_links import link_footer
     from ecom_ops.bot.reply import telegram_markup_to_actions
 
     br = as_reply(reply)
     text = (br.text or "").strip()
+    if _fallback_used(reply, fallback_used) and FALLBACK_NOTICE not in text:
+        text = f"{text}\n\n{FALLBACK_NOTICE}" if text else FALLBACK_NOTICE
     actions = br.actions
     if not actions and br.reply_markup:
         actions = telegram_markup_to_actions(br.reply_markup)
@@ -784,11 +800,13 @@ def send_bot_reply(
     *,
     page_token: str | None = None,
     dry_run: bool = False,
+    fallback_used: bool = False,
 ) -> list[dict[str, Any]]:
     """Send all message parts and validated workspace image attachments for a BotReply."""
     from ecom_ops.bot.reply import BotReply as BR
     from ecom_ops.bot.reply import as_reply, safe_workspace_attachments
 
+    used_fb = _fallback_used(reply, fallback_used)
     br = as_reply(reply)
     if dry_run:
         note = (
@@ -802,7 +820,7 @@ def send_bot_reply(
                 reply_markup=br.reply_markup,
                 attachments=br.attachments,
             )
-    msgs = reply_to_messenger_messages(br)
+    msgs = reply_to_messenger_messages(br, fallback_used=used_fb)
     has_qr = any("quick_replies" in m for m in msgs)
     img_paths = safe_workspace_attachments(br.attachments)[:_MAX_OUTBOUND_IMAGES] if br.attachments else []
     results = []

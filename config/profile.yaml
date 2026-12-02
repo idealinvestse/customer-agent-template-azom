@@ -2,8 +2,17 @@
 # Safety rails (never-suggest, fail-closed, kill-switch names) are NOT overridable here.
 customer: azom
 brand: Azom
-markets: [se, no, dk]
+markets: [se, "no", dk]
 languages: [sv, nb, da]
+default_currency: SEK
+default_site_id: azom
+domains: [azom.se, azom.no, azom.dk]
+product_path_prefixes: [produkt, product, produkter, products, vare, shop, p, artikel]
+domain_topics: [bilstereo, carplay, android auto, bilmultimedia]
+niche_terms: [trådlös carplay, carplay adapter, android auto, dab+]
+sample_order_prefix: AZ-TEST
+sample_cities: [Oslo, Stockholm]
+free_shipping_threshold: 1000.0
 actors:
   viewer: jonatan
   admin: oscar

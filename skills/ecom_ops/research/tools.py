@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import inspect
 import json
@@ -45,14 +46,38 @@ RESEARCH_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             "additionalProperties": False,
             "required": ["query"],
             "properties": {
-                "query": {"type": "string", "minLength": 1, "maxLength": 250},
-                "profile": {"type": "string", "default": "auto"},
-                "locale": {"type": ["string", "null"]},
-                "freshness_days": {"type": ["integer", "null"], "minimum": 1, "maximum": 3650},
-                "max_results": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5},
+                "query": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 250,
+                    "description": "Public search query (no PII, order IDs, or secrets; max 250 chars).",
+                },
+                "profile": {
+                    "type": "string",
+                    "default": "auto",
+                    "description": "SearchProfile ID or 'auto' to auto-select from the query.",
+                },
+                "locale": {
+                    "type": ["string", "null"],
+                    "description": "Optional locale or market code (e.g. 'sv', 'SE', 'NO', 'DK', 'en') or null.",
+                },
+                "freshness_days": {
+                    "type": ["integer", "null"],
+                    "minimum": 1,
+                    "maximum": 3650,
+                    "description": "Optional max age of results in days (1-3650) or null.",
+                },
+                "max_results": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 10,
+                    "default": 5,
+                    "description": "Maximum number of search hits to return (1-10).",
+                },
                 "domain_hints": {
                     "type": ["array", "null"],
                     "items": {"type": "string"},
+                    "description": "Optional list of preferred public domains to prioritize, or null.",
                 },
             },
         },
@@ -68,10 +93,29 @@ RESEARCH_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             "additionalProperties": False,
             "required": ["url"],
             "properties": {
-                "url": {"type": "string", "minLength": 1, "maxLength": 2048},
-                "profile": {"type": "string", "default": "auto"},
-                "focus_question": {"type": ["string", "null"], "maxLength": 250},
-                "max_chars": {"type": "integer", "minimum": 200, "maximum": 12000, "default": 5000},
+                "url": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 2048,
+                    "description": "Public HTTPS URL to fetch and extract clean text from.",
+                },
+                "profile": {
+                    "type": "string",
+                    "default": "auto",
+                    "description": "SearchProfile ID or 'auto' to pick the fetch strategy.",
+                },
+                "focus_question": {
+                    "type": ["string", "null"],
+                    "maxLength": 250,
+                    "description": "Optional targeted question/objective passed to extraction adapters, or null.",
+                },
+                "max_chars": {
+                    "type": "integer",
+                    "minimum": 200,
+                    "maximum": 12000,
+                    "default": 5000,
+                    "description": "Maximum number of extracted characters to return (200-12000).",
+                },
             },
         },
     },
@@ -86,16 +130,35 @@ RESEARCH_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             "additionalProperties": False,
             "required": ["topic"],
             "properties": {
-                "topic": {"type": "string", "minLength": 1, "maxLength": 500},
-                "profile": {"type": "string", "default": "auto"},
+                "topic": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 500,
+                    "description": "Research topic or question (no PII, order IDs, or secrets; max 500 chars).",
+                },
+                "profile": {
+                    "type": "string",
+                    "default": "auto",
+                    "description": "SearchProfile ID or 'auto' to auto-select from topic and depth.",
+                },
                 "depth": {
                     "type": "string",
                     "enum": ["auto", "quick", "standard", "deep"],
                     "default": "standard",
+                    "description": "Research depth tier: 'auto' (follows profile), 'quick', 'standard', or 'deep'.",
                 },
-                "target_ref": {"type": ["string", "null"]},
-                "market": {"type": ["string", "array", "null"]},
-                "focus": {"type": ["string", "array", "null"]},
+                "target_ref": {
+                    "type": ["string", "null"],
+                    "description": "Optional scoped target ref (e.g. 'wp_site:<site_id>', 'wp:<site_id>:wr-...', 'case:<uuid>', or null).",
+                },
+                "market": {
+                    "type": ["string", "array", "null"],
+                    "description": "Optional market code(s) ('SE', 'NO', 'DK', 'EN') as string or array, or null.",
+                },
+                "focus": {
+                    "type": ["string", "array", "null"],
+                    "description": "Optional domain hints or seed query string(s) as string or array, or null.",
+                },
             },
         },
     },
@@ -107,7 +170,11 @@ RESEARCH_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             "additionalProperties": False,
             "required": ["research_id"],
             "properties": {
-                "research_id": {"type": "string", "pattern": r"^res-[0-9a-f]{12}$"},
+                "research_id": {
+                    "type": "string",
+                    "pattern": r"^res-[0-9a-f]{12}$",
+                    "description": "Research job ID matching '^res-[0-9a-f]{12}$'.",
+                },
             },
         },
     },
@@ -121,7 +188,11 @@ RESEARCH_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             "additionalProperties": False,
             "required": ["research_id"],
             "properties": {
-                "research_id": {"type": "string", "pattern": r"^res-[0-9a-f]{12}$"},
+                "research_id": {
+                    "type": "string",
+                    "pattern": r"^res-[0-9a-f]{12}$",
+                    "description": "Research job ID matching '^res-[0-9a-f]{12}$'.",
+                },
                 "section": {
                     "type": "string",
                     "enum": [
@@ -135,11 +206,20 @@ RESEARCH_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                         "all",
                     ],
                     "default": "summary",
+                    "description": "Brief section to read ('summary', 'findings', 'recommendations', 'gaps', 'conflicts', 'citations', 'markdown', or 'all').",
                 },
             },
         },
     },
 }
+
+
+def get_research_tool_parameters(name: str) -> dict[str, Any]:
+    """Return a deep copy of the canonical parameter JSON schema for ``name``."""
+    spec = RESEARCH_TOOL_SCHEMAS.get(name)
+    if spec is None:
+        raise KeyError(f"Unknown research tool schema: {name}")
+    return copy.deepcopy(spec["parameters"])
 
 WEB_RESEARCH_TOOL_GUIDE = (
     "Webb & research (publik HTTPS; aldrig kund-PII/hemligheter):\n"
@@ -622,4 +702,5 @@ __all__ = [
     "WEB_RESEARCH_TOOL_GUIDE",
     "WEB_SEARCH_MAX_BYTES",
     "execute_research_tool",
+    "get_research_tool_parameters",
 ]

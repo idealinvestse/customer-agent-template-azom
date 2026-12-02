@@ -26,8 +26,8 @@
   {{ ui.page_header(
     "Tema- och pluginfiler",
     "Ingen shell. Endast en befintlig fil inne i ett tema eller en plugin. Produktion kräver Oscar. En skriven fil får en lokal kopia med suffixet .azom-bak (ej off-site).",
-    badge_text="Live SFTP (skrivskyddad)" if ssh else "Mock-träd",
-    badge_tone="info" if ssh else "warn"
+    badge_text="Azom Ops Bridge" if file_source == 'bridge' else ("Live SFTP (skrivskyddad)" if ssh else "Mock-träd"),
+    badge_tone="info" if (file_source == 'bridge' or ssh) else "warn"
   ) }}
 
   {% if site %}
@@ -88,6 +88,31 @@
         <p class="text-xs text-mist-400">
           Filer i <a class="font-mono text-steel-300 hover:underline break-all" href="{{ url_for('wp_files', site_id=site.id, kind=kind, slug=slug) }}">{{ slug }}</a>
         </p>
+        <form method="get" action="{{ url_for('wp_files', site_id=site.id) }}" class="flex gap-1.5">
+          <input type="hidden" name="kind" value="{{ kind }}" />
+          <input type="hidden" name="slug" value="{{ slug }}" />
+          <input type="text" name="q" value="{{ search_query | default('') }}" aria-label="Sök i komponent" placeholder="Sök i filer..." class="az-input text-xs font-mono" />
+          <button class="az-btn-secondary az-btn-sm shrink-0" type="submit">Sök</button>
+        </form>
+        {% if search_query %}
+        <div class="rounded-lg border border-ink-700/80 bg-ink-950/60 p-2 space-y-1 text-xs" data-files-search-results="true">
+          <div class="font-semibold text-mist-200">Sökresultat ({{ search_matches | length }})</div>
+          {% if search_matches %}
+          <ul class="space-y-1">
+            {% for m in search_matches %}
+            <li>
+              <a class="block font-mono text-steel-300 hover:underline break-all" href="{{ url_for('wp_files', site_id=site.id, kind=kind, slug=slug, path=m.path) }}">{{ m.path }}{% if m.line %}:{{ m.line }}{% endif %}</a>
+              {% if m.text %}
+              <div class="font-mono text-mist-400 break-all">{{ m.text }}</div>
+              {% endif %}
+            </li>
+            {% endfor %}
+          </ul>
+          {% else %}
+          <p class="az-muted">Inga träffar.</p>
+          {% endif %}
+        </div>
+        {% endif %}
         {% if files %}
         <ul class="space-y-1 text-sm">
           {% for name in files %}
@@ -153,7 +178,6 @@
           <input type="hidden" name="slug" value="{{ slug }}" />
           <input type="hidden" name="path" value="{{ relative_path }}" />
           <input type="hidden" name="plan_id" value="{{ plan }}" />
-          <input type="hidden" name="content" value="{{ content }}" />
           <button
             class="az-btn-oscar"
             type="submit"

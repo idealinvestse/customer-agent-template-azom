@@ -77,15 +77,8 @@ _BARE_CHAT_TOOL_NAMES: frozenset[str] = frozenset(
     {
         "lookup_order",
         "list_recent_orders",
-        "list_products",
-        "show_product",
-        "list_pages",
-        "show_page",
         "list_posts",
         "show_post",
-        "show_site",
-        "list_themes",
-        "list_plugins",
         "propose_product_update",
         "propose_page_update",
         "propose_post_update",
@@ -397,6 +390,52 @@ def _scrub_text(value: Any, *, max_len: int, single_line: bool = False) -> str:
     return cleaned
 
 
+_RECOMMENDED_PREFIX_RE = re.compile(r"^(?:[⭐★]\s*)+")
+_RECOMMENDED_TAG_EDGE_RE = re.compile(
+    r"(?:^[\(\[]\s*(?:recommended|rekommenderat|rekommenderad)\s*[\)\]]\s*"
+    r"|\s*[\(\[]\s*(?:recommended|rekommenderat|rekommenderad)\s*[\)\]]$)",
+    re.I,
+)
+_RECOMMENDED_KEYS: tuple[str, ...] = ("recommended", "rekommenderat", "rekommenderad")
+_TRUTHY_FLAG_STRINGS = frozenset(
+    {"true", "1", "yes", "ja", "y", "j", "recommended", "rekommenderat", "rekommenderad"}
+)
+_FALSY_FLAG_STRINGS = frozenset({"false", "0", "no", "nej", "n", ""})
+
+
+def _strip_recommended_markers(raw_label: str) -> tuple[str, bool]:
+    """Strip leading star prefixes and Swedish/English ``(recommended)`` tags from an option label."""
+    label = " ".join((raw_label or "").split())
+    had_marker = False
+    while label:
+        next_label = _RECOMMENDED_PREFIX_RE.sub("", label).strip()
+        next_label = _RECOMMENDED_TAG_EDGE_RE.sub("", next_label).strip()
+        if next_label == label:
+            break
+        had_marker = True
+        label = next_label
+    return label, had_marker
+
+
+def _parse_recommended_flag(raw: dict[str, Any], *, had_marker: bool) -> bool:
+    """Resolve recommendation boolean consistently across English/Swedish keys and label markers."""
+    for key in _RECOMMENDED_KEYS:
+        if key in raw and raw[key] is not None:
+            val = raw[key]
+            if isinstance(val, bool):
+                return val
+            if isinstance(val, (int, float)):
+                return bool(val)
+            if isinstance(val, str):
+                norm = val.strip().lower()
+                if norm in _TRUTHY_FLAG_STRINGS:
+                    return True
+                if norm in _FALSY_FLAG_STRINGS:
+                    return False
+            return bool(val)
+    return had_marker
+
+
 def _sanitize_option_id(raw_id: Any, fallback_index: int) -> str:
     token = re.sub(r"[^a-z0-9_-]+", "", str(raw_id or "").strip().lower())[:12]
     if token and _OPTION_ID_RE.fullmatch(token):
@@ -416,10 +455,12 @@ class ClarificationOption:
 
     def __post_init__(self) -> None:
         self.id = _sanitize_option_id(self.id, 1)
-        self.label = _scrub_text(self.label, max_len=44, single_line=True)
+        scrubbed_label = _scrub_text(self.label, max_len=120, single_line=True)
+        clean_label, had_marker = _strip_recommended_markers(scrubbed_label)
+        self.label = clean_label[:44].rstrip()
         self.summary = _scrub_text(self.summary, max_len=240, single_line=True)
         self.action_hint = _scrub_text(self.action_hint, max_len=400, single_line=True)
-        self.recommended = bool(self.recommended)
+        self.recommended = bool(self.recommended) or had_marker
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -446,18 +487,23 @@ class ClarificationOption:
             )
         if not isinstance(raw, dict):
             return None
-        label = _scrub_text(raw.get("label") or raw.get("title") or "", max_len=44, single_line=True)
+        scrubbed_label = _scrub_text(
+            raw.get("label") or raw.get("title") or "", max_len=120, single_line=True
+        )
+        clean_label, had_marker = _strip_recommended_markers(scrubbed_label)
+        label = clean_label[:44].rstrip()
         if not label:
             return None
         summary = _scrub_text(raw.get("summary") or raw.get("description") or label, max_len=240, single_line=True)
         action_hint = _scrub_text(raw.get("action_hint") or raw.get("hint") or "", max_len=400, single_line=True)
         opt_id = _sanitize_option_id(raw.get("id") or "", fallback_index)
+        recommended = _parse_recommended_flag(raw, had_marker=had_marker)
         return cls(
             id=opt_id,
             label=label,
             summary=summary or label,
             action_hint=action_hint,
-            recommended=bool(raw.get("recommended", False)),
+            recommended=recommended,
         )
 
 
@@ -658,7 +704,11 @@ class ClarificationProposal:
             else "change"
         )
         max_label_len = 20 if dialog_kind == "research" else 44
-        options = _normalize_options(raw.get("options") or (), max_label_len=max_label_len)
+        options = _normalize_options(
+            raw.get("options") or (),
+            max_label_len=max_label_len,
+            reserve_recommended_prefix=2 if dialog_kind == "research" else 0,
+        )
         if mode == "options" and len(options) < 2:
             return None
         steps_raw = raw.get("plan_steps")
@@ -764,7 +814,11 @@ def parse_clarify_block(
     )
 
     max_label_len = 20 if dialog_kind == "research" else 44
-    options = _normalize_options(payload.get("options") or (), max_label_len=max_label_len)
+    options = _normalize_options(
+        payload.get("options") or (),
+        max_label_len=max_label_len,
+        reserve_recommended_prefix=2 if dialog_kind == "research" else 0,
+    )
     if mode == "options" and not (2 <= len(options) <= MAX_CLARIFY_OPTIONS):
         return None
 
@@ -1219,39 +1273,43 @@ def build_clarified_request_message(
         if is_research:
             lines.append(
                 "Status: Användaren har bekräftat research-uppdraget. Starta read-only "
-                "research enligt specifikation (ändrar aldrig butik eller filer)."
+                "research direkt med <tool_call> enligt specifikation (ändrar aldrig butik eller filer)."
             )
         elif is_wp_sandbox:
             lines.append(
                 "Status: Användaren har bekräftat inriktningen. Utför hela WP-kedjan i denna vända: "
-                "läs/inspektera målobjektet (t.ex. wp_get_product / wp_inspect_element), öppna eller forka "
-                "isolerad wr-*-arbetsyta (wp_open_review_workspace / wp_workspace_fork), gör ändringen i "
-                "sandlådan och rendera med wp_preview_page (inklusive preview_url). "
+                "skicka ditt första <tool_call> direkt (svara inte bara med beskrivande text eller löften "
+                "som 'jag granskar' / 'gör research' / 'bygger' utan verktygsanrop). "
+                "Läs/inspektera målobjektet (t.ex. wp_get_product / wp_inspect_element / wp_fetch_page_html), "
+                "öppna eller forka isolerad wr-*-arbetsyta (wp_open_review_workspace / wp_workspace_fork), "
+                "gör ändringen i sandlådan och rendera med wp_preview_page (inklusive preview_url). "
                 "Kör aldrig wpreview:stage, wpfile:stage eller liveskrivning utan knappbekräftelse."
             )
         else:
             lines.append(
-                "Status: Användaren har bekräftat inriktningen. Gå vidare enligt vanliga "
-                "läs- och bekräftelseregler (skapa förslag/arbetsyta med godkännandeknapp; "
-                "utför aldrig tysta skrivningar)."
+                "Status: Användaren har bekräftat inriktningen. Börja arbeta direkt med första konkreta "
+                "<tool_call> enligt vanliga läs- och bekräftelseregler (skapa förslag/arbetsyta med "
+                "godkännandeknapp; utför aldrig tysta skrivningar)."
             )
     else:
         if is_research:
             lines.append(
                 "Status: Användaren har valt ett research-steg. Fortsätt med fokuserad "
-                "kravställning om något fortfarande saknas, eller presentera mode='confirm'."
+                "kravställning (<clarify>) om något fortfarande saknas, eller presentera mode='confirm'."
             )
         elif is_wp_sandbox:
             lines.append(
-                "Status: Användaren har valt ett WP-spår. Om något avgörande fortfarande saknas, skicka "
-                "ett fokuserat mode='confirm' <clarify>; annars utför hela kedjan direkt i denna vända "
-                "(läs/inspektera -> wr-*-arbetsyta -> ändring i sandlådan -> wp_preview_page med preview_url; "
-                "utför aldrig tysta liveskrivningar)."
+                "Status: Användaren har valt ett WP-spår. Om ett avgörande val fortfarande saknas, skicka "
+                "ett strukturerat <clarify mode='confirm'>...</clarify>-block — annars BÖRJA ARBETA "
+                "DIREKT genom att skicka ditt första <tool_call> i detta svar (svara inte bara med "
+                "plan/textlöften utan <tool_call>): läs/inspektera -> wr-*-arbetsyta -> ändring i sandlådan -> "
+                "wp_preview_page med preview_url (utför aldrig tysta liveskrivningar)."
             )
         else:
             lines.append(
                 "Status: Användaren har valt ett steg. Fortsätt med fokuserat förtydligande "
-                "om något fortfarande är oklart, eller läs och förbered bekräftelseförslag."
+                "(<clarify>) om något fortfarande är oklart, eller starta första <tool_call> för att "
+                "läsa och förbereda bekräftelseförslag."
             )
     return "\n".join(lines)
 
@@ -1298,6 +1356,21 @@ def render_clarification_message(proposal: ClarificationProposal, *, intro: str 
             else:
                 opt_lines.append(f"{idx}. {tag}")
         parts.append("\n".join(opt_lines))
+
+    if proposal.mode == "confirm" or not proposal.options:
+        waiting_line = (
+            "⏸️ Jag väntar på din bekräftelse — klicka på knappen nedan eller svara «ja» så startar jag researchen."
+            if is_research
+            else "⏸️ Jag väntar på din bekräftelse — klicka på knappen nedan eller svara «ja» så börjar jag arbeta."
+        )
+    else:
+        opt_count = len(proposal.options)
+        waiting_line = (
+            f"⏸️ Jag väntar på ditt svar — välj ett spår med knapparna nedan (eller svara 1–{opt_count} / egna ord) så går jag vidare."
+            if is_research
+            else f"⏸️ Jag väntar på ditt svar — välj ett spår med knapparna nedan (eller svara 1–{opt_count} / egna ord) så börjar jag arbeta."
+        )
+    parts.append(waiting_line)
 
     footer = (
         "Research är read-only i bakgrunden och ändrar aldrig butik eller filer."

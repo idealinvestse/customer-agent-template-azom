@@ -77,6 +77,41 @@ _PRODUCT_DESC_RE = re.compile(
     re.I,
 )
 
+_MARKET_LANGUAGE_MAP: dict[str, str] = {
+    "se": "sv",
+    "sv": "sv",
+    "no": "nb",
+    "nb": "nb",
+    "nn": "nb",
+    "dk": "da",
+    "da": "da",
+    "de": "de",
+    "at": "de",
+    "ch": "de",
+    "en": "en",
+    "gb": "en",
+    "uk": "en",
+    "us": "en",
+    "fi": "fi",
+    "fr": "fr",
+    "es": "es",
+    "nl": "nl",
+    "it": "it",
+    "pl": "pl",
+}
+
+_TEXT_LANGUAGE_CUES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:p[åa]\s+svenska|in\s+swedish|auf\s+schwedisch)\b", re.I), "sv"),
+    (re.compile(r"\b(?:p[åa]\s+norsk[ae]?|in\s+norwegian|auf\s+norwegisch)\b", re.I), "nb"),
+    (re.compile(r"\b(?:p[åa]\s+dansk[ae]?|in\s+danish|auf\s+d[äa]nisch)\b", re.I), "da"),
+    (re.compile(r"\b(?:p[åa]\s+engelsk[ae]?|in\s+english|auf\s+englisch)\b", re.I), "en"),
+    (re.compile(r"\b(?:p[åa]\s+tysk[ae]?|in\s+german|auf\s+deutsch)\b", re.I), "de"),
+    (re.compile(r"\b(?:p[åa]\s+finsk[ae]?|in\s+finnish)\b", re.I), "fi"),
+    (re.compile(r"\b(?:p[åa]\s+fransk[ae]?|in\s+french)\b", re.I), "fr"),
+    (re.compile(r"\b(?:p[åa]\s+spansk[ae]?|in\s+spanish)\b", re.I), "es"),
+    (re.compile(r"\b(?:p[åa]\s+nederl[äa]ndsk[ae]?|in\s+dutch)\b", re.I), "nl"),
+)
+
 _REGEN_NL_RE = re.compile(
     r"\b(regenerera|regen|skriv\s+om|nya?\s+utkast|redraft)\b"
     r".{0,24}\b([0-9a-f]{8})\b"
@@ -166,17 +201,102 @@ def parse_order_status_intent(
     return None
 
 
-def parse_product_desc_intent(text: str) -> dict[str, str] | None:
+def _normalize_language_code(raw: str | None) -> str | None:
+    text = str(raw or "").strip().lower()
+    if not text:
+        return None
+    primary = re.split(r"[-_]", text, maxsplit=1)[0]
+    cleaned = re.sub(r"[^a-z]", "", primary)[:5]
+    return cleaned or None
+
+
+def _extract_market_token(domain_or_market: str | None) -> str | None:
+    raw = str(domain_or_market or "").strip().lower()
+    if not raw:
+        return None
+    if "://" in raw:
+        raw = raw.split("://", 1)[1]
+    host = raw.split("/", 1)[0].split(":", 1)[0].strip(".")
+    if not host:
+        return None
+    if "." in host:
+        host = host.rsplit(".", 1)[-1]
+    token = re.sub(r"[^a-z]", "", host)[:8]
+    return token or None
+
+
+def resolve_product_desc_language(
+    language: str | None = None,
+    *,
+    domain: str | None = None,
+    market: str | None = None,
+    text: str | None = None,
+) -> str:
+    """Derive product description language from explicit input, text cues, market/domain, or profile."""
+    explicit = _normalize_language_code(language)
+    if explicit:
+        return explicit
+
+    raw_text = text or ""
+    if raw_text:
+        for pattern, cue_lang in _TEXT_LANGUAGE_CUES:
+            if pattern.search(raw_text):
+                return cue_lang
+
+    try:
+        from ecom_ops.profile import load_profile
+
+        profile = load_profile()
+    except Exception:
+        profile = None
+
+    token = _extract_market_token(domain or market)
+    if token:
+        if profile is not None:
+            markets = tuple(str(m).strip().lower() for m in (profile.markets or ()))
+            languages = tuple(str(lang) for lang in (profile.languages or ()))
+            if token in markets:
+                idx = markets.index(token)
+                if idx < len(languages):
+                    mapped = _normalize_language_code(languages[idx])
+                    if mapped:
+                        return mapped
+        if token in _MARKET_LANGUAGE_MAP:
+            return _MARKET_LANGUAGE_MAP[token]
+
+    if profile is not None:
+        for prof_lang in profile.languages or ():
+            normalized = _normalize_language_code(prof_lang)
+            if normalized:
+                return normalized
+        for prof_mkt in profile.markets or ():
+            mapped = _MARKET_LANGUAGE_MAP.get(str(prof_mkt).strip().lower())
+            if mapped:
+                return mapped
+
+    return "sv"
+
+
+def parse_product_desc_intent(
+    text: str,
+    *,
+    language: str | None = None,
+    domain: str | None = None,
+    market: str | None = None,
+) -> dict[str, str] | None:
     raw = text or ""
+    resolved_lang = resolve_product_desc_language(
+        language, domain=domain, market=market, text=raw
+    )
     m = _PRODUCT_DESC_RE.search(raw)
     if m and m.group(2):
         try:
-            return {"product_id": validate_order_id(m.group(2)), "language": "sv"}
+            return {"product_id": validate_order_id(m.group(2)), "language": resolved_lang}
         except Exception:
             pass
     # Soft match: product-desc keywords + any number
     if re.search(
-        r"\b(produktbeskrivning|product\s*desc|beskrivning\s+för)\b",
+        r"\b(produktbeskrivning|product\s*desc|beskrivning\s+f[öo]r|description\s+for)\b",
         raw,
         re.I,
     ):
@@ -185,11 +305,11 @@ def parse_product_desc_intent(text: str) -> dict[str, str] | None:
             try:
                 return {
                     "product_id": validate_order_id(num.group(1)),
-                    "language": "sv",
+                    "language": resolved_lang,
                 }
             except Exception:
                 return None
-        return {"product_id": "", "language": "sv"}
+        return {"product_id": "", "language": resolved_lang}
     return None
 
 
@@ -232,16 +352,17 @@ def execute_order_status(
 def execute_product_desc(
     *,
     product_id: str,
-    language: str = "sv",
+    language: str | None = None,
     publish: bool = False,
     actor: str,
     domain: str | None = None,
 ) -> tuple[bool, str]:
     from ecom_ops.actions.product_desc import ProductDescService
 
+    resolved_language = resolve_product_desc_language(language, domain=domain)
     result = ProductDescService().generate(
         product_id=product_id or None,
-        language=language or "sv",
+        language=resolved_language,
         domain=domain,
         publish=publish,
         actor=actor,

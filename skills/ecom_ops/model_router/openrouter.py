@@ -17,6 +17,7 @@ from ecom_ops.model_router.base import (
     ModelRequest,
     ModelResult,
     RouteCapabilities,
+    classify_http_error_code,
     extract_chat_message_tool_calls,
     format_chat_completions_messages,
     format_tool_calls_xml,
@@ -227,8 +228,8 @@ class OpenRouterRoute:
             raise ModelRateLimitError("OpenRouter rate limit reached", retry_after=retry_after)
         if response.status_code >= 400:
             status = response.status_code
+            code = classify_http_error_code(response, status)
             response.close()
-            code = "unknown_model" if status in {400, 404} else f"http_{status}"
             raise ModelUnavailableError(
                 f"OpenRouter request rejected ({status})",
                 code=code,

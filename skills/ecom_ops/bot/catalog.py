@@ -169,6 +169,17 @@ class CatalogRead:
     target_id: str | None = None
     query: str | None = None
     status: str = "publish"
+    limit: int = 20
+
+
+def _coerce_limit(value: Any, *, default: int = 20, maximum: int = 100) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(parsed, maximum))
 
 
 @dataclass
@@ -244,6 +255,7 @@ def catalog_tool_result(
             kind="list_products",
             query=str(raw.get("search") or raw.get("query") or "") or None,
             status="any" if str(raw.get("status") or "") == "any" else "publish",
+            limit=_coerce_limit(raw.get("limit"), default=20, maximum=100),
         )
         turn = _read_product(read, domain=domain)
     elif tool == "show_product":
@@ -253,7 +265,14 @@ def catalog_tool_result(
         turn = _read_product(CatalogRead(kind="show_product", target_id=pid), domain=domain)
     elif tool == "list_pages":
         query = str(raw.get("search") or raw.get("query") or "") or None
-        turn = _read_page(CatalogRead(kind="list_pages", query=query), domain=domain)
+        turn = _read_page(
+            CatalogRead(
+                kind="list_pages",
+                query=query,
+                limit=_coerce_limit(raw.get("limit"), default=20, maximum=100),
+            ),
+            domain=domain,
+        )
     elif tool == "show_page":
         pid = str(raw.get("page_id") or raw.get("id") or "").strip()
         query = str(raw.get("search") or raw.get("title") or "") or None
@@ -573,8 +592,9 @@ def _read_product(read: CatalogRead, *, domain: str | None) -> CatalogTurn:
                 results=[("show_product", render_product(product, variations=variations))],
                 sticky_product_id=str(product.get("id") or read.target_id),
             )
+        limit = _coerce_limit(read.limit, default=20, maximum=100)
         rows = woo.list_products(
-            per_page=20,
+            per_page=limit,
             page=1,
             search=read.query,
             status=read.status,
@@ -587,7 +607,7 @@ def _read_product(read: CatalogRead, *, domain: str | None) -> CatalogTurn:
     sticky = str(rows[0].get("id")) if len(rows) == 1 else None
     return CatalogTurn(
         consumed=True,
-        results=[("list_products", render_product_list(rows, host=host, query=read.query))],
+        results=[("list_products", render_product_list(rows, host=host, query=read.query, limit=limit))],
         sticky_product_id=sticky,
     )
 
@@ -595,6 +615,7 @@ def _read_product(read: CatalogRead, *, domain: str | None) -> CatalogTurn:
 def _read_page(read: CatalogRead, *, domain: str | None) -> CatalogTurn:
     from ecom_ops.integrations.wordpress import wp_client_from_env
 
+    limit = _coerce_limit(read.limit, default=20, maximum=100)
     try:
         wp = wp_client_from_env(use_mock=None, domain=domain)
         host = urlparse(wp.base_url).hostname or wp.base_url
@@ -606,7 +627,8 @@ def _read_page(read: CatalogRead, *, domain: str | None) -> CatalogTurn:
                 sticky_page_id=str(page.id),
             )
         if read.query:
-            rows = wp.list_pages(per_page=10, search=read.query)
+            query_limit = min(limit, 10) if read.kind == "show_page" else limit
+            rows = wp.list_pages(per_page=query_limit, search=read.query)
             if len(rows) == 1:
                 return CatalogTurn(
                     consumed=True,
@@ -620,14 +642,14 @@ def _read_page(read: CatalogRead, *, domain: str | None) -> CatalogTurn:
                 )
             return CatalogTurn(
                 consumed=True,
-                results=[("list_pages", render_page_list(rows, host=host, query=read.query))],
+                results=[("list_pages", render_page_list(rows, host=host, query=read.query, limit=query_limit))],
             )
         if read.kind == "show_page":
             return CatalogTurn(
                 consumed=True,
                 results=[("catalog", "Vilken sida? Säg sidnummer eller titel.")],
             )
-        rows = wp.list_pages(per_page=20)
+        rows = wp.list_pages(per_page=limit)
     except Exception as exc:
         return CatalogTurn(
             consumed=True,
@@ -636,24 +658,30 @@ def _read_page(read: CatalogRead, *, domain: str | None) -> CatalogTurn:
     sticky = str(rows[0].id) if len(rows) == 1 else None
     return CatalogTurn(
         consumed=True,
-        results=[("list_pages", render_page_list(rows, host=host))],
+        results=[("list_pages", render_page_list(rows, host=host, limit=limit))],
         sticky_page_id=sticky,
     )
 
 
 def render_product_list(
-    rows: list[dict[str, Any]], *, host: str, query: str | None = None
+    rows: list[dict[str, Any]], *, host: str, query: str | None = None, limit: int = 20
 ) -> str:
     if not rows:
         if query:
             return f"Inga produkter matchar «{query}» på {host}."
         return f"Woo {host} svarade med en tom produktlista."
+    cap = max(1, int(limit))
+    shown = rows[:cap]
+    total = len(rows)
+    truncated = total > len(shown)
     head = f"Produkter på {host}"
     if query:
         head += f" som matchar «{query}»"
-    lines = [f"{head} ({len(rows)}):"]
-    for row in rows[:20]:
+    lines = [f"{head} ({len(shown)} av {total}):" if truncated else f"{head} ({total}):"]
+    for row in shown:
         lines.append(_product_line(row))
+    if truncated:
+        lines.append(f"Visar {len(shown)} av {total} (truncated=true, total={total}).")
     lines.append("Säg ett produktnummer för mer data, eller säg vilket fält som ska ändras.")
     return "\n".join(lines)
 
@@ -690,19 +718,25 @@ def render_product(
     return "\n".join(lines)
 
 
-def render_page_list(rows: list[Any], *, host: str, query: str | None = None) -> str:
+def render_page_list(rows: list[Any], *, host: str, query: str | None = None, limit: int = 20) -> str:
     if not rows:
         if query:
             return f"Inga sidor matchar «{query}» på {host}."
         return f"WordPress {host} svarade med en tom sidlista."
+    cap = max(1, int(limit))
+    shown = rows[:cap]
+    total = len(rows)
+    truncated = total > len(shown)
     head = f"Sidor på {host}"
     if query:
         head += f" som matchar «{query}»"
-    lines = [f"{head} ({len(rows)}):"]
-    for row in rows[:20]:
+    lines = [f"{head} ({len(shown)} av {total}):" if truncated else f"{head} ({total}):"]
+    for row in shown:
         lines.append(
             f"- {row.id} | {_plain_title(row.title)} | {row.status} | {row.link or ''}".rstrip()
         )
+    if truncated:
+        lines.append(f"Visar {len(shown)} av {total} (truncated=true, total={total}).")
     lines.append("Säg ett sidnummer, eller «ändra sidan <titel> text till …».")
     return "\n".join(lines)
 

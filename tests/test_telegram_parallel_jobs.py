@@ -186,10 +186,15 @@ def test_router_explicit_reply_matches_source_status_and_answer_ids():
 
 def test_router_page_review_strict_isolation():
     pr_job = _running_job("pppp111100000000", "granska startsidans källkod", kind="page_review")
-    for text in ("kolla order 1001", "ja", "hur går google ads?", "ny uppgift kolla ga4"):
+    for text in ("kolla order 1001", "ja", "hur går google ads?"):
         dec = decide_message_routing(text, reply_to_message_id=None, running_jobs=[pr_job])
         assert dec.mode == "steer", text
         assert dec.target_job_id == pr_job["job_id"]
+    dec_new = decide_message_routing(
+        "ny uppgift kolla ga4", reply_to_message_id=None, running_jobs=[pr_job]
+    )
+    assert dec_new.mode == "new_task"
+    assert dec_new.reason == "explicit_new_task_phrase"
 
 
 def test_router_hybrid_intent_classification_single_and_multi_read_turn():

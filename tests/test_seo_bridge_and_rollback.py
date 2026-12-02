@@ -53,10 +53,10 @@ def test_packager_includes_class_seo_and_passes_static_audit() -> None:
         names = set(zf.namelist())
         assert "azom-ops-bridge/includes/class-seo.php" in names
         main_src = zf.read("azom-ops-bridge/azom-ops-bridge.php").decode("utf-8")
-        assert "Version:     1.2.0" in main_src
-        assert "AZOM_OPS_BRIDGE_VERSION', '1.2.0'" in main_src
+        assert "Version:     2.0.0" in main_src
+        assert "AZOM_OPS_BRIDGE_VERSION', '2.0.0'" in main_src
         readme_src = zf.read("azom-ops-bridge/readme.txt").decode("utf-8")
-        assert "Stable tag: 1.2.0" in readme_src
+        assert "Stable tag: 2.0.0" in readme_src
 
 
 def test_php_plugin_v120_seo_routes_and_security_invariants() -> None:
@@ -406,7 +406,8 @@ def test_b1_05_b1_08_php_seo_hardening_and_single_target_lookup() -> None:
     assert "_yoast_wpseo_schema_page_type" in seo_php
     assert "_yoast_wpseo_meta-robots-adv" in seo_php
     assert "refresh_yoast_indexable" in seo_php
-    assert "do_action('wp_insert_post'" in seo_php
+    assert "clean_post_cache" in seo_php
+    assert "do_action('wp_insert_post'" not in seo_php
     assert seo_php.index("// Phase 2: Run wp_update_post BEFORE postmeta writes") < seo_php.index(
         "// Phase 3: Apply postmeta and robots writes"
     )
