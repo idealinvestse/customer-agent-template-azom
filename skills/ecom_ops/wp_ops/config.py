@@ -37,7 +37,7 @@ def ssh_files_enabled() -> bool:
 
 def wporg_intel_live_enabled() -> bool:
     """Live api.wordpress.org metadata only when mock is off and ``AZOM_WPORG_INTEL=1``."""
-    return (not is_mock_mode()) and os.environ.get("AZOM_WPORG_INTEL", "").strip() == "1"
+    return (not is_mock_mode()) and env_flag("AZOM_WPORG_INTEL", default=False)
 
 
 def data_dir_path(data_dir: Path | None = None) -> Path:

@@ -1,0 +1,152 @@
+{% extends "base.html" %}
+{% import "_ui.html" as ui %}
+{% from "_icons.html" import icon %}
+{% block title %}Oscar · Funktionsflaggor – Azom{% endblock %}
+{% block page_subtitle %}Live-grindar &amp; Funktionsflaggor{% endblock %}
+{% block content %}
+<div class="space-y-6" data-oscar-flags="true">
+  {% call ui.page_header(
+    "Oscar · Funktionsflaggor & Live-grindar",
+    "Aktivera eller stäng av funktionsgrindar direkt i webbpanelen. Ändringar sparas atomärt i AZOM_DATA_DIR/feature_flags.json (0600) och gäller direkt utan omstart.",
+    badge_text="Endast Oscar",
+    badge_tone="oscar"
+  ) %}
+    {% if override_count %}
+    <form
+      method="post"
+      action="/oscar/flags"
+      data-confirm="Återställa alla {{ override_count }} dashboard-overrides till värden från .env/standard?"
+      data-confirm-title="Återställ alla flaggor"
+      data-confirm-ok="Återställ"
+    >
+      <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
+      <input type="hidden" name="action" value="reset_all" />
+      <button class="az-btn-secondary az-btn-sm" type="submit" data-busy-label="Återställer...">Återställ alla ({{ override_count }})</button>
+    </form>
+    {% endif %}
+    <a class="az-btn-secondary az-btn-sm" href="/ops/runtime">{{ icon('activity', 'xs') }}<span>Drift &amp; Hälsa</span></a>
+    <a class="az-btn-secondary az-btn-sm" href="/oscar">{{ icon('arrow-left', 'xs') }}<span>Tillbaka</span></a>
+  {% endcall %}
+
+  {% if mock_mode %}
+    {{ ui.info_callout(
+      'warn',
+      'Mock-läge aktivt (AZOM_USE_MOCK != 0)',
+      'Servern körs just nu i mock-läge. Även om live-flaggor slås på nedan kommer skarpa externa anrop att vara spärrade tills AZOM_USE_MOCK=0 är satt i .env/systemd.'
+    ) }}
+  {% else %}
+    {{ ui.info_callout(
+      'info',
+      'Process-env och nödstopp har alltid företräde',
+      'Här styr ni funktionsgrindar smidigt utan att redigera .env. Globalt mock-läge (AZOM_USE_MOCK), null-send och alla nödstopp (*_KILL) är alltid skrivskyddade här och stoppar funktioner omedelbart.'
+    ) }}
+  {% endif %}
+
+  {% for group in flag_groups %}
+  <section class="az-card-oscar space-y-4" data-flag-group="{{ group.name }}">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <h2 class="font-display text-base font-semibold text-oscar-300">{{ group.name }}</h2>
+      <span class="text-xs text-mist-400">{{ group.flags | length }} flaggor</span>
+    </div>
+
+    <div class="divide-y divide-ink-800/80">
+      {% for flag in group.flags %}
+      <div class="flex flex-col gap-3 py-3.5 first:pt-1 last:pb-1 lg:flex-row lg:items-center lg:justify-between" data-flag-key="{{ flag.key }}">
+        <div class="min-w-0 space-y-1">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="font-medium text-sm text-mist-100">{{ flag.label }}</span>
+            <code class="az-code font-mono text-xs">{{ flag.key }}</code>
+            {% if flag.blocked_by_kill %}
+              {{ ui.status_badge('error', 'Spärrad av ' ~ flag.kill_switch) }}
+            {% elif flag.effective_value %}
+              {{ ui.status_badge('ok', 'På') }}
+            {% else %}
+              {{ ui.status_badge('neutral', 'Av') }}
+            {% endif %}
+            {% if flag.source == 'dashboard' %}
+              {{ ui.status_badge('oscar', 'Dashboard') }}
+            {% elif flag.source == 'env' %}
+              {{ ui.status_badge('info', '.env') }}
+            {% else %}
+              {{ ui.status_badge('neutral', 'Standard') }}
+            {% endif %}
+            {% if flag.risk == 'high' %}
+              {{ ui.status_badge('warn', 'Hög risk') }}
+            {% elif flag.risk == 'write' %}
+              {{ ui.status_badge('warn', 'Skrivning') }}
+            {% endif %}
+          </div>
+          <p class="text-xs text-mist-300">{{ flag.description }}</p>
+          <p class="text-[0.7rem] text-mist-500">
+            .env: <code class="font-mono">{{ ('1' if flag.env_value else '0') if flag.env_set else 'ej satt' }}</code>
+            {% if flag.kill_switch %}
+              · Nödstopp: <code class="font-mono">{{ flag.kill_switch }}</code>
+            {% endif %}
+          </p>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2 shrink-0">
+          {% if not flag.effective_value %}
+          <form
+            method="post"
+            action="/oscar/flags"
+            {% if flag.risk == 'high' %}
+            data-confirm="Aktivera {{ flag.key }} ({{ flag.label }})? Detta öppnar en skrivande/känslig live-funktion."
+            data-confirm-title="Bekräfta live-flagga"
+            data-confirm-ok="Aktivera"
+            {% endif %}
+          >
+            <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
+            <input type="hidden" name="key" value="{{ flag.key }}" />
+            <input type="hidden" name="action" value="enable" />
+            <button class="az-btn-oscar az-btn-sm" type="submit" data-busy-label="Sparar...">Slå på</button>
+          </form>
+          {% else %}
+          <form method="post" action="/oscar/flags">
+            <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
+            <input type="hidden" name="key" value="{{ flag.key }}" />
+            <input type="hidden" name="action" value="disable" />
+            <button class="az-btn-secondary az-btn-sm" type="submit" data-busy-label="Sparar...">Stäng av</button>
+          </form>
+          {% endif %}
+
+          {% if flag.override_value is not none %}
+          <form method="post" action="/oscar/flags">
+            <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
+            <input type="hidden" name="key" value="{{ flag.key }}" />
+            <input type="hidden" name="action" value="inherit" />
+            <button class="az-btn-secondary az-btn-sm" type="submit" title="Ta bort dashboard-override och ärv från .env">Ärv (.env)</button>
+          </form>
+          {% endif %}
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+  </section>
+  {% endfor %}
+
+  <!-- Skrivskyddade process-skydd & nödstopp -->
+  <section class="az-card space-y-4" data-kill-switches="true">
+    <div>
+      <h2 class="font-display text-base font-semibold text-mist-100">Process-skydd &amp; Nödstopp (skrivskyddade)</h2>
+      <p class="az-muted mt-0.5 text-xs">Dessa säkerhetsspärrar styrs enbart i systemd / <code class="az-code font-mono">.env</code> och går inte att ändra från webbpanelen.</p>
+    </div>
+    <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 text-xs">
+      {% for ks in kill_switches %}
+      <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3 space-y-1">
+        <div class="flex items-center justify-between gap-2">
+          <code class="font-mono text-mist-200">{{ ks.key }}</code>
+          {% if ks.active %}
+            {{ ui.status_badge('warn' if ks.key in ['AZOM_USE_MOCK', 'AZOM_NULL_SEND'] else 'error', 'Aktiv') }}
+          {% else %}
+            {{ ui.status_badge('ok', 'Av') }}
+          {% endif %}
+        </div>
+        <div class="font-medium text-mist-200">{{ ks.label }}</div>
+        <div class="text-mist-400">{{ ks.description }}</div>
+      </div>
+      {% endfor %}
+    </div>
+  </section>
+</div>
+{% endblock %}

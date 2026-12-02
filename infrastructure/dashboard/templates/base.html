@@ -183,6 +183,10 @@
             {{ icon('send', 'sm') }}
             <span data-nav-label>Telegram &amp; Kanaler</span>
           </a>
+          <a href="/oscar/flags" class="az-nav-link-oscar {{ 'az-nav-link-oscar-active' if path.startswith('/oscar/flags') else '' }}"{% if path.startswith('/oscar/flags') %} aria-current="page"{% endif %}>
+            {{ icon('sliders', 'sm') }}
+            <span data-nav-label>Funktionsflaggor</span>
+          </a>
           <a href="/ops/runtime" class="az-nav-link-oscar {{ 'az-nav-link-oscar-active' if path.startswith(('/ops/runtime', '/oscar/runtime')) else '' }}"{% if path.startswith(('/ops/runtime', '/oscar/runtime')) %} aria-current="page"{% endif %}>
             {{ icon('activity', 'sm') }}
             <span data-nav-label>Drift &amp; Hälsa</span>

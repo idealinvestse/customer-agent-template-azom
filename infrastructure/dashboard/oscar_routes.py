@@ -904,3 +904,101 @@ def register_oscar_routes(app: Flask) -> None:
         msg = "Sök-routerns kretsbrytare nollställda"
         _flash(msg, "ok")
         return redirect(url_for("ops_runtime") + f"?{_flash_q(msg)}")
+
+    @app.route("/oscar/flags", methods=["GET", "POST"])
+    @_oscar_required
+    def oscar_flags():
+        from ecom_ops.audit import log_action
+        from ecom_ops.feature_flags import (
+            TOGGLEABLE_FEATURE_FLAGS,
+            effective_flag_rows,
+            flag_groups_for_ui,
+            kill_switch_rows,
+            reset_all_feature_flags,
+            save_feature_flag,
+        )
+        from ecom_ops.wp_ops.config import is_mock_mode as _is_mock_mode
+
+        def _safe_next(raw: str | None) -> str:
+            text = str(raw or "").strip()
+            if not text or any(ch in text for ch in ("\r", "\n", "\\")):
+                return ""
+            if not text.startswith("/") or text.startswith("//"):
+                return ""
+            return text
+
+        data_dir = _data_dir()
+        if request.method == "POST":
+            action = (request.form.get("action") or "").strip().lower()
+            key = (request.form.get("key") or "").strip()
+            next_url = _safe_next(request.form.get("next_url"))
+            actor = g.actor["name"]
+            wants_json = request.is_json or request.headers.get("Accept") == "application/json"
+
+            if action == "reset_all":
+                cleared = reset_all_feature_flags(actor=actor, data_dir=data_dir)
+                log_action(
+                    actor=actor,
+                    action="feature_flag_reset_all",
+                    target="feature_flags",
+                    target_id="all",
+                    details={"cleared": cleared},
+                )
+                msg = f"Återställde {cleared} dashboard-flaggor till .env/standard."
+                if wants_json:
+                    return jsonify({"ok": True, "cleared": cleared, "message": msg})
+                _flash(msg, "ok")
+                target = next_url or url_for("oscar_flags")
+                sep = "&" if "?" in target else "?"
+                return redirect(f"{target}{sep}{_flash_q(msg)}")
+
+            if key not in TOGGLEABLE_FEATURE_FLAGS or action not in {"enable", "disable", "inherit"}:
+                err_msg = "Ogiltig eller skrivskyddad flagga (nödstopp/AZOM_USE_MOCK kan bara ändras i .env)."
+                if wants_json:
+                    return jsonify({"ok": False, "error": err_msg}), 400
+                _flash(err_msg, "error")
+                target = next_url or url_for("oscar_flags")
+                sep = "&" if "?" in target else "?"
+                return redirect(f"{target}{sep}{_flash_q(err=err_msg)}", code=303)
+
+            val: bool | None = True if action == "enable" else (False if action == "disable" else None)
+            save_feature_flag(key, val, actor=actor, data_dir=data_dir)
+            effective_row = next(
+                (r for r in effective_flag_rows(data_dir=data_dir) if r["key"] == key),
+                {},
+            )
+            log_action(
+                actor=actor,
+                action="feature_flag_update",
+                target="feature_flags",
+                target_id=key,
+                details={
+                    "action": action,
+                    "effective": bool(effective_row.get("effective_value")),
+                    "source": str(effective_row.get("source") or ""),
+                },
+            )
+            state_sv = (
+                "på"
+                if action == "enable"
+                else ("av" if action == "disable" else "ärvd (.env/standard)")
+            )
+            msg = f"{key} satt till {state_sv} (gäller omedelbart utan omstart)."
+            if wants_json:
+                return jsonify({"ok": True, "key": key, "flag": effective_row, "message": msg})
+            _flash(msg, "ok")
+            target = next_url or url_for("oscar_flags")
+            sep = "&" if "?" in target else "?"
+            return redirect(f"{target}{sep}{_flash_q(msg)}")
+
+        rows = effective_flag_rows(data_dir=data_dir)
+        override_count = sum(1 for r in rows if r.get("override_value") is not None)
+        return render_template(
+            "oscar_flags.html",
+            **_dashboard_context(
+                flag_groups=flag_groups_for_ui(data_dir=data_dir),
+                kill_switches=kill_switch_rows(),
+                override_count=override_count,
+                mock_mode=_is_mock_mode(),
+            ),
+        )
