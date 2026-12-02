@@ -10,9 +10,16 @@ final class Azom_Ops_Bridge_Plugins {
         'woocommerce',
         'klarna-checkout-for-woocommerce',
         'klarna-payments-for-woocommerce',
+        'klarna-order-management-for-woocommerce',
+        'funnel-builder',
+        'funnel-builder-pro',
+        'cart-for-woocommerce',
         'woo-vipps',
         'woocommerce-gateway-stripe',
         'svea-checkout-for-woocommerce',
+        'elementor',
+        'wordfence',
+        'redis-cache',
         'azom-ops-bridge',
     ];
     private const MAX_PLUGIN_BACKUPS = 30;
@@ -69,24 +76,16 @@ final class Azom_Ops_Bridge_Plugins {
     }
 
     public static function plugin_backup_dir(): string {
-        $content_dir = defined('WP_CONTENT_DIR') ? rtrim((string) WP_CONTENT_DIR, '/\\') : '';
-        if ($content_dir !== '' && !is_link($content_dir) && is_dir($content_dir)) {
-            $vault_root = $content_dir . '/azom-ops-vault';
+        $vault_root = class_exists('Azom_Ops_Bridge_Snapshots') && method_exists('Azom_Ops_Bridge_Snapshots', 'vault_root_dir')
+            ? Azom_Ops_Bridge_Snapshots::vault_root_dir()
+            : '';
+        if ($vault_root !== '' && !is_link($vault_root)) {
             $primary = $vault_root . '/plugin-backups';
-            $can_try_primary = !is_link($vault_root) && !is_link($primary) && (
-                (is_dir($primary) && is_writable($primary))
-                || (is_dir($vault_root) && is_writable($vault_root))
-                || is_writable($content_dir)
-            );
-            if ($can_try_primary) {
-                $vault_ok = is_dir($vault_root) || (function_exists('wp_mkdir_p') ? wp_mkdir_p($vault_root) : @mkdir($vault_root, 0700, true));
-                if ($vault_ok && !is_link($vault_root)) {
-                    self::harden_vault_dir($vault_root);
-                    $dir_ok = is_dir($primary) || (function_exists('wp_mkdir_p') ? wp_mkdir_p($primary) : @mkdir($primary, 0700, true));
-                    if ($dir_ok && !is_link($primary) && is_writable($primary)) {
-                        self::harden_vault_dir($primary);
-                        return $primary;
-                    }
+            if (!is_link($primary)) {
+                $dir_ok = is_dir($primary) || (function_exists('wp_mkdir_p') ? wp_mkdir_p($primary) : @mkdir($primary, 0700, true));
+                if ($dir_ok && !is_link($primary) && is_writable($primary)) {
+                    self::harden_vault_dir($primary);
+                    return $primary;
                 }
             }
         }
@@ -509,7 +508,7 @@ final class Azom_Ops_Bridge_Plugins {
                 }
             }
 
-            return new WP_REST_Response([
+            $resp_data = [
                 'ok'             => true,
                 'change_id'      => $change_id,
                 'plugin_file'    => $plugin_file,
@@ -522,7 +521,16 @@ final class Azom_Ops_Bridge_Plugins {
                 'auto_reverted'  => false,
                 'canary_results' => $canary_results,
                 'error'          => null,
-            ], 200);
+            ];
+            if (
+                function_exists('opcache_invalidate')
+                && class_exists('Azom_Ops_Bridge_Snapshots')
+                && method_exists('Azom_Ops_Bridge_Snapshots', 'is_opcache_restricted')
+                && Azom_Ops_Bridge_Snapshots::is_opcache_restricted()
+            ) {
+                $resp_data['opcache_warning'] = 'opcache_invalidate blocked by opcache.restrict_api';
+            }
+            return new WP_REST_Response($resp_data, 200);
         } finally {
             self::cleanup_orphaned_stage_dirs($slug);
         }
@@ -646,6 +654,14 @@ final class Azom_Ops_Bridge_Plugins {
         ];
         if (!empty($canary_results)) {
             $resp['canary_results'] = $canary_results;
+        }
+        if (
+            function_exists('opcache_invalidate')
+            && class_exists('Azom_Ops_Bridge_Snapshots')
+            && method_exists('Azom_Ops_Bridge_Snapshots', 'is_opcache_restricted')
+            && Azom_Ops_Bridge_Snapshots::is_opcache_restricted()
+        ) {
+            $resp['opcache_warning'] = 'opcache_invalidate blocked by opcache.restrict_api';
         }
         return new WP_REST_Response($resp, 200);
     }
@@ -1482,7 +1498,7 @@ final class Azom_Ops_Bridge_Plugins {
             $base = basename($file);
             $slug = '';
             if (preg_match('/^pbackup-((?:chg|plu|rb)-[a-f0-9]{12})-([A-Za-z0-9._-]{1,61})\.zip$/i', $base, $m) === 1) {
-                $slug = (string) $m[1];
+                $slug = (string) $m[2];
             } elseif (preg_match('/^pbackup-[A-Za-z0-9_]{4,48}-([A-Za-z0-9._-]{1,61})\.zip$/', $base, $m) === 1) {
                 $slug = (string) $m[1];
             } elseif (preg_match('/^pbackup-[A-Za-z0-9_-]{4,48}?-([A-Za-z0-9._-]{1,61})\.zip$/', $base, $m) === 1) {

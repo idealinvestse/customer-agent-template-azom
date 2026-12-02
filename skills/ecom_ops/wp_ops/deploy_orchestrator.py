@@ -216,14 +216,11 @@ class DeployOrchestrator:
 
             if mode == "bridge":
                 assert isinstance(client_obj, WpBridgeClient)
-                resolved_canary_paths = (
-                    list(canary_paths)
-                    if canary_paths is not None
-                    else (
-                        ["/", "/shop/", "/cart/", "/checkout/"]
-                        if bool(site.woocommerce)
-                        else ["/"]
-                    )
+                from ecom_ops.wp_ops.models import resolve_site_canary_paths
+
+                resolved_canary_paths = resolve_site_canary_paths(
+                    site,
+                    explicit=list(canary_paths) if canary_paths is not None else None,
                 )
                 change_row: dict[str, Any] | None = None
                 try:

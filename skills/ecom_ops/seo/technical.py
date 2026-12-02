@@ -122,6 +122,9 @@ _PRODUCT_ROBOTS_SECTIONS: tuple[str, ...] = (
     "/produkter",
     "/shop",
     "/butik",
+    "/butikk",
+    "/handlekurv",
+    "/kasse",
 )
 
 

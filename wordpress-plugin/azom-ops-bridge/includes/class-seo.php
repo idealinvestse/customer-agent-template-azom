@@ -976,7 +976,22 @@ final class Azom_Ops_Bridge_Seo {
             || class_exists('RankMath\\Schema\\JsonLD')
             || defined('RANK_MATH_VERSION')
         );
-        $aioseo_schema_active = ($plugin === 'aioseo') && defined('AIOSEO_VERSION');
+        $aioseo_schema_active = false;
+        if ($plugin === 'aioseo' && defined('AIOSEO_VERSION')) {
+            $aioseo_schema_active = true;
+            $aio_raw = get_option('aioseo_options', '');
+            if (is_string($aio_raw) && $aio_raw !== '') {
+                $aio_dec = json_decode($aio_raw, true);
+                if (is_array($aio_dec)) {
+                    if (isset($aio_dec['searchAppearance']['global']['schema']['enable'])
+                        && !$aio_dec['searchAppearance']['global']['schema']['enable']) {
+                        $aioseo_schema_active = false;
+                    } elseif (isset($aio_dec['schema']['enable']) && !$aio_dec['schema']['enable']) {
+                        $aioseo_schema_active = false;
+                    }
+                }
+            }
+        }
         $seopress_schema_active = ($plugin === 'seopress') && defined('SEOPRESS_VERSION');
 
         $active_emitters = [];
@@ -1646,12 +1661,22 @@ final class Azom_Ops_Bridge_Seo {
     private static function build_entity_row(WP_Post $post, string $plugin, string $home_host): array {
         $snap = self::read_entity_seo_snapshot($post, $plugin);
         $content = (string) $post->post_content;
-        $plain = trim(wp_strip_all_tags(strip_shortcodes($content)));
+        $el_stats = self::extract_elementor_seo_stats((int) $post->ID, $home_host);
+        $combined_html = $el_stats['html'] !== '' ? ($content . "\n" . $el_stats['html']) : $content;
+        $plain = trim(wp_strip_all_tags(strip_shortcodes($combined_html)));
+        if ($el_stats['text'] !== '') {
+            $plain = trim($plain . ' ' . $el_stats['text']);
+        }
         $words = $plain !== '' ? preg_split('/\s+/u', $plain, -1, PREG_SPLIT_NO_EMPTY) : [];
         $word_count = is_array($words) ? count($words) : 0;
 
-        $internal_links = self::extract_internal_links($content, $home_host);
-        $img_stats = self::count_content_images((int) $post->ID, $content);
+        $internal_links = array_values(array_unique(array_merge(
+            self::extract_internal_links($combined_html, $home_host),
+            $el_stats['links']
+        )));
+        $img_stats = self::count_content_images((int) $post->ID, $combined_html);
+        $img_total = $img_stats['total'] + $el_stats['images_total'];
+        $img_missing = $img_stats['missing_alt'] + $el_stats['images_missing_alt'];
 
         return [
             'object_type'        => (string) $post->post_type,
@@ -1671,10 +1696,88 @@ final class Azom_Ops_Bridge_Seo {
             'og_description'     => $snap['og_description'],
             'schema_type'        => $snap['schema_type'],
             'internal_links'     => $internal_links,
-            'images_total'       => $img_stats['total'],
-            'images_missing_alt' => $img_stats['missing_alt'],
+            'images_total'       => $img_total,
+            'images_missing_alt' => $img_missing,
             'before_sha256'      => self::canonical_sha256($snap),
         ];
+    }
+
+    private static function extract_elementor_seo_stats(int $post_id, string $home_host): array {
+        $out = ['text' => '', 'html' => '', 'links' => [], 'images_total' => 0, 'images_missing_alt' => 0];
+        if ($post_id <= 0 || !function_exists('get_post_meta')) {
+            return $out;
+        }
+        $raw = get_post_meta($post_id, '_elementor_data', true);
+        if (is_string($raw)) {
+            $trimmed = trim($raw);
+            if ($trimmed === '') {
+                return $out;
+            }
+            $data = json_decode($trimmed, true);
+        } elseif (is_array($raw)) {
+            $data = $raw;
+        } else {
+            return $out;
+        }
+        if (!is_array($data)) {
+            return $out;
+        }
+
+        $text_parts = [];
+        $html_parts = [];
+        $links = [];
+        $img_total = 0;
+        $img_missing = 0;
+
+        $walk = static function ($node) use (&$walk, &$text_parts, &$html_parts, &$links, &$img_total, &$img_missing, $home_host): void {
+            if (!is_array($node)) {
+                return;
+            }
+            if (isset($node['settings']) && is_array($node['settings'])) {
+                $s = $node['settings'];
+                foreach (['editor', 'html'] as $hk) {
+                    if (!empty($s[$hk]) && is_string($s[$hk])) {
+                        $html_parts[] = $s[$hk];
+                    }
+                }
+                foreach (['title', 'title_text', 'description_text', 'text', 'caption', 'heading'] as $tk) {
+                    if (!empty($s[$tk]) && is_string($s[$tk])) {
+                        $text_parts[] = wp_strip_all_tags($s[$tk]);
+                    }
+                }
+                if (isset($s['link']['url']) && is_string($s['link']['url'])) {
+                    $u = trim($s['link']['url']);
+                    if (strpos($u, '/') === 0 && strpos($u, '//') !== 0) {
+                        $links[] = $u;
+                    } elseif ($home_host !== '' && strcasecmp((string) wp_parse_url($u, PHP_URL_HOST), $home_host) === 0) {
+                        $links[] = (string) (wp_parse_url($u, PHP_URL_PATH) ?: '/');
+                    }
+                }
+                if (isset($s['image']) && is_array($s['image']) && (!empty($s['image']['url']) || !empty($s['image']['id']))) {
+                    $img_total++;
+                    $alt = trim((string) ($s['image']['alt'] ?? ''));
+                    if ($alt === '' && !empty($s['image']['id']) && function_exists('get_post_meta')) {
+                        $alt = trim((string) get_post_meta((int) $s['image']['id'], '_wp_attachment_image_alt', true));
+                    }
+                    if ($alt === '') {
+                        $img_missing++;
+                    }
+                }
+            }
+            foreach ($node as $v) {
+                if (is_array($v)) {
+                    $walk($v);
+                }
+            }
+        };
+        $walk($data);
+
+        $out['text'] = trim(implode(' ', $text_parts));
+        $out['html'] = implode("\n", $html_parts);
+        $out['links'] = array_values(array_unique($links));
+        $out['images_total'] = $img_total;
+        $out['images_missing_alt'] = $img_missing;
+        return $out;
     }
 
     private static function build_term_row(WP_Term $term, string $taxonomy, string $plugin, string $home_host): array {
@@ -1835,8 +1938,19 @@ final class Azom_Ops_Bridge_Seo {
         return '';
     }
 
-    private static function read_aioseo_robots_from_row(array $row): string {
+    private static function read_aioseo_robots_from_row(array $row, string $post_type = ''): string {
         if (isset($row['robots_default']) && (string) $row['robots_default'] === '1') {
+            if ($post_type !== '') {
+                $aio_raw = get_option('aioseo_options', '');
+                if (is_string($aio_raw) && $aio_raw !== '') {
+                    $aio_dec = json_decode($aio_raw, true);
+                    if (is_array($aio_dec)
+                        && isset($aio_dec['searchAppearance']['dynamic'][$post_type]['show'])
+                        && !$aio_dec['searchAppearance']['dynamic'][$post_type]['show']) {
+                        return 'noindex,follow';
+                    }
+                }
+            }
             return 'index,follow';
         }
         $tokens = [
@@ -1877,6 +1991,25 @@ final class Azom_Ops_Bridge_Seo {
             if (array_key_exists($field, $semantic_writes) && in_array($col, $cols, true)) {
                 $val = (string) $semantic_writes[$field];
                 $data[$col] = ($val === '') ? null : $val;
+            }
+        }
+        if (array_key_exists('schema_type', $semantic_writes) && !in_array('schema_type', $cols, true) && in_array('schema', $cols, true)) {
+            $st_val = trim((string) $semantic_writes['schema_type']);
+            $existing_schema = is_array($existing) && !empty($existing['schema'])
+                ? json_decode((string) $existing['schema'], true)
+                : [];
+            if (!is_array($existing_schema)) {
+                $existing_schema = [];
+            }
+            if ($st_val === '') {
+                unset($existing_schema['default']);
+            } else {
+                $existing_schema['default'] = is_array($existing_schema['default'] ?? null) ? $existing_schema['default'] : [];
+                $existing_schema['default']['graphName'] = $st_val;
+            }
+            $encoded_schema = wp_json_encode($existing_schema, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            if (is_string($encoded_schema)) {
+                $data['schema'] = $encoded_schema;
             }
         }
         if (array_key_exists('focus_keyphrase', $semantic_writes)) {
@@ -1981,6 +2114,48 @@ final class Azom_Ops_Bridge_Seo {
         self::write_aioseo_row(self::aioseo_terms_table(), 'term_id', $term_id, $semantic_writes, $robots_tokens);
     }
 
+    private static function meta_to_string($raw): string {
+        if ($raw === null || $raw === false) {
+            return '';
+        }
+        if (is_scalar($raw)) {
+            return (string) $raw;
+        }
+        if (is_array($raw)) {
+            if (isset($raw['focus']['keyphrase']) && is_scalar($raw['focus']['keyphrase'])) {
+                return (string) $raw['focus']['keyphrase'];
+            }
+            if (isset($raw['keyphrase']) && is_scalar($raw['keyphrase'])) {
+                return (string) $raw['keyphrase'];
+            }
+            foreach ($raw as $v) {
+                if (is_scalar($v) && trim((string) $v) !== '') {
+                    return (string) $v;
+                }
+            }
+            return '';
+        }
+        return '';
+    }
+
+    private static function read_aioseo_schema_type(array $row): string {
+        if (isset($row['schema_type']) && (string) $row['schema_type'] !== '') {
+            return (string) $row['schema_type'];
+        }
+        if (!empty($row['schema'])) {
+            $raw = is_array($row['schema']) ? $row['schema'] : json_decode((string) $row['schema'], true);
+            if (is_array($raw)) {
+                if (isset($raw['default']['graphName']) && is_scalar($raw['default']['graphName'])) {
+                    return (string) $raw['default']['graphName'];
+                }
+                if (isset($raw['@type']) && is_scalar($raw['@type'])) {
+                    return (string) $raw['@type'];
+                }
+            }
+        }
+        return '';
+    }
+
     private static function read_entity_seo_snapshot(WP_Post $post, string $plugin): array {
         $pid = (int) $post->ID;
         $map = self::PLUGIN_META_MAP[$plugin] ?? self::PLUGIN_META_MAP['none'];
@@ -1990,14 +2165,14 @@ final class Azom_Ops_Bridge_Seo {
             'title'            => (string) $post->post_title,
             'slug'             => (string) $post->post_name,
             'excerpt'          => (string) $post->post_excerpt,
-            'meta_title'       => (string) get_post_meta($pid, $map['meta_title'], true),
-            'meta_description' => (string) get_post_meta($pid, $map['meta_description'], true),
-            'focus_keyphrase'  => (string) get_post_meta($pid, $map['focus_keyphrase'], true),
-            'canonical'        => (string) get_post_meta($pid, $map['canonical'], true),
+            'meta_title'       => self::meta_to_string(get_post_meta($pid, $map['meta_title'], true)),
+            'meta_description' => self::meta_to_string(get_post_meta($pid, $map['meta_description'], true)),
+            'focus_keyphrase'  => self::meta_to_string(get_post_meta($pid, $map['focus_keyphrase'], true)),
+            'canonical'        => self::meta_to_string(get_post_meta($pid, $map['canonical'], true)),
             'robots'           => self::read_robots_meta($pid, $plugin),
-            'og_title'         => (string) get_post_meta($pid, $map['og_title'], true),
-            'og_description'   => (string) get_post_meta($pid, $map['og_description'], true),
-            'schema_type'      => $schema_key !== '' ? (string) get_post_meta($pid, $schema_key, true) : '',
+            'og_title'         => self::meta_to_string(get_post_meta($pid, $map['og_title'], true)),
+            'og_description'   => self::meta_to_string(get_post_meta($pid, $map['og_description'], true)),
+            'schema_type'      => $schema_key !== '' ? self::meta_to_string(get_post_meta($pid, $schema_key, true)) : '',
         ];
 
         if ($plugin === 'aioseo' && self::aioseo_posts_table_exists()) {
@@ -2022,10 +2197,11 @@ final class Azom_Ops_Bridge_Seo {
                 if (isset($row['og_description']) && (string) $row['og_description'] !== '') {
                     $snap['og_description'] = (string) $row['og_description'];
                 }
-                if (isset($row['schema_type']) && (string) $row['schema_type'] !== '') {
-                    $snap['schema_type'] = (string) $row['schema_type'];
+                $st = self::read_aioseo_schema_type($row);
+                if ($st !== '') {
+                    $snap['schema_type'] = $st;
                 }
-                $snap['robots'] = self::read_aioseo_robots_from_row($row);
+                $snap['robots'] = self::read_aioseo_robots_from_row($row, (string) $post->post_type);
             }
         }
 
@@ -2083,14 +2259,14 @@ final class Azom_Ops_Bridge_Seo {
             'title'            => (string) $term->name,
             'slug'             => (string) $term->slug,
             'excerpt'          => (string) $term->description,
-            'meta_title'       => (string) get_term_meta($tid, $map['meta_title'], true),
-            'meta_description' => (string) get_term_meta($tid, $map['meta_description'], true),
-            'focus_keyphrase'  => (string) get_term_meta($tid, $map['focus_keyphrase'], true),
-            'canonical'        => (string) get_term_meta($tid, $map['canonical'], true),
+            'meta_title'       => self::meta_to_string(get_term_meta($tid, $map['meta_title'], true)),
+            'meta_description' => self::meta_to_string(get_term_meta($tid, $map['meta_description'], true)),
+            'focus_keyphrase'  => self::meta_to_string(get_term_meta($tid, $map['focus_keyphrase'], true)),
+            'canonical'        => self::meta_to_string(get_term_meta($tid, $map['canonical'], true)),
             'robots'           => $robots,
-            'og_title'         => (string) get_term_meta($tid, $map['og_title'], true),
-            'og_description'   => (string) get_term_meta($tid, $map['og_description'], true),
-            'schema_type'      => (string) get_term_meta($tid, $map['schema_type'], true),
+            'og_title'         => self::meta_to_string(get_term_meta($tid, $map['og_title'], true)),
+            'og_description'   => self::meta_to_string(get_term_meta($tid, $map['og_description'], true)),
+            'schema_type'      => self::meta_to_string(get_term_meta($tid, $map['schema_type'], true)),
         ];
 
         if ($plugin === 'aioseo' && self::aioseo_terms_table_exists()) {
@@ -2108,6 +2284,10 @@ final class Azom_Ops_Bridge_Seo {
                 }
                 if (isset($row['canonical_url']) && (string) $row['canonical_url'] !== '') {
                     $snap['canonical'] = (string) $row['canonical_url'];
+                }
+                $st = self::read_aioseo_schema_type($row);
+                if ($st !== '') {
+                    $snap['schema_type'] = $st;
                 }
                 $snap['robots'] = self::read_aioseo_robots_from_row($row);
             }
@@ -2312,6 +2492,9 @@ final class Azom_Ops_Bridge_Seo {
     private static function detect_redirect_provider(): string {
         global $wpdb;
         $prefix = isset($wpdb->prefix) ? (string) $wpdb->prefix : 'wp_';
+        if (!empty(self::get_table_columns($prefix . 'aioseo_redirects'))) {
+            return 'aioseo';
+        }
         if (!empty(self::get_table_columns($prefix . 'redirection_items'))) {
             return 'redirection';
         }
@@ -2324,13 +2507,108 @@ final class Azom_Ops_Bridge_Seo {
         return 'azom_option';
     }
 
+    public static function resolve_option_redirect_for_path(string $request_path): ?array {
+        if (self::detect_redirect_provider() !== 'azom_option') {
+            return null;
+        }
+        $norm_req = '/' . trim((string) strtok($request_path, '?'), '/');
+        if ($norm_req !== '/') {
+            $norm_req .= '/';
+        }
+        $raw = get_option('azom_ops_seo_redirects', []);
+        if (!is_array($raw) || empty($raw)) {
+            return null;
+        }
+        foreach ($raw as $entry) {
+            if (!is_array($entry) || empty($entry['source']) || empty($entry['target'])) {
+                continue;
+            }
+            if (array_key_exists('enabled', $entry) && !$entry['enabled']) {
+                continue;
+            }
+            $src = '/' . trim((string) $entry['source'], '/');
+            if ($src !== '/') {
+                $src .= '/';
+            }
+            if ($src !== $norm_req) {
+                continue;
+            }
+            $target = self::validate_redirect_target((string) $entry['target']);
+            if ($target === null) {
+                continue;
+            }
+            $target_path = '/' . trim((string) (wp_parse_url($target, PHP_URL_PATH) ?: '/'), '/');
+            if ($target_path !== '/') {
+                $target_path .= '/';
+            }
+            if ($target_path === $norm_req && strpos($target, '://') === false) {
+                continue;
+            }
+            $code = (int) ($entry['status_code'] ?? 301);
+            if (!in_array($code, [301, 302, 307, 308], true)) {
+                $code = 301;
+            }
+            return ['target' => $target, 'status_code' => $code];
+        }
+        return null;
+    }
+
+    public static function maybe_serve_option_redirects(): void {
+        if ((function_exists('is_admin') && is_admin())
+            || (function_exists('wp_doing_ajax') && wp_doing_ajax())
+            || Azom_Ops_Bridge_Auth::is_bridge_request_path()) {
+            return;
+        }
+        $uri = (isset($_SERVER['REQUEST_URI']) && is_string($_SERVER['REQUEST_URI'])) ? $_SERVER['REQUEST_URI'] : '';
+        if ($uri === '') {
+            return;
+        }
+        $match = self::resolve_option_redirect_for_path($uri);
+        if ($match === null) {
+            return;
+        }
+        if (function_exists('wp_safe_redirect')) {
+            wp_safe_redirect($match['target'], (int) $match['status_code']);
+        } elseif (function_exists('status_header') && !headers_sent()) {
+            status_header((int) $match['status_code']);
+            header('Location: ' . $match['target']);
+        }
+        if (PHP_SAPI !== 'cli') {
+            exit;
+        }
+    }
+
     private static function read_redirects_snapshot(): array {
         global $wpdb;
         $provider = self::detect_redirect_provider();
         $prefix = isset($wpdb->prefix) ? (string) $wpdb->prefix : 'wp_';
         $items = [];
 
-        if ($provider === 'redirection' && isset($wpdb) && method_exists($wpdb, 'get_results')) {
+        if ($provider === 'aioseo' && isset($wpdb) && method_exists($wpdb, 'get_results')) {
+            $table = $prefix . 'aioseo_redirects';
+            $cols = self::get_table_columns($table);
+            $sel = ['id', 'source_url', 'target_url', 'type', 'enabled'];
+            $avail = array_values(array_intersect($sel, $cols));
+            if (in_array('source_url', $avail, true) && in_array('target_url', $avail, true)) {
+                $col_sql = implode(', ', array_map(static fn (string $c): string => "`{$c}`", $avail));
+                $rows = $wpdb->get_results(
+                    $wpdb->prepare("SELECT {$col_sql} FROM `{$table}` ORDER BY id ASC LIMIT %d", self::MAX_REDIRECTS_READ),
+                    ARRAY_A
+                );
+                foreach ((array) $rows as $row) {
+                    if (!is_array($row)) {
+                        continue;
+                    }
+                    $items[] = [
+                        'source'      => (string) ($row['source_url'] ?? ''),
+                        'target'      => (string) ($row['target_url'] ?? ''),
+                        'status_code' => (int) ($row['type'] ?? 301),
+                        'match_type'  => 'exact',
+                        'enabled'     => !array_key_exists('enabled', $row) || !empty($row['enabled']),
+                    ];
+                }
+            }
+        } elseif ($provider === 'redirection' && isset($wpdb) && method_exists($wpdb, 'get_results')) {
             $table = $prefix . 'redirection_items';
             $rows = $wpdb->get_results(
                 $wpdb->prepare(
@@ -2425,6 +2703,81 @@ final class Azom_Ops_Bridge_Seo {
     private static function write_redirects(string $provider, array $validated, string $mode) {
         global $wpdb;
         $prefix = isset($wpdb->prefix) ? (string) $wpdb->prefix : 'wp_';
+
+        if ($provider === 'aioseo') {
+            $table = $prefix . 'aioseo_redirects';
+            $cols = self::get_table_columns($table);
+            if (empty($cols) || !in_array('source_url', $cols, true) || !in_array('target_url', $cols, true)) {
+                return new WP_Error('table_missing', 'AIOSEO redirects table missing or unsupported.');
+            }
+            $existing_rows = (array) $wpdb->get_results("SELECT id, source_url FROM `{$table}` LIMIT 500", ARRAY_A);
+            $by_source = [];
+            foreach ($existing_rows as $er) {
+                if (!empty($er['source_url'])) {
+                    $by_source[(string) $er['source_url']] = (int) $er['id'];
+                }
+            }
+            if ($mode === 'replace') {
+                $wpdb->query("DELETE FROM `{$table}`");
+                $by_source = [];
+            }
+            $now_gmt = gmdate('Y-m-d H:i:s');
+            foreach ($validated as $item) {
+                $source = (string) $item['source'];
+                if ($item['op'] === 'delete') {
+                    if (isset($by_source[$source])) {
+                        $wpdb->query($wpdb->prepare("DELETE FROM `{$table}` WHERE id = %d", $by_source[$source]));
+                    }
+                    continue;
+                }
+                $row_data = [
+                    'source_url' => $source,
+                    'target_url' => (string) $item['target'],
+                ];
+                if (in_array('type', $cols, true)) {
+                    $row_data['type'] = (int) $item['status_code'];
+                }
+                if (in_array('enabled', $cols, true)) {
+                    $row_data['enabled'] = $item['enabled'] ? 1 : 0;
+                }
+                if (in_array('query_params', $cols, true)) {
+                    $row_data['query_params'] = 'ignore';
+                }
+                if (in_array('updated', $cols, true)) {
+                    $row_data['updated'] = $now_gmt;
+                }
+                if (isset($by_source[$source])) {
+                    $sets = [];
+                    $vals = [];
+                    foreach ($row_data as $c => $v) {
+                        $sets[] = is_int($v) ? "`{$c}` = %d" : "`{$c}` = %s";
+                        $vals[] = $v;
+                    }
+                    $vals[] = $by_source[$source];
+                    $wpdb->query($wpdb->prepare("UPDATE `{$table}` SET " . implode(', ', $sets) . " WHERE id = %d", $vals));
+                } else {
+                    if (in_array('source_url_hash', $cols, true)) {
+                        $row_data['source_url_hash'] = sha1($source);
+                    }
+                    if (in_array('created', $cols, true)) {
+                        $row_data['created'] = $now_gmt;
+                    }
+                    $ins_cols = [];
+                    $ph = [];
+                    $vals = [];
+                    foreach ($row_data as $c => $v) {
+                        $ins_cols[] = "`{$c}`";
+                        $ph[] = is_int($v) ? '%d' : '%s';
+                        $vals[] = $v;
+                    }
+                    $wpdb->query($wpdb->prepare(
+                        "INSERT INTO `{$table}` (" . implode(', ', $ins_cols) . ") VALUES (" . implode(', ', $ph) . ")",
+                        $vals
+                    ));
+                }
+            }
+            return true;
+        }
 
         if ($provider === 'redirection') {
             $table = $prefix . 'redirection_items';

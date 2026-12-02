@@ -987,6 +987,44 @@ class WpOpsService:
             err_prefix="Filsökning via Bridge misslyckades",
         )
 
+    def bridge_get_snapshot(
+        self,
+        site_id: str,
+        *,
+        kind: str,
+        slug: str = "",
+        path: str = "",
+        item_id: int | None = None,
+        actor: str,
+    ) -> WpOpsResult:
+        """Read one remote file/entity snapshot via Azom Ops Bridge (admin-only)."""
+        site, client, err = self._bridge_resolve(
+            site_id,
+            actor=actor,
+            permission=Permission.WP_OPS_ADMIN,
+            action="wp_ops_bridge_snapshot",
+        )
+        if err is not None or site is None or client is None:
+            return err or WpOpsResult(
+                ok=False,
+                message="Azom Ops Bridge är inte aktiverad eller saknar hemlighet.",
+                data={"error_class": "BridgeUnconfigured", "live_calls": False},
+            )
+        live_calls = bool(getattr(client, "is_live", False))
+        try:
+            snap = client.get_snapshot(kind=kind, slug=slug, path=path, item_id=item_id)
+        except Exception as exc:
+            return WpOpsResult(
+                ok=False,
+                message=f"Filläsning via Bridge misslyckades: {str(exc)[:160]}",
+                data={"error_class": "BridgeError", "site_id": site.id, "live_calls": live_calls},
+            )
+        return WpOpsResult(
+            ok=True,
+            message="Fil-snapshot hämtad via Bridge.",
+            data={"snapshot": snap, "site_id": site.id, "live_calls": live_calls},
+        )
+
     def bridge_theme_architecture(
         self, site_id: str, *, include_theme_json: bool = True, actor: str
     ) -> WpOpsResult:
@@ -1046,6 +1084,17 @@ class WpOpsService:
             result_key="log_summary",
             ok_message="Loggsammanfattning hämtad via Bridge.",
             err_prefix="Läsning av loggsammanfattning misslyckades",
+        )
+
+    def bridge_seo_diagnostics(self, site_id: str, *, actor: str) -> WpOpsResult:
+        return self._bridge_read(
+            site_id,
+            actor=actor,
+            action="wp_ops_bridge_seo_diagnostics",
+            fn=lambda client: client.seo_diagnostics(),
+            result_key="seo_diagnostics",
+            ok_message="SEO-diagnostik hämtad via Bridge.",
+            err_prefix="SEO-diagnostik misslyckades",
         )
 
     def bridge_cron_status(self, site_id: str, *, actor: str) -> WpOpsResult:
@@ -1652,7 +1701,17 @@ class WpOpsService:
             action="wp_ops_bridge_job_create",
             target_id=site.id,
             success=True,
-            details={"kind": clean_kind, "job_id": (res or {}).get("job_id") if isinstance(res, dict) else "", "live_calls": live_calls},
+            details={
+                "kind": clean_kind,
+                "job_id": (
+                    ((res.get("job") or {}).get("job_id") if isinstance(res.get("job"), dict) else None)
+                    or res.get("job_id")
+                    or ""
+                )
+                if isinstance(res, dict)
+                else "",
+                "live_calls": live_calls,
+            },
         )
         return WpOpsResult(
             ok=True,

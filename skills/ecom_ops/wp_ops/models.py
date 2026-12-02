@@ -7,6 +7,7 @@ A missing capability is unknown. Unknown is not treated as available.
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -158,6 +159,7 @@ class Site:
     ssh_identity_file: str = ""
     host_public_key: str = ""
     woo_version: str = ""
+    canary_paths: tuple[str, ...] = ()
 
     def capability_map(self) -> dict[str, str]:
         return dict(self.capabilities)
@@ -184,6 +186,7 @@ class Site:
             "version_source": "registry",
             "woocommerce": self.woocommerce,
             "critical_urls": list(self.critical_urls),
+            "canary_paths": list(self.canary_paths),
             "maintenance_window": self.maintenance_window,
             "secret_ref": self.secret_ref,
             "credential_present": credential_present,
@@ -289,7 +292,72 @@ def parse_site(raw: Any) -> Site:
             limit=40,
             allow_empty=True,
         ),
+        canary_paths=_validate_canary_paths(raw.get("canary_paths"), site_id=site_id),
     )
+
+
+def _validate_canary_paths(value: Any, *, site_id: str) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list) or len(value) > 10:
+        raise ValueError(f"{site_id}: canary_paths must be a list of at most 10 relative paths")
+    cleaned: list[str] = []
+    for raw_item in value:
+        item = _short_text(raw_item, field=f"{site_id} canary_paths", limit=120)
+        if not item.startswith("/") or any(c.isspace() for c in item) or ".." in item.split("/"):
+            raise ValueError(f"{site_id}: invalid canary path {item!r}")
+        if item not in cleaned:
+            cleaned.append(item)
+    return tuple(cleaned)
+
+
+def resolve_site_canary_paths(
+    site: Site | None,
+    *,
+    explicit: Sequence[str] | None = None,
+    woo_essential_pages: dict[str, Any] | None = None,
+    is_woocommerce: bool | None = None,
+    fallback_woo: Sequence[str] = ("/", "/shop/", "/cart/", "/checkout/"),
+) -> list[str]:
+    """Resolve safe relative canary probe paths, honoring localized Woo permalinks."""
+    if explicit:
+        out: list[str] = []
+        for raw_item in explicit:
+            p = str(raw_item or "").strip()
+            if p.startswith("/") and len(p) <= 120 and not any(c.isspace() for c in p) and ".." not in p.split("/"):
+                if p not in out:
+                    out.append(p)
+        if out:
+            return out[:10]
+
+    if site is not None and getattr(site, "canary_paths", ()):
+        return list(site.canary_paths)
+
+    is_woo = (
+        bool(is_woocommerce)
+        if is_woocommerce is not None
+        else (bool(getattr(site, "woocommerce", False)) if site is not None else False)
+    )
+    if is_woo and isinstance(woo_essential_pages, dict) and woo_essential_pages:
+        derived: list[str] = ["/"]
+        for key in ("shop", "cart", "checkout"):
+            row = woo_essential_pages.get(key)
+            if not isinstance(row, dict):
+                continue
+            raw_url = str(row.get("url") or "").strip()
+            if not raw_url:
+                continue
+            path = urlsplit(raw_url).path or "/"
+            if not path.startswith("/"):
+                path = "/" + path
+            if len(path) <= 120 and ".." not in path.split("/") and path not in derived:
+                derived.append(path)
+        if len(derived) > 1:
+            return derived[:10]
+
+    if is_woo:
+        return list(fallback_woo)
+    return ["/"]
 
 
 def validate_files_root(value: Any, *, site_id: str) -> str:

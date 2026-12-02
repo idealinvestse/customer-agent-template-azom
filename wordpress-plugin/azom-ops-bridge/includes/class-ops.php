@@ -574,6 +574,13 @@ final class Azom_Ops_Bridge_Ops {
         if (function_exists('delete_option')) {
             delete_option(self::MAINTENANCE_OPTION);
             delete_option('azom_ops_apply_lock');
+            delete_option('azom_ops_apply_lock_atomic');
+        }
+        if (class_exists('Azom_Ops_Bridge_Snapshots') && method_exists('Azom_Ops_Bridge_Snapshots', 'vault_root_dir')) {
+            $vault_root = Azom_Ops_Bridge_Snapshots::vault_root_dir();
+            if ($vault_root !== '' && is_file($vault_root . '/.apply.lock')) {
+                @unlink($vault_root . '/.apply.lock');
+            }
         }
         if (function_exists('delete_transient')) {
             delete_transient('azom_ops_apply_lock');

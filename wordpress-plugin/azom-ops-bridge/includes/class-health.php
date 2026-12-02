@@ -42,7 +42,7 @@ final class Azom_Ops_Bridge_Health {
             'max_apply_files'         => 50,
             'max_apply_total_bytes'   => 1048576,
             'max_file_bytes'          => 65536,
-            'max_snapshot_read_bytes' => 358400,
+            'max_snapshot_read_bytes' => 1048576,
             'max_tree_entries'        => 500,
             'max_tree_depth'          => 4,
             'max_search_matches'      => 100,
@@ -112,6 +112,10 @@ final class Azom_Ops_Bridge_Health {
             class_exists('Azom_Ops_Bridge_Snapshots')
             && method_exists(Azom_Ops_Bridge_Snapshots::class, 'is_vault_in_uploads')
         ) ? (bool) Azom_Ops_Bridge_Snapshots::is_vault_in_uploads() : true;
+        $vault_outside_webroot = (
+            class_exists('Azom_Ops_Bridge_Snapshots')
+            && method_exists(Azom_Ops_Bridge_Snapshots::class, 'is_vault_outside_webroot')
+        ) ? (bool) Azom_Ops_Bridge_Snapshots::is_vault_outside_webroot() : false;
 
         return [
             'ok'                   => true,
@@ -138,8 +142,9 @@ final class Azom_Ops_Bridge_Health {
             'paused_plugins_count' => $paused_count,
             'cache_plugins'        => $cache_plugins,
             'multilingual'         => $multilingual,
-            'maintenance_active'   => $maintenance_active,
+            'maintenance_active'    => $maintenance_active,
             'vault_in_uploads'      => $vault_in_uploads,
+            'vault_outside_webroot' => $vault_outside_webroot,
             'opcache_enabled'       => $opcache_enabled,
             'opcache_restricted'    => $opcache_restricted,
             'zip_archive_available' => class_exists('ZipArchive'),

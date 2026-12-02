@@ -12,6 +12,7 @@ $azom_ops_cleanup_blog = static function (): void {
         'azom_ops_maintenance_until',
         'azom_ops_bridge_audit_log',
         'azom_ops_apply_lock',
+        'azom_ops_apply_lock_atomic',
         'azom_ops_jobs',
     ];
     foreach ($options as $opt) {
@@ -36,9 +37,11 @@ $azom_ops_cleanup_blog = static function (): void {
             $nonce_like = $wpdb->esc_like('azom_ops_nonce_') . '%';
             $rl_like = $wpdb->esc_like('_transient_azom_ops_rl_') . '%';
             $rl_timeout_like = $wpdb->esc_like('_transient_timeout_azom_ops_rl_') . '%';
+            $rl_opt_like = $wpdb->esc_like('azom_ops_rl_opt_') . '%';
             $wpdb->query($wpdb->prepare("DELETE FROM {$wpdb->options} WHERE option_name LIKE %s", $nonce_like));
             $wpdb->query($wpdb->prepare("DELETE FROM {$wpdb->options} WHERE option_name LIKE %s", $rl_like));
             $wpdb->query($wpdb->prepare("DELETE FROM {$wpdb->options} WHERE option_name LIKE %s", $rl_timeout_like));
+            $wpdb->query($wpdb->prepare("DELETE FROM {$wpdb->options} WHERE option_name LIKE %s", $rl_opt_like));
         } else {
             $wpdb->query("DELETE FROM {$wpdb->options} WHERE option_name LIKE 'azom_ops_nonce_%'");
         }

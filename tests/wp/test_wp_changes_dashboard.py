@@ -433,7 +433,7 @@ def test_global_bridge_zip_download_package_info_ux_surfaces_and_zip_archive_war
     assert dl.headers.get("Content-Length") == str(len(dl.data))
     assert dl.headers.get("Cache-Control") == "no-store"
     assert dl.headers.get("X-Content-Type-Options") == "nosniff"
-    assert dl.headers.get("X-Azom-Bridge-Version") == "2.0.0"
+    assert dl.headers.get("X-Azom-Bridge-Version") == "2.1.0"
     expected_sha = hashlib.sha256(dl.data).hexdigest()
     assert dl.headers.get("X-Azom-Bridge-SHA256") == expected_sha
     assert dl.headers.get("ETag") == f'"{expected_sha}"'
@@ -445,7 +445,7 @@ def test_global_bridge_zip_download_package_info_ux_surfaces_and_zip_archive_war
     assert dl_ver.status_code == 200
     assert (
         dl_ver.headers.get("Content-Disposition")
-        == 'attachment; filename="azom-ops-bridge-2.0.0.zip"'
+        == 'attachment; filename="azom-ops-bridge-2.1.0.zip"'
     )
     assert dl_ver.data == dl.data
 
@@ -458,10 +458,10 @@ def test_global_bridge_zip_download_package_info_ux_surfaces_and_zip_archive_war
         assert pkg is not None
         assert pkg["ok"] is True
         assert pkg["available"] is True
-        assert pkg["version"] == "2.0.0"
+        assert pkg["version"] == "2.1.0"
         assert pkg["schema_version"] == 2
         assert pkg["filename"] == "azom-ops-bridge.zip"
-        assert pkg["versioned_filename"] == "azom-ops-bridge-2.0.0.zip"
+        assert pkg["versioned_filename"] == "azom-ops-bridge-2.1.0.zip"
         assert pkg["bytes"] == len(dl.data)
         assert pkg["size_kb"] > 0
         assert pkg["sha256"] == expected_sha
@@ -512,7 +512,7 @@ def test_global_bridge_zip_download_package_info_ux_surfaces_and_zip_archive_war
                     "mock_mode": True,
                     "checked_at": "2026-12-02T00:00:00+00:00",
                     "health": {
-                        "bridge_version": "2.0.0",
+                        "bridge_version": "2.1.0",
                         "schema_version": 2,
                         "zip_archive_available": False,
                     },

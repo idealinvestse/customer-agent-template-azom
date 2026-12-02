@@ -144,7 +144,7 @@ def bridge_package_info() -> dict[str, Any]:
         return unavailable
 
     ver = str(report.get("version") or fallback_ver).strip() or fallback_ver
-    safe_ver = re.sub(r"[^A-Za-z0-9._-]", "", ver) or "2.0.0"
+    safe_ver = re.sub(r"[^A-Za-z0-9._-]", "", ver) or "2.1.0"
     num_bytes = int(report.get("bytes") or (len(raw_bytes) if raw_bytes is not None else 0))
     size_kb = (
         float(report["size_kb"])
@@ -194,7 +194,7 @@ def _build_zip_download_response(versioned: bool = False) -> Response:
         return Response("Kunde inte bygga pluginpaket.", 503)
     meta_dict = meta if isinstance(meta, dict) else {}
     raw_ver = str(meta_dict.get("version") or expected_bridge_version()).strip()
-    safe_ver = re.sub(r"[^A-Za-z0-9._-]", "", raw_ver) or "2.0.0"
+    safe_ver = re.sub(r"[^A-Za-z0-9._-]", "", raw_ver) or "2.1.0"
     sha256 = str(meta_dict.get("sha256") or "") or hashlib.sha256(raw).hexdigest()
     filename = f"azom-ops-bridge-{safe_ver}.zip" if versioned else "azom-ops-bridge.zip"
     return Response(
@@ -236,7 +236,7 @@ def expected_bridge_version() -> str:
         )
         if match:
             return match.group(1).strip()
-    return "2.0.0"
+    return "2.1.0"
 
 
 def _parse_version_tuple(version: Any) -> tuple[int, ...] | None:
@@ -651,6 +651,29 @@ def _render_wp_changes_page(
         else _load_cached_bridge_diagnostics(svc.data_dir, site_id)
     )
     bridge_canary = _load_cached_bridge_canary(svc.data_dir, site_id)
+    bridge_capabilities: dict[str, Any] = {}
+    cap_fn = getattr(svc, "bridge_capabilities", None)
+    if callable(cap_fn):
+        try:
+            cap_res = cap_fn(site_id, actor=actor)
+            if getattr(cap_res, "ok", False) and isinstance(getattr(cap_res, "data", None), dict):
+                bridge_capabilities = dict(cap_res.data.get("capabilities") or cap_res.data or {})
+        except Exception:
+            bridge_capabilities = {}
+    bridge_jobs: list[dict[str, Any]] = []
+    jobs_fn = getattr(svc, "bridge_job_list", None)
+    if callable(jobs_fn):
+        try:
+            jobs_res = jobs_fn(site_id, actor=actor)
+            if getattr(jobs_res, "ok", False) and isinstance(getattr(jobs_res, "data", None), dict):
+                raw_jobs = jobs_res.data.get("jobs")
+                if isinstance(raw_jobs, dict):
+                    raw_jobs = raw_jobs.get("jobs")
+                if isinstance(raw_jobs, list):
+                    bridge_jobs = [dict(j) for j in raw_jobs[:10] if isinstance(j, dict)]
+        except Exception:
+            bridge_jobs = []
+    default_canary_csv = ", ".join(list((site or {}).get("canary_paths") or []) or ["/"])
     return render_template(
         "wp_changes.html",
         **_dashboard_context(
@@ -665,6 +688,9 @@ def _render_wp_changes_page(
             bridge_health=bridge_health,
             bridge_diagnostics=diagnostics,
             bridge_canary=bridge_canary,
+            bridge_capabilities=bridge_capabilities,
+            bridge_jobs=bridge_jobs,
+            default_canary_csv=default_canary_csv,
             bridge_pkg=bridge_package_info(),
             **version_ctx,
             can_read=can_read_wp(),
@@ -998,7 +1024,21 @@ def register_changes_routes(app: Flask) -> None:
             return Response("Okänd webbplats", 404)
         if not (file_admin() and g.actor.get("is_oscar")):
             return Response("Saknar behörighet", 403)
-        res = wp_service().bridge_cache_flush(site_id, actor=g.actor["name"])
+        scope = (request.form.get("scope") or "all").strip().lower() or "all"
+        if scope not in {"all", "urls", "post_ids"}:
+            scope = "all"
+        raw_targets = (request.form.get("targets") or "").strip()
+        targets: list[Any] | None = None
+        if scope == "post_ids" and raw_targets:
+            targets = [int(tok.strip()) for tok in raw_targets.split(",") if tok.strip().isdigit()][:20]
+        elif scope == "urls" and raw_targets:
+            targets = [tok.strip() for tok in raw_targets.split(",") if tok.strip()][:20]
+        res = wp_service().bridge_cache_flush(
+            site_id,
+            scope=scope,
+            targets=targets,
+            actor=g.actor["name"],
+        )
         if is_denied(res):
             return Response("Saknar behörighet", 403)
         return _redirect_changes(site_id, ok=res.ok, message=res.message)

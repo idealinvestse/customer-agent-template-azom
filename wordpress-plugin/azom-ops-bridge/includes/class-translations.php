@@ -16,7 +16,23 @@ final class Azom_Ops_Bridge_Translations {
         if (class_exists('TRP_Translate_Press')) {
             return 'translatepress';
         }
+        if (self::is_loco_translate_active()) {
+            return 'loco_translate';
+        }
         return 'none';
+    }
+
+    private static function is_loco_translate_active(): bool {
+        if (class_exists('Loco_Locale') || defined('LOCO_LANG_DIR')) {
+            return true;
+        }
+        if (defined('WP_CONTENT_DIR')) {
+            $loco_dir = rtrim((string) WP_CONTENT_DIR, '/\\') . '/languages/loco';
+            if (!@is_link($loco_dir) && @is_dir($loco_dir)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static function handle_translations(WP_REST_Request $request): WP_REST_Response {
@@ -120,6 +136,39 @@ final class Azom_Ops_Bridge_Translations {
                     'locale' => $loc,
                     'active' => $default !== '' && $loc === $default,
                 ];
+            }
+            return $out;
+        }
+        if ($provider === 'loco_translate') {
+            $default = (string) get_locale();
+            $found = [$default => true];
+            $dirs = [];
+            if (defined('LOCO_LANG_DIR') && is_string(LOCO_LANG_DIR) && is_dir((string) LOCO_LANG_DIR)) {
+                $dirs[] = rtrim((string) LOCO_LANG_DIR, '/\\');
+            }
+            if (defined('WP_CONTENT_DIR')) {
+                $dirs[] = rtrim((string) WP_CONTENT_DIR, '/\\') . '/languages/loco';
+            }
+            foreach (array_unique($dirs) as $base) {
+                if (!@is_dir($base) || @is_link($base)) {
+                    continue;
+                }
+                foreach (['plugins', 'themes', ''] as $sub) {
+                    $scan = $sub === '' ? $base : ($base . '/' . $sub);
+                    if (!@is_dir($scan)) {
+                        continue;
+                    }
+                    foreach ((glob($scan . '/*.{mo,po}', GLOB_BRACE) ?: []) as $f) {
+                        $bn = basename((string) $f);
+                        if (preg_match('/([a-z]{2,3}_[A-Z]{2})\.(?:mo|po)$/', $bn, $m)) {
+                            $found[(string) $m[1]] = true;
+                        }
+                    }
+                }
+            }
+            $out = [];
+            foreach (array_keys($found) as $loc) {
+                $out[] = ['code' => $loc, 'name' => $loc, 'locale' => $loc, 'active' => $loc === $default];
             }
             return $out;
         }

@@ -30,7 +30,7 @@ VALID_BATCH_SCOPES: frozenset[str] = frozenset({"all", "media_alt", "seo_meta"})
 VALID_FIX_TYPES: frozenset[str] = frozenset(
     {"seo_meta", "media_alt", "product_seo", "page_seo", "schema_jsonld"}
 )
-VALID_META_TARGET_TYPES: frozenset[str] = frozenset({"product", "page", "post", "media"})
+VALID_META_TARGET_TYPES: frozenset[str] = frozenset({"product", "page", "post", "media", "term"})
 VALID_TARGET_TYPES: frozenset[str] = VALID_META_TARGET_TYPES | frozenset({"category", "site"})
 VALID_MARKETS: frozenset[str] = frozenset({"no", "se", "dk"})
 

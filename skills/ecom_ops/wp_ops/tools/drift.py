@@ -327,7 +327,7 @@ def handle_backup_status(tools: Any, ctx: ToolContext, _arguments: dict[str, Any
     capability_group="drift_analysis",
 )
 def handle_security_findings(
-    _tools: Any,
+    tools: Any,
     ctx: ToolContext,
     _arguments: dict[str, Any],
     *,
@@ -343,6 +343,59 @@ def handle_security_findings(
         for row in (site_result.data or {}).get("checks", [])
         if isinstance(row, dict) and row.get("check") == "checksum"
     ]
+    svc = getattr(tools, "service", None)
+    bridge_fn = getattr(svc, "bridge_security_audit", None)
+    should_query_bridge = False
+    if callable(bridge_fn):
+        from ecom_ops.integrations.wp.bridge_client import is_mock_mode
+        from ecom_ops.runtime_env import env_flag
+
+        should_query_bridge = (
+            not is_mock_mode()
+            or getattr(svc, "bridge_factory", None) is not None
+            or (env_flag("AZOM_WP_BRIDGE_ENABLED") and not env_flag("AZOM_WP_DEPLOY_KILL"))
+            or capability == "available"
+        )
+    if should_query_bridge and callable(bridge_fn):
+        try:
+            bres = bridge_fn(site_id, include_checksums=False, actor=ctx.actor)
+        except Exception:
+            bres = None
+        if getattr(bres, "ok", False) and isinstance(getattr(bres, "data", None), dict):
+            sec = dict((bres.data or {}).get("security_audit") or (bres.data or {}) or {})
+            consts = dict(sec.get("constants") or {})
+            admin_auth = dict(sec.get("admin_and_auth") or {})
+            exposed = [
+                str(p.get("target") or "")
+                for p in (sec.get("public_probes") or [])
+                if isinstance(p, dict) and p.get("publicly_readable")
+            ]
+            findings: list[dict[str, Any]] = []
+            if consts.get("wp_debug_display"):
+                findings.append({"code": "WP_DEBUG_DISPLAY_ON", "severity": "high", "detail": "WP_DEBUG_DISPLAY är aktiverad."})
+            if exposed:
+                findings.append({"code": "PUBLIC_FILE_EXPOSURE", "severity": "critical", "detail": f"Exponerade mål: {', '.join(exposed[:5])}"})
+            if not consts.get("disallow_file_edit", True):
+                findings.append({"code": "DISALLOW_FILE_EDIT_OFF", "severity": "low", "detail": "Filredigering i WP-admin är inte avstängd."})
+            if consts.get("rest_user_enumeration_exposed"):
+                findings.append({"code": "REST_USER_ENUM_EXPOSED", "severity": "medium", "detail": "REST /wp/v2/users kan listas publikt."})
+            return ToolOutput(
+                {
+                    "ok": True,
+                    "status": "attention" if findings else "ok",
+                    "site_id": site_id,
+                    "coverage": "wp_bridge",
+                    "scanner_capability": capability if capability in {"available", "unavailable", "unknown"} else "unknown",
+                    "checksum_state": result_token(checks[-1].get("result")) if checks else "unknown",
+                    "constants": consts,
+                    "admin_and_auth": admin_auth,
+                    "public_probes": list(sec.get("public_probes") or []),
+                    "findings": findings,
+                    "message": f"Säkerhetsgranskning hämtad via Azom Ops Bridge ({len(findings)} fynd).",
+                    "live_calls": bool((bres.data or {}).get("live_calls")),
+                },
+                site_id=site_id,
+            )
     return ToolOutput(
         {
             "ok": True,

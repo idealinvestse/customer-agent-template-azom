@@ -28,11 +28,15 @@ final class Azom_Ops_Bridge_Snapshots {
     private const MAX_FILE_BYTES = 65536;
     private const MAX_APPLY_FILES = 50;
     private const MAX_APPLY_TOTAL_BYTES = 1048576;
-    private const MAX_SNAPSHOT_READ_BYTES = 358400;
+    private const MAX_SNAPSHOT_READ_BYTES = 1048576;
     private const MAX_STORED_SNAPSHOTS = 50;
     private const MAX_SNAPSHOT_TOTAL_BYTES = 52428800;
     private const MAX_THEME_JSON_BYTES = 131072;
     private const APPLY_LOCK_TRANSIENT = 'azom_ops_apply_lock';
+    private const APPLY_LOCK_OPTION = 'azom_ops_apply_lock_atomic';
+    private const APPLY_LOCK_TTL_SECONDS = 120;
+    /** @var resource|null */
+    private static $apply_lock_fp = null;
 
     private static function error_response(
         string $error_code,
@@ -97,25 +101,92 @@ final class Azom_Ops_Bridge_Snapshots {
         @chmod($index, 0600);
     }
 
-    public static function snapshot_dir(): string {
+    public static function vault_root_dir(): string {
+        if (defined('AZOM_OPS_VAULT_DIR') && is_string(AZOM_OPS_VAULT_DIR) && trim((string) AZOM_OPS_VAULT_DIR) !== '') {
+            $custom = rtrim(trim((string) AZOM_OPS_VAULT_DIR), '/\\');
+            $parent_custom = dirname($custom);
+            if ($custom !== '' && !@is_link($custom) && (is_dir($custom) || (is_dir($parent_custom) && @is_writable($parent_custom)))) {
+                $ok = is_dir($custom) || (function_exists('wp_mkdir_p') ? wp_mkdir_p($custom) : @mkdir($custom, 0700, true));
+                if ($ok && !@is_link($custom) && @is_writable($custom)) {
+                    self::harden_vault_dir($custom);
+                    return $custom;
+                }
+            }
+        }
+
+        // Prefer storing snapshots/backups one directory ABOVE ABSPATH (outside webroot)
+        // when open_basedir and filesystem permissions allow it (prevents Nginx static reads).
+        $abspath = defined('ABSPATH') ? rtrim(str_replace('\\', '/', (string) ABSPATH), '/') : '';
+        if ($abspath !== '' && dirname($abspath) !== '' && dirname($abspath) !== $abspath) {
+            $above_dir = dirname($abspath) . '/azom-ops-vault';
+            $above_parent = dirname($above_dir);
+            $can_above = !@is_link($above_parent) && !@is_link($above_dir) && (
+                (@is_dir($above_dir) && @is_writable($above_dir))
+                || (@is_dir($above_parent) && @is_writable($above_parent))
+            );
+            if ($can_above) {
+                $ok = @is_dir($above_dir) || (function_exists('wp_mkdir_p') ? @wp_mkdir_p($above_dir) : @mkdir($above_dir, 0700, true));
+                if ($ok && !@is_link($above_dir) && @is_writable($above_dir)) {
+                    self::harden_vault_dir($above_dir);
+                    return $above_dir;
+                }
+            }
+        }
+
         $content_dir = defined('WP_CONTENT_DIR') ? rtrim((string) WP_CONTENT_DIR, '/\\') : '';
         if ($content_dir !== '' && !is_link($content_dir) && is_dir($content_dir)) {
             $vault_root = $content_dir . '/azom-ops-vault';
-            $primary = $vault_root . '/snapshots';
-            $can_try_primary = !is_link($vault_root) && !is_link($primary) && (
-                (is_dir($primary) && is_writable($primary))
-                || (is_dir($vault_root) && is_writable($vault_root))
+            $can_try_primary = !is_link($vault_root) && (
+                (is_dir($vault_root) && is_writable($vault_root))
                 || is_writable($content_dir)
             );
             if ($can_try_primary) {
                 $vault_ok = is_dir($vault_root) || (function_exists('wp_mkdir_p') ? wp_mkdir_p($vault_root) : @mkdir($vault_root, 0700, true));
-                if ($vault_ok && !is_link($vault_root)) {
+                if ($vault_ok && !is_link($vault_root) && is_writable($vault_root)) {
                     self::harden_vault_dir($vault_root);
-                    $snap_ok = is_dir($primary) || (function_exists('wp_mkdir_p') ? wp_mkdir_p($primary) : @mkdir($primary, 0700, true));
-                    if ($snap_ok && !is_link($primary) && is_writable($primary)) {
-                        self::harden_vault_dir($primary);
-                        return $primary;
-                    }
+                    return $vault_root;
+                }
+            }
+        }
+
+        return '';
+    }
+
+    public static function is_vault_outside_webroot(): bool {
+        $dir = self::snapshot_dir();
+        if ($dir === '') {
+            return false;
+        }
+        $abspath = defined('ABSPATH') ? rtrim(str_replace('\\', '/', (string) ABSPATH), '/') : '';
+        $content_dir = defined('WP_CONTENT_DIR') ? rtrim(str_replace('\\', '/', (string) WP_CONTENT_DIR), '/') : '';
+        $real_dir = realpath($dir);
+        $norm_dir = rtrim(str_replace('\\', '/', $real_dir !== false ? $real_dir : $dir), '/');
+        if ($abspath !== '') {
+            $real_abs = realpath($abspath);
+            $norm_abs = rtrim(str_replace('\\', '/', $real_abs !== false ? $real_abs : $abspath), '/');
+            if ($norm_abs !== '' && ($norm_dir === $norm_abs || strpos($norm_dir . '/', $norm_abs . '/') === 0)) {
+                return false;
+            }
+        }
+        if ($content_dir !== '') {
+            $real_cnt = realpath($content_dir);
+            $norm_cnt = rtrim(str_replace('\\', '/', $real_cnt !== false ? $real_cnt : $content_dir), '/');
+            if ($norm_cnt !== '' && ($norm_dir === $norm_cnt || strpos($norm_dir . '/', $norm_cnt . '/') === 0)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public static function snapshot_dir(): string {
+        $vault_root = self::vault_root_dir();
+        if ($vault_root !== '' && !is_link($vault_root)) {
+            $primary = $vault_root . '/snapshots';
+            if (!is_link($primary)) {
+                $snap_ok = is_dir($primary) || (function_exists('wp_mkdir_p') ? wp_mkdir_p($primary) : @mkdir($primary, 0700, true));
+                if ($snap_ok && !is_link($primary) && is_writable($primary)) {
+                    self::harden_vault_dir($primary);
+                    return $primary;
                 }
             }
         }
@@ -473,11 +544,8 @@ final class Azom_Ops_Bridge_Snapshots {
             ], 200);
         }
 
-        if (function_exists('get_transient') && get_transient(self::APPLY_LOCK_TRANSIENT) !== false) {
+        if (!self::acquire_apply_lock($change_id)) {
             return self::error_response('apply_lock_busy', 'Another apply operation is currently in progress.', 409, true);
-        }
-        if (function_exists('set_transient')) {
-            set_transient(self::APPLY_LOCK_TRANSIENT, $change_id, 60);
         }
 
         try {
@@ -578,9 +646,65 @@ final class Azom_Ops_Bridge_Snapshots {
             }
             return new WP_REST_Response($resp, 200);
         } finally {
-            if (function_exists('delete_transient')) {
-                delete_transient(self::APPLY_LOCK_TRANSIENT);
+            self::release_apply_lock();
+        }
+    }
+
+    private static function acquire_apply_lock(string $change_id): bool {
+        if (function_exists('get_transient') && get_transient(self::APPLY_LOCK_TRANSIENT) !== false) {
+            return false;
+        }
+        $now = time();
+        $vault_root = self::vault_root_dir();
+        if ($vault_root !== '' && is_dir($vault_root) && is_writable($vault_root)) {
+            $lock_path = $vault_root . '/.apply.lock';
+            $fp = @fopen($lock_path, 'c+');
+            if ($fp !== false) {
+                if (@flock($fp, LOCK_EX | LOCK_NB)) {
+                    @ftruncate($fp, 0);
+                    @fwrite($fp, json_encode(['change_id' => $change_id, 'ts' => $now]) ?: $change_id);
+                    @fflush($fp);
+                    self::$apply_lock_fp = $fp;
+                    if (function_exists('set_transient')) {
+                        set_transient(self::APPLY_LOCK_TRANSIENT, $change_id, self::APPLY_LOCK_TTL_SECONDS);
+                    }
+                    return true;
+                }
+                @fclose($fp);
+                return false;
             }
+        }
+        // Fallback atomic option lock when vault lockfile is unavailable.
+        if (function_exists('get_option') && function_exists('add_option')) {
+            $existing = get_option(self::APPLY_LOCK_OPTION, null);
+            if (is_array($existing) && isset($existing['ts']) && ((int) $existing['ts'] + self::APPLY_LOCK_TTL_SECONDS) < $now) {
+                delete_option(self::APPLY_LOCK_OPTION);
+            }
+            if (!add_option(self::APPLY_LOCK_OPTION, ['change_id' => $change_id, 'ts' => $now], '', false)) {
+                return false;
+            }
+        }
+        if (function_exists('set_transient')) {
+            set_transient(self::APPLY_LOCK_TRANSIENT, $change_id, self::APPLY_LOCK_TTL_SECONDS);
+        }
+        return true;
+    }
+
+    private static function release_apply_lock(): void {
+        if (is_resource(self::$apply_lock_fp)) {
+            @flock(self::$apply_lock_fp, LOCK_UN);
+            @fclose(self::$apply_lock_fp);
+            self::$apply_lock_fp = null;
+        }
+        $vault_root = self::vault_root_dir();
+        if ($vault_root !== '' && is_file($vault_root . '/.apply.lock')) {
+            @unlink($vault_root . '/.apply.lock');
+        }
+        if (function_exists('delete_option')) {
+            delete_option(self::APPLY_LOCK_OPTION);
+        }
+        if (function_exists('delete_transient')) {
+            delete_transient(self::APPLY_LOCK_TRANSIENT);
         }
     }
 

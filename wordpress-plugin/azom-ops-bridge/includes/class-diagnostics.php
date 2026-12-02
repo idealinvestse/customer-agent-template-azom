@@ -50,12 +50,22 @@ final class Azom_Ops_Bridge_Diagnostics {
         ];
         $ssl_and_currency['ok'] = $ssl_and_currency['home_is_https'] && $ssl_and_currency['currency_configured'];
 
+        $stack_mailer = [
+            'wp_mail_smtp_active' => defined('WPMS_PLUGIN_VER') || class_exists('WPMailSMTP\\Core'),
+            'mailer'              => '',
+        ];
+        $wpms_raw = get_option('wp_mail_smtp', []);
+        if (is_array($wpms_raw) && isset($wpms_raw['mail']['mailer']) && is_string($wpms_raw['mail']['mailer'])) {
+            $stack_mailer['mailer'] = sanitize_key($wpms_raw['mail']['mailer']);
+        }
+
         return new WP_REST_Response([
             'ok'                 => true,
             'woocommerce_active' => $woo_active,
             'fatal_error_log'    => $fatal_log,
             'essential_pages'    => $essential_pages,
             'ssl_and_currency'   => $ssl_and_currency,
+            'mail_transport'     => $stack_mailer,
         ], 200);
     }
 
@@ -320,22 +330,28 @@ final class Azom_Ops_Bridge_Diagnostics {
             }
         }
 
+        $specific_countries = get_option('woocommerce_specific_allowed_countries', []);
+        if (!is_array($specific_countries)) {
+            $specific_countries = [];
+        }
         $settings_summary = [
-            'wc_version'              => defined('WC_VERSION') ? (string) WC_VERSION : '',
-            'currency'                => (string) get_option('woocommerce_currency', ''),
-            'currency_pos'            => (string) get_option('woocommerce_currency_pos', ''),
-            'price_num_decimals'      => (int) get_option('woocommerce_price_num_decimals', 2),
-            'default_country'         => (string) get_option('woocommerce_default_country', ''),
-            'calc_taxes'              => get_option('woocommerce_calc_taxes', 'no') === 'yes',
-            'prices_include_tax'      => get_option('woocommerce_prices_include_tax', 'no') === 'yes',
-            'tax_based_on'            => (string) get_option('woocommerce_tax_based_on', ''),
-            'enable_guest_checkout'   => get_option('woocommerce_enable_guest_checkout', 'no') === 'yes',
-            'manage_stock'            => get_option('woocommerce_manage_stock', 'no') === 'yes',
-            'notify_low_stock_amount' => (int) get_option('woocommerce_notify_low_stock_amount', 2),
-            'force_ssl_checkout'      => get_option('woocommerce_force_ssl_checkout', 'no') === 'yes',
-            'weight_unit'             => (string) get_option('woocommerce_weight_unit', ''),
-            'dimension_unit'          => (string) get_option('woocommerce_dimension_unit', ''),
-            'permalinks'              => $permalinks,
+            'wc_version'                 => defined('WC_VERSION') ? (string) WC_VERSION : '',
+            'currency'                   => (string) get_option('woocommerce_currency', ''),
+            'currency_pos'               => (string) get_option('woocommerce_currency_pos', ''),
+            'price_num_decimals'         => (int) get_option('woocommerce_price_num_decimals', 2),
+            'default_country'            => (string) get_option('woocommerce_default_country', ''),
+            'allowed_countries'          => (string) get_option('woocommerce_allowed_countries', 'all'),
+            'specific_allowed_countries' => array_values(array_map('strval', $specific_countries)),
+            'calc_taxes'                 => get_option('woocommerce_calc_taxes', 'no') === 'yes',
+            'prices_include_tax'         => get_option('woocommerce_prices_include_tax', 'no') === 'yes',
+            'tax_based_on'               => (string) get_option('woocommerce_tax_based_on', ''),
+            'enable_guest_checkout'      => get_option('woocommerce_enable_guest_checkout', 'no') === 'yes',
+            'manage_stock'               => get_option('woocommerce_manage_stock', 'no') === 'yes',
+            'notify_low_stock_amount'    => (int) get_option('woocommerce_notify_low_stock_amount', 2),
+            'force_ssl_checkout'         => get_option('woocommerce_force_ssl_checkout', 'no') === 'yes',
+            'weight_unit'                => (string) get_option('woocommerce_weight_unit', ''),
+            'dimension_unit'             => (string) get_option('woocommerce_dimension_unit', ''),
+            'permalinks'                 => $permalinks,
         ];
 
         // Shipping zones + methods (no sensitive method settings)
@@ -383,30 +399,39 @@ final class Azom_Ops_Bridge_Diagnostics {
             }
         }
 
-        // Tax classes + aggregate rate counts
+        // Tax classes + aggregate rate counts & rates
         $tax_classes = [];
         $rate_counts = [];
+        $rate_percents = [];
         $prefix = isset($wpdb->prefix) ? (string) $wpdb->prefix : 'wp_';
         $tax_table = $prefix . 'woocommerce_tax_rates';
         if (isset($wpdb) && method_exists($wpdb, 'get_var') && (string) $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $tax_table)) === $tax_table) {
-            $rows = (array) $wpdb->get_results("SELECT tax_rate_class, COUNT(*) AS cnt FROM `{$tax_table}` GROUP BY tax_rate_class", ARRAY_A);
+            $rows = (array) $wpdb->get_results(
+                "SELECT tax_rate_class, COUNT(*) AS cnt, MAX(CAST(tax_rate AS DECIMAL(10,4))) AS max_rate FROM `{$tax_table}` GROUP BY tax_rate_class",
+                ARRAY_A
+            );
             foreach ($rows as $row) {
                 $cls_slug = (string) ($row['tax_rate_class'] ?? '');
                 $rate_counts[$cls_slug] = (int) ($row['cnt'] ?? 0);
+                if (isset($row['max_rate']) && is_numeric($row['max_rate'])) {
+                    $rate_percents[$cls_slug] = round((float) $row['max_rate'], 4);
+                }
             }
         }
         $tax_classes[] = [
-            'name'       => 'Standard',
-            'slug'       => '',
-            'rate_count' => $rate_counts[''] ?? 0,
+            'name'         => 'Standard',
+            'slug'         => '',
+            'rate_count'   => $rate_counts[''] ?? 0,
+            'rate_percent' => $rate_percents[''] ?? null,
         ];
         if (class_exists('WC_Tax') && method_exists('WC_Tax', 'get_tax_classes')) {
             foreach ((array) \WC_Tax::get_tax_classes() as $tc_name) {
                 $slug = sanitize_title((string) $tc_name);
                 $tax_classes[] = [
-                    'name'       => (string) $tc_name,
-                    'slug'       => $slug,
-                    'rate_count' => $rate_counts[$slug] ?? 0,
+                    'name'         => (string) $tc_name,
+                    'slug'         => $slug,
+                    'rate_count'   => $rate_counts[$slug] ?? 0,
+                    'rate_percent' => $rate_percents[$slug] ?? null,
                 ];
             }
         }
@@ -536,12 +561,30 @@ final class Azom_Ops_Bridge_Diagnostics {
             if (!is_object($m)) {
                 continue;
             }
+            $raw_settings = [];
+            if (isset($m->instance_settings) && is_array($m->instance_settings)) {
+                $raw_settings = $m->instance_settings;
+            } elseif (isset($m->settings) && is_array($m->settings)) {
+                $raw_settings = $m->settings;
+            }
+            $safe_settings = [];
+            foreach (['min_amount', 'requires', 'cost', 'tax_status'] as $sk) {
+                if (array_key_exists($sk, $raw_settings) && is_scalar($raw_settings[$sk]) && (string) $raw_settings[$sk] !== '') {
+                    $safe_settings[$sk] = (string) $raw_settings[$sk];
+                } elseif (method_exists($m, 'get_option')) {
+                    $val = $m->get_option($sk, '');
+                    if (is_scalar($val) && (string) $val !== '') {
+                        $safe_settings[$sk] = (string) $val;
+                    }
+                }
+            }
             $methods[] = [
                 'instance_id'  => (int) ($m->instance_id ?? 0),
                 'id'           => (string) ($m->id ?? ''),
                 'method_title' => (string) ($m->method_title ?? ''),
                 'title'        => (string) ($m->title ?? ''),
                 'enabled'      => ((string) ($m->enabled ?? 'no')) === 'yes',
+                'settings'     => $safe_settings,
             ];
         }
         return [
@@ -766,18 +809,36 @@ final class Azom_Ops_Bridge_Diagnostics {
             $checksums = self::verify_wp_core_checksums();
         }
 
+        // Non-secret security/backup/mailer stack telemetry (no API keys, passwords, or PII).
+        $wordfence_active = defined('WORDFENCE_VERSION') || class_exists('wfConfig');
+        $updraft_last = get_option('updraft_last_backup', []);
+        $updraft_last_ts = (is_array($updraft_last) && isset($updraft_last['backup_time']) && is_numeric($updraft_last['backup_time']))
+            ? gmdate('Y-m-d\TH:i:s\Z', (int) $updraft_last['backup_time'])
+            : '';
+        $wpms_opt = get_option('wp_mail_smtp', []);
+        $wpms_mailer = (is_array($wpms_opt) && isset($wpms_opt['mail']['mailer']) && is_string($wpms_opt['mail']['mailer']))
+            ? sanitize_key($wpms_opt['mail']['mailer'])
+            : '';
+
         return [
-            'ok'                    => true,
-            'constants'             => $constants,
-            'public_probes'         => $public_probes,
-            'admin_and_auth'        => [
-                'admin_role_count'          => $admin_count,
-                'mfa_plugins_detected'      => $mfa_plugins,
-                'mfa_plugin_active'         => !empty($mfa_plugins),
-                'users_with_app_passwords'  => $users_with_app_pw,
+            'ok'             => true,
+            'constants'      => $constants,
+            'public_probes'  => $public_probes,
+            'admin_and_auth' => [
+                'admin_role_count'            => $admin_count,
+                'mfa_plugins_detected'        => $mfa_plugins,
+                'mfa_plugin_active'           => !empty($mfa_plugins),
+                'users_with_app_passwords'    => $users_with_app_pw,
                 'application_passwords_total' => $total_app_pw,
             ],
-            'core_checksums'        => $checksums,
+            'stack_telemetry' => [
+                'wordfence_active'        => $wordfence_active,
+                'updraftplus_active'      => defined('UPDRAFTPLUS_VERSION') || class_exists('UpdraftPlus'),
+                'updraft_last_backup_gmt' => $updraft_last_ts,
+                'wp_mail_smtp_active'     => defined('WPMS_PLUGIN_VER') || class_exists('WPMailSMTP\\Core'),
+                'wp_mail_smtp_mailer'     => $wpms_mailer,
+            ],
+            'core_checksums' => $checksums,
         ];
     }
 
@@ -811,11 +872,47 @@ final class Azom_Ops_Bridge_Diagnostics {
                 'kind'   => 'dir',
             ],
             [
+                'target' => 'wp-content/azom-ops-vault/.htaccess',
+                'url'    => function_exists('content_url') ? content_url('azom-ops-vault/.htaccess') : home_url('/wp-content/azom-ops-vault/.htaccess'),
+                'kind'   => 'file',
+            ],
+            [
+                'target' => 'wp-content/azom-ops-vault/web.config',
+                'url'    => function_exists('content_url') ? content_url('azom-ops-vault/web.config') : home_url('/wp-content/azom-ops-vault/web.config'),
+                'kind'   => 'file',
+            ],
+            [
                 'target' => 'uploads/azom-ops-snapshots/',
                 'url'    => self::uploads_url('azom-ops-snapshots/'),
                 'kind'   => 'dir',
             ],
         ];
+
+        $content_dir = defined('WP_CONTENT_DIR') ? rtrim((string) WP_CONTENT_DIR, '/\\') : '';
+        if ($content_dir !== '' && is_dir($content_dir . '/azom-ops-vault')) {
+            $snap_files = glob($content_dir . '/azom-ops-vault/snapshots/snap-*.json') ?: [];
+            if (!empty($snap_files)) {
+                $base = basename((string) end($snap_files));
+                $targets[] = [
+                    'target' => 'wp-content/azom-ops-vault/snapshots/' . $base,
+                    'url'    => function_exists('content_url')
+                        ? content_url('azom-ops-vault/snapshots/' . $base)
+                        : home_url('/wp-content/azom-ops-vault/snapshots/' . $base),
+                    'kind'   => 'file',
+                ];
+            }
+            $pb_files = glob($content_dir . '/azom-ops-vault/plugin-backups/pbackup-*.zip') ?: [];
+            if (!empty($pb_files)) {
+                $base = basename((string) end($pb_files));
+                $targets[] = [
+                    'target' => 'wp-content/azom-ops-vault/plugin-backups/' . $base,
+                    'url'    => function_exists('content_url')
+                        ? content_url('azom-ops-vault/plugin-backups/' . $base)
+                        : home_url('/wp-content/azom-ops-vault/plugin-backups/' . $base),
+                    'kind'   => 'file',
+                ];
+            }
+        }
 
         $results = [];
         foreach ($targets as $t) {
@@ -935,9 +1032,28 @@ final class Azom_Ops_Bridge_Diagnostics {
     private static function inspect_woo_essential_pages(): array {
         $specs = [
             'shop'      => [],
-            'cart'      => ['[woocommerce_cart]', 'wp:woocommerce/cart'],
-            'checkout'  => ['[woocommerce_checkout]', 'wp:woocommerce/checkout'],
-            'myaccount' => ['[woocommerce_my_account]', 'wp:woocommerce/my-account'],
+            'cart'      => [
+                '[woocommerce_cart]',
+                'wp:woocommerce/cart',
+                'woocommerce-cart',
+                '[fkcart',
+                'fkcart',
+                'funnel-builder',
+            ],
+            'checkout'  => [
+                '[woocommerce_checkout]',
+                'wp:woocommerce/checkout',
+                'woocommerce-checkout',
+                '[wfacp_forms',
+                'wfacp_forms',
+                'wfacp',
+                'klarna_checkout',
+            ],
+            'myaccount' => [
+                '[woocommerce_my_account]',
+                'wp:woocommerce/my-account',
+                'woocommerce-my-account',
+            ],
         ];
         $out = [];
         foreach ($specs as $slug => $markers) {
@@ -950,8 +1066,10 @@ final class Azom_Ops_Bridge_Diagnostics {
             if ($exists && !empty($markers)) {
                 $has_content = false;
                 $content = (string) $post->post_content;
+                $el_data = function_exists('get_post_meta') ? get_post_meta($page_id, '_elementor_data', true) : '';
+                $haystack = $content . "\n" . (is_string($el_data) ? $el_data : (is_scalar($el_data) ? (string) $el_data : ''));
                 foreach ($markers as $marker) {
-                    if (stripos($content, $marker) !== false) {
+                    if (stripos($haystack, $marker) !== false) {
                         $has_content = true;
                         break;
                     }

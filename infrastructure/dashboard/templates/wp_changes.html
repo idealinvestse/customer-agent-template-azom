@@ -67,8 +67,9 @@
           <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
           <button class="az-btn-primary az-btn-sm" type="submit" data-busy-label="Kontrollerar...">Kör Bridge-hälsokontroll</button>
         </form>
-        <form method="post" action="{{ url_for('wp_bridge_canary', site_id=site.id) }}">
+        <form method="post" action="{{ url_for('wp_bridge_canary', site_id=site.id) }}" class="flex flex-wrap items-center gap-1.5">
           <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
+          <input class="az-input py-1 px-2 text-xs w-44 font-mono" type="text" name="canary_paths" value="{{ default_canary_csv | default('/') }}" placeholder="/, /butikk/, /kasse/" aria-label="Canary paths" />
           <button class="az-btn-secondary az-btn-sm" type="submit" data-busy-label="Probar...">Kör Canary Smoke</button>
         </form>
         <a class="az-btn-secondary az-btn-sm" href="{{ url_for('wp_bridge_diagnostics', site_id=site.id) }}">Hämta Live-diagnostik</a>
@@ -90,7 +91,7 @@
       <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3 space-y-1">
         <div class="font-semibold uppercase tracking-wider text-mist-400">Azom Ops Bridge (Plugin)</div>
         <div>{{ ui.status_badge('ok' if (posture.bridge_enabled and posture.bridge_secret_present) or posture.mock_mode else 'neutral', 'Mock / Redo' if posture.mock_mode else ('Aktiv' if posture.bridge_enabled and posture.bridge_secret_present else 'Avstängd')) }}</div>
-        <div class="text-mist-400">Paket: v{{ expected_bridge_version | default('2.0.0') }} · HMAC: {{ 'konfigurerad' if posture.bridge_secret_present else 'saknas i env' }}</div>
+        <div class="text-mist-400">Paket: v{{ expected_bridge_version | default('2.1.0') }} · HMAC: {{ 'konfigurerad' if posture.bridge_secret_present else 'saknas i env' }}</div>
       </div>
       <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3 space-y-1">
         <div class="font-semibold uppercase tracking-wider text-mist-400">Live Deploy &amp; Rollback</div>
@@ -113,7 +114,9 @@
         <span>HPOS: <code class="az-code font-mono">{{ 'Ja' if bridge_health.get('hpos_enabled') else 'Nej' }}</code></span>
         <span>Språk: <code class="az-code font-mono">{{ bridge_health.get('multilingual') or 'none' }}</code></span>
         <span>Cache: <code class="az-code font-mono">{{ (bridge_health.get('cache_plugins') or []) | join(', ') or 'ingen' }}</code></span>
-        {% if bridge_health.get('vault_in_uploads') is not none %}
+        {% if bridge_health.get('vault_outside_webroot') %}
+        <span>Valv: {{ ui.status_badge('ok', 'utanför webroot') }}</span>
+        {% elif bridge_health.get('vault_in_uploads') is not none %}
         <span>Valv: {{ ui.status_badge('warn' if bridge_health.get('vault_in_uploads') else 'ok', 'uploads (varning)' if bridge_health.get('vault_in_uploads') else 'azom-ops-vault') }}</span>
         {% endif %}
         {% if bridge_health.get('zip_archive_available') is sameas false %}
@@ -207,6 +210,29 @@
       </div>
       {% endfor %}
     </div>
+    {% if bridge_capabilities or bridge_jobs %}
+    <div class="grid gap-3 md:grid-cols-2 text-xs pt-2">
+      {% if bridge_capabilities %}
+      <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3 space-y-1.5" data-bridge-capabilities="true">
+        <div class="font-semibold text-mist-100">Bridge-kapaciteter &amp; gränser</div>
+        <pre class="overflow-x-auto rounded-lg border border-ink-700/70 bg-ink-950 p-2 font-mono text-xs text-mist-200 whitespace-pre-wrap break-words">{{ bridge_capabilities | fmt_json }}</pre>
+      </div>
+      {% endif %}
+      {% if bridge_jobs %}
+      <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3 space-y-1.5" data-bridge-jobs="true">
+        <div class="font-semibold text-mist-100">Senaste Bridge-jobb ({{ bridge_jobs | length }})</div>
+        <ul class="space-y-1 font-mono text-mist-300">
+          {% for job in bridge_jobs %}
+          <li class="flex items-center justify-between gap-2">
+            <span>{{ job.get('job_id') }} ({{ job.get('kind') }})</span>
+            <a class="underline text-steel-300" href="{{ url_for('wp_bridge_job_status', site_id=site.id, job_id=job.get('job_id')) }}">{{ job.get('status') }}</a>
+          </li>
+          {% endfor %}
+        </ul>
+      </div>
+      {% endif %}
+    </div>
+    {% endif %}
   </section>
   {% endif %}
 
@@ -215,12 +241,18 @@
   <section class="az-card-oscar space-y-4">
     <h2 class="font-display text-base font-semibold text-oscar-300">Snabbåtgärder (Oscar)</h2>
     <div class="flex flex-wrap items-center gap-3">
-      <form method="post" action="{{ url_for('wp_bridge_cache_flush', site_id=site.id) }}">
+      <form method="post" action="{{ url_for('wp_bridge_cache_flush', site_id=site.id) }}" class="flex flex-wrap items-center gap-2">
         <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
+        <select class="az-input py-1 px-2 text-xs w-40" name="scope" aria-label="Cache flush scope">
+          <option value="all" selected>all</option>
+          <option value="urls">urls</option>
+          <option value="post_ids">post_ids</option>
+        </select>
+        <input class="az-input py-1 px-2 text-xs w-40 font-mono" type="text" name="targets" value="" placeholder="/butikk/ eller 12,34" aria-label="Cache flush targets" />
         <button
           class="az-btn-oscar az-btn-sm"
           type="submit"
-          data-confirm="Rensa alla WordPress-, WooCommerce- och sidcacher via Azom Ops Bridge?"
+          data-confirm="Rensa valda WordPress-, WooCommerce- och sidcacher via Azom Ops Bridge?"
           data-confirm-title="Rensa cache"
           data-confirm-ok="Rensa cache"
           data-busy-label="Rensar..."

@@ -109,12 +109,27 @@ _FUNNEL_PLUGIN_KEYWORDS: tuple[str, ...] = (
 )
 
 
-def canary_paths_for_plugin(item: dict[str, Any], *, is_woocommerce_site: bool = True) -> list[str]:
+def canary_paths_for_plugin(
+    item: dict[str, Any],
+    *,
+    is_woocommerce_site: bool = True,
+    site: Site | None = None,
+    woo_essential_pages: dict[str, Any] | None = None,
+) -> list[str]:
     """Select default funnel canary paths for a plugin update item."""
     slug = normalize_plugin_slug(str(item.get("slug") or item.get("plugin_file") or ""))
     critical = bool(item.get("is_critical")) or is_critical_plugin(slug)
     touches_funnel = critical or any(kw in slug for kw in _FUNNEL_PLUGIN_KEYWORDS)
     if touches_funnel and (is_woocommerce_site or critical or "woo" in slug):
+        if site is not None or woo_essential_pages is not None:
+            from ecom_ops.wp_ops.models import resolve_site_canary_paths
+
+            return resolve_site_canary_paths(
+                site,
+                woo_essential_pages=woo_essential_pages,
+                is_woocommerce=True,
+                fallback_woo=WOO_FUNNEL_CANARY_PATHS,
+            )
         return list(WOO_FUNNEL_CANARY_PATHS)
     return list(DEFAULT_CANARY_PATHS)
 
