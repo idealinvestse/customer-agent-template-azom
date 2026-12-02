@@ -1669,5 +1669,127 @@ def test_image_path_jailing_unexpected_error_guard_and_job_store_hygiene(
     _ = _os
 
 
+def test_clarify_pick_wp_sandbox_nudges_prose_promise_and_runs_tool(env_setup, monkeypatch):
+    cstore = ConversationStore(env_setup / "state.json")
+    jstore = TelegramJobStore(env_setup / "jobs.sqlite3")
+    bot = BotHandler(store=cstore, proposal_store=jstore)
+    monkeypatch.setattr(chat_agent, "_use_read_tool_loop", lambda *a, **k: False)
+
+    calls: list[list[dict[str, Any]]] = []
+
+    def fake_completion(messages, **kwargs):
+        del kwargs
+        calls.append(list(messages))
+        idx = len(calls)
+        if idx == 1:
+            return _sample_clarify_json(mode="options"), 0.0
+        if idx == 2:
+            # Exact prod failure pattern: opens with "kan inte" caveat then promises future work without <tool_call>
+            return (
+                "Jag kan inte verifiera en verklig orderbaserad tacksida utan att använda orderuppgifter. "
+                "Jag granskar i stället sajtens publika stil och WooCommerce-mallupplägg, "
+                "gör research och bygger ett sandboxförslag med syntetiska testdata.",
+                0.0,
+            )
+        if idx == 3:
+            return (
+                '<tool_call>{"name": "wp_theme_overview", "arguments": {"site_id": "mock-shop"}}</tool_call>',
+                0.0,
+            )
+        return "Temat på mock-shop är granskat och klart för nästa steg.", 0.0
+
+    monkeypatch.setattr(chat_agent, "chat_completion", fake_completion)
+
+    r1 = bot.handle(
+        100,
+        "Kan du kontrollera aktuell thankyou sida på mock-shop och sen i sandbox börja bygga en ny bättre",
+    )
+    assert r1.actions is not None
+    assert "⏸️ Jag väntar på ditt svar" in r1.text
+    pick_cb = r1.actions.rows[0][0].payload
+    assert pick_cb is not None
+
+    r2 = bot.handle_callback(100, pick_cb)
+    assert len(calls) >= 4
+    assert any("wp_theme_overview" in str(m.get("content") or "") for m in calls[3])
+    assert "Jag granskar i stället" not in r2.text
+    assert "Arbetet pausades här" in r2.text
+    # Site context and pending_wp_task should persist so "Fortsätt tills du är klar" resumes in chat_wp_file.
+    saved = cstore.get(100) or {}
+    wp_ctx = (saved.get("session") or {}).get("wp_ops_context") or {}
+    assert wp_ctx.get("site_id") == "mock-shop"
+    assert isinstance(wp_ctx.get("pending_wp_task"), dict)
+
+
+def test_clarify_pick_round2_still_allows_structured_clarify_with_site_id(env_setup, monkeypatch):
+    cstore = ConversationStore(env_setup / "state.json")
+    jstore = TelegramJobStore(env_setup / "jobs.sqlite3")
+    wp_ctx = context_for_storage(
+        actor="oscar",
+        channel="telegram",
+        conversation_id="telegram:100",
+        site_id="mock-shop",
+        operation_ids=[],
+    )
+    cstore.set(100, {"flow": None, "step": None, "slots": {}, "messages": [], "session": {"wp_ops_context": wp_ctx}})
+    bot = BotHandler(store=cstore, proposal_store=jstore)
+    monkeypatch.setattr(chat_agent, "_use_read_tool_loop", lambda *a, **k: False)
+
+    calls: list[int] = []
+
+    def fake_completion(messages, **kwargs):
+        del messages, kwargs
+        calls.append(1)
+        if len(calls) == 1:
+            return _sample_clarify_json(mode="options"), 0.0
+        return _sample_clarify_json(mode="confirm", question="Bekräfta spår för tacksidan?"), 0.0
+
+    monkeypatch.setattr(chat_agent, "chat_completion", fake_completion)
+
+    r1 = bot.handle(100, "Gör en ny thankyou sida i sandbox")
+    pick_cb = r1.actions.rows[0][0].payload
+    r2 = bot.handle_callback(100, pick_cb)
+    assert r2.actions is not None
+    go_cb = r2.actions.rows[0][0].payload
+    assert go_cb and go_cb.startswith("clarify:go:cl-")
+    assert "⏸️ Jag väntar på din bekräftelse" in r2.text
+
+
+def test_clarify_waiting_copy_and_continuation_regexes():
+    from ecom_ops.bot.wp_intents import NEW_PAGE_CREATE_RE, WP_AFFIRMATIVE_CONTINUE_RE
+
+    prop_opt = ClarificationProposal(
+        understanding="Du vill uppdatera tacksidan.",
+        question="Vilket spår väljer du?",
+        options=(
+            ClarificationOption(id="a", label="Trygghet", summary="Fokus på leveransinfo"),
+            ClarificationOption(id="b", label="Merförsäljning", summary="Fokus på relaterade köp"),
+        ),
+        mode="options",
+    )
+    rendered_opt = render_clarification_message(prop_opt)
+    assert "⏸️ Jag väntar på ditt svar" in rendered_opt
+    assert "Ingen ändring utförs förrän vi är överens" in rendered_opt
+
+    prop_confirm = ClarificationProposal(
+        understanding="Valt spår: Trygghet.",
+        question="Ska jag köra igång?",
+        options=(),
+        mode="confirm",
+    )
+    rendered_confirm = render_clarification_message(prop_confirm)
+    assert "⏸️ Jag väntar på din bekräftelse" in rendered_confirm
+    assert "Ingen ändring utförs förrän vi är överens" in rendered_confirm
+
+    for phrase in ("Ok", "Okej", "Fortsätt tills du är klar", "Kör tills du är klar", "Gör klart"):
+        assert WP_AFFIRMATIVE_CONTINUE_RE.fullmatch(phrase), phrase
+    assert not WP_AFFIRMATIVE_CONTINUE_RE.fullmatch("Visa order 1001")
+
+    assert NEW_PAGE_CREATE_RE.search(
+        "Kan du kontrollera aktuell thankyou sida på azom.no och sen i sandbox börja bygga en ny bättre"
+    )
+
+
+
 
 

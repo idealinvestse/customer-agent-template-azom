@@ -128,14 +128,18 @@ _CATALOG_DOM_PROMOTE_TOOLS: frozenset[str] = frozenset(
     }
 )
 _CLARIFY_TAG_ANY_RE = re.compile(r"(?is)</?clarify\b")
-_PROMISE_NEXT_ACTION_RE = re.compile(
+PROMISE_NEXT_ACTION_RE = re.compile(
     r"(?i)\b(?:"
     r"jag\s+(?:kontrollerar|h[äa]mtar|kollar|letar|inspekterar|öppnar|skapar|f[öo]rbereder|"
-    r"unders[öo]ker|ska\s+(?:kontrollera|h[äa]mta|kolla|öppna|skapa|rendera))|"
+    r"unders[öo]ker|granskar|bygger|designar|renderar|tar\s+fram|g[öo]r\s+research|"
+    r"s[äa]tter\s+ig[åa]ng|b[öo]rjar|testar|"
+    r"ska\s+(?:kontrollera|h[äa]mta|kolla|öppna|skapa|rendera|granska|bygga|designa|"
+    r"g[öo]ra\s+research|ta\s+fram))|"
     r"innan\s+jag\s+(?:öppnar|skapar|patchar|ändrar|renderar)|"
     r"n[äa]sta\s+steg|forts[äa]tter\s+(?:med|nu)|jag\s+återkommer"
     r")\b"
 )
+_PROMISE_NEXT_ACTION_RE = PROMISE_NEXT_ACTION_RE
 _ACTIVE_SANDBOX_REQ_RE = re.compile(
     r"(?i)\b(?:sandbox|sandl[åa]d\w*|wr-[a-f0-9]{4,12}|f[öo]rhandsvis\w*|sk[äa]rmdump\w*|"
     r"screenshot\w*|rendera\w*|wp_preview_page|wp_open_review_workspace|wp_workspace_)\b"
@@ -1853,10 +1857,17 @@ def run_bounded_file_tool_loop(
                     if read_only_only
                     else "wp_get_product, wp_inspect_element, wp_open_review_workspace eller wp_preview_page"
                 )
-                nudge_prompt = (
-                    f"Fortsätt direkt med nästa konkreta <tool_call> (t.ex. {nudge_examples}) "
-                    "— eller ange exakt teknisk spärr om uppgiften inte kan utföras."
-                )
+                if allow_clarification and not loop_state.completed_tools:
+                    nudge_prompt = (
+                        f"Svara inte enbart med text eller löften. Skicka direkt nästa konkreta "
+                        f"<tool_call> (t.ex. {nudge_examples}) — eller, om användarval fortfarande krävs, "
+                        "ett giltigt <clarify>{...}</clarify>-block; annars ange exakt teknisk spärr."
+                    )
+                else:
+                    nudge_prompt = (
+                        f"Fortsätt direkt med nästa konkreta <tool_call> (t.ex. {nudge_examples}) "
+                        "— eller ange exakt teknisk spärr om uppgiften inte kan utföras."
+                    )
                 if last_strategy_hint:
                     nudge_prompt = f"{last_strategy_hint}\n{nudge_prompt}"
                 if require_page_preview:

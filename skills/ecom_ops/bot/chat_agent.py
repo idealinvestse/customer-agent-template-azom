@@ -170,6 +170,7 @@ from ecom_ops.security import validate_order_id
 from ecom_ops.shop_intel import SHOP_INTEL_INTENT_RE, build_tailored_context
 from ecom_ops.telemetry import Telemetry, default_telemetry
 from ecom_ops.wp_ops.agent_tools import (
+    context_for_storage,
     run_bounded_file_tool_loop,
     run_bounded_wp_tool_loop,
 )
@@ -3749,6 +3750,11 @@ def run_chat(
     non_wp_native_tools = wp_turn.resolve_non_wp_read_native_tools(include_fast_reads=True)
     wp_action_required = not pre_clarify_pending and (
         (clarification_confirmed and wp_state.prompt_mode == "chat_wp_file")
+        or (
+            bool(clarification_context_clean)
+            and bool(wp_state.site_id)
+            and wp_state.prompt_mode == "chat_wp_file"
+        )
         or (wp_state.is_new_page_request and wp_state.prompt_mode == "chat_wp_file")
         or wp_state.is_wp_continuation
     )
@@ -4208,6 +4214,18 @@ def run_chat(
             content = render_clarification_message(
                 parsed_clarify, intro=stripped_intro
             )
+            if wp_ops_context is None and site_id:
+                try:
+                    if resolve_actor(actor).has(Permission.WP_OPS_READ):
+                        wp_ops_context = context_for_storage(
+                            actor=actor,
+                            channel=channel,
+                            conversation_id=conversation_id,
+                            site_id=site_id,
+                            operation_ids=(),
+                        )
+                except Exception:
+                    pass
         else:
             content = stripped_intro or (
                 "Kan du förtydliga vad du vill ändra innan jag går vidare?"

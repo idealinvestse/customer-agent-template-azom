@@ -550,3 +550,77 @@ def test_preflight_proposal_and_control_reply_multitask(monkeypatch):
     bot_main._control_reply("tok", FakeHandler(), MultiStore(), {"chat_id": "5", "update_id": 2, "action": "cancel", "args": ""})
     assert "/cancel aaaa1111" in sent[-1]
     assert "/cancel bbbb2222" in sent[-1]
+
+
+def test_process_job_and_delivery_worker_never_duplicate_send(monkeypatch, tmp_path: Path):
+    import threading
+
+    store = TelegramJobStore(tmp_path / "jobs.sqlite3")
+    store.accept_update(
+        {
+            "update_id": 1,
+            "message": {"message_id": 10, "chat": {"id": 42}, "text": "Bygg tacksida"},
+        }
+    )
+    job = store.claim_next()
+    assert job is not None
+
+    answer_sending = threading.Event()
+    allow_finish = threading.Event()
+    sent_answers: list[dict] = []
+
+    def fake_api(_token, method, **params):
+        if method == "sendMessage":
+            txt = str(params.get("text") or "")
+            if txt.startswith("🔍 Dubbelkoll"):
+                sent_answers.append(dict(params))
+                answer_sending.set()
+                assert allow_finish.wait(timeout=5.0)
+                return {"ok": True, "result": {"message_id": 609}}
+            return {"ok": True, "result": {"message_id": 608}}
+        if method in {"editMessageText", "sendChatAction"}:
+            return {"ok": True, "result": {}}
+        return {"ok": True, "result": {}}
+
+    monkeypatch.setattr(bot_main, "_api", fake_api)
+
+    class FakeHandler:
+        def handle(self, _chat_id, _text, **_kwargs):
+            return BotReply(
+                text="🔍 Dubbelkoll innan jag börjar arbeta",
+                reply_markup={"inline_keyboard": [[{"text": "Alt 1", "callback_data": "clarify:pick:cl-0123456789ab:1"}]]},
+            )
+
+    worker_exc: list[BaseException] = []
+
+    def _run_worker() -> None:
+        try:
+            bot_main._process_job("123456:SECRET_TOKEN", FakeHandler(), store, job)
+        except BaseException as exc:  # pragma: no cover
+            worker_exc.append(exc)
+
+    t = threading.Thread(target=_run_worker, daemon=True)
+    t.start()
+    assert answer_sending.wait(timeout=5.0)
+
+    # Worker has completed job in DB and is mid-delivery: outbox must respect grace delay AND in-flight lock.
+    assert store.undelivered_results() == []
+    stale_snapshot = store.get_job(job["job_id"])
+    assert stale_snapshot is not None
+    assert stale_snapshot["delivery_state"] == "pending"
+    assert bot_main._deliver_job_result("123456:SECRET_TOKEN", store, stale_snapshot) is False
+
+    allow_finish.set()
+    t.join(timeout=5.0)
+    assert not worker_exc
+    assert len(sent_answers) == 1
+
+    delivered = store.get_job(job["job_id"])
+    assert delivered is not None
+    assert delivered["delivery_state"] == "delivered"
+    assert store.undelivered_results() == []
+
+    # Re-delivering a stale pre-delivery job dict after mark_delivered must be a no-op.
+    assert bot_main._deliver_job_result("123456:SECRET_TOKEN", store, stale_snapshot) is True
+    assert len(sent_answers) == 1
+

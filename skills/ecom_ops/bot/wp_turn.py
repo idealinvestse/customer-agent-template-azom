@@ -21,7 +21,11 @@ from datetime import UTC, datetime
 from typing import Any
 
 from ecom_ops.bot import wp_session
-from ecom_ops.bot.change_clarifier import CLARIFY_PROTOCOL_GUIDE, known_tool_names
+from ecom_ops.bot.change_clarifier import (
+    CLARIFY_PROTOCOL_GUIDE,
+    has_clarify_tag,
+    known_tool_names,
+)
 from ecom_ops.bot.dialog_actions import parse_order_status_intent
 from ecom_ops.bot.progress_events import (
     ProgressCallback,
@@ -66,6 +70,7 @@ from ecom_ops.wp_ops.page_review_intent import is_page_review
 from ecom_ops.wp_ops.registry import resolve_site_id_from_text
 from ecom_ops.wp_ops.tools import registry as _wp_registry
 from ecom_ops.wp_ops.tools.guides import render_wp_drift_tool_guide
+from ecom_ops.wp_ops.tools.loops import PROMISE_NEXT_ACTION_RE
 from ecom_ops.wp_ops.tools.registry import (
     TOOL_CAPABILITIES,
     TOOL_REGISTRY,
@@ -1539,6 +1544,19 @@ def dispatch_wp_tool_loop(
     wp_tokens = max(session_max_tokens, 2048)
     file_tokens = 4096
     require_action = require_action and state.prompt_mode == "chat_wp_file" and not read_only_only
+    if (
+        not require_action
+        and state.prompt_mode == "chat_wp_file"
+        and not read_only_only
+        and not has_clarify_tag(content or "")
+        and not parse_tool_calls(
+            content or "",
+            allowed_names=frozenset(TOOL_REGISTRY.keys()),
+            allow_bare=True,
+        )
+        and bool(PROMISE_NEXT_ACTION_RE.search(content or ""))
+    ):
+        require_action = True
     pending = state.pending_wp_task if require_action and state.is_wp_continuation else None
     require_page_preview = require_action and (state.is_new_page_request or bool(pending and pending.get("page_preview_required")))
 

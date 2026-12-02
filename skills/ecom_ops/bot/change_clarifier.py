@@ -1273,39 +1273,43 @@ def build_clarified_request_message(
         if is_research:
             lines.append(
                 "Status: Användaren har bekräftat research-uppdraget. Starta read-only "
-                "research enligt specifikation (ändrar aldrig butik eller filer)."
+                "research direkt med <tool_call> enligt specifikation (ändrar aldrig butik eller filer)."
             )
         elif is_wp_sandbox:
             lines.append(
                 "Status: Användaren har bekräftat inriktningen. Utför hela WP-kedjan i denna vända: "
-                "läs/inspektera målobjektet (t.ex. wp_get_product / wp_inspect_element), öppna eller forka "
-                "isolerad wr-*-arbetsyta (wp_open_review_workspace / wp_workspace_fork), gör ändringen i "
-                "sandlådan och rendera med wp_preview_page (inklusive preview_url). "
+                "skicka ditt första <tool_call> direkt (svara inte bara med beskrivande text eller löften "
+                "som 'jag granskar' / 'gör research' / 'bygger' utan verktygsanrop). "
+                "Läs/inspektera målobjektet (t.ex. wp_get_product / wp_inspect_element / wp_fetch_page_html), "
+                "öppna eller forka isolerad wr-*-arbetsyta (wp_open_review_workspace / wp_workspace_fork), "
+                "gör ändringen i sandlådan och rendera med wp_preview_page (inklusive preview_url). "
                 "Kör aldrig wpreview:stage, wpfile:stage eller liveskrivning utan knappbekräftelse."
             )
         else:
             lines.append(
-                "Status: Användaren har bekräftat inriktningen. Gå vidare enligt vanliga "
-                "läs- och bekräftelseregler (skapa förslag/arbetsyta med godkännandeknapp; "
-                "utför aldrig tysta skrivningar)."
+                "Status: Användaren har bekräftat inriktningen. Börja arbeta direkt med första konkreta "
+                "<tool_call> enligt vanliga läs- och bekräftelseregler (skapa förslag/arbetsyta med "
+                "godkännandeknapp; utför aldrig tysta skrivningar)."
             )
     else:
         if is_research:
             lines.append(
                 "Status: Användaren har valt ett research-steg. Fortsätt med fokuserad "
-                "kravställning om något fortfarande saknas, eller presentera mode='confirm'."
+                "kravställning (<clarify>) om något fortfarande saknas, eller presentera mode='confirm'."
             )
         elif is_wp_sandbox:
             lines.append(
-                "Status: Användaren har valt ett WP-spår. Om något avgörande fortfarande saknas, skicka "
-                "ett fokuserat mode='confirm' <clarify>; annars utför hela kedjan direkt i denna vända "
-                "(läs/inspektera -> wr-*-arbetsyta -> ändring i sandlådan -> wp_preview_page med preview_url; "
-                "utför aldrig tysta liveskrivningar)."
+                "Status: Användaren har valt ett WP-spår. Om ett avgörande val fortfarande saknas, skicka "
+                "ett strukturerat <clarify mode='confirm'>...</clarify>-block — annars BÖRJA ARBETA "
+                "DIREKT genom att skicka ditt första <tool_call> i detta svar (svara inte bara med "
+                "plan/textlöften utan <tool_call>): läs/inspektera -> wr-*-arbetsyta -> ändring i sandlådan -> "
+                "wp_preview_page med preview_url (utför aldrig tysta liveskrivningar)."
             )
         else:
             lines.append(
                 "Status: Användaren har valt ett steg. Fortsätt med fokuserat förtydligande "
-                "om något fortfarande är oklart, eller läs och förbered bekräftelseförslag."
+                "(<clarify>) om något fortfarande är oklart, eller starta första <tool_call> för att "
+                "läsa och förbereda bekräftelseförslag."
             )
     return "\n".join(lines)
 
@@ -1352,6 +1356,21 @@ def render_clarification_message(proposal: ClarificationProposal, *, intro: str 
             else:
                 opt_lines.append(f"{idx}. {tag}")
         parts.append("\n".join(opt_lines))
+
+    if proposal.mode == "confirm" or not proposal.options:
+        waiting_line = (
+            "⏸️ Jag väntar på din bekräftelse — klicka på knappen nedan eller svara «ja» så startar jag researchen."
+            if is_research
+            else "⏸️ Jag väntar på din bekräftelse — klicka på knappen nedan eller svara «ja» så börjar jag arbeta."
+        )
+    else:
+        opt_count = len(proposal.options)
+        waiting_line = (
+            f"⏸️ Jag väntar på ditt svar — välj ett spår med knapparna nedan (eller svara 1–{opt_count} / egna ord) så går jag vidare."
+            if is_research
+            else f"⏸️ Jag väntar på ditt svar — välj ett spår med knapparna nedan (eller svara 1–{opt_count} / egna ord) så börjar jag arbeta."
+        )
+    parts.append(waiting_line)
 
     footer = (
         "Research är read-only i bakgrunden och ändrar aldrig butik eller filer."
