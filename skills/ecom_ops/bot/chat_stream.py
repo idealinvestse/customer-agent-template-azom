@@ -508,6 +508,44 @@ def _inspect_tool_outcome(tool: str, result_text: str) -> tuple[bool, str]:
         if rx.search(text):
             return False, desc
 
+    stripped = text.strip()
+    if stripped.startswith("{") and name in {
+        "wp_list_products",
+        "wp_get_product",
+        "wp_list_pages",
+        "wp_get_page",
+        "wp_site_status",
+        "wp_theme_overview",
+        "wp_plugin_inventory",
+    }:
+        try:
+            payload = json.loads(stripped)
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, dict) and "ok" in payload:
+            if payload.get("ok") is False:
+                return False, str(payload.get("error_class") or "misslyckades")
+            if name == "wp_list_products":
+                items = payload.get("products")
+                n = len(items) if isinstance(items, list) else int(payload.get("count") or 0)
+                return True, f"{n} produkter"
+            if name == "wp_get_product":
+                return True, "produkt hämtad"
+            if name == "wp_list_pages":
+                items = payload.get("pages")
+                n = len(items) if isinstance(items, list) else 0
+                return True, f"{n} sidor"
+            if name == "wp_get_page":
+                return True, "sida hämtad"
+            if name == "wp_site_status":
+                return True, "sajtdata hämtad"
+            if name == "wp_theme_overview":
+                return True, "temaöversikt hämtad"
+            if name == "wp_plugin_inventory":
+                items = payload.get("plugins")
+                n = len(items) if isinstance(items, list) else int(payload.get("returned") or 0)
+                return True, f"{n} plugins"
+
     row_count = sum(1 for ln in text.splitlines() if ln.lstrip().startswith("- "))
     if name == "lookup_order":
         return True, "Woo svarade"
@@ -517,23 +555,23 @@ def _inspect_tool_outcome(tool: str, result_text: str) -> tuple[bool, str]:
         return True, f"{row_count} ärenden" if row_count else "0 öppna ärenden"
     if name == "show_case":
         return True, "ärende hämtat"
-    if name == "list_products":
+    if name == "wp_list_products":
         return True, f"{row_count} produkter" if row_count else "0 produkter"
-    if name == "show_product":
+    if name == "wp_get_product":
         return True, "produkt hämtad"
-    if name == "list_pages":
+    if name == "wp_list_pages":
         return True, f"{row_count} sidor" if row_count else "0 sidor"
-    if name == "show_page":
+    if name == "wp_get_page":
         return True, "sida hämtad"
     if name == "list_posts":
         return True, f"{row_count} inlägg" if row_count else "0 inlägg"
     if name == "show_post":
         return True, "inlägg hämtat"
-    if name == "show_site":
+    if name == "wp_site_status":
         return True, "sajtdata hämtad"
-    if name == "list_themes":
+    if name == "wp_theme_overview":
         return True, f"{row_count} teman" if row_count else "0 teman"
-    if name == "list_plugins":
+    if name == "wp_plugin_inventory":
         return True, f"{row_count} plugins" if row_count else "0 plugins"
     if name == "ops_snapshot":
         return True, "driftstatus hämtad"

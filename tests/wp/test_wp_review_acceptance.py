@@ -222,13 +222,19 @@ def test_hash_risk_and_free_text_do_not_write(tmp_path: Path, monkeypatch):
         workspace_root(tmp_path / "data", "mock-staging", fresh_id) / "work" / "functions.php"
     ).read_bytes() == b"<?php\n"
     tools = WpAgentTools()
-    for name in ("wp_apply_staging", "wp_deploy_production", "wp_rollback_file"):
+    for name in (
+        "wp_apply_staging",
+        "wp_request_production",
+        "wp_deploy_production",
+        "wp_verify_change",
+        "wp_rollback_file",
+    ):
         arguments = {"plan_id": fresh_id}
         if name != "wp_apply_staging":
             arguments["site_id"] = "mock-staging"
         output = tools.execute(name, arguments, actor="oscar")
         assert output.data["ok"] is False
-        assert output.data["error_class"] == "InvalidToolArguments"
+        assert output.data["error_class"] == "InvalidToolRequest"
 
 
 def test_expiry_removes_work_and_keeps_the_row(tmp_path: Path):

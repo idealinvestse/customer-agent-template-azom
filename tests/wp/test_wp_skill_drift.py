@@ -177,17 +177,28 @@ def test_guardrails_and_ecom_ops_match_exact_tool_registry_counts() -> None:
         len(READ_ONLY_TOOLS),
         len(PARALLEL_SAFE_TOOLS),
         shared_count,
-    ) == (84, 77, 16, 47, 47, 9)
+    ) == (79, 72, 16, 47, 47, 9)
 
     guardrails = GUARDRAILS_DOC.read_text(encoding="utf-8")
     ecom_skill = (ROOT / "skills" / "ecom-ops" / "SKILL.md").read_text(encoding="utf-8")
 
     for text, label in ((guardrails, "WP_SKILL_GUARDRAILS.md"), (ecom_skill, "ecom-ops/SKILL.md")):
-        assert "84" in text, f"{label} missing total TOOL_REGISTRY count 84"
-        assert "77" in text, f"{label} missing ALL_FILE_TOOLS count 77"
+        assert "79" in text, f"{label} missing total TOOL_REGISTRY count 79"
+        assert "72" in text, f"{label} missing ALL_FILE_TOOLS count 72"
         assert "16" in text, f"{label} missing WP_TOOL_NAMES count 16"
         assert "47" in text, f"{label} missing READ_ONLY/PARALLEL_SAFE count 47"
         assert "81`" not in text and "(**81**" not in text, f"{label} still has stale 81 tool count"
+        assert "84`" not in text and "(**84**" not in text, f"{label} still has stale 84 tool count"
+        assert "77`" not in text and "**77**" not in text, f"{label} still has stale 77 tool count"
+        for removed_tool in (
+            "wp_apply_staging",
+            "wp_request_production",
+            "wp_deploy_production",
+            "wp_verify_change",
+            "wp_rollback_file",
+            "expose_to_llm=False",
+        ):
+            assert removed_tool not in text, f"{label} still references removed {removed_tool}"
         for seo_tool in (
             "wp_seo_batch_plan",
             "wp_seo_drift_digest",
@@ -200,7 +211,6 @@ def test_guardrails_and_ecom_ops_match_exact_tool_registry_counts() -> None:
             assert seo_tool in text, f"{label} missing {seo_tool}"
 
     assert "Legacy" in guardrails or "legacy" in guardrails
-    assert "expose_to_llm=False" in guardrails
     assert "version discovery, update execution, and production restore are not implemented" not in ecom_skill
 
 

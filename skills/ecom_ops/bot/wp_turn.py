@@ -106,8 +106,9 @@ _SHARED_CHAT_RUNTIME_TAIL = (
     "Om ett läsresultat saknas, svara bara med exakt ett "
     '<tool_call>{"name":"lookup_order","arguments":{"order_id":"1001"}}</tool_call> '
     "(bara när riktigt ordernummer finns, aldrig platshållare som '...'). "
-    "Tillåtna läsningar: lookup_order, list_recent_orders, list_products, show_product, "
-    "list_pages, show_page, list_posts, show_post, show_site, list_themes, list_plugins. "
+    "Tillåtna läsningar: lookup_order, list_recent_orders, list_posts, show_post, "
+    "wp_list_products, wp_get_product, wp_list_pages, wp_get_page, "
+    "wp_site_status, wp_theme_overview, wp_plugin_inventory. "
 )
 
 CHAT_CORE_POLICY = (
@@ -289,88 +290,6 @@ _FAST_READ_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
     },
     {
         "type": "function",
-        "name": "list_products",
-        "description": "List or search WooCommerce products.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "search": {
-                    "type": "string",
-                    "description": "Optional search query matching product name or SKU.",
-                },
-                "limit": {
-                    "type": "integer",
-                    "description": "Maximum number of products to return (1-100, default 20).",
-                },
-                "domain": {
-                    "type": "string",
-                    "description": "Optional store domain or market (e.g. 'azom.se', 'azom.no', 'azom.dk').",
-                },
-            },
-            "additionalProperties": False,
-        },
-    },
-    {
-        "type": "function",
-        "name": "show_product",
-        "description": "Show details for one WooCommerce product.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "product_id": {
-                    "type": "integer",
-                    "description": "Numeric WooCommerce product ID.",
-                },
-                "domain": {
-                    "type": "string",
-                    "description": "Optional store domain or market (e.g. 'azom.se', 'azom.no', 'azom.dk').",
-                },
-            },
-            "required": ["product_id"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "type": "function",
-        "name": "list_pages",
-        "description": "List WordPress pages.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "search": {
-                    "type": "string",
-                    "description": "Optional search query matching page title or content.",
-                },
-                "domain": {
-                    "type": "string",
-                    "description": "Optional store domain or market (e.g. 'azom.se', 'azom.no', 'azom.dk').",
-                },
-            },
-            "additionalProperties": False,
-        },
-    },
-    {
-        "type": "function",
-        "name": "show_page",
-        "description": "Show one WordPress page.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "page_id": {
-                    "type": "integer",
-                    "description": "Numeric WordPress page ID.",
-                },
-                "domain": {
-                    "type": "string",
-                    "description": "Optional store domain or market (e.g. 'azom.se', 'azom.no', 'azom.dk').",
-                },
-            },
-            "required": ["page_id"],
-            "additionalProperties": False,
-        },
-    },
-    {
-        "type": "function",
         "name": "list_posts",
         "description": "List WordPress posts.",
         "parameters": {
@@ -408,51 +327,16 @@ _FAST_READ_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
             "additionalProperties": False,
         },
     },
-    {
-        "type": "function",
-        "name": "show_site",
-        "description": "Show WordPress site title and tagline.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "domain": {
-                    "type": "string",
-                    "description": "Optional store domain or market (e.g. 'azom.se', 'azom.no', 'azom.dk').",
-                }
-            },
-            "additionalProperties": False,
-        },
-    },
-    {
-        "type": "function",
-        "name": "list_themes",
-        "description": "List installed WordPress themes.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "domain": {
-                    "type": "string",
-                    "description": "Optional store domain or market (e.g. 'azom.se', 'azom.no', 'azom.dk').",
-                }
-            },
-            "additionalProperties": False,
-        },
-    },
-    {
-        "type": "function",
-        "name": "list_plugins",
-        "description": "List installed WordPress plugins.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "domain": {
-                    "type": "string",
-                    "description": "Optional store domain or market (e.g. 'azom.se', 'azom.no', 'azom.dk').",
-                }
-            },
-            "additionalProperties": False,
-        },
-    },
+)
+
+CANONICAL_FAST_READ_WP_TOOLS: tuple[str, ...] = (
+    "wp_list_products",
+    "wp_get_product",
+    "wp_list_pages",
+    "wp_get_page",
+    "wp_site_status",
+    "wp_theme_overview",
+    "wp_plugin_inventory",
 )
 
 def resolve_focus_capabilities(
@@ -538,15 +422,60 @@ def native_tools_active_for_route(
     return bool(_ROUTE_SUPPORTS_TOOLS_DEFAULTS.get(eff_route, False))
 
 
+def _export_canonical_fast_read_schemas(*, read_only_only: bool = False) -> list[dict[str, Any]]:
+    """Export the 7 canonical ``TOOL_REGISTRY`` read schemas replacing removed shadow tools."""
+    export_fn = getattr(_wp_registry, "export_openai_tools", None)
+    if callable(export_fn):
+        kwargs: dict[str, Any] = {}
+        if accepts_kwarg(export_fn, "read_only_only"):
+            kwargs["read_only_only"] = read_only_only
+        if accepts_kwarg(export_fn, "names"):
+            kwargs["names"] = list(CANONICAL_FAST_READ_WP_TOOLS)
+        elif accepts_kwarg(export_fn, "allowed_names"):
+            kwargs["allowed_names"] = list(CANONICAL_FAST_READ_WP_TOOLS)
+        exported = export_fn(**kwargs)
+        if isinstance(exported, list) and exported:
+            return [dict(item) for item in exported]
+    out: list[dict[str, Any]] = []
+    for name in CANONICAL_FAST_READ_WP_TOOLS:
+        spec = TOOL_REGISTRY.get(name)
+        if spec is None or not spec.expose_to_llm:
+            continue
+        if read_only_only and not spec.read_only:
+            continue
+        out.append(
+            {
+                "type": "function",
+                "name": spec.name,
+                "description": spec.label,
+                "parameters": dict(spec.schema),
+            }
+        )
+    return out
+
+
+def _fast_read_tool_schemas(*, read_only_only: bool = False) -> list[dict[str, Any]]:
+    """Return the 4 fast-read schemas plus the 7 canonical ``TOOL_REGISTRY`` read schemas."""
+    return [
+        *(dict(item) for item in _FAST_READ_TOOL_SCHEMAS),
+        *_export_canonical_fast_read_schemas(read_only_only=read_only_only),
+    ]
+
+
 def resolve_native_tools(
     state: WpTurnState,
     *,
     read_only_only: bool = False,
     focus_capabilities: Sequence[str] | None = None,
+    include_fast_reads: bool = False,
 ) -> list[dict[str, Any]] | None:
     """Resolve OpenAI-format native tool schemas when ``AZOM_NATIVE_TOOLS=1``."""
     if not native_tools_enabled():
         return None
+    if state.prompt_mode == "chat_core":
+        if not include_fast_reads:
+            return None
+        return _fast_read_tool_schemas(read_only_only=read_only_only)
     if state.prompt_mode not in {"chat_wp_file", "chat_wp_drift"}:
         return None
     base_names = (
@@ -566,6 +495,7 @@ def resolve_native_tools(
                     for mapped in _CAPABILITY_ALIASES[cap]:
                         focused.update(TOOL_CAPABILITIES.get(mapped, ()))
             target_names = base_names & focused
+    out: list[dict[str, Any]] | None = None
     export_fn = getattr(_wp_registry, "export_openai_tools", None)
     if callable(export_fn):
         kwargs: dict[str, Any] = {}
@@ -581,32 +511,41 @@ def resolve_native_tools(
             kwargs["format"] = "responses"
         exported = export_fn(**kwargs)
         if isinstance(exported, list) and exported:
-            return exported
-        return None
-
-    out: list[dict[str, Any]] = []
-    for name in sorted(target_names):
-        spec = TOOL_REGISTRY.get(name)
-        if spec is None:
-            continue
-        if read_only_only and not spec.read_only:
-            continue
-        out.append(
-            {
-                "type": "function",
-                "name": spec.name,
-                "description": spec.label,
-                "parameters": dict(spec.schema),
-            }
-        )
-    return out or None
+            out = exported
+    else:
+        fallback_out: list[dict[str, Any]] = []
+        for name in sorted(target_names):
+            spec = TOOL_REGISTRY.get(name)
+            if spec is None:
+                continue
+            if read_only_only and not spec.read_only:
+                continue
+            fallback_out.append(
+                {
+                    "type": "function",
+                    "name": spec.name,
+                    "description": spec.label,
+                    "parameters": dict(spec.schema),
+                }
+            )
+        out = fallback_out or None
+    if include_fast_reads:
+        merged = list(out or [])
+        seen = {str(item.get("name") or "") for item in merged}
+        for item in _fast_read_tool_schemas(read_only_only=read_only_only):
+            item_name = str(item.get("name") or "")
+            if item_name and item_name not in seen:
+                seen.add(item_name)
+                merged.append(item)
+        return merged or None
+    return out
 
 
 def resolve_fast_read_native_tools() -> list[dict[str, Any]] | None:
     """Return read-only native schemas for ``_run_fast_read_loop`` when enabled."""
     if not native_tools_enabled():
         return None
-    return [dict(item) for item in _FAST_READ_TOOL_SCHEMAS]
+    return _fast_read_tool_schemas(read_only_only=True)
 
 
 def resolve_non_wp_read_native_tools(*, include_fast_reads: bool = False) -> list[dict[str, Any]] | None:
@@ -630,7 +569,7 @@ def resolve_non_wp_read_native_tools(*, include_fast_reads: bool = False) -> lis
                 }
             )
     if include_fast_reads:
-        out.extend(dict(item) for item in _FAST_READ_TOOL_SCHEMAS)
+        out.extend(_fast_read_tool_schemas(read_only_only=True))
     return out or None
 
 
@@ -1953,6 +1892,7 @@ def dispatch_wp_tool_loop(
 
 
 __all__ = [
+    "CANONICAL_FAST_READ_WP_TOOLS",
     "CHAT_CORE_POLICY",
     "CHAT_RUNTIME_POLICY",
     "TOOL_CAPABILITIES",

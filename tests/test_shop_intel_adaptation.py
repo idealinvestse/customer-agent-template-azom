@@ -76,7 +76,7 @@ def _make_tools(tmp_path: Path) -> WpAgentTools:
 
 
 def test_registry_playbooks_and_prompts_include_shop_intel() -> None:
-    assert len(TOOL_REGISTRY) == 84
+    assert len(TOOL_REGISTRY) == 79
     expected_tools = {
         "wp_shop_intel_run",
         "wp_shop_intel_status",

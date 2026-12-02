@@ -380,7 +380,7 @@ def test_parallel_fast_read_loop_executes_concurrently_with_batch_events(monkeyp
         if rounds["n"] == 1:
             return (
                 '<tool_calls>[{"name":"lookup_order","arguments":{"order_id":"1001"}},'
-                '{"name":"list_products","arguments":{"search":"carplay"}}]</tool_calls>',
+                '{"name":"wp_list_products","arguments":{"search":"carplay"}}]</tool_calls>',
                 0.01,
             )
         return "Order 1001 och CarPlay-produkter hämtade.", 0.01

@@ -40,20 +40,22 @@ from ecom_ops.wp_ops.tools.registry import (
 
 
 def test_registry_completeness_and_derived_sets() -> None:
-    assert len(TOOL_REGISTRY) == 84
+    assert len(TOOL_REGISTRY) == 79
     assert len(WP_TOOL_SCHEMAS) == 16
     assert len(WP_TOOL_NAMES) == 16
     assert FILE_TOOL_NAMES == LEGACY_FILE_TOOL_NAMES
-    assert len(FILE_TOOL_NAMES) == 21
+    assert len(FILE_TOOL_NAMES) == 16
     assert len(EXTRA_FILE_TOOLS) == 56
-    assert len(ALL_FILE_TOOLS) == 77
-    assert len(FILE_TOOL_SCHEMAS) == 77
+    assert len(ALL_FILE_TOOLS) == 72
+    assert len(FILE_TOOL_SCHEMAS) == 72
     assert WP_TOOL_NAMES | ALL_FILE_TOOLS == frozenset(TOOL_REGISTRY)
     assert ALL_FILE_TOOLS == frozenset(FILE_TOOL_SCHEMAS)
     assert "wp_read_theme_plugin_file" not in WP_TOOL_NAMES
     assert "wp_read_theme_plugin_file" in FILE_TOOL_SCHEMAS
     assert "wp_shop_intel_run" not in WP_TOOL_NAMES
-    assert len(FE_PLAN_TOOLS) == 6
+    assert len(FE_PLAN_TOOLS) == 1
+    assert FE_PLAN_TOOLS == frozenset({"wp_validate_plan"})
+    assert len(TOOL_CAPABILITIES["fe_plan"]) == 3
     assert len(WORKSPACE_TOOLS) == 18
     assert len(WORKSPACE_MUTATING_TOOLS) == 10
     assert len(READ_ONLY_TOOLS) == 47
@@ -122,7 +124,7 @@ def test_registry_completeness_and_derived_sets() -> None:
         "wp_seo_autopilot",
     }.issubset(DEEP_PHASE_TOOLS)
     assert "wp_seo_audit" not in DEEP_PHASE_TOOLS
-    assert len(DEEP_PHASE_TOOLS) == 35
+    assert len(DEEP_PHASE_TOOLS) == 34
     assert set(WP_TOOL_LABELS) == set(TOOL_REGISTRY)
     assert set(WP_TOOL_SHORT_LABELS) == set(TOOL_REGISTRY)
     assert all(WP_TOOL_LABELS[name].strip() for name in TOOL_REGISTRY)
@@ -144,11 +146,11 @@ def test_registry_completeness_and_derived_sets() -> None:
         "wp_shop_intel_security_audit",
     }
 
-    # Capability groups cover all 84 tools without duplicates
+    # Capability groups cover all 79 tools without duplicates
     cap_union: list[str] = []
     for tools_in_group in TOOL_CAPABILITIES.values():
         cap_union.extend(tools_in_group)
-    assert len(cap_union) == len(set(cap_union)) == 84
+    assert len(cap_union) == len(set(cap_union)) == 79
 
     # Upgraded schemas: mu_plugin kind + 7 scaffold templates
     for tool_name in (

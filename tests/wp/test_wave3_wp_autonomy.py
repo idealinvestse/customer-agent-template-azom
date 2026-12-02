@@ -291,20 +291,21 @@ def test_catalog_list_products_returns_hints_on_overlong_and_empty_multiword_sea
 
 def test_export_openai_tools_and_registry_counts_preserved() -> None:
     assert len(WP_TOOL_SCHEMAS) == 16
-    assert len(TOOL_REGISTRY) == 84
+    assert len(TOOL_REGISTRY) == 79
     assert len(PARALLEL_SAFE_TOOLS) == 47
     assert len(READ_ONLY_TOOLS) == 47
 
     all_exported = export_openai_tools()
     assert len(all_exported) == 79
-    hidden_fe = {
+    removed_fe = {
         "wp_apply_staging",
         "wp_request_production",
         "wp_deploy_production",
         "wp_verify_change",
         "wp_rollback_file",
     }
-    assert {e["name"] for e in all_exported}.isdisjoint(hidden_fe)
+    assert removed_fe.isdisjoint(TOOL_REGISTRY)
+    assert {e["name"] for e in all_exported} == set(TOOL_REGISTRY)
     for entry in all_exported:
         assert entry["type"] == "function"
         assert isinstance(entry["name"], str) and entry["name"] in TOOL_REGISTRY

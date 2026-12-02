@@ -58,7 +58,6 @@ from ecom_ops.wp_ops.tools.types import (
 from ecom_ops.wp_ops.tools.validation import (
     error_payload,
     parse_line_range,
-    safe_failure,
     short_text,
 )
 from ecom_ops.wp_ops.tools.workspace_io import authorize_editor_site, resolve_sandbox_preview_meta
@@ -320,7 +319,7 @@ def _run_checks_outcome(data: dict[str, Any], _reads: int | None) -> str:
     return f"kontroller: {st}{ready}"
 
 
-# --- Single-file fe-* plan tools (8 tools) ---
+# --- Single-file fe-* plan tools (3 tools) ---
 
 _PROPOSE_FILE_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -433,113 +432,6 @@ def handle_propose_new_file(tools: Any, ctx: ToolContext, arguments: dict[str, A
 def handle_validate_plan(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
     site_id = str(ctx.site_id)
     return tools._file_result(tools.service.validate_file_plan(site_id, str(arguments["plan_id"]), actor=ctx.actor), site_id)
-
-
-@register_tool(
-    name="wp_apply_staging",
-    group="file",
-    label="Förhandsgranska staging-applicering",
-    short_label="Stagingförslag",
-    schema={
-        "type": "object",
-        "properties": {"plan_id": {"type": "string", "description": "Plan-ID på formatet 'fe-<12 hextecken>'."}},
-        "required": ["plan_id"],
-        "additionalProperties": False,
-    },
-    outcome=plan_id_outcome("staging-förhandsvisning {pid}", "staging-förhandsvisning"),
-    in_file_schemas=True,
-    in_core_file_tools=True,
-    requires_site=False,
-    plan_kind="fe",
-    deep_phase=True,
-    expose_to_llm=False,
-    capability_group="fe_plan",
-)
-def handle_apply_staging(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
-    preview = tools.service.preview_file_stage(str(arguments["plan_id"]), actor=ctx.actor)
-    if not preview.ok:
-        return ToolOutput(safe_failure(preview))
-    data = dict(preview.data or {})
-    data.pop("diff", None)
-    data["executed"] = False
-    return ToolOutput(
-        data,
-        site_id=data.get("site_id") if isinstance(data.get("site_id"), str) else None,
-    )
-
-
-@register_tool(
-    name="wp_request_production",
-    group="file",
-    label="Begär produktionsgranskning",
-    short_label="Produktionsbegäran",
-    schema=_FE_PLAN_ID_SCHEMA,
-    in_file_schemas=True,
-    in_core_file_tools=True,
-    plan_kind="fe",
-    expose_to_llm=False,
-    capability_group="fe_plan",
-)
-def handle_request_production(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
-    site_id = str(ctx.site_id)
-    return tools._file_result(
-        tools.service.request_file_production(site_id, str(arguments["plan_id"]), actor=ctx.actor), site_id
-    )
-
-
-@register_tool(
-    name="wp_deploy_production",
-    group="file",
-    label="Produktionsdeploy (spärrad)",
-    short_label="Produktionsstopp",
-    schema=_FE_PLAN_ID_SCHEMA,
-    in_file_schemas=True,
-    in_core_file_tools=True,
-    plan_kind="fe",
-    expose_to_llm=False,
-    capability_group="fe_plan",
-)
-def handle_deploy_production(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
-    site_id = str(ctx.site_id)
-    return tools._file_result(
-        tools.service.deploy_file_production(site_id, str(arguments["plan_id"]), actor=ctx.actor), site_id
-    )
-
-
-@register_tool(
-    name="wp_verify_change",
-    group="file",
-    label="Verifiera filändring",
-    short_label="Hashkontroll",
-    schema=_FE_PLAN_ID_SCHEMA,
-    in_file_schemas=True,
-    in_core_file_tools=True,
-    plan_kind="fe",
-    expose_to_llm=False,
-    capability_group="fe_plan",
-)
-def handle_verify_change(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
-    site_id = str(ctx.site_id)
-    return tools._file_result(tools.service.verify_file_plan(site_id, str(arguments["plan_id"]), actor=ctx.actor), site_id)
-
-
-@register_tool(
-    name="wp_rollback_file",
-    group="file",
-    label="Återställ fil (spärrad)",
-    short_label="Återställning",
-    schema=_FE_PLAN_ID_SCHEMA,
-    in_file_schemas=True,
-    in_core_file_tools=True,
-    plan_kind="fe",
-    expose_to_llm=False,
-    capability_group="fe_plan",
-)
-def handle_rollback_file(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
-    site_id = str(ctx.site_id)
-    return tools._file_result(
-        tools.service.rollback_file_plan(site_id, str(arguments["plan_id"]), actor=ctx.actor), site_id
-    )
 
 
 # --- Workspace tools (17 tools in this module; 2 sandbox_edits tools live in sandbox_edits.py) ---
@@ -1756,16 +1648,11 @@ def handle_workspace_run_checks(tools: Any, ctx: ToolContext, arguments: dict[st
 
 __all__ = [
     "enrich_workspace_missing",
-    "handle_apply_staging",
-    "handle_deploy_production",
     "handle_list_workspaces",
     "handle_open_review_workspace",
     "handle_propose_file_diff",
     "handle_propose_new_file",
-    "handle_request_production",
-    "handle_rollback_file",
     "handle_validate_plan",
-    "handle_verify_change",
     "handle_workspace_apply_changes",
     "handle_workspace_bulk_replace",
     "handle_workspace_copy_from_parent",
