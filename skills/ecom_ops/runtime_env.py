@@ -110,7 +110,12 @@ _bootstrapped = False
 
 
 def env_flag(name: str, default: bool = False) -> bool:
-    """Parse a truthy env flag. Accepts 1/true/yes/on (case-insensitive)."""
+    """Parse a truthy env flag, honoring Oscar-controlled ``feature_flags.json`` overrides."""
+    from ecom_ops.feature_flags import read_feature_flag_override
+
+    override = read_feature_flag_override(name)
+    if override is not None:
+        return override
     raw = os.environ.get(name)
     if raw is None or str(raw).strip() == "":
         return default

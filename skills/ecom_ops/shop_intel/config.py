@@ -6,7 +6,6 @@ or ``subprocess`` imports.
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -161,10 +160,7 @@ def shop_intel_live_enabled() -> bool:
 
 def shop_intel_inject_enabled() -> bool:
     """Return True unless ``AZOM_SHOP_INTEL_INJECT`` explicitly disables context injection."""
-    raw = os.environ.get("AZOM_SHOP_INTEL_INJECT")
-    if raw is None or not str(raw).strip():
-        return True
-    return str(raw).strip().lower() not in {"0", "false", "no", "off"}
+    return env_flag("AZOM_SHOP_INTEL_INJECT", default=True)
 
 
 __all__ = [

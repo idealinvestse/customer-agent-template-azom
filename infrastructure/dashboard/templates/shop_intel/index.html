@@ -39,7 +39,21 @@
   {% if g.get('kill_active') %}
     {{ ui.flash_banner('error', 'Nödstopp (AZOM_SHOP_INTEL_KILL) är aktivt. Nya analyser är blockerade tills spärren tas bort.', dismissible=False) }}
   {% elif (not is_mock_mode) and (not g.get('live_enabled')) %}
-    {{ ui.info_callout('warn', 'Live-läge är spärrat (fail-closed)', 'Sätt AZOM_SHOP_INTEL_LIVE_ENABLED=1 i processmiljön för att tillåta live-insamling mot WooCommerce och WordPress.') }}
+    {% call ui.info_callout('warn', 'Live-läge är spärrat (fail-closed)') %}
+      <p>Sätt AZOM_SHOP_INTEL_LIVE_ENABLED=1 i processmiljön för att tillåta live-insamling mot WooCommerce och WordPress.</p>
+      {% if is_oscar %}
+      <div class="mt-3 flex flex-wrap items-center gap-2">
+        <form method="post" action="/oscar/flags">
+          <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
+          <input type="hidden" name="key" value="AZOM_SHOP_INTEL_LIVE_ENABLED" />
+          <input type="hidden" name="action" value="enable" />
+          <input type="hidden" name="next_url" value="/shop-intel?site_id={{ selected_site | url_quote }}" />
+          <button type="submit" class="az-btn-oscar az-btn-sm" data-busy-label="Aktiverar...">Aktivera live-insamling nu</button>
+        </form>
+        <a class="az-btn-secondary az-btn-sm" href="/oscar/flags">Alla funktionsflaggor</a>
+      </div>
+      {% endif %}
+    {% endcall %}
   {% endif %}
 
   <!-- Site selector toolbar -->
