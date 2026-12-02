@@ -22,9 +22,28 @@ REVIEW_PLAN_ID_RE = re.compile(r"^wr-[a-f0-9]{12}$")
 RESEARCH_ID_RE = re.compile(r"^res-[0-9a-f]{12}$")
 SITE_ID_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 SAFE_TOOL_NAME_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+SAFE_THEME_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+SAFE_REL_PATH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
-_VALID_STOP_REASONS = frozenset({"time_budget", "call_budget", "incomplete", "cancelled", ""})
+_VALID_STOP_REASONS = frozenset(
+    {
+        "time_budget",
+        "call_budget",
+        "wall_budget",
+        "incomplete",
+        "cancelled",
+        "anti_loop",
+        "stagnation",
+        "model_error",
+        "",
+    }
+)
 MAX_PENDING_COMPLETED_TOOLS = 12
+MAX_SESSION_THEME_SLUG_LEN = 80
+MAX_SESSION_READ_FILES = 12
+MAX_SESSION_READ_FILE_LEN = 120
+MAX_SESSION_DISCOVERY_NOTES = 8
+MAX_SESSION_DISCOVERY_NOTE_LEN = 160
 MAX_REVIEW_HASH_CACHE = 24
 MAX_REVIEW_RESEARCH_IDS = 10
 ACTIVE_WP_REVIEW_TTL_SECONDS = 12 * 60 * 60
@@ -97,6 +116,76 @@ def _normalize_matched_title(raw: Any) -> str | None:
     return clean
 
 
+def _normalize_theme_slug(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    clean = raw.strip()
+    if (
+        not clean
+        or len(clean) > MAX_SESSION_THEME_SLUG_LEN
+        or ".." in clean
+        or not SAFE_THEME_SLUG_RE.fullmatch(clean)
+        or "<" in clean
+        or ">" in clean
+        or contains_real_pii(clean)
+    ):
+        return None
+    return clean
+
+
+def _normalize_read_files(raw: Any) -> list[str]:
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        if contains_real_pii(item) or "<" in item or ">" in item or "\x00" in item:
+            continue
+        clean = item.strip().replace("\\", "/")
+        clean = re.sub(r"/+", "/", clean)
+        while clean.startswith("./"):
+            clean = clean[2:]
+        clean = clean.rstrip("/")
+        if (
+            not clean
+            or len(clean) > MAX_SESSION_READ_FILE_LEN
+            or clean.startswith("/")
+            or ":" in clean
+            or ".." in clean
+            or any(ord(ch) < 32 for ch in clean)
+            or any(seg in {"", ".", ".."} for seg in clean.split("/"))
+            or not SAFE_REL_PATH_RE.fullmatch(clean)
+            or contains_real_pii(clean)
+        ):
+            continue
+        if clean not in out:
+            out.append(clean)
+    if len(out) > MAX_SESSION_READ_FILES:
+        out = out[-MAX_SESSION_READ_FILES:]
+    return out
+
+
+def _normalize_discovery_notes(raw: Any) -> list[str]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        if contains_real_pii(item):
+            continue
+        no_tags = _HTML_TAG_RE.sub(" ", item)
+        clean = " ".join(no_tags.split())[:MAX_SESSION_DISCOVERY_NOTE_LEN].strip()
+        if not clean or "<" in clean or ">" in clean or contains_real_pii(clean):
+            continue
+        if clean not in out:
+            out.append(clean)
+    if len(out) > MAX_SESSION_DISCOVERY_NOTES:
+        out = out[-MAX_SESSION_DISCOVERY_NOTES:]
+    return out
+
+
 def _normalize_stop_reason(raw: Any) -> str | None:
     if raw is None:
         return None
@@ -134,6 +223,9 @@ def build_pending_wp_task(
     stop_reason: str | None = None,
     page_preview_required: bool = False,
     draft_plan_id: str | None = None,
+    theme_slug: str | None = None,
+    read_files: Sequence[str] | None = None,
+    discovery_notes: Sequence[str] | None = None,
 ) -> dict[str, Any] | None:
     """Build a bounded ``pending_wp_task`` dict for ``wp_ops_context`` storage."""
     clean_site = str(site_id or "").strip()
@@ -154,6 +246,9 @@ def build_pending_wp_task(
         "stop_reason": _normalize_stop_reason(stop_reason),
         "page_preview_required": page_preview_required,
         "draft_plan_id": _normalize_wp_plan_id(draft_plan_id),
+        "theme_slug": _normalize_theme_slug(theme_slug),
+        "read_files": _normalize_read_files(read_files),
+        "discovery_notes": _normalize_discovery_notes(discovery_notes),
         "updated_at": datetime.now(UTC).isoformat(),
     }
 
@@ -190,6 +285,9 @@ def valid_pending_wp_task(
         "stop_reason": _normalize_stop_reason(task.get("stop_reason")),
         "page_preview_required": task.get("page_preview_required") is True,
         "draft_plan_id": _normalize_wp_plan_id(task.get("draft_plan_id")),
+        "theme_slug": _normalize_theme_slug(task.get("theme_slug")),
+        "read_files": _normalize_read_files(task.get("read_files")),
+        "discovery_notes": _normalize_discovery_notes(task.get("discovery_notes")),
         "updated_at": updated_raw,
     }
 
@@ -203,6 +301,9 @@ def build_pre_clarify_snapshot(
     focus_selector: str | None = None,
     matched_title: str | None = None,
     completed_tools: Sequence[str] = (),
+    theme_slug: str | None = None,
+    read_files: Sequence[str] | None = None,
+    discovery_notes: Sequence[str] | None = None,
 ) -> dict[str, Any] | None:
     """Build a zero-HTML, zero-PII pre-clarify discovery snapshot for ``wp_ops_context``."""
     clean_site = str(site_id or "").strip()
@@ -216,6 +317,9 @@ def build_pre_clarify_snapshot(
         "focus_selector": _normalize_focus_selector(focus_selector),
         "matched_title": _normalize_matched_title(matched_title),
         "completed_tools": _normalize_completed_tools(completed_tools),
+        "theme_slug": _normalize_theme_slug(theme_slug),
+        "read_files": _normalize_read_files(read_files),
+        "discovery_notes": _normalize_discovery_notes(discovery_notes),
         "updated_at": datetime.now(UTC).isoformat(),
     }
 
@@ -244,6 +348,9 @@ def valid_pre_clarify_snapshot(
         "focus_selector": _normalize_focus_selector(raw.get("focus_selector")),
         "matched_title": _normalize_matched_title(raw.get("matched_title")),
         "completed_tools": _normalize_completed_tools(raw.get("completed_tools")),
+        "theme_slug": _normalize_theme_slug(raw.get("theme_slug")),
+        "read_files": _normalize_read_files(raw.get("read_files")),
+        "discovery_notes": _normalize_discovery_notes(raw.get("discovery_notes")),
         "updated_at": updated_raw,
     }
 

@@ -852,6 +852,7 @@ class _LiveTelegramTurn:
                     self.status_lines.append(line)
                 urgent = (
                     item.phase in {"failed", "steer", "route_switch"}
+                    or item.tool == "wp_loop_controller"
                     or item.retry_count > 0
                     or bool(item.batch_id)
                     or len(self.board.step_order) == 1
@@ -1086,6 +1087,10 @@ class _LiveTelegramTurn:
                 self.status_lines.append("🛑 Arbetet avbröts")
             elif not ok:
                 self.status_lines.append("⚠️ Arbetet avbröts av ett tekniskt fel")
+            elif self.board.finished_ok is False:
+                self.status_lines.append(
+                    self.board.terminal_line or "⚠️ Uppgiften är inte klar"
+                )
             else:
                 self.status_lines.append("✓ Svar klart")
             if self.status_message_id is not None:

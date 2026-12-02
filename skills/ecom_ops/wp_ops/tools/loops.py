@@ -15,6 +15,11 @@ from collections.abc import Set as AbstractSet
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import TYPE_CHECKING, Any
 
+from ecom_ops.agent_loop_controller import (
+    CallDecision,
+    DynamicLoopController,
+    get_loop_profile,
+)
 from ecom_ops.rbac import resolve_actor
 from ecom_ops.wp_ops.tools.context import valid_context
 from ecom_ops.wp_ops.tools.drift_loop import (
@@ -68,6 +73,16 @@ from ecom_ops.wp_ops.tools.registry import (
     WP_TOOL_NAMES,
 )
 from ecom_ops.wp_ops.tools.types import (
+    FILE_LOOP_HARD_MAX_CALLS,
+    FILE_LOOP_HARD_MAX_READS,
+    FILE_LOOP_HARD_MAX_RECOVERY_RETRIES,
+    FILE_LOOP_HARD_MAX_SEARCHES,
+    FILE_LOOP_HARD_MAX_SECONDS,
+    FILE_LOOP_HARD_MAX_TOTAL_BYTES,
+    FILE_LOOP_HARD_MAX_WALL_SECONDS,
+    FILE_LOOP_HARD_MAX_WEB_FETCHES,
+    FILE_LOOP_HARD_MAX_WEB_SEARCHES,
+    FILE_LOOP_HARD_MAX_WEB_SECONDS,
     FILE_LOOP_MAX_CALLS,
     FILE_LOOP_MAX_CONTINUATION_NUDGES,
     FILE_LOOP_MAX_READS,
@@ -307,25 +322,152 @@ def tool_name_from(content: str) -> str:
     return parsed[0]
 
 
-def _file_loop_policy() -> LoopPolicy:
+def _file_loop_policy(profile: str = "wp_file") -> LoopPolicy:
+    cfg = get_loop_profile(profile)
+    locks: set[str] = set()
+
+    raw_calls = int(_facade_attr("FILE_LOOP_MAX_CALLS", FILE_LOOP_MAX_CALLS))
+    if raw_calls != FILE_LOOP_MAX_CALLS:
+        locks.add("calls")
+        max_calls = raw_calls
+        hard_calls = raw_calls
+    else:
+        max_calls = cfg.base_calls
+        hard_calls = cfg.hard_calls if profile != "wp_file" else max(cfg.hard_calls, FILE_LOOP_HARD_MAX_CALLS)
+
+    raw_seconds = float(_facade_attr("FILE_LOOP_MAX_SECONDS", FILE_LOOP_MAX_SECONDS))
+    if raw_seconds != FILE_LOOP_MAX_SECONDS:
+        locks.add("tool_seconds")
+        max_seconds = raw_seconds
+        hard_seconds = raw_seconds
+    else:
+        max_seconds = cfg.base_tool_seconds if cfg.base_tool_seconds is not None else FILE_LOOP_MAX_SECONDS
+        hard_seconds = (
+            cfg.hard_tool_seconds
+            if cfg.hard_tool_seconds is not None
+            else FILE_LOOP_HARD_MAX_SECONDS
+        )
+
+    raw_total_bytes = int(_facade_attr("FILE_LOOP_MAX_TOTAL_BYTES", FILE_LOOP_MAX_TOTAL_BYTES))
+    if raw_total_bytes != FILE_LOOP_MAX_TOTAL_BYTES:
+        locks.add("total_bytes")
+        max_total_bytes = raw_total_bytes
+        hard_total_bytes = raw_total_bytes
+    else:
+        max_total_bytes = cfg.base_total_bytes if cfg.base_total_bytes is not None else FILE_LOOP_MAX_TOTAL_BYTES
+        hard_total_bytes = (
+            cfg.hard_total_bytes
+            if cfg.hard_total_bytes is not None
+            else FILE_LOOP_HARD_MAX_TOTAL_BYTES
+        )
+
+    raw_reads = int(_facade_attr("FILE_LOOP_MAX_READS", FILE_LOOP_MAX_READS))
+    if raw_reads != FILE_LOOP_MAX_READS:
+        locks.add("reads")
+        max_reads = raw_reads
+        hard_reads = raw_reads
+    else:
+        max_reads = cfg.base_reads if cfg.base_reads is not None else FILE_LOOP_MAX_READS
+        hard_reads = cfg.hard_reads if cfg.hard_reads is not None else FILE_LOOP_HARD_MAX_READS
+
+    raw_searches = int(_facade_attr("FILE_LOOP_MAX_SEARCHES", FILE_LOOP_MAX_SEARCHES))
+    if raw_searches != FILE_LOOP_MAX_SEARCHES:
+        locks.add("searches")
+        max_searches = raw_searches
+        hard_searches = raw_searches
+    else:
+        max_searches = cfg.base_searches if cfg.base_searches is not None else FILE_LOOP_MAX_SEARCHES
+        hard_searches = cfg.hard_searches if cfg.hard_searches is not None else FILE_LOOP_HARD_MAX_SEARCHES
+
+    raw_web_searches = int(_facade_attr("FILE_LOOP_MAX_WEB_SEARCHES", FILE_LOOP_MAX_WEB_SEARCHES))
+    if raw_web_searches != FILE_LOOP_MAX_WEB_SEARCHES:
+        locks.add("web_searches")
+        max_web_searches = raw_web_searches
+        hard_web_searches = raw_web_searches
+    else:
+        max_web_searches = (
+            cfg.base_web_searches if cfg.base_web_searches is not None else FILE_LOOP_MAX_WEB_SEARCHES
+        )
+        hard_web_searches = (
+            cfg.hard_web_searches if cfg.hard_web_searches is not None else FILE_LOOP_HARD_MAX_WEB_SEARCHES
+        )
+
+    raw_web_fetches = int(_facade_attr("FILE_LOOP_MAX_WEB_FETCHES", FILE_LOOP_MAX_WEB_FETCHES))
+    if raw_web_fetches != FILE_LOOP_MAX_WEB_FETCHES:
+        locks.add("web_fetches")
+        max_web_fetches = raw_web_fetches
+        hard_web_fetches = raw_web_fetches
+    else:
+        max_web_fetches = (
+            cfg.base_web_fetches if cfg.base_web_fetches is not None else FILE_LOOP_MAX_WEB_FETCHES
+        )
+        hard_web_fetches = (
+            cfg.hard_web_fetches if cfg.hard_web_fetches is not None else FILE_LOOP_HARD_MAX_WEB_FETCHES
+        )
+
+    raw_web_seconds = float(_facade_attr("FILE_LOOP_MAX_WEB_SECONDS", FILE_LOOP_MAX_WEB_SECONDS))
+    if raw_web_seconds != FILE_LOOP_MAX_WEB_SECONDS:
+        locks.add("web_seconds")
+        max_web_seconds = raw_web_seconds
+        hard_web_seconds = raw_web_seconds
+    else:
+        max_web_seconds = (
+            cfg.base_web_seconds if cfg.base_web_seconds is not None else FILE_LOOP_MAX_WEB_SECONDS
+        )
+        hard_web_seconds = (
+            cfg.hard_web_seconds if cfg.hard_web_seconds is not None else FILE_LOOP_HARD_MAX_WEB_SECONDS
+        )
+
+    raw_recovery = int(_facade_attr("FILE_LOOP_MAX_RECOVERY_RETRIES", FILE_LOOP_MAX_RECOVERY_RETRIES))
+    if raw_recovery != FILE_LOOP_MAX_RECOVERY_RETRIES:
+        locks.add("recovery_retries")
+        max_recovery = raw_recovery
+        hard_recovery = raw_recovery
+    else:
+        max_recovery = cfg.base_recovery_retries
+        hard_recovery = max(cfg.hard_recovery_retries, FILE_LOOP_HARD_MAX_RECOVERY_RETRIES) if profile == "wp_file" else cfg.hard_recovery_retries
+
+    raw_wall = float(_facade_attr("FILE_LOOP_MAX_WALL_SECONDS", FILE_LOOP_MAX_WALL_SECONDS))
+    if raw_wall != FILE_LOOP_MAX_WALL_SECONDS:
+        locks.add("wall_seconds")
+        max_wall = raw_wall
+        hard_wall = raw_wall
+    else:
+        max_wall = cfg.base_wall_seconds if cfg.base_wall_seconds is not None else FILE_LOOP_MAX_WALL_SECONDS
+        hard_wall = (
+            cfg.hard_wall_seconds
+            if cfg.hard_wall_seconds is not None
+            else FILE_LOOP_HARD_MAX_WALL_SECONDS
+        )
+
     return LoopPolicy(
-        max_calls=int(_facade_attr("FILE_LOOP_MAX_CALLS", FILE_LOOP_MAX_CALLS)),
-        max_seconds=float(_facade_attr("FILE_LOOP_MAX_SECONDS", FILE_LOOP_MAX_SECONDS)),
+        max_calls=max_calls,
+        max_seconds=max_seconds,
         max_result_bytes=int(_facade_attr("FILE_LOOP_MAX_RESULT_BYTES", FILE_LOOP_MAX_RESULT_BYTES)),
-        max_total_bytes=int(_facade_attr("FILE_LOOP_MAX_TOTAL_BYTES", FILE_LOOP_MAX_TOTAL_BYTES)),
-        max_reads=int(_facade_attr("FILE_LOOP_MAX_READS", FILE_LOOP_MAX_READS)),
-        max_searches=int(_facade_attr("FILE_LOOP_MAX_SEARCHES", FILE_LOOP_MAX_SEARCHES)),
-        max_web_searches=int(_facade_attr("FILE_LOOP_MAX_WEB_SEARCHES", FILE_LOOP_MAX_WEB_SEARCHES)),
-        max_web_fetches=int(_facade_attr("FILE_LOOP_MAX_WEB_FETCHES", FILE_LOOP_MAX_WEB_FETCHES)),
-        max_web_seconds=float(_facade_attr("FILE_LOOP_MAX_WEB_SECONDS", FILE_LOOP_MAX_WEB_SECONDS)),
+        max_total_bytes=max_total_bytes,
+        max_reads=max_reads,
+        max_searches=max_searches,
+        max_web_searches=max_web_searches,
+        max_web_fetches=max_web_fetches,
+        max_web_seconds=max_web_seconds,
         min_web_remaining_seconds=float(
             _facade_attr("FILE_LOOP_MIN_WEB_REMAINING_SECONDS", FILE_LOOP_MIN_WEB_REMAINING_SECONDS)
         ),
-        max_recovery_retries=int(
-            _facade_attr("FILE_LOOP_MAX_RECOVERY_RETRIES", FILE_LOOP_MAX_RECOVERY_RETRIES)
-        ),
-        max_wall_seconds=float(_facade_attr("FILE_LOOP_MAX_WALL_SECONDS", FILE_LOOP_MAX_WALL_SECONDS)),
+        max_recovery_retries=max_recovery,
+        max_wall_seconds=max_wall,
         step_prefix="wp-file",
+        profile=cfg.name,
+        override_locks=frozenset(locks),
+        hard_max_calls=hard_calls,
+        hard_max_seconds=hard_seconds,
+        hard_max_total_bytes=hard_total_bytes,
+        hard_max_reads=hard_reads,
+        hard_max_searches=hard_searches,
+        hard_max_web_searches=hard_web_searches,
+        hard_max_web_fetches=hard_web_fetches,
+        hard_max_web_seconds=hard_web_seconds,
+        hard_max_recovery_retries=hard_recovery,
+        hard_max_wall_seconds=hard_wall,
     )
 
 
@@ -530,36 +672,52 @@ def _finish_file_on_budget(
     budget_desc: str,
     is_timeout: bool = False,
     fallback_reason: str | None = None,
+    stop_reason_override: str | None = None,
+    emit_status: bool = True,
 ) -> ToolLoopResult:
     from ecom_ops.bot.progress_events import ProgressEvent, emit_progress
 
-    stop_reason = "time_budget" if is_timeout else "call_budget"
+    stop_reason = stop_reason_override or ("time_budget" if is_timeout else "call_budget")
     fb_reason = fallback_reason or reason
-    if is_timeout:
-        emit_progress(
-            on_progress,
-            ProgressEvent(
-                step_id="wp-file-budget-timeout",
-                tool="wp_file_loop",
-                label="Tidsbudget för filverktyg",
-                phase="failed",
-                detail=builder.safe_site_id,
-                outcome=budget_desc,
-                error_class="ToolTimeBudgetExceeded",
-            ),
-        )
-    else:
-        emit_progress(
-            on_progress,
-            ProgressEvent(
-                step_id=f"wp-file-budget-{builder.budget.calls}",
-                tool="wp_file_loop",
-                label="Verktygsbudget nådd",
-                phase="info",
-                detail=builder.safe_site_id,
-                outcome=f"{budget_desc} — sammanfattar resultat",
-            ),
-        )
+    if emit_status:
+        if is_timeout:
+            emit_progress(
+                on_progress,
+                ProgressEvent(
+                    step_id="wp-file-budget-timeout",
+                    tool="wp_file_loop",
+                    label="Tidsbudget för filverktyg",
+                    phase="failed",
+                    detail=builder.safe_site_id,
+                    outcome=budget_desc,
+                    error_class="ToolTimeBudgetExceeded",
+                ),
+            )
+        elif stop_reason in {"anti_loop", "stagnation"}:
+            emit_progress(
+                on_progress,
+                ProgressEvent(
+                    step_id=f"wp-file-breaker-{builder.budget.calls}",
+                    tool="wp_file_loop",
+                    label="Loop-skydd aktiverat",
+                    phase="failed",
+                    detail=builder.safe_site_id,
+                    outcome=f"{budget_desc} — sammanfattar resultat",
+                    error_class=stop_reason,
+                ),
+            )
+        else:
+            emit_progress(
+                on_progress,
+                ProgressEvent(
+                    step_id=f"wp-file-budget-{builder.budget.calls}",
+                    tool="wp_file_loop",
+                    label="Verktygsbudget nådd",
+                    phase="info",
+                    detail=builder.safe_site_id,
+                    outcome=f"{budget_desc} — sammanfattar resultat",
+                ),
+            )
     messages.append(
         {
             "role": "system",
@@ -669,7 +827,7 @@ def _maybe_auto_preview(
     pv_step_id = f"wp-file-auto-preview-{patched_plan_id}"
     pv_label = WP_TOOL_LABELS.get("wp_preview_page", "wp_preview_page")
     pv_detail = safe_tool_detail("wp_preview_page", pv_args, site_id)
-    max_calls = builder.budget.policy.max_calls
+    max_calls = builder.budget.effective_max_calls
     emit_progress(
         on_progress,
         ProgressEvent(
@@ -765,13 +923,32 @@ def _execute_file_tool_step(
     web_cache: dict[tuple[Any, ...], ToolOutput] | None = None,
     budget: LoopBudget,
     using_preview_bonus: bool,
+    dynamic: DynamicLoopController | None = None,
+    decision_sink: list[CallDecision] | None = None,
 ) -> tuple[ToolOutput, float]:
     """Authorize, optionally serve from within-turn read/web cache, execute, and account for one file tool."""
     if name != "wp_playbook":
         try:
             resolve_actor(actor)
         except Exception:
-            return ToolOutput(error_payload("AccessDenied")), 0.0
+            out_denied = ToolOutput(error_payload("AccessDenied"))
+            if dynamic is not None:
+                dec_denied = dynamic.record_call(
+                    name,
+                    arguments,
+                    ok=False,
+                    error_class="AccessDenied",
+                    data=out_denied.data,
+                    site_id=safe_site,
+                    is_read_only=(name in READ_ONLY_TOOLS),
+                    is_mutating=(name in WORKSPACE_MUTATING_TOOLS),
+                    using_preview_bonus=using_preview_bonus,
+                    wall_elapsed_s=budget.wall_seconds,
+                    tool_elapsed_s=budget.tool_seconds,
+                )
+                if decision_sink is not None:
+                    decision_sink.append(dec_denied)
+            return out_denied, 0.0
 
     started = _monotonic()
     cache_key = (
@@ -809,6 +986,28 @@ def _execute_file_tool_step(
     elapsed = _monotonic() - started
     raw_ok = output.data.get("ok") is True
     raw_err_cls = None if raw_ok else (error_class_token(output.data.get("error_class")) or "ToolFailed")
+    counted_as_recovery: bool | None = None
+    skip_read_charge = False
+    if dynamic is not None:
+        is_empty = _is_empty_or_failed_result(name, output.data) if raw_ok else False
+        decision = dynamic.record_call(
+            name,
+            arguments,
+            ok=raw_ok,
+            error_class=raw_err_cls,
+            is_empty=is_empty,
+            data=output.data,
+            site_id=output.site_id or safe_site,
+            is_read_only=(name in READ_ONLY_TOOLS),
+            is_mutating=(name in WORKSPACE_MUTATING_TOOLS),
+            using_preview_bonus=using_preview_bonus,
+            wall_elapsed_s=budget.wall_seconds,
+            tool_elapsed_s=budget.tool_seconds + elapsed,
+        )
+        if decision_sink is not None:
+            decision_sink.append(decision)
+        counted_as_recovery = decision.counted_as_recovery
+        skip_read_charge = decision.is_continuation_chunk
     budget.record_file_call(
         name,
         ok=raw_ok,
@@ -816,6 +1015,8 @@ def _execute_file_tool_step(
         elapsed=elapsed,
         using_preview_bonus=using_preview_bonus,
         web_cache_hit=(cached_web is not None),
+        counted_as_recovery=counted_as_recovery,
+        skip_read_charge=skip_read_charge,
     )
     return output, elapsed
 
@@ -880,6 +1081,7 @@ def run_bounded_file_tool_loop(
     require_page_preview: bool = False,
     prior_draft_plan: str | None = None,
     allow_clarification: bool = True,
+    loop_profile: str | None = None,
 ) -> ToolLoopResult:
     """Run file, workspace, and WP read tools (with parallel batching) in one bounded turn."""
     content = initial_content or ""
@@ -898,12 +1100,26 @@ def run_bounded_file_tool_loop(
 
     loop_tools = tools or _default_tools()
     memory = valid_context(context, actor=actor, channel=channel, conversation_id=conversation_id)
-    policy = _file_loop_policy()
-    effective_wall_max = (
-        policy.max_wall_seconds if policy.max_wall_seconds is not None else policy.max_seconds
+    resolved_profile = loop_profile or ("wp_file_pre_clarify" if read_only_only else "wp_file")
+    policy = _file_loop_policy(resolved_profile) if resolved_profile != "wp_file" else _file_loop_policy()
+    dynamic = DynamicLoopController(
+        policy.profile,
+        override_locks=policy.override_locks,
+        base_calls=policy.max_calls,
+        base_reads=policy.max_reads,
+        base_searches=policy.max_searches,
+        base_web_searches=policy.max_web_searches,
+        base_web_fetches=policy.max_web_fetches,
+        base_web_seconds=policy.max_web_seconds,
+        base_tool_seconds=policy.max_seconds,
+        base_wall_seconds=policy.max_wall_seconds,
+        base_total_bytes=policy.max_total_bytes,
+        base_recovery_retries=policy.max_recovery_retries,
+        read_only_tools=READ_ONLY_TOOLS,
+        authoring_tools=WORKSPACE_MUTATING_TOOLS,
     )
     max_nudges = int(_facade_attr("FILE_LOOP_MAX_CONTINUATION_NUDGES", FILE_LOOP_MAX_CONTINUATION_NUDGES))
-    controller = WpLoopController(on_progress, max_nudges, require_page_preview)
+    controller = WpLoopController(on_progress, max_nudges, require_page_preview, dynamic=dynamic)
     if require_page_preview and prior_draft_plan and REVIEW_PLAN_RE.fullmatch(prior_draft_plan):
         controller.draft_plan = prior_draft_plan
         controller.draft_site = memory.get("site_id")
@@ -913,12 +1129,18 @@ def run_bounded_file_tool_loop(
             memory["site_id"] = resolve_single_site(actor)
     loop_state = FileLoopState()
     builder = LoopResultBuilder(
-        budget=LoopBudget(policy=policy),
+        budget=LoopBudget(
+            policy=policy,
+            dynamic=dynamic,
+            on_extension=controller.emit_budget_extension,
+        ),
         site_id=memory.get("site_id"),
         operation_ids=list(memory.get("operation_ids", [])),
         include_file_fields=True,
         completed_tools=loop_state.completed_tools,
         draft_plan_id=controller.draft_plan,
+        read_files=loop_state.read_files,
+        discovery_notes=loop_state.discovery_notes,
     )
     phase_completer = _PhaseCompleter(complete, complete_deep, on_phase_change)
     next_content = content
@@ -934,6 +1156,17 @@ def run_bounded_file_tool_loop(
     loop_wall_start = time.perf_counter()
     if require_action:
         controller.status("running", "WordPress-uppgift påbörjad", f"Nästa: {controller.next_step}")
+
+    def _try_extend_budget(trigger: str) -> bool:
+        ext = dynamic.maybe_extend(
+            trigger,
+            wall_elapsed_s=builder.budget.wall_seconds,
+            tool_elapsed_s=builder.budget.tool_seconds,
+        )
+        if ext is None:
+            return False
+        controller.emit_budget_extension(ext)
+        return True
 
     def _partial(stop_reason: str, reason: str | None = None, exc: Exception | None = None) -> ToolLoopResult:
         if controller.draft_site:
@@ -951,14 +1184,17 @@ def run_bounded_file_tool_loop(
         budget_desc: str,
         *,
         is_timeout: bool = False,
+        stop_reason_override: str | None = None,
+        emit_status: bool = True,
     ) -> ToolLoopResult:
         fb_reason = reason
+        is_breaker = stop_reason_override in {"anti_loop", "stagnation"}
         if require_action:
             if controller.draft_site:
                 builder.site_id = controller.draft_site
             elif not builder.site_id:
                 fb_reason = "Ange vilken WordPress-sajt uppgiften gäller." + (f" {reason}" if reason else "")
-            fb_reason = controller.partial(fb_reason)
+            fb_reason = controller.partial(fb_reason, emit_status=emit_status and not is_breaker)
         return _finish_file_on_budget(
             builder=builder,
             messages=messages,
@@ -968,6 +1204,19 @@ def run_bounded_file_tool_loop(
             budget_desc=budget_desc,
             is_timeout=is_timeout,
             fallback_reason=fb_reason,
+            stop_reason_override=stop_reason_override,
+            emit_status=emit_status,
+        )
+
+    def _finish_breaker(breaker_reason: str, detail: str | None = None) -> ToolLoopResult:
+        resolved = breaker_reason if breaker_reason in {"anti_loop", "stagnation"} else "call_budget"
+        desc = detail or ("Loop-skydd aktiverat" if resolved == "anti_loop" else "Stagnationsskydd aktiverat")
+        controller.emit_breaker_stop(resolved, desc)
+        return _finish_budget(
+            f"Verktygsloopen stoppades av säkerhetsskydd ({desc}).",
+            desc,
+            stop_reason_override=resolved,
+            emit_status=False,
         )
 
     def _wall_elapsed() -> float:
@@ -1050,6 +1299,20 @@ def run_bounded_file_tool_loop(
         ok_flag = output.data.get("ok") is True
         if ok_flag:
             loop_state.record_completed(cname)
+            if cname in {"wp_read_theme_plugin_file", "wp_workspace_read_file"}:
+                rel_read = output.data.get("path") or cargs.get("path")
+                if isinstance(rel_read, str) and rel_read.strip():
+                    loop_state.record_read_file(rel_read)
+                    if output.data.get("truncated") is True:
+                        loop_state.record_discovery_note(f"read:{rel_read.strip()} (truncated)")
+            elif cname in {"wp_open_review_workspace", "wp_workspace_fork"}:
+                opened_pid = output.data.get("plan_id")
+                if isinstance(opened_pid, str) and REVIEW_PLAN_RE.fullmatch(opened_pid):
+                    loop_state.record_discovery_note(f"workspace:{opened_pid}")
+            elif cname == "wp_theme_overview" and builder.review_meta.theme_slug:
+                loop_state.record_discovery_note(f"theme:{builder.review_meta.theme_slug}")
+            elif cname == "wp_preview_page" and builder.review_meta.preview_path:
+                loop_state.record_discovery_note(f"preview:{builder.review_meta.preview_path}")
         if (
             ok_flag
             and cname in WORKSPACE_MUTATING_TOOLS
@@ -1084,14 +1347,15 @@ def run_bounded_file_tool_loop(
         while _has_tool_directive(next_content, allowed_names=_ALL_WP_TOOL_NAMES) and not (
             require_action and _CLARIFY_TAG_ANY_RE.search(next_content or "")
         ):
-            if require_action and _wall_elapsed() >= effective_wall_max:
-                if builder.results:
-                    return _finish_budget(
-                        "Tidsgränsen är nådd.",
-                        f"max {int(effective_wall_max)} sekunder totalt",
-                        is_timeout=True,
-                    )
-                return _partial("time_budget", "Tidsgränsen är nådd.")
+            if require_action and _wall_elapsed() >= builder.budget.effective_max_wall_seconds:
+                if not _try_extend_budget("wall_seconds") or _wall_elapsed() >= builder.budget.effective_max_wall_seconds:
+                    if builder.results:
+                        return _finish_budget(
+                            "Tidsgränsen är nådd.",
+                            f"max {int(builder.budget.effective_max_wall_seconds)} sekunder totalt",
+                            is_timeout=True,
+                        )
+                    return _partial("time_budget", "Tidsgränsen är nådd.")
             steered, next_content, steer_err = _steer_at_checkpoint()
             if steer_err is not None:
                 return steer_err
@@ -1111,8 +1375,8 @@ def run_bounded_file_tool_loop(
                     completer=phase_completer.select(reads=builder.budget.reads, calls=builder.budget.calls),
                     builder=builder,
                     malformed_retries=malformed_retries,
-                    max_calls=policy.max_calls,
-                    max_seconds=policy.max_seconds,
+                    max_calls=builder.budget.effective_max_calls,
+                    max_seconds=builder.budget.effective_max_seconds,
                 )
                 if retried:
                     continue
@@ -1130,7 +1394,8 @@ def run_bounded_file_tool_loop(
             if read_only_only and name not in READ_ONLY_TOOLS:
                 clarify_rejections += 1
                 builder.budget.total_attempts += 1
-                step_num = min(builder.budget.calls + 1, policy.max_calls)
+                eff_calls = builder.budget.effective_max_calls
+                step_num = min(builder.budget.calls + 1, eff_calls)
                 step_id = f"wp-file-step-{step_num}"
                 tool_label = WP_TOOL_LABELS.get(name, name)
                 safe_site = builder.safe_site_id
@@ -1145,7 +1410,7 @@ def run_bounded_file_tool_loop(
                         label=tool_label,
                         phase="started",
                         step_index=step_num,
-                        step_total=policy.max_calls,
+                        step_total=eff_calls,
                         detail=start_detail,
                     ),
                 )
@@ -1173,7 +1438,7 @@ def run_bounded_file_tool_loop(
                         label=tool_label,
                         phase="failed",
                         step_index=step_num,
-                        step_total=policy.max_calls,
+                        step_total=eff_calls,
                         elapsed_ms=0,
                         provenance=provenance_for(name, output.data),
                         detail=safe_tool_detail(name, arguments, safe_site),
@@ -1212,18 +1477,20 @@ def run_bounded_file_tool_loop(
                 continue
 
             using_preview_bonus = False
-            if builder.budget.calls >= policy.max_calls:
+            if builder.budget.calls >= builder.budget.effective_max_calls:
+                _try_extend_budget("calls")
+            if builder.budget.calls >= builder.budget.effective_max_calls:
                 if (
                     name == "wp_preview_page"
                     and loop_state.patched_plan_id is not None
                     and not loop_state.preview_ran
                     and not loop_state.preview_bonus_used
-                    and builder.budget.tool_seconds <= policy.max_seconds
+                    and builder.budget.tool_seconds <= builder.budget.effective_max_seconds
                 ):
                     loop_state.preview_bonus_used = True
                     using_preview_bonus = True
                 else:
-                    if builder.budget.tool_seconds <= policy.max_seconds:
+                    if builder.budget.tool_seconds <= builder.budget.effective_max_seconds:
                         loop_state.preview_ran, loop_state.preview_bonus_used = _maybe_auto_preview(
                             loop_tools=loop_tools,
                             builder=builder,
@@ -1238,23 +1505,37 @@ def run_bounded_file_tool_loop(
                         )
                     return _finish_budget(
                         "Verktygsgränsen är nådd." if require_action else "Filverktygets gräns är nådd. Ingen fil ändrades.",
-                        f"max {policy.max_calls} anrop",
+                        f"max {builder.budget.effective_max_calls} anrop",
                     )
 
-            pre_limit = builder.budget.check_file_pre_call(name)
+            is_chunk_cont = dynamic.is_continuation_read(name, arguments, site_id=builder.safe_site_id)
+            pre_limit = builder.budget.check_file_pre_call(name, skip_read_check=is_chunk_cont)
+            if pre_limit is not None:
+                _pre_reason, _pre_desc, _pre_timeout = pre_limit
+                if _pre_timeout:
+                    if _try_extend_budget("tool_seconds"):
+                        pre_limit = builder.budget.check_file_pre_call(name, skip_read_check=is_chunk_cont)
+                elif name in READ_BUDGET_TOOLS and not is_chunk_cont:
+                    if _try_extend_budget("reads"):
+                        pre_limit = builder.budget.check_file_pre_call(name, skip_read_check=is_chunk_cont)
+                elif name in SEARCH_BUDGET_TOOLS:
+                    if _try_extend_budget("searches"):
+                        pre_limit = builder.budget.check_file_pre_call(name, skip_read_check=is_chunk_cont)
             if pre_limit is not None:
                 reason, budget_desc, is_timeout = pre_limit
+                eff_reads = builder.budget.effective_max_reads
+                eff_calls = builder.budget.effective_max_calls
                 if (
                     not is_timeout
-                    and policy.max_reads is not None
+                    and eff_reads is not None
                     and name in READ_BUDGET_TOOLS
-                    and builder.budget.reads >= policy.max_reads
+                    and builder.budget.reads >= eff_reads
                     and read_budget_rejections == 0
-                    and builder.budget.calls < policy.max_calls
+                    and builder.budget.calls < eff_calls
                 ):
                     read_budget_rejections += 1
                     builder.budget.total_attempts += 1
-                    step_num = min(builder.budget.calls + 1, policy.max_calls)
+                    step_num = min(builder.budget.calls + 1, eff_calls)
                     step_id = f"wp-file-step-{step_num}"
                     tool_label = WP_TOOL_LABELS.get(name, name)
                     safe_site = builder.safe_site_id
@@ -1269,15 +1550,15 @@ def run_bounded_file_tool_loop(
                             label=tool_label,
                             phase="started",
                             step_index=step_num,
-                            step_total=policy.max_calls,
+                            step_total=eff_calls,
                             detail=start_detail,
                         ),
                     )
                     err = error_payload("ReadBudgetExceeded")
-                    err["max_reads"] = policy.max_reads
+                    err["max_reads"] = eff_reads
                     err["reads"] = builder.budget.reads
                     err["hint"] = (
-                        f"Läsgränsen ({policy.max_reads} läsningar) är nådd. "
+                        f"Läsgränsen ({eff_reads} läsningar) är nådd. "
                         "Gör inga fler läsningar — använd redan lästa data för att skriva diff/ändring "
                         "(t.ex. wp_workspace_patch_file / wp_propose_file_edit) eller sammanfatta resultaten tydligt."
                     )
@@ -1298,7 +1579,7 @@ def run_bounded_file_tool_loop(
                             label=tool_label,
                             phase="failed",
                             step_index=step_num,
-                            step_total=policy.max_calls,
+                            step_total=eff_calls,
                             elapsed_ms=0,
                             provenance=provenance_for(name, output.data),
                             detail=safe_tool_detail(name, arguments, safe_site),
@@ -1316,7 +1597,7 @@ def run_bounded_file_tool_loop(
                         builder.budget.add_cost(cost)
                     except Exception as exc:
                         if require_action:
-                            if _wall_elapsed() >= effective_wall_max:
+                            if _wall_elapsed() >= builder.budget.effective_max_wall_seconds:
                                 return _partial("time_budget", "Tidsgränsen är nådd.", exc)
                             return _partial("incomplete", "Modellen kunde inte välja nästa steg.", exc)
                         return builder.build(
@@ -1341,7 +1622,8 @@ def run_bounded_file_tool_loop(
             ):
                 return _partial("incomplete", "En fortsättning verifierar först det redan sparade utkastet.")
 
-            remaining_calls = max(0, policy.max_calls - builder.budget.calls)
+            eff_calls = builder.budget.effective_max_calls
+            remaining_calls = max(0, eff_calls - builder.budget.calls)
             raw_batch = (
                 _leading_parallel_batch(
                     parsed_calls,
@@ -1353,18 +1635,22 @@ def run_bounded_file_tool_loop(
             )
             runnable_batch: list[tuple[str, dict[str, Any]]] = []
             if len(raw_batch) >= 2:
+                eff_reads = builder.budget.effective_max_reads
+                eff_searches = builder.budget.effective_max_searches
                 reads_rem = (
-                    max(0, policy.max_reads - builder.budget.reads)
-                    if policy.max_reads is not None
+                    max(0, eff_reads - builder.budget.reads)
+                    if eff_reads is not None
                     else 99
                 )
                 searches_rem = (
-                    max(0, policy.max_searches - builder.budget.searches)
-                    if policy.max_searches is not None
+                    max(0, eff_searches - builder.budget.searches)
+                    if eff_searches is not None
                     else 99
                 )
                 for cname, cargs in raw_batch:
-                    if cname in READ_BUDGET_TOOLS:
+                    if cname in READ_BUDGET_TOOLS and not dynamic.is_continuation_read(
+                        cname, cargs, site_id=builder.safe_site_id
+                    ):
                         if reads_rem <= 0:
                             break
                         reads_rem -= 1
@@ -1377,7 +1663,8 @@ def run_bounded_file_tool_loop(
             if len(runnable_batch) >= 2:
                 batch_id = f"wp-file-batch-{secrets.token_hex(4)}"
                 batch_size = len(runnable_batch)
-                base_step = min(builder.budget.calls + 1, policy.max_calls)
+                eff_calls = builder.budget.effective_max_calls
+                base_step = min(builder.budget.calls + 1, eff_calls)
                 safe_site = builder.safe_site_id
                 state_lock = threading.Lock()
                 batch_step_ids: list[str] = []
@@ -1386,7 +1673,7 @@ def run_bounded_file_tool_loop(
 
                 for idx, (cname, cargs) in enumerate(runnable_batch):
                     builder.budget.total_attempts += 1
-                    item_step_num = min(base_step + idx, policy.max_calls)
+                    item_step_num = min(base_step + idx, eff_calls)
                     item_step_id = f"wp-file-step-{item_step_num}"
                     item_label = WP_TOOL_LABELS.get(cname, cname)
                     batch_step_nums.append(item_step_num)
@@ -1403,7 +1690,7 @@ def run_bounded_file_tool_loop(
                             label=item_label,
                             phase="started",
                             step_index=item_step_num,
-                            step_total=policy.max_calls,
+                            step_total=eff_calls,
                             detail=safe_tool_detail(cname, cargs, safe_site),
                             batch_id=batch_id,
                             batch_size=batch_size,
@@ -1418,19 +1705,41 @@ def run_bounded_file_tool_loop(
                     *,
                     item_site: str | None = safe_site,
                     lock: threading.Lock = state_lock,
-                ) -> tuple[int, ToolOutput, str, float, int | None]:
+                    step_nums: list[int] = batch_step_nums,
+                ) -> tuple[int, ToolOutput, str, float, int | None, CallDecision | None, int]:
                     with lock:
                         w_key = web_cache_key(cname, cargs)
                         is_web_cached = w_key is not None and w_key in loop_state.web_cache
                         pre_web = None if is_web_cached else builder.budget.check_web_pre_call(cname)
                         if pre_web is not None:
+                            err_t = str(pre_web.get("error_class") or "")
+                            trig = (
+                                "web_searches"
+                                if err_t == "WebSearchBudgetExceeded"
+                                else ("web_fetches" if err_t == "WebFetchBudgetExceeded" else "web_seconds")
+                            )
+                            if _try_extend_budget(trig):
+                                pre_web = builder.budget.check_web_pre_call(cname)
+                        if pre_web is not None:
                             out_item = ToolOutput(pre_web, site_id=item_site)
                             builder.budget.calls += 1
+                            dec_web = dynamic.record_call(
+                                cname,
+                                cargs,
+                                ok=False,
+                                error_class=error_class_token(pre_web.get("error_class")) or "WebBudgetExceeded",
+                                data=out_item.data,
+                                site_id=item_site,
+                                is_read_only=(cname in READ_ONLY_TOOLS),
+                                is_mutating=False,
+                                wall_elapsed_s=builder.budget.wall_seconds,
+                                tool_elapsed_s=builder.budget.tool_seconds,
+                            )
                             out_item, encoded_item = builder.budget.enforce_result_size(
                                 out_item, fallback_site_id=item_site, tool_name=cname
                             )
                             reads_snap = builder.budget.reads if cname in READ_BUDGET_TOOLS else None
-                            return idx, out_item, encoded_item, 0.0, reads_snap
+                            return idx, out_item, encoded_item, 0.0, reads_snap, dec_web, step_retries.get(step_nums[idx], 0)
 
                         r_key = (
                             read_cache_key(
@@ -1460,6 +1769,18 @@ def run_bounded_file_tool_loop(
                                 elapsed_item = _monotonic() - started_item
                                 with lock:
                                     err_cls_i = error_class_token(out_item.data.get("error_class")) or "ToolFailed"
+                                    dec_denied = dynamic.record_call(
+                                        cname,
+                                        cargs,
+                                        ok=False,
+                                        error_class=err_cls_i,
+                                        data=out_item.data,
+                                        site_id=item_site,
+                                        is_read_only=(cname in READ_ONLY_TOOLS),
+                                        is_mutating=False,
+                                        wall_elapsed_s=builder.budget.wall_seconds,
+                                        tool_elapsed_s=builder.budget.tool_seconds + elapsed_item,
+                                    )
                                     builder.budget.record_file_call(
                                         cname,
                                         ok=False,
@@ -1467,12 +1788,14 @@ def run_bounded_file_tool_loop(
                                         elapsed=elapsed_item,
                                         using_preview_bonus=False,
                                         web_cache_hit=False,
+                                        counted_as_recovery=dec_denied.counted_as_recovery,
                                     )
                                     out_item, encoded_item = builder.budget.enforce_result_size(
                                         out_item, fallback_site_id=item_site, tool_name=cname
                                     )
                                     reads_snap = builder.budget.reads if cname in READ_BUDGET_TOOLS else None
-                                return idx, out_item, encoded_item, elapsed_item, reads_snap
+                                    retry_i = step_retries.get(step_nums[idx], 0)
+                                return idx, out_item, encoded_item, elapsed_item, reads_snap, dec_denied, retry_i
                         try:
                             out_item = loop_tools.execute(
                                 cname,
@@ -1493,29 +1816,53 @@ def run_bounded_file_tool_loop(
                                 loop_state.read_cache[r_key] = out_item
                             if w_key is not None:
                                 loop_state.web_cache[w_key] = out_item
-                        builder.budget.record_file_call(
+                        is_empty_i = _is_empty_or_failed_result(cname, out_item.data) if raw_ok_i else False
+                        dec_i = dynamic.record_call(
+                            cname,
+                            cargs,
+                            ok=raw_ok_i,
+                            error_class=raw_err_i,
+                            is_empty=is_empty_i,
+                            data=out_item.data,
+                            site_id=out_item.site_id or item_site,
+                            is_read_only=(cname in READ_ONLY_TOOLS),
+                            is_mutating=False,
+                            wall_elapsed_s=builder.budget.wall_seconds,
+                            tool_elapsed_s=builder.budget.tool_seconds + elapsed_item,
+                        )
+                        is_rec_i = builder.budget.record_file_call(
                             cname,
                             ok=raw_ok_i,
                             error_class=raw_err_i,
                             elapsed=elapsed_item,
                             using_preview_bonus=False,
                             web_cache_hit=(cached_web is not None),
+                            counted_as_recovery=dec_i.counted_as_recovery,
+                            skip_read_charge=dec_i.is_continuation_chunk,
                         )
+                        s_num = step_nums[idx]
+                        if is_rec_i:
+                            step_retries[s_num] = step_retries.get(s_num, 0) + 1
+                            retry_i = step_retries[s_num]
+                        else:
+                            retry_i = step_retries.get(s_num, 0)
+                            if raw_ok_i:
+                                step_retries.pop(s_num, None)
                         out_item, encoded_item = builder.budget.enforce_result_size(
                             out_item, fallback_site_id=item_site, tool_name=cname
                         )
                         reads_snap = builder.budget.reads if cname in READ_BUDGET_TOOLS else None
-                    return idx, out_item, encoded_item, elapsed_item, reads_snap
+                    return idx, out_item, encoded_item, elapsed_item, reads_snap, dec_i, retry_i
 
-                completed_file_items: dict[int, tuple[ToolOutput, str, float, int | None]] = {}
+                completed_file_items: dict[int, tuple[ToolOutput, str, float, int | None, CallDecision | None]] = {}
                 with ThreadPoolExecutor(max_workers=4) as executor:
                     fut_map = {
                         executor.submit(_run_file_item, idx, cname, cargs): idx
                         for idx, (cname, cargs) in enumerate(runnable_batch)
                     }
                     for fut in as_completed(fut_map):
-                        idx, out_item, encoded_item, elapsed_item, reads_snap = fut.result()
-                        completed_file_items[idx] = (out_item, encoded_item, elapsed_item, reads_snap)
+                        idx, out_item, encoded_item, elapsed_item, reads_snap, dec_i, retry_i = fut.result()
+                        completed_file_items[idx] = (out_item, encoded_item, elapsed_item, reads_snap, dec_i)
                         cname, cargs = runnable_batch[idx]
                         ok_i = out_item.data.get("ok") is True
                         err_i = (
@@ -1534,7 +1881,7 @@ def run_bounded_file_tool_loop(
                                 label=batch_labels[idx],
                                 phase="completed" if ok_i else "failed",
                                 step_index=batch_step_nums[idx],
-                                step_total=policy.max_calls,
+                                step_total=builder.budget.effective_max_calls,
                                 elapsed_ms=int(elapsed_item * 1000),
                                 provenance=provenance_for(cname, out_item.data),
                                 detail=safe_tool_detail(cname, cargs, done_site_i),
@@ -1542,23 +1889,32 @@ def run_bounded_file_tool_loop(
                                 error_class=err_i,
                                 batch_id=batch_id,
                                 batch_size=batch_size,
-                                retry_count=step_retries.get(batch_step_nums[idx], 0),
+                                retry_count=retry_i,
                             ),
                         )
 
                 messages.append({"role": "assistant", "content": next_content[:16000]})
                 injected_hints: list[str] = []
+                batch_breaker: str | None = None
                 for idx, (cname, cargs) in enumerate(runnable_batch):
-                    out_item, encoded_item, _elapsed_item, _reads_snap = completed_file_items[idx]
+                    out_item, encoded_item, _elapsed_item, _reads_snap, dec_i = completed_file_items[idx]
                     _record_post_tool(cname, cargs, out_item)
                     messages.append(_file_tool_result_message(cname, encoded_item))
                     if same_tool_streak >= 2 and last_strategy_hint and last_strategy_hint not in injected_hints:
                         injected_hints.append(last_strategy_hint)
+                    if dec_i is not None:
+                        if dec_i.strategy_hint and dec_i.strategy_hint not in injected_hints:
+                            injected_hints.append(dec_i.strategy_hint)
+                        if not dec_i.allow_continue and dec_i.breaker_reason and batch_breaker is None:
+                            batch_breaker = dec_i.breaker_reason
                 for h_msg in injected_hints:
                     messages.append({"role": "system", "content": h_msg})
+                if batch_breaker in {"anti_loop", "stagnation", "hard_ceiling"}:
+                    return _finish_breaker(batch_breaker, dynamic.breaker_detail)
             else:
                 builder.budget.total_attempts += 1
-                step_num = min(builder.budget.calls + 1, policy.max_calls)
+                eff_calls = builder.budget.effective_max_calls
+                step_num = min(builder.budget.calls + 1, eff_calls)
                 step_id = f"wp-file-step-{step_num}"
                 tool_label = WP_TOOL_LABELS.get(name, name)
                 safe_site = builder.safe_site_id
@@ -1575,7 +1931,7 @@ def run_bounded_file_tool_loop(
                         label=tool_label,
                         phase="started",
                         step_index=step_num,
-                        step_total=policy.max_calls,
+                        step_total=eff_calls,
                         detail=start_detail,
                         retry_count=current_retry,
                     ),
@@ -1585,11 +1941,21 @@ def run_bounded_file_tool_loop(
                 w_key = web_cache_key(name, arguments)
                 is_web_cached = w_key is not None and w_key in loop_state.web_cache
                 pre_web = None if is_web_cached else builder.budget.check_web_pre_call(name)
+                if pre_web is not None:
+                    err_t = str(pre_web.get("error_class") or "")
+                    trig = (
+                        "web_searches"
+                        if err_t == "WebSearchBudgetExceeded"
+                        else ("web_fetches" if err_t == "WebFetchBudgetExceeded" else "web_seconds")
+                    )
+                    if _try_extend_budget(trig):
+                        pre_web = builder.budget.check_web_pre_call(name)
                 spec = TOOL_REGISTRY.get(name)
                 duplicate = require_action and spec is not None and (
                     spec.mutates_workspace or spec.plan_kind is not None
                     or name in {"web_research_start", "wp_open_review_workspace"}
                 ) and not controller.allow_mutation(name, safe_site, arguments)
+                decision_sink: list[CallDecision] = []
                 if duplicate:
                     output = ToolOutput({
                         **error_payload("DuplicateWorkspaceStep", site_id=safe_site),
@@ -1597,10 +1963,40 @@ def run_bounded_file_tool_loop(
                     }, site_id=safe_site)
                     elapsed = 0.0
                     builder.budget.calls += 1
+                    decision_sink.append(
+                        dynamic.record_call(
+                            name,
+                            arguments,
+                            ok=False,
+                            error_class="DuplicateWorkspaceStep",
+                            data=output.data,
+                            site_id=safe_site,
+                            is_read_only=False,
+                            is_mutating=True,
+                            using_preview_bonus=using_preview_bonus,
+                            wall_elapsed_s=builder.budget.wall_seconds,
+                            tool_elapsed_s=builder.budget.tool_seconds,
+                        )
+                    )
                 elif pre_web is not None:
                     output = ToolOutput(pre_web, site_id=safe_site)
                     elapsed = 0.0
                     builder.budget.calls += 1
+                    decision_sink.append(
+                        dynamic.record_call(
+                            name,
+                            arguments,
+                            ok=False,
+                            error_class=error_class_token(pre_web.get("error_class")) or "WebBudgetExceeded",
+                            data=output.data,
+                            site_id=safe_site,
+                            is_read_only=(name in READ_ONLY_TOOLS),
+                            is_mutating=False,
+                            using_preview_bonus=using_preview_bonus,
+                            wall_elapsed_s=builder.budget.wall_seconds,
+                            tool_elapsed_s=builder.budget.tool_seconds,
+                        )
+                    )
                 else:
                     output, elapsed = _execute_file_tool_step(
                         loop_tools=loop_tools,
@@ -1614,7 +2010,10 @@ def run_bounded_file_tool_loop(
                         web_cache=loop_state.web_cache,
                         budget=builder.budget,
                         using_preview_bonus=using_preview_bonus,
+                        dynamic=dynamic,
+                        decision_sink=decision_sink,
                     )
+                step_decision = decision_sink[0] if decision_sink else None
                 if require_page_preview:
                     _record_evidence(name, output)
                 raw_output = output
@@ -1636,7 +2035,10 @@ def run_bounded_file_tool_loop(
                     not ok
                     and builder.budget.calls == calls_before
                     and not using_preview_bonus
-                    and err_cls in RECOVERY_ERROR_CLASSES
+                    and (
+                        (step_decision is not None and step_decision.counted_as_recovery)
+                        or err_cls in RECOVERY_ERROR_CLASSES
+                    )
                 )
                 if recovery_stayed:
                     step_retries[step_num] = current_retry + 1
@@ -1658,7 +2060,7 @@ def run_bounded_file_tool_loop(
                         label=tool_label,
                         phase="completed" if ok else "failed",
                         step_index=step_num,
-                        step_total=policy.max_calls,
+                        step_total=builder.budget.effective_max_calls,
                         elapsed_ms=int(elapsed * 1000),
                         provenance=provenance_for(name, output.data),
                         detail=safe_tool_detail(name, arguments, done_site),
@@ -1673,8 +2075,22 @@ def run_bounded_file_tool_loop(
                 )
 
                 _append_file_tool_message(messages, next_content=next_content, name=name, encoded=encoded)
+                injected_single: set[str] = set()
                 if same_tool_streak >= 2 and last_strategy_hint:
                     messages.append({"role": "system", "content": last_strategy_hint})
+                    injected_single.add(last_strategy_hint)
+                if (
+                    step_decision is not None
+                    and step_decision.strategy_hint
+                    and step_decision.strategy_hint not in injected_single
+                ):
+                    messages.append({"role": "system", "content": step_decision.strategy_hint})
+                if (
+                    step_decision is not None
+                    and not step_decision.allow_continue
+                    and step_decision.breaker_reason in {"anti_loop", "stagnation", "hard_ceiling"}
+                ):
+                    return _finish_breaker(step_decision.breaker_reason, dynamic.breaker_detail)
 
             if require_action and before_tool is not None and not controller.preview_verified:
                 steered, next_content, steer_err = _steer_at_checkpoint()
@@ -1688,11 +2104,19 @@ def run_bounded_file_tool_loop(
 
             wall_elapsed = _wall_elapsed()
             builder.budget.wall_seconds = wall_elapsed
-            tool_over = builder.budget.tool_seconds - policy.max_seconds
-            wall_over = wall_elapsed - effective_wall_max
+            tool_over = builder.budget.tool_seconds - builder.budget.effective_max_seconds
+            wall_over = wall_elapsed - builder.budget.effective_max_wall_seconds
+            if tool_over > 0:
+                if _try_extend_budget("tool_seconds"):
+                    tool_over = builder.budget.tool_seconds - builder.budget.effective_max_seconds
+                    wall_over = wall_elapsed - builder.budget.effective_max_wall_seconds
+            if wall_over > 0:
+                if _try_extend_budget("wall_seconds"):
+                    tool_over = builder.budget.tool_seconds - builder.budget.effective_max_seconds
+                    wall_over = wall_elapsed - builder.budget.effective_max_wall_seconds
             if tool_over > 0 or wall_over > 0:
                 overtime = max(tool_over, wall_over)
-                grace = min(15.0, policy.max_seconds * 0.25)
+                grace = min(15.0, builder.budget.effective_max_seconds * 0.25)
                 if (
                     loop_state.patched_plan_id is not None
                     and not loop_state.preview_ran
@@ -1713,9 +2137,9 @@ def run_bounded_file_tool_loop(
                     )
                 builder.results.append(error_payload("ToolTimeBudgetExceeded"))
                 timeout_desc = (
-                    f"max {int(effective_wall_max)} sekunder totalt"
+                    f"max {int(builder.budget.effective_max_wall_seconds)} sekunder totalt"
                     if (wall_over > 0 and tool_over <= 0)
-                    else f"max {int(policy.max_seconds)} sekunder"
+                    else f"max {int(builder.budget.effective_max_seconds)} sekunder"
                 )
                 return _finish_budget(
                     "Tidsgränsen är nådd." if require_action else "Tidsgränsen för filverktyg nåddes. Ingen fil ändrades.",
@@ -1733,7 +2157,7 @@ def run_bounded_file_tool_loop(
                 builder.budget.add_cost(cost)
             except Exception as exc:
                 if require_action:
-                    if _wall_elapsed() >= effective_wall_max:
+                    if _wall_elapsed() >= builder.budget.effective_max_wall_seconds:
                         return _partial("time_budget", "Tidsgränsen är nådd.", exc)
                     return _partial("incomplete", "Modellen kunde inte välja nästa steg.", exc)
                 return builder.build(
@@ -1768,9 +2192,9 @@ def run_bounded_file_tool_loop(
             if (
                 not verify_nudge_sent
                 and controller.replans < max_nudges
-                and builder.budget.calls < policy.max_calls
-                and builder.budget.tool_seconds <= policy.max_seconds
-                and wall_elapsed <= effective_wall_max
+                and builder.budget.calls < builder.budget.effective_max_calls
+                and builder.budget.tool_seconds <= builder.budget.effective_max_seconds
+                and wall_elapsed <= builder.budget.effective_max_wall_seconds
                 and not _EXPLICIT_BLOCKER_RE.search(next_content or "")
             ):
                 verify_nudge_sent = True
@@ -1807,8 +2231,8 @@ def run_bounded_file_tool_loop(
                 not loop_state.preview_ran
                 and not loop_state.checks_ran
                 and not loop_state.preview_bonus_used
-                and builder.budget.tool_seconds <= policy.max_seconds
-                and wall_elapsed <= effective_wall_max
+                and builder.budget.tool_seconds <= builder.budget.effective_max_seconds
+                and wall_elapsed <= builder.budget.effective_max_wall_seconds
             ):
                 loop_state.preview_ran, loop_state.preview_bonus_used = _maybe_auto_preview(
                     loop_tools=loop_tools,
@@ -1826,9 +2250,9 @@ def run_bounded_file_tool_loop(
         if (
             controller.replans < max_nudges
             and (builder.budget.calls >= 1 or require_action)
-            and builder.budget.calls < policy.max_calls
-            and builder.budget.tool_seconds <= policy.max_seconds
-            and wall_elapsed <= effective_wall_max
+            and builder.budget.calls < builder.budget.effective_max_calls
+            and builder.budget.tool_seconds <= builder.budget.effective_max_seconds
+            and wall_elapsed <= builder.budget.effective_max_wall_seconds
             and (require_page_preview or not _has_plan_or_preview())
             and not (
                 _can_clarify(next_content) if require_action else _CLARIFY_TAG_ANY_RE.search(next_content or "")
@@ -1908,9 +2332,9 @@ def run_bounded_file_tool_loop(
     if (require_page_preview or (require_action and (
         not loop_state.completed_tools or _PROMISE_NEXT_ACTION_RE.search(next_content or "")
     ))) and not _can_clarify(next_content):
-        if _wall_elapsed() >= effective_wall_max or builder.budget.tool_seconds >= policy.max_seconds:
+        if _wall_elapsed() >= builder.budget.effective_max_wall_seconds or builder.budget.tool_seconds >= builder.budget.effective_max_seconds:
             return _partial("time_budget", "Tidsgränsen är nådd.")
-        if builder.budget.calls >= policy.max_calls:
+        if builder.budget.calls >= builder.budget.effective_max_calls:
             return _partial("call_budget", "Verktygsgränsen är nådd.")
         return _partial("incomplete")
     if not (next_content or "").strip():

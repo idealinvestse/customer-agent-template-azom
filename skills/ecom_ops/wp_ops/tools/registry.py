@@ -14,7 +14,11 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
-from ecom_ops.wp_ops.tools.types import FILE_LOOP_MAX_READS, ToolOutput
+from ecom_ops.wp_ops.tools.types import (
+    FILE_LOOP_HARD_MAX_READS,
+    FILE_LOOP_MAX_READS,
+    ToolOutput,
+)
 from ecom_ops.wp_ops.tools.validation import short_text
 
 OutcomeFn = Callable[[dict[str, Any], int | None], str]
@@ -103,10 +107,11 @@ def read_budget_outcome(
 
     def _fmt(data: dict[str, Any], reads: int | None) -> str:
         if reads is not None:
+            cap = FILE_LOOP_HARD_MAX_READS if reads > FILE_LOOP_MAX_READS else FILE_LOOP_MAX_READS
             if parenthesized:
-                base = f"{verb} (läsning {reads}/{FILE_LOOP_MAX_READS})"
+                base = f"{verb} (läsning {reads}/{cap})"
             else:
-                base = f"{verb} {reads}/{FILE_LOOP_MAX_READS}"
+                base = f"{verb} {reads}/{cap}"
         else:
             base = fallback or f"{verb} klar"
         if with_truncated and data.get("truncated") is True:

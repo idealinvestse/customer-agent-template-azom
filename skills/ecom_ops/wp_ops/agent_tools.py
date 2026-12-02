@@ -15,6 +15,21 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from ecom_ops.agent_loop_controller import (
+    BudgetExtension as BudgetExtension,
+)
+from ecom_ops.agent_loop_controller import (
+    CallDecision as CallDecision,
+)
+from ecom_ops.agent_loop_controller import (
+    DynamicLoopController as DynamicLoopController,
+)
+from ecom_ops.agent_loop_controller import (
+    LoopProfileConfig as LoopProfileConfig,
+)
+from ecom_ops.agent_loop_controller import (
+    load_loop_profiles as load_loop_profiles,
+)
 from ecom_ops.audit import log_action
 from ecom_ops.wp_ops.config import is_mock_mode, ssh_files_enabled
 from ecom_ops.wp_ops.file_changes import (
@@ -209,6 +224,27 @@ from ecom_ops.wp_ops.tools.scrub import (
     scrub_keep_newlines,
 )
 from ecom_ops.wp_ops.tools.types import (
+    FILE_LOOP_HARD_MAX_CALLS as FILE_LOOP_HARD_MAX_CALLS,
+)
+from ecom_ops.wp_ops.tools.types import (
+    FILE_LOOP_HARD_MAX_READS as FILE_LOOP_HARD_MAX_READS,
+)
+from ecom_ops.wp_ops.tools.types import (
+    FILE_LOOP_HARD_MAX_RECOVERY_RETRIES as FILE_LOOP_HARD_MAX_RECOVERY_RETRIES,
+)
+from ecom_ops.wp_ops.tools.types import (
+    FILE_LOOP_HARD_MAX_SEARCHES as FILE_LOOP_HARD_MAX_SEARCHES,
+)
+from ecom_ops.wp_ops.tools.types import (
+    FILE_LOOP_HARD_MAX_SECONDS as FILE_LOOP_HARD_MAX_SECONDS,
+)
+from ecom_ops.wp_ops.tools.types import (
+    FILE_LOOP_HARD_MAX_TOTAL_BYTES as FILE_LOOP_HARD_MAX_TOTAL_BYTES,
+)
+from ecom_ops.wp_ops.tools.types import (
+    FILE_LOOP_HARD_MAX_WALL_SECONDS as FILE_LOOP_HARD_MAX_WALL_SECONDS,
+)
+from ecom_ops.wp_ops.tools.types import (
     FILE_LOOP_MAX_CALLS as FILE_LOOP_MAX_CALLS,
 )
 from ecom_ops.wp_ops.tools.types import (
@@ -275,7 +311,28 @@ from ecom_ops.wp_ops.tools.types import (
     SITE_ID_RE as _SITE_ID,
 )
 from ecom_ops.wp_ops.tools.types import (
+    SOFT_RECOVERY_ERROR_CLASSES as SOFT_RECOVERY_ERROR_CLASSES,
+)
+from ecom_ops.wp_ops.tools.types import (
+    TRANSIENT_READ_ERROR_CLASSES as TRANSIENT_READ_ERROR_CLASSES,
+)
+from ecom_ops.wp_ops.tools.types import (
     VARIANT_GROUP_RE as _VARIANT_GROUP,  # noqa: F401
+)
+from ecom_ops.wp_ops.tools.types import (
+    WP_TOOL_HARD_MAX_CALLS as WP_TOOL_HARD_MAX_CALLS,
+)
+from ecom_ops.wp_ops.tools.types import (
+    WP_TOOL_HARD_MAX_RECOVERY_RETRIES as WP_TOOL_HARD_MAX_RECOVERY_RETRIES,
+)
+from ecom_ops.wp_ops.tools.types import (
+    WP_TOOL_HARD_MAX_SECONDS as WP_TOOL_HARD_MAX_SECONDS,
+)
+from ecom_ops.wp_ops.tools.types import (
+    WP_TOOL_HARD_MAX_TOTAL_BYTES as WP_TOOL_HARD_MAX_TOTAL_BYTES,
+)
+from ecom_ops.wp_ops.tools.types import (
+    WP_TOOL_HARD_MAX_WALL_SECONDS as WP_TOOL_HARD_MAX_WALL_SECONDS,
 )
 from ecom_ops.wp_ops.tools.types import (
     WP_TOOL_MAX_AGE_SECONDS as WP_TOOL_MAX_AGE_SECONDS,

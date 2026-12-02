@@ -98,6 +98,7 @@ class ProgressEvent:
     retry_count: int = 0
     batch_id: str | None = None
     batch_size: int | None = None
+    budget_extended_to: int | None = None
 
     def sanitized(self) -> ProgressEvent:
         try:
@@ -117,6 +118,14 @@ class ProgressEvent:
                     batch_size_val = min(99, parsed_bs)
             except (TypeError, ValueError):
                 batch_size_val = None
+        budget_ext_val: int | None = None
+        if self.budget_extended_to is not None and not isinstance(self.budget_extended_to, bool):
+            try:
+                parsed_ext = int(self.budget_extended_to)
+                if parsed_ext >= 1:
+                    budget_ext_val = min(999, parsed_ext)
+            except (TypeError, ValueError):
+                budget_ext_val = None
         return replace(
             self,
             step_id=sanitize_status_fragment(self.step_id, max_len=80) or "step",
@@ -151,6 +160,7 @@ class ProgressEvent:
             retry_count=retry_val,
             batch_id=batch_id_val,
             batch_size=batch_size_val,
+            budget_extended_to=budget_ext_val,
         )
 
 
@@ -238,6 +248,66 @@ def progress_event_from_research_event(event: dict[str, Any]) -> ProgressEvent:
     )
 
 
+_BUDGET_ARROW_RE = re.compile(r"(?:→|->)\s*(\d{1,3})\b")
+_ANTI_LOOP_MARKERS = (
+    "anti_loop",
+    "anti-loop",
+    "stagnation",
+    "oscillation",
+    "loop-skydd",
+    "loop_skydd",
+    "loopskydd",
+    "loop_guard",
+    "loop-guard",
+)
+
+
+def _is_budget_extension_event(ev: ProgressEvent) -> bool:
+    """Return True when ``ev`` represents a non-failing loop budget extension."""
+    return (
+        ev.tool == "wp_loop_controller"
+        and ev.phase != "failed"
+        and (
+            ev.step_id.startswith("wp-budget-ext-")
+            or ev.budget_extended_to is not None
+            or ev.phase == "info"
+        )
+    )
+
+
+def _extract_budget_target(ev: ProgressEvent) -> int | None:
+    """Extract the expanded step total from a budget-extension or progress event."""
+    if ev.budget_extended_to is not None and ev.budget_extended_to > 0:
+        return ev.budget_extended_to
+    if ev.step_total is not None and ev.step_total > 0:
+        return ev.step_total
+    if _is_budget_extension_event(ev):
+        for text in (ev.outcome, ev.detail):
+            if not text:
+                continue
+            match = _BUDGET_ARROW_RE.search(text)
+            if match:
+                val = int(match.group(1))
+                if 1 <= val <= 999:
+                    return val
+    return None
+
+
+def _is_anti_loop_controller_failure(ev: ProgressEvent) -> bool:
+    """Return True when ``ev`` is a failed controller/loop-guard anti-loop termination."""
+    if ev.phase != "failed":
+        return False
+    is_controller = ev.tool in {"wp_loop_controller", "loop_controller"} or ev.step_id.startswith(
+        ("wp-file-controller", "wp-loop-", "loop-guard", "anti-loop")
+    )
+    if not is_controller:
+        return False
+    haystack = " ".join(
+        part for part in (ev.step_id, ev.label, ev.detail, ev.outcome, ev.error_class) if part
+    ).lower()
+    return any(marker in haystack for marker in _ANTI_LOOP_MARKERS)
+
+
 def format_progress_line(event: ProgressEvent) -> str:
     """Format one ``ProgressEvent`` into a rich, concise Swedish status line."""
     ev = event.sanitized()
@@ -265,6 +335,17 @@ def format_progress_line(event: ProgressEvent) -> str:
     dur = ""
     if ev.elapsed_ms is not None and ev.elapsed_ms >= 0:
         dur = f" · {format_elapsed(ev.elapsed_ms / 1000.0)}"
+
+    if _is_budget_extension_event(ev):
+        ext_label = label if label and label != "Steg" else "Stegbudget utökad"
+        if not meta_parts and ev.outcome:
+            if "(" not in ev.outcome and ")" not in ev.outcome:
+                return f"➕ {step_prefix}{ext_label} ({ev.outcome}){dur}"
+            return f"➕ {step_prefix}{ext_label}: {ev.outcome}{dur}"
+        if not meta_parts and ev.budget_extended_to is not None:
+            return f"➕ {step_prefix}{ext_label} (→ {ev.budget_extended_to}){dur}"
+        tail = f": {ev.outcome}" if ev.outcome else ""
+        return f"➕ {step_prefix}{ext_label}{retry_tag}{meta}{tail}{dur}"
 
     if ev.phase in {"started", "running"} or ev.phase in RESEARCH_PHASE_LABELS:
         tail = ev.outcome or "pågår…"
@@ -354,8 +435,38 @@ class LiveStatusBoard:
         self.model_phase_started_at: float | None = None
         self.hard_timeout_s: int | None = None
         self.steer_count: int = 0
+        self.effective_step_total: int | None = None
+        self.budget_extensions: int = 0
+        self._counted_budget_ext_ids: set[str] = set()
         self.terminal_line: str = ""
         self.finished_ok: bool | None = None
+
+    def _refresh_step_totals(self, old_total: int, new_total: int) -> None:
+        """Re-render stored active-run step lines when ``step_total`` grows dynamically."""
+        if new_total <= old_total:
+            return
+        for sid, stored_ev in list(self.events_by_id.items()):
+            if stored_ev.step_index is not None and stored_ev.step_total == old_total:
+                updated_ev = replace(stored_ev, step_total=new_total)
+                self.events_by_id[sid] = updated_ev
+                self.steps_by_id[sid] = format_progress_line(updated_ev)
+
+    def _find_failed_controller(self) -> tuple[ProgressEvent | None, bool]:
+        """Return ``(event, is_anti_loop)`` for any failed loop-controller event."""
+        for sid in reversed(self.step_order):
+            ev = self.events_by_id.get(sid)
+            if ev is None or ev.phase != "failed":
+                continue
+            if _is_anti_loop_controller_failure(ev):
+                return ev, True
+        controller = self.events_by_id.get("wp-file-controller")
+        if controller is not None and controller.phase == "failed":
+            return controller, _is_anti_loop_controller_failure(controller)
+        for sid in reversed(self.step_order):
+            ev = self.events_by_id.get(sid)
+            if ev is not None and ev.tool == "wp_loop_controller" and ev.phase == "failed":
+                return ev, False
+        return None, False
 
     def record(self, item: ProgressEvent | str, *, now: float | None = None) -> str:
         """Record a structured event (in-place by step_id) or plain progress string."""
@@ -364,6 +475,44 @@ class LiveStatusBoard:
             ev = item.sanitized()
             if ev.phase == "steer":
                 self.steer_count += 1
+            is_budget_ext = _is_budget_extension_event(ev)
+            target_total = _extract_budget_target(ev)
+            if is_budget_ext:
+                if ev.step_id not in self._counted_budget_ext_ids:
+                    self._counted_budget_ext_ids.add(ev.step_id)
+                    self.budget_extensions += 1
+                if target_total is not None:
+                    prev_total = self.effective_step_total
+                    if prev_total is None:
+                        self.effective_step_total = target_total
+                    elif target_total > prev_total:
+                        self.effective_step_total = target_total
+                        self._refresh_step_totals(prev_total, target_total)
+            elif ev.step_total is not None and ev.step_total > 0:
+                prev_total = self.effective_step_total
+                if prev_total is None:
+                    self.effective_step_total = ev.step_total
+                elif ev.step_total > prev_total:
+                    restarting_new_loop = (
+                        ev.step_index == 1
+                        and ev.step_id not in self.events_by_id
+                        and any(
+                            s_ev.step_index == 1 and s_ev.step_total == prev_total
+                            for s_ev in self.events_by_id.values()
+                        )
+                    )
+                    self.effective_step_total = ev.step_total
+                    if not restarting_new_loop:
+                        self.budget_extensions += 1
+                        self._refresh_step_totals(prev_total, ev.step_total)
+                elif ev.step_total < prev_total and (
+                    (
+                        ev.step_id in self.events_by_id
+                        and self.events_by_id[ev.step_id].step_total == prev_total
+                    )
+                    or (ev.step_index is not None and ev.step_index > ev.step_total)
+                ):
+                    ev = replace(ev, step_total=prev_total)
             line = format_progress_line(ev)
             if ev.tool == "wp_loop_controller" and ev.step_id in self.steps_by_id:
                 self.step_order.remove(ev.step_id)
@@ -492,9 +641,16 @@ class LiveStatusBoard:
             err = f" ({sanitize_status_fragment(error_class, max_len=50)})" if error_class else ""
             self.terminal_line = f"⚠️ Arbetet avbröts av ett fel{err} · {total_dur}"
             self.raw_lines.append("⚠️ Arbetet avbröts av ett tekniskt fel")
-        elif (controller := self.events_by_id.get("wp-file-controller")) is not None and controller.phase == "failed":
+        elif (failed_ctrl := self._find_failed_controller())[0] is not None:
             self.finished_ok = False
-            self.terminal_line = f"⚠️ WordPress-uppgiften är inte klar · {total_dur}"
+            if failed_ctrl[1]:
+                self.terminal_line = (
+                    f"⚠️ Avbröts av loop-skydd · {total_dur}"
+                    if total_dur
+                    else "⚠️ Avbröts av loop-skydd"
+                )
+            else:
+                self.terminal_line = f"⚠️ WordPress-uppgiften är inte klar · {total_dur}"
             self.raw_lines.append(self.terminal_line)
         else:
             self.finished_ok = True
@@ -711,6 +867,8 @@ class LiveStatusBoard:
                 meta = f" ({' · '.join(meta_parts)})" if meta_parts else ""
                 if (ev.phase in {"route_switch", "steer"} or ev.tool == "wp_loop_controller") and ev.outcome and not meta_parts:
                     meta = f" ({ev.outcome})"
+                elif _is_budget_extension_event(ev) and ev.budget_extended_to is not None and not meta_parts:
+                    meta = f" (→ {ev.budget_extended_to})"
                 elif ev.phase == "failed" and ev.error_class and not ev.detail:
                     meta = f" ({' · '.join([ev.error_class, *meta_parts])})"
                 return sanitize_status_fragment(f"{prefix}{batch_prefix}{label}{meta}", max_len=160)

@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ecom_ops.agent_loop_controller import DynamicLoopController
 from ecom_ops.bot import wp_session, wp_turn
 from ecom_ops.bot.catalog import (
     catalog_read_turn,
@@ -519,11 +520,16 @@ _CANONICAL_FAST_READ_WP_PERMISSIONS: dict[str, Permission] = {
     "wp_plugin_inventory": Permission.WP_OPS_READ,
 }
 _FAST_READ_ALLOWED_TOOLS = _READ_LOOP_TOOLS | _CANONICAL_FAST_READ_WP_TOOLS
-_READ_LOOP_MAX_CALLS = 5
-_READ_LOOP_SECONDS = 90.0
-_NON_WP_TOOL_MAX_CALLS = 3
-_NON_WP_TOOL_MAX_FETCHES = 2
-_NON_WP_TOOL_MAX_SECONDS = 25.0
+_DEFAULT_READ_LOOP_MAX_CALLS = 5
+_DEFAULT_READ_LOOP_SECONDS = 90.0
+_DEFAULT_NON_WP_TOOL_MAX_CALLS = 3
+_DEFAULT_NON_WP_TOOL_MAX_FETCHES = 2
+_DEFAULT_NON_WP_TOOL_MAX_SECONDS = 25.0
+_READ_LOOP_MAX_CALLS = _DEFAULT_READ_LOOP_MAX_CALLS
+_READ_LOOP_SECONDS = _DEFAULT_READ_LOOP_SECONDS
+_NON_WP_TOOL_MAX_CALLS = _DEFAULT_NON_WP_TOOL_MAX_CALLS
+_NON_WP_TOOL_MAX_FETCHES = _DEFAULT_NON_WP_TOOL_MAX_FETCHES
+_NON_WP_TOOL_MAX_SECONDS = _DEFAULT_NON_WP_TOOL_MAX_SECONDS
 _TOOL_ROUND_IDLE = 20
 _TOOL_ROUND_HARD = 45
 _BATCH_ORDER_CAP = 8
@@ -2100,6 +2106,67 @@ def _wrap_fast_read_tool_for_llm(tool_name: str, body_out: str) -> dict[str, str
     }
 
 
+def _classify_bot_tool_error(body: str, exc: Exception | None = None) -> str:
+    """Classify a fast-read or non-WP read tool failure for DynamicLoopController."""
+    if exc is not None:
+        ename = type(exc).__name__
+        if isinstance(exc, TimeoutError) or "timeout" in ename.lower():
+            return "TimeoutError"
+        if isinstance(exc, ConnectionError) or "connection" in ename.lower():
+            return "ConnectionError"
+        return ename
+    low = (body or "").lower()
+    if "timeout" in low or "timed out" in low:
+        return "TimeoutError"
+    if "429" in low or "rate limit" in low:
+        return "RateLimited"
+    if "http 5" in low or "bad gateway" in low or "connection" in low:
+        return "ConnectionError"
+    if "invalid" in low or "ogiltig" in low or "saknar" in low:
+        return "InvalidToolArguments"
+    return "soft_error"
+
+
+def _emit_bot_budget_extension(
+    on_progress: ProgressCallback | None,
+    ext: Any,
+    *,
+    step_prefix: str,
+) -> None:
+    emit_progress(
+        on_progress,
+        ProgressEvent(
+            step_id=f"{step_prefix}-ext-{ext.index}",
+            tool="wp_loop_controller",
+            label="Stegbudget utökad",
+            phase="info",
+            outcome=f"{ext.old_max_calls} → {ext.new_max_calls} ({ext.label_sv})",
+            budget_extended_to=ext.new_max_calls,
+        ),
+    )
+
+
+def _emit_bot_anti_loop_stop(
+    on_progress: ProgressCallback | None,
+    *,
+    step_id: str,
+    reason: str,
+    detail: str,
+) -> None:
+    emit_progress(
+        on_progress,
+        ProgressEvent(
+            step_id=step_id,
+            tool="wp_loop_controller",
+            label="Loop-skydd",
+            phase="failed",
+            outcome=f"{reason}: {detail}" if detail else reason,
+            error_class="AntiLoop",
+            legacy_text=f"Loop-skydd stoppade rundan ({detail or reason}). Hämtade resultat behålls.",
+        ),
+    )
+
+
 def _run_fast_read_loop(
     *,
     messages: list[dict[str, str]],
@@ -2113,6 +2180,7 @@ def _run_fast_read_loop(
     on_stream_clear: Callable[[], None] | None = None,
     on_checkpoint: Callable[[], list[str]] | None = None,
     actor: str = "agent",
+    metrics_out: dict[str, Any] | None = None,
 ) -> tuple[str, float, int | None]:
     """Ask the fast model for one or more parallel reads, then run them."""
     calls = 0
@@ -2123,6 +2191,20 @@ def _run_fast_read_loop(
     clear_stream = on_stream_clear or on_text_reset
     steer_seq = 0
     batch_seq = 0
+    step_retries: dict[str, int] = {}
+
+    override_locks: set[str] = set()
+    if _READ_LOOP_MAX_CALLS != _DEFAULT_READ_LOOP_MAX_CALLS:
+        override_locks.add("calls")
+    if _READ_LOOP_SECONDS != _DEFAULT_READ_LOOP_SECONDS:
+        override_locks.add("wall_seconds")
+    controller = DynamicLoopController(
+        "fast_read",
+        override_locks=override_locks,
+        base_calls=_READ_LOOP_MAX_CALLS,
+        base_wall_seconds=_READ_LOOP_SECONDS,
+        read_only_tools=_FAST_READ_ALLOWED_TOOLS,
+    )
 
     def _poll_checkpoint() -> None:
         nonlocal steer_seq
@@ -2151,96 +2233,358 @@ def _run_fast_read_loop(
             ),
         )
 
-    while True:
-        _poll_checkpoint()
-        if _phase_expired(started_at):
+    def _fallback_text(raw_content: str) -> str:
+        return (
+            _format_tools_human(tool_bits)
+            if tool_bits
+            else (
+                _strip_control_tags(raw_content or "").strip()
+                or "Det anropet kördes inte. Säg vad du vill se. Ändringar väntar på bekräftelse."
+            )
+        )
+
+    try:
+        while True:
+            _poll_checkpoint()
+            wall_elapsed = time.monotonic() - started_at
+            eff_wall = controller.effective_max_wall_seconds or _READ_LOOP_SECONDS
+            if wall_elapsed >= eff_wall:
+                wall_ext = controller.maybe_extend("wall_seconds", wall_elapsed_s=wall_elapsed)
+                if wall_ext is not None:
+                    _emit_bot_budget_extension(on_progress, wall_ext, step_prefix="fast-read")
+                    eff_wall = controller.effective_max_wall_seconds or _READ_LOOP_SECONDS
+            if wall_elapsed >= eff_wall:
+                emit_progress(
+                    on_progress,
+                    ProgressEvent(
+                        step_id="read-loop-timeout",
+                        tool="read_loop",
+                        label="Verktygsrunda",
+                        phase="failed",
+                        outcome=f"tidsgränsen {int(eff_wall)}s nådd",
+                        error_class="timeout",
+                        legacy_text=(
+                            f"Verktygsrundan avbröts. Tidsgränsen på {int(eff_wall)} sekunder är nådd. "
+                            "Hämtade resultat behålls."
+                        ),
+                    ),
+                )
+                raise ModelUnavailableError("Read tool phase timed out")
+            round_no = calls + 1
+            round_step_id = f"fast-model-round-{round_no}"
             emit_progress(
                 on_progress,
                 ProgressEvent(
-                    step_id="read-loop-timeout",
-                    tool="read_loop",
-                    label="Verktygsrunda",
-                    phase="failed",
-                    outcome="tidsgränsen 90s nådd",
-                    error_class="timeout",
+                    step_id=round_step_id,
+                    tool="model_router",
+                    label="Snabb modell",
+                    phase="running",
+                    step_index=round_no,
+                    outcome="väljer nästa läsning eller skriver svar",
                     legacy_text=(
-                        "Verktygsrundan avbröts. Tidsgränsen på 90 sekunder är nådd. "
-                        "Hämtade resultat behålls."
+                        f"Väntar på den snabba modellen, runda {round_no}. "
+                        "Den väljer nästa läsning eller skriver svaret."
                     ),
                 ),
             )
-            raise ModelUnavailableError("Read tool phase timed out")
-        round_no = calls + 1
-        round_step_id = f"fast-model-round-{round_no}"
-        emit_progress(
-            on_progress,
-            ProgressEvent(
-                step_id=round_step_id,
-                tool="model_router",
-                label="Snabb modell",
-                phase="running",
-                step_index=round_no,
-                outcome="väljer nästa läsning eller skriver svar",
-                legacy_text=(
-                    f"Väntar på den snabba modellen, runda {round_no}. "
-                    "Den väljer nästa läsning eller skriver svaret."
-                ),
-            ),
-        )
-        round_t0 = time.monotonic()
-        try:
-            content, added = complete_fast(messages)
-        except ModelRouteError as exc:
-            emit_progress(
-                on_progress,
-                ProgressEvent(
-                    step_id=round_step_id,
-                    tool="model_router",
-                    label="Snabb modell",
-                    phase="failed",
-                    step_index=round_no,
-                    elapsed_ms=int(round((time.monotonic() - round_t0) * 1000)),
-                    outcome="avbröts, hämtade resultat behålls",
-                    error_class=type(exc).__name__,
-                    legacy_text="Modellrundan avbröts. Hämtade resultat behålls.",
-                ),
-            )
-            raise
-        round_elapsed_ms = int(round((time.monotonic() - round_t0) * 1000))
-        cost += added
-        parsed_calls = _parse_all_model_tool_calls(content or "")
-        if not parsed_calls:
-            emit_progress(
-                on_progress,
-                ProgressEvent(
-                    step_id=round_step_id,
-                    tool="model_router",
-                    label="Snabb modell",
-                    phase="completed",
-                    step_index=round_no,
-                    elapsed_ms=round_elapsed_ms,
-                    outcome="svar klart",
-                ),
-            )
-            if has_tool_call_artifact(content or ""):
-                clean_content = _strip_control_tags(content or "").strip()
-                if clean_content:
-                    return clean_content, cost, shown
+            round_t0 = time.monotonic()
+            try:
+                content, added = complete_fast(messages)
+            except ModelRouteError as exc:
+                emit_progress(
+                    on_progress,
+                    ProgressEvent(
+                        step_id=round_step_id,
+                        tool="model_router",
+                        label="Snabb modell",
+                        phase="failed",
+                        step_index=round_no,
+                        elapsed_ms=int(round((time.monotonic() - round_t0) * 1000)),
+                        outcome="avbröts, hämtade resultat behålls",
+                        error_class=type(exc).__name__,
+                        legacy_text="Modellrundan avbröts. Hämtade resultat behålls.",
+                    ),
+                )
+                raise
+            round_elapsed_ms = int(round((time.monotonic() - round_t0) * 1000))
+            cost += added
+            parsed_calls = _parse_all_model_tool_calls(content or "")
+            if not parsed_calls:
+                emit_progress(
+                    on_progress,
+                    ProgressEvent(
+                        step_id=round_step_id,
+                        tool="model_router",
+                        label="Snabb modell",
+                        phase="completed",
+                        step_index=round_no,
+                        elapsed_ms=round_elapsed_ms,
+                        outcome="svar klart",
+                    ),
+                )
+                if has_tool_call_artifact(content or ""):
+                    clean_content = _strip_control_tags(content or "").strip()
+                    if clean_content:
+                        return clean_content, cost, shown
+                    if tool_bits:
+                        return _format_tools_human(tool_bits), cost, shown
+                    return (
+                        "Det anropet kördes inte. Säg vad du vill se. "
+                        "Ändringar väntar på bekräftelse."
+                    ), cost, shown
+                if not (content or "").strip() and tool_bits:
+                    return _format_tools_human(tool_bits), cost, shown
+                return content, cost, shown
+
+            if (
+                len(parsed_calls) > 1
+                and all(str(n or "").strip() in _FAST_READ_ALLOWED_TOOLS for n, _a in parsed_calls)
+            ):
+                if calls + len(parsed_calls) > controller.effective_max_calls:
+                    ext = controller.maybe_extend(
+                        "calls", wall_elapsed_s=time.monotonic() - started_at
+                    )
+                    if ext is not None:
+                        _emit_bot_budget_extension(on_progress, ext, step_prefix="fast-read")
+                if calls >= controller.effective_max_calls:
+                    emit_progress(
+                        on_progress,
+                        ProgressEvent(
+                            step_id="read-loop-max-calls",
+                            tool="read_loop",
+                            label="Verktygsrunda",
+                            phase="info",
+                            outcome=f"stannade efter {calls} läsningar",
+                            legacy_text=(
+                                f"Verktygsrundan stannade efter {calls} läsningar. "
+                                "Hämtade resultat behålls."
+                            ),
+                        ),
+                    )
+                    return _fallback_text(content), cost, shown
+
+                batch_calls = parsed_calls[: controller.effective_max_calls - calls]
+                if len(batch_calls) > 1:
+                    _poll_checkpoint()
+                    batch_seq += 1
+                    batch_id = f"fast-batch-{batch_seq}"
+                    batch_size = len(batch_calls)
+                    prov = _provenance()
+                    eff_total = controller.effective_max_calls
+                    step_meta: list[tuple[str, str, dict[str, Any], str, int, str | None, float]] = []
+                    for idx, (raw_n, raw_a) in enumerate(batch_calls, start=1):
+                        tname = str(raw_n or "").strip()
+                        targs = raw_a if isinstance(raw_a, dict) else {}
+                        tlabel = _MODEL_TOOL_LABELS.get(tname, tname)
+                        order_id = ""
+                        detail = ""
+                        if tname == "lookup_order":
+                            raw_id = targs.get("order_id")
+                            if raw_id is None:
+                                raw_id = targs.get("id")
+                            order_id = str(raw_id or "").strip()
+                            if order_id.isdigit():
+                                detail = f" för order {order_id}"
+                        event_detail = f"order {order_id}" if order_id.isdigit() else None
+                        step_idx = calls + idx
+                        sid = f"read-loop-tool-{step_idx}-{tname}"
+                        emit_progress(
+                            on_progress,
+                            ProgressEvent(
+                                step_id=sid,
+                                tool=tname,
+                                label=tlabel,
+                                phase="started",
+                                step_index=step_idx,
+                                step_total=eff_total,
+                                provenance=prov,
+                                detail=event_detail,
+                                retry_count=step_retries.get(tname, 0),
+                                batch_id=batch_id,
+                                batch_size=batch_size,
+                                legacy_text=(
+                                    f"Modellen bad om {tlabel}{detail} "
+                                    f"({step_idx}/{eff_total})."
+                                ),
+                            ),
+                        )
+                        step_meta.append((sid, tname, targs, tlabel, step_idx, event_detail, time.monotonic()))
+
+                    fulfill_extra = {"actor": actor} if _accepts_kwarg(_fulfill_model_tool_call, "actor") else {}
+                    with ThreadPoolExecutor(max_workers=4) as pool:
+                        futures = [
+                            pool.submit(
+                                _fulfill_model_tool_call,
+                                json.dumps(
+                                    {"name": str(raw_n or "").strip(), "arguments": raw_a},
+                                    ensure_ascii=False,
+                                ),
+                                domain=domain,
+                                offset=cursor,
+                                **fulfill_extra,
+                            )
+                            for raw_n, raw_a in batch_calls
+                        ]
+                        batch_results: list[tuple[tuple[str, int | None] | None, Exception | None]] = []
+                        for fut in futures:
+                            try:
+                                batch_results.append((fut.result(), None))
+                            except Exception as exc:
+                                batch_results.append((None, exc))
+
+                    calls += batch_size
+                    batch_tool_msgs: list[dict[str, str]] = []
+                    batch_hints: list[str] = []
+                    breaker_hit: tuple[str, str] | None = None
+                    for (sid, tname, targs, tlabel, step_idx, event_detail, t0), (fulfilled, exc) in zip(
+                        step_meta, batch_results, strict=True
+                    ):
+                        tool_elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+                        if exc is not None or not fulfilled:
+                            err_cls = _classify_bot_tool_error("", exc) if exc is not None else "tool_unavailable"
+                            decision = controller.record_call(
+                                tname,
+                                targs,
+                                ok=False,
+                                error_class=err_cls,
+                                is_read_only=True,
+                                wall_elapsed_s=time.monotonic() - started_at,
+                            )
+                            if decision.counted_as_recovery:
+                                calls = max(0, calls - 1)
+                                step_retries[tname] = step_retries.get(tname, 0) + 1
+                            emit_progress(
+                                on_progress,
+                                ProgressEvent(
+                                    step_id=sid,
+                                    tool=tname,
+                                    label=tlabel,
+                                    phase="failed",
+                                    step_index=step_idx,
+                                    step_total=controller.effective_max_calls,
+                                    elapsed_ms=tool_elapsed_ms,
+                                    provenance=prov,
+                                    detail=event_detail,
+                                    outcome="kunde inte hämtas",
+                                    error_class=err_cls,
+                                    retry_count=step_retries.get(tname, 0),
+                                    batch_id=batch_id,
+                                    batch_size=batch_size,
+                                    legacy_text=f"{tlabel}: resultatet kunde inte hämtas.",
+                                ),
+                            )
+                            if decision.strategy_hint:
+                                batch_hints.append(decision.strategy_hint)
+                            if not decision.allow_continue:
+                                breaker_hit = (
+                                    decision.breaker_reason or controller.breaker_tripped or "anti_loop",
+                                    controller.breaker_detail or "loop-gräns nådd",
+                                )
+                            continue
+                        body, next_shown = fulfilled
+                        tool_bits.append((tname, body))
+                        if next_shown is not None:
+                            shown = next_shown
+                            cursor = next_shown
+                        ok, outcome = _inspect_tool_outcome(tname, str(body))
+                        err_cls = None if ok else _classify_bot_tool_error(str(body))
+                        decision = controller.record_call(
+                            tname,
+                            targs,
+                            ok=ok,
+                            error_class=err_cls,
+                            is_empty=ok and not str(body or "").strip(),
+                            is_read_only=True,
+                            wall_elapsed_s=time.monotonic() - started_at,
+                        )
+                        if not ok and decision.counted_as_recovery:
+                            calls = max(0, calls - 1)
+                            step_retries[tname] = step_retries.get(tname, 0) + 1
+                        if tname == "lookup_order" and event_detail:
+                            state_lbl = "Woo svarade" if ok else "Woo svarade inte"
+                            legacy_done = f"Order {event_detail.split()[-1]}: {state_lbl}."
+                        else:
+                            legacy_done = (
+                                f"{tlabel}: resultat mottaget ({step_idx}/{controller.effective_max_calls})."
+                            )
+                        emit_progress(
+                            on_progress,
+                            ProgressEvent(
+                                step_id=sid,
+                                tool=tname,
+                                label=tlabel,
+                                phase="completed" if ok else "failed",
+                                step_index=step_idx,
+                                step_total=controller.effective_max_calls,
+                                elapsed_ms=tool_elapsed_ms,
+                                provenance=prov,
+                                detail=event_detail,
+                                outcome=outcome,
+                                error_class=err_cls,
+                                retry_count=step_retries.get(tname, 0),
+                                batch_id=batch_id,
+                                batch_size=batch_size,
+                                legacy_text=legacy_done,
+                            ),
+                        )
+                        batch_tool_msgs.append(_wrap_fast_read_tool_for_llm(tname, body))
+                        if decision.strategy_hint:
+                            batch_hints.append(decision.strategy_hint)
+                        if not decision.allow_continue:
+                            breaker_hit = (
+                                decision.breaker_reason or controller.breaker_tripped or "anti_loop",
+                                controller.breaker_detail or "loop-gräns nådd",
+                            )
+                        elif decision.is_duplicate and controller.calls_since_last_progress >= 2:
+                            controller.breaker_tripped = "anti_loop"
+                            controller.breaker_detail = f"Upprepat identiskt läsanrop: {tname}"
+                            breaker_hit = ("anti_loop", controller.breaker_detail)
+
+                    if breaker_hit is not None:
+                        _emit_bot_anti_loop_stop(
+                            on_progress,
+                            step_id="fast-read-controller",
+                            reason=breaker_hit[0],
+                            detail=breaker_hit[1],
+                        )
+                        return _fallback_text(content), cost, shown
+                    if not batch_tool_msgs:
+                        return _fallback_text(content), cost, shown
+                    if clear_stream:
+                        try:
+                            clear_stream()
+                        except Exception:
+                            pass
+                    messages.append({"role": "assistant", "content": (content or "")[:4000]})
+                    messages.extend(batch_tool_msgs)
+                    for hint in dict.fromkeys(batch_hints):
+                        messages.append({"role": "system", "content": hint})
+                    continue
+
+            raw_name, args = parsed_calls[0]
+            name = str(raw_name or "").strip()
+            call_args = args if isinstance(args, dict) else {}
+            if name not in _FAST_READ_ALLOWED_TOOLS:
+                if name not in RESEARCH_TOOL_NAMES:
+                    fulfill_extra = {"actor": actor} if _accepts_kwarg(_fulfill_model_tool_call, "actor") else {}
+                    fulfilled = _fulfill_model_tool_call(
+                        content, domain=domain, offset=cursor, **fulfill_extra
+                    )
+                    if fulfilled and fulfilled[0] and not fulfilled[0].lstrip().startswith("{"):
+                        return fulfilled[0], cost, shown
                 if tool_bits:
                     return _format_tools_human(tool_bits), cost, shown
                 return (
                     "Det anropet kördes inte. Säg vad du vill se. "
                     "Ändringar väntar på bekräftelse."
                 ), cost, shown
-            if not (content or "").strip() and tool_bits:
-                return _format_tools_human(tool_bits), cost, shown
-            return content, cost, shown
-
-        if (
-            len(parsed_calls) > 1
-            and all(str(n or "").strip() in _FAST_READ_ALLOWED_TOOLS for n, _a in parsed_calls)
-        ):
-            if calls >= _READ_LOOP_MAX_CALLS:
+            if calls >= controller.effective_max_calls:
+                ext = controller.maybe_extend(
+                    "calls", wall_elapsed_s=time.monotonic() - started_at
+                )
+                if ext is not None:
+                    _emit_bot_budget_extension(on_progress, ext, step_prefix="fast-read")
+            if calls >= controller.effective_max_calls:
                 emit_progress(
                     on_progress,
                     ProgressEvent(
@@ -2248,306 +2592,185 @@ def _run_fast_read_loop(
                         tool="read_loop",
                         label="Verktygsrunda",
                         phase="info",
-                        outcome="stannade efter 5 läsningar",
+                        outcome=f"stannade efter {calls} läsningar",
                         legacy_text=(
-                            "Verktygsrundan stannade efter 5 läsningar. "
+                            f"Verktygsrundan stannade efter {calls} läsningar. "
                             "Hämtade resultat behålls."
                         ),
                     ),
                 )
-                text = (
-                    _format_tools_human(tool_bits)
-                    if tool_bits
-                    else (
-                        _strip_control_tags(content or "").strip()
-                        or "Det anropet kördes inte. Säg vad du vill se. Ändringar väntar på bekräftelse."
-                    )
-                )
-                return text, cost, shown
-
-            batch_calls = parsed_calls[: _READ_LOOP_MAX_CALLS - calls]
-            if len(batch_calls) > 1:
-                _poll_checkpoint()
-                batch_seq += 1
-                batch_id = f"fast-batch-{batch_seq}"
-                batch_size = len(batch_calls)
-                prov = _provenance()
-                step_meta: list[tuple[str, str, str, int, str | None, float]] = []
-                for idx, (raw_n, raw_a) in enumerate(batch_calls, start=1):
-                    tname = str(raw_n or "").strip()
-                    tlabel = _MODEL_TOOL_LABELS.get(tname, tname)
-                    order_id = ""
-                    detail = ""
-                    if tname == "lookup_order":
-                        raw_id = raw_a.get("order_id")
-                        if raw_id is None:
-                            raw_id = raw_a.get("id")
-                        order_id = str(raw_id or "").strip()
-                        if order_id.isdigit():
-                            detail = f" för order {order_id}"
-                    event_detail = f"order {order_id}" if order_id.isdigit() else None
-                    step_idx = calls + idx
-                    sid = f"read-loop-tool-{step_idx}-{tname}"
-                    emit_progress(
-                        on_progress,
-                        ProgressEvent(
-                            step_id=sid,
-                            tool=tname,
-                            label=tlabel,
-                            phase="started",
-                            step_index=step_idx,
-                            step_total=_READ_LOOP_MAX_CALLS,
-                            provenance=prov,
-                            detail=event_detail,
-                            batch_id=batch_id,
-                            batch_size=batch_size,
-                            legacy_text=(
-                                f"Modellen bad om {tlabel}{detail} "
-                                f"({step_idx}/{_READ_LOOP_MAX_CALLS})."
-                            ),
-                        ),
-                    )
-                    step_meta.append((sid, tname, tlabel, step_idx, event_detail, time.monotonic()))
-
-                fulfill_extra = {"actor": actor} if _accepts_kwarg(_fulfill_model_tool_call, "actor") else {}
-                with ThreadPoolExecutor(max_workers=4) as pool:
-                    futures = [
-                        pool.submit(
-                            _fulfill_model_tool_call,
-                            json.dumps(
-                                {"name": str(raw_n or "").strip(), "arguments": raw_a},
-                                ensure_ascii=False,
-                            ),
-                            domain=domain,
-                            offset=cursor,
-                            **fulfill_extra,
-                        )
-                        for raw_n, raw_a in batch_calls
-                    ]
-                    batch_results: list[tuple[tuple[str, int | None] | None, Exception | None]] = []
-                    for fut in futures:
-                        try:
-                            batch_results.append((fut.result(), None))
-                        except Exception as exc:
-                            batch_results.append((None, exc))
-
-                calls += batch_size
-                batch_tool_msgs: list[dict[str, str]] = []
-                for (sid, tname, tlabel, step_idx, event_detail, t0), (fulfilled, exc) in zip(
-                    step_meta, batch_results, strict=True
-                ):
-                    tool_elapsed_ms = int(round((time.monotonic() - t0) * 1000))
-                    if exc is not None or not fulfilled:
-                        emit_progress(
-                            on_progress,
-                            ProgressEvent(
-                                step_id=sid,
-                                tool=tname,
-                                label=tlabel,
-                                phase="failed",
-                                step_index=step_idx,
-                                step_total=_READ_LOOP_MAX_CALLS,
-                                elapsed_ms=tool_elapsed_ms,
-                                provenance=prov,
-                                detail=event_detail,
-                                outcome="kunde inte hämtas",
-                                error_class=type(exc).__name__ if exc is not None else "tool_unavailable",
-                                batch_id=batch_id,
-                                batch_size=batch_size,
-                                legacy_text=f"{tlabel}: resultatet kunde inte hämtas.",
-                            ),
-                        )
-                        continue
-                    body, next_shown = fulfilled
-                    tool_bits.append((tname, body))
-                    if next_shown is not None:
-                        shown = next_shown
-                        cursor = next_shown
-                    ok, outcome = _inspect_tool_outcome(tname, str(body))
-                    if tname == "lookup_order" and event_detail:
-                        state_lbl = "Woo svarade" if ok else "Woo svarade inte"
-                        legacy_done = f"Order {event_detail.split()[-1]}: {state_lbl}."
-                    else:
-                        legacy_done = (
-                            f"{tlabel}: resultat mottaget ({step_idx}/{_READ_LOOP_MAX_CALLS})."
-                        )
-                    emit_progress(
-                        on_progress,
-                        ProgressEvent(
-                            step_id=sid,
-                            tool=tname,
-                            label=tlabel,
-                            phase="completed" if ok else "failed",
-                            step_index=step_idx,
-                            step_total=_READ_LOOP_MAX_CALLS,
-                            elapsed_ms=tool_elapsed_ms,
-                            provenance=prov,
-                            detail=event_detail,
-                            outcome=outcome,
-                            error_class=None if ok else "soft_error",
-                            batch_id=batch_id,
-                            batch_size=batch_size,
-                            legacy_text=legacy_done,
-                        ),
-                    )
-                    batch_tool_msgs.append(_wrap_fast_read_tool_for_llm(tname, body))
-
-                if not batch_tool_msgs:
-                    text = (
-                        _format_tools_human(tool_bits)
-                        if tool_bits
-                        else (
-                            _strip_control_tags(content or "").strip()
-                            or "Det anropet kördes inte. Säg vad du vill se. Ändringar väntar på bekräftelse."
-                        )
-                    )
-                    return text, cost, shown
-                if clear_stream:
-                    try:
-                        clear_stream()
-                    except Exception:
-                        pass
-                messages.append({"role": "assistant", "content": (content or "")[:4000]})
-                messages.extend(batch_tool_msgs)
-                continue
-
-        raw_name, args = parsed_calls[0]
-        name = str(raw_name or "").strip()
-        if name not in _FAST_READ_ALLOWED_TOOLS:
-            if name not in RESEARCH_TOOL_NAMES:
-                fulfill_extra = {"actor": actor} if _accepts_kwarg(_fulfill_model_tool_call, "actor") else {}
-                fulfilled = _fulfill_model_tool_call(
-                    content, domain=domain, offset=cursor, **fulfill_extra
-                )
-                if fulfilled and fulfilled[0] and not fulfilled[0].lstrip().startswith("{"):
-                    return fulfilled[0], cost, shown
-            if tool_bits:
-                return _format_tools_human(tool_bits), cost, shown
-            return (
-                "Det anropet kördes inte. Säg vad du vill se. "
-                "Ändringar väntar på bekräftelse."
-            ), cost, shown
-        if calls >= _READ_LOOP_MAX_CALLS:
-            emit_progress(
-                on_progress,
-                ProgressEvent(
-                    step_id="read-loop-max-calls",
-                    tool="read_loop",
-                    label="Verktygsrunda",
-                    phase="info",
-                    outcome="stannade efter 5 läsningar",
-                    legacy_text=(
-                        "Verktygsrundan stannade efter 5 läsningar. "
-                        "Hämtade resultat behålls."
-                    ),
-                ),
-            )
-            text = (
-                _format_tools_human(tool_bits)
-                if tool_bits
-                else (
-                    _strip_control_tags(content or "").strip()
-                    or "Det anropet kördes inte. Säg vad du vill se. Ändringar väntar på bekräftelse."
-                )
-            )
-            return text, cost, shown
-        _poll_checkpoint()
-        calls += 1
-        label = _MODEL_TOOL_LABELS.get(name, name)
-        detail = ""
-        order_id = ""
-        if name == "lookup_order":
-            raw_id = args.get("order_id")
-            if raw_id is None:
-                raw_id = args.get("id")
-            order_id = str(raw_id or "").strip()
-            if order_id.isdigit():
-                detail = f" för order {order_id}"
-        prov = _provenance()
-        step_id = f"read-loop-tool-{calls}-{name}"
-        event_detail = f"order {order_id}" if order_id.isdigit() else None
-        emit_progress(
-            on_progress,
-            ProgressEvent(
-                step_id=step_id,
-                tool=name,
-                label=label,
-                phase="started",
-                step_index=calls,
-                step_total=_READ_LOOP_MAX_CALLS,
-                provenance=prov,
-                detail=event_detail,
-                legacy_text=f"Modellen bad om {label}{detail} ({calls}/{_READ_LOOP_MAX_CALLS}).",
-            ),
-        )
-        tool_t0 = time.monotonic()
-        fulfill_extra = {"actor": actor} if _accepts_kwarg(_fulfill_model_tool_call, "actor") else {}
-        fulfilled = _fulfill_model_tool_call(content, domain=domain, offset=cursor, **fulfill_extra)
-        tool_elapsed_ms = int(round((time.monotonic() - tool_t0) * 1000))
-        if not fulfilled:
+                return _fallback_text(content), cost, shown
+            _poll_checkpoint()
+            calls += 1
+            eff_total = controller.effective_max_calls
+            label = _MODEL_TOOL_LABELS.get(name, name)
+            detail = ""
+            order_id = ""
+            if name == "lookup_order":
+                raw_id = call_args.get("order_id")
+                if raw_id is None:
+                    raw_id = call_args.get("id")
+                order_id = str(raw_id or "").strip()
+                if order_id.isdigit():
+                    detail = f" för order {order_id}"
+            prov = _provenance()
+            step_id = f"read-loop-tool-{calls}-{name}"
+            event_detail = f"order {order_id}" if order_id.isdigit() else None
             emit_progress(
                 on_progress,
                 ProgressEvent(
                     step_id=step_id,
                     tool=name,
                     label=label,
-                    phase="failed",
+                    phase="started",
                     step_index=calls,
-                    step_total=_READ_LOOP_MAX_CALLS,
+                    step_total=eff_total,
+                    provenance=prov,
+                    detail=event_detail,
+                    retry_count=step_retries.get(name, 0),
+                    legacy_text=f"Modellen bad om {label}{detail} ({calls}/{eff_total}).",
+                ),
+            )
+            tool_t0 = time.monotonic()
+            fulfill_extra = {"actor": actor} if _accepts_kwarg(_fulfill_model_tool_call, "actor") else {}
+            try:
+                fulfilled = _fulfill_model_tool_call(
+                    content, domain=domain, offset=cursor, **fulfill_extra
+                )
+                tool_exc: Exception | None = None
+            except Exception as exc:
+                fulfilled = None
+                tool_exc = exc
+            tool_elapsed_ms = int(round((time.monotonic() - tool_t0) * 1000))
+            if not fulfilled:
+                err_cls = _classify_bot_tool_error("", tool_exc) if tool_exc is not None else "tool_unavailable"
+                decision = controller.record_call(
+                    name,
+                    call_args,
+                    ok=False,
+                    error_class=err_cls,
+                    is_read_only=True,
+                    wall_elapsed_s=time.monotonic() - started_at,
+                )
+                if decision.counted_as_recovery:
+                    calls = max(0, calls - 1)
+                    step_retries[name] = step_retries.get(name, 0) + 1
+                emit_progress(
+                    on_progress,
+                    ProgressEvent(
+                        step_id=step_id,
+                        tool=name,
+                        label=label,
+                        phase="failed",
+                        step_index=calls if not decision.counted_as_recovery else calls + 1,
+                        step_total=controller.effective_max_calls,
+                        elapsed_ms=tool_elapsed_ms,
+                        provenance=prov,
+                        detail=event_detail,
+                        outcome="kunde inte hämtas",
+                        error_class=err_cls,
+                        retry_count=step_retries.get(name, 0),
+                        legacy_text=(
+                            f"{label}: resultatet kunde inte hämtas. Rundan fortsätter inte."
+                        ),
+                    ),
+                )
+                if not decision.allow_continue:
+                    _emit_bot_anti_loop_stop(
+                        on_progress,
+                        step_id="fast-read-controller",
+                        reason=decision.breaker_reason or controller.breaker_tripped or "anti_loop",
+                        detail=controller.breaker_detail or "loop-gräns nådd",
+                    )
+                    return _fallback_text(content), cost, shown
+                if decision.counted_as_recovery:
+                    if clear_stream:
+                        try:
+                            clear_stream()
+                        except Exception:
+                            pass
+                    messages.append({"role": "assistant", "content": (content or "")[:4000]})
+                    messages.append(
+                        {
+                            "role": "system",
+                            "content": decision.strategy_hint
+                            or f"Tillfälligt läsfel ({err_cls}) i {name}. Försök igen eller byt läsverktyg.",
+                        }
+                    )
+                    continue
+                return _fallback_text(content), cost, shown
+            body, next_shown = fulfilled
+            tool_bits.append((name, body))
+            if next_shown is not None:
+                shown = next_shown
+                cursor = next_shown
+            ok, outcome = _inspect_tool_outcome(name, str(body))
+            err_cls = None if ok else _classify_bot_tool_error(str(body))
+            decision = controller.record_call(
+                name,
+                call_args,
+                ok=ok,
+                error_class=err_cls,
+                is_empty=ok and not str(body or "").strip(),
+                is_read_only=True,
+                wall_elapsed_s=time.monotonic() - started_at,
+            )
+            if not ok and decision.counted_as_recovery:
+                calls = max(0, calls - 1)
+                step_retries[name] = step_retries.get(name, 0) + 1
+            if name == "lookup_order" and order_id.isdigit():
+                state = "Woo svarade" if ok else "Woo svarade inte"
+                legacy_done = f"Order {order_id}: {state}."
+            else:
+                legacy_done = f"{label}: resultat mottaget ({calls}/{controller.effective_max_calls})."
+            emit_progress(
+                on_progress,
+                ProgressEvent(
+                    step_id=step_id,
+                    tool=name,
+                    label=label,
+                    phase="completed" if ok else "failed",
+                    step_index=calls if not (not ok and decision.counted_as_recovery) else calls + 1,
+                    step_total=controller.effective_max_calls,
                     elapsed_ms=tool_elapsed_ms,
                     provenance=prov,
                     detail=event_detail,
-                    outcome="kunde inte hämtas",
-                    error_class="tool_unavailable",
-                    legacy_text=(
-                        f"{label}: resultatet kunde inte hämtas. Rundan fortsätter inte."
-                    ),
+                    outcome=outcome,
+                    error_class=err_cls,
+                    retry_count=step_retries.get(name, 0),
+                    legacy_text=legacy_done,
                 ),
             )
-            text = (
-                _format_tools_human(tool_bits)
-                if tool_bits
-                else (
-                    _strip_control_tags(content or "").strip()
-                    or "Det anropet kördes inte. Säg vad du vill se. Ändringar väntar på bekräftelse."
+            if not decision.allow_continue:
+                _emit_bot_anti_loop_stop(
+                    on_progress,
+                    step_id="fast-read-controller",
+                    reason=decision.breaker_reason or controller.breaker_tripped or "anti_loop",
+                    detail=controller.breaker_detail or "loop-gräns nådd",
                 )
-            )
-            return text, cost, shown
-        body, next_shown = fulfilled
-        tool_bits.append((name, body))
-        if next_shown is not None:
-            shown = next_shown
-            cursor = next_shown
-        ok, outcome = _inspect_tool_outcome(name, str(body))
-        if name == "lookup_order" and order_id.isdigit():
-            state = "Woo svarade" if ok else "Woo svarade inte"
-            legacy_done = f"Order {order_id}: {state}."
-        else:
-            legacy_done = f"{label}: resultat mottaget ({calls}/{_READ_LOOP_MAX_CALLS})."
-        emit_progress(
-            on_progress,
-            ProgressEvent(
-                step_id=step_id,
-                tool=name,
-                label=label,
-                phase="completed" if ok else "failed",
-                step_index=calls,
-                step_total=_READ_LOOP_MAX_CALLS,
-                elapsed_ms=tool_elapsed_ms,
-                provenance=prov,
-                detail=event_detail,
-                outcome=outcome,
-                error_class=None if ok else "soft_error",
-                legacy_text=legacy_done,
-            ),
-        )
-        if clear_stream:
-            try:
-                clear_stream()
-            except Exception:
-                pass
-        messages.append({"role": "assistant", "content": (content or "")[:4000]})
-        messages.append(_wrap_fast_read_tool_for_llm(name, body))
+                return _fallback_text(content), cost, shown
+            if decision.is_duplicate and controller.calls_since_last_progress >= 2:
+                controller.breaker_tripped = "anti_loop"
+                controller.breaker_detail = f"Upprepat identiskt läsanrop: {name}"
+                _emit_bot_anti_loop_stop(
+                    on_progress,
+                    step_id="fast-read-controller",
+                    reason="anti_loop",
+                    detail=controller.breaker_detail,
+                )
+                return _fallback_text(content), cost, shown
+            if clear_stream:
+                try:
+                    clear_stream()
+                except Exception:
+                    pass
+            messages.append({"role": "assistant", "content": (content or "")[:4000]})
+            messages.append(_wrap_fast_read_tool_for_llm(name, body))
+            if decision.strategy_hint:
+                messages.append({"role": "system", "content": decision.strategy_hint})
+    finally:
+        if isinstance(metrics_out, dict):
+            metrics_out.update({"calls": calls, **controller.snapshot_metrics()})
 
 
 def _format_non_wp_tool_fallback(tool_outputs: list[tuple[str, str]]) -> str:
@@ -2689,10 +2912,11 @@ def _run_non_wp_read_loop(
     on_checkpoint: Callable[[], list[str]] | None,
     taint: QueryTaintContext | None,
     on_enqueue: Callable[[Any], None] | None,
-    max_web_calls: int = _NON_WP_TOOL_MAX_CALLS,
-    max_fetches: int = _NON_WP_TOOL_MAX_FETCHES,
-    max_seconds: float = _NON_WP_TOOL_MAX_SECONDS,
+    max_web_calls: int | None = None,
+    max_fetches: int | None = None,
+    max_seconds: float | None = None,
     native_tools_active: bool = False,
+    metrics_out: dict[str, Any] | None = None,
 ) -> tuple[str, float, int | None, str | None]:
     """Bounded read-and-synthesize loop for research and non-WP read tools."""
     started_at = time.monotonic()
@@ -2703,14 +2927,60 @@ def _run_non_wp_read_loop(
     web_calls = 0
     fetch_calls = 0
     read_calls = 0
-    max_read_calls = _READ_LOOP_MAX_CALLS
     batch_seq = 0
+    step_retries: dict[str, int] = {}
     tool_outputs: list[tuple[str, str]] = []
     started_research_id: str | None = None
     allowed_tools = frozenset(RESEARCH_TOOL_NAMES) | _FAST_READ_ALLOWED_TOOLS
     parallel_safe_tools = allowed_tools - {"web_research_start"}
     no_more_tools_hint = "utan fler verktygsanrop." if native_tools_active else "utan fler <tool_call>."
     no_tools_hint = "utan verktygsanrop." if native_tools_active else "utan <tool_call>."
+
+    eff_base_web = _NON_WP_TOOL_MAX_CALLS if max_web_calls is None else int(max_web_calls)
+    eff_base_fetches = _NON_WP_TOOL_MAX_FETCHES if max_fetches is None else int(max_fetches)
+    eff_base_reads = _READ_LOOP_MAX_CALLS
+    eff_base_seconds = _NON_WP_TOOL_MAX_SECONDS if max_seconds is None else float(max_seconds)
+    override_locks: set[str] = set()
+    if eff_base_web != _DEFAULT_NON_WP_TOOL_MAX_CALLS:
+        override_locks.add("web_searches")
+    if eff_base_fetches != _DEFAULT_NON_WP_TOOL_MAX_FETCHES:
+        override_locks.add("web_fetches")
+    if eff_base_reads != _DEFAULT_READ_LOOP_MAX_CALLS:
+        override_locks.add("reads")
+    if eff_base_seconds != _DEFAULT_NON_WP_TOOL_MAX_SECONDS:
+        override_locks.add("wall_seconds")
+    base_total_override = (
+        eff_base_web + eff_base_fetches + eff_base_reads if override_locks else None
+    )
+    controller = DynamicLoopController(
+        "non_wp_read",
+        override_locks=override_locks,
+        base_calls=base_total_override,
+        base_reads=eff_base_reads,
+        base_web_searches=eff_base_web,
+        base_web_fetches=eff_base_fetches,
+        base_wall_seconds=eff_base_seconds,
+        read_only_tools=allowed_tools,
+    )
+
+    def _eff_web_cap() -> int:
+        return int(controller.effective_max_web_calls or eff_base_web)
+
+    def _eff_fetch_cap() -> int:
+        return int(controller.effective_max_fetches or eff_base_fetches)
+
+    def _eff_read_cap() -> int:
+        return int(controller.effective_max_read_calls or eff_base_reads)
+
+    def _eff_wall_cap() -> float:
+        return float(controller.effective_max_wall_seconds or eff_base_seconds)
+
+    def _maybe_extend_dim(dim: str, *, elapsed_s: float) -> bool:
+        ext = controller.maybe_extend(dim, wall_elapsed_s=elapsed_s)
+        if ext is not None:
+            _emit_bot_budget_extension(on_progress, ext, step_prefix="non-wp")
+            return True
+        return False
 
     def _safe_clear() -> None:
         if clear_stream:
@@ -2778,29 +3048,331 @@ def _run_non_wp_read_loop(
             )
         return clean_synth, total_cost, shown, started_research_id
 
-    while True:
-        parsed_calls = _parse_all_model_tool_calls(loop_content or "")
-        if not parsed_calls:
-            if has_tool_call_artifact(loop_content or ""):
-                clean_fallback = _strip_control_tags(loop_content).strip()
-                if tool_outputs:
+    try:
+        while True:
+            parsed_calls = _parse_all_model_tool_calls(loop_content or "")
+            if not parsed_calls:
+                if has_tool_call_artifact(loop_content or ""):
+                    clean_fallback = _strip_control_tags(loop_content).strip()
+                    if tool_outputs:
+                        return (
+                            clean_fallback or _format_non_wp_tool_fallback(tool_outputs),
+                            total_cost,
+                            shown,
+                            started_research_id,
+                        )
                     return (
-                        clean_fallback or _format_non_wp_tool_fallback(tool_outputs),
-                        total_cost,
-                        shown,
-                        started_research_id,
-                    )
-                return (
-                    "Det anropet kördes inte. Säg vad du vill se eller söka, "
-                    "till exempel webbsökning, senaste ordrar, en produkt eller en sida. "
-                    "Ändringar väntar på bekräftelse."
-                ), total_cost, shown, started_research_id
-            return loop_content, total_cost, shown, started_research_id
+                        "Det anropet kördes inte. Säg vad du vill se eller söka, "
+                        "till exempel webbsökning, senaste ordrar, en produkt eller en sida. "
+                        "Ändringar väntar på bekräftelse."
+                    ), total_cost, shown, started_research_id
+                return loop_content, total_cost, shown, started_research_id
 
-        if (
-            len(parsed_calls) > 1
-            and all(str(n or "").strip() in parallel_safe_tools for n, _a in parsed_calls)
-        ):
+            if (
+                len(parsed_calls) > 1
+                and all(str(n or "").strip() in parallel_safe_tools for n, _a in parsed_calls)
+            ):
+                _safe_clear()
+                steers = _poll_steers()
+                if steers:
+                    messages.append({"role": "assistant", "content": _strip_control_tags(loop_content)[:4000]})
+                    messages.extend({"role": "user", "content": s} for s in steers)
+                    try:
+                        loop_content, added = _call_synth(messages)
+                        total_cost += added
+                    except Exception:
+                        if tool_outputs:
+                            return _format_non_wp_tool_fallback(tool_outputs), total_cost, shown, started_research_id
+                        raise
+                    continue
+
+                elapsed = time.monotonic() - started_at
+                if elapsed >= _eff_wall_cap():
+                    _maybe_extend_dim("wall_seconds", elapsed_s=elapsed)
+                if elapsed >= _eff_wall_cap():
+                    return _synthesize_final(
+                        f"Tidsgränsen ({int(_eff_wall_cap())}s) är nådd. "
+                        f"Sammanfatta hämtade resultat tydligt på svenska enligt SOUL.md med källor och {no_more_tools_hint}"
+                    )
+
+                batch_calls: list[tuple[str, dict[str, Any]]] = []
+                for raw_n, raw_a in parsed_calls:
+                    tname = str(raw_n or "").strip()
+                    targs = raw_a if isinstance(raw_a, dict) else {}
+                    is_fetch = tname == "web_fetch_extract"
+                    is_read_tool = tname in _FAST_READ_ALLOWED_TOOLS
+                    total_used = web_calls + fetch_calls + read_calls
+                    if total_used >= controller.effective_max_calls:
+                        _maybe_extend_dim("calls", elapsed_s=elapsed)
+                    if total_used >= controller.effective_max_calls:
+                        continue
+                    if is_fetch:
+                        if fetch_calls >= _eff_fetch_cap():
+                            _maybe_extend_dim("web_fetches", elapsed_s=elapsed)
+                        if fetch_calls >= _eff_fetch_cap():
+                            continue
+                        fetch_calls += 1
+                    elif is_read_tool:
+                        if read_calls >= _eff_read_cap():
+                            _maybe_extend_dim("reads", elapsed_s=elapsed)
+                        if read_calls >= _eff_read_cap():
+                            continue
+                        read_calls += 1
+                    else:
+                        if web_calls >= _eff_web_cap():
+                            _maybe_extend_dim("web_searches", elapsed_s=elapsed)
+                        if web_calls >= _eff_web_cap():
+                            continue
+                        web_calls += 1
+                    batch_calls.append((tname, targs))
+
+                if not batch_calls:
+                    return _synthesize_final(
+                        "Verktygsgränsen är nådd. "
+                        f"Sammanfatta hämtade resultat tydligt på svenska enligt SOUL.md med källor och {no_more_tools_hint}"
+                    )
+
+                batch_seq += 1
+                batch_id = f"nonwp-batch-{batch_seq}"
+                batch_size = len(batch_calls)
+                prov = _provenance()
+                peer_id = _peer_id_from_conversation(channel, conversation_id)
+                eff_total = controller.effective_max_calls
+                step_meta: list[tuple[str, str, dict[str, Any], str, int, float]] = []
+                base_idx = web_calls + fetch_calls + read_calls - batch_size
+                for idx, (tname, targs) in enumerate(batch_calls, start=1):
+                    tlabel = _MODEL_TOOL_LABELS.get(tname, tname)
+                    step_idx = base_idx + idx
+                    sid = f"model-tool-{step_idx}-{tname or 'call'}"
+                    emit_progress(
+                        on_progress,
+                        ProgressEvent(
+                            step_id=sid,
+                            tool=tname or "tool",
+                            label=tlabel,
+                            phase="started",
+                            step_index=step_idx,
+                            step_total=eff_total,
+                            provenance=prov,
+                            retry_count=step_retries.get(tname, 0),
+                            batch_id=batch_id,
+                            batch_size=batch_size,
+                            legacy_text=f"🔧 {tlabel} pågår…",
+                        ),
+                    )
+                    step_meta.append((sid, tname, targs, tlabel, step_idx, time.monotonic()))
+
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    futures = [
+                        pool.submit(
+                            _fulfill_model_tool_call,
+                            json.dumps({"name": tname, "arguments": targs}, ensure_ascii=False),
+                            domain=domain,
+                            offset=cursor,
+                            actor=actor,
+                            channel=channel,
+                            peer_id=peer_id,
+                            taint=taint,
+                            on_enqueue=on_enqueue,
+                        )
+                        for tname, targs in batch_calls
+                    ]
+                    batch_results: list[tuple[tuple[str, int | None] | None, Exception | None]] = []
+                    for fut in futures:
+                        try:
+                            batch_results.append((fut.result(), None))
+                        except Exception as exc:
+                            batch_results.append((None, exc))
+
+                wrapped_msgs: list[dict[str, str]] = []
+                batch_hints: list[str] = []
+                breaker_hit: tuple[str, str] | None = None
+                for (sid, tname, targs, tlabel, step_idx, t0), (fulfilled, exc) in zip(
+                    step_meta, batch_results, strict=True
+                ):
+                    tool_elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+                    is_fetch = tname == "web_fetch_extract"
+                    is_read_tool = tname in _FAST_READ_ALLOWED_TOOLS
+                    if exc is not None or not fulfilled:
+                        err_cls = _classify_bot_tool_error("", exc) if exc is not None else "tool_unavailable"
+                        decision = controller.record_call(
+                            tname,
+                            targs,
+                            ok=False,
+                            error_class=err_cls,
+                            is_read_only=True,
+                            wall_elapsed_s=time.monotonic() - started_at,
+                        )
+                        if decision.counted_as_recovery:
+                            if is_fetch:
+                                fetch_calls = max(0, fetch_calls - 1)
+                            elif is_read_tool:
+                                read_calls = max(0, read_calls - 1)
+                            else:
+                                web_calls = max(0, web_calls - 1)
+                            step_retries[tname] = step_retries.get(tname, 0) + 1
+                        emit_progress(
+                            on_progress,
+                            ProgressEvent(
+                                step_id=sid,
+                                tool=tname or "tool",
+                                label=tlabel,
+                                phase="failed",
+                                step_index=step_idx,
+                                step_total=controller.effective_max_calls,
+                                elapsed_ms=tool_elapsed_ms,
+                                provenance=prov,
+                                outcome="resultat kunde inte hämtas",
+                                error_class=err_cls,
+                                retry_count=step_retries.get(tname, 0),
+                                batch_id=batch_id,
+                                batch_size=batch_size,
+                                legacy_text=f"⚠️ {tlabel}: resultat kunde inte hämtas",
+                            ),
+                        )
+                        if decision.strategy_hint:
+                            batch_hints.append(decision.strategy_hint)
+                        if not decision.allow_continue:
+                            breaker_hit = (
+                                decision.breaker_reason or controller.breaker_tripped or "anti_loop",
+                                controller.breaker_detail or "loop-gräns nådd",
+                            )
+                        continue
+                    body_out, next_shown = fulfilled
+                    if next_shown is not None:
+                        shown = next_shown
+                        cursor = next_shown
+                    tool_outputs.append((tname, body_out))
+                    if tname in RESEARCH_TOOL_NAMES:
+                        ok, outcome, prov_override = _inspect_research_tool_outcome(tname, str(body_out))
+                        eff_prov = prov_override or prov
+                    else:
+                        ok, outcome = _inspect_tool_outcome(tname or "tool", str(body_out))
+                        eff_prov = prov
+                    err_cls = None if ok else _classify_bot_tool_error(str(body_out))
+                    decision = controller.record_call(
+                        tname,
+                        targs,
+                        ok=ok,
+                        error_class=err_cls,
+                        is_empty=ok and not str(body_out or "").strip(),
+                        is_read_only=True,
+                        wall_elapsed_s=time.monotonic() - started_at,
+                    )
+                    if not ok and decision.counted_as_recovery:
+                        if is_fetch:
+                            fetch_calls = max(0, fetch_calls - 1)
+                        elif is_read_tool:
+                            read_calls = max(0, read_calls - 1)
+                        else:
+                            web_calls = max(0, web_calls - 1)
+                        step_retries[tname] = step_retries.get(tname, 0) + 1
+                    emit_progress(
+                        on_progress,
+                        ProgressEvent(
+                            step_id=sid,
+                            tool=tname or "tool",
+                            label=tlabel,
+                            phase="completed" if ok else "failed",
+                            step_index=step_idx,
+                            step_total=controller.effective_max_calls,
+                            elapsed_ms=tool_elapsed_ms,
+                            provenance=eff_prov,
+                            outcome=outcome,
+                            error_class=err_cls,
+                            retry_count=step_retries.get(tname, 0),
+                            batch_id=batch_id,
+                            batch_size=batch_size,
+                            legacy_text=f"✓ {tlabel}: {outcome}" if ok else f"⚠️ {tlabel}: {outcome}",
+                        ),
+                    )
+                    wrapped_msgs.append({"role": "user", "content": _wrap_non_wp_tool_for_llm(tname, body_out)})
+                    if decision.strategy_hint:
+                        batch_hints.append(decision.strategy_hint)
+                    if not decision.allow_continue:
+                        breaker_hit = (
+                            decision.breaker_reason or controller.breaker_tripped or "anti_loop",
+                            controller.breaker_detail or "loop-gräns nådd",
+                        )
+                    elif decision.is_duplicate and controller.calls_since_last_progress >= 2:
+                        controller.breaker_tripped = "anti_loop"
+                        controller.breaker_detail = f"Upprepat identiskt anrop: {tname}"
+                        breaker_hit = ("anti_loop", controller.breaker_detail)
+
+                if breaker_hit is not None:
+                    _emit_bot_anti_loop_stop(
+                        on_progress,
+                        step_id="non-wp-controller",
+                        reason=breaker_hit[0],
+                        detail=breaker_hit[1],
+                    )
+                    return _synthesize_final(
+                        f"Loop-skydd stoppade verktygsrundan ({breaker_hit[1]}). "
+                        f"Sammanfatta hämtade resultat tydligt på svenska enligt SOUL.md med källor och {no_more_tools_hint}"
+                    )
+
+                if not wrapped_msgs:
+                    if tool_outputs:
+                        return _format_non_wp_tool_fallback(tool_outputs), total_cost, shown, started_research_id
+                    return (
+                        "Verktygsanropen kunde inte köras. Kontrollera parametrarna och försök igen."
+                    ), total_cost, shown, started_research_id
+
+                cleaned_assistant = _strip_control_tags(loop_content)[:4000]
+                if cleaned_assistant:
+                    messages.append({"role": "assistant", "content": cleaned_assistant})
+                messages.extend(wrapped_msgs)
+                for hint in dict.fromkeys(batch_hints):
+                    messages.append({"role": "system", "content": hint})
+
+                round_steers = _poll_steers()
+                if round_steers:
+                    messages.extend({"role": "user", "content": s} for s in round_steers)
+
+                now_elapsed = time.monotonic() - started_at
+                if now_elapsed >= _eff_wall_cap():
+                    _maybe_extend_dim("wall_seconds", elapsed_s=now_elapsed)
+                if len(batch_calls) < len(parsed_calls) or now_elapsed >= _eff_wall_cap():
+                    return _synthesize_final(
+                        f"Sammanfatta hämtade resultat tydligt på svenska enligt SOUL.md med källor och {no_more_tools_hint}"
+                    )
+
+                try:
+                    loop_content, added = _call_synth(messages)
+                    total_cost += added
+                except Exception:
+                    return _format_non_wp_tool_fallback(tool_outputs), total_cost, shown, started_research_id
+                continue
+
+            raw_tool_name, parsed_args = parsed_calls[0]
+            tool_name = str(raw_tool_name or "").strip()
+            call_args = parsed_args if isinstance(parsed_args, dict) else {}
+            tool_payload = {"name": tool_name, "arguments": call_args}
+
+            if tool_name not in allowed_tools:
+                if not tool_outputs:
+                    fulfilled_once = _fulfill_model_tool_call(
+                        loop_content,
+                        domain=domain,
+                        offset=cursor,
+                        actor=actor,
+                        channel=channel,
+                        peer_id=_peer_id_from_conversation(channel, conversation_id),
+                        taint=taint,
+                        on_enqueue=on_enqueue,
+                    )
+                    if fulfilled_once and fulfilled_once[0]:
+                        return fulfilled_once[0], total_cost, fulfilled_once[1], started_research_id
+                    return (
+                        "Det anropet kördes inte. Säg vad du vill se eller ändra, "
+                        "till exempel senaste ordrar, en produkt, en sida eller ett inlägg. "
+                        "Ändringar väntar på bekräftelse."
+                    ), total_cost, shown, started_research_id
+                return _synthesize_final(
+                    "Endast läs- och research-verktyg är tillåtna i denna vända. "
+                    f"Sammanfatta hämtade resultat på svenska enligt SOUL.md {no_more_tools_hint}"
+                )
+
             _safe_clear()
             steers = _poll_steers()
             if steers:
@@ -2816,170 +3388,98 @@ def _run_non_wp_read_loop(
                 continue
 
             elapsed = time.monotonic() - started_at
-            if elapsed >= max_seconds:
+            if tool_name == "web_research_status" and started_research_id:
+                req_args = tool_payload.get("arguments") if isinstance(tool_payload, dict) else {}
+                req_rid = str((req_args or {}).get("research_id") or "").strip().lower()
+                if not req_rid or req_rid == started_research_id.lower():
+                    return _synthesize_final(
+                        f"Asynkron research {started_research_id} är redan köad i bakgrunden. "
+                        f"Polla inte status i samma vända — presentera research-ID och nästa steg för användaren {no_tools_hint}"
+                    )
+
+            is_fetch = tool_name == "web_fetch_extract"
+            is_read_tool = tool_name in _FAST_READ_ALLOWED_TOOLS
+            if elapsed >= _eff_wall_cap():
+                _maybe_extend_dim("wall_seconds", elapsed_s=elapsed)
+            total_used = web_calls + fetch_calls + read_calls
+            if total_used >= controller.effective_max_calls:
+                _maybe_extend_dim("calls", elapsed_s=elapsed)
+            sub_dim = "web_fetches" if is_fetch else ("reads" if is_read_tool else "web_searches")
+            sub_hit = (
+                (fetch_calls >= _eff_fetch_cap())
+                if is_fetch
+                else ((read_calls >= _eff_read_cap()) if is_read_tool else (web_calls >= _eff_web_cap()))
+            )
+            if sub_hit:
+                _maybe_extend_dim(sub_dim, elapsed_s=elapsed)
+
+            budget_hit = (
+                (total_used >= controller.effective_max_calls)
+                or (
+                    (fetch_calls >= _eff_fetch_cap())
+                    if is_fetch
+                    else ((read_calls >= _eff_read_cap()) if is_read_tool else (web_calls >= _eff_web_cap()))
+                )
+            )
+            if elapsed >= _eff_wall_cap() or budget_hit:
+                limit_msg = (
+                    f"tidsgränsen {int(_eff_wall_cap())}s nådd"
+                    if elapsed >= _eff_wall_cap()
+                    else (
+                        f"max {_eff_fetch_cap()} sidhämtningar nådd"
+                        if is_fetch
+                        else (
+                            f"max {_eff_read_cap()} interna läsanrop nått"
+                            if is_read_tool
+                            else f"max {_eff_web_cap()} webbsökningar nått"
+                        )
+                    )
+                )
+                emit_progress(
+                    on_progress,
+                    ProgressEvent(
+                        step_id="non-wp-loop-limit",
+                        tool=tool_name,
+                        label=_MODEL_TOOL_LABELS.get(tool_name, tool_name),
+                        phase="info",
+                        outcome=limit_msg,
+                        legacy_text=f"Verktygsrundan stannade ({limit_msg}). Sammanfattar hämtade resultat.",
+                    ),
+                )
                 return _synthesize_final(
-                    f"Tidsgränsen ({int(max_seconds)}s) är nådd. "
+                    f"Verktygsgränsen är nådd ({limit_msg}). "
                     f"Sammanfatta hämtade resultat tydligt på svenska enligt SOUL.md med källor och {no_more_tools_hint}"
                 )
 
-            batch_calls: list[tuple[str, dict[str, Any]]] = []
-            for raw_n, raw_a in parsed_calls:
-                tname = str(raw_n or "").strip()
-                is_fetch = tname == "web_fetch_extract"
-                is_read_tool = tname in _FAST_READ_ALLOWED_TOOLS
-                if is_fetch:
-                    if fetch_calls >= max_fetches:
-                        continue
-                    fetch_calls += 1
-                elif is_read_tool:
-                    if read_calls >= max_read_calls:
-                        continue
-                    read_calls += 1
-                else:
-                    if web_calls >= max_web_calls:
-                        continue
-                    web_calls += 1
-                batch_calls.append((tname, raw_a))
+            if is_fetch:
+                fetch_calls += 1
+            elif is_read_tool:
+                read_calls += 1
+            else:
+                web_calls += 1
 
-            if not batch_calls:
-                return _synthesize_final(
-                    "Verktygsgränsen är nådd. "
-                    f"Sammanfatta hämtade resultat tydligt på svenska enligt SOUL.md med källor och {no_more_tools_hint}"
-                )
-
-            batch_seq += 1
-            batch_id = f"nonwp-batch-{batch_seq}"
-            batch_size = len(batch_calls)
+            tool_label = _MODEL_TOOL_LABELS.get(tool_name, tool_name)
             prov = _provenance()
-            peer_id = _peer_id_from_conversation(channel, conversation_id)
-            step_meta: list[tuple[str, str, str, float]] = []
-            base_idx = web_calls + fetch_calls + read_calls - batch_size
-            for idx, (tname, _targs) in enumerate(batch_calls, start=1):
-                tlabel = _MODEL_TOOL_LABELS.get(tname, tname)
-                sid = f"model-tool-{base_idx + idx}-{tname or 'call'}"
-                emit_progress(
-                    on_progress,
-                    ProgressEvent(
-                        step_id=sid,
-                        tool=tname or "tool",
-                        label=tlabel,
-                        phase="started",
-                        step_index=base_idx + idx,
-                        provenance=prov,
-                        batch_id=batch_id,
-                        batch_size=batch_size,
-                        legacy_text=f"🔧 {tlabel} pågår…",
-                    ),
-                )
-                step_meta.append((sid, tname, tlabel, time.monotonic()))
-
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                futures = [
-                    pool.submit(
-                        _fulfill_model_tool_call,
-                        json.dumps({"name": tname, "arguments": targs}, ensure_ascii=False),
-                        domain=domain,
-                        offset=cursor,
-                        actor=actor,
-                        channel=channel,
-                        peer_id=peer_id,
-                        taint=taint,
-                        on_enqueue=on_enqueue,
-                    )
-                    for tname, targs in batch_calls
-                ]
-                batch_results: list[tuple[tuple[str, int | None] | None, Exception | None]] = []
-                for fut in futures:
-                    try:
-                        batch_results.append((fut.result(), None))
-                    except Exception as exc:
-                        batch_results.append((None, exc))
-
-            wrapped_msgs: list[dict[str, str]] = []
-            for (sid, tname, tlabel, t0), (fulfilled, exc) in zip(step_meta, batch_results, strict=True):
-                tool_elapsed_ms = int(round((time.monotonic() - t0) * 1000))
-                if exc is not None or not fulfilled:
-                    emit_progress(
-                        on_progress,
-                        ProgressEvent(
-                            step_id=sid,
-                            tool=tname or "tool",
-                            label=tlabel,
-                            phase="failed",
-                            elapsed_ms=tool_elapsed_ms,
-                            provenance=prov,
-                            outcome="resultat kunde inte hämtas",
-                            error_class=type(exc).__name__ if exc is not None else "tool_unavailable",
-                            batch_id=batch_id,
-                            batch_size=batch_size,
-                            legacy_text=f"⚠️ {tlabel}: resultat kunde inte hämtas",
-                        ),
-                    )
-                    continue
-                body_out, next_shown = fulfilled
-                if next_shown is not None:
-                    shown = next_shown
-                    cursor = next_shown
-                tool_outputs.append((tname, body_out))
-                if tname in RESEARCH_TOOL_NAMES:
-                    ok, outcome, prov_override = _inspect_research_tool_outcome(tname, str(body_out))
-                    eff_prov = prov_override or prov
-                else:
-                    ok, outcome = _inspect_tool_outcome(tname or "tool", str(body_out))
-                    eff_prov = prov
-                emit_progress(
-                    on_progress,
-                    ProgressEvent(
-                        step_id=sid,
-                        tool=tname or "tool",
-                        label=tlabel,
-                        phase="completed" if ok else "failed",
-                        elapsed_ms=tool_elapsed_ms,
-                        provenance=eff_prov,
-                        outcome=outcome,
-                        error_class=None if ok else "soft_error",
-                        batch_id=batch_id,
-                        batch_size=batch_size,
-                        legacy_text=f"✓ {tlabel}: {outcome}" if ok else f"⚠️ {tlabel}: {outcome}",
-                    ),
-                )
-                wrapped_msgs.append({"role": "user", "content": _wrap_non_wp_tool_for_llm(tname, body_out)})
-
-            if not wrapped_msgs:
-                if tool_outputs:
-                    return _format_non_wp_tool_fallback(tool_outputs), total_cost, shown, started_research_id
-                return (
-                    "Verktygsanropen kunde inte köras. Kontrollera parametrarna och försök igen."
-                ), total_cost, shown, started_research_id
-
-            cleaned_assistant = _strip_control_tags(loop_content)[:4000]
-            if cleaned_assistant:
-                messages.append({"role": "assistant", "content": cleaned_assistant})
-            messages.extend(wrapped_msgs)
-
-            round_steers = _poll_steers()
-            if round_steers:
-                messages.extend({"role": "user", "content": s} for s in round_steers)
-
-            if len(batch_calls) < len(parsed_calls) or (time.monotonic() - started_at) >= max_seconds:
-                return _synthesize_final(
-                    f"Sammanfatta hämtade resultat tydligt på svenska enligt SOUL.md med källor och {no_more_tools_hint}"
-                )
-
+            total_calls_count = web_calls + fetch_calls + read_calls
+            eff_total = controller.effective_max_calls
+            step_id = f"model-tool-{total_calls_count}-{tool_name or 'call'}"
+            emit_progress(
+                on_progress,
+                ProgressEvent(
+                    step_id=step_id,
+                    tool=tool_name or "tool",
+                    label=tool_label,
+                    phase="started",
+                    step_index=total_calls_count,
+                    step_total=eff_total,
+                    provenance=prov,
+                    retry_count=step_retries.get(tool_name, 0),
+                    legacy_text=f"🔧 {tool_label} pågår…",
+                ),
+            )
+            tool_t0 = time.monotonic()
             try:
-                loop_content, added = _call_synth(messages)
-                total_cost += added
-            except Exception:
-                return _format_non_wp_tool_fallback(tool_outputs), total_cost, shown, started_research_id
-            continue
-
-        raw_tool_name, parsed_args = parsed_calls[0]
-        tool_name = str(raw_tool_name or "").strip()
-        tool_payload = {"name": tool_name, "arguments": parsed_args}
-
-        if tool_name not in allowed_tools:
-            if not tool_outputs:
-                fulfilled_once = _fulfill_model_tool_call(
+                fulfilled = _fulfill_model_tool_call(
                     loop_content,
                     domain=domain,
                     offset=cursor,
@@ -2989,191 +3489,197 @@ def _run_non_wp_read_loop(
                     taint=taint,
                     on_enqueue=on_enqueue,
                 )
-                if fulfilled_once and fulfilled_once[0]:
-                    return fulfilled_once[0], total_cost, fulfilled_once[1], started_research_id
-                return (
-                    "Det anropet kördes inte. Säg vad du vill se eller ändra, "
-                    "till exempel senaste ordrar, en produkt, en sida eller ett inlägg. "
-                    "Ändringar väntar på bekräftelse."
-                ), total_cost, shown, started_research_id
-            return _synthesize_final(
-                "Endast läs- och research-verktyg är tillåtna i denna vända. "
-                f"Sammanfatta hämtade resultat på svenska enligt SOUL.md {no_more_tools_hint}"
-            )
-
-        _safe_clear()
-        steers = _poll_steers()
-        if steers:
-            messages.append({"role": "assistant", "content": _strip_control_tags(loop_content)[:4000]})
-            messages.extend({"role": "user", "content": s} for s in steers)
-            try:
-                loop_content, added = _call_synth(messages)
-                total_cost += added
-            except Exception:
+                tool_exc: Exception | None = None
+            except Exception as exc:
+                fulfilled = None
+                tool_exc = exc
+            tool_elapsed_ms = int(round((time.monotonic() - tool_t0) * 1000))
+            if not fulfilled:
+                err_cls = _classify_bot_tool_error("", tool_exc) if tool_exc is not None else "tool_unavailable"
+                decision = controller.record_call(
+                    tool_name,
+                    call_args,
+                    ok=False,
+                    error_class=err_cls,
+                    is_read_only=True,
+                    wall_elapsed_s=time.monotonic() - started_at,
+                )
+                if decision.counted_as_recovery:
+                    if is_fetch:
+                        fetch_calls = max(0, fetch_calls - 1)
+                    elif is_read_tool:
+                        read_calls = max(0, read_calls - 1)
+                    else:
+                        web_calls = max(0, web_calls - 1)
+                    step_retries[tool_name] = step_retries.get(tool_name, 0) + 1
+                emit_progress(
+                    on_progress,
+                    ProgressEvent(
+                        step_id=step_id,
+                        tool=tool_name or "tool",
+                        label=tool_label,
+                        phase="failed",
+                        step_index=total_calls_count,
+                        step_total=controller.effective_max_calls,
+                        elapsed_ms=tool_elapsed_ms,
+                        provenance=prov,
+                        outcome="resultat kunde inte hämtas",
+                        error_class=err_cls,
+                        retry_count=step_retries.get(tool_name, 0),
+                        legacy_text=f"⚠️ {tool_label}: resultat kunde inte hämtas",
+                    ),
+                )
+                if not decision.allow_continue:
+                    _emit_bot_anti_loop_stop(
+                        on_progress,
+                        step_id="non-wp-controller",
+                        reason=decision.breaker_reason or controller.breaker_tripped or "anti_loop",
+                        detail=controller.breaker_detail or "loop-gräns nådd",
+                    )
+                    return _synthesize_final(
+                        f"Loop-skydd stoppade verktygsrundan ({controller.breaker_detail or 'loop-gräns'}). "
+                        f"Sammanfatta hämtade resultat tydligt på svenska enligt SOUL.md {no_more_tools_hint}"
+                    )
+                if decision.counted_as_recovery:
+                    messages.append({"role": "assistant", "content": _strip_control_tags(loop_content)[:4000]})
+                    messages.append(
+                        {
+                            "role": "system",
+                            "content": decision.strategy_hint
+                            or f"Tillfälligt fel ({err_cls}) i {tool_name}. Försök igen med justerade parametrar eller byt verktyg.",
+                        }
+                    )
+                    try:
+                        loop_content, added = _call_synth(messages)
+                        total_cost += added
+                    except Exception:
+                        return _format_non_wp_tool_fallback(tool_outputs), total_cost, shown, started_research_id
+                    continue
                 if tool_outputs:
                     return _format_non_wp_tool_fallback(tool_outputs), total_cost, shown, started_research_id
-                raise
-            continue
+                return (
+                    "Verktygsanropet kunde inte köras. Kontrollera parametrarna och försök igen."
+                ), total_cost, shown, started_research_id
 
-        elapsed = time.monotonic() - started_at
-        if tool_name == "web_research_status" and started_research_id:
-            req_args = tool_payload.get("arguments") if isinstance(tool_payload, dict) else {}
-            req_rid = str((req_args or {}).get("research_id") or "").strip().lower()
-            if not req_rid or req_rid == started_research_id.lower():
-                return _synthesize_final(
-                    f"Asynkron research {started_research_id} är redan köad i bakgrunden. "
-                    f"Polla inte status i samma vända — presentera research-ID och nästa steg för användaren {no_tools_hint}"
-                )
+            body_out, next_shown = fulfilled
+            if next_shown is not None:
+                shown = next_shown
+                cursor = next_shown
+            tool_outputs.append((tool_name, body_out))
 
-        is_fetch = tool_name == "web_fetch_extract"
-        is_read_tool = tool_name in _FAST_READ_ALLOWED_TOOLS
-        budget_hit = (
-            (fetch_calls >= max_fetches)
-            if is_fetch
-            else ((read_calls >= max_read_calls) if is_read_tool else (web_calls >= max_web_calls))
-        )
-        if elapsed >= max_seconds or budget_hit:
-            limit_msg = (
-                f"tidsgränsen {int(max_seconds)}s nådd"
-                if elapsed >= max_seconds
-                else (
-                    f"max {max_fetches} sidhämtningar nådd"
-                    if is_fetch
-                    else (
-                        f"max {max_read_calls} interna läsanrop nått"
-                        if is_read_tool
-                        else f"max {max_web_calls} webbsökningar nått"
-                    )
-                )
+            if tool_name in RESEARCH_TOOL_NAMES:
+                ok, outcome, prov_override = _inspect_research_tool_outcome(tool_name, str(body_out))
+                eff_prov = prov_override or prov
+                if ok and tool_name == "web_research_start":
+                    try:
+                        parsed_out = json.loads(body_out)
+                        rid = str(parsed_out.get("research_id") or "").strip()
+                        if rid:
+                            started_research_id = rid
+                    except (json.JSONDecodeError, TypeError):
+                        pass
+            else:
+                ok, outcome = _inspect_tool_outcome(tool_name or "tool", str(body_out))
+                eff_prov = prov
+
+            err_cls = None if ok else _classify_bot_tool_error(str(body_out))
+            decision = controller.record_call(
+                tool_name,
+                call_args,
+                ok=ok,
+                error_class=err_cls,
+                is_empty=ok and not str(body_out or "").strip(),
+                is_read_only=True,
+                wall_elapsed_s=time.monotonic() - started_at,
             )
-            emit_progress(
-                on_progress,
-                ProgressEvent(
-                    step_id="non-wp-loop-limit",
-                    tool=tool_name,
-                    label=_MODEL_TOOL_LABELS.get(tool_name, tool_name),
-                    phase="info",
-                    outcome=limit_msg,
-                    legacy_text=f"Verktygsrundan stannade ({limit_msg}). Sammanfattar hämtade resultat.",
-                ),
-            )
-            return _synthesize_final(
-                f"Verktygsgränsen är nådd ({limit_msg}). "
-                f"Sammanfatta hämtade resultat tydligt på svenska enligt SOUL.md med källor och {no_more_tools_hint}"
-            )
+            if not ok and decision.counted_as_recovery:
+                if is_fetch:
+                    fetch_calls = max(0, fetch_calls - 1)
+                elif is_read_tool:
+                    read_calls = max(0, read_calls - 1)
+                else:
+                    web_calls = max(0, web_calls - 1)
+                step_retries[tool_name] = step_retries.get(tool_name, 0) + 1
 
-        if is_fetch:
-            fetch_calls += 1
-        elif is_read_tool:
-            read_calls += 1
-        else:
-            web_calls += 1
-
-        tool_label = _MODEL_TOOL_LABELS.get(tool_name, tool_name)
-        prov = _provenance()
-        total_calls_count = web_calls + fetch_calls + read_calls
-        step_id = f"model-tool-{total_calls_count}-{tool_name or 'call'}"
-        emit_progress(
-            on_progress,
-            ProgressEvent(
-                step_id=step_id,
-                tool=tool_name or "tool",
-                label=tool_label,
-                phase="started",
-                step_index=total_calls_count,
-                provenance=prov,
-                legacy_text=f"🔧 {tool_label} pågår…",
-            ),
-        )
-        tool_t0 = time.monotonic()
-        fulfilled = _fulfill_model_tool_call(
-            loop_content,
-            domain=domain,
-            offset=cursor,
-            actor=actor,
-            channel=channel,
-            peer_id=_peer_id_from_conversation(channel, conversation_id),
-            taint=taint,
-            on_enqueue=on_enqueue,
-        )
-        tool_elapsed_ms = int(round((time.monotonic() - tool_t0) * 1000))
-        if not fulfilled:
             emit_progress(
                 on_progress,
                 ProgressEvent(
                     step_id=step_id,
                     tool=tool_name or "tool",
                     label=tool_label,
-                    phase="failed",
+                    phase="completed" if ok else "failed",
+                    step_index=total_calls_count,
+                    step_total=controller.effective_max_calls,
                     elapsed_ms=tool_elapsed_ms,
-                    provenance=prov,
-                    outcome="resultat kunde inte hämtas",
-                    error_class="tool_unavailable",
-                    legacy_text=f"⚠️ {tool_label}: resultat kunde inte hämtas",
+                    provenance=eff_prov,
+                    outcome=outcome,
+                    error_class=err_cls,
+                    retry_count=step_retries.get(tool_name, 0),
+                    legacy_text=(
+                        f"✓ {tool_label}: {outcome}" if ok else f"⚠️ {tool_label}: {outcome}"
+                    ),
                 ),
             )
-            if tool_outputs:
+
+            messages.append({"role": "assistant", "content": _strip_control_tags(loop_content)[:4000]})
+            messages.append({"role": "user", "content": _wrap_non_wp_tool_for_llm(tool_name, body_out)})
+
+            if not decision.allow_continue:
+                _emit_bot_anti_loop_stop(
+                    on_progress,
+                    step_id="non-wp-controller",
+                    reason=decision.breaker_reason or controller.breaker_tripped or "anti_loop",
+                    detail=controller.breaker_detail or "loop-gräns nådd",
+                )
+                return _synthesize_final(
+                    f"Loop-skydd stoppade verktygsrundan ({controller.breaker_detail or 'loop-gräns'}). "
+                    f"Sammanfatta hämtade resultat tydligt på svenska enligt SOUL.md med källor och {no_more_tools_hint}"
+                )
+            if decision.is_duplicate and controller.calls_since_last_progress >= 2:
+                controller.breaker_tripped = "anti_loop"
+                controller.breaker_detail = f"Upprepat identiskt anrop: {tool_name}"
+                _emit_bot_anti_loop_stop(
+                    on_progress,
+                    step_id="non-wp-controller",
+                    reason="anti_loop",
+                    detail=controller.breaker_detail,
+                )
+                return _synthesize_final(
+                    f"Loop-skydd stoppade verktygsrundan ({controller.breaker_detail}). "
+                    f"Sammanfatta hämtade resultat tydligt på svenska enligt SOUL.md med källor och {no_more_tools_hint}"
+                )
+            if decision.strategy_hint:
+                messages.append({"role": "system", "content": decision.strategy_hint})
+
+            round_steers = _poll_steers()
+            if round_steers:
+                messages.extend({"role": "user", "content": s} for s in round_steers)
+
+            now_elapsed = time.monotonic() - started_at
+            if now_elapsed >= _eff_wall_cap():
+                _maybe_extend_dim("wall_seconds", elapsed_s=now_elapsed)
+            if now_elapsed >= _eff_wall_cap():
+                return _synthesize_final(
+                    f"Tidsgränsen ({int(_eff_wall_cap())}s) är nådd. "
+                    f"Sammanfatta hämtade resultat på svenska enligt SOUL.md med källor och {no_more_tools_hint}"
+                )
+
+            try:
+                loop_content, added = _call_synth(messages)
+                total_cost += added
+            except Exception:
                 return _format_non_wp_tool_fallback(tool_outputs), total_cost, shown, started_research_id
-            return (
-                "Verktygsanropet kunde inte köras. Kontrollera parametrarna och försök igen."
-            ), total_cost, shown, started_research_id
-
-        body_out, next_shown = fulfilled
-        if next_shown is not None:
-            shown = next_shown
-            cursor = next_shown
-        tool_outputs.append((tool_name, body_out))
-
-        if tool_name in RESEARCH_TOOL_NAMES:
-            ok, outcome, prov_override = _inspect_research_tool_outcome(tool_name, str(body_out))
-            eff_prov = prov_override or prov
-            if ok and tool_name == "web_research_start":
-                try:
-                    parsed_out = json.loads(body_out)
-                    rid = str(parsed_out.get("research_id") or "").strip()
-                    if rid:
-                        started_research_id = rid
-                except (json.JSONDecodeError, TypeError):
-                    pass
-        else:
-            ok, outcome = _inspect_tool_outcome(tool_name or "tool", str(body_out))
-            eff_prov = prov
-
-        emit_progress(
-            on_progress,
-            ProgressEvent(
-                step_id=step_id,
-                tool=tool_name or "tool",
-                label=tool_label,
-                phase="completed" if ok else "failed",
-                elapsed_ms=tool_elapsed_ms,
-                provenance=eff_prov,
-                outcome=outcome,
-                error_class=None if ok else "soft_error",
-                legacy_text=(
-                    f"✓ {tool_label}: {outcome}" if ok else f"⚠️ {tool_label}: {outcome}"
-                ),
-            ),
-        )
-
-        messages.append({"role": "assistant", "content": _strip_control_tags(loop_content)[:4000]})
-        messages.append({"role": "user", "content": _wrap_non_wp_tool_for_llm(tool_name, body_out)})
-
-        round_steers = _poll_steers()
-        if round_steers:
-            messages.extend({"role": "user", "content": s} for s in round_steers)
-
-        if (time.monotonic() - started_at) >= max_seconds:
-            return _synthesize_final(
-                f"Tidsgränsen ({int(max_seconds)}s) är nådd. "
-                f"Sammanfatta hämtade resultat på svenska enligt SOUL.md med källor och {no_more_tools_hint}"
+    finally:
+        if isinstance(metrics_out, dict):
+            metrics_out.update(
+                {
+                    "calls": web_calls + fetch_calls + read_calls,
+                    "web_calls": web_calls,
+                    "fetch_calls": fetch_calls,
+                    "read_calls": read_calls,
+                    **controller.snapshot_metrics(),
+                }
             )
-
-        try:
-            loop_content, added = _call_synth(messages)
-            total_cost += added
-        except Exception:
-            return _format_non_wp_tool_fallback(tool_outputs), total_cost, shown, started_research_id
 
 
 def _native_tools_active_for_route(router: Any, route_id: str | None) -> bool:
@@ -3915,8 +4421,15 @@ def run_chat(
         )
     )
     wp_loop = type("_Wp", (), {"handled": False, "calls": 0})()
+    non_wp_tool_calls = 0
     if use_read_loop:
+        fast_read_metrics: dict[str, Any] = {}
         try:
+            fast_extra = (
+                {"metrics_out": fast_read_metrics}
+                if _accepts_kwarg(_run_fast_read_loop, "metrics_out")
+                else {}
+            )
             content, cost, shown = _run_fast_read_loop(
                 messages=messages,
                 tool_bits=tool_bits,
@@ -3935,7 +4448,9 @@ def run_chat(
                 else None,
                 started_at=phase_started,
                 actor=actor,
+                **fast_extra,
             )
+            non_wp_tool_calls += int(fast_read_metrics.get("calls") or 0)
             if shown is not None:
                 pref.order_list_shown = shown
         except ModelRouteError as exc:
@@ -4143,6 +4658,12 @@ def run_chat(
                 if not is_mock_mode() and research_enabled():
                     ensure_research_worker_started()
 
+            non_wp_metrics: dict[str, Any] = {}
+            non_wp_extra = (
+                {"metrics_out": non_wp_metrics}
+                if _accepts_kwarg(_run_non_wp_read_loop, "metrics_out")
+                else {}
+            )
             try:
                 content, loop_cost, loop_shown, loop_research_id = _run_non_wp_read_loop(
                     initial_content=content,
@@ -4164,7 +4685,9 @@ def run_chat(
                     taint=taint_ctx,
                     on_enqueue=_on_research_enqueue,
                     native_tools_active=native_tools_active,
+                    **non_wp_extra,
                 )
+                non_wp_tool_calls += int(non_wp_metrics.get("calls") or 0)
             except Exception as exc:
                 tel.record(
                     action="llm_telegram_chat_error",
@@ -4272,6 +4795,12 @@ def run_chat(
             "soft_escalate_nudge": soft_nudge or soft_extra,
             "pending": pref.pending_action.kind if pref.pending_action else None,
             "wp_tool_calls": wp_loop.calls if wp_loop.handled else 0,
+            "wp_stop_reason": (getattr(wp_loop, "stop_reason", None) or "") if wp_loop.handled else "",
+            "wp_budget_extensions": int(getattr(wp_loop, "extensions_used", 0) or 0) if wp_loop.handled else 0,
+            "wp_effective_max_calls": getattr(wp_loop, "effective_max_calls", None) if wp_loop.handled else None,
+            "wp_recovery_retries": int(getattr(wp_loop, "recovery_retries", 0) or 0) if wp_loop.handled else 0,
+            "wp_breaker_tripped": (getattr(wp_loop, "breaker_tripped", None) or "") if wp_loop.handled else "",
+            "non_wp_tool_calls": non_wp_tool_calls,
             "has_images": bool(valid_images),
             "image_count": len(valid_images),
         },

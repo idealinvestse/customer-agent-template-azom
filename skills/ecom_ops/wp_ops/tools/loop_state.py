@@ -6,7 +6,7 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ecom_ops.wp_ops.tools.progress import stage_plan_id, with_review_notice
 from ecom_ops.wp_ops.tools.registry import (
@@ -31,6 +31,9 @@ from ecom_ops.wp_ops.tools.types import (
     ToolOutput,
 )
 from ecom_ops.wp_ops.tools.validation import error_payload
+
+if TYPE_CHECKING:
+    from ecom_ops.agent_loop_controller import BudgetExtension, DynamicLoopController
 
 TOOL_RESULT_BYTE_CAPS: dict[str, int] = {
     "web_search": WEB_SEARCH_MAX_RESULT_BYTES,
@@ -172,7 +175,7 @@ def compact_older_file_messages(messages: list[dict[str, str]]) -> None:
 
 @dataclass(frozen=True)
 class LoopPolicy:
-    """Immutable per-run budget limits for a bounded WordPress tool loop."""
+    """Immutable per-run base budget limits and hard safety ceilings for a bounded WordPress tool loop."""
 
     max_calls: int
     max_seconds: float
@@ -187,6 +190,18 @@ class LoopPolicy:
     max_recovery_retries: int = 0
     max_wall_seconds: float | None = None
     step_prefix: str = "wp"
+    profile: str = "wp_file"
+    override_locks: frozenset[str] = frozenset()
+    hard_max_calls: int | None = None
+    hard_max_seconds: float | None = None
+    hard_max_total_bytes: int | None = None
+    hard_max_reads: int | None = None
+    hard_max_searches: int | None = None
+    hard_max_web_searches: int | None = None
+    hard_max_web_fetches: int | None = None
+    hard_max_web_seconds: float | None = None
+    hard_max_recovery_retries: int | None = None
+    hard_max_wall_seconds: float | None = None
 
 
 _BULKY_LIST_FIELDS = ("products", "pages", "items", "matches", "entries", "hits", "files")
@@ -296,6 +311,72 @@ class LoopBudget:
     wall_seconds: float = 0.0
     followup_cost: float = 0.0
     steer_count: int = 0
+    dynamic: DynamicLoopController | None = None
+    on_extension: Callable[[BudgetExtension], None] | None = None
+
+    @property
+    def effective_max_calls(self) -> int:
+        if self.dynamic is not None:
+            return self.dynamic.effective_max_calls
+        return self.policy.max_calls
+
+    @property
+    def effective_max_reads(self) -> int | None:
+        if self.dynamic is not None and self.dynamic.effective_max_reads is not None:
+            return self.dynamic.effective_max_reads
+        return self.policy.max_reads
+
+    @property
+    def effective_max_searches(self) -> int | None:
+        if self.dynamic is not None and self.dynamic.effective_max_searches is not None:
+            return self.dynamic.effective_max_searches
+        return self.policy.max_searches
+
+    @property
+    def effective_max_web_searches(self) -> int | None:
+        if self.dynamic is not None and self.dynamic.effective_max_web_searches is not None:
+            return self.dynamic.effective_max_web_searches
+        return self.policy.max_web_searches
+
+    @property
+    def effective_max_web_fetches(self) -> int | None:
+        if self.dynamic is not None and self.dynamic.effective_max_web_fetches is not None:
+            return self.dynamic.effective_max_web_fetches
+        return self.policy.max_web_fetches
+
+    @property
+    def effective_max_web_seconds(self) -> float | None:
+        if self.dynamic is not None and self.dynamic.effective_max_web_seconds is not None:
+            return self.dynamic.effective_max_web_seconds
+        return self.policy.max_web_seconds
+
+    @property
+    def effective_max_seconds(self) -> float:
+        if self.dynamic is not None and self.dynamic.effective_max_tool_seconds is not None:
+            return self.dynamic.effective_max_tool_seconds
+        return self.policy.max_seconds
+
+    @property
+    def effective_max_wall_seconds(self) -> float:
+        if self.dynamic is not None and self.dynamic.effective_max_wall_seconds is not None:
+            return self.dynamic.effective_max_wall_seconds
+        return (
+            self.policy.max_wall_seconds
+            if self.policy.max_wall_seconds is not None
+            else self.policy.max_seconds
+        )
+
+    @property
+    def effective_max_total_bytes(self) -> int:
+        if self.dynamic is not None and self.dynamic.effective_max_total_bytes is not None:
+            return self.dynamic.effective_max_total_bytes
+        return self.policy.max_total_bytes
+
+    @property
+    def effective_max_recovery_retries(self) -> int:
+        if self.dynamic is not None:
+            return self.dynamic.effective_max_recovery_retries
+        return self.policy.max_recovery_retries
 
     def accept_steers(self, steers: list[str]) -> list[str]:
         """Accept up to ``MAX_STEERS`` cumulative user steers in this turn."""
@@ -308,38 +389,50 @@ class LoopBudget:
     def add_cost(self, cost: float | None) -> None:
         self.followup_cost += float(cost or 0.0)
 
-    def record_wp_call(self, elapsed: float) -> bool:
+    def record_wp_call(self, elapsed: float, *, counted_as_recovery: bool = False) -> bool:
         """Record one WP-loop call and return True when the time budget is exceeded."""
         self.tool_seconds += elapsed
-        self.calls += 1
-        return self.tool_seconds > self.policy.max_seconds
+        if counted_as_recovery:
+            self.recovery_retries += 1
+        else:
+            self.calls += 1
+        return self.tool_seconds > self.effective_max_seconds
 
-    def check_file_pre_call(self, name: str) -> tuple[str, str, bool] | None:
-        """Check file-loop read, search, and wall-time budgets before executing a tool."""
+    def check_file_pre_call(
+        self,
+        name: str,
+        *,
+        skip_read_check: bool = False,
+    ) -> tuple[str, str, bool] | None:
+        """Check file-loop read, search, and active-time budgets before executing a tool."""
+        max_reads = self.effective_max_reads
         if (
-            self.policy.max_reads is not None
+            not skip_read_check
+            and max_reads is not None
             and name in READ_BUDGET_TOOLS
-            and self.reads >= self.policy.max_reads
+            and self.reads >= max_reads
         ):
             return (
                 "Filverktygets läsgräns är nådd. Ingen fil ändrades.",
-                f"max {self.policy.max_reads} läsningar",
+                f"max {max_reads} läsningar",
                 False,
             )
+        max_searches = self.effective_max_searches
         if (
-            self.policy.max_searches is not None
+            max_searches is not None
             and name in SEARCH_BUDGET_TOOLS
-            and self.searches >= self.policy.max_searches
+            and self.searches >= max_searches
         ):
             return (
                 "Filverktygets sökgräns är nådd. Ingen fil ändrades.",
-                f"max {self.policy.max_searches} sökningar",
+                f"max {max_searches} sökningar",
                 False,
             )
-        if self.tool_seconds > self.policy.max_seconds:
+        max_seconds = self.effective_max_seconds
+        if self.tool_seconds > max_seconds:
             return (
                 "Tidsgränsen för filverktyg nåddes. Ingen fil ändrades.",
-                f"max {int(self.policy.max_seconds)} sekunder",
+                f"max {int(max_seconds)} sekunder",
                 True,
             )
         return None
@@ -350,7 +443,7 @@ class LoopBudget:
         is_web_fetch = name in WEB_FETCH_BUDGET_TOOLS
         if not (is_web_search or is_web_fetch):
             return None
-        remaining = self.policy.max_seconds - self.tool_seconds
+        remaining = self.effective_max_seconds - self.tool_seconds
         if self.policy.min_web_remaining_seconds > 0 and remaining < self.policy.min_web_remaining_seconds:
             err = error_payload("WebTimeBudgetInsufficient")
             err["hint"] = (
@@ -358,32 +451,35 @@ class LoopBudget:
                 "Starta asynkron research med web_research_start eller fortsätt direkt med insamlad data."
             )
             return err
-        if self.policy.max_web_seconds is not None and self.web_seconds >= self.policy.max_web_seconds:
+        max_web_s = self.effective_max_web_seconds
+        if max_web_s is not None and self.web_seconds >= max_web_s:
             err = error_payload("WebTimeBudgetExceeded")
             err["hint"] = (
-                f"Webbsökningens tidsbudget ({int(self.policy.max_web_seconds)}s) är förbrukad. "
+                f"Webbsökningens tidsbudget ({int(max_web_s)}s) är förbrukad. "
                 "Fortsätt med insamlad data eller starta web_research_start."
             )
             return err
+        max_web_searches = self.effective_max_web_searches
         if (
             is_web_search
-            and self.policy.max_web_searches is not None
-            and self.web_searches >= self.policy.max_web_searches
+            and max_web_searches is not None
+            and self.web_searches >= max_web_searches
         ):
             err = error_payload("WebSearchBudgetExceeded")
             err["hint"] = (
-                f"Max antal webbsökningar i denna vända ({self.policy.max_web_searches}) är nått. "
+                f"Max antal webbsökningar i denna vända ({max_web_searches}) är nått. "
                 "Fortsätt med insamlad data eller starta web_research_start."
             )
             return err
+        max_web_fetches = self.effective_max_web_fetches
         if (
             is_web_fetch
-            and self.policy.max_web_fetches is not None
-            and self.web_fetches >= self.policy.max_web_fetches
+            and max_web_fetches is not None
+            and self.web_fetches >= max_web_fetches
         ):
             err = error_payload("WebFetchBudgetExceeded")
             err["hint"] = (
-                f"Max antal webbsidhämtningar i denna vända ({self.policy.max_web_fetches}) är nått. "
+                f"Max antal webbsidhämtningar i denna vända ({max_web_fetches}) är nått. "
                 "Fortsätt med insamlad data eller starta web_research_start."
             )
             return err
@@ -398,20 +494,25 @@ class LoopBudget:
         elapsed: float,
         using_preview_bonus: bool,
         web_cache_hit: bool = False,
+        counted_as_recovery: bool | None = None,
+        skip_read_charge: bool = False,
     ) -> bool:
-        """Record one file-loop tool execution with recovery-retry and preview-bonus exemptions."""
+        """Record one file-loop tool execution with recovery-retry, chunk-continuation, and preview-bonus exemptions."""
         self.tool_seconds += elapsed
-        is_recovery = (
-            not ok
-            and error_class in RECOVERY_ERROR_CLASSES
-            and self.recovery_retries < self.policy.max_recovery_retries
-            and not using_preview_bonus
-        )
+        if counted_as_recovery is None:
+            is_recovery = (
+                not ok
+                and error_class in RECOVERY_ERROR_CLASSES
+                and self.recovery_retries < self.effective_max_recovery_retries
+                and not using_preview_bonus
+            )
+        else:
+            is_recovery = bool(counted_as_recovery) and not using_preview_bonus
         if is_recovery:
             self.recovery_retries += 1
         elif not using_preview_bonus:
             self.calls += 1
-            if name in READ_BUDGET_TOOLS:
+            if name in READ_BUDGET_TOOLS and not skip_read_charge:
                 self.reads += 1
             if name in SEARCH_BUDGET_TOOLS:
                 self.searches += 1
@@ -451,12 +552,31 @@ class LoopBudget:
                 output = ToolOutput(error_payload("ToolResultTooLarge"), site_id=output.site_id)
                 encoded = json.dumps(output.data, separators=(",", ":"))
                 size = len(encoded.encode("utf-8"))
-        if self.total_bytes + size > self.policy.max_total_bytes:
+        if self.total_bytes + size > self.effective_max_total_bytes and self.dynamic is not None:
+            ext = self.dynamic.maybe_extend(
+                "total_bytes",
+                wall_elapsed_s=self.wall_seconds,
+                tool_elapsed_s=self.tool_seconds,
+            )
+            if ext is not None and self.on_extension is not None:
+                try:
+                    self.on_extension(ext)
+                except Exception:
+                    pass
+        if self.total_bytes + size > self.effective_max_total_bytes:
             output = ToolOutput(error_payload("ToolResultBudgetExceeded"), site_id=fallback_site_id)
             encoded = json.dumps(output.data, separators=(",", ":"))
             size = len(encoded.encode("utf-8"))
         self.total_bytes += size
         return output, encoded
+
+
+_SAFE_DISCOVERY_NOTE_RE = re.compile(r"[^A-Za-z0-9._:/\- ()+]")
+
+
+def _clean_discovery_token(raw: str, max_len: int) -> str:
+    cleaned = _SAFE_DISCOVERY_NOTE_RE.sub("", (raw or "").strip())
+    return cleaned[:max_len].strip()
 
 
 @dataclass
@@ -470,10 +590,22 @@ class FileLoopState:
     checks_ran: bool = False
     preview_bonus_used: bool = False
     completed_tools: list[str] = field(default_factory=list)
+    read_files: list[str] = field(default_factory=list)
+    discovery_notes: list[str] = field(default_factory=list)
 
     def record_completed(self, name: str) -> None:
         if name and name not in self.completed_tools:
             self.completed_tools.append(name)
+
+    def record_read_file(self, rel_path: str) -> None:
+        cleaned = _clean_discovery_token(rel_path, 160)
+        if cleaned and cleaned not in self.read_files and len(self.read_files) < 16:
+            self.read_files.append(cleaned)
+
+    def record_discovery_note(self, note: str) -> None:
+        cleaned = _clean_discovery_token(note, 120)
+        if cleaned and cleaned not in self.discovery_notes and len(self.discovery_notes) < 10:
+            self.discovery_notes.append(cleaned)
 
 
 @dataclass
@@ -845,6 +977,8 @@ class LoopResultBuilder:
     stop_reason: str | None = None
     draft_plan_id: str | None = None
     completed_tools: list[str] = field(default_factory=list)
+    read_files: list[str] = field(default_factory=list)
+    discovery_notes: list[str] = field(default_factory=list)
 
     @property
     def safe_site_id(self) -> str | None:
@@ -899,6 +1033,15 @@ class LoopResultBuilder:
         err_code = (str(getattr(exc, "code", "") or "") or None) if exc is not None else None
         resolved_stop_reason = stop_reason if stop_reason is not None else self.stop_reason
         completed = tuple(self.completed_tools)
+        dyn = self.budget.dynamic
+        eff_max_calls = self.budget.effective_max_calls
+        ext_used = dyn.extensions_used if dyn is not None else 0
+        ext_reasons = tuple(ev.reason for ev in dyn.extension_events) if dyn is not None else ()
+        rec_retries = max(self.budget.recovery_retries, dyn.recovery_retries_used if dyn is not None else 0)
+        breaker = dyn.breaker_tripped if dyn is not None else None
+        read_files_tuple = tuple(self.read_files[-16:])
+        theme_slug = self.review_meta.theme_slug
+        notes_tuple = tuple(self.discovery_notes[-10:])
         if not self.include_file_fields:
             return ToolLoopResult(
                 handled,
@@ -914,6 +1057,14 @@ class LoopResultBuilder:
                 model_error_code=err_code,
                 stop_reason=resolved_stop_reason,
                 completed_tools=completed,
+                effective_max_calls=eff_max_calls,
+                extensions_used=ext_used,
+                extension_reasons=ext_reasons,
+                recovery_retries=rec_retries,
+                breaker_tripped=breaker,
+                read_files=read_files_tuple,
+                theme_slug=theme_slug,
+                discovery_notes=notes_tuple,
             )
         return ToolLoopResult(
             handled,
@@ -937,6 +1088,14 @@ class LoopResultBuilder:
             stop_reason=resolved_stop_reason,
             completed_tools=completed,
             draft_plan_id=self.draft_plan_id,
+            effective_max_calls=eff_max_calls,
+            extensions_used=ext_used,
+            extension_reasons=ext_reasons,
+            recovery_retries=rec_retries,
+            breaker_tripped=breaker,
+            read_files=read_files_tuple,
+            theme_slug=theme_slug,
+            discovery_notes=notes_tuple,
         )
 
 

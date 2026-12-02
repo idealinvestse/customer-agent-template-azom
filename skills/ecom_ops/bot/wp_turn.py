@@ -1133,6 +1133,18 @@ def append_wp_context_blocks(tool_block: str, state: WpTurnState) -> str:
                 ckpt_bits.append(f"preview_path={ptask['preview_path']}")
             if ptask.get("focus_selector"):
                 ckpt_bits.append(f"focus_selector={ptask['focus_selector']}")
+            if ptask.get("theme_slug"):
+                ckpt_bits.append(f"theme_slug={ptask['theme_slug']}")
+            raw_read_files = ptask.get("read_files")
+            if isinstance(raw_read_files, (list, tuple)) and raw_read_files:
+                clean_files = [str(p).strip() for p in raw_read_files if str(p).strip()][:12]
+                if clean_files:
+                    ckpt_bits.append("read_files=" + ",".join(clean_files))
+            raw_notes = ptask.get("discovery_notes")
+            if isinstance(raw_notes, (list, tuple)) and raw_notes:
+                clean_notes = [str(n).strip() for n in raw_notes if str(n).strip()][:6]
+                if clean_notes:
+                    ckpt_bits.append("discovery_notes=" + " | ".join(clean_notes))
             raw_done = ptask.get("completed_tools")
             if isinstance(raw_done, (list, tuple)) and raw_done:
                 clean_done = [str(t).strip() for t in raw_done if str(t).strip()][:12]
@@ -1151,7 +1163,16 @@ def append_wp_context_blocks(tool_block: str, state: WpTurnState) -> str:
         )
         tool_block = f"{tool_block}\n\n{cont_note}".strip() if tool_block else cont_note
         if ckpt_bits and any(
-            k.startswith(("completed_tools=", "plan_id=", "stop_reason="))
+            k.startswith(
+                (
+                    "completed_tools=",
+                    "plan_id=",
+                    "stop_reason=",
+                    "theme_slug=",
+                    "read_files=",
+                    "discovery_notes=",
+                )
+            )
             for k in ckpt_bits
         ):
             ckpt_note = (
@@ -1185,6 +1206,22 @@ def append_wp_context_blocks(tool_block: str, state: WpTurnState) -> str:
                 snap_bits.append(f"preview_path={snap['preview_path']}")
             if snap.get("focus_selector"):
                 snap_bits.append(f"focus_selector={snap['focus_selector']}")
+            if snap.get("theme_slug"):
+                snap_bits.append(f"theme_slug={snap['theme_slug']}")
+            raw_snap_files = snap.get("read_files")
+            if isinstance(raw_snap_files, (list, tuple)) and raw_snap_files:
+                clean_snap_files = [
+                    str(p).strip() for p in raw_snap_files if str(p).strip()
+                ][:12]
+                if clean_snap_files:
+                    snap_bits.append("read_files=" + ",".join(clean_snap_files))
+            raw_snap_notes = snap.get("discovery_notes")
+            if isinstance(raw_snap_notes, (list, tuple)) and raw_snap_notes:
+                clean_snap_notes = [
+                    str(n).strip() for n in raw_snap_notes if str(n).strip()
+                ][:6]
+                if clean_snap_notes:
+                    snap_bits.append("discovery_notes=" + " | ".join(clean_snap_notes))
             raw_snap_done = snap.get("completed_tools")
             if isinstance(raw_snap_done, (list, tuple)) and raw_snap_done:
                 clean_snap_done = [
@@ -1200,6 +1237,9 @@ def append_wp_context_blocks(tool_block: str, state: WpTurnState) -> str:
                         "matched_title=",
                         "preview_path=",
                         "focus_selector=",
+                        "theme_slug=",
+                        "read_files=",
+                        "discovery_notes=",
                         "completed_tools=",
                     )
                 )
@@ -1208,7 +1248,7 @@ def append_wp_context_blocks(tool_block: str, state: WpTurnState) -> str:
                 snap_note = (
                     "Pre-clarify discovery snapshot ("
                     + ", ".join(snap_bits)
-                    + "): Använd dessa redan upptäckta ID:n, sökvägar och selektorer direkt i nästa steg."
+                    + "): Använd dessa redan upptäckta ID:n, tema-slug, sökvägar, lästa filer och selektorer direkt i nästa steg utan att läsa om samma filer från offset 0."
                 )
                 tool_block = f"{tool_block}\n\n{snap_note}".strip() if tool_block else snap_note
     if state.site_id:
@@ -1340,6 +1380,12 @@ class WpLoopOutcome:
     review_stage_plan_id: str | None = None
     attachments: tuple[str, ...] = ()
     last_research_id: str | None = None
+    stop_reason: str | None = None
+    effective_max_calls: int | None = None
+    extensions_used: int = 0
+    extension_reasons: tuple[str, ...] = ()
+    recovery_retries: int = 0
+    breaker_tripped: str | None = None
 
 
 _MSG_TOOL_NAME_RE = re.compile(
@@ -1421,6 +1467,23 @@ def _extract_wp_discovery_state(
     preview_path = str(meta_dict.get("preview_path") or "").strip()
     focus_selector = str(meta_dict.get("focus_selector") or "").strip()
     matched_title = ""
+    theme_slug = str(
+        getattr(wp_loop, "theme_slug", None) or meta_dict.get("theme_slug") or ""
+    ).strip()[:80]
+    read_files: list[str] = []
+    raw_read_files = getattr(wp_loop, "read_files", None)
+    if isinstance(raw_read_files, (list, tuple)):
+        for item in raw_read_files:
+            tok = str(item or "").strip()
+            if tok and tok not in read_files:
+                read_files.append(tok)
+    discovery_notes: list[str] = []
+    raw_notes = getattr(wp_loop, "discovery_notes", None)
+    if isinstance(raw_notes, (list, tuple)):
+        for item in raw_notes:
+            tok = str(item or "").strip()
+            if tok and tok not in discovery_notes:
+                discovery_notes.append(tok)
 
     for row in getattr(wp_loop, "results", ()) or ():
         if not isinstance(row, dict):
@@ -1430,6 +1493,26 @@ def _extract_wp_discovery_state(
             completed_tools.append(r_tool)
         if row.get("ok") is False:
             continue
+        if not theme_slug:
+            cand_theme = row.get("theme_slug") or (
+                row.get("slug") if str(row.get("kind") or "").strip().lower() == "theme" else None
+            )
+            if isinstance(cand_theme, str) and cand_theme.strip():
+                theme_slug = cand_theme.strip()[:80]
+        raw_rel_path = row.get("path")
+        if (
+            isinstance(raw_rel_path, str)
+            and raw_rel_path.strip()
+            and not raw_rel_path.strip().startswith("/")
+            and (
+                r_tool in {"wp_read_theme_plugin_file", "wp_workspace_read_file"}
+                or "content" in row
+                or "sha256" in row
+            )
+        ):
+            rel_tok = raw_rel_path.strip().replace("\\", "/")
+            if rel_tok and rel_tok not in read_files:
+                read_files.append(rel_tok)
         if not plan_id:
             r_pid = row.get("plan_id")
             if isinstance(r_pid, str) and (
@@ -1509,6 +1592,9 @@ def _extract_wp_discovery_state(
         "preview_path": preview_path,
         "focus_selector": focus_selector,
         "matched_title": matched_title,
+        "theme_slug": theme_slug,
+        "read_files": read_files[-12:],
+        "discovery_notes": discovery_notes[-8:],
     }
 
 
@@ -1659,6 +1745,8 @@ def dispatch_wp_tool_loop(
             file_loop_kwargs["allow_clarification"] = allow_clarification
         if read_only_only and accepts_kwarg(run_file_loop_fn, "read_only_only"):
             file_loop_kwargs["read_only_only"] = True
+        if read_only_only and accepts_kwarg(run_file_loop_fn, "loop_profile"):
+            file_loop_kwargs["loop_profile"] = "wp_file_pre_clarify"
         if accepts_kwarg(run_file_loop_fn, "complete_deep"):
             file_loop_kwargs["complete_deep"] = lambda followup_messages: _silent_complete(
                 followup_messages,
@@ -1756,15 +1844,31 @@ def dispatch_wp_tool_loop(
             review_stage_plan_id=review_stage_plan_id,
             file_stage_plan_id=file_stage_plan_id,
         )
-        if pending and pending.get("site_id") == stored_context["site_id"]:
+        prior_snap = (
+            _validate_pre_clarify_snapshot(
+                state.wp_ops_context.get("pre_clarify_snapshot"),
+                site_id=stored_context["site_id"],
+            )
+            if isinstance(state.wp_ops_context, dict) and not read_only_only
+            else None
+        )
+        for prior_src in (prior_snap, pending):
+            if not isinstance(prior_src, dict) or prior_src.get("site_id") != stored_context["site_id"]:
+                continue
             discovered["completed_tools"] = list(dict.fromkeys([
-                *(pending.get("completed_tools") or []), *discovered["completed_tools"],
+                *(prior_src.get("completed_tools") or []), *discovered["completed_tools"],
             ]))
-            for key in ("plan_id", "product_id", "preview_path", "focus_selector"):
-                if not discovered[key]:
-                    discovered[key] = pending.get(key)
+            discovered["read_files"] = list(dict.fromkeys([
+                *(prior_src.get("read_files") or []), *discovered["read_files"],
+            ]))[-12:]
+            discovered["discovery_notes"] = list(dict.fromkeys([
+                *(prior_src.get("discovery_notes") or []), *discovered["discovery_notes"],
+            ]))[-8:]
+            for key in ("plan_id", "product_id", "preview_path", "focus_selector", "theme_slug"):
+                if not discovered.get(key) and prior_src.get(key):
+                    discovered[key] = prior_src.get(key)
         if (
-            state.prompt_mode == "chat_wp_file"
+            (state.prompt_mode == "chat_wp_file" or (use_file_loop and bool(discovered["stop_reason"])))
             and (wp_loop.calls >= 1 or (require_action and bool(discovered["stop_reason"])))
             and (not created_plan or bool(discovered["stop_reason"]))
         ):
@@ -1802,6 +1906,9 @@ def dispatch_wp_tool_loop(
                 "preview_path",
                 "focus_selector",
                 "stop_reason",
+                "theme_slug",
+                "read_files",
+                "discovery_notes",
             ):
                 opt_val = discovered.get(opt_key)
                 if opt_val and accepts_kwarg(build_pending_fn, opt_key):
@@ -1822,6 +1929,9 @@ def dispatch_wp_tool_loop(
                     "focus_selector",
                     "matched_title",
                     "completed_tools",
+                    "theme_slug",
+                    "read_files",
+                    "discovery_notes",
                 ):
                     snap_val = discovered.get(snap_key)
                     if snap_val and accepts_kwarg(build_snap_fn, snap_key):
@@ -1839,6 +1949,9 @@ def dispatch_wp_tool_loop(
                     "focus_selector",
                     "matched_title",
                     "completed_tools",
+                    "theme_slug",
+                    "read_files",
+                    "discovery_notes",
                 ):
                     if discovered.get(snap_key):
                         snap[snap_key] = discovered[snap_key]
@@ -1895,6 +2008,21 @@ def dispatch_wp_tool_loop(
             if RESEARCH_ID_RE.fullmatch(cand_rid):
                 last_research_id = cand_rid
 
+    raw_stop_reason = str(getattr(wp_loop, "stop_reason", None) or "").strip()[:64]
+    if not raw_stop_reason and getattr(wp_loop, "model_error", False):
+        raw_stop_reason = "model_error"
+    raw_eff_max = getattr(wp_loop, "effective_max_calls", None)
+    eff_max_calls = (
+        int(raw_eff_max)
+        if isinstance(raw_eff_max, int) and not isinstance(raw_eff_max, bool)
+        else None
+    )
+    raw_ext_reasons = getattr(wp_loop, "extension_reasons", ()) or ()
+    ext_reasons = tuple(
+        str(r).strip() for r in raw_ext_reasons if str(r or "").strip()
+    )
+    breaker_tripped = str(getattr(wp_loop, "breaker_tripped", None) or "").strip() or None
+
     return WpLoopOutcome(
         handled=True,
         calls=wp_loop.calls,
@@ -1906,6 +2034,12 @@ def dispatch_wp_tool_loop(
         review_stage_plan_id=review_stage_plan_id,
         attachments=attachments,
         last_research_id=last_research_id,
+        stop_reason=raw_stop_reason or None,
+        effective_max_calls=eff_max_calls,
+        extensions_used=int(getattr(wp_loop, "extensions_used", 0) or 0),
+        extension_reasons=ext_reasons,
+        recovery_retries=int(getattr(wp_loop, "recovery_retries", 0) or 0),
+        breaker_tripped=breaker_tripped,
     )
 
 
