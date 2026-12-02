@@ -313,9 +313,9 @@ def test_marketing_snapshot_actor_propagation_and_read_loop_rbac(
     assert seen_actors[-1] == "stranger"
     assert "Unknown actor" in dict(pref_unknown.results)["marketing_snapshot"]
 
-    # Unified RBAC on _READ_LOOP_TOOLS in _fulfill_model_tool_call
+    # Unified RBAC on _READ_LOOP_TOOLS & canonical WP fast-read tools in _fulfill_model_tool_call
     order_call = '<tool_call>{"name":"lookup_order","arguments":{"order_id":"1001"}}</tool_call>'
-    plugin_call = '<tool_call>{"name":"list_plugins","arguments":{}}</tool_call>'
+    plugin_call = '<tool_call>{"name":"wp_plugin_inventory","arguments":{}}</tool_call>'
 
     ok_viewer = chat_agent._fulfill_model_tool_call(order_call, domain=None, offset=0, actor="jonatan")
     assert ok_viewer is not None and "1001" in ok_viewer[0]
@@ -326,7 +326,7 @@ def test_marketing_snapshot_actor_propagation_and_read_loop_rbac(
     denied_unknown = chat_agent._fulfill_model_tool_call(order_call, domain=None, offset=0, actor="stranger")
     assert denied_unknown is not None and "Saknar behörighet" in denied_unknown[0]
 
-    # Role with READ only (no WP_OPS_READ) can lookup_order but is denied list_plugins
+    # Role with READ only (no WP_OPS_READ) can lookup_order but is denied wp_plugin_inventory
     monkeypatch.setitem(ROLE_PERMISSIONS, "order_only_test", frozenset({Permission.READ}))
     from ecom_ops.rbac import Actor
 

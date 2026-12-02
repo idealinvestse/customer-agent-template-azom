@@ -408,6 +408,13 @@ def _should_inject_general_shop_intel(
         "list_posts",
         "show_post",
         "show_site",
+        "wp_list_products",
+        "wp_get_product",
+        "wp_list_pages",
+        "wp_get_page",
+        "wp_site_status",
+        "wp_theme_overview",
+        "wp_plugin_inventory",
     }
     return any(name in store_tools for name, _body in pref.results)
 _MARKET_MENTION_RE = re.compile(
@@ -449,15 +456,15 @@ SYSTEM_PROMPT, _SYSTEM_PROMPT_VERSION = _build_system_prompt(mode="chat_wp_file"
 _MODEL_TOOL_LABELS = {
     "lookup_order": "Orderuppslag",
     "list_recent_orders": "Orderlista",
-    "list_products": "Produktlista",
-    "show_product": "Produktuppslag",
-    "list_pages": "Sidlista",
-    "show_page": "Siduppslag",
     "list_posts": "Inläggslista",
     "show_post": "Inläggsuppslag",
-    "show_site": "WordPress-webbplats",
-    "list_themes": "Temalista",
-    "list_plugins": "Pluginlista",
+    "wp_list_products": "Produktlista",
+    "wp_get_product": "Produktuppslag",
+    "wp_list_pages": "Sidlista",
+    "wp_get_page": "Siduppslag",
+    "wp_site_status": "WordPress-status",
+    "wp_theme_overview": "Temaöversikt",
+    "wp_plugin_inventory": "Plugininventering",
     "web_search": "Webbsökning",
     "web_fetch_extract": "Sidhämtning",
     "web_research_start": "Djupresearch",
@@ -465,34 +472,52 @@ _MODEL_TOOL_LABELS = {
     "web_research_get": "Research-brief",
 }
 
-_READ_LOOP_TOOLS = frozenset(
+_SHADOW_TOOL_NAMES = frozenset(
     {
-        "lookup_order",
-        "list_recent_orders",
         "list_products",
         "show_product",
         "list_pages",
         "show_page",
-        "list_posts",
-        "show_post",
         "show_site",
         "list_themes",
         "list_plugins",
     }
 )
+_READ_LOOP_TOOLS = frozenset(
+    {
+        "lookup_order",
+        "list_recent_orders",
+        "list_posts",
+        "show_post",
+    }
+)
 _READ_LOOP_TOOL_PERMISSIONS: dict[str, Permission] = {
     "lookup_order": Permission.READ,
     "list_recent_orders": Permission.READ,
-    "list_products": Permission.READ,
-    "show_product": Permission.READ,
-    "list_pages": Permission.READ,
-    "show_page": Permission.READ,
     "list_posts": Permission.READ,
     "show_post": Permission.READ,
-    "show_site": Permission.WP_OPS_READ,
-    "list_themes": Permission.WP_OPS_READ,
-    "list_plugins": Permission.WP_OPS_READ,
 }
+_CANONICAL_FAST_READ_WP_TOOLS = frozenset(
+    {
+        "wp_list_products",
+        "wp_get_product",
+        "wp_list_pages",
+        "wp_get_page",
+        "wp_site_status",
+        "wp_theme_overview",
+        "wp_plugin_inventory",
+    }
+)
+_CANONICAL_FAST_READ_WP_PERMISSIONS: dict[str, Permission] = {
+    "wp_list_products": Permission.READ,
+    "wp_get_product": Permission.READ,
+    "wp_list_pages": Permission.READ,
+    "wp_get_page": Permission.READ,
+    "wp_site_status": Permission.WP_OPS_READ,
+    "wp_theme_overview": Permission.WP_OPS_READ,
+    "wp_plugin_inventory": Permission.WP_OPS_READ,
+}
+_FAST_READ_ALLOWED_TOOLS = _READ_LOOP_TOOLS | _CANONICAL_FAST_READ_WP_TOOLS
 _READ_LOOP_MAX_CALLS = 5
 _READ_LOOP_SECONDS = 90.0
 _NON_WP_TOOL_MAX_CALLS = 3
@@ -1094,6 +1119,107 @@ def _sanitize_research_result_dict(res: dict[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
+def _fulfill_canonical_fast_read(
+    name: str,
+    args: dict[str, Any],
+    *,
+    domain: str | None,
+    actor: str = "agent",
+) -> str | None:
+    """Bridge canonical ``wp_*`` read calls to ``WpAgentTools`` (with ``site_id``) or Woo/WP REST adapters."""
+    raw_site_id = str(args.get("site_id") or "").strip()
+    eff_domain = domain
+    if raw_site_id:
+        from ecom_ops.wp_ops.agent_tools import WpAgentTools
+        from ecom_ops.wp_ops.tools.registry import TOOL_REGISTRY
+
+        spec = TOOL_REGISTRY.get(name)
+        allowed_props = (
+            set((spec.schema.get("properties") or {}).keys())
+            if spec is not None
+            else set(args.keys())
+        )
+        wp_args = {k: v for k, v in args.items() if k in allowed_props}
+        wp_args["site_id"] = raw_site_id
+        out = WpAgentTools().execute(
+            name,
+            wp_args,
+            actor=actor or "agent",
+            sticky_site_id=raw_site_id,
+        )
+        data = out.data if isinstance(out.data, dict) else {}
+        if data.get("ok") is True:
+            return json.dumps(data, ensure_ascii=False)
+        err_cls = str(data.get("error_class") or "")
+        if err_cls == "PermissionDenied":
+            return f"Saknar behörighet: {err_cls}"
+        if err_cls not in {"SiteNotFound", "UnknownSite"}:
+            return json.dumps(data, ensure_ascii=False)
+        eff_domain = market_from_text(raw_site_id) or eff_domain
+
+    if name == "wp_list_products":
+        return catalog_tool_result("list_products", args, domain=eff_domain)
+    if name == "wp_get_product":
+        if args.get("product_id") is not None or args.get("id") is not None:
+            return catalog_tool_result("show_product", args, domain=eff_domain)
+        raw_ref = str(args.get("slug") or args.get("path") or "").strip()
+        tail = raw_ref.strip("/").rsplit("/", 1)[-1].replace("-", " ").replace("_", " ").strip()
+        if not tail:
+            return None
+        return catalog_tool_result("list_products", {"search": tail, "limit": 5}, domain=eff_domain)
+    if name == "wp_list_pages":
+        post_type = str(args.get("post_type") or "page").strip().lower()
+        limit = args.get("per_page") if args.get("per_page") is not None else args.get("limit")
+        mapped: dict[str, Any] = {}
+        if args.get("search") or args.get("query"):
+            mapped["search"] = args.get("search") or args.get("query")
+        if limit is not None:
+            mapped["limit"] = limit
+        if post_type == "post":
+            return site_tool_result("list_posts", mapped, domain=eff_domain)
+        if post_type == "both":
+            parts = [
+                part
+                for part in (
+                    catalog_tool_result("list_pages", mapped, domain=eff_domain),
+                    site_tool_result("list_posts", mapped, domain=eff_domain),
+                )
+                if part
+            ]
+            return "\n\n".join(parts) if parts else None
+        return catalog_tool_result("list_pages", mapped, domain=eff_domain)
+    if name == "wp_get_page":
+        post_type = str(args.get("post_type") or "page").strip().lower()
+        pid = str(args.get("page_id") or args.get("id") or "").strip()
+        slug = str(args.get("slug") or args.get("search") or args.get("title") or "").strip()
+        if post_type == "post":
+            if pid:
+                return site_tool_result("show_post", {"post_id": pid}, domain=eff_domain)
+            if slug:
+                return site_tool_result("list_posts", {"search": slug, "limit": 5}, domain=eff_domain)
+            return None
+        mapped = {}
+        if pid:
+            mapped["page_id"] = pid
+        if slug:
+            mapped["search"] = slug
+        if not mapped:
+            return None
+        res = catalog_tool_result("show_page", mapped, domain=eff_domain)
+        if res and res.startswith("Ingen sida matchar") and not pid and "-" in slug:
+            alt = catalog_tool_result("show_page", {"search": slug.replace("-", " ")}, domain=eff_domain)
+            if alt and not alt.startswith("Ingen sida matchar"):
+                return alt
+        return res
+    if name == "wp_site_status":
+        return site_tool_result("show_site", args, domain=eff_domain)
+    if name == "wp_theme_overview":
+        return site_tool_result("list_themes", args, domain=eff_domain)
+    if name == "wp_plugin_inventory":
+        return site_tool_result("list_plugins", args, domain=eff_domain)
+    return None
+
+
 def _fulfill_model_tool_call(
     content: str,
     *,
@@ -1111,6 +1237,8 @@ def _fulfill_model_tool_call(
         return None
     raw_name, args = parsed_call
     name = str(raw_name or "").strip()
+    if name in _SHADOW_TOOL_NAMES:
+        return None
     if name in RESEARCH_TOOL_NAMES:
         res = _research_tools.execute_research_tool(
             name,
@@ -1123,7 +1251,7 @@ def _fulfill_model_tool_call(
         )
         safe_res = _sanitize_research_result_dict(res)
         return json.dumps(safe_res, ensure_ascii=False), None
-    req_perm = _READ_LOOP_TOOL_PERMISSIONS.get(name)
+    req_perm = _READ_LOOP_TOOL_PERMISSIONS.get(name) or _CANONICAL_FAST_READ_WP_PERMISSIONS.get(name)
     if req_perm is not None:
         try:
             actor_obj = resolve_actor(actor or "agent")
@@ -1140,6 +1268,12 @@ def _fulfill_model_tool_call(
         if not oid:
             return None
         return tool_lookup_order(oid, domain=resolved), None
+    if name in _CANONICAL_FAST_READ_WP_TOOLS:
+        body = _fulfill_canonical_fast_read(name, args, domain=resolved, actor=actor)
+        return (body, None) if body else None
+    if name in {"list_posts", "show_post"}:
+        site = site_tool_result(name, args, domain=resolved)
+        return (site, None) if site else None
     if name != "list_recent_orders":
         catalog = catalog_tool_result(name, args, domain=resolved)
         if catalog:
@@ -2103,7 +2237,7 @@ def _run_fast_read_loop(
 
         if (
             len(parsed_calls) > 1
-            and all(str(n or "").strip() in _READ_LOOP_TOOLS for n, _a in parsed_calls)
+            and all(str(n or "").strip() in _FAST_READ_ALLOWED_TOOLS for n, _a in parsed_calls)
         ):
             if calls >= _READ_LOOP_MAX_CALLS:
                 emit_progress(
@@ -2278,7 +2412,7 @@ def _run_fast_read_loop(
 
         raw_name, args = parsed_calls[0]
         name = str(raw_name or "").strip()
-        if name not in _READ_LOOP_TOOLS:
+        if name not in _FAST_READ_ALLOWED_TOOLS:
             if name not in RESEARCH_TOOL_NAMES:
                 fulfill_extra = {"actor": actor} if _accepts_kwarg(_fulfill_model_tool_call, "actor") else {}
                 fulfilled = _fulfill_model_tool_call(
@@ -2572,7 +2706,7 @@ def _run_non_wp_read_loop(
     batch_seq = 0
     tool_outputs: list[tuple[str, str]] = []
     started_research_id: str | None = None
-    allowed_tools = frozenset(RESEARCH_TOOL_NAMES) | _READ_LOOP_TOOLS
+    allowed_tools = frozenset(RESEARCH_TOOL_NAMES) | _FAST_READ_ALLOWED_TOOLS
     parallel_safe_tools = allowed_tools - {"web_research_start"}
     no_more_tools_hint = "utan fler verktygsanrop." if native_tools_active else "utan fler <tool_call>."
     no_tools_hint = "utan verktygsanrop." if native_tools_active else "utan <tool_call>."
@@ -2691,7 +2825,7 @@ def _run_non_wp_read_loop(
             for raw_n, raw_a in parsed_calls:
                 tname = str(raw_n or "").strip()
                 is_fetch = tname == "web_fetch_extract"
-                is_read_tool = tname in _READ_LOOP_TOOLS
+                is_read_tool = tname in _FAST_READ_ALLOWED_TOOLS
                 if is_fetch:
                     if fetch_calls >= max_fetches:
                         continue
@@ -2891,7 +3025,7 @@ def _run_non_wp_read_loop(
                 )
 
         is_fetch = tool_name == "web_fetch_extract"
-        is_read_tool = tool_name in _READ_LOOP_TOOLS
+        is_read_tool = tool_name in _FAST_READ_ALLOWED_TOOLS
         budget_hit = (
             (fetch_calls >= max_fetches)
             if is_fetch

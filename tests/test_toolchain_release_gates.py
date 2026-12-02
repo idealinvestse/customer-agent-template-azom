@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from ecom_ops import cli as ecom_cli
+from ecom_ops.bot import chat_agent
 from ecom_ops.bot.wp_turn import (
     _FAST_READ_TOOL_SCHEMAS,
     WpTurnState,
@@ -37,13 +38,24 @@ from ecom_ops.wp_ops.tools.registry import (
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-_HIDDEN_LEGACY_FE_TOOLS = frozenset(
+_REMOVED_LEGACY_FE_TOOLS = frozenset(
     {
         "wp_deploy_production",
         "wp_rollback_file",
         "wp_request_production",
         "wp_apply_staging",
         "wp_verify_change",
+    }
+)
+_REMOVED_SHADOW_TOOLS = frozenset(
+    {
+        "list_products",
+        "show_product",
+        "list_pages",
+        "show_page",
+        "show_site",
+        "list_themes",
+        "list_plugins",
     }
 )
 
@@ -93,11 +105,11 @@ def test_release_gate_100_percent_parameter_descriptions() -> None:
     """P2 gate: every property across TOOL_REGISTRY, _FAST_READ_TOOL_SCHEMAS, and RESEARCH_TOOL_SCHEMAS has a non-empty description."""
     missing: list[str] = []
 
-    assert len(TOOL_REGISTRY) >= 84
+    assert len(TOOL_REGISTRY) == 79
     for name, spec in sorted(TOOL_REGISTRY.items()):
         missing.extend(_walk_schema_properties(spec.schema, f"TOOL_REGISTRY.{name}"))
 
-    assert len(_FAST_READ_TOOL_SCHEMAS) == 11
+    assert len(_FAST_READ_TOOL_SCHEMAS) == 4
     for schema in _FAST_READ_TOOL_SCHEMAS:
         name = str(schema.get("name") or "<unnamed>")
         params = schema.get("parameters")
@@ -133,7 +145,7 @@ def test_release_gate_zero_three_way_drift_in_drift_loop_and_shop_intel_guides()
 
 
 def test_release_gate_p5_safety_invariants_and_llm_exposure() -> None:
-    """P5 gate: read/write/parallel disjointness, untrusted_output flags, read_only_only filtering, and hidden legacy fe-* tools."""
+    """P5 gate: read/write/parallel disjointness, untrusted_output flags, read_only_only filtering, and zero legacy fe-* tools."""
     assert PARALLEL_SAFE_TOOLS & WORKSPACE_MUTATING_TOOLS == set()
     assert READ_ONLY_TOOLS & WORKSPACE_MUTATING_TOOLS == set()
 
@@ -152,6 +164,9 @@ def test_release_gate_p5_safety_invariants_and_llm_exposure() -> None:
         assert untrusted_tool in UNTRUSTED_OUTPUT_TOOLS
         assert TOOL_REGISTRY[untrusted_tool].untrusted_output is True
 
+    assert all(spec.expose_to_llm for spec in TOOL_REGISTRY.values())
+    assert _REMOVED_LEGACY_FE_TOOLS.isdisjoint(TOOL_REGISTRY)
+
     ro_exported = export_openai_tools(read_only_only=True)
     ro_names = {entry["name"] for entry in ro_exported}
     expected_ro_names = {
@@ -163,11 +178,23 @@ def test_release_gate_p5_safety_invariants_and_llm_exposure() -> None:
         assert spec.read_only is True
         assert spec.expose_to_llm is True
 
-    all_exported_names = {entry["name"] for entry in export_openai_tools()}
-    for hidden_tool in _HIDDEN_LEGACY_FE_TOOLS:
-        assert TOOL_REGISTRY[hidden_tool].expose_to_llm is False
-        assert hidden_tool not in all_exported_names
-        assert hidden_tool not in ro_names
+    all_exported = export_openai_tools()
+    assert len(all_exported) == 79
+    all_exported_names = {entry["name"] for entry in all_exported}
+    assert _REMOVED_LEGACY_FE_TOOLS.isdisjoint(all_exported_names)
+    assert _REMOVED_LEGACY_FE_TOOLS.isdisjoint(ro_names)
+
+
+def test_release_gate_zero_shadow_tools_in_fast_read_loop() -> None:
+    """Hard CI gate: zero shadow tools remain in _READ_LOOP_TOOLS or _FAST_READ_TOOL_SCHEMAS."""
+    assert _REMOVED_SHADOW_TOOLS.isdisjoint(chat_agent._READ_LOOP_TOOLS)
+    assert chat_agent._READ_LOOP_TOOLS == frozenset(
+        {"lookup_order", "list_recent_orders", "list_posts", "show_post"}
+    )
+    assert len(_FAST_READ_TOOL_SCHEMAS) == 4
+    schema_names = {str(schema.get("name") or "") for schema in _FAST_READ_TOOL_SCHEMAS}
+    assert _REMOVED_SHADOW_TOOLS.isdisjoint(schema_names)
+    assert schema_names == chat_agent._READ_LOOP_TOOLS
 
 
 def test_release_gate_autoupdate_presets_parity_across_surfaces(

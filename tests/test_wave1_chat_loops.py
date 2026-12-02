@@ -43,7 +43,13 @@ def _tool_call(name: str, arguments: dict[str, Any] | None = None) -> str:
 
 
 def test_fast_read_schemas_have_100pct_parameter_descriptions() -> None:
-    assert len(wp_turn._FAST_READ_TOOL_SCHEMAS) == 11
+    assert len(wp_turn._FAST_READ_TOOL_SCHEMAS) == 4
+    assert {s["name"] for s in wp_turn._FAST_READ_TOOL_SCHEMAS} == {
+        "lookup_order",
+        "list_recent_orders",
+        "list_posts",
+        "show_post",
+    }
     for schema in wp_turn._FAST_READ_TOOL_SCHEMAS:
         props = (schema.get("parameters") or {}).get("properties") or {}
         assert props, f"{schema['name']} has no properties"
@@ -153,7 +159,7 @@ def test_fast_read_loop_injects_nonce_framed_user_messages_single_and_batch(
         if round_no["n"] == 2:
             return (
                 '<tool_calls>[{"name":"lookup_order","arguments":{"order_id":"1001"}},'
-                '{"name":"list_products","arguments":{"search":"carplay"}}]</tool_calls>',
+                '{"name":"wp_list_products","arguments":{"search":"carplay"}}]</tool_calls>',
                 0.0,
             )
         return "Klart!", 0.0
@@ -413,7 +419,7 @@ def test_non_wp_read_loop_keeps_fast_reads_on_round_2_and_exempts_read_tools_fro
     # 2 internal read calls + 3 web_search calls (max_web_calls=3) must all run!
     turns = iter(
         [
-            _tool_call("list_products", {"search": "carplay"}),
+            _tool_call("wp_list_products", {"search": "carplay"}),
             _tool_call("web_search", {"query": "q1"}),
             _tool_call("web_search", {"query": "q2"}),
             _tool_call("web_search", {"query": "q3"}),
@@ -442,7 +448,7 @@ def test_non_wp_read_loop_keeps_fast_reads_on_round_2_and_exempts_read_tools_fro
         max_web_calls=3,
     )
     assert "Sammanställt svar" in text
-    assert executed == ["lookup_order", "list_products", "web_search", "web_search", "web_search"]
+    assert executed == ["lookup_order", "wp_list_products", "web_search", "web_search", "web_search"]
     expected = wp_turn.resolve_non_wp_read_native_tools(include_fast_reads=True)
     assert seen_tools and all(t == expected for t in seen_tools)
 

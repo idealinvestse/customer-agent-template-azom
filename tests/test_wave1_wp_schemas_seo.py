@@ -35,7 +35,7 @@ from ecom_ops.wp_ops.tools.seo import _scrub_obj
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MOCK_REGISTRY = REPO_ROOT / "config" / "wp_sites.mock.yaml"
 
-_HIDDEN_FE_TOOLS = frozenset(
+_REMOVED_FE_TOOLS = frozenset(
     {
         "wp_apply_staging",
         "wp_request_production",
@@ -354,26 +354,30 @@ def test_v1_4_seo_tools_return_structured_errors_with_hint_and_recovery(
 
 
 # --------------------------------------------------------------------------- #
-# V1-5: Hide dead fe-* from LLM export & split wp_seo_link_package
+# V1-5: Remove dead fe-* tools completely & split wp_seo_link_package
 # --------------------------------------------------------------------------- #
 
 
-def test_v1_5_hidden_fe_tools_excluded_from_openai_export_and_guide_but_kept_in_file_schemas(
+def test_v1_5_removed_fe_tools_absent_from_registry_and_openai_export(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     exported_all = {entry["name"] for entry in export_openai_tools()}
     exported_named = {
         entry["name"] for entry in export_openai_tools(sorted(ALL_FILE_TOOLS | WP_TOOL_NAMES))
     }
-    assert exported_all.isdisjoint(_HIDDEN_FE_TOOLS)
-    assert exported_named.isdisjoint(_HIDDEN_FE_TOOLS)
+    assert _REMOVED_FE_TOOLS.isdisjoint(TOOL_REGISTRY)
+    assert _REMOVED_FE_TOOLS.isdisjoint(ALL_FILE_TOOLS)
+    assert _REMOVED_FE_TOOLS.isdisjoint(FILE_TOOL_SCHEMAS)
+    assert _REMOVED_FE_TOOLS.isdisjoint(exported_all)
+    assert _REMOVED_FE_TOOLS.isdisjoint(exported_named)
+    assert len(TOOL_REGISTRY) == 79
     assert len(exported_all) == 79
-    assert _HIDDEN_FE_TOOLS.issubset(TOOL_REGISTRY)
-    assert _HIDDEN_FE_TOOLS.issubset(FILE_TOOL_SCHEMAS)
+    assert exported_all == set(TOOL_REGISTRY)
+    assert exported_named == set(TOOL_REGISTRY)
+    assert all(spec.expose_to_llm for spec in TOOL_REGISTRY.values())
 
-    for hidden_name in _HIDDEN_FE_TOOLS:
-        assert TOOL_REGISTRY[hidden_name].expose_to_llm is False
-        assert hidden_name not in WP_TOOL_GUIDE
+    for removed_name in _REMOVED_FE_TOOLS:
+        assert removed_name not in WP_TOOL_GUIDE
 
     for new_seo_name in (
         "wp_seo_list_vendors",
