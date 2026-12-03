@@ -6,12 +6,13 @@ import inspect
 import re
 import sys
 import time
+import uuid
 from collections.abc import Callable
 from typing import Any
 
 from ecom_ops.bot.actors import ChannelActorDenied, TelegramActorDenied
 from ecom_ops.bot.catalog import execute_page_update, execute_product_update
-from ecom_ops.bot.chat_agent import _provenance
+from ecom_ops.bot.chat_agent import _accepts_kwarg, _provenance
 from ecom_ops.bot.dialog_actions import (
     PendingAction,
     execute_case_regenerate,
@@ -19,6 +20,12 @@ from ecom_ops.bot.dialog_actions import (
     execute_product_desc,
 )
 from ecom_ops.bot.progress_events import ProgressCallback, ProgressEvent, emit_progress
+from ecom_ops.bot.quick_replies import (
+    QUICK_REPLIES_TTL_SECONDS,
+    QuickReplyOption,
+    QuickReplySet,
+    sanitize_reply_text,
+)
 from ecom_ops.bot.recovery import FOOTER_UNKNOWN_CALLBACK, with_recovery
 from ecom_ops.bot.reply import (
     BotReply,
@@ -51,6 +58,9 @@ _BOUND_LEGACY_CALLBACK_RE = re.compile(
 )
 _PROPOSAL_YES_RE = re.compile(r"^proposal:yes:(pr-[0-9a-f]{12})$", re.I)
 _PROPOSAL_NO_RE = re.compile(r"^proposal:no:(pr-[0-9a-f]{12})$", re.I)
+_QUICK_REPLY_ID_RE = re.compile(r"^qr-[0-9a-f]{12}$", re.I)
+_QUICK_REPLY_CB_RE = re.compile(r"^qr:(qr-[0-9a-f]{12}):([12])$", re.I)
+_MAX_QUICK_REPLY_SESSION_CACHE = 4
 
 _PENDING_PROGRESS_LABELS: dict[str, tuple[str, str, str]] = {
     "order_status": ("Orderstatus", "Uppdaterar orderstatus i Woo", "Orderstatus uppdaterad"),
@@ -387,6 +397,21 @@ class CallbacksMixin:
         )
         if clarify_reply is not None:
             return clarify_reply
+
+        qr_reply = self._handle_quick_reply_callback(
+            chat_id,
+            actor,
+            raw,
+            on_progress=on_progress,
+            on_text_delta=on_text_delta,
+            on_text_reset=on_text_reset,
+            on_stream_clear=on_stream_clear,
+            on_phase_change=on_phase_change,
+            on_checkpoint=on_checkpoint,
+            task_id=task_id,
+        )
+        if qr_reply is not None:
+            return qr_reply
 
         reply_cls = _resolve_handler_attr("BotReply", BotReply, _ORIG_BOT_REPLY_CLS)
         recover = _resolve_handler_attr("with_recovery", with_recovery, _ORIG_WITH_RECOVERY)
@@ -1304,3 +1329,326 @@ class CallbacksMixin:
                 text=f"Hittade inget research-jobb med id {rid} (eller saknar behörighet)."
             )
         return reply_cls(text=f"Avbrott begärt för {rid} ({res.get('result')}).")
+
+    def _store_session_quick_replies(
+        self,
+        chat_id: str | int,
+        qr_id: str,
+        payload: dict[str, Any],
+    ) -> None:
+        time_mod = _resolve_handler_attr("time", time, _ORIG_TIME)
+        now = time_mod.time()
+        prev = self.store.get(chat_id) or {}
+        session = dict(prev.get("session") or {})
+        cache = dict(session.get("quick_reply_proposals") or {})
+        cache.pop(qr_id, None)
+        cache[qr_id] = {
+            "kind": "quick_reply",
+            "state": "open",
+            "created_at": now,
+            "expires_at": now + QUICK_REPLIES_TTL_SECONDS,
+            "payload": payload,
+        }
+        while len(cache) > _MAX_QUICK_REPLY_SESSION_CACHE:
+            oldest = next(iter(cache))
+            cache.pop(oldest, None)
+        self._update_session_atomic(
+            chat_id,
+            session_updates={
+                "quick_reply_proposals": cache,
+                "active_quick_reply_id": qr_id,
+            },
+        )
+
+    def _cancel_active_quick_replies(self, chat_id: str | int) -> None:
+        """Cancel any open quick-reply proposal for ``chat_id`` without touching ``state['flow']``."""
+        prev = self.store.get(chat_id) or {}
+        session = dict(prev.get("session") or {})
+        active_id = str(session.get("active_quick_reply_id") or "").strip().lower()
+        if self.proposal_store is not None:
+            if hasattr(self.proposal_store, "cancel_open_proposals_by_kind"):
+                try:
+                    self.proposal_store.cancel_open_proposals_by_kind(chat_id, "quick_reply")
+                except Exception:
+                    pass
+            elif active_id and hasattr(self.proposal_store, "cancel_proposal"):
+                try:
+                    self.proposal_store.cancel_proposal(active_id, chat_id=chat_id)
+                except Exception:
+                    pass
+
+        cache_raw = session.get("quick_reply_proposals")
+        cache_changed = False
+        new_cache: dict[str, Any] = {}
+        if isinstance(cache_raw, dict):
+            for key, entry in cache_raw.items():
+                if isinstance(entry, dict) and entry.get("state") == "open":
+                    new_cache[key] = {**entry, "state": "cancelled"}
+                    cache_changed = True
+                else:
+                    new_cache[key] = entry
+
+        if cache_changed or active_id:
+            session_updates = {"quick_reply_proposals": new_cache} if cache_changed else None
+            pop_keys = ("active_quick_reply_id",) if active_id else ()
+            self._update_session_atomic(
+                chat_id,
+                session_updates=session_updates,
+                pop_session_keys=pop_keys,
+            )
+
+    def _store_quick_replies(
+        self,
+        chat_id: str | int,
+        qr_set: QuickReplySet,
+        *,
+        actor: str,
+        task_id: str | None = None,
+    ) -> str:
+        """Persist a 1–2 quick-reply set durably (or in session cache fallback) and return ``qr-*`` id."""
+        self._cancel_active_quick_replies(chat_id)
+        payload: dict[str, Any] = {
+            "actor": str(actor),
+            "channel": self.channel,
+            "source": qr_set.source,
+            "plan_id": qr_set.plan_id,
+            "site_id": qr_set.site_id,
+            "options": [opt.to_dict() for opt in qr_set.options],
+        }
+        qid = ""
+        if self.proposal_store is not None and hasattr(self.proposal_store, "create_proposal"):
+            create_kwargs: dict[str, Any] = {
+                "kind": "quick_reply",
+                "payload": payload,
+                "task_id": task_id,
+                "site_id": qr_set.site_id,
+            }
+            if _accepts_kwarg(self.proposal_store.create_proposal, "id_prefix"):
+                create_kwargs["id_prefix"] = "qr"
+            if _accepts_kwarg(self.proposal_store.create_proposal, "ttl_seconds"):
+                create_kwargs["ttl_seconds"] = QUICK_REPLIES_TTL_SECONDS
+            prop = self.proposal_store.create_proposal(chat_id, **create_kwargs)
+            qid = str((prop or {}).get("proposal_id") or "").strip().lower()
+        if _QUICK_REPLY_ID_RE.fullmatch(qid) and self.proposal_store is not None:
+            self._update_session_atomic(
+                chat_id,
+                session_updates={"active_quick_reply_id": qid},
+            )
+            return qid
+        qid = f"qr-{uuid.uuid4().hex[:12]}"
+        self._store_session_quick_replies(chat_id, qid, payload)
+        return qid
+
+    def _consume_quick_reply(
+        self,
+        chat_id: str | int,
+        qr_id: str,
+        *,
+        actor: str,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Atomically verify actor + TTL and consume a single-use ``qr-*`` quick-reply proposal."""
+        time_mod = _resolve_handler_attr("time", time, _ORIG_TIME)
+        qid = qr_id.strip().lower()
+        norm_actor = str(actor or "").strip().lower()
+
+        if self.proposal_store is not None:
+            if hasattr(self.proposal_store, "get_proposal"):
+                existing = self.proposal_store.get_proposal(qid, chat_id=chat_id)
+                if existing is not None:
+                    if str(existing.get("kind") or "") != "quick_reply":
+                        return "not_found", None
+                    existing_state = str(existing.get("state") or "")
+                    if existing_state == "expired":
+                        return "expired", None
+                    if existing_state != "open":
+                        return "already_used", None
+                    bound_actor = str(
+                        (existing.get("payload") or {}).get("actor") or ""
+                    ).strip().lower()
+                    if bound_actor and bound_actor != norm_actor:
+                        return "wrong_actor", None
+                    prop = self.proposal_store.consume_proposal(qid, chat_id=chat_id)
+                    if prop is None or str(prop.get("kind") or "") != "quick_reply":
+                        return "already_used", None
+                    self._clear_active_quick_reply_id(chat_id, qid)
+                    return "ok", prop
+                else:
+                    # get_proposal marks newly-expired open proposals as 'expired' and returns None
+                    recheck = self.proposal_store.get_proposal(qid, chat_id=chat_id)
+                    if (
+                        isinstance(recheck, dict)
+                        and str(recheck.get("kind") or "") == "quick_reply"
+                        and str(recheck.get("state") or "") == "expired"
+                    ):
+                        return "expired", None
+            else:
+                prop = self.proposal_store.consume_proposal(qid, chat_id=chat_id)
+                if prop is not None and str(prop.get("kind") or "") == "quick_reply":
+                    bound_actor = str(
+                        (prop.get("payload") or {}).get("actor") or ""
+                    ).strip().lower()
+                    if bound_actor and bound_actor != norm_actor:
+                        return "wrong_actor", None
+                    self._clear_active_quick_reply_id(chat_id, qid)
+                    return "ok", prop
+
+        # Session fallback cache (used when proposal_store is None or did not hold qid)
+        prev = self.store.get(chat_id) or {}
+        session = dict(prev.get("session") or {})
+        cache = dict(session.get("quick_reply_proposals") or {})
+        entry = cache.get(qid)
+        if not isinstance(entry, dict):
+            return "not_found", None
+        if entry.get("state") != "open":
+            return "already_used", None
+        now = time_mod.time()
+        expires_at = entry.get("expires_at")
+        created_at = float(entry.get("created_at") or 0)
+        is_expired = (
+            (expires_at is not None and float(expires_at) <= now)
+            or (expires_at is None and created_at and (now - created_at) > QUICK_REPLIES_TTL_SECONDS)
+        )
+        if is_expired:
+            cache[qid] = {**entry, "state": "expired"}
+            pop_keys = (
+                ("active_quick_reply_id",)
+                if str(session.get("active_quick_reply_id") or "").strip().lower() == qid
+                else ()
+            )
+            self._update_session_atomic(
+                chat_id,
+                session_updates={"quick_reply_proposals": cache},
+                pop_session_keys=pop_keys,
+            )
+            return "expired", None
+        bound_actor = str((entry.get("payload") or {}).get("actor") or "").strip().lower()
+        if bound_actor and bound_actor != norm_actor:
+            return "wrong_actor", None
+        cache[qid] = {**entry, "state": "consumed"}
+        pop_keys = (
+            ("active_quick_reply_id",)
+            if str(session.get("active_quick_reply_id") or "").strip().lower() == qid
+            else ()
+        )
+        self._update_session_atomic(
+            chat_id,
+            session_updates={"quick_reply_proposals": cache},
+            pop_session_keys=pop_keys,
+        )
+        return "ok", dict(entry)
+
+    def _clear_active_quick_reply_id(self, chat_id: str | int, qid: str) -> None:
+        prev = self.store.get(chat_id) or {}
+        session = dict(prev.get("session") or {})
+        if str(session.get("active_quick_reply_id") or "").strip().lower() == qid:
+            self._update_session_atomic(
+                chat_id,
+                pop_session_keys=("active_quick_reply_id",),
+            )
+
+    def _handle_quick_reply_callback(
+        self,
+        chat_id: str | int,
+        actor: str,
+        raw: str,
+        *,
+        on_progress: ProgressCallback | None = None,
+        on_text_delta: Callable[[str], None] | None = None,
+        on_text_reset: Callable[[], None] | None = None,
+        on_stream_clear: Callable[[], None] | None = None,
+        on_phase_change: Callable[[dict[str, Any]], None] | None = None,
+        on_checkpoint: Callable[[], list[str]] | None = None,
+        task_id: str | None = None,
+    ) -> BotReply | None:
+        """Handle ``qr:<qr_id>:<1|2>`` callbacks strictly as conversational user turns."""
+        match = _QUICK_REPLY_CB_RE.fullmatch(raw)
+        if not match:
+            return None
+        reply_cls = _resolve_handler_attr("BotReply", BotReply, _ORIG_BOT_REPLY_CLS)
+        emit = _resolve_handler_attr("emit_progress", emit_progress, _ORIG_EMIT_PROGRESS)
+        resolve_actor_fn = _resolve_handler_attr(
+            "resolve_actor", resolve_actor, _ORIG_RESOLVE_ACTOR
+        )
+
+        qr_id = match.group(1).lower()
+        opt_id = match.group(2)
+        status, prop = self._consume_quick_reply(chat_id, qr_id, actor=actor)
+        if status == "wrong_actor":
+            return reply_cls(
+                text="Knappen tillhör en annan användare. Skriv gärna direkt i chatten."
+            )
+        if status == "expired":
+            return reply_cls(
+                text="Snabbvalet har gått ut — skriv gärna direkt i chatten."
+            )
+        if status != "ok" or not isinstance(prop, dict):
+            return reply_cls(
+                text="Snabbvalet är redan använt eller inte längre aktuellt — skriv gärna direkt i chatten."
+            )
+
+        payload = dict(prop.get("payload") or {})
+        raw_options = payload.get("options") or ()
+        opt: QuickReplyOption | None = None
+        for idx, item in enumerate(raw_options, start=1):
+            parsed = QuickReplyOption.from_dict(item, default_id=str(idx))
+            if parsed is not None and parsed.id == opt_id:
+                opt = parsed
+                break
+        if opt is None:
+            return reply_cls(
+                text="Ogiltigt snabbval — skriv gärna direkt i chatten."
+            )
+
+        # Defense-in-depth re-validation before injecting conversational turn.
+        safe_reply_text = sanitize_reply_text(opt.reply_text)
+        if not safe_reply_text:
+            return reply_cls(
+                text="Snabbvalet blockerades av säkerhetsfiltret — skriv gärna direkt i chatten."
+            )
+
+        force_wp_continuation = False
+        if opt.kind == "wp_continue":
+            try:
+                actor_obj = resolve_actor_fn(actor)
+                if not actor_obj.has(Permission.WP_OPS_OPERATE):
+                    return reply_cls(
+                        text=(
+                            "Du saknar behörighet (WP_OPS_OPERATE) för att fortsätta "
+                            "i WordPress-sandlådan."
+                        )
+                    )
+                force_wp_continuation = True
+            except Exception:
+                return reply_cls(
+                    text="Kunde inte verifiera behörighet för WordPress-sandlådan."
+                )
+
+        emit(
+            on_progress,
+            ProgressEvent(
+                step_id=f"qr:{qr_id}:{opt_id}",
+                tool="quick_reply",
+                label=f"Snabbval: {opt.label}",
+                phase="info",
+                legacy_text=f"Snabbval: {opt.label}",
+            ),
+        )
+
+        # Preserve any staged photo-only screenshot so "Granska bild" / "Ändra design" uses it.
+        prev_state = self.store.get(chat_id) or {}
+        session_dict = dict(prev_state.get("session") or {})
+        effective_images = self._resolve_turn_images(session_dict, [])
+
+        return self._run_llm_chat(
+            chat_id,
+            safe_reply_text,
+            on_progress=on_progress,
+            on_text_delta=on_text_delta,
+            on_text_reset=on_text_reset,
+            on_stream_clear=on_stream_clear,
+            on_phase_change=on_phase_change,
+            on_checkpoint=on_checkpoint,
+            task_id=task_id,
+            image_paths=effective_images or None,
+            force_wp_continuation=force_wp_continuation,
+        )

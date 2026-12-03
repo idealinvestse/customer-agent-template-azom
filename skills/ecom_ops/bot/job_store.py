@@ -24,8 +24,33 @@ from ecom_ops.wp_ops.page_review_intent import is_page_review
 MAX_STEERS_PER_JOB = 3
 MAX_QUEUED_PER_CHAT = 12
 MAX_CONCURRENT_TASKS_PER_CHAT = 3
+MAX_REPLY_TO_TEXT_CHARS = 400
 JOB_LEASE_SECONDS = 120
 JOB_RETENTION_SECONDS = 7 * 24 * 60 * 60
+
+_REPLY_TO_CONTROL_BLOCK_RE = re.compile(
+    r"<\s*(tool_calls?|clarify|quick_replies)\b[^>]*>.*?<\s*/\s*\1\s*>",
+    re.I | re.S,
+)
+_REPLY_TO_CONTROL_TAG_RE = re.compile(
+    r"<\s*/?\s*(?:tool_calls?|clarify|quick_replies)\b[^>]*>",
+    re.I,
+)
+_REPLY_TO_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_REPLY_TO_AUTH_SECRET_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}")
+_REPLY_TO_KEY_SECRET_RE = re.compile(
+    r"\b(?:"
+    r"sk-(?:proj-)?[A-Za-z0-9_-]{6,}|"
+    r"xai-[A-Za-z0-9_-]{6,}|"
+    r"AIza[0-9A-Za-z_-]{8,}|"
+    r"ghp_[A-Za-z0-9]{10,}|"
+    r"xox[baprs]-[A-Za-z0-9-]{8,}"
+    r")\b"
+)
+_REPLY_TO_SECRET_KV_RE = re.compile(
+    r"(?i)\b(token|access_token|refresh_token|id_token|api_key|apikey|secret|"
+    r"password|authorization|code_verifier)\s*[=:]\s*\S+"
+)
 
 _CONTROL = re.compile(r"^/(status|jobs|stop|cancel|reconcile)(?:@\w+)?(?:\s+(.*))?$", re.I)
 _STEER_RES_CMD = re.compile(r"^/steer(?:@\w+)?\s+(res-[0-9a-f]{4,12})(?:\s+([\s\S]*))?$", re.I)
@@ -560,6 +585,31 @@ class TelegramJobStore:
         return int(row["value"]) if row else 0
 
     @staticmethod
+    def _extract_reply_to_text(reply_to: Any) -> str | None:
+        """Extract a bounded, control-tag/secret-stripped excerpt from a Telegram reply_to_message."""
+        if not isinstance(reply_to, dict):
+            return None
+        raw = reply_to.get("text")
+        if not isinstance(raw, str) or not raw.strip():
+            raw = reply_to.get("caption")
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        if is_ephemeral_oauth_message(raw):
+            return None
+        cleaned = _REPLY_TO_CONTROL_BLOCK_RE.sub("", raw)
+        cleaned = _REPLY_TO_CONTROL_TAG_RE.sub("", cleaned)
+        cleaned = _REPLY_TO_AUTH_SECRET_RE.sub(r"\1 [REDACTED]", cleaned)
+        cleaned = _REPLY_TO_KEY_SECRET_RE.sub("[REDACTED]", cleaned)
+        cleaned = _REPLY_TO_SECRET_KV_RE.sub(r"\1=[REDACTED]", cleaned)
+        cleaned = _REPLY_TO_CTRL_CHARS_RE.sub(" ", cleaned)
+        cleaned = " ".join(cleaned.replace("\r", " ").replace("\n", " ").split()).strip()
+        if not cleaned:
+            return None
+        if len(cleaned) > MAX_REPLY_TO_TEXT_CHARS:
+            cleaned = cleaned[:MAX_REPLY_TO_TEXT_CHARS].rstrip()
+        return cleaned or None
+
+    @staticmethod
     def _parse_update(
         update: dict[str, Any],
         *,
@@ -612,6 +662,7 @@ class TelegramJobStore:
             return {"update_id": update_id, "kind": "ignored"}
         reply_to = message.get("reply_to_message")
         reply_to_id = reply_to.get("message_id") if isinstance(reply_to, dict) else None
+        reply_to_text = TelegramJobStore._extract_reply_to_text(reply_to)
         parsed_msg: dict[str, Any] = {
             "update_id": update_id,
             "kind": "message",
@@ -620,6 +671,8 @@ class TelegramJobStore:
             "message_id": message.get("message_id"),
             "reply_to_message_id": reply_to_id,
         }
+        if reply_to_text:
+            parsed_msg["reply_to_text"] = reply_to_text
         if norm_images:
             parsed_msg["image_paths"] = norm_images
         return parsed_msg
@@ -635,6 +688,8 @@ class TelegramJobStore:
             "last_post_id",
             "pending_image_paths",
             "clarify_proposals",
+            "active_quick_reply_id",
+            "quick_reply_proposals",
             "wp_ops_context",
             "active_wp_review",
             "last_research_id",
@@ -987,6 +1042,8 @@ class TelegramJobStore:
                     "source_message_id": source_message_id,
                     "reply_to_message_id": parsed.get("reply_to_message_id"),
                 }
+                if parsed.get("reply_to_text"):
+                    payload["reply_to_text"] = parsed["reply_to_text"]
                 if msg_image_paths:
                     payload["image_paths"] = msg_image_paths
                 approval_key = self._approval_key(chat_id, payload) if kind == "action" else None
@@ -2020,6 +2077,24 @@ class TelegramJobStore:
                 ).rowcount
             conn.commit()
         return changed == 1
+
+    def cancel_open_proposals_by_kind(
+        self, chat_id: str | int, kind: str
+    ) -> int:
+        """Cancel all currently open proposals of ``kind`` for ``chat_id``."""
+        clean_kind = str(kind or "").strip()
+        if not clean_kind:
+            return 0
+        now = _now()
+        with self._connection() as conn:
+            self._begin(conn)
+            changed = conn.execute(
+                "UPDATE bot_proposals SET state='cancelled',consumed_at=? "
+                "WHERE chat_id=? AND kind=? AND state='open'",
+                (now, str(chat_id), clean_kind),
+            ).rowcount
+            conn.commit()
+        return int(changed or 0)
 
     def acquire_resource_lock(
         self,
