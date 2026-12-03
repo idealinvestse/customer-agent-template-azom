@@ -18,7 +18,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from enum import Enum
+from enum import StrEnum
 from typing import Any, Literal
 
 from ecom_ops.bot.dialog_actions import parse_order_status_intent
@@ -37,7 +37,7 @@ from ecom_ops.shop_intel import SHOP_INTEL_INTENT_RE
 from ecom_ops.wp_ops.pii import contains_real_pii
 
 
-class DialogMode(str, Enum):
+class DialogMode(StrEnum):
     """Canonical active dialog mode for a chat session."""
 
     IDLE = "idle"
@@ -471,8 +471,11 @@ def update_scratchpad_from_tool(
             sel = payload.get("focus_selector") or args.get("focus_selector")
             if isinstance(sel, str) and sel.strip():
                 focus_selector = sel
+            raw_mode = str(payload.get("preview_mode") or "").strip().lower()
             if isinstance(payload.get("preview_rendered_changes"), bool):
                 preview_rendered_changes = payload["preview_rendered_changes"]
+            elif raw_mode == "overlay_noop":
+                preview_rendered_changes = False
             if "preview_noop_reason" in payload:
                 preview_noop_reason = str(payload.get("preview_noop_reason") or "")
             if isinstance(payload.get("visual_health_ok"), bool):
@@ -510,13 +513,25 @@ def update_scratchpad_from_tool(
         elif tool_name in {"wp_workspace_run_checks", "wp_workspace_static_checks"}:
             status_val = str(payload.get("status") or ("passed" if payload.get("passed") else "checked"))
             check_status = status_val
+            raw_mode = str(payload.get("preview_mode") or "").strip().lower()
+            if isinstance(payload.get("preview_rendered_changes"), bool):
+                preview_rendered_changes = payload["preview_rendered_changes"]
+            elif raw_mode == "overlay_noop":
+                preview_rendered_changes = False
+            if "preview_noop_reason" in payload:
+                preview_noop_reason = str(payload.get("preview_noop_reason") or "")
             if isinstance(payload.get("visual_health_ok"), bool):
                 visual_health_ok = payload["visual_health_ok"]
             elif isinstance(payload.get("visual_health"), Mapping) and isinstance(
                 payload["visual_health"].get("ok"), bool
             ):
                 visual_health_ok = bool(payload["visual_health"]["ok"])
-            outcome = "warning" if visual_health_ok is False else "ok"
+            if preview_rendered_changes is False:
+                outcome = "noop"
+            elif visual_health_ok is False:
+                outcome = "warning"
+            else:
+                outcome = "ok"
             attempts.append(
                 {
                     "step": tool_name,

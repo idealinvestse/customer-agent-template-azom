@@ -692,6 +692,8 @@ class TelegramJobStore:
             "quick_reply_proposals",
             "wp_ops_context",
             "active_wp_review",
+            "dialog_mode",
+            "task_scratchpad",
             "last_research_id",
             "recent_research_ids",
             "model",

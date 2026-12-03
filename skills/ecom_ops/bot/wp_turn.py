@@ -2179,6 +2179,8 @@ def dispatch_wp_tool_loop(
             continue
         if isinstance(row.get("preview_rendered_changes"), bool):
             preview_rendered_changes = row["preview_rendered_changes"]
+        elif str(row.get("preview_mode") or "").strip().lower() == "overlay_noop":
+            preview_rendered_changes = False
         if isinstance(row.get("visual_health_ok"), bool):
             visual_health_ok = row["visual_health_ok"]
         elif isinstance(row.get("visual_health"), dict) and isinstance(

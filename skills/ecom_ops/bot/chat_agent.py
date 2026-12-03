@@ -126,6 +126,11 @@ from ecom_ops.bot.progress_events import (
     ProgressEvent,
     emit_progress,
 )
+from ecom_ops.bot.quick_replies import (
+    QUICK_REPLIES_GUIDE,
+    build_fallback_quick_replies,
+    extract_quick_replies,
+)
 from ecom_ops.bot.seo_handlers import (
     EXPLICIT_ADS_RE,
     SEO_INTENT_RE,
@@ -181,17 +186,6 @@ from ecom_ops.wp_ops.tools.validation import (
 from ecom_ops.wp_ops.tools.validation import (
     parse_tool_calls as parse_tool_calls,
 )
-
-try:
-    from ecom_ops.bot.quick_replies import (
-        QUICK_REPLIES_GUIDE,
-        build_fallback_quick_replies,
-        extract_quick_replies,
-    )
-except ImportError:  # pragma: no cover - available once quick-replies-ux is merged
-    QUICK_REPLIES_GUIDE = ""
-    extract_quick_replies = None  # type: ignore[assignment]
-    build_fallback_quick_replies = None  # type: ignore[assignment]
 
 # Compatibility re-exports backed by wp_session & wp_turn (canonical registry).
 _ACTIVE_WP_REVIEW_TTL_SECONDS = wp_session.ACTIVE_WP_REVIEW_TTL_SECONDS

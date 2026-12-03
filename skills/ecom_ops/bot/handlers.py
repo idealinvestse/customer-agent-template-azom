@@ -178,6 +178,12 @@ from ecom_ops.bot.wp_session import (
 from ecom_ops.bot.wp_session import (  # noqa: F401
     prune_review_hashes as _prune_review_hashes,
 )
+from ecom_ops.bot.wp_session import (
+    valid_dialog_mode as _valid_dialog_mode,
+)
+from ecom_ops.bot.wp_session import (
+    valid_task_scratchpad as _valid_task_scratchpad,
+)
 from ecom_ops.bot.wp_session import (  # noqa: F401
     with_review_hashes as _with_review_hashes,
 )
@@ -914,6 +920,30 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
             session.pop("active_wp_review", None)
             if "active_wp_review" not in pop_session_keys:
                 pop_session_keys.append("active_wp_review")
+        result_dialog_mode = getattr(result, "dialog_mode", None)
+        if isinstance(result_dialog_mode, str) and result_dialog_mode.strip():
+            session_updates["dialog_mode"] = _valid_dialog_mode(result_dialog_mode)
+            if "dialog_mode" in pop_session_keys:
+                pop_session_keys.remove("dialog_mode")
+        pad_site = (
+            str((merged_active_review or {}).get("site_id") or "")
+            or str((result.wp_ops_context or {}).get("site_id") or "")
+            or None
+        )
+        raw_scratchpad = getattr(result, "task_scratchpad", None)
+        clean_scratchpad = (
+            _valid_task_scratchpad(raw_scratchpad, site_id=pad_site)
+            if isinstance(raw_scratchpad, dict)
+            else None
+        )
+        if clean_scratchpad is not None:
+            session_updates["task_scratchpad"] = clean_scratchpad
+            if "task_scratchpad" in pop_session_keys:
+                pop_session_keys.remove("task_scratchpad")
+        elif getattr(result, "clear_active_wp_review", False):
+            session.pop("task_scratchpad", None)
+            if "task_scratchpad" not in pop_session_keys:
+                pop_session_keys.append("task_scratchpad")
         session.update(session_updates)
 
         if hasattr(self.store, "append_turn_atomic"):

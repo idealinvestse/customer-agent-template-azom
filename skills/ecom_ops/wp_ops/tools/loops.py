@@ -175,10 +175,18 @@ _EXPLICIT_BLOCKER_RE = re.compile(
 )
 _MAX_NOOP_SELF_FIX_ROUNDS = 2
 _MAX_VISUAL_SELF_CHECKS = 2
+_KNOWN_PREVIEW_MODES: frozenset[str] = frozenset(
+    {"live_overlay", "sandbox_html_css_shim", "standalone_page", "overlay_noop"}
+)
 
 
 def _resolve_safe_workspace_image(raw_path: Any) -> Path | None:
-    """Resolve ``raw_path`` strictly inside ``AZOM_DATA_DIR/wp_workspaces/`` as a valid image."""
+    """Resolve ``raw_path`` strictly inside ``AZOM_DATA_DIR/wp_workspaces/`` as a valid image.
+
+    Supports both workspace-relative paths (``wp_workspaces/<site>/<plan>/artifacts/<png>``)
+    resolved via ``resolve_self_check_image_path`` and already-resolved absolute paths
+    strictly inside ``AZOM_DATA_DIR/wp_workspaces/``.
+    """
     if not isinstance(raw_path, (str, Path)):
         return None
     raw = str(raw_path).strip()
@@ -188,20 +196,29 @@ def _resolve_safe_workspace_image(raw_path: Any) -> Path | None:
     data_root = Path(env_data_dir).resolve() if env_data_dir else Path(".azom-data").resolve()
     ws_root = (data_root / "wp_workspaces").resolve()
     cand = Path(raw)
+    resolved: Path | None = None
     if not cand.is_absolute():
+        from ecom_ops.wp_ops.review.preview_coordinator import resolve_self_check_image_path
+
         norm_rel = raw.replace("\\", "/").lstrip("./")
         if ".." in norm_rel.split("/") or ":" in norm_rel:
             return None
-        if norm_rel.startswith("wp_workspaces/"):
-            cand = data_root / norm_rel
-        else:
-            cand = ws_root / norm_rel
+        rel_candidate = (
+            norm_rel if norm_rel.startswith("wp_workspaces/") else f"wp_workspaces/{norm_rel}"
+        )
+        resolved = resolve_self_check_image_path(rel_candidate, data_dir=data_root)
+        if resolved is None:
+            return None
+    else:
+        try:
+            if cand.is_symlink() or not cand.is_file():
+                return None
+            resolved = cand.resolve()
+            if not resolved.is_relative_to(ws_root):
+                return None
+        except OSError:
+            return None
     try:
-        if cand.is_symlink() or not cand.is_file():
-            return None
-        resolved = cand.resolve()
-        if not resolved.is_relative_to(ws_root):
-            return None
         from ecom_ops.model_router.base import MAX_MULTIMODAL_IMAGE_BYTES, detect_image_format
 
         size = resolved.stat().st_size
@@ -1241,6 +1258,9 @@ def run_bounded_file_tool_loop(
             return None
 
         preview_rendered = raw_data.get("preview_rendered_changes")
+        raw_preview_mode = str(raw_data.get("preview_mode") or "").strip().lower()
+        preview_mode = raw_preview_mode if raw_preview_mode in _KNOWN_PREVIEW_MODES else ""
+        is_noop_preview = (preview_rendered is False) or (preview_mode == "overlay_noop")
         noop_reason = str(raw_data.get("preview_noop_reason") or "").strip()
         preview_hint = str(raw_data.get("preview_hint") or "").strip()
         visual_health = raw_data.get("visual_health")
@@ -1256,7 +1276,7 @@ def run_bounded_file_tool_loop(
         needs_visual_fix = raw_data.get("needs_visual_fix") is True
 
         # 1. No-op preview detection & self-correction nudge
-        if preview_rendered is False:
+        if is_noop_preview:
             sem_dec = dynamic.record_semantic_signal("overlay_noop", detail=noop_reason)
             if not sem_dec.allow_continue and sem_dec.breaker_reason:
                 return sem_dec.breaker_reason

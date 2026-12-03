@@ -1491,6 +1491,9 @@ def _process_job(
                                             on_phase_change=live.on_phase_change,
                                             task_id=job.get("task_id"),
                                             image_paths=job_image_paths or None,
+                                            quoted_reply_text=(
+                                                str(payload.get("reply_to_text") or "").strip() or None
+                                            ),
                                         )
                                     )
                     finally:
@@ -1539,6 +1542,9 @@ def _process_job(
                         on_checkpoint=checkpoint,
                         task_id=job.get("task_id"),
                         image_paths=job_image_paths or None,
+                        quoted_reply_text=(
+                            str(payload.get("reply_to_text") or "").strip() or None
+                        ),
                     )
                 )
             cancelled = store.cancel_requested(job_id)
