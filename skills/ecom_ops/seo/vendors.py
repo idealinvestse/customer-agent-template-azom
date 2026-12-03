@@ -423,7 +423,7 @@ def _safe_int(val: Any, default: int) -> int:
         return int(val) if isinstance(val, bool) else default
     try:
         return int(float(val)) if isinstance(val, str) and "." in val else int(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -431,9 +431,10 @@ def _safe_float(val: Any, default: float) -> float:
     if val is None or isinstance(val, bool):
         return default
     try:
-        return float(val)
+        parsed = float(val)
     except (TypeError, ValueError):
         return default
+    return parsed if math.isfinite(parsed) else default
 
 
 def _safe_price_range(raw: Any, default: tuple[int, int] = (1500, 5000)) -> tuple[int, int]:

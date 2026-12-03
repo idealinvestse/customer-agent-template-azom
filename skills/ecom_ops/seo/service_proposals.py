@@ -1815,11 +1815,9 @@ class SeoProposalsMixin:
                                 use_batch = False
                                 fallback_to_single = True
                             else:
+                                raw_err = bres.get("error") if isinstance(bres, dict) else ""
                                 err_msg = str(
-                                    (bres or {}).get("error")
-                                    if isinstance(bres, dict)
-                                    else ""
-                                    or f"{fail_label} (invalid batch response)"
+                                    raw_err or f"{fail_label} (invalid batch response)"
                                 )[:200]
                                 for t in chunk:
                                     t["error"] = err_msg

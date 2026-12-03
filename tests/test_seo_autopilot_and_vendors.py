@@ -550,3 +550,17 @@ def test_vet_vendor_candidate_handles_malformed_numeric_fields_fail_closed() -> 
     )
     assert matched["ok"] is True
     assert any(r["vendor_id"] == "bad-num" for r in matched["rejected_candidates"])
+
+    # OverflowError / non-finite float values also handled safely
+    inf_cand = {
+        "vendor_id": "inf-num",
+        "name": "Inf Num Shop",
+        "domain": "infnum.example",
+        "guarantee_months": float("inf"),
+        "market_inventory": {"no": float("inf")},
+        "typical_price_per_link_sek": [float("inf"), float("nan")],
+        "min_budget_sek": float("inf"),
+    }
+    vet_inf = vet_vendor_candidate(inf_cand, market="no")
+    assert vet_inf["hard_reject"] is True
+    assert vet_inf["eligible"] is False

@@ -621,6 +621,20 @@ def test_apply_batch_does_not_retry_single_on_non_legacy_batch_error_and_draft_e
     assert res["failed_count"] == batch["item_count"]
     assert single_calls == 0
 
+    # Non-legacy dict response missing "error" uses descriptive fallback instead of "None"
+    prop_bad = svc.propose_batch_from_audit(
+        "mock-shop", audit["audit_id"], scope="seo_meta", limit=2, actor="jonatan"
+    )
+    b_bad = prop_bad["batch"]
+    bridge.seo_batch_update_meta = lambda *, change_id, items: {"ok": False}  # type: ignore[method-assign]
+    res_bad = svc.apply_batch("mock-shop", b_bad["batch_id"], expected_sha256=b_bad["plan_sha256"], actor="oscar")
+    assert res_bad["ok"] is False
+    assert single_calls == 0
+    assert all(
+        "invalid batch response" in item["error"] and item["error"] != "None"
+        for item in res_bad["batch"]["items"]
+    )
+
     # Legacy 404/NotImplementedError still falls back to single-item calls
     prop2 = svc.propose_batch_from_audit(
         "mock-shop", audit["audit_id"], scope="seo_meta", limit=2, actor="jonatan"
