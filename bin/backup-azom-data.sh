@@ -30,14 +30,16 @@ die()  { echo -e "\033[1;31mERROR:\033[0m $*" >&2; exit 1; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --dest) DEST="$2"; shift 2 ;;
-    --keep) KEEP="$2"; shift 2 ;;
+    --dest) [[ $# -ge 2 ]] || die "--dest requires an argument"; DEST="$2"; shift 2 ;;
+    --keep) [[ $# -ge 2 ]] || die "--keep requires an argument"; KEEP="$2"; shift 2 ;;
     -h|--help)
       sed -n '2,20p' "$0" | sed 's/^# \?//'
       exit 0 ;;
     *) die "Unknown arg: $1 (try --help)" ;;
   esac
 done
+
+[[ "$KEEP" =~ ^[0-9]+$ ]] || die "--keep must be a non-negative integer (got: ${KEEP})"
 
 [[ -d "$DATA_DIR" ]] || die "AZOM_DATA_DIR not found: $DATA_DIR"
 mkdir -p "$BACKUP_DIR"
