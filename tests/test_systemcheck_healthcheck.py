@@ -6,7 +6,9 @@ import json
 import sqlite3
 from pathlib import Path
 
-from ecom_ops import cli, healthcheck
+import pytest
+
+from ecom_ops import cli, healthcheck, smoke
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -316,3 +318,58 @@ def test_shell_scripts_strict_lf_and_env_handling():
         assert "load_dotenv_defaults" in text
         assert "/var/lib/azom" in text
         assert "/opt/azom-agent" in text
+
+
+def test_healthcheck_rejects_invalid_timeout_clamps_port_and_scrubs_smoke_bot_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    data_dir = _seed_live_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("AZOM_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("DASHBOARD_PORT", "99999")
+
+    with pytest.raises(ValueError, match="timeout_sec"):
+        healthcheck.run_healthcheck(ROOT, mode="mock", no_http=True, timeout_sec=0)
+    with pytest.raises(ValueError, match="timeout_sec"):
+        healthcheck.run_healthcheck(ROOT, mode="mock", no_http=True, timeout_sec=float("nan"))
+
+    seen_urls: list[str] = []
+
+    def _fake_http(url: str, *, timeout: float = 4.0):
+        del timeout
+        seen_urls.append(url)
+        if url.endswith("/live"):
+            return 200, {"ok": True}, None  # missing liveness=True for public check
+        if url.endswith("/health"):
+            return 200, {"ok": True, "liveness": True, "readiness": {"ok": True}}, None
+        if url.endswith("/ready"):
+            return 200, None, None  # non-JSON 200 must not be treated as ready
+        if url.endswith("/metrics"):
+            return 403, None, None
+        return 404, None, None
+
+    monkeypatch.setattr(healthcheck, "_http_get", _fake_http)
+    monkeypatch.setattr(
+        healthcheck,
+        "_probe_tls_cert",
+        lambda _h, _p=443, timeout=4.0: {"ok": True, "days_remaining": 60},
+    )
+    rep = healthcheck.run_healthcheck(ROOT, mode="live", check_public=True, apply_dotenv=False)
+    assert any(":8080/" in u for u in seen_urls)
+    assert not any(":99999/" in u for u in seen_urls)
+    by_name = {c.name: c for c in rep.checks}
+    assert by_name["Dashboard /ready"].status == "warn"
+    assert by_name["Publik /live & /health"].status == "fail"
+
+    # Smoke Telegram exception must scrub bot token from detail
+    import requests as _req
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:SECRET_TG_BOT_TOKEN_VAL")
+    monkeypatch.setattr(
+        _req,
+        "get",
+        lambda url, **_kw: (_ for _ in ()).throw(RuntimeError(f"GET failed for {url}")),
+    )
+    sm = smoke.run_live_smoke(force=True)
+    tg_check = next(c for c in sm["checks"] if c["name"] == "telegram")
+    assert tg_check["ok"] is False
+    assert "SECRET_TG_BOT_TOKEN_VAL" not in tg_check["detail"]

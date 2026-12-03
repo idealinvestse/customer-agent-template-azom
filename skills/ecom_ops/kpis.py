@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import statistics
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -47,9 +48,10 @@ def compare_kpis_to_baseline(
         try:
             base_f = float(tta_base)
             now_f = float(tta_now)
-            deltas["median_time_to_approve_sec"] = round(now_f - base_f, 2)
-            if base_f:
-                deltas["median_time_to_approve_ratio"] = round(now_f / base_f, 4)
+            if math.isfinite(base_f) and math.isfinite(now_f):
+                deltas["median_time_to_approve_sec"] = round(now_f - base_f, 2)
+                if base_f:
+                    deltas["median_time_to_approve_ratio"] = round(now_f / base_f, 4)
         except (TypeError, ValueError):
             pass
     missing = [k for k in BASELINE_SCHEMA_KEYS if not str(baseline.get(k) or "").strip()]
@@ -77,7 +79,7 @@ def _parse_ts(raw: str | None) -> datetime | None:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=UTC)
         return dt
-    except Exception:
+    except (ValueError, TypeError):
         return None
 
 
@@ -135,12 +137,16 @@ def support_kpis_last_days(
                     n_replied += 1
                     if meta.get("time_to_approve_sec") is not None:
                         try:
-                            tta.append(float(meta["time_to_approve_sec"]))
+                            val = float(meta["time_to_approve_sec"])
+                            if math.isfinite(val):
+                                tta.append(val)
                         except (TypeError, ValueError):
                             pass
                     if meta.get("draft_edit_distance") is not None:
                         try:
-                            edit_on_reply.append(float(meta["draft_edit_distance"]))
+                            val = float(meta["draft_edit_distance"])
+                            if math.isfinite(val):
+                                edit_on_reply.append(val)
                         except (TypeError, ValueError):
                             pass
                     if meta.get("suggest_approve") or meta.get("suggested"):
@@ -148,7 +154,9 @@ def support_kpis_last_days(
                 elif action == "case_draft_saved":
                     if meta.get("draft_edit_distance") is not None:
                         try:
-                            edit_on_save.append(float(meta["draft_edit_distance"]))
+                            val = float(meta["draft_edit_distance"])
+                            if math.isfinite(val):
+                                edit_on_save.append(val)
                         except (TypeError, ValueError):
                             pass
 

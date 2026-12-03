@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import logging
 import os
 import re
 import shutil
@@ -27,6 +28,8 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+_log = logging.getLogger(__name__)
 
 _ROTATE_LOCK = threading.Lock()
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -519,7 +522,7 @@ def _purge_sqlite_proposals(
             if conn is not None:
                 try:
                     conn.close()
-                except Exception:
+                except sqlite3.Error:
                     pass
     return purged_total
 
@@ -578,24 +581,12 @@ def _rotate_jsonl_logs(
                     if cur_size <= threshold_bytes:
                         continue
 
-                    # Shift archives: drop oldest beyond _MAX_GZ_ARCHIVES.
-                    oldest = root / f"{filename}.{_MAX_GZ_ARCHIVES}.gz"
-                    if oldest.exists() and not oldest.is_symlink() and _is_safe_contained(oldest, root):
-                        try:
-                            oldest.unlink()
-                        except OSError:
-                            pass
-                    for idx in range(_MAX_GZ_ARCHIVES - 1, 0, -1):
-                        src_arc = root / f"{filename}.{idx}.gz"
-                        dst_arc = root / f"{filename}.{idx + 1}.gz"
-                        if src_arc.is_file() and not src_arc.is_symlink() and _is_safe_contained(src_arc, root):
-                            _replace_with_retry(src_arc, dst_arc)
-
                     tmp_gz = root / (
                         f".{filename}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.gz.tmp"
                     )
                     dst_1 = root / f"{filename}.1.gz"
                     try:
+                        # Compress before shifting archives so an I/O error never rotates away .1.gz.
                         with log_path.open("rb") as src_fh, gzip.open(
                             tmp_gz, "wb", compresslevel=6
                         ) as gz_fh:
@@ -604,6 +595,25 @@ def _rotate_jsonl_logs(
                             os.chmod(tmp_gz, 0o600)
                         except OSError:
                             pass
+
+                        # Shift archives: drop oldest beyond _MAX_GZ_ARCHIVES.
+                        oldest = root / f"{filename}.{_MAX_GZ_ARCHIVES}.gz"
+                        if oldest.exists() and not oldest.is_symlink() and _is_safe_contained(oldest, root):
+                            try:
+                                oldest.unlink()
+                            except OSError:
+                                pass
+                        for idx in range(_MAX_GZ_ARCHIVES - 1, 0, -1):
+                            src_arc = root / f"{filename}.{idx}.gz"
+                            dst_arc = root / f"{filename}.{idx + 1}.gz"
+                            if (
+                                src_arc.is_file()
+                                and not src_arc.is_symlink()
+                                and not dst_arc.is_dir()
+                                and _is_safe_contained(src_arc, root)
+                            ):
+                                _replace_with_retry(src_arc, dst_arc)
+
                         _replace_with_retry(tmp_gz, dst_1)
                         try:
                             os.chmod(dst_1, 0o600)
@@ -675,7 +685,8 @@ def _purge_expired_search_cache(
         from ecom_ops.research.config import load_research_config
 
         max_entries = max(1, int(load_research_config().cache.max_entries))
-    except Exception:
+    except (OSError, ValueError, ImportError) as exc:
+        _log.debug("Using fallback search cache max_entries: %s", type(exc).__name__)
         max_entries = 1000
 
     conn: sqlite3.Connection | None = None
@@ -809,7 +820,8 @@ def _clean_expired_research_artifacts(
         from ecom_ops.research.config import load_research_config
 
         ttl_days = max(1, int(load_research_config().retention.artifact_ttl_days))
-    except Exception:
+    except (OSError, ValueError, ImportError) as exc:
+        _log.debug("Using fallback research artifact ttl_days: %s", type(exc).__name__)
         ttl_days = 14
 
     cutoff_ts = float(now_ts) - (ttl_days * 86400.0 + max(0, int(grace_hours)) * 3600.0)
@@ -971,7 +983,8 @@ def prune_shop_intel_runs(
         cfg = load_shop_intel_config()
         eff_max_runs = max(1, int(max_runs if max_runs is not None else cfg.max_runs_per_site))
         eff_retention_days = max(1, int(retention_days if retention_days is not None else cfg.retention_days))
-    except Exception:
+    except (OSError, ValueError, ImportError) as exc:
+        _log.debug("Using fallback shop_intel retention defaults: %s", type(exc).__name__)
         eff_max_runs = max(1, int(max_runs if max_runs is not None else 30))
         eff_retention_days = max(1, int(retention_days if retention_days is not None else 90))
 

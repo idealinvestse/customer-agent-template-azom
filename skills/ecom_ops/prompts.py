@@ -12,12 +12,15 @@ Usage::
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+_log = logging.getLogger(__name__)
 
 # Built-in fallbacks (kept in sync with config/prompts.yaml defaults)
 _BUILTIN: dict[str, dict[str, str]] = {'classify': {'version': '1.1',
@@ -198,13 +201,14 @@ def _prompts_path() -> Path:
 
 def _load_prompts() -> dict[str, Any]:
     path = _prompts_path()
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         return {}
     try:
         with path.open(encoding="utf-8") as fh:
             data = yaml.safe_load(fh) or {}
         return data if isinstance(data, dict) else {}
-    except Exception:
+    except (OSError, yaml.YAMLError) as exc:
+        _log.warning("Failed loading prompts.yaml from %s: %s", path, type(exc).__name__)
         return {}
 
 

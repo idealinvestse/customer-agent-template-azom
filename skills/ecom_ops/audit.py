@@ -55,6 +55,8 @@ def log_action(
     line = json.dumps(entry, ensure_ascii=False) + "\n"
     path = _audit_path()
     with _lock:
+        if path.is_symlink():
+            raise OSError(f"Refusing symlinked audit log: {path}")
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as fh:
             fh.write(line)
@@ -63,21 +65,25 @@ def log_action(
 
 def read_audit_log(*, limit: int = 100, actor: str | None = None) -> list[dict[str, Any]]:
     """Read recent audit entries (newest first). Optional actor filter."""
-    path = _audit_path()
-    if not path.is_file():
+    cap = max(0, int(limit))
+    if cap == 0:
         return []
-    out: list[dict[str, Any]] = []
-    with path.open(encoding="utf-8") as fh:
-        for line in fh:
-            s = line.strip()
-            if not s:
-                continue
-            try:
-                ev = json.loads(s)
-            except json.JSONDecodeError:
-                continue
-            if actor and ev.get("actor") != actor:
-                continue
-            out.append(ev)
+    path = _audit_path()
+    with _lock:
+        if path.is_symlink() or not path.is_file():
+            return []
+        out: list[dict[str, Any]] = []
+        with path.open(encoding="utf-8") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    ev = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                if actor and ev.get("actor") != actor:
+                    continue
+                out.append(ev)
     out.reverse()  # newest first
-    return out[:limit]
+    return out[:cap]

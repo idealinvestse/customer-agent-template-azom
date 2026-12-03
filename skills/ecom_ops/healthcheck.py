@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import logging
+import math
 import os
 import platform
 import shutil
@@ -49,6 +51,8 @@ from ecom_ops.model_router import circuit_breaker, get_model_router, reset_model
 from ecom_ops.runtime_env import _parse_env_file, bootstrap_runtime, env_flag
 from ecom_ops.runtime_health import collect_runtime_snapshot
 from ecom_ops.security import redact_secrets
+
+_log = logging.getLogger(__name__)
 
 REQUIRED_PACKAGES: tuple[tuple[str, str], ...] = (
     ("yaml", "PyYAML"),
@@ -179,6 +183,15 @@ def _safe_text(raw: Any, *, max_len: int = 220) -> str:
     return text[:max_len]
 
 
+def _parse_port(raw: str | None, *, default: int = 8080) -> int:
+    text = str(raw or "").strip()
+    if text.isascii() and text.isdigit():
+        port = int(text)
+        if 1 <= port <= 65535:
+            return port
+    return default
+
+
 def _has_env(name: str) -> bool:
     return bool((os.environ.get(name) or "").strip())
 
@@ -256,7 +269,8 @@ def _missing_packages(python_exe: str, packages: tuple[tuple[str, str], ...]) ->
         out = subprocess.check_output([python_exe, "-c", code, *mods], text=True, timeout=10)
         missing_mods = set(json.loads(out))
         return [pkg for mod, pkg in packages if mod in missing_mods]
-    except Exception:
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+        _log.debug("Subprocess package check fell back to current Python: %s", type(exc).__name__)
         return [pkg for mod, pkg in packages if importlib.util.find_spec(mod) is None]
 
 
@@ -378,7 +392,7 @@ def _check_sqlite_databases(data_dir: Path) -> tuple[CheckItem, dict[str, Any]]:
             if conn is not None:
                 try:
                     conn.close()
-                except Exception:
+                except sqlite3.Error:
                     pass
 
     meta = {"checked": checked, "missing": missing, "non_wal": non_wal, "corrupt": corrupt}
@@ -438,7 +452,8 @@ def _query_systemd_units(units: tuple[str, ...]) -> dict[str, dict[str, str]]:
     ]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=8, check=False)
-    except Exception:
+    except (OSError, subprocess.SubprocessError) as exc:
+        _log.warning("systemctl show failed: %s", type(exc).__name__)
         return {}
     out: dict[str, dict[str, str]] = {}
     blocks = [b.strip() for b in proc.stdout.strip().split("\n\n") if b.strip()]
@@ -484,7 +499,8 @@ def _probe_tls_cert(host: str, port: int = 443, timeout: float = 4.0) -> dict[st
         try:
             exp_ts = ssl.cert_time_to_seconds(not_after)
             days_remaining = int((exp_ts - datetime.now(UTC).timestamp()) // 86400)
-        except Exception:
+        except (ValueError, OverflowError) as exc:
+            _log.debug("Failed parsing TLS notAfter %r: %s", not_after, type(exc).__name__)
             days_remaining = None
     subject = dict(x[0] for x in cert.get("subject", ()) if x)
     issuer = dict(x[0] for x in cert.get("issuer", ()) if x)
@@ -527,8 +543,8 @@ def _inspect_port_bind(port: int) -> dict[str, Any]:
                         else (f"127.0.0.1:{port} lyssnar" if loopback else f"port {port} ej bunden")
                     ),
                 }
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError) as exc:
+            _log.debug("ss port probe failed, falling back to TCP connect: %s", type(exc).__name__)
 
     # Fallback TCP probe on loopback
     try:
@@ -558,7 +574,7 @@ def _http_get(url: str, *, timeout: float = 4.0) -> tuple[int, dict[str, Any] | 
             data = resp.json()
             if isinstance(data, dict):
                 payload = data
-        except Exception:
+        except (ValueError, TypeError):
             payload = None
         return int(resp.status_code), payload, None
     except Exception as exc:
@@ -1030,16 +1046,18 @@ def run_systemcheck(
     # 5. Production safety & live readiness
     null_send = env_flag("AZOM_NULL_SEND", default=False)
     auto_kill = (os.environ.get("AZOM_AUTO_SEND_KILL") or "").strip()
-    auto_send_cfg = False
+    auto_send_cfg: bool | None = False
     cases_ai_path = cfg_dir / "cases_ai.yaml"
     if cases_ai_path.is_file():
         try:
             loaded_ai = yaml.safe_load(cases_ai_path.read_text(encoding="utf-8")) or {}
             if isinstance(loaded_ai, dict):
                 auto_send_cfg = bool(loaded_ai.get("auto_send_enabled", False))
-        except Exception:
-            pass
-    safety_status = "warn" if (auto_send_cfg and not auto_kill) else "ok"
+        except (OSError, yaml.YAMLError) as exc:
+            _log.warning("Failed reading cases_ai.yaml in systemcheck: %s", type(exc).__name__)
+            auto_send_cfg = None
+    safety_status = "warn" if (auto_send_cfg is None or (auto_send_cfg and not auto_kill)) else "ok"
+    auto_send_label = "okänd" if auto_send_cfg is None else ("på" if auto_send_cfg else "av")
     _add(
         CheckItem(
             category="safety",
@@ -1047,7 +1065,7 @@ def run_systemcheck(
             status=safety_status,
             detail=(
                 f"läge={mode_label}, null_send={'på' if null_send else 'av'}, "
-                f"auto_send_enabled={'på' if auto_send_cfg else 'av'}, "
+                f"auto_send_enabled={auto_send_label}, "
                 f"auto_send_kill={auto_kill or 'default-off'}"
             ),
             fix="Sätt AZOM_AUTO_SEND_KILL=1 eller auto_send_enabled: false." if safety_status == "warn" else "",
@@ -1128,7 +1146,7 @@ def run_systemcheck(
                 category="dashboard",
                 name="Reverse proxy (TRUSTED_PROXY_COUNT)",
                 status="warn" if (not is_mock and pub_url.lower().startswith("http://")) else "ok",
-                detail=f"public_url={pub_url}, trusted_proxy_count={trusted_count}",
+                detail=f"public_url={_safe_text(pub_url)}, trusted_proxy_count={trusted_count}",
                 fix="Använd https:// i AZOM_DASHBOARD_PUBLIC_URL i produktion." if (not is_mock and pub_url.lower().startswith("http://")) else "",
             )
         )
@@ -1136,8 +1154,7 @@ def run_systemcheck(
     preferred = _add_model_and_channel_checks(_add, is_mock=is_mock, strict_messenger=True)
 
     # 6. Opt-in network / domain check (NEVER hits network in mock mode or by default)
-    port_raw = (os.environ.get("DASHBOARD_PORT") or "8080").strip()
-    dash_port = int(port_raw) if port_raw.isdigit() else 8080
+    dash_port = _parse_port(os.environ.get("DASHBOARD_PORT"), default=8080)
     target_domain = (domain or "").strip()
     if not target_domain and pub_url:
         parsed_pub = urlparse(pub_url)
@@ -1337,6 +1354,9 @@ def run_healthcheck(
 ) -> CheckReport:
     """Run live/mock runtime healthcheck (HTTP probes, systemd, runtime snapshot)."""
     del strict  # applied when computing exit_code()
+    if isinstance(timeout_sec, bool) or not math.isfinite(float(timeout_sec)) or float(timeout_sec) <= 0.0:
+        raise ValueError("timeout_sec must be a positive finite number")
+    timeout_sec = float(timeout_sec)
     repo_root = (root or default_repo_root()).resolve()
     os.environ.setdefault("AZOM_CONFIG_DIR", str(repo_root / "config"))
     skip_env = {"AZOM_USE_MOCK"} if mode in {"mock", "live"} else set()
@@ -1369,8 +1389,7 @@ def run_healthcheck(
     host = (os.environ.get("DASHBOARD_HOST") or "127.0.0.1").strip()
     if host in {"0.0.0.0", "::", ""}:
         host = "127.0.0.1"
-    port_raw = (os.environ.get("DASHBOARD_PORT") or "8080").strip()
-    dash_port = int(port_raw) if port_raw.isdigit() else 8080
+    dash_port = _parse_port(os.environ.get("DASHBOARD_PORT"), default=8080)
     base_local = (local_url or f"http://{host}:{dash_port}").rstrip("/")
 
     if no_http:
@@ -1446,7 +1465,7 @@ def run_healthcheck(
                 rd_detail = str(rd_info.get("detail") or ("ok" if rd_ok else "ej redo"))
                 r_code, r_json, _r_err = _http_get(f"{base_local}/ready", timeout=timeout_sec)
                 details["http_local"]["ready_code"] = r_code
-                if r_code == 200 and (not isinstance(r_json, dict) or r_json.get("ok", True)):
+                if r_code == 200 and isinstance(r_json, dict) and r_json.get("ok") is True:
                     _add(
                         CheckItem(
                             category="http_local",
@@ -1460,7 +1479,7 @@ def run_healthcheck(
                         CheckItem(
                             category="http_local",
                             name="Dashboard /ready",
-                            status="warn" if is_mock else "warn",
+                            status="warn",
                             detail=f"HTTP {r_code} ({rd_detail})",
                             fix="Kontrollera azom-cases-poll.timer om poll-markör saknas eller är gammal.",
                         )
@@ -1541,7 +1560,12 @@ def run_healthcheck(
 
             pl_code, pl_json, pl_err = _http_get(f"{target_pub}/live", timeout=timeout_sec)
             ph_code, ph_json, ph_err = _http_get(f"{target_pub}/health", timeout=timeout_sec)
-            live_ok = pl_code == 200 and isinstance(pl_json, dict) and pl_json.get("ok") is True
+            live_ok = (
+                pl_code == 200
+                and isinstance(pl_json, dict)
+                and pl_json.get("ok") is True
+                and pl_json.get("liveness") is True
+            )
             health_ok = ph_code == 200 and isinstance(ph_json, dict) and ph_json.get("ok") is True
             _add(
                 CheckItem(

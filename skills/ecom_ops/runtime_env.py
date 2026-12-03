@@ -11,6 +11,7 @@ kill-switches from flipping via a dashboard-written file.
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 
 # Never applied from overlay (live fail-closed / HITL posture).
@@ -110,6 +111,7 @@ _ALLOW_KEYS = frozenset(
     }
 )
 
+_BOOTSTRAP_LOCK = threading.RLock()
 _bootstrapped = False
 
 
@@ -157,7 +159,7 @@ def overlay_key_allowed(key: str) -> bool:
 
 def _parse_env_file(path: Path) -> dict[str, str]:
     out: dict[str, str] = {}
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         return out
     try:
         text = path.read_text(encoding="utf-8")
@@ -169,7 +171,9 @@ def _parse_env_file(path: Path) -> dict[str, str]:
             continue
         key, _, val = line.partition("=")
         key = key.strip()
-        val = val.strip().strip('"').strip("'")
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}:
+            val = val[1:-1]
         if key:
             out[key] = val
     return out
@@ -193,14 +197,16 @@ def apply_overlays(*, data_dir: Path | None = None) -> list[str]:
 def bootstrap_runtime(*, data_dir: Path | None = None, force: bool = False) -> list[str]:
     """Apply overlays once per process. ``force`` is for tests."""
     global _bootstrapped
-    if _bootstrapped and not force:
-        return []
-    applied = apply_overlays(data_dir=data_dir)
-    _bootstrapped = True
-    return applied
+    with _BOOTSTRAP_LOCK:
+        if _bootstrapped and not force:
+            return []
+        applied = apply_overlays(data_dir=data_dir)
+        _bootstrapped = True
+        return applied
 
 
 def reset_bootstrap_for_tests() -> None:
     """Reset the once-per-process guard (tests only)."""
     global _bootstrapped
-    _bootstrapped = False
+    with _BOOTSTRAP_LOCK:
+        _bootstrapped = False

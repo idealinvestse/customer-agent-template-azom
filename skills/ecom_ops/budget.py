@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import logging
+import math
 import os
 from datetime import UTC, datetime
 from typing import Any
 
 from ecom_ops.config import load_app_config
+from ecom_ops.security import SecurityError
 from ecom_ops.telemetry import Telemetry, default_telemetry
+
+_log = logging.getLogger(__name__)
 
 
 def budget_status(
@@ -20,17 +25,19 @@ def budget_status(
     cfg = None
     try:
         cfg = load_app_config()
-    except Exception:
-        pass
+    except (FileNotFoundError, OSError, ValueError, SecurityError) as exc:
+        _log.warning("Failed loading app config in budget_status: %s", type(exc).__name__)
     openrouter_cap = float(
         cap if cap is not None else (cfg.limits.openrouter_cap if cfg else 100.0)
     )
+    if not math.isfinite(openrouter_cap):
+        openrouter_cap = 100.0
     ratio = float(
         warn_ratio
         if warn_ratio is not None
         else (cfg.limits.openrouter_warn_ratio if cfg else 0.8)
     )
-    if ratio <= 0 or ratio > 1:
+    if not math.isfinite(ratio) or ratio <= 0 or ratio > 1:
         ratio = 0.8
     tel = telemetry or default_telemetry
     used = float(tel.sum_cost_usd())
@@ -84,6 +91,8 @@ def send_budget_alarm(
     st = status or budget_status()
     if not (st.get("near_cap") or st.get("at_cap")):
         return False
+    if os.environ.get("AZOM_USE_MOCK", "").strip().lower() in {"1", "true", "yes", "on"}:
+        return False
     chat_id = (os.environ.get(chat_id_env) or "").strip()
     if not chat_id:
         # Fall back to escalation chat ID if set
@@ -103,13 +112,12 @@ def send_budget_alarm(
         f"Spenderat: ${st.get('used_usd', 0):.2f}\n"
         f"Kap: ${st.get('cap_usd', 0):g}"
     )
-    url = (
-        f"https://api.telegram.org/bot{token}/sendMessage"
-        f"?chat_id={chat_id}&text={urllib.parse.quote(text)}"
-    )
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    body = urllib.parse.urlencode({"chat_id": chat_id, "text": text}).encode("utf-8")
     try:
-        req = urllib.request.Request(url, method="GET")
+        req = urllib.request.Request(url, data=body, method="POST")
         with urllib.request.urlopen(req, timeout=10) as resp:
             return resp.status < 400
-    except Exception:
+    except Exception as exc:
+        _log.warning("Budget alarm Telegram send failed: %s", type(exc).__name__)
         return False

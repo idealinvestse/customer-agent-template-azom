@@ -93,6 +93,8 @@ class Actor:
     role: str
 
     def has(self, permission: Permission) -> bool:
+        if not isinstance(permission, Permission):
+            return False
         perms = ROLE_PERMISSIONS.get(self.role, frozenset())
         return permission in perms or Permission.ADMIN in perms
 
@@ -104,6 +106,8 @@ def _rbac_config() -> RbacConfig:
 
 def resolve_actor(name: str | None = None) -> Actor:
     """Resolve actor from name; default agent operator role for automation."""
+    if name is not None and not isinstance(name, str):
+        raise AccessDenied(f"Invalid actor type: {type(name).__name__}")
     cfg = _rbac_config()
     actor_name = (name or "agent").strip().lower()
     if actor_name in cfg.roles:
@@ -115,6 +119,8 @@ def resolve_actor(name: str | None = None) -> Actor:
 
 
 def require_permission(actor: Actor, permission: Permission) -> None:
+    if not isinstance(actor, Actor) or not isinstance(permission, Permission):
+        raise AccessDenied("Invalid actor or permission")
     if not actor.has(permission):
         raise AccessDenied(
             f"Actor {actor.name!r} (role={actor.role}) lacks permission {permission.value}"
