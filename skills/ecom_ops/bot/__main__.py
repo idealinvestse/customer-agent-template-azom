@@ -429,6 +429,21 @@ def _send_photo(
     )
 
 
+def _format_preview_photo_caption(photo_path: Path | str) -> str:
+    """Return an honest Swedish Telegram caption distinguishing live, preview, compare, and PHP sandbox shots."""
+    name = Path(photo_path).name
+    low = name.lower()
+    if low.startswith("compare-"):
+        return f"Jämförelse (före/efter): {name}"
+    if low.startswith(("preview-", "change-", "focus-")):
+        return f"Sandlåda (efter): {name}"
+    if low.startswith("live-"):
+        return f"Live (före): {name}"
+    if low.startswith(("base-", "work-")):
+        return f"PHP-sandlåda: {name}"
+    return f"Sandlåda: {name}"
+
+
 def _send_attachments(
     token: str,
     chat_id: object,
@@ -459,7 +474,7 @@ def _send_attachments(
                 token,
                 chat_id,
                 photo_path,
-                caption=f"Sandlåda: {photo_path.name}",
+                caption=_format_preview_photo_caption(photo_path),
                 reply_to_message_id=reply_to if index == 0 else None,
                 rate_limiter=limiter,
             )

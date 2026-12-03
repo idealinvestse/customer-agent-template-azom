@@ -228,8 +228,8 @@ def test_review_plans_live_preview_uses_origin_and_returns_ordered_shots(monkeyp
     assert captured_calls[0]["highlight_token"] == "testadress123"
     assert res.data["screenshots"] == [
         "change-desktop.png",
-        "live-desktop.png",
         "preview-desktop.png",
+        "live-desktop.png",
         "live-mobile.png",
     ]
 
@@ -505,6 +505,7 @@ def test_preview_page_argument_normalization_and_schema_hints(monkeypatch, tmp_p
         "full_page",
         "path",
         "plan_id",
+        "preview_shim",
         "reuse_live_baseline",
         "site_id",
     ]
@@ -835,7 +836,7 @@ def test_run_checks_distinguishes_unavailable_sandbox_from_successful_live_previ
     assert res.data["preview_status"] == "ok"
     assert "Live-overlay-förhandsvisning lyckades" in res.data["preview_note"]
     assert "lokal PHP-sandlåda är inte representativ" in res.message
-    assert res.data["screenshots"] == ["live-desktop.png", "preview-desktop.png"]
+    assert res.data["screenshots"] == ["preview-desktop.png", "live-desktop.png"]
 
 
 def test_build_interactive_sandbox_html_base_tracker_strip_toolbar_and_guard() -> None:

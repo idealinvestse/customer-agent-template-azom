@@ -378,6 +378,11 @@ def test_live_preview_automatically_generates_compare_desktop_png(
     assert opened.data["ok"] is True
     plan_id = opened.data["plan_id"]
     plans = tools._review_plans()
+    ws_style = workspace_root(tmp_path, "mock-staging", plan_id) / "work" / "style.css"
+    ws_style.write_text(
+        ws_style.read_text(encoding="utf-8") + "\n.btn { background: #22c55e; }\n",
+        encoding="utf-8",
+    )
 
     def _fake_fetch(_site: Any, path: str = "/", **_kwargs: Any) -> dict[str, Any]:
         return {
