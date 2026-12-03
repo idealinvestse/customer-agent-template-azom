@@ -6,6 +6,7 @@ for hash-pinning and actor/channel-scoped session tracking.
 
 from __future__ import annotations
 
+import logging
 import re
 import time
 from typing import Any
@@ -32,6 +33,8 @@ from ecom_ops.bot.wp_session import (
 from ecom_ops.rbac import Permission, require_permission, resolve_actor
 from ecom_ops.wp_ops.agent_tools import WpAgentTools, context_for_storage
 from ecom_ops.wp_ops.credentials import redact_secret_text
+
+log = logging.getLogger(__name__)
 
 _STAGING_REVIEW_TTL_SECONDS = 7 * 24 * 3600
 _STAGING_PUSH_TTL_SECONDS = 12 * 3600
@@ -150,14 +153,22 @@ def _cancel_sibling_staging_proposal(
         try:
             cancel_cb(chat_id, sibling_key)
             return
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning(
+                "Failed cancelling sibling callback %s (%s)",
+                sibling_key,
+                type(exc).__name__,
+            )
     consume_cb = getattr(proposal_store, "consume_callback_proposal", None)
     if callable(consume_cb):
         try:
             consume_cb(chat_id, sibling_key, actor=actor)
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning(
+                "Failed consuming sibling callback %s (%s)",
+                sibling_key,
+                type(exc).__name__,
+            )
 
 
 def _resolve_staging_callback_hashes(

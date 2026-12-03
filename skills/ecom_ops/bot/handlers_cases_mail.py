@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import sys
 import time
@@ -39,6 +40,8 @@ from ecom_ops.research.models import RESEARCH_ID_RE, SearchPolicyError
 from ecom_ops.research.sanitizer import frame_untrusted_web_data, sanitize_untrusted_text
 from ecom_ops.research.tools import _format_search_hits_text
 from ecom_ops.telemetry import default_telemetry
+
+log = logging.getLogger(__name__)
 
 ORDER_FAST_RE = re.compile(r"^\s*(?:order|ordernr|#)\s*(\d{4,12})\s*$", re.I)
 _RESEARCH_ID_PREFIX_RE = re.compile(r"^res-[0-9a-f]{4,12}$", re.I)
@@ -1101,8 +1104,8 @@ class CasesMailMixin:
                             f"{clean_synth}\n\nKällor:\n" + "\n".join(src_lines)
                         )
                     )
-            except Exception:
-                pass
+            except Exception as exc:
+                log.warning("Search reply LLM synthesis failed (%s)", type(exc).__name__)
 
         lines = [
             f"🔍 Webbsökning ({prov_label} · {ev_status}): {sanitize_fn(clean_query, max_chars=120)}"

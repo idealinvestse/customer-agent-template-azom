@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import sys
@@ -24,6 +25,8 @@ from ecom_ops.bot.progress_events import (
 from ecom_ops.research.tools import RESEARCH_TOOL_NAMES
 from ecom_ops.wp_ops.tools.validation import parse_tool_call, parse_tool_calls
 
+log = logging.getLogger(__name__)
+
 _CONTROL_TAG_BLOCK_RE = re.compile(
     r"<\s*(tool_calls?|clarify|quick_replies)\b[^>]*>.*?<\s*/\s*\1\s*>",
     re.I | re.S,
@@ -44,6 +47,7 @@ _QUICK_REPLIES_TAG_ANY_RE = re.compile(r"<\s*/?\s*quick_replies\b", re.I)
 _QUICK_REPLIES_FENCE_TAIL_RE = re.compile(
     r"(?:^|\r?\n)[ \t]*```(?:[a-z0-9_-]*)?[ \t]*\r?\n?[ \t]*$", re.I
 )
+_FENCE_LINE_RE = re.compile(r"(?m)^[ \t]*```")
 _STREAM_PREAMBLE_TOKENS = (
     "quicklich",
     "commentary",
@@ -117,12 +121,24 @@ class _SafeTextStream:
         self.emitted += text
         try:
             self.on_text_delta(text)
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("on_text_delta callback failed (%s)", type(exc).__name__)
 
     @staticmethod
     def _strip_trailing_preamble(prefix: str) -> str:
         return _STREAM_PREAMBLE_TAIL_RE.sub("", prefix or "")
+
+    @staticmethod
+    def _strip_unclosed_trailing_fence(prefix: str, *, prior_emitted: str = "") -> str:
+        """Strip a trailing code-fence opener only when total fences remain unbalanced."""
+        if not prefix:
+            return prefix
+        total_fences = len(_FENCE_LINE_RE.findall(prior_emitted)) + len(
+            _FENCE_LINE_RE.findall(prefix)
+        )
+        if (total_fences % 2) == 0:
+            return prefix
+        return _QUICK_REPLIES_FENCE_TAIL_RE.sub("", prefix)
 
     @classmethod
     def _trailing_partial_len(cls, combined: str) -> int:
@@ -221,14 +237,16 @@ class _SafeTextStream:
         if lt_hold:
             hold = min(hold, n - lt_hold)
 
+        tag_hold = hold
         # 2. Partial ```json fenced tool call (or trailing 1-2 backticks)
-        if combined.endswith("``"):
-            hold = min(hold, n - 2)
-        elif combined.endswith("`"):
-            hold = min(hold, n - 1)
-        last_bt = combined.rfind("```")
-        if last_bt >= 0 and (n - last_bt) <= 560:
-            fence_tail = combined[last_bt + 3 :]
+        if not combined.endswith("```"):
+            if combined.endswith("``"):
+                hold = min(hold, n - 2)
+            elif combined.endswith("`"):
+                hold = min(hold, n - 1)
+        last_bt = combined.rfind("```", 0, tag_hold)
+        if last_bt >= 0 and (tag_hold - last_bt) <= 560:
+            fence_tail = combined[last_bt + 3 : tag_hold]
             if "```" not in fence_tail:
                 if "\n" not in fence_tail and "{" not in fence_tail and "[" not in fence_tail:
                     hdr = fence_tail.strip().lower()
@@ -317,7 +335,10 @@ class _SafeTextStream:
             if cut_pos is None or confirmed_start < cut_pos:
                 cut_pos = confirmed_start
         if cut_pos is not None:
-            self._emit(self._strip_trailing_preamble(combined[:cut_pos]))
+            prefix = self._strip_unclosed_trailing_fence(
+                combined[:cut_pos], prior_emitted=self.emitted
+            )
+            self._emit(self._strip_trailing_preamble(prefix))
             self.pending = ""
             self.blocked = True
             return
@@ -336,8 +357,7 @@ class _SafeTextStream:
             return ""
         hit = _QUICK_REPLIES_TAG_ANY_RE.search(raw)
         if hit is not None:
-            prefix = raw[: hit.start()]
-            prefix = _QUICK_REPLIES_FENCE_TAIL_RE.sub("", prefix)
+            prefix = cls._strip_unclosed_trailing_fence(raw[: hit.start()])
         else:
             prefix = raw
         lt_hold = cls._trailing_partial_len(prefix)
@@ -402,8 +422,8 @@ class _SafeTextStream:
         if self.on_stream_clear:
             try:
                 self.on_stream_clear()
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("on_stream_clear callback failed (%s)", type(exc).__name__)
 
     def reset(self) -> None:
         self.pending = ""
@@ -412,8 +432,8 @@ class _SafeTextStream:
         if self.on_text_reset:
             try:
                 self.on_text_reset()
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("on_text_reset callback failed (%s)", type(exc).__name__)
 
 
 def _provenance() -> str:

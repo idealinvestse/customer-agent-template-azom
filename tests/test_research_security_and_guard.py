@@ -1007,3 +1007,22 @@ def test_research_budget_isolated_from_openrouter_cap(tmp_path: Path) -> None:
     assert tel.sum_cost_usd() == 0.0
     assert can_run_search(telemetry=tel, config=cfg) == (False, "search_monthly_usd_cap")
     assert can_run_fetch(telemetry=tel, config=cfg) == (False, "search_monthly_usd_cap")
+
+
+def test_firewall_and_sanitizer_block_bridge_and_woo_site_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("WP_BRIDGE_SECRET_AZOM_NO", "bridge-super-secret-token-99")
+    monkeypatch.setenv("WOO_SECRET_AZOM_NO_STAGING", "woo-staging-secret-token-88")
+
+    fw = OutboundQueryFirewall()
+    with pytest.raises(SearchPolicyError, match="secret_detected"):
+        fw.check_query("verify bridge-super-secret-token-99 config")
+    with pytest.raises(SearchPolicyError, match="secret_detected"):
+        fw.check_query("verify woo-staging-secret-token-88 config")
+
+    cleaned = sanitize_untrusted_text(
+        "leak bridge-super-secret-token-99 and woo-staging-secret-token-88"
+    )
+    assert "bridge-super-secret-token-99" not in cleaned
+    assert "woo-staging-secret-token-88" not in cleaned

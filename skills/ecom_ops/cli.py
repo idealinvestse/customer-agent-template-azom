@@ -117,16 +117,115 @@ def _format_table(rows: list[dict[str, Any]], columns: list[tuple[str, str]]) ->
 
 
 def _print_or_table(
-    payload: dict[str, Any],
+    payload: Any,
     *,
     args: argparse.Namespace,
     rows: list[dict[str, Any]],
     columns: list[tuple[str, str]],
 ) -> int:
-    if not payload.get("ok", True) or not _use_table_format(args):
-        return _print(payload)
+    data = payload.to_dict() if hasattr(payload, "to_dict") else payload
+    if (isinstance(data, dict) and not data.get("ok", True)) or not _use_table_format(args):
+        return _print(data)
     print(_format_table(rows, columns))
     return 0
+
+
+def _redact_cli_text(text: str) -> str:
+    import os
+
+    try:
+        from ecom_ops.wp_ops.credentials import redact_secret_text
+
+        extra_secrets = [
+            val
+            for key, val in os.environ.items()
+            if val
+            and len(val) >= 8
+            and any(
+                marker in key.upper()
+                for marker in ("SECRET", "TOKEN", "PASSWORD", "PASSWD", "API_KEY", "PRIVATE_KEY")
+            )
+        ]
+        return redact_secret_text(text, extra_secrets=extra_secrets)
+    except ImportError:
+        return text
+
+
+def _positive_int(raw: Any, flag_name: str, *, allow_zero: bool = False) -> int:
+    try:
+        val = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{flag_name} must be an integer") from exc
+    if val < 0 or (val == 0 and not allow_zero):
+        bound = ">= 0" if allow_zero else ">= 1"
+        raise ValueError(f"{flag_name} must be {bound}")
+    return val
+
+
+def _require_cases_admin(actor: str) -> dict[str, Any] | None:
+    from ecom_ops.rbac import AccessDenied, Permission, require_permission, resolve_actor
+
+    try:
+        require_permission(resolve_actor(actor), Permission.ADMIN)
+    except AccessDenied as exc:
+        return {
+            "ok": False,
+            "error": "access_denied",
+            "message": str(exc),
+        }
+    return None
+
+
+def _validate_seo_budget_and_links(
+    budget_sek: float | None,
+    link_count: int | None,
+) -> dict[str, Any] | None:
+    if budget_sek is not None and (
+        not math.isfinite(budget_sek) or budget_sek < 1000.0 or budget_sek > 500000.0
+    ):
+        return {
+            "ok": False,
+            "error_class": "InvalidInput",
+            "message": "--budget must be a finite number between 1000 and 500000 SEK",
+        }
+    if link_count is not None and (link_count < 1 or link_count > 50):
+        return {
+            "ok": False,
+            "error_class": "InvalidInput",
+            "message": "--links must be an integer between 1 and 50",
+        }
+    return None
+
+
+def _parse_targets_json(raw_targets: str) -> tuple[list[dict[str, Any]] | None, dict[str, Any] | None]:
+    raw = str(raw_targets or "").strip()
+    if not raw:
+        return None, None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return None, {
+            "ok": False,
+            "error_class": "InvalidJson",
+            "message": f"Invalid --targets-json JSON: {exc}",
+        }
+    if not isinstance(parsed, list) or not all(isinstance(item, dict) for item in parsed):
+        return None, {
+            "ok": False,
+            "error_class": "InvalidInput",
+            "message": "--targets-json must be a JSON list of target objects",
+        }
+    return parsed, None
+
+
+def _call_research_compat(fn: Any, *pos_args: Any, actor: str, **kwargs: Any) -> Any:
+    import inspect
+
+    fn_params = inspect.signature(fn).parameters
+    call_kwargs = dict(kwargs)
+    if "actor" in fn_params:
+        call_kwargs["actor"] = actor
+    return fn(*pos_args, **call_kwargs)
 
 
 def _cli_error_result(exc: Exception) -> int:
@@ -135,7 +234,7 @@ def _cli_error_result(exc: Exception) -> int:
     payload: dict[str, Any] = {
         "ok": False,
         "error_class": type(exc).__name__,
-        "message": str(exc),
+        "message": _redact_cli_text(str(exc)),
     }
     if isinstance(exc, AccessDenied):
         payload["error"] = "access_denied"
@@ -1257,7 +1356,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return _run_cli_command(parser, args)
-    except AccessDenied as exc:
+    except (AccessDenied, ValueError, FileNotFoundError) as exc:
         return _cli_error_result(exc)
 
 
@@ -1398,7 +1497,7 @@ def _run_cli_command(
                 "ga4": "off",
                 "ads": "off",
                 "web_search": {"ready": False, "status": "error"},
-                "error": str(exc),
+                "error": _redact_cli_text(str(exc)),
             }
         print(json.dumps(status, ensure_ascii=False, indent=2))
         return 0 if status.get("ok") else 1
@@ -1420,7 +1519,8 @@ def _run_cli_command(
     if args.command == "kpis":
         from ecom_ops.kpis import compare_kpis_to_baseline, load_baseline, support_kpis_last_days
 
-        result = support_kpis_last_days(days=int(getattr(args, "days", 7) or 7))
+        days = _positive_int(args.days, "--days")
+        result = support_kpis_last_days(days=days)
         baseline_path = (getattr(args, "baseline", None) or "").strip()
         if baseline_path:
             result = compare_kpis_to_baseline(result, load_baseline(baseline_path))
@@ -1446,14 +1546,14 @@ def _run_cli_command(
     if args.command == "drift-check":
         from ecom_ops.drift_check import drift_check
 
-        result = drift_check(days=args.days)
+        result = drift_check(days=_positive_int(args.days, "--days"))
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result.get("ok") else 1
 
     if args.command == "trends":
         from ecom_ops.trends import quality_trends
 
-        result = quality_trends(days=args.days)
+        result = quality_trends(days=_positive_int(args.days, "--days"))
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
 
@@ -1564,19 +1664,11 @@ def _run_cli_command(
             return _print(result)
         if args.cases_command == "shadow-report":
             from ecom_ops.cases.shadow_report import build_shadow_report
-            from ecom_ops.rbac import AccessDenied, Permission, require_permission, resolve_actor
 
-            try:
-                require_permission(resolve_actor(args.actor), Permission.ADMIN)
-            except AccessDenied as exc:
-                return _print(
-                    {
-                        "ok": False,
-                        "error": "access_denied",
-                        "message": str(exc),
-                    }
-                )
-            report = build_shadow_report(days=int(getattr(args, "days", 7) or 7))
+            denied = _require_cases_admin(args.actor)
+            if denied is not None:
+                return _print(denied)
+            report = build_shadow_report(days=_positive_int(args.days, "--days"))
             print(json.dumps(report, ensure_ascii=False, indent=2))
             return 0
         if args.cases_command in {"calibration-export", "calibration-report"}:
@@ -1584,19 +1676,11 @@ def _run_cli_command(
                 build_calibration_report,
                 export_calibration_samples,
             )
-            from ecom_ops.rbac import AccessDenied, Permission, require_permission, resolve_actor
 
-            try:
-                require_permission(resolve_actor(args.actor), Permission.ADMIN)
-            except AccessDenied as exc:
-                return _print(
-                    {
-                        "ok": False,
-                        "error": "access_denied",
-                        "message": str(exc),
-                    }
-                )
-            days = int(getattr(args, "days", 30) or 30)
+            denied = _require_cases_admin(args.actor)
+            if denied is not None:
+                return _print(denied)
+            days = _positive_int(args.days, "--days")
             if args.cases_command == "calibration-export":
                 payload = export_calibration_samples(days=days)
             else:
@@ -1605,23 +1689,18 @@ def _run_cli_command(
             return 0
         if args.cases_command == "retention-purge":
             from ecom_ops.cases.retention import purge_closed_cases
-            from ecom_ops.rbac import AccessDenied, Permission, require_permission, resolve_actor
 
-            try:
-                require_permission(resolve_actor(args.actor), Permission.ADMIN)
-            except AccessDenied as exc:
-                return _print(
-                    {
-                        "ok": False,
-                        "error": "access_denied",
-                        "message": str(exc),
-                    }
-                )
+            denied = _require_cases_admin(args.actor)
+            if denied is not None:
+                return _print(denied)
 
+            retention_days = (
+                _positive_int(args.days, "--days") if args.days is not None else None
+            )
             if args.dry_run:
                 from ecom_ops.cases.retention import count_eligible_cases
 
-                days = int(args.days or 90)
+                days = retention_days if retention_days is not None else 90
                 eligible_n = count_eligible_cases(retention_days=days)
                 print(
                     json.dumps(
@@ -1638,7 +1717,7 @@ def _run_cli_command(
                 )
                 return 0
             result = purge_closed_cases(
-                retention_days=args.days,
+                retention_days=retention_days,
                 redact=args.redact,
             )
             return _print(result)
@@ -1652,16 +1731,14 @@ def _run_cli_command(
                     if "actor" in init_params
                     else case_svc
                 )
-                fn = svc_for_res.start_case_research
-                fn_params = inspect.signature(fn).parameters
-                res_kwargs: dict[str, Any] = {
-                    "query": args.query,
-                    "depth": args.depth,
-                    "wait": bool(args.wait),
-                }
-                if "actor" in fn_params:
-                    res_kwargs["actor"] = args.actor
-                res = fn(args.case_id, **res_kwargs)
+                res = _call_research_compat(
+                    svc_for_res.start_case_research,
+                    args.case_id,
+                    actor=args.actor,
+                    query=args.query,
+                    depth=args.depth,
+                    wait=bool(args.wait),
+                )
                 return _print(res)
             except Exception as exc:
                 return _cli_error_result(exc)
@@ -1753,15 +1830,15 @@ def _run_cli_command(
                     if "actor" in init_params
                     else mkt
                 )
-                fn = mkt_for_res.research_topic
-                fn_params = inspect.signature(fn).parameters
-                res_kwargs: dict[str, Any] = {
-                    "depth": args.depth,
-                    "wait": bool(args.wait),
-                }
-                if "actor" in fn_params:
-                    res_kwargs["actor"] = args.actor
-                return _print(fn(args.topic, **res_kwargs))
+                return _print(
+                    _call_research_compat(
+                        mkt_for_res.research_topic,
+                        args.topic,
+                        actor=args.actor,
+                        depth=args.depth,
+                        wait=bool(args.wait),
+                    )
+                )
             except Exception as exc:
                 return _cli_error_result(exc)
         parser.error(f"Unknown marketing command: {cmd}")
@@ -1948,9 +2025,18 @@ def _run_cli_command(
             flush_scope = str(getattr(args, "scope", "all") or "all")
             flush_targets: list[Any] | None = None
             if flush_scope == "post_ids" and getattr(args, "post_ids", ""):
-                flush_targets = [
-                    int(x.strip()) for x in str(args.post_ids).split(",") if x.strip().isdigit()
-                ][:20]
+                raw_tokens = [x.strip() for x in str(args.post_ids).split(",") if x.strip()]
+                parsed_ids: list[int] = []
+                for tok in raw_tokens:
+                    if not tok.isdigit() or int(tok) <= 0:
+                        return _print(
+                            _WpCliError(
+                                "InvalidInput",
+                                "--post-ids must be comma-separated positive integers.",
+                            )
+                        )
+                    parsed_ids.append(int(tok))
+                flush_targets = parsed_ids[:20]
             elif flush_scope == "urls" and getattr(args, "urls", ""):
                 flush_targets = [x.strip() for x in str(args.urls).split(",") if x.strip()][:20]
             return _print(
@@ -2266,11 +2352,13 @@ def _run_cli_command(
                     return 1
             res = run_ops_gc(
                 dry_run=bool(args.dry_run),
-                artifact_grace_hours=args.grace_hours,
-                pv_max_age_hours=args.pv_max_age_hours,
-                inbox_max_age_hours=args.inbox_max_age_hours,
-                proposal_max_age_hours=args.proposal_max_age_hours,
-                rotate_max_mb=args.rotate_max_mb,
+                artifact_grace_hours=_positive_int(args.grace_hours, "--grace-hours", allow_zero=True),
+                pv_max_age_hours=_positive_int(args.pv_max_age_hours, "--pv-max-age-hours", allow_zero=True),
+                inbox_max_age_hours=_positive_int(args.inbox_max_age_hours, "--inbox-max-age-hours", allow_zero=True),
+                proposal_max_age_hours=_positive_int(
+                    args.proposal_max_age_hours, "--proposal-max-age-hours", allow_zero=True
+                ),
+                rotate_max_mb=float(args.rotate_max_mb),
             )
             if args.as_json:
                 print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -2314,6 +2402,9 @@ def _run_cli_command(
     if args.command == "healthcheck":
         from ecom_ops.healthcheck import format_report, run_healthcheck
 
+        timeout_sec = float(args.timeout)
+        if not math.isfinite(timeout_sec) or timeout_sec <= 0:
+            raise ValueError("--timeout must be a positive finite number")
         eff_mode = "mock" if (_mock_mode() and args.mode == "auto") else args.mode
         report = run_healthcheck(
             mode=eff_mode,
@@ -2322,7 +2413,7 @@ def _run_cli_command(
             no_http=bool(args.no_http),
             check_public=bool(args.check_public),
             strict=bool(args.strict),
-            timeout_sec=float(args.timeout),
+            timeout_sec=timeout_sec,
         )
         if args.as_json:
             print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
@@ -2762,50 +2853,12 @@ def _run_cli_command(
                 )
                 return _print(res)
             if scmd == "link-pack":
-                if (
-                    not math.isfinite(args.budget_sek)
-                    or args.budget_sek < 1000.0
-                    or args.budget_sek > 500000.0
-                ):
-                    return _print(
-                        {
-                            "ok": False,
-                            "error_class": "InvalidInput",
-                            "message": "--budget must be a finite number between 1000 and 500000 SEK",
-                        }
-                    )
-                if args.link_count < 1 or args.link_count > 50:
-                    return _print(
-                        {
-                            "ok": False,
-                            "error_class": "InvalidInput",
-                            "message": "--links must be an integer between 1 and 50",
-                        }
-                    )
-                targets: list[dict[str, Any]] | None = None
-                raw_targets = str(getattr(args, "targets_json", "") or "").strip()
-                if raw_targets:
-                    try:
-                        parsed_targets = json.loads(raw_targets)
-                    except json.JSONDecodeError as exc:
-                        return _print(
-                            {
-                                "ok": False,
-                                "error_class": "InvalidJson",
-                                "message": f"Invalid --targets-json JSON: {exc}",
-                            }
-                        )
-                    if not isinstance(parsed_targets, list) or not all(
-                        isinstance(item, dict) for item in parsed_targets
-                    ):
-                        return _print(
-                            {
-                                "ok": False,
-                                "error_class": "InvalidInput",
-                                "message": "--targets-json must be a JSON list of target objects",
-                            }
-                        )
-                    targets = parsed_targets
+                invalid = _validate_seo_budget_and_links(args.budget_sek, args.link_count)
+                if invalid is not None:
+                    return _print(invalid)
+                targets, targets_err = _parse_targets_json(getattr(args, "targets_json", ""))
+                if targets_err is not None:
+                    return _print(targets_err)
                 res = svc.create_link_package(
                     site_id=seo_site,
                     actor=args.actor,
@@ -2864,42 +2917,12 @@ def _run_cli_command(
                 fn = getattr(svc, "update_link_package_draft", None)
                 if not callable(fn):
                     return _print({"ok": False, "error_class": "NotImplemented", "message": "Link-pack edit unavailable."})
-                if args.budget_sek is not None and (
-                    not math.isfinite(args.budget_sek)
-                    or args.budget_sek < 1000.0
-                    or args.budget_sek > 500000.0
-                ):
-                    return _print(
-                        {
-                            "ok": False,
-                            "error_class": "InvalidInput",
-                            "message": "--budget must be a finite number between 1000 and 500000 SEK",
-                        }
-                    )
-                targets_edit: list[dict[str, Any]] | None = None
-                raw_tj = str(getattr(args, "targets_json", "") or "").strip()
-                if raw_tj:
-                    try:
-                        parsed_t = json.loads(raw_tj)
-                    except json.JSONDecodeError as exc:
-                        return _print(
-                            {
-                                "ok": False,
-                                "error_class": "InvalidJson",
-                                "message": f"Invalid --targets-json JSON: {exc}",
-                            }
-                        )
-                    if not isinstance(parsed_t, list) or not all(
-                        isinstance(x, dict) for x in parsed_t
-                    ):
-                        return _print(
-                            {
-                                "ok": False,
-                                "error_class": "InvalidInput",
-                                "message": "--targets-json must be a JSON list of target objects",
-                            }
-                        )
-                    targets_edit = parsed_t
+                invalid = _validate_seo_budget_and_links(args.budget_sek, None)
+                if invalid is not None:
+                    return _print(invalid)
+                targets_edit, targets_err = _parse_targets_json(getattr(args, "targets_json", ""))
+                if targets_err is not None:
+                    return _print(targets_err)
                 res = fn(
                     args.package_id,
                     name=args.name,
@@ -2931,26 +2954,9 @@ def _run_cli_command(
                 fn = getattr(svc, "vet_link_vendors", None)
                 if not callable(fn):
                     return _print({"ok": False, "error_class": "NotImplemented", "message": "Vendor vetting unavailable."})
-                if (
-                    not math.isfinite(args.budget_sek)
-                    or args.budget_sek < 1000.0
-                    or args.budget_sek > 500000.0
-                ):
-                    return _print(
-                        {
-                            "ok": False,
-                            "error_class": "InvalidInput",
-                            "message": "--budget must be a finite number between 1000 and 500000 SEK",
-                        }
-                    )
-                if args.link_count < 1 or args.link_count > 50:
-                    return _print(
-                        {
-                            "ok": False,
-                            "error_class": "InvalidInput",
-                            "message": "--links must be an integer between 1 and 50",
-                        }
-                    )
+                invalid = _validate_seo_budget_and_links(args.budget_sek, args.link_count)
+                if invalid is not None:
+                    return _print(invalid)
                 res = fn(
                     market=args.market,
                     budget_sek=args.budget_sek,
@@ -3004,26 +3010,9 @@ def _run_cli_command(
                 fn = getattr(svc, "run_seo_autopilot", None)
                 if not callable(fn):
                     return _print({"ok": False, "error_class": "NotImplemented", "message": "SEO autopilot unavailable."})
-                if (
-                    not math.isfinite(args.budget_sek)
-                    or args.budget_sek < 1000.0
-                    or args.budget_sek > 500000.0
-                ):
-                    return _print(
-                        {
-                            "ok": False,
-                            "error_class": "InvalidInput",
-                            "message": "--budget must be a finite number between 1000 and 500000 SEK",
-                        }
-                    )
-                if args.link_count < 1 or args.link_count > 50:
-                    return _print(
-                        {
-                            "ok": False,
-                            "error_class": "InvalidInput",
-                            "message": "--links must be an integer between 1 and 50",
-                        }
-                    )
+                invalid = _validate_seo_budget_and_links(args.budget_sek, args.link_count)
+                if invalid is not None:
+                    return _print(invalid)
                 res = fn(
                     seo_site,
                     topic=args.topic,

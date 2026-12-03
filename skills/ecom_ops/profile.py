@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import re
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -152,6 +154,8 @@ _MARKET_LANGUAGE_MAP: dict[str, str] = {
     "us": "en",
 }
 
+_log = logging.getLogger(__name__)
+_PROFILE_CACHE_LOCK = threading.RLock()
 _PROFILE_CACHE: dict[tuple[str, int | None], CustomerProfile] = {}
 
 
@@ -287,11 +291,15 @@ def _default_profile() -> CustomerProfile:
 
 def clear_profile_cache() -> None:
     """Clear the cached ``CustomerProfile`` entries (used in tests)."""
-    _PROFILE_CACHE.clear()
+    with _PROFILE_CACHE_LOCK:
+        _PROFILE_CACHE.clear()
 
 
 def load_profile(path: Path | None = None) -> CustomerProfile:
     cfg = Path(path) if path is not None else (_config_dir() / "profile.yaml")
+    if cfg.is_symlink():
+        _log.warning("Refusing symlinked profile.yaml at %s", cfg)
+        return _default_profile()
     try:
         resolved_key = str(cfg.resolve())
     except OSError:
@@ -302,17 +310,20 @@ def load_profile(path: Path | None = None) -> CustomerProfile:
         mtime_ns = None
 
     cache_key = (resolved_key, mtime_ns)
-    cached = _PROFILE_CACHE.get(cache_key)
+    with _PROFILE_CACHE_LOCK:
+        cached = _PROFILE_CACHE.get(cache_key)
     if cached is not None:
         return cached
 
     if not cfg.is_file():
         prof = _default_profile()
-        _PROFILE_CACHE[cache_key] = prof
+        with _PROFILE_CACHE_LOCK:
+            _PROFILE_CACHE[cache_key] = prof
         return prof
     try:
         raw = yaml.safe_load(cfg.read_text(encoding="utf-8")) or {}
-    except Exception:
+    except (OSError, yaml.YAMLError) as exc:
+        _log.warning("Failed loading profile.yaml from %s: %s", cfg, type(exc).__name__)
         return _default_profile()
     if not isinstance(raw, dict):
         return _default_profile()
@@ -442,7 +453,8 @@ def load_profile(path: Path | None = None) -> CustomerProfile:
         sample_cities=sample_cities,
         free_shipping_threshold=free_shipping_threshold,
     )
-    _PROFILE_CACHE[cache_key] = prof
+    with _PROFILE_CACHE_LOCK:
+        _PROFILE_CACHE[cache_key] = prof
     return prof
 
 

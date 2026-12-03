@@ -7,6 +7,7 @@ with ``status='draft'`` after PII and XSS checks.
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
 from urllib.parse import urlparse
@@ -37,6 +38,8 @@ from ecom_ops.wp_ops.review.workspace_io import (
     workspace_root,
     write_manifest,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def approve_staging(
@@ -185,8 +188,13 @@ def approve_staging(
                         target_p = transport._local_checked(prev_abs)
                         if target_p.is_file():
                             target_p.unlink()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to compensate rollback action %s on %s: %s",
+                        prev_action,
+                        prev_rel,
+                        exc,
+                    )
             return _fail("StagingWriteFailed", f"Staging-skrivning avbröts: {type(exc).__name__}", plan_id=plan_id)
 
         plan["status"] = "staged"

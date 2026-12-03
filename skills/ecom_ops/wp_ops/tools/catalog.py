@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import sys
 import urllib.parse
@@ -28,6 +29,8 @@ from ecom_ops.wp_ops.tools.types import (
     product_link_path_re,
 )
 from ecom_ops.wp_ops.tools.validation import error_payload, short_text
+
+logger = logging.getLogger(__name__)
 
 
 def _rest_reads_allowed() -> bool:
@@ -657,8 +660,8 @@ def handle_list_products(tools: Any, ctx: ToolContext, arguments: dict[str, Any]
                 if used_fallback and fallback_query:
                     payload["search_fallback_query"] = fallback_query
                 return ToolOutput(payload, site_id=site_id)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Woo REST catalog list fallback triggered for %s: %s", site_id, exc)
 
     for source_name, endpoint, use_auth in (
         ("wc_store_api", "/wp-json/wc/store/v1/products", False),
@@ -759,8 +762,8 @@ def _lookup_live_product_rest(
                 )
                 if isinstance(rows, list) and rows and isinstance(rows[0], dict):
                     return normalize_product_detail(tools, site_obj, rows[0]), "woo_rest"
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Woo REST product detail lookup failed for %s: %s", site_obj.id, exc)
 
     for source_name, base_ep, use_auth in (
         ("wc_store_api", "/wp-json/wc/store/v1/products", False),

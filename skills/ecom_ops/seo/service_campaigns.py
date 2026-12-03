@@ -37,6 +37,7 @@ from ecom_ops.seo.service_audits import _svc_attr
 from ecom_ops.seo.technical import verify_backlink_placement
 from ecom_ops.seo.vendors import (
     NORDIC_DISCLOSURE_CHECKLIST,
+    disclosure_checklist_for_market,
     get_vendor,
     vet_vendor_candidate,
 )
@@ -272,11 +273,18 @@ class SeoCampaignsMixin:
             return None
         sid = str(pkg.get("site_id") or "")
         if sid:
+            mkt = str(pkg.get("market") or "no")
+            base_url = ""
+            try:
+                base_url = self._resolve_site(sid, market=mkt).canonical_url
+            except ValueError:
+                base_url = ""
             pkg["cumulative_anchor_mix"] = self._compute_cumulative_anchor_mix_for_site(
                 sid,
                 current_targets=list(pkg.get("targets") or []),
                 exclude_package_id=package_id,
-                market=str(pkg.get("market") or "no"),
+                market=mkt,
+                base_url=base_url,
             )
         return pkg
 
@@ -343,10 +351,11 @@ class SeoCampaignsMixin:
             )
             new_notes = str(notes).strip() if notes is not None else str(pkg.get("notes") or "")
             raw_targets = targets if targets is not None else list(pkg.get("targets") or [])
+            dict_targets = [r for r in raw_targets if isinstance(r, dict)]
             new_budget_raw = budget_sek if budget_sek is not None else float(pkg.get("budget_sek") or 15000.0)
             new_budget, new_count = _svc_attr(
                 "validate_link_package_inputs", validate_link_package_inputs
-            )(new_budget_raw, len(raw_targets))
+            )(new_budget_raw, len(dict_targets))
 
             classify_fn = _svc_attr("classify_anchor", classify_anchor)
             avg_cost = round(new_budget / new_count, 2)
@@ -354,9 +363,7 @@ class SeoCampaignsMixin:
             existing_targets = list(pkg.get("targets") or [])
             normalized_targets: list[dict[str, Any]] = []
             drip_buckets: dict[int, list[int]] = {}
-            for idx, row in enumerate(raw_targets, start=1):
-                if not isinstance(row, dict):
-                    continue
+            for idx, row in enumerate(dict_targets, start=1):
                 prev = existing_targets[idx - 1] if idx - 1 < len(existing_targets) else {}
                 t_url = str(row.get("target_url") or row.get("url") or "").strip()
                 t_anchor = str(row.get("anchor_text") or row.get("anchor") or "").strip()
@@ -364,10 +371,12 @@ class SeoCampaignsMixin:
                 t_type = str(row.get("anchor_type") or "").strip().lower() or classify_fn(
                     t_anchor, target_url=t_url, keyword=t_kw, market=mkt
                 )
-                week = int(
-                    row.get("target_week")
-                    or (1 if new_count <= 1 else 1 + math.floor(((idx - 1) / (new_count - 1)) * (total_weeks - 1)))
-                )
+                default_week = 1 if new_count <= 1 else 1 + math.floor(((idx - 1) / (new_count - 1)) * (total_weeks - 1))
+                try:
+                    raw_wk = row.get("target_week")
+                    week = int(raw_wk) if raw_wk is not None and str(raw_wk).strip() != "" else default_week
+                except (TypeError, ValueError):
+                    week = default_week
                 week = max(1, min(total_weeks, week))
                 drip_buckets.setdefault(week, []).append(idx)
                 item = {
@@ -556,9 +565,15 @@ class SeoCampaignsMixin:
                 }
             )
             pkg["history"] = history
-            self.store.compare_and_swap_link_package(
+            if not self.store.compare_and_swap_link_package(
                 package_id, expected_status=cur_status, new_pkg=pkg
-            )
+            ):
+                return {
+                    "ok": False,
+                    "link_package": self.store.get_link_package(package_id),
+                    "error_class": "ConcurrentModification",
+                    "message": "Länkpaketet ändrades samtidigt av en annan begäran — försök igen.",
+                }
             _svc_attr("log_action", log_action)(
                 actor=actor_obj.name,
                 action="seo_link_delivery_recorded",
@@ -970,12 +985,17 @@ class SeoCampaignsMixin:
                         }
                     )
                 disclosure = _svc_attr("NORDIC_DISCLOSURE_CHECKLIST", NORDIC_DISCLOSURE_CHECKLIST)
+                fallback_checklist = (
+                    disclosure[mkt]
+                    if mkt in disclosure
+                    else disclosure_checklist_for_market(mkt)
+                )
                 pkg["recommended_vendors"] = cands
                 pkg["vendor_vetting_summary"] = {
                     **(pkg.get("vendor_vetting_summary") or {}),
                     "recommended_tier": matched.get("recommended_tier", ""),
                     "disclosure_checklist": list(
-                        matched.get("disclosure_checklist") or disclosure[mkt]
+                        matched.get("disclosure_checklist") or fallback_checklist
                     ),
                 }
 

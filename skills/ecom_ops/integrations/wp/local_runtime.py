@@ -139,7 +139,11 @@ def resolve_local_runtime(runtime_dir: Path) -> dict[str, Any]:
     wp_dir = resolved_dir / "wordpress"
     version_file = wp_dir / "wp-includes" / "version.php"
     php_path = shutil_mod.which("php")
-    if not version_file.is_file() or version_file.is_symlink() or not php_path:
+    try:
+        version_ok = version_file.is_file() and not version_file.is_symlink()
+    except OSError:
+        version_ok = False
+    if not version_ok or not php_path:
         raise ReviewError("SandboxRuntimeUnavailable")
 
     probe_env = probe_subprocess_env()

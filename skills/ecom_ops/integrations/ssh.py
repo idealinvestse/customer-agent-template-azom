@@ -165,6 +165,14 @@ class SubprocessSSHRunner:
                 stderr="ssh timeout",
                 host=host,
             )
+        except OSError:
+            return SSHResult(
+                command=command,
+                exit_code=127,
+                stdout="",
+                stderr="ssh execution failed",
+                host=host,
+            )
 
 
 def _safe_ssh_host(value: str) -> bool:

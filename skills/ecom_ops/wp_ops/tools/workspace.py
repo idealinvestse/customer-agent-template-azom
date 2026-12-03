@@ -1500,7 +1500,10 @@ def handle_workspace_apply_changes(tools: Any, ctx: ToolContext, arguments: dict
                 except (OSError, UnicodeDecodeError):
                     cur_text = ""
                 if cur_text == "":
-                    resolved_changes.append({"path": rel, "op": "delete"})
+                    del_entry: dict[str, Any] = {"path": rel, "op": "delete"}
+                    if item.get("base_sha256"):
+                        del_entry["base_sha256"] = item.get("base_sha256")
+                    resolved_changes.append(del_entry)
                     resolved_changes.append({"path": rel, "op": "create", "content": new_content})
                 else:
                     entry = {

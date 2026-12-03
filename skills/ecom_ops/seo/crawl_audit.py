@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html as html_lib
 import importlib
+import logging
 import re
 import sys
 from collections.abc import Callable
@@ -19,6 +20,7 @@ from ecom_ops.seo.html_audit import (
 from ecom_ops.seo.models import SeoIssue, normalize_market
 from ecom_ops.wp_ops.config import is_mock_mode
 
+_log = logging.getLogger("ecom_ops.seo.crawl_audit")
 _MAX_SEO_FETCH_BYTES = 1_500_000
 _ALLOWED_SEO_MIMES = frozenset(
     {
@@ -1119,8 +1121,8 @@ def verify_backlink_placement(
     try:
         parser.feed(html_text)
         parser.close()
-    except Exception:
-        pass
+    except Exception as exc:
+        _log.debug("backlink_html_parse_incomplete", extra={"url": final_url, "error": str(exc)[:160]})
 
     exp_host, exp_path = _norm_link_target(exp_target)
     matched: dict[str, Any] | None = None

@@ -357,3 +357,101 @@ def test_cli_mail_send_and_fetch(capsys):
 
     code = main(["--mock", "mail", "fetch"])
     assert code == 0
+
+
+def test_graph_mail_url_encodes_folder_uid_and_redacts_errors(monkeypatch):
+    import requests as req_mod
+
+    from ecom_ops.integrations.mail import GraphMailTransport, MailConfig, MailProvider
+    from ecom_ops.security import SecurityError
+
+    monkeypatch.setenv("GRAPH_CLIENT_SECRET", "graph-super-secret-val")
+
+    class _FakeSession:
+        def __init__(self):
+            self.urls = []
+
+        def post(self, url, **_kw):
+            self.urls.append(url)
+            raise req_mod.RequestException("boom graph-super-secret-val")
+
+        def get(self, url, **_kw):
+            self.urls.append(url)
+
+            class _Resp:
+                status_code = 200
+
+                def json(self):
+                    return {"value": []}
+
+                def close(self):
+                    return None
+
+            return _Resp()
+
+        def patch(self, url, **_kw):
+            self.urls.append(url)
+
+            class _Resp:
+                status_code = 200
+
+                def close(self):
+                    return None
+
+            return _Resp()
+
+    session = _FakeSession()
+    cfg = MailConfig(
+        provider=MailProvider.EXCHANGE_GRAPH,
+        graph_tenant_id="tenant/1",
+        graph_client_id="cid",
+        graph_client_secret="graph-super-secret-val",
+        graph_user="u@azom.se",
+    )
+    tr = GraphMailTransport(cfg, session=session)
+    with pytest.raises(SecurityError) as exc_info:
+        tr._token()
+    assert "graph-super-secret-val" not in str(exc_info.value)
+    assert "/tenant%2F1/" in session.urls[0]
+
+    tr._access_token = "tok"
+    tr.fetch(folder="Sent Items/Sub")
+    tr.mark_read("msg/1?x=2")
+    assert "Sent%20Items%2FSub" in session.urls[1]
+    assert "msg%2F1%3Fx%3D2" in session.urls[2]
+
+
+def test_smtp_send_closes_socket_when_starttls_fails(monkeypatch):
+    from ecom_ops.integrations.mail import MailConfig, MailMessage, MailProvider, SmtpImapTransport
+
+    events: list[str] = []
+
+    class _FakeSMTP:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def starttls(self, **_kw):
+            raise OSError("TLS handshake failed")
+
+        def quit(self):
+            events.append("quit")
+            raise OSError("not connected")
+
+        def close(self):
+            events.append("close")
+
+    monkeypatch.setattr("ecom_ops.integrations.mail_providers.smtp_imap.smtplib.SMTP", _FakeSMTP)
+    cfg = MailConfig(
+        provider=MailProvider.GENERIC_IMAP,
+        username="u",
+        password="p",
+        smtp_host="smtp.example.org",
+        smtp_port=587,
+        smtp_use_tls=True,
+        smtp_use_ssl=False,
+    )
+    with pytest.raises(OSError, match="TLS handshake failed"):
+        SmtpImapTransport(cfg).send(
+            MailMessage(subject="s", body="b", from_addr="u@example.org", to_addrs=["t@example.org"])
+        )
+    assert events == ["quit", "close"]

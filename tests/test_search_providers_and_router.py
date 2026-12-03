@@ -1429,3 +1429,55 @@ def test_fetcher_concurrent_fetch_many_and_three_tier_extract_fallback(
     assert ext[1].text == "From Exa"
     assert "From HTTP" in ext[2].text
 
+
+def test_search_multi_records_policy_blocked_telemetry_and_breaker_fresh_clear(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import time
+
+    from ecom_ops.integrations.search import circuit_breaker as search_cb
+    from ecom_ops.integrations.search.router import SearchRouter
+    from ecom_ops.research.firewall import QueryTaintContext
+
+    _enable_live_search(monkeypatch, tmp_path)
+    tel = Telemetry(path=tmp_path / "tel.jsonl")
+    router = SearchRouter()
+
+    with pytest.raises(SearchPolicyError):
+        router.search_multi(
+            SearchRequest(
+                query="test@example.com order 1234",
+                taint=QueryTaintContext(emails=("test@example.com",)),
+            ),
+            telemetry=tel,
+        )
+    events = [
+        json.loads(line)["action"]
+        for line in tel.path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert "web_search_policy_blocked" in events
+
+    # Search circuit_breaker.record_success clears open state even with warm read cache
+    search_cb.reset_breaker_cache_for_tests()
+    health_file = search_cb.health_path()
+    health_file.parent.mkdir(parents=True, exist_ok=True)
+    health_file.write_text(
+        json.dumps(
+            {
+                "entries": {
+                    "route:exa": {
+                        "state": "open",
+                        "cooldown_until": time.time() + 60.0,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with search_cb._CACHE_LOCK:
+        search_cb._cache_loaded_at = time.monotonic()
+        search_cb._cache_data = {"entries": {}}
+    search_cb.record_success("exa")
+    assert search_cb.status_snapshot() == {}
+

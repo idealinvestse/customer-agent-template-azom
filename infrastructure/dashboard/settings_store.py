@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import shutil
@@ -359,8 +360,10 @@ def save_settings(form: dict[str, Any]) -> dict[str, Any]:
         from ecom_ops.rbac import clear_rbac_cache
 
         clear_rbac_cache()
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.getLogger("azom.dashboard.settings").debug(
+            "clear_rbac_cache skipped: %s", type(exc).__name__
+        )
 
     view = load_settings_view()
     view["mock_mode_ignored"] = mock_mode_ignored

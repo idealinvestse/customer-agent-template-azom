@@ -14,6 +14,7 @@ Provides:
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -26,6 +27,8 @@ from pathlib import Path
 from typing import Any
 
 from ecom_ops.security import redact_secrets
+
+_log = logging.getLogger(__name__)
 
 _RUNTIME_ERRORS_LOCK = threading.Lock()
 _MAX_RUNTIME_ERRORS = 200
@@ -187,7 +190,7 @@ def _open_sqlite_ro(db_path: Path) -> sqlite3.Connection | None:
             if conn is not None:
                 try:
                     conn.close()
-                except Exception:
+                except sqlite3.Error:
                     pass
             return None
     except sqlite3.Error:
@@ -261,12 +264,12 @@ def _collect_telegram_db(root: Path, now_ts: float) -> tuple[dict[str, Any], dic
             ).fetchone()
             if row:
                 queue["open_proposals"] = int(row[0] or 0)
-    except sqlite3.Error:
-        pass
+    except sqlite3.Error as exc:
+        _log.warning("Failed reading telegram_jobs.sqlite3 in runtime_health: %s", type(exc).__name__)
     finally:
         try:
             conn.close()
-        except Exception:
+        except sqlite3.Error:
             pass
     return poller, queue
 
@@ -297,12 +300,12 @@ def _collect_messenger_dbs(root: Path) -> dict[str, Any]:
                     key = str(status or "")
                     if key in queue:
                         queue[key] = int(count or 0)
-        except sqlite3.Error:
-            pass
+        except sqlite3.Error as exc:
+            _log.warning("Failed reading messenger_jobs.sqlite3 in runtime_health: %s", type(exc).__name__)
         finally:
             try:
                 conn.close()
-            except Exception:
+            except sqlite3.Error:
                 pass
 
     pconn = _open_sqlite_ro(root / "messenger_proposals.sqlite3")
@@ -320,12 +323,12 @@ def _collect_messenger_dbs(root: Path) -> dict[str, Any]:
                 ).fetchone()
                 if row:
                     queue["open_proposals"] = int(row[0] or 0)
-        except sqlite3.Error:
-            pass
+        except sqlite3.Error as exc:
+            _log.warning("Failed reading messenger_proposals.sqlite3 in runtime_health: %s", type(exc).__name__)
         finally:
             try:
                 pconn.close()
-            except Exception:
+            except sqlite3.Error:
                 pass
     return queue
 
@@ -394,12 +397,12 @@ def _collect_research_db(root: Path) -> dict[str, Any]:
                     queue["running"] += n
                 elif key in queue:
                     queue[key] += n
-    except sqlite3.Error:
-        pass
+    except sqlite3.Error as exc:
+        _log.warning("Failed reading research_jobs.sqlite3 in runtime_health: %s", type(exc).__name__)
     finally:
         try:
             conn.close()
-        except Exception:
+        except sqlite3.Error:
             pass
     return queue
 
@@ -578,7 +581,8 @@ def _collect_disk_usage(root: Path, now_dt: datetime) -> dict[str, Any]:
         ret_cfg = load_research_config().retention
         ttl_s = max(1, int(ret_cfg.artifact_ttl_days)) * 86400.0
         grace_s = max(0, int(ret_cfg.artifact_grace_hours)) * 3600.0
-    except Exception:
+    except (OSError, ValueError, ImportError) as exc:
+        _log.debug("Using fallback research retention config in runtime_health: %s", type(exc).__name__)
         ttl_s = 14 * 86400.0
         grace_s = 24 * 3600.0
     res_cutoff_ts = now_dt.timestamp() - (ttl_s + grace_s)
@@ -611,12 +615,12 @@ def _collect_disk_usage(root: Path, now_dt: datetime) -> dict[str, Any]:
                         jdir = res_art_root / jid
                         if jdir.is_dir() and not jdir.is_symlink():
                             res_expired_ids.add(jid)
-        except sqlite3.Error:
-            pass
+        except sqlite3.Error as exc:
+            _log.warning("Failed reading research_jobs.sqlite3 disk usage: %s", type(exc).__name__)
         finally:
             try:
                 rconn.close()
-            except Exception:
+            except sqlite3.Error:
                 pass
     if res_art_root_ok:
         try:
@@ -734,6 +738,18 @@ def _percentile_int(values: list[int], pct: float) -> int:
     return int(ordered[idx])
 
 
+def _finite_int(val: Any) -> int:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+        return int(val)
+    return 0
+
+
+def _finite_float(val: Any) -> float:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+        return float(val)
+    return 0.0
+
+
 def _collect_loop_observability(
     root: Path,
     *,
@@ -757,7 +773,7 @@ def _collect_loop_observability(
     tool_stats: dict[str, dict[str, Any]] = {}
 
     tel_path = root / "telemetry.jsonl"
-    if tel_path.is_file():
+    if tel_path.is_file() and not tel_path.is_symlink():
         try:
             with tel_path.open(encoding="utf-8") as fh:
                 for line in fh:
@@ -782,14 +798,14 @@ def _collect_loop_observability(
                     if action != "llm_telegram_chat":
                         continue
 
-                    calls = int(meta.get("wp_tool_calls") or 0) if isinstance(meta.get("wp_tool_calls"), (int, float)) and not isinstance(meta.get("wp_tool_calls"), bool) else 0
-                    t_sec = float(meta.get("wp_tool_seconds") or 0.0) if isinstance(meta.get("wp_tool_seconds"), (int, float)) and not isinstance(meta.get("wp_tool_seconds"), bool) else 0.0
+                    calls = _finite_int(meta.get("wp_tool_calls"))
+                    t_sec = _finite_float(meta.get("wp_tool_seconds"))
                     raw_reason = str(meta.get("wp_stop_reason") or "").strip()
                     clean_reason = _SAFE_OBS_KEY_RE.sub("", raw_reason)[:60]
-                    ext_n = int(meta.get("wp_budget_extensions") or 0) if isinstance(meta.get("wp_budget_extensions"), (int, float)) and not isinstance(meta.get("wp_budget_extensions"), bool) else 0
-                    ret_n = int(meta.get("wp_recovery_retries") or 0) if isinstance(meta.get("wp_recovery_retries"), (int, float)) and not isinstance(meta.get("wp_recovery_retries"), bool) else 0
-                    to_n = int(meta.get("wp_timeout_count") or 0) if isinstance(meta.get("wp_timeout_count"), (int, float)) and not isinstance(meta.get("wp_timeout_count"), bool) else 0
-                    ch_n = int(meta.get("wp_cache_hits") or 0) if isinstance(meta.get("wp_cache_hits"), (int, float)) and not isinstance(meta.get("wp_cache_hits"), bool) else 0
+                    ext_n = _finite_int(meta.get("wp_budget_extensions"))
+                    ret_n = _finite_int(meta.get("wp_recovery_retries"))
+                    to_n = _finite_int(meta.get("wp_timeout_count"))
+                    ch_n = _finite_int(meta.get("wp_cache_hits"))
                     brk = str(meta.get("wp_breaker_tripped") or "").strip()
                     timings = meta.get("tool_timings_ms") if isinstance(meta.get("tool_timings_ms"), list) else []
 
@@ -830,7 +846,9 @@ def _collect_loop_observability(
                         raw_ms = item.get("ms")
                         ms_val = (
                             max(0, min(3_600_000, int(round(raw_ms))))
-                            if isinstance(raw_ms, (int, float)) and not isinstance(raw_ms, bool)
+                            if isinstance(raw_ms, (int, float))
+                            and not isinstance(raw_ms, bool)
+                            and math.isfinite(float(raw_ms))
                             else 0
                         )
                         err_cls = _SAFE_OBS_KEY_RE.sub("", str(item.get("error_class") or "").strip()).lower()

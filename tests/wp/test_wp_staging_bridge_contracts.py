@@ -33,8 +33,11 @@ def _find_php_binary() -> Path | None:
     local_app_data = os.environ.get("LOCALAPPDATA", "")
     if local_app_data:
         pinned = Path(local_app_data) / "azom" / "wp-runtime" / "php" / "php.exe"
-        if pinned.is_file():
-            return pinned
+        try:
+            if pinned.is_file():
+                return pinned
+        except OSError:
+            pass
     which_php = shutil.which("php")
     return Path(which_php) if which_php else None
 
@@ -234,3 +237,57 @@ def test_php_runtime_lint_and_unit_suite_when_php_available() -> None:
     )
     assert suite.returncode == 0, f"PHP test suite failed:\n{suite.stdout}\n{suite.stderr}"
     assert "0 failed" in suite.stdout
+
+
+def test_bridge_client_pages_upsert_and_retry_classification(monkeypatch) -> None:
+    import pytest
+
+    from ecom_ops.integrations.wp import bridge_client as bc
+
+    tr = bc.InMemoryWpBridgeTransport(site_id="mock-staging", base_url="https://staging.example.test")
+    client = bc.WpBridgeClient(site_id="mock-staging", transport=tr)
+
+    with pytest.raises(bc.BridgeError) as missing_exc:
+        client.pages_upsert(slug="missing", title="Missing", content="<p>x</p>", page_id=9999)
+    assert missing_exc.value.status == 404
+    assert missing_exc.value.error_code == "page_not_found"
+
+    with pytest.raises(bc.BridgeError) as bad_css_exc:
+        client.pages_upsert(slug="bad-css", title="Bad CSS", content="<p>x</p>", page_css="</style><script>alert(1)</script>")
+    assert bad_css_exc.value.status == 400
+    assert bad_css_exc.value.error_code == "invalid_page_css"
+
+    with pytest.raises(bc.BridgeError) as bad_timeout:
+        bc.PinnedBridgeHttpTransport(base_url="https://azom.no", secret="s" * 40, timeout=0)
+    assert bad_timeout.value.error_code == "invalid_timeout"
+
+    http_tr = bc.PinnedBridgeHttpTransport(base_url="https://azom.no", secret="s" * 40)
+    monkeypatch.setattr(
+        bc,
+        "pinned_https_request",
+        lambda *_a, **_kw: (429, {}, b'{"code":"rate_limited","message":"Too many requests"}', "https://azom.no"),
+    )
+    with pytest.raises(bc.BridgeError) as rl_exc:
+        http_tr.call("GET", "/azom-ops/v1/health")
+    assert rl_exc.value.status == 429
+    assert rl_exc.value.retryable is True
+
+    monkeypatch.setattr(
+        bc,
+        "pinned_https_request",
+        lambda *_a, **_kw: (429, {}, b"<html>Too Many Requests</html>", "https://azom.no"),
+    )
+    with pytest.raises(bc.BridgeError) as rl_html_exc:
+        http_tr.call("GET", "/azom-ops/v1/health")
+    assert rl_html_exc.value.error_code == "invalid_json_response"
+    assert rl_html_exc.value.retryable is True
+
+
+def test_find_php_binary_handles_restricted_localappdata(monkeypatch) -> None:
+    def _deny(self: Path) -> bool:
+        raise PermissionError("access denied")
+
+    monkeypatch.setenv("LOCALAPPDATA", "C:/restricted")
+    monkeypatch.setattr(Path, "is_file", _deny)
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    assert _find_php_binary() is None

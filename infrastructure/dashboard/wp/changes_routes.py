@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import logging
 import re
 from datetime import UTC, datetime
 from pathlib import Path
@@ -13,7 +14,7 @@ from typing import Any
 from flask import Flask, Response, g, jsonify, redirect, render_template, request, url_for
 
 from auth import _auth_required
-from support import _dashboard_context, _flash, _flash_q, _fmt_dt
+from support import _dashboard_context, _flash, _flash_q, _fmt_dt, _safe_exc_text
 
 from .common import (
     CHANGE_ID_RE,
@@ -26,6 +27,8 @@ from .common import (
     is_denied,
     wp_service,
 )
+
+_log = logging.getLogger("azom.dashboard.wp.changes")
 
 BATCH_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
@@ -53,7 +56,8 @@ def _read_plugin_headers() -> tuple[str, str]:
         return "6.4", "8.1"
     try:
         text = main_php.read_text(encoding="utf-8")
-    except Exception:
+    except (OSError, UnicodeDecodeError) as exc:
+        _log.debug("Failed reading bridge plugin headers: %s", type(exc).__name__)
         return "6.4", "8.1"
     wp_m = _REQUIRES_WP_RE.search(text)
     php_m = _REQUIRES_PHP_RE.search(text)
@@ -140,7 +144,8 @@ def bridge_package_info() -> dict[str, Any]:
         if report is None:
             raw_bytes, built = mod.build_plugin_zip_bytes()
             report = dict(built) if isinstance(built, dict) else {}
-    except Exception:
+    except Exception as exc:
+        _log.warning("bridge_package_info build failed: %s", type(exc).__name__)
         return unavailable
 
     ver = str(report.get("version") or fallback_ver).strip() or fallback_ver
@@ -190,7 +195,8 @@ def _build_zip_download_response(versioned: bool = False) -> Response:
         return Response("Pluginpaket saknas i denna installation.", 503)
     try:
         raw, meta = mod.build_plugin_zip_bytes()
-    except Exception:
+    except Exception as exc:
+        _log.warning("build_plugin_zip_bytes failed: %s", type(exc).__name__)
         return Response("Kunde inte bygga pluginpaket.", 503)
     meta_dict = meta if isinstance(meta, dict) else {}
     raw_ver = str(meta_dict.get("version") or expected_bridge_version()).strip()
@@ -221,8 +227,8 @@ def expected_bridge_version() -> str:
             ver = str(fn() or "").strip()
             if ver and ver != "0.0.0":
                 return ver
-    except Exception:
-        pass
+    except Exception as exc:
+        _log.debug("expected_bridge_version builder fallback: %s", type(exc).__name__)
     main_php = (
         Path(__file__).resolve().parents[3]
         / "wordpress-plugin"
@@ -275,7 +281,8 @@ def _load_cached_site_payload(data_dir: Path, filename: str, key: str, site_id: 
                 return {}
             return dict(row[key])
         return row if key == "health" else {}
-    except Exception:
+    except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+        _log.warning("Failed loading cached site payload %s: %s", filename, type(exc).__name__)
         return {}
 
 
@@ -295,7 +302,8 @@ def _save_cached_site_payload(
                 loaded = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
                     existing = loaded
-            except Exception:
+            except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+                _log.warning("Resetting corrupt cache %s: %s", filename, type(exc).__name__)
                 existing = {}
         existing[site_id] = {
             "mock_mode": bool(is_mock_mode()),
@@ -365,7 +373,8 @@ def _safe_next_url(site_id: str, raw: str | None) -> str | None:
 def _site_fe_plans(svc: Any, site_id: str) -> list[dict[str, Any]]:
     try:
         state = svc.store.load()
-    except Exception:
+    except Exception as exc:
+        _log.warning("Failed loading file_edits state for %s: %s", site_id, type(exc).__name__)
         return []
     rows = [
         row
@@ -389,7 +398,8 @@ def _posture_summary(site_id: str, svc: Any, actor: str) -> dict[str, Any]:
     deploy_ssh: dict[str, Any] = {}
     try:
         site = site_by_id(load_sites(svc.registry_path, data_dir=svc.data_dir), site_id)
-    except Exception:
+    except Exception as exc:
+        _log.warning("Posture site lookup failed for %s: %s", site_id, type(exc).__name__)
         site = None
     if site is not None:
         import os
@@ -477,8 +487,8 @@ def _list_changes_with_batch(
                 limit=limit,
             )
             return listed, list(rows)
-    except Exception:
-        pass
+    except Exception as exc:
+        _log.warning("ChangeLedger batch lookup failed for %s: %s", site_id, type(exc).__name__)
 
     raw_rows = list((listed.data or {}).get("changes") or [])
     filtered = [
@@ -510,8 +520,8 @@ def _preview_batch_rollback_safe(
             res = fn(site_id, batch_id, actor=actor)
             if isinstance(res, dict):
                 return res
-    except Exception:
-        pass
+    except Exception as exc:
+        _log.warning("preview_batch_rollback failed for %s/%s: %s", site_id, batch_id, type(exc).__name__)
     rollbackable = [
         c
         for c in fallback_changes
@@ -596,7 +606,7 @@ def _collect_bridge_diagnostics(svc: Any, site_id: str, *, actor: str) -> tuple[
                     )
                     continue
             except Exception as exc:
-                sections[section_key] = {"ok": False, "error": str(exc)[:160]}
+                sections[section_key] = {"ok": False, "error": _safe_exc_text(exc, limit=160)}
                 continue
         sections[section_key] = {"ok": False, "error": f"{method_name} saknas."}
     return None, sections
@@ -658,7 +668,8 @@ def _render_wp_changes_page(
             cap_res = cap_fn(site_id, actor=actor)
             if getattr(cap_res, "ok", False) and isinstance(getattr(cap_res, "data", None), dict):
                 bridge_capabilities = dict(cap_res.data.get("capabilities") or cap_res.data or {})
-        except Exception:
+        except Exception as exc:
+            _log.warning("bridge_capabilities failed for %s: %s", site_id, type(exc).__name__)
             bridge_capabilities = {}
     bridge_jobs: list[dict[str, Any]] = []
     jobs_fn = getattr(svc, "bridge_job_list", None)
@@ -671,7 +682,8 @@ def _render_wp_changes_page(
                     raw_jobs = raw_jobs.get("jobs")
                 if isinstance(raw_jobs, list):
                     bridge_jobs = [dict(j) for j in raw_jobs[:10] if isinstance(j, dict)]
-        except Exception:
+        except Exception as exc:
+            _log.warning("bridge_job_list failed for %s: %s", site_id, type(exc).__name__)
             bridge_jobs = []
     default_canary_csv = ", ".join(list((site or {}).get("canary_paths") or []) or ["/"])
     return render_template(
@@ -721,7 +733,8 @@ def register_changes_routes(app: Flask) -> None:
                 "can_read_wp": can_read_wp(),
                 "can_admin": file_admin() and bool(g.actor.get("is_oscar")),
             }
-        except Exception:
+        except Exception as exc:
+            _log.warning("WP site bridge context injection failed for %s: %s", site_id, type(exc).__name__)
             return {}
 
     @app.route("/wp/<site_id>/changes")

@@ -150,8 +150,8 @@ def resolve_ledger_site_id(
                 if s.environment == "production":
                     return s.id
             return sites[0].id
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("resolve_ledger_site_id registry lookup failed: %s", type(exc).__name__)
     if dom:
         return f"azom-{dom}"
     return "mock-shop" if is_mock_mode() else "azom-no"

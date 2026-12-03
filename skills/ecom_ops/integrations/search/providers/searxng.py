@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import logging
 import os
 import time
 import urllib.error
@@ -36,6 +37,7 @@ from ecom_ops.integrations.search.providers import (
 )
 from ecom_ops.research.config import load_research_config
 
+_logger = logging.getLogger(__name__)
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
 
 
@@ -70,7 +72,7 @@ def _dashboard_forbidden_ports() -> set[int]:
             elif pub_parsed.scheme.lower() == "http":
                 ports.add(80)
         except ValueError:
-            pass
+            _logger.debug("Ignoring malformed AZOM_DASHBOARD_PUBLIC_URL in searxng port check")
     return ports
 
 
@@ -147,6 +149,7 @@ def _loopback_json_get(url: str, *, headers: dict[str, str], read_timeout: float
                 raise SearchUnavailableError("searxng: response exceeded size cap", code="response_too_large")
     except urllib.error.HTTPError as exc:
         hdrs = {str(k).lower(): str(v) for k, v in (exc.headers.items() if exc.headers else ())}
+        exc.close()
         raise http_status_to_search_error("searxng", int(exc.code), hdrs) from exc
     except (urllib.error.URLError, OSError, TimeoutError, ValueError, http.client.HTTPException) as exc:
         raise SearchUnavailableError(

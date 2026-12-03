@@ -68,8 +68,11 @@ def run_poll(
                 created=0,
                 extra={"detail": "no_enabled_mailboxes", "mailboxes": 0},
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            _log.warning(
+                "cases_write_last_poll_failed",
+                extra={"detail": "no_enabled_mailboxes", "error": str(exc)[:200]},
+            )
         return IngestResult(
             ok=False,
             message="No enabled mailboxes configured",
@@ -99,8 +102,11 @@ def run_poll(
                 created=0,
                 extra={"detail": "mail_unconfigured", "skipped_unconfigured": True},
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            _log.warning(
+                "cases_write_last_poll_failed",
+                extra={"detail": "mail_unconfigured", "error": str(exc)[:200]},
+            )
         return IngestResult(
             ok=True,
             message="Skipped case poll: mail credentials not configured yet",
@@ -108,8 +114,11 @@ def run_poll(
 
     try:
         svc.store.release_stale_send_claims()
-    except Exception:
-        pass
+    except Exception as exc:
+        _log.warning(
+            "cases_release_stale_claims_failed",
+            extra={"error": str(exc)[:200]},
+        )
 
     created = 0
     skipped = 0
@@ -229,8 +238,11 @@ def run_poll(
                 "failures": error_details[:10],
             },
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        _log.warning(
+            "cases_write_last_poll_failed",
+            extra={"detail": "poll_summary", "error": str(exc)[:200]},
+        )
     if all_failed:
         msg = f"Polled {len(mailboxes)} mailbox(es) — all failed"
     elif partial:

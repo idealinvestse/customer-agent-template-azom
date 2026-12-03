@@ -418,6 +418,36 @@ def _vendor_to_dict(candidate: LinkVendor | dict[str, Any]) -> dict[str, Any]:
     return dict(candidate or {})
 
 
+def _safe_int(val: Any, default: int) -> int:
+    if val is None or isinstance(val, bool):
+        return int(val) if isinstance(val, bool) else default
+    try:
+        return int(float(val)) if isinstance(val, str) and "." in val else int(val)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _safe_float(val: Any, default: float) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError):
+        return default
+    return parsed if math.isfinite(parsed) else default
+
+
+def _safe_price_range(raw: Any, default: tuple[int, int] = (1500, 5000)) -> tuple[int, int]:
+    if isinstance(raw, (list, tuple)) and len(raw) >= 2:
+        low = max(0, _safe_int(raw[0], default[0]))
+        high = max(low, _safe_int(raw[1], default[1]))
+        return (low, high)
+    if isinstance(raw, (list, tuple)) and len(raw) == 1:
+        low = max(0, _safe_int(raw[0], default[0]))
+        return (low, max(low, default[1]))
+    return default
+
+
 def _match_web_signals(
     domain: str,
     name: str,
@@ -557,7 +587,7 @@ def vet_vendor_candidate(
 
     # Rule 7: No warranty (<6 months) or coercive lock-in
     raw_guarantee = data.get("guarantee_months")
-    guarantee_months = int(raw_guarantee) if raw_guarantee is not None else 12
+    guarantee_months = _safe_int(raw_guarantee, 0) if raw_guarantee is not None else 12
     if (
         guarantee_months < 6
         or data.get("coercive_lockin") is True
@@ -617,9 +647,9 @@ def vet_vendor_candidate(
     # 3. Market Depth & Native Localization (20 pts)
     prof = load_profile()
     is_azom = prof.customer.lower() == "azom"
-    inv_map = data.get("market_inventory") or {}
+    inv_map = data.get("market_inventory") if isinstance(data.get("market_inventory"), dict) else {}
     default_inv = 70 if mkt in (data.get("markets") or ()) else (75 if mkt not in {"se", "no", "dk"} else 30)
-    raw_inv = int(inv_map.get(mkt, default_inv))
+    raw_inv = _safe_int(inv_map.get(mkt, default_inv), default_inv)
     tld_pts = round(max(0, min(100, raw_inv)) * 0.10)
     niche_pts = 4 if not is_azom else (4 if data.get("automotive_tech_inventory", True) else 1)
     nordic_depth_20 = (
@@ -644,9 +674,9 @@ def vet_vendor_candidate(
     )
 
     # 6. Price-to-Authority Fit for Azom (10 pts)
-    price_range = data.get("typical_price_per_link_sek") or (1500, 5000)
-    low_p = float(price_range[0]) if len(price_range) >= 1 else 1500.0
-    high_p = float(price_range[1]) if len(price_range) >= 2 else 5500.0
+    low_p_i, high_p_i = _safe_price_range(data.get("typical_price_per_link_sek"), (1500, 5500))
+    low_p = float(low_p_i)
+    high_p = float(high_p_i)
     if low_p <= 3500 and high_p <= 10000:
         unit_pts = 6
     elif low_p <= 5000:
@@ -733,8 +763,8 @@ def _budget_tier_fit(
     link_count: int,
     tier: str,
 ) -> float:
-    min_b = float(vendor.get("min_budget_sek") or 2000.0)
-    low_u, high_u = vendor.get("typical_price_per_link_sek") or (1200, 5000)
+    min_b = _safe_float(vendor.get("min_budget_sek"), 2000.0) or 2000.0
+    low_u, high_u = _safe_price_range(vendor.get("typical_price_per_link_sek"), (1200, 5000))
     model = str(vendor.get("business_model") or "self_serve_marketplace")
 
     # Start from unit price compatibility
@@ -916,8 +946,8 @@ def match_vendors_for_link_package(
             )
             continue
 
-        inv_map = vdict.get("market_inventory") or {}
-        market_fit = float(inv_map.get(mkt, 70))
+        inv_map = vdict.get("market_inventory") if isinstance(vdict.get("market_inventory"), dict) else {}
+        market_fit = _safe_float(inv_map.get(mkt, 70), 70.0)
         budget_fit = _budget_tier_fit(
             vdict,
             budget_sek=budget,
@@ -944,7 +974,7 @@ def match_vendors_for_link_package(
         )
         rank_score = round(max(0.0, min(100.0, rank_score)), 1)
 
-        low_u, high_u = vdict.get("typical_price_per_link_sek") or (1500, 5000)
+        low_u, high_u = _safe_price_range(vdict.get("typical_price_per_link_sek"), (1500, 5000))
         est_low_total = int(low_u) * recommended_link_count
         est_high_total = int(high_u) * recommended_link_count
         provenance = "curated+web_vetted" if vet.get("citations") else "curated_catalog"
@@ -968,7 +998,7 @@ def match_vendors_for_link_package(
                 "estimated_total_sek_range": [est_low_total, est_high_total],
                 "market_publishers": str((vdict.get("market_publisher_counts") or {}).get(mkt, "")),
                 "native_copywriting": bool(vdict.get("native_copywriting", False)),
-                "guarantee_months": int(vdict.get("guarantee_months") or 12),
+                "guarantee_months": _safe_int(vdict.get("guarantee_months"), 12),
                 "rubric_breakdown": vet["rubric_breakdown"],
                 "cautions": vet["cautions"],
                 "order_workflow_notes": str(vdict.get("order_workflow_notes") or ""),

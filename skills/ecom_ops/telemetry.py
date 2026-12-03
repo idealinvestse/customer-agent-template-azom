@@ -10,6 +10,7 @@ V2.1 additions:
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
@@ -65,7 +66,7 @@ class Telemetry:
     def __init__(self, path: Path | None = None) -> None:
         self._explicit_path = path
         self._cost_cache: float | None = None
-        self._cost_cache_mtime: float = 0.0
+        self._cost_cache_stat: tuple[int, int] | None = None
         self._cost_cache_path: Path | None = None
 
     @property
@@ -76,6 +77,7 @@ class Telemetry:
     def path(self, value: Path | None) -> None:
         self._explicit_path = value
         self._cost_cache = None
+        self._cost_cache_stat = None
         self._cost_cache_path = None
 
     def record(
@@ -103,8 +105,11 @@ class Telemetry:
         )
         line = json.dumps(event.to_dict(), ensure_ascii=False) + "\n"
         with _lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as fh:
+            target = self.path
+            if target.is_symlink():
+                raise OSError(f"Refusing symlinked telemetry file: {target}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("a", encoding="utf-8") as fh:
                 fh.write(line)
             # Invalidate cost cache when we append a cost-bearing event
             if cost_usd != 0.0:
@@ -112,61 +117,69 @@ class Telemetry:
         return event
 
     def sum_cost_usd(self) -> float:
-        """Return total cost. Uses a cached value keyed on file mtime (P3.3)."""
-        target = self.path
-        if not target.is_file():
-            return 0.0
-        try:
-            mtime = target.stat().st_mtime
-        except OSError:
-            return 0.0
-        if (
-            self._cost_cache is not None
-            and mtime == self._cost_cache_mtime
-            and self._cost_cache_path == target
-        ):
-            return self._cost_cache
-        total = 0.0
-        with target.open(encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    total += float(json.loads(line).get("cost_usd", 0) or 0)
-                except json.JSONDecodeError:
-                    continue
-        self._cost_cache = total
-        self._cost_cache_mtime = mtime
-        self._cost_cache_path = target
-        return total
+        """Return total cost. Uses a cached value keyed on file (mtime_ns, size) (P3.3)."""
+        with _lock:
+            target = self.path
+            if target.is_symlink() or not target.is_file():
+                return 0.0
+            try:
+                st = target.stat()
+            except OSError:
+                return 0.0
+            stat_key = (int(st.st_mtime_ns), int(st.st_size))
+            if (
+                self._cost_cache is not None
+                and stat_key == self._cost_cache_stat
+                and self._cost_cache_path == target
+            ):
+                return self._cost_cache
+            total = 0.0
+            with target.open(encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        val = float(json.loads(line).get("cost_usd", 0) or 0)
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        continue
+                    if math.isfinite(val):
+                        total += val
+            self._cost_cache = total
+            self._cost_cache_stat = stat_key
+            self._cost_cache_path = target
+            return total
 
     def within_budget(self, cap_usd: float) -> bool:
         return self.sum_cost_usd() < cap_usd
 
     def sum_cost_usd_since(self, since_iso: str) -> float:
         """Sum cost_usd for events with created_at >= since_iso."""
-        if not self.path.is_file():
-            return 0.0
-        total = 0.0
-        cutoff = since_iso
-        with self.path.open(encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    ev = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                ts = str(ev.get("created_at") or "")
-                if ts and ts < cutoff:
-                    continue
-                try:
-                    total += float(ev.get("cost_usd", 0) or 0)
-                except (TypeError, ValueError):
-                    continue
-        return total
+        with _lock:
+            target = self.path
+            if target.is_symlink() or not target.is_file():
+                return 0.0
+            total = 0.0
+            cutoff = since_iso
+            with target.open(encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    ts = str(ev.get("created_at") or "")
+                    if ts and ts < cutoff:
+                        continue
+                    try:
+                        val = float(ev.get("cost_usd", 0) or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(val):
+                        total += val
+            return total
 
     def purge_old_events(self, *, retention_days: int | None = None) -> int:
         """Remove events older than retention_days. Returns count removed (P7.2)."""
@@ -176,11 +189,12 @@ class Telemetry:
         cutoff = (datetime.now(UTC) - timedelta(days=days)).isoformat()
         retry_delays = (0.02, 0.04, 0.06, 0.08)
         with _lock:
-            if not self.path.is_file():
+            target = self.path
+            if target.is_symlink() or not target.is_file():
                 return 0
             kept: list[str] = []
             removed = 0
-            with self.path.open(encoding="utf-8") as fh:
+            with target.open(encoding="utf-8") as fh:
                 for line in fh:
                     s = line.strip()
                     if not s:
@@ -194,19 +208,27 @@ class Telemetry:
                         removed += 1
                         continue
                     kept.append(s)
-            tmp = self.path.with_name(
-                f"{self.path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+            tmp = target.with_name(
+                f"{target.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
             )
             try:
                 tmp.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
+                try:
+                    os.chmod(tmp, 0o600)
+                except OSError:
+                    pass
                 for attempt in range(5):
                     try:
-                        os.replace(tmp, self.path)
+                        os.replace(tmp, target)
                         break
                     except PermissionError:
                         if attempt >= 4:
                             raise
                         time.sleep(retry_delays[min(attempt, len(retry_delays) - 1)])
+                try:
+                    os.chmod(target, 0o600)
+                except OSError:
+                    pass
                 self._cost_cache = None
             finally:
                 if tmp.exists():

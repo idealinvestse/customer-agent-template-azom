@@ -585,3 +585,110 @@ def test_p5_weekly_seo_plugin_drift_digest(mock_env: Path) -> None:
 
     with pytest.raises(AccessDenied):
         build_seo_plugin_drift_digest("mock-shop", actor="unknown-hacker", data_dir=mock_env)
+
+
+def test_apply_batch_does_not_retry_single_on_non_legacy_batch_error_and_draft_edge_cases(
+    mock_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tr = InMemoryWpBridgeTransport(site_id="mock-shop", base_url="https://mock-shop.example.test")
+    bridge = WpBridgeClient(site_id="mock-shop", transport=tr)
+    svc = SeoStudioService(data_dir=mock_env, bridge_client_factory=lambda _s: bridge)
+
+    audit = svc.run_audit(site_id="mock-shop", actor="jonatan", scope="site", market="no")
+    prop = svc.propose_batch_from_audit(
+        "mock-shop", audit["audit_id"], scope="seo_meta", limit=4, actor="jonatan"
+    )
+    batch = prop["batch"]
+    bid = batch["batch_id"]
+
+    single_calls = 0
+
+    def _fail_batch_500(*, change_id: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+        del change_id, items
+        raise RuntimeError("Bridge HTTP 500 Internal Server Error")
+
+    def _count_single(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal single_calls
+        single_calls += 1
+        return {"ok": True}
+
+    bridge.seo_batch_update_meta = _fail_batch_500  # type: ignore[method-assign]
+    bridge.seo_update_meta = _count_single  # type: ignore[method-assign]
+
+    res = svc.apply_batch("mock-shop", bid, expected_sha256=batch["plan_sha256"], actor="oscar")
+    assert res["ok"] is False
+    assert res["failed_count"] == batch["item_count"]
+    assert single_calls == 0
+
+    # Non-legacy dict response missing "error" uses descriptive fallback instead of "None"
+    prop_bad = svc.propose_batch_from_audit(
+        "mock-shop", audit["audit_id"], scope="seo_meta", limit=2, actor="jonatan"
+    )
+    b_bad = prop_bad["batch"]
+    bridge.seo_batch_update_meta = lambda *, change_id, items: {"ok": False}  # type: ignore[method-assign]
+    res_bad = svc.apply_batch("mock-shop", b_bad["batch_id"], expected_sha256=b_bad["plan_sha256"], actor="oscar")
+    assert res_bad["ok"] is False
+    assert single_calls == 0
+    assert all(
+        "invalid batch response" in item["error"] and item["error"] != "None"
+        for item in res_bad["batch"]["items"]
+    )
+
+    # Legacy 404/NotImplementedError still falls back to single-item calls
+    prop2 = svc.propose_batch_from_audit(
+        "mock-shop", audit["audit_id"], scope="seo_meta", limit=2, actor="jonatan"
+    )
+    b2 = prop2["batch"]
+
+    def _legacy_404(*, change_id: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+        del change_id, items
+        raise NotImplementedError("rest_no_route 404")
+
+    orig_single = WpBridgeClient(site_id="mock-shop", transport=tr).seo_update_meta
+    bridge.seo_batch_update_meta = _legacy_404  # type: ignore[method-assign]
+    bridge.seo_update_meta = orig_single  # type: ignore[method-assign]
+    res_legacy = svc.apply_batch("mock-shop", b2["batch_id"], expected_sha256=b2["plan_sha256"], actor="oscar")
+    assert res_legacy["ok"] is True
+
+    # Draft edit ignores non-dict targets before computing avg_cost & handles bad target_week
+    pkg = svc.create_link_package(
+        site_id="mock-shop",
+        actor="jonatan",
+        name="Edge Pack NO",
+        market="no",
+        budget_sek=6000.0,
+        link_count=2,
+    )["package"]
+    upd = svc.update_link_package_draft(
+        pkg["package_id"],
+        targets=[
+            "ignore-me",  # type: ignore[list-item]
+            {"target_url": "https://azom.no/", "anchor_text": "Azom", "target_week": "bad"},
+            {"target_url": "https://azom.no/shop/", "anchor_text": "azom.no/shop"},
+        ],
+        budget_sek=6000.0,
+        actor="jonatan",
+    )
+    assert upd["ok"] is True
+    assert upd["link_package"]["link_count"] == 2
+    assert upd["link_package"]["cost_breakdown"]["avg_cost_per_link_sek"] == 3000.0
+
+    # Selecting vendor on extended market 'de' uses disclosure_checklist_for_market without KeyError
+    monkeypatch.setattr("ecom_ops.seo.models.get_valid_markets", lambda: frozenset({"no", "se", "dk", "de"}))
+    pkg["market"] = "de"
+    pkg["recommended_vendors"] = []
+    svc.store.save_link_package(pkg)
+    sel_de = svc.select_link_package_vendor(pkg["package_id"], vendor_id="bazoom", actor="jonatan")
+    assert sel_de["ok"] is True
+    assert sel_de["link_package"]["vendor_vetting_summary"]["disclosure_checklist"]
+
+    # record_link_delivery reports ConcurrentModification if CAS fails
+    orig_cas = svc.store.compare_and_swap_link_package
+    svc.store.compare_and_swap_link_package = lambda *a, **kw: False  # type: ignore[method-assign]
+    cas_res = svc.record_link_delivery(
+        pkg["package_id"], target_index=1, published_url="https://example.de/post", actor="oscar"
+    )
+    svc.store.compare_and_swap_link_package = orig_cas  # type: ignore[method-assign]
+    assert cas_res["ok"] is False
+    assert cas_res["error_class"] == "ConcurrentModification"

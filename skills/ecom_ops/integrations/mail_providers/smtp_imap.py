@@ -14,6 +14,7 @@ from typing import Any
 
 import requests
 
+from ecom_ops.integrations._http_transport import _redact_error_text
 from ecom_ops.integrations.mail_providers.models import (
     MailConfig,
     MailMessage,
@@ -61,10 +62,25 @@ class SmtpImapTransport:
         }
         if self.config.provider == MailProvider.OUTLOOK:
             data["scope"] = "https://outlook.office365.com/SMTP.Send offline_access"
-        resp = requests.post(token_url, data=data, timeout=30)
-        if resp.status_code >= 400:
-            raise SecurityError(f"OAuth2 token refresh failed: {resp.status_code}")
-        payload = resp.json()
+        try:
+            resp = requests.post(token_url, data=data, timeout=30)
+        except requests.RequestException as exc:
+            raise SecurityError(
+                _redact_error_text(f"OAuth2 token refresh transport error: {exc}")
+            ) from exc
+        try:
+            if resp.status_code >= 400:
+                raise SecurityError(f"OAuth2 token refresh failed: {resp.status_code}")
+            try:
+                payload = resp.json()
+            except ValueError as exc:
+                raise SecurityError("OAuth2 token response was not valid JSON") from exc
+        finally:
+            close = getattr(resp, "close", None)
+            if callable(close):
+                close()
+        if not isinstance(payload, dict):
+            raise SecurityError("OAuth2 token response had unexpected shape")
         self._access_token = str(payload.get("access_token", ""))
         if not self._access_token:
             raise SecurityError("OAuth2 token response missing access_token")
@@ -89,7 +105,8 @@ class SmtpImapTransport:
             from ecom_ops.oauth.gmail import GmailOAuthStore
 
             bundle = GmailOAuthStore().load_tokens()
-        except Exception:
+        except Exception as exc:
+            logger.debug("Gmail OAuth expiry check failed: %s", type(exc).__name__)
             return False
         if not bundle or bundle.expires_at is None:
             return False
@@ -128,10 +145,10 @@ class SmtpImapTransport:
             )
         else:
             server = smtplib.SMTP(cfg.smtp_host, cfg.smtp_port, timeout=30)
-            if cfg.smtp_use_tls:
-                server.starttls(context=context)
 
         try:
+            if not cfg.smtp_use_ssl and cfg.smtp_use_tls:
+                server.starttls(context=context)
             if cfg.use_oauth2:
                 token = self._ensure_oauth_token()
                 auth_str = build_xoauth2_string(cfg.username, token)
@@ -149,7 +166,7 @@ class SmtpImapTransport:
         finally:
             try:
                 server.quit()
-            except Exception:
+            except (smtplib.SMTPException, OSError):
                 server.close()
 
         return {
@@ -168,13 +185,20 @@ class SmtpImapTransport:
             conn: imaplib.IMAP4 = imaplib.IMAP4_SSL(cfg.imap_host, cfg.imap_port)
         else:
             conn = imaplib.IMAP4(cfg.imap_host, cfg.imap_port)
-        if cfg.use_oauth2:
-            token = self._ensure_oauth_token()
-            conn.authenticate("XOAUTH2", lambda _: _b64_xoauth2(cfg.username, token))
-        else:
-            if not cfg.username or not cfg.password:
-                raise SecurityError("IMAP username and password are required")
-            conn.login(cfg.username, cfg.password)
+        try:
+            if cfg.use_oauth2:
+                token = self._ensure_oauth_token()
+                conn.authenticate("XOAUTH2", lambda _: _b64_xoauth2(cfg.username, token))
+            else:
+                if not cfg.username or not cfg.password:
+                    raise SecurityError("IMAP username and password are required")
+                conn.login(cfg.username, cfg.password)
+        except Exception:
+            try:
+                conn.logout()
+            except (imaplib.IMAP4.error, OSError):
+                pass
+            raise
         return conn
 
     def fetch(
@@ -205,12 +229,16 @@ class SmtpImapTransport:
                 if not isinstance(raw_bytes, (bytes, bytearray)):
                     continue
                 parsed = email.message_from_bytes(raw_bytes, policy=email.policy.default)
-                messages.append(parse_email_message(parsed, uid=msg_id.decode()))
+                messages.append(
+                    parse_email_message(
+                        parsed, uid=msg_id.decode("ascii", errors="replace")
+                    )
+                )
         finally:
             try:
                 conn.logout()
-            except Exception:
-                pass
+            except (imaplib.IMAP4.error, OSError) as exc:
+                logger.debug("IMAP logout failed: %s", type(exc).__name__)
         return messages
 
     def mark_read(self, uid: str, *, folder: str = "INBOX") -> None:
@@ -223,7 +251,7 @@ class SmtpImapTransport:
         finally:
             try:
                 conn.logout()
-            except Exception:
-                pass
+            except (imaplib.IMAP4.error, OSError) as exc:
+                logger.debug("IMAP logout failed: %s", type(exc).__name__)
 
 

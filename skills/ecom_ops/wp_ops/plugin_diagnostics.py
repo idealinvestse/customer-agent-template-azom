@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import logging
 import sys
 from typing import Any
 
@@ -18,6 +19,8 @@ from ecom_ops.wp_ops.plugin_policy import (
     normalize_plugin_slug,
 )
 from ecom_ops.wp_ops.wporg_intel import fetch_component_intel
+
+logger = logging.getLogger(__name__)
 
 _ORIG_IS_MOCK_MODE = is_mock_mode
 _ORIG_REDACT_SECRET_TEXT = redact_secret_text
@@ -226,16 +229,16 @@ class PluginDiagnosticsMixin:
                     tail_res = dt.read_debug_log_tail(max_lines=line_cap)
                     sftp_log_tail = list(tail_res.get("lines") or [])
                     live_calls = live_calls or (not _mock_mode())
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("SFTP debug log tail read failed for %s: %s", site.id, exc)
                 try:
                     q_res = dt.list_quarantined()
                     quarantined = {
                         "plugins": list(q_res.get("plugins") or []),
                         "mu_plugins": list(q_res.get("mu_plugins") or []),
                     }
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("SFTP quarantined plugin listing failed for %s: %s", site.id, exc)
             elif _mock_mode():
                 quarantined = self._mock_list_quarantined(site)
                 sftp_log_tail = self._mock_read_debug_log(site, max_lines=line_cap) if is_admin else []
@@ -259,8 +262,8 @@ class PluginDiagnosticsMixin:
                             "plugins": list(q_res.get("plugins") or []),
                             "mu_plugins": list(q_res.get("mu_plugins") or []),
                         }
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug("Fallback quarantined plugin listing failed for %s: %s", site.id, exc)
 
         raw_log = list((bridge_data or {}).get("debug_log_tail") or sftp_log_tail)
         scrubbed_log = [_redact(str(line))[:400] for line in raw_log[:line_cap]]

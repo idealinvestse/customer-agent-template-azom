@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from flask import Flask, Response, g, jsonify, redirect, render_template, request, url_for
 
 from auth import _auth_required
@@ -15,10 +17,23 @@ from support import (
     _load_probe_last,
     _normalize_escalation,
     _presence_integrations,
+    _safe_exc_text,
     _tail_jsonl,
 )
 
-_SECRET_META = ("token", "secret", "password", "authorization", "api_key", "apikey")
+_log = logging.getLogger("azom.dashboard.core")
+_SECRET_META = (
+    "token",
+    "secret",
+    "password",
+    "authorization",
+    "api_key",
+    "apikey",
+    "private_key",
+    "credential",
+    "cookie",
+    "bearer",
+)
 _SAFE_COUNTER_KEYS = frozenset(
     {
         "prompt_tokens",
@@ -69,12 +84,16 @@ def _telemetry_rows(
         is_error = bool(error_class) or "error" in action.lower()
         if errors_only and not is_error:
             continue
-        safe_meta = {
-            key: value
-            for key, value in meta.items()
-            if _is_safe_counter(str(key), value)
-            or not any(part in str(key).lower() for part in _SECRET_META)
-        }
+        from ecom_ops.security import redact_secrets
+
+        safe_meta = redact_secrets(
+            {
+                key: value
+                for key, value in meta.items()
+                if _is_safe_counter(str(key), value)
+                or not any(part in str(key).lower() for part in _SECRET_META)
+            }
+        )
         row = dict(raw)
         row["route_id"] = route_id
         row["model"] = meta.get("model") or ""
@@ -216,8 +235,8 @@ def register_core_routes(app: Flask) -> None:
                             "SELECT COUNT(*) FROM cases WHERE status = ?", (status,)
                         ).fetchone()[0]
                         lines.append(f'azom_cases{{status="{status}"}} {count}')
-            except Exception:
-                pass
+            except Exception as exc:
+                _log.warning("Metrics cases.db read failed: %s", type(exc).__name__)
         probe_path = data_dir / "probe_last.json"
         if probe_path.is_file():
             try:
@@ -227,8 +246,8 @@ def register_core_routes(app: Flask) -> None:
                 ts = _iso_to_epoch(probe_data.get("checked_at") if isinstance(probe_data, dict) else None)
                 lines.append("# TYPE azom_probe_last_ts gauge")
                 lines.append(f"azom_probe_last_ts {ts:.3f}" if ts else "azom_probe_last_ts 0")
-            except Exception:
-                pass
+            except Exception as exc:
+                _log.warning("Metrics probe_last.json read failed: %s", type(exc).__name__)
         return Response("\n".join(lines) + "\n", mimetype="text/plain; version=0.0.4")
 
     @app.route("/")
@@ -254,7 +273,8 @@ def register_core_routes(app: Flask) -> None:
             from ecom_ops.telemetry import Telemetry
 
             tel = Telemetry(path=data / "telemetry.jsonl")
-        except Exception:
+        except Exception as exc:
+            _log.warning("Telemetry init failed on index: %s", type(exc).__name__)
             tel = None
         budget = None
         try:
@@ -430,9 +450,9 @@ def register_core_routes(app: Flask) -> None:
             only_missing = request.form.get("only_missing") == "1"
             keys_raw = request.form.get("keys", "")
             note = request.form.get("note", "").strip()[:500]
-            keys = [k.strip() for k in keys_raw.replace(";", ",").split(",") if k.strip()]
+            keys = [k.strip()[:120] for k in keys_raw.replace(";", ",").split(",") if k.strip()][:50]
             if not keys:
-                keys = [k for k in request.form.getlist("key") if k]
+                keys = [k.strip()[:120] for k in request.form.getlist("key") if k and k.strip()][:50]
             if not keys:
                 return render_template(
                     "secrets.html",
@@ -623,6 +643,10 @@ def register_core_routes(app: Flask) -> None:
                 draft = (request.form.get("draft") or "").strip()[:2000]
                 category = (request.form.get("category") or "").strip()[:80]
                 orig_message = (request.form.get("message") or "").strip()[:2000]
+                if not orig_message and not draft:
+                    err_msg = "Fyll i ett meddelande eller generera ett utkast innan eskalering."
+                    _flash(err_msg, "error")
+                    return redirect(url_for("interact") + f"?{_flash_q(err=err_msg)}")
                 from ecom_ops.escalation import EscalationService
 
                 EscalationService().escalate_critical(
@@ -661,7 +685,7 @@ def register_core_routes(app: Flask) -> None:
                         return jsonify(result)
                 except Exception as exc:
                     safe_err = (
-                        str(exc)[:200]
+                        _safe_exc_text(exc)
                         if g.actor.get("is_oscar")
                         else f"Kunde inte generera utkast ({type(exc).__name__})"
                     )

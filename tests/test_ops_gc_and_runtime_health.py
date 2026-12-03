@@ -723,3 +723,49 @@ def test_ops_gc_and_runtime_health_respect_staging_ttl_and_never_expire_deployed
     assert (tmp_path / "wp_workspaces" / "mock-shop" / "wr-111111111111" / "work").is_dir()
     assert (tmp_path / "wp_workspaces" / "mock-shop" / "wr-222222222222" / "work").is_dir()
     assert not (tmp_path / "wp_workspaces" / "mock-shop" / "wr-333333333333" / "work").exists()
+
+
+def test_ops_gc_preserves_existing_archives_when_compression_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from ecom_ops import ops_gc
+
+    log_file = tmp_path / "telemetry.jsonl"
+    arc1 = tmp_path / "telemetry.jsonl.1.gz"
+    with gzip.open(arc1, "wt", encoding="utf-8") as fh:
+        fh.write("existing archive 1\n")
+    log_file.write_text(('{"action": "x", "pad": "' + "a" * 300 + '"}\n') * 10, encoding="utf-8")
+
+    def _boom(*_a, **_kw):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(ops_gc.gzip, "open", _boom)
+    res = run_ops_gc(data_dir=tmp_path, dry_run=False, rotate_max_mb=0.001)
+    assert res["ok"] is False
+    assert any(err.startswith("log_rotate:telemetry.jsonl:") for err in res["errors"])
+    assert arc1.is_file()
+    assert not (tmp_path / "telemetry.jsonl.2.gz").exists()
+
+
+def test_runtime_health_handles_non_finite_loop_metrics_and_symlink_telemetry(tmp_path: Path):
+    tel_path = tmp_path / "telemetry.jsonl"
+    tel_path.write_text(
+        json.dumps(
+            {
+                "action": "llm_telegram_chat",
+                "created_at": datetime.now(UTC).isoformat(),
+                "meta": {
+                    "wp_tool_calls": 2,
+                    "wp_tool_seconds": float("nan"),
+                    "wp_stop_reason": "done",
+                    "tool_timings_ms": [{"tool": "wp_list_pages", "ms": float("nan")}],
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    snap = collect_runtime_snapshot(data_dir=tmp_path)
+    assert snap["tool_loop"]["wp_turns_24h"] == 1
+    assert snap["tool_loop"]["wp_tool_calls_24h"] == 2
+    assert snap["tool_loop"]["slowest_tools"][0]["p95_ms"] == 0

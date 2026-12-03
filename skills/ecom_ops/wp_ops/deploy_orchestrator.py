@@ -9,6 +9,7 @@ either ``azom-ops-bridge`` (``AZOM_WP_BRIDGE_ENABLED=1``) or ``SshDeployTranspor
 from __future__ import annotations
 
 import inspect
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +42,8 @@ from ecom_ops.wp_ops.review.store import (
     check_staging_approval,
 )
 from ecom_ops.wp_ops.review.workspace_io import workspace_root, write_manifest
+
+logger = logging.getLogger(__name__)
 
 
 def _resolve_deploy_abs(files_root: str, kind: str, slug: str, rel: str) -> str:
@@ -493,8 +496,12 @@ class DeployOrchestrator:
                                 change_row["change_id"],
                                 "rolled_back" if rb_ok else "failed",
                             )
-                        except Exception:
-                            pass
+                        except Exception as mark_exc:
+                            logger.warning(
+                                "Failed to mark ledger status after post-deploy health failure (%s): %s",
+                                change_row["change_id"],
+                                type(mark_exc).__name__,
+                            )
                         log_action(
                             actor=actor,
                             action="wp_live_deploy",
@@ -521,8 +528,12 @@ class DeployOrchestrator:
                     if change_row is not None:
                         try:
                             self.ledger.mark_status(site.id, change_row["change_id"], "failed")
-                        except Exception:
-                            pass
+                        except Exception as mark_exc:
+                            logger.warning(
+                                "Failed to mark ledger status failed (%s): %s",
+                                change_row["change_id"],
+                                type(mark_exc).__name__,
+                            )
                     log_action(
                         actor=actor,
                         action="wp_live_deploy",
@@ -745,8 +756,12 @@ class DeployOrchestrator:
                     if cid and cid not in seen:
                         seen.add(cid)
                         change_ids.append(cid)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(
+                    "Unable to query prior staging changes for %s: %s",
+                    staging_site_id,
+                    type(exc).__name__,
+                )
 
         prior_after_hashes: dict[str, set[str]] = {}
         prior_created_paths: set[str] = set()

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextvars
 import json
+import math
 import re
 from collections.abc import Callable
 from typing import Any
@@ -158,6 +159,8 @@ def chat_completion(
     tool_choice: str | dict[str, Any] | None = None,
 ) -> tuple[str, float]:
     """Run a chat completion through the configured model router."""
+    _served_model.set("")
+    _last_result.set(None)
     result = _complete_request(
         messages,
         model=model,
@@ -298,13 +301,15 @@ def _parse_classify_json(content: str) -> tuple[str, float] | None:
         text = fence.group(1).strip()
     try:
         data = json.loads(text)
-    except Exception:
+    except json.JSONDecodeError:
         cat_m = re.search(r'"category"\s*:\s*"([a-z_]+)"', text, re.I)
         conf_m = re.search(r'"confidence"\s*:\s*([0-9]*\.?[0-9]+)', text, re.I)
         if not cat_m or not conf_m:
             return None
         category = cat_m.group(1).lower()
         confidence = float(conf_m.group(1))
+        if not math.isfinite(confidence):
+            return None
         return category, max(0.0, min(1.0, confidence))
     if not isinstance(data, dict):
         return None
@@ -313,7 +318,7 @@ def _parse_classify_json(content: str) -> tuple[str, float] | None:
         confidence = float(data.get("confidence"))
     except (TypeError, ValueError):
         return None
-    if not category:
+    if not category or not math.isfinite(confidence):
         return None
     return category, max(0.0, min(1.0, confidence))
 
@@ -390,6 +395,22 @@ def draft_support_with_llm(
         return None
 
     res = _last_result.get()
+    if not (content or "").strip():
+        tel.record(
+            action="llm_draft_error",
+            site=site,
+            case_id=case_id,
+            actor=actor,
+            cost_usd=cost,
+            meta={
+                "error": "empty_draft",
+                "category": category,
+                "model": _served_model.get(),
+                "route_id": res.route_id if res else "",
+                "profile_id": "cases_draft",
+            },
+        )
+        return None
     tel.record(
         action="llm_support_draft",
         site=site,
@@ -579,7 +600,7 @@ def generate_product_desc_with_llm(
         units=1.0,
         cost_usd=cost,
         meta={
-            "product_name": name[:80],
+            "product_name": str(name or "")[:80],
             "model": model,
             "route_id": res.route_id if res else "",
             "profile_id": "product_copy",

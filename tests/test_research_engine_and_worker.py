@@ -1041,3 +1041,38 @@ def test_engine_concurrent_queries_extract_many_budget_units_and_store_guards(
     with pytest.raises(SearchPolicyError):
         eng._scrub_queries([padded_pii], taint=None, seen=seen_q, strict_on_all_blocked=True)
 
+
+def test_worker_loop_marks_job_failed_on_unhandled_run_exception(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    store = ResearchStore(
+        path=data_dir / "research_jobs.sqlite3",
+        artifacts_dir=data_dir / "research_artifacts",
+    )
+    job = store.enqueue_job(ResearchSpec(topic="Crash recovery check"), actor="jonatan")
+
+    class _CrashingEngine:
+        def run_job(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("unexpected engine crash")
+
+    pool = ResearchWorkerPool(
+        store=store,
+        engine=_CrashingEngine(),
+        max_workers=1,
+        lease_s=60,
+        heartbeat_interval_s=0.05,
+        poll_interval_s=0.05,
+    )
+    assert pool.start() is True
+    try:
+        deadline = time.monotonic() + 5.0
+        cur = store.get_job(job.research_id)
+        while time.monotonic() < deadline and (cur is None or cur.status != "failed"):
+            time.sleep(0.05)
+            cur = store.get_job(job.research_id)
+        assert cur is not None
+        assert cur.status == "failed"
+        assert cur.error_class == "RuntimeError"
+        assert "unexpected engine crash" in (cur.error_message or "")
+    finally:
+        pool.stop(timeout=2.0)
+

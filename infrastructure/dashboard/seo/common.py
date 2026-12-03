@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 import sys
@@ -56,6 +57,7 @@ _OSCAR_ONLY_LINK_STATUSES = OSCAR_ONLY_LINK_STATUSES
 _VALID_EXPORT_FMTS = VALID_EXPORT_FORMATS
 
 _FACADE_MODULES = ("infrastructure.dashboard.seo_routes", "seo_routes")
+_log = logging.getLogger("azom.dashboard.seo")
 
 
 def _default_seo_service():
@@ -201,8 +203,8 @@ def _load_sites_list() -> list[dict[str, str]]:
                     "domain": str(getattr(site, "domain", "") or ""),
                 }
             )
-    except Exception:
-        pass
+    except Exception as exc:
+        _log.warning("SEO _load_sites_list fallback: %s", type(exc).__name__)
     if not out:
         out.append(
             {
@@ -223,6 +225,13 @@ def _resolve_site_id(sites: list[dict[str, str]], requested: str | None) -> str:
     if cand and SITE_ID_RE.fullmatch(cand):
         return cand
     return sites[0]["id"] if sites else "mock-staging"
+
+
+def _resolve_site_filter(sites: list[dict[str, str]], requested: str | None) -> str | None:
+    cand = str(requested or "").strip().lower()
+    if cand and cand in {s["id"] for s in sites}:
+        return cand
+    return None
 
 
 def _seo_posture() -> dict[str, Any]:
@@ -261,7 +270,8 @@ def _load_seo_research_jobs(actor: str, target_ref: str | None = None) -> list[d
         if target_ref:
             return load_linked_research_jobs(actor=actor, target_ref=target_ref, limit=8)
         return load_linked_research_jobs(actor=actor, target_ref_prefix="seo:", limit=8)
-    except Exception:
+    except Exception as exc:
+        _log.warning("SEO linked research lookup failed: %s", type(exc).__name__)
         return []
 
 
@@ -353,7 +363,10 @@ def _safe_service_call(
         return default
     try:
         return fn(*args, **kwargs)
-    except Exception:
+    except AccessDenied:
+        raise
+    except Exception as exc:
+        _log.warning("SEO service call %s failed: %s", method_name, type(exc).__name__)
         return default
 
 

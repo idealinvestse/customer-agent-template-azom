@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import email
 import email.policy
+import logging
 import poplib
 from typing import Any
 
@@ -13,6 +14,8 @@ from ecom_ops.integrations.mail_providers.models import (
     parse_email_message,
 )
 from ecom_ops.security import SecurityError
+
+_logger = logging.getLogger(__name__)
 
 
 class Pop3Transport:
@@ -56,8 +59,12 @@ class Pop3Transport:
         finally:
             try:
                 conn.quit()
-            except Exception:
-                pass
+            except (poplib.error_proto, OSError) as exc:
+                _logger.debug("POP3 quit failed: %s", type(exc).__name__)
+                try:
+                    conn.close()
+                except OSError:
+                    pass
         return messages
 
     def mark_read(self, uid: str, *, folder: str = "INBOX") -> None:

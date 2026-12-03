@@ -13,12 +13,15 @@ Security posture:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tempfile
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+_log = logging.getLogger(__name__)
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _MOCK_FALSE = frozenset({"0", "false", "no", "off"})
@@ -310,6 +313,9 @@ def clear_feature_flags_cache() -> None:
 def _load_overrides_map(data_dir: Path | None = None) -> dict[str, bool]:
     global _CACHE_KEY, _CACHE_OVERRIDES
     path = feature_flags_path(data_dir)
+    if path.is_symlink():
+        _log.warning("Refusing symlinked feature_flags.json at %s", path)
+        return {}
     try:
         st = path.stat()
     except OSError:
@@ -332,7 +338,8 @@ def _load_overrides_map(data_dir: Path | None = None) -> dict[str, bool]:
             for k, v in flags_raw.items():
                 if k in TOGGLEABLE_FEATURE_FLAGS and isinstance(v, bool):
                     parsed[k] = v
-    except Exception:
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        _log.warning("Failed to parse feature_flags.json (%s); using defaults", type(exc).__name__)
         parsed = {}
 
     with _CACHE_LOCK:
@@ -348,6 +355,8 @@ def _write_overrides_doc(
     data_dir: Path | None = None,
 ) -> dict[str, Any]:
     path = feature_flags_path(data_dir)
+    if path.is_symlink():
+        raise OSError(f"Refusing symlinked feature_flags.json target: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     clean_flags = {
         k: bool(v)

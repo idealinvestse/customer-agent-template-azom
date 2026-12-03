@@ -115,9 +115,8 @@ def _order_status_link(order_id: str, domain: str | None = None) -> str:
     return load_profile().order_status_url(order_id)
 
 
-def format_order_context_block(order: Any, *, domain: str | None = None) -> str:
-    """Safe fields only — never invent tracking numbers."""
-    panel = order_panel_fields(order, domain=domain)
+def _format_panel_block(panel: dict[str, Any]) -> str:
+    """Format a structured order panel dict into a compact context block."""
     lines = [
         f"[Order {panel['order_id']}]",
         f"Status: {panel['status']}",
@@ -151,6 +150,12 @@ def format_order_context_block(order: Any, *, domain: str | None = None) -> str:
             f"Se orderstatus: {_order_status_link(str(panel['order_id']), domain=panel.get('domain'))}"
         )
     return "\n".join(lines)
+
+
+def format_order_context_block(order: Any, *, domain: str | None = None) -> str:
+    """Safe fields only — never invent tracking numbers."""
+    panel = order_panel_fields(order, domain=domain)
+    return _format_panel_block(panel)
 
 
 _ANALYTICS_META_PREFIXES = (
@@ -356,40 +361,10 @@ def resolve_order_context(
         order = woo.get_order(str(order_id))
         panel = order_panel_fields(order, domain=domain)
         _attach_endpoint_tracking(woo, str(order_id), panel)
-    except Exception:
+    except Exception as exc:
+        logger.debug("resolve_order_context failed for %s: %s", order_id, type(exc).__name__)
         return None
-    lines = [
-        f"[Order {panel['order_id']}]",
-        f"Status: {panel['status']}",
-        f"Total: {panel['total']} {panel['currency']}",
-    ]
-    if panel.get("date_created"):
-        lines.append(f"Skapad: {panel['date_created']}")
-    if panel.get("payment_method"):
-        lines.append(f"Betalning: {panel['payment_method']}")
-    if panel.get("shipping_method"):
-        lines.append(f"Frakt: {panel['shipping_method']}")
-    if panel.get("billing_place"):
-        lines.append(f"Leveransort: {panel['billing_place']}")
-    if panel.get("customer_note"):
-        lines.append(f"Kundnotering: {panel['customer_note']}")
-    if panel["line_items"]:
-        lines.append("Rader:")
-        for item in panel["line_items"]:
-            lines.append(f"- {item['quantity']}× {item['name']}")
-    if panel.get("tracking"):
-        if len(panel.get("trackings") or []) > 1:
-            lines.append(f"Tracking: {', '.join(panel['trackings'])}")
-        else:
-            lines.append(f"Tracking: {panel['tracking']}")
-    tracking_link = panel.get("tracking_link")
-    if tracking_link:
-        lines.append(f"Spårning: {tracking_link}")
-    elif panel.get("order_id"):
-        lines.append(
-            f"Se orderstatus: {_order_status_link(str(panel['order_id']), domain=panel.get('domain'))}"
-        )
-    return "\n".join(lines)
+    return _format_panel_block(panel)
 
 
 def resolve_order_panel(
@@ -415,6 +390,8 @@ def resolve_order_panel(
         _attach_endpoint_tracking(woo, str(order_id), panel)
         return panel
     except Exception as exc:
+        from ecom_ops.security import redact_secrets
+
         return {
             "order_id": str(order_id),
             "status": "",
@@ -428,7 +405,7 @@ def resolve_order_panel(
             "customer_note": None,
             "billing_place": None,
             "ok": False,
-            "error": str(exc)[:160],
+            "error": str(redact_secrets(str(exc)))[:160],
         }
 
 
@@ -450,7 +427,8 @@ def resolve_order_id_from_email(
 
         woo = client_from_env(use_mock=use_mock, domain=domain)
         found = woo.find_orders_by_email(str(email).strip(), per_page=5)
-    except Exception:
+    except Exception as exc:
+        logger.debug("resolve_order_id_from_email failed: %s", type(exc).__name__)
         return None
     if len(found) == 1:
         return str(found[0].id)

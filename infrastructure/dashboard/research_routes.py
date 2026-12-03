@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -54,8 +55,9 @@ from settings_store import (
     save_research_settings,
     save_secrets,
 )
-from support import _dashboard_context, _data_dir, _flash, _flash_q, _fmt_dt
+from support import _dashboard_context, _data_dir, _flash, _flash_q, _fmt_dt, _safe_exc_text
 
+_log = logging.getLogger("azom.dashboard.research")
 research_bp = Blueprint("research", __name__)
 
 _VALID_DEPTHS = frozenset({"quick", "standard", "deep"})
@@ -274,7 +276,8 @@ def _annotate_source(
             item["claim_kind"] = str(
                 classify_claim_kind(EvaluatedSource.from_dict(item), profile)
             )
-        except Exception:
+        except (KeyError, TypeError, ValueError) as exc:
+            _log.debug("Claim kind fallback for profile %s: %s", profile_id, type(exc).__name__)
             item["claim_kind"] = "fact"
     return item
 
@@ -755,7 +758,7 @@ def research_search():
     except AccessDenied:
         return Response("Saknar behörighet", 403)
     except SearchPolicyError as exc:
-        err_msg = f"Sökningen blockerades av säkerhetspolicy ({exc})"
+        err_msg = f"Sökningen blockerades av säkerhetspolicy ({_safe_exc_text(exc)})"
         _flash(err_msg, "error")
         return render_template(
             "research/hub.html",
@@ -782,7 +785,7 @@ def research_search():
             ),
         )
     except (KeyError, ValueError) as exc:
-        err_msg = f"Ogiltig sökparameter: {exc}"
+        err_msg = f"Ogiltig sökparameter: {_safe_exc_text(exc)}"
         _flash(err_msg, "error")
         return render_template(
             "research/hub.html",
@@ -896,7 +899,7 @@ def research_jobs_create():
     except AccessDenied:
         return Response("Saknar behörighet", 403)
     except (SearchPolicyError, SearchRouteError, KeyError, ValueError) as exc:
-        err_msg = f"Kunde inte starta research ({exc})"
+        err_msg = f"Kunde inte starta research ({_safe_exc_text(exc)})"
         _flash(err_msg, "error")
         dest = next_url or url_for("research.research_hub")
         sep = "&" if "?" in dest else "?"
@@ -905,7 +908,7 @@ def research_jobs_create():
     try:
         _maybe_start_research_worker()
     except SearchRouteError as exc:
-        err_msg = f"Research köad men kunde inte startas ({exc})"
+        err_msg = f"Research köad men kunde inte startas ({_safe_exc_text(exc)})"
         _flash(err_msg, "error")
         dest = next_url or url_for("research.research_detail", res_id=job.research_id)
         sep = "&" if "?" in dest else "?"

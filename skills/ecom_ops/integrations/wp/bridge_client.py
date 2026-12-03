@@ -13,6 +13,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -2994,11 +2995,25 @@ class InMemoryWpBridgeTransport:
             existing: dict[str, Any] | None = None
             if req_page_id is not None and int(req_page_id) > 0:
                 existing = self.pages_store.get(int(req_page_id))
+                if existing is None:
+                    raise _bridge_error(404, "Page not found for page_id.", error_code="page_not_found")
             if existing is None and slug:
                 for row in self.pages_store.values():
                     if row.get("slug") == slug:
                         existing = row
                         break
+            if has_page_css:
+                raw_css = body.get("page_css")
+                if not isinstance(raw_css, str):
+                    raise _bridge_error(400, "page_css must be a string.", error_code="invalid_page_css")
+                if len(raw_css.encode("utf-8")) > 65536:
+                    raise _bridge_error(413, "page_css exceeds 64 KiB limit.", error_code="payload_too_large")
+                if "\x00" in raw_css or re.search(
+                    r"@import\b|javascript\s*:|expression\s*\(|url\s*\(\s*['\"]?\s*data\s*:|<\s*/\s*style\b|<\s*/?\s*script\b|<\?(?:php|=)?",
+                    raw_css,
+                    re.IGNORECASE,
+                ):
+                    raise _bridge_error(400, "Unsafe CSS construct refused in page_css.", error_code="invalid_page_css")
             if existing is not None:
                 before_snapshot: dict[str, Any] | None = {
                     "page_id": int(existing["page_id"]),
@@ -3115,7 +3130,10 @@ class PinnedBridgeHttpTransport:
         self.secret = str(secret or "").strip()
         if len(self.secret) < _MIN_SECRET_LEN:
             raise SecurityError("Bridge secret missing or shorter than 32 characters")
-        self.timeout = float(timeout)
+        timeout_val = float(timeout)
+        if not math.isfinite(timeout_val) or timeout_val <= 0:
+            raise BridgeError("Bridge timeout must be a positive finite number", status=0, error_code="invalid_timeout")
+        self.timeout = timeout_val
 
     def call(
         self,
@@ -3147,6 +3165,8 @@ class PinnedBridgeHttpTransport:
         signed_target = canonical_signed_target(route, params)
         url = f"{self.base_url}/wp-json{signed_target}"
         read_timeout = float(self.timeout if timeout is None else timeout)
+        if not math.isfinite(read_timeout) or read_timeout <= 0:
+            raise BridgeError("Bridge timeout must be a positive finite number", status=0, error_code="invalid_timeout")
         try:
             status, resp_headers, raw, _final_url = pinned_https_request(
                 url,
@@ -3182,7 +3202,7 @@ class PinnedBridgeHttpTransport:
                 "Bridge returned non-JSON response",
                 status=status,
                 error_code="invalid_json_response",
-                retryable=status >= 500,
+                retryable=(status == 429 or status >= 500),
             ) from exc
         if status >= 400:
             from ecom_ops.wp_ops.credentials import redact_secret_text
@@ -3190,7 +3210,7 @@ class PinnedBridgeHttpTransport:
             err_dict = decoded if isinstance(decoded, dict) else {}
             err_msg = err_dict.get("error") or err_dict.get("message") or f"HTTP {status}"
             err_code = str(err_dict.get("error_code") or err_dict.get("code") or "")
-            is_retryable = bool(err_dict.get("retryable", False))
+            is_retryable = bool(err_dict.get("retryable", status in {429, 502, 503, 504}))
             extra = " (auto_reverted=true)" if err_dict.get("auto_reverted") is True else ""
             raise BridgeError(
                 redact_secret_text(f"Bridge error ({status}){extra}: {err_msg}"),

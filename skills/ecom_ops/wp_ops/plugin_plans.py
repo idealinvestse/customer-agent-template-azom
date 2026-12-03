@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import logging
 import sys
 import uuid
 from typing import Any
@@ -25,6 +26,8 @@ from ecom_ops.wp_ops.plugin_policy import (
     validate_autoupdate_policy,
 )
 from ecom_ops.wp_ops.store import atomic_write_text
+
+logger = logging.getLogger(__name__)
 
 _ORIG_SELECT_PLUGIN_UPDATES = select_plugin_updates
 _ORIG_EVALUATE_AUTOUPDATE_DRIFT = evaluate_autoupdate_drift
@@ -675,8 +678,8 @@ class PluginPlansMixin:
                             if resolved_pf:
                                 plugin_file = resolved_pf
                                 break
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Plugin inventory lookup failed while normalizing slug %s: %s", clean_slug, exc)
         backup_id = ""
         verified_change_id = ""
         if clean_action == "rollback_snapshot":

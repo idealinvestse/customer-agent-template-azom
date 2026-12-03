@@ -3,7 +3,17 @@
 from __future__ import annotations
 
 import os
+import re
 from typing import Any
+
+from ecom_ops.security import redact_secrets
+
+_BOT_TOKEN_PATH_RE = re.compile(r"\bbot\d+:[A-Za-z0-9_-]+\b", re.I)
+
+
+def _scrub_smoke_detail(raw: Any) -> str:
+    text = _BOT_TOKEN_PATH_RE.sub("bot***", str(raw or ""))
+    return str(redact_secrets(text))[:200]
 
 
 def _is_mock() -> bool:
@@ -50,7 +60,7 @@ def run_live_smoke(*, force: bool = False) -> dict[str, Any]:
         )
     except Exception as exc:
         checks.append(
-            {"name": "woocommerce", "ok": False, "detail": str(exc)[:200], "mock": use_mock}
+            {"name": "woocommerce", "ok": False, "detail": _scrub_smoke_detail(exc), "mock": use_mock}
         )
 
     # Mail fetch
@@ -69,7 +79,7 @@ def run_live_smoke(*, force: bool = False) -> dict[str, Any]:
         )
     except Exception as exc:
         checks.append(
-            {"name": "mail", "ok": False, "detail": str(exc)[:200], "mock": use_mock}
+            {"name": "mail", "ok": False, "detail": _scrub_smoke_detail(exc), "mock": use_mock}
         )
 
     # Telegram getMe — never call live API while mocking
@@ -110,7 +120,7 @@ def run_live_smoke(*, force: bool = False) -> dict[str, Any]:
             )
         except Exception as exc:
             checks.append(
-                {"name": "telegram", "ok": False, "detail": str(exc)[:200], "mock": False}
+                {"name": "telegram", "ok": False, "detail": _scrub_smoke_detail(exc), "mock": False}
             )
 
     # Web search (mock fixture in --mock; live probe only when web_search_enabled())

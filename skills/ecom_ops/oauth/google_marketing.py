@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hmac
 import json
+import math
 import os
 import secrets
 import time
@@ -14,6 +16,8 @@ from urllib.parse import urlencode
 
 import requests
 
+from ecom_ops.integrations._http_transport import _redact_error_text
+from ecom_ops.model_router.store import atomic_write_text
 from ecom_ops.security import SecurityError, get_env
 
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -78,10 +82,17 @@ class GoogleMarketingTokenBundle:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> GoogleMarketingTokenBundle:
+        raw_exp = data.get("expires_at")
+        try:
+            expires_at = float(raw_exp) if raw_exp is not None and raw_exp != "" else None
+            if expires_at is not None and not math.isfinite(expires_at):
+                expires_at = None
+        except (TypeError, ValueError):
+            expires_at = None
         return cls(
             access_token=str(data.get("access_token") or ""),
             refresh_token=str(data.get("refresh_token") or ""),
-            expires_at=float(data["expires_at"]) if data.get("expires_at") else None,
+            expires_at=expires_at,
             token_type=str(data.get("token_type") or "Bearer"),
             scope=str(data.get("scope") or ""),
             email=str(data["email"]) if data.get("email") else None,
@@ -111,20 +122,14 @@ class GoogleMarketingOAuthStore:
         return GoogleMarketingTokenBundle.from_dict(data)
 
     def save_tokens(self, bundle: GoogleMarketingTokenBundle) -> None:
-        self.oauth_dir.mkdir(parents=True, exist_ok=True)
-        tmp = self.token_path.with_suffix(".tmp")
-        tmp.write_text(
-            json.dumps(bundle.to_dict(), indent=2), encoding="utf-8"
+        atomic_write_text(
+            self.token_path,
+            json.dumps(bundle.to_dict(), indent=2),
+            mode=0o600,
         )
-        tmp.replace(self.token_path)
-        try:
-            os.chmod(self.token_path, 0o600)
-        except OSError:
-            pass
 
     def clear_tokens(self) -> None:
-        if self.token_path.is_file():
-            self.token_path.unlink()
+        self.token_path.unlink(missing_ok=True)
 
     def clear(self) -> None:
         """Clear stored marketing OAuth tokens and any pending CSRF state."""
@@ -133,17 +138,12 @@ class GoogleMarketingOAuthStore:
 
     def create_state(self) -> str:
         state = secrets.token_urlsafe(32)
-        self.oauth_dir.mkdir(parents=True, exist_ok=True)
         payload = {
             "state": state,
             "created_at": time.time(),
             "expires_at": time.time() + STATE_TTL_SEC,
         }
-        self.state_path.write_text(json.dumps(payload), encoding="utf-8")
-        try:
-            os.chmod(self.state_path, 0o600)
-        except OSError:
-            pass
+        atomic_write_text(self.state_path, json.dumps(payload), mode=0o600)
         return state
 
     def validate_state(self, state: str) -> bool:
@@ -154,29 +154,38 @@ class GoogleMarketingOAuthStore:
             data = json.loads(self.state_path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
             return False
-        if str(data.get("state") or "") != state:
+        if not isinstance(data, dict):
             return False
-        if time.time() > float(data.get("expires_at") or 0):
+        expected = str(data.get("state") or "")
+        if not expected or not hmac.compare_digest(expected, str(state)):
             return False
-        return True
+        try:
+            expires_at = float(data.get("expires_at") or 0)
+        except (TypeError, ValueError):
+            return False
+        return math.isfinite(expires_at) and time.time() <= expires_at
 
     def clear_state(self) -> None:
-        if self.state_path.is_file():
-            self.state_path.unlink()
+        self.state_path.unlink(missing_ok=True)
 
     def consume_state(self, state: str) -> bool:
         """Validate then delete only on success (or expired matching state)."""
         if not self.validate_state(state):
             # Drop only if expired *and* state matches (stale legitimate callback)
-            if self.state_path.is_file():
+            if state and self.state_path.is_file():
                 try:
                     data = json.loads(self.state_path.read_text(encoding="utf-8"))
                 except (json.JSONDecodeError, OSError):
                     return False
-                if str(data.get("state") or "") == state and time.time() > float(
-                    data.get("expires_at") or 0
-                ):
-                    self.clear_state()
+                if isinstance(data, dict):
+                    expected = str(data.get("state") or "")
+                    try:
+                        exp = float(data.get("expires_at") or 0)
+                        expired = not math.isfinite(exp) or time.time() > exp
+                    except (TypeError, ValueError):
+                        expired = False
+                    if expected and hmac.compare_digest(expected, str(state)) and expired:
+                        self.clear_state()
             return False
         self.clear_state()
         return True
@@ -201,9 +210,10 @@ def build_authorize_url(*, include_edit: bool = False) -> tuple[str, str]:
 
 def exchange_code(code: str) -> GoogleMarketingTokenBundle:
     """Exchange auth code. Mock tokens only when AZOM_USE_MOCK is on."""
+    clean_code = str(code or "").strip()
     store = GoogleMarketingOAuthStore()
     if _is_mock():
-        if code not in {"mock", "mock-access"} and not code:
+        if not clean_code:
             raise ValueError("Mock OAuth requires code=mock")
         bundle = GoogleMarketingTokenBundle(
             access_token="mock-access",
@@ -215,28 +225,69 @@ def exchange_code(code: str) -> GoogleMarketingTokenBundle:
         )
         store.save_tokens(bundle)
         return bundle
-    if code == "mock":
+    if not clean_code or clean_code == "mock":
         raise ValueError("Mock OAuth code rejected when AZOM_USE_MOCK is off")
-    resp = requests.post(
-        TOKEN_URL,
-        data={
-            "code": code,
-            "client_id": get_env("GOOGLE_OAUTH_CLIENT_ID") or "",
-            "client_secret": get_env("GOOGLE_OAUTH_CLIENT_SECRET") or "",
-            "redirect_uri": google_marketing_redirect_uri(),
-            "grant_type": "authorization_code",
-        },
-        timeout=30,
-    )
-    resp.raise_for_status()
-    data = resp.json()
-    access_token = str(data.get("access_token") or "")
+    client_id = (get_env("GOOGLE_OAUTH_CLIENT_ID") or "").strip()
+    client_secret = (get_env("GOOGLE_OAUTH_CLIENT_SECRET") or "").strip()
+    if not client_id or not client_secret:
+        raise SecurityError("GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET required")
+    try:
+        resp = requests.post(
+            TOKEN_URL,
+            data={
+                "code": clean_code,
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "redirect_uri": google_marketing_redirect_uri(),
+                "grant_type": "authorization_code",
+            },
+            timeout=30,
+        )
+    except requests.RequestException as exc:
+        raise SecurityError(
+            _redact_error_text(f"Google marketing OAuth transport error: {exc}")
+        ) from exc
+    try:
+        status = getattr(resp, "status_code", None)
+        if isinstance(status, int) and status >= 400:
+            raise SecurityError(
+                f"Google marketing token exchange failed (HTTP {status})"
+            )
+        raise_for_status = getattr(resp, "raise_for_status", None)
+        if callable(raise_for_status):
+            try:
+                raise_for_status()
+            except requests.RequestException as exc:
+                raise SecurityError(
+                    _redact_error_text(f"Google marketing token exchange failed: {exc}")
+                ) from exc
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise SecurityError("Google marketing token response was not valid JSON") from exc
+    finally:
+        close = getattr(resp, "close", None)
+        if callable(close):
+            close()
+    if not isinstance(data, dict):
+        raise SecurityError("Google marketing token response had unexpected shape")
+    access_token = str(data.get("access_token") or "").strip()
     if not access_token:
         raise SecurityError("Google marketing token response missing access_token")
+    existing = store.load_tokens()
+    refresh_token = str(data.get("refresh_token") or "").strip() or (
+        existing.refresh_token if existing else ""
+    )
+    try:
+        expires_in = float(data.get("expires_in") or 3600)
+        if not math.isfinite(expires_in) or expires_in <= 0:
+            expires_in = 3600.0
+    except (TypeError, ValueError):
+        expires_in = 3600.0
     bundle = GoogleMarketingTokenBundle(
         access_token=access_token,
-        refresh_token=str(data.get("refresh_token") or ""),
-        expires_at=time.time() + float(data.get("expires_in") or 3600),
+        refresh_token=refresh_token,
+        expires_at=time.time() + expires_in,
         token_type=str(data.get("token_type") or "Bearer"),
         scope=str(data.get("scope") or SCOPES),
     )

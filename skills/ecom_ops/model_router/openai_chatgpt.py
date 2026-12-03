@@ -14,6 +14,8 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
+import math
 import os
 import re
 import secrets
@@ -41,11 +43,14 @@ from ecom_ops.model_router.errors import (
     ModelAuthError,
     ModelConfigError,
     ModelRateLimitError,
+    ModelRouteError,
     ModelUnavailableError,
 )
 from ecom_ops.model_router.profiles import bump_config_epoch
 from ecom_ops.model_router.store import ModelSession, ModelSessionStore, atomic_write_text
 from ecom_ops.telemetry import Telemetry, default_telemetry
+
+_logger = logging.getLogger(__name__)
 
 RESPONSES_URL = "https://api.openai.com/v1/responses"
 MODELS_URL = "https://api.openai.com/v1/models"
@@ -114,8 +119,8 @@ def _default_host_id(*, create: bool = False) -> str:
             existing = path.read_text(encoding="utf-8").strip()
             if _is_valid_host_id_uri(existing):
                 return existing
-    except OSError:
-        pass
+    except OSError as exc:
+        _logger.debug("Unable to read openai_siwc_host_id: %s", type(exc).__name__)
     if not create:
         return ""
     generated = f"urn:uuid:{uuid.uuid4()}"
@@ -404,7 +409,7 @@ def is_loopback_redirect_uri(uri: str) -> bool:
 
 def extract_authorization_code(callback_url: str) -> str:
     """Pull an OAuth code from a callback URL. Do not log the URL."""
-    match = re.search(r"[?&]code=([^&#]+)", callback_url or "")
+    match = re.search(r"(?:^|[?&])code=([^&#]+)", callback_url or "")
     if not match:
         raise ModelAuthError("OAuth callback did not contain an authorization code")
     return unquote(match.group(1))
@@ -730,6 +735,8 @@ class OpenAIChatGPTOAuthRoute:
             expires_in = float(data.get("expires_in") or 0)
         except (TypeError, ValueError):
             expires_in = 0.0
+        if not math.isfinite(expires_in) or expires_in < 0:
+            expires_in = 0.0
         return ModelSession(
             provider=self.provider,
             account_id=self.account_id,
@@ -823,14 +830,7 @@ class OpenAIChatGPTOAuthRoute:
         process already stored a newer generation, use that instead.
         """
         try:
-            lock_ctx = self.store.lock()
-        except Exception as exc:
-            raise ModelUnavailableError(
-                "ChatGPT OAuth session lock unavailable",
-                code="lock_timeout",
-            ) from exc
-        try:
-            with lock_ctx:
+            with self.store.lock():
                 current = self.store.load()
                 if not current:
                     raise ModelAuthError("No ChatGPT OAuth session to refresh")
@@ -897,7 +897,7 @@ class OpenAIChatGPTOAuthRoute:
                         code="persist_failed",
                     ) from exc
                 return refreshed
-        except TimeoutError as exc:
+        except (TimeoutError, OSError) as exc:
             raise ModelUnavailableError(
                 "ChatGPT OAuth session lock timed out",
                 code="lock_timeout",
@@ -1082,14 +1082,18 @@ class OpenAIChatGPTOAuthRoute:
                             if on_first_delta:
                                 try:
                                     on_first_delta()
-                                except Exception:
-                                    pass
+                                except ModelRouteError:
+                                    raise
+                                except Exception as exc:
+                                    _logger.debug("on_first_delta callback failed: %s", type(exc).__name__)
                         parts.append(delta)
                         if on_text_delta:
                             try:
                                 on_text_delta(delta)
-                            except Exception:
-                                pass
+                            except ModelRouteError:
+                                raise
+                            except Exception as exc:
+                                _logger.debug("on_text_delta callback failed: %s", type(exc).__name__)
                 elif event_type == "response.output_text.done":
                     text = event.get("text")
                     if isinstance(text, str):
@@ -1188,7 +1192,7 @@ class OpenAIChatGPTOAuthRoute:
                         "ChatGPT Responses stream failed",
                         code=safe_code or "response_failed",
                     )
-        except (ModelRateLimitError, ModelUnavailableError):
+        except (ModelRouteError, ModelRateLimitError, ModelUnavailableError):
             raise
         except requests.RequestException as exc:
             raise ModelUnavailableError("ChatGPT stream interrupted", code="stream_error") from exc
@@ -1233,69 +1237,75 @@ class OpenAIChatGPTOAuthRoute:
         )
         access_token, rejected_generation = self._ensure_access_token_with_generation()
         response = self._post_responses(access_token, payload, request.timeout)
-        if response.status_code == 401:
-            response.close()
-            _emit_phase(
-                request,
-                {"phase": "oauth_refresh", "route_id": self.route_id},
-            )
-            refreshed = self._refresh_session(rejected_generation=rejected_generation)
-            access_token = refreshed.access_token
-            response = self._post_responses(access_token, payload, request.timeout)
+        try:
             if response.status_code == 401:
                 response.close()
-                raise ModelAuthError("ChatGPT Responses rejected the refreshed token")
-        for _ in range(2):
-            if response.status_code != 400:
-                break
-            err_code, err_param = _extract_response_error_meta(response)
-            if err_code in _UNKNOWN_MODEL_ERROR_CODES or err_param == "model":
-                break
-            drop_keys: tuple[str, ...] = ()
-            if "tools" in payload and (
-                err_param in {"tools", "tool_choice"}
-                or "tools" in err_param
-                or (err_code == "unsupported_parameter" and err_param != "reasoning")
-            ):
-                drop_keys = ("tools", "tool_choice")
-            elif "reasoning" in payload and (
-                err_param == "reasoning"
-                or "reasoning" in err_param
-                or err_code == "unsupported_parameter"
-            ):
-                drop_keys = ("reasoning",)
-            if not drop_keys:
-                break
+                _emit_phase(
+                    request,
+                    {"phase": "oauth_refresh", "route_id": self.route_id},
+                )
+                refreshed = self._refresh_session(rejected_generation=rejected_generation)
+                access_token = refreshed.access_token
+                response = self._post_responses(access_token, payload, request.timeout)
+                if response.status_code == 401:
+                    response.close()
+                    raise ModelAuthError("ChatGPT Responses rejected the refreshed token")
+            for _ in range(2):
+                if response.status_code != 400:
+                    break
+                err_code, err_param = _extract_response_error_meta(response)
+                if err_code in _UNKNOWN_MODEL_ERROR_CODES or err_param == "model":
+                    break
+                drop_keys: tuple[str, ...] = ()
+                if "tools" in payload and (
+                    err_param in {"tools", "tool_choice"}
+                    or "tools" in err_param
+                    or (err_code == "unsupported_parameter" and err_param != "reasoning")
+                ):
+                    drop_keys = ("tools", "tool_choice")
+                elif "reasoning" in payload and (
+                    err_param == "reasoning"
+                    or "reasoning" in err_param
+                    or err_code == "unsupported_parameter"
+                ):
+                    drop_keys = ("reasoning",)
+                if not drop_keys:
+                    break
+                response.close()
+                payload = {k: v for k, v in payload.items() if k not in drop_keys}
+                response = self._post_responses(access_token, payload, request.timeout)
+            if response.status_code == 429:
+                err_code, _ = _extract_response_error_meta(response)
+                retry_raw = getattr(response, "headers", {}).get("Retry-After") if getattr(response, "headers", None) else None
+                retry_after = None
+                if retry_raw is not None:
+                    try:
+                        parsed_ra = float(str(retry_raw).strip())
+                        if math.isfinite(parsed_ra) and parsed_ra >= 0:
+                            retry_after = parsed_ra
+                    except (TypeError, ValueError):
+                        retry_after = None
+                response.close()
+                raise ModelRateLimitError(
+                    "ChatGPT Responses rate limit reached",
+                    code=err_code or "rate_limited",
+                    retry_after=retry_after,
+                )
+            if response.status_code == 403:
+                response.close()
+                raise ModelAuthError("ChatGPT Responses authorization denied", code="forbidden")
+            if response.status_code >= 400:
+                status = response.status_code
+                err_code, err_param = _extract_response_error_meta(response)
+                response.close()
+                if status == 404 or err_code in _UNKNOWN_MODEL_ERROR_CODES or err_param == "model":
+                    code = "unknown_model"
+                else:
+                    code = err_code or f"http_{status}"
+                raise ModelUnavailableError(f"ChatGPT Responses request rejected ({status})", code=code)
+        except Exception:
             response.close()
-            payload = {k: v for k, v in payload.items() if k not in drop_keys}
-            response = self._post_responses(access_token, payload, request.timeout)
-        if response.status_code == 429:
-            err_code, _ = _extract_response_error_meta(response)
-            retry_raw = getattr(response, "headers", {}).get("Retry-After") if getattr(response, "headers", None) else None
-            retry_after = None
-            if retry_raw is not None:
-                try:
-                    retry_after = float(str(retry_raw).strip())
-                except (TypeError, ValueError):
-                    retry_after = None
-            response.close()
-            raise ModelRateLimitError(
-                "ChatGPT Responses rate limit reached",
-                code=err_code or "rate_limited",
-                retry_after=retry_after,
-            )
-        if response.status_code == 403:
-            response.close()
-            raise ModelAuthError("ChatGPT Responses authorization denied", code="forbidden")
-        if response.status_code >= 400:
-            status = response.status_code
-            err_code, err_param = _extract_response_error_meta(response)
-            response.close()
-            if status == 404 or err_code in _UNKNOWN_MODEL_ERROR_CODES or err_param == "model":
-                code = "unknown_model"
-            else:
-                code = err_code or f"http_{status}"
-            raise ModelUnavailableError(f"ChatGPT Responses request rejected ({status})", code=code)
+            raise
 
         on_first_delta = (
             (

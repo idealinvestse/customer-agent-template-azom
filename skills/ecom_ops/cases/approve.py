@@ -11,7 +11,7 @@ from ecom_ops.cases.results import ACTIVE_CASE_STATUSES, CaseActionResult
 from ecom_ops.profile import load_profile
 from ecom_ops.rbac import AccessDenied, Actor, Permission, require_permission, resolve_actor
 from ecom_ops.runtime_profile import null_send_active
-from ecom_ops.security import SecurityError
+from ecom_ops.security import SecurityError, validate_site
 
 _log = logging.getLogger("ecom_ops.cases")
 
@@ -67,6 +67,7 @@ def approve_and_send(
                 case=case.to_dict(),
             )
 
+        validated_site = validate_site(case.site)
         prior_status = case.status
         claimed = svc.store.claim_for_send(case_id)
         if not claimed:
@@ -99,16 +100,20 @@ def approve_and_send(
         _, parsed_to = parseaddr(raw_from)
         to_addr = parsed_to.strip() if "@" in parsed_to else raw_from
 
-        send = svc.mail.send(
-            to=to_addr,
-            subject=subject,
-            body=body,
-            site=case.site,
-            actor=actor_obj,
-            required_permission=Permission.CASE_REPLY,
-            in_reply_to=in_reply_to,
-            references_header=references_header,
-        )
+        try:
+            send = svc.mail.send(
+                to=to_addr,
+                subject=subject,
+                body=body,
+                site=validated_site,
+                actor=actor_obj,
+                required_permission=Permission.CASE_REPLY,
+                in_reply_to=in_reply_to,
+                references_header=references_header,
+            )
+        except (AccessDenied, SecurityError):
+            svc.store.release_send_claim(case_id, status=prior_status)
+            raise
         if not send.ok:
             if send.uncertain:
                 fresh = svc.store.get(case_id) or claimed

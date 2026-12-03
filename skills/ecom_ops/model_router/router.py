@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import time
@@ -41,6 +42,7 @@ from ecom_ops.model_router.xai_api_key import XaiApiKeyRoute
 from ecom_ops.model_router.xai_grok_build import XaiGrokBuildRoute
 from ecom_ops.telemetry import Telemetry, default_telemetry
 
+_logger = logging.getLogger(__name__)
 DEFAULT_ROUTE_ORDER = "chatgpt_oauth,xai_grok_build,xai_api_key,openrouter"
 ROUTE_IDS = ("chatgpt_oauth", "xai_grok_build", "xai_api_key", "openrouter")
 TEST_PROMPT = "Reply with the single word PONG. Do not call tools."
@@ -290,8 +292,8 @@ class ModelRouter:
                     sess = store.load()
                     if sess is not None:
                         return base * 10000 + int(sess.generation or 0)
-                except Exception:
-                    pass
+                except (OSError, ValueError, TypeError) as exc:
+                    _logger.debug("Failed loading chatgpt_oauth auth_epoch: %s", type(exc).__name__)
         return base
 
     def _default_model_for(self, route: Any) -> str:
@@ -299,14 +301,14 @@ class ModelRouter:
         if callable(fn):
             try:
                 return str(fn() or "").strip()
-            except Exception:
-                pass
+            except Exception as exc:
+                _logger.debug("route._model() lookup failed: %s", type(exc).__name__)
         try:
             st = route.status()
             if isinstance(st, dict) and st.get("model"):
                 return str(st["model"]).strip()
-        except Exception:
-            pass
+        except Exception as exc:
+            _logger.debug("route.status() lookup failed: %s", type(exc).__name__)
         return ""
 
     def routes(self) -> dict[str, Any]:
@@ -591,7 +593,7 @@ class ModelRouter:
         primary_error_code = ""
         attempts = 0
         schema_escalated = False
-        skipped_transient: list[tuple[MountSlot, Any, str]] = []
+        skipped_transient: list[tuple[int, MountSlot, Any, str]] = []
 
         def _build_slot_request(slot: MountSlot, route: Any) -> tuple[ModelRequest, str]:
             caps = self._route_capabilities(route)
@@ -727,6 +729,7 @@ class ModelRouter:
                         model=served_model,
                         latency_ms=elapsed,
                         attempt_index=attempts,
+                        tools_supplied=(request.tools is not None),
                     )
                     errors.append(f"{norm_rid}/{slot.slot_id}: ModelSchemaError")
                     if (
@@ -737,6 +740,7 @@ class ModelRouter:
                         and (phase_deadline - time.monotonic()) > 8.0
                     ):
                         schema_escalated = True
+                        self._reset_partial_stream(request)
                         return None
                     raise schema_exc
 
@@ -831,7 +835,7 @@ class ModelRouter:
                     },
                 )
                 if br_state == "open":
-                    skipped_transient.append((slot, route, slot_model))
+                    skipped_transient.append((idx, slot, route, slot_model))
                 continue
 
             res = _try_slot(slot, route, idx=idx)
@@ -840,8 +844,8 @@ class ModelRouter:
 
         # All-open safety valve: if all configured routes were transiently open and none ran, allow 1 probe.
         if attempts == 0 and skipped_transient and allow_fallback:
-            slot, route, _ = skipped_transient[0]
-            res = _try_slot(slot, route, idx=0, bypass_breaker=True)
+            orig_idx, slot, route, _ = skipped_transient[0]
+            res = _try_slot(slot, route, idx=orig_idx, bypass_breaker=True)
             if res is not None:
                 return res
 
@@ -1018,8 +1022,8 @@ class ModelRouter:
         if request.on_text_reset:
             try:
                 request.on_text_reset()
-            except Exception:
-                pass
+            except Exception as exc:
+                _logger.debug("on_text_reset callback failed: %s", type(exc).__name__)
 
 
 _router: ModelRouter | None = None

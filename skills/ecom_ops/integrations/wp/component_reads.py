@@ -15,12 +15,16 @@ if TYPE_CHECKING:
     from ecom_ops.wp_ops.models import Site
 
 _FACADE_MODULE = "ecom_ops.integrations.wp_component_reads"
+_ORIG_ATTRS: dict[str, Any] = {}
 
 
 def _facade_attr(name: str, default: Any) -> Any:
     facade = sys.modules.get(_FACADE_MODULE)
     if facade is not None and hasattr(facade, name):
-        return getattr(facade, name)
+        facade_val = getattr(facade, name)
+        orig = _ORIG_ATTRS.get(name)
+        if orig is None or facade_val is not orig:
+            return facade_val
     return default
 
 
@@ -82,17 +86,20 @@ def woo_client_for_site(
 
 
 _client_for_site = wp_client_for_site
+_ORIG_ATTRS["wp_client_for_site"] = wp_client_for_site
 
 
 def load_theme_rows(*, site: Site | None = None) -> list[dict[str, str]]:
     client = _facade_attr("wp_client_for_site", wp_client_for_site)(site)
-    assert client is not None
+    if client is None:
+        raise RuntimeError("WordPress credentials unavailable for site")
     return [_public_row(row) for row in client.list_themes() if isinstance(row, dict)]
 
 
 def load_plugin_rows(*, site: Site | None = None) -> list[dict[str, str]]:
     client = _facade_attr("wp_client_for_site", wp_client_for_site)(site)
-    assert client is not None
+    if client is None:
+        raise RuntimeError("WordPress credentials unavailable for site")
     return [_public_row(row) for row in client.list_plugins() if isinstance(row, dict)]
 
 

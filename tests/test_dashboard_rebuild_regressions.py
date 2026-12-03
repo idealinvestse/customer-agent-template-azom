@@ -737,3 +737,157 @@ def test_wp_review_live_overlay_and_site_workspaces_csp_clean(rebuild_env):
         audit.feed(html)
         assert not audit.bad_scripts, f"{url} had inline scripts: {audit.bad_scripts}"
         assert not audit.inline_events, f"{url} had inline on* handlers: {audit.inline_events}"
+
+
+def test_all_templates_enforce_csrf_and_noopener():
+    import re
+
+    tdir = DASH_DIR / "templates"
+    post_forms = 0
+    for tpl in sorted(tdir.rglob("*.html")):
+        txt = tpl.read_text(encoding="utf-8")
+        for match in re.finditer(r"<form\b[^>]*>(.*?)</form>", txt, re.S | re.I):
+            opening_tag = match.group(0).split(">", 1)[0]
+            if re.search(r"method\s*=\s*[\"\']?post", opening_tag, re.I):
+                post_forms += 1
+                body = match.group(1)
+                assert 'name="_csrf"' in body or "name='_csrf'" in body, (
+                    f"Missing CSRF hidden input in {tpl}: {opening_tag}"
+                )
+        for match in re.finditer(r"<[^>]*target\s*=\s*[\"\']?_blank[^>]*>", txt, re.I):
+            assert "noopener" in match.group(0).lower(), (
+                f"Missing rel=noopener in {tpl}: {match.group(0)}"
+            )
+    assert post_forms >= 130
+
+
+def test_case_queue_filter_blocks_query_injection_on_redirect(rebuild_env):
+    client = rebuild_env["client"]
+    oscar_hdrs = _auth_with_csrf(client, "oscar")
+
+    resp = client.post(
+        "/cases/poll",
+        headers=oscar_hdrs,
+        data={"q_status": "open&msg=FakeSuccess"},
+    )
+    assert resp.status_code == 302
+    loc = resp.headers["Location"]
+    assert "status=open,escalated" in loc
+    assert "FakeSuccess" not in loc
+
+
+def test_telemetry_and_interact_scrub_secrets_and_reject_empty_escalate(rebuild_env, monkeypatch):
+    client = rebuild_env["client"]
+    data_dir = rebuild_env["data_dir"]
+    oscar_hdrs = _auth_with_csrf(client, "oscar")
+
+    (data_dir / "telemetry.jsonl").write_text(
+        json.dumps(
+            {
+                "ts": "2026-12-03T12:00:00Z",
+                "action": "llm_chat",
+                "meta": {
+                    "route_id": "openrouter",
+                    "note": "https://apiuser:supersecretpass@example.com/hook",
+                    "private_key_id": "should-not-appear",
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    tel_resp = client.get("/telemetry", headers=oscar_hdrs)
+    assert tel_resp.status_code == 200
+    tel_text = tel_resp.get_data(as_text=True)
+    assert "supersecretpass" not in tel_text
+    assert "should-not-appear" not in tel_text
+
+    # Empty escalate must fail cleanly without writing an escalation ticket
+    esc_resp = client.post(
+        "/interact",
+        headers=oscar_hdrs,
+        data={"action": "escalate", "message": "", "draft": ""},
+    )
+    assert esc_resp.status_code == 302
+    esc_file = data_dir / "escalations.jsonl"
+    assert not esc_file.exists() or esc_file.read_text(encoding="utf-8").strip() == ""
+
+    # Exception messages on /interact must scrub credentials even for Oscar
+    from ecom_ops.actions.support import SupportService
+
+    def _boom(self, *args, **kwargs):
+        raise RuntimeError("Upstream failed at https://user:secretpw123@api.example.com/v1")
+
+    monkeypatch.setattr(SupportService, "handle", _boom)
+    err_resp = client.post(
+        "/interact",
+        headers={**oscar_hdrs, "Content-Type": "application/json"},
+        json={"message": "Hej var är min order?"},
+    )
+    assert err_resp.status_code == 500
+    body_text = err_resp.get_data(as_text=True)
+    assert "secretpw123" not in body_text
+
+
+def test_unhandled_500_never_leaks_tracebacks(rebuild_env):
+    app = rebuild_env["app"]
+    client = rebuild_env["client"]
+    oscar_hdrs = _basic_headers("oscar")
+
+    @app.route("/_test_boom_500")
+    def _boom_route():
+        raise RuntimeError("SECRET_INTERNAL_STACK_DETAIL_12345")
+
+    app.config["TESTING"] = False
+    app.config["PROPAGATE_EXCEPTIONS"] = False
+    resp = client.get(
+        "/_test_boom_500",
+        headers={**oscar_hdrs, "Accept": "text/html"},
+    )
+    assert resp.status_code == 500
+    body = resp.get_data(as_text=True)
+    assert "SECRET_INTERNAL_STACK_DETAIL_12345" not in body
+    assert "Traceback" not in body
+
+
+def test_wp_files_propose_failure_sets_flash_banner(rebuild_env):
+    client = rebuild_env["client"]
+    oscar_hdrs = _auth_with_csrf(client, "oscar")
+
+    resp = client.post(
+        "/wp/mock-staging/files/propose",
+        headers=oscar_hdrs,
+        data={
+            "kind": "theme",
+            "slug": "nonexistent-theme",
+            "path": "../escape.php",
+            "content": "<?php echo 1;",
+        },
+        follow_redirects=True,
+    )
+    assert resp.status_code == 200
+    html = resp.get_data(as_text=True)
+    assert "az-flash-error" in html
+
+
+def test_seo_safe_service_call_does_not_swallow_access_denied(rebuild_env, monkeypatch):
+    from ecom_ops.rbac import AccessDenied
+
+    client = rebuild_env["client"]
+    oscar_hdrs = _basic_headers("oscar")
+
+    import seo_routes
+
+    class _DeniedSeoService:
+        def vet_link_vendors(self, **kwargs):
+            raise AccessDenied("denied by policy")
+
+    monkeypatch.setattr(seo_routes, "_seo_service", lambda: _DeniedSeoService())
+    resp = client.get("/seo/vendors", headers=oscar_hdrs)
+    assert resp.status_code == 403
+
+
+def test_dashboard_route_count_preserved(rebuild_env):
+    app = rebuild_env["app"]
+    rules = [r for r in app.url_map.iter_rules() if r.endpoint != "static"]
+    assert len(rules) == 166

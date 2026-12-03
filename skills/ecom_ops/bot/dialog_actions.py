@@ -9,7 +9,12 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from ecom_ops.security import ALLOWED_ORDER_STATUSES, validate_order_id, validate_order_status
+from ecom_ops.security import (
+    ALLOWED_ORDER_STATUSES,
+    SecurityError,
+    validate_order_id,
+    validate_order_status,
+)
 
 # Common Swedish/English status phrases → Woo status
 _STATUS_ALIASES: dict[str, str] = {
@@ -292,7 +297,7 @@ def parse_product_desc_intent(
     if m and m.group(2):
         try:
             return {"product_id": validate_order_id(m.group(2)), "language": resolved_lang}
-        except Exception:
+        except (ValueError, SecurityError):
             pass
     # Soft match: product-desc keywords + any number
     if re.search(

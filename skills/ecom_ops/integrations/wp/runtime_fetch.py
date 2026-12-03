@@ -81,13 +81,38 @@ def _facade_attr(name: str, default: Any) -> Any:
     return default
 
 
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _safe_is_symlink(path: Path) -> bool:
+    try:
+        return path.is_symlink()
+    except OSError:
+        return False
+
+
 def default_dest() -> Path:
     """Return the runtime directory outside the repository."""
     if sys.platform == "win32":
-        root = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        root = (os.environ.get("LOCALAPPDATA") or "").strip()
+        if not root:
+            try:
+                root = str(Path.home() / "AppData" / "Local")
+            except RuntimeError:
+                root = str(Path.cwd())
         return Path(root) / "azom" / "wp-runtime"
-    configured = os.environ.get("XDG_DATA_HOME")
-    base = Path(configured) if configured else Path.home() / ".local" / "share"
+    configured = (os.environ.get("XDG_DATA_HOME") or "").strip()
+    if configured:
+        base = Path(configured)
+    else:
+        try:
+            base = Path.home() / ".local" / "share"
+        except RuntimeError:
+            base = Path.cwd()
     return base / "azom" / "wp-runtime"
 
 
@@ -181,7 +206,7 @@ def extract_zip(archive: Path, dest: Path) -> None:
 def probe_php(binary: Path, runner=None) -> str:
     """Run php -v with a reduced environment. The banner must name the pin."""
     binary = Path(binary)
-    if binary.is_symlink() or not binary.is_file():
+    if _safe_is_symlink(binary) or not _safe_is_file(binary):
         raise RuntimeFetchError("php_probe_failed")
     env = probe_subprocess_env()
     run = runner or subprocess.run
@@ -243,7 +268,7 @@ def check_runtime(dest: Path, *, system: str | None = None, machine: str | None 
     dest = Path(dest)
     _refuse_dest(dest)
     path = dest / "runtime.json"
-    if not path.is_file():
+    if not _safe_is_file(path):
         raise RuntimeFetchError("manifest_missing")
     data = _read_manifest(path)
     _assert_manifest(data, dest, pins)
@@ -286,7 +311,7 @@ def resolve_php_from_manifest(
     if not raw:
         return None
     binary = Path(raw)
-    if binary.is_symlink() or not binary.is_file():
+    if _safe_is_symlink(binary) or not _safe_is_file(binary):
         return None
     return binary
 
@@ -527,7 +552,7 @@ def _manifest(dest: Path, pins: dict) -> dict:
 
 def _matching_manifest(dest: Path, pins: dict, probe) -> dict | None:
     path = dest / "runtime.json"
-    if not path.is_file():
+    if not _safe_is_file(path):
         return None
     try:
         data = _read_manifest(path)
@@ -595,9 +620,10 @@ def _refuse_dest(dest: Path) -> None:
         raise RuntimeFetchError("dest_refused")
     try:
         exists = dest.exists()
+        is_dir = dest.is_dir() if exists else True
     except OSError:
         raise RuntimeFetchError("dest_refused") from None
-    if exists and not dest.is_dir():
+    if exists and not is_dir:
         raise RuntimeFetchError("dest_refused")
 
 

@@ -13,6 +13,7 @@ Provides:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -35,6 +36,8 @@ from ecom_ops.bot.wp_intents import (
 from ecom_ops.research.sanitizer import frame_untrusted_web_data, sanitize_untrusted_text
 from ecom_ops.shop_intel import SHOP_INTEL_INTENT_RE
 from ecom_ops.wp_ops.pii import contains_real_pii
+
+log = logging.getLogger(__name__)
 
 
 class DialogMode(StrEnum):
@@ -92,8 +95,8 @@ def resolve_review_plan_status(
                 live_status = str(row.get("status") or "").strip().lower()
                 if live_status:
                     return live_status
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("ReviewPlans lookup skipped for %s (%s)", eff_plan, type(exc).__name__)
     if isinstance(review, Mapping):
         fallback = str(review.get("status") or review.get("plan_status") or "").strip().lower()
         if fallback:
@@ -312,6 +315,22 @@ def _enforce_scratchpad_budget(pad: dict[str, Any], *, max_bytes: int = TASK_SCR
         ws["preview_noop_reason"] = str(ws.get("preview_noop_reason") or "")[:48]
     if isinstance(attempts, list) and _encoded_size(pad) > max_bytes:
         pad["attempts_log"] = attempts[-1:]
+    if _encoded_size(pad) <= max_bytes:
+        return pad
+
+    # 6. Hard ceiling guard for multi-byte UTF-8 or long paths/selectors
+    if isinstance(attempts, list):
+        pad["attempts_log"] = []
+    if isinstance(vf, dict):
+        vf["read_files"] = []
+        vf["template"] = str(vf.get("template") or "")[:40]
+        vf["theme_slug"] = str(vf.get("theme_slug") or "")[:40]
+    if isinstance(ws, dict):
+        ws["modified_files"] = []
+        ws["preview_noop_reason"] = ""
+    if _encoded_size(pad) > max_bytes:
+        pad["focus_selector"] = str(pad.get("focus_selector") or "")[:60]
+        pad["preview_path"] = str(pad.get("preview_path") or "")[:80]
     return pad
 
 
