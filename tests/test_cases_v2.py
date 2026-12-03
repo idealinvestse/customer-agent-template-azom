@@ -456,3 +456,51 @@ def test_bulk_close_closes_open_cases_without_send(
     assert case_store.get(a.id).status == "closed"
     assert case_store.get(b.id).status == "closed"
     assert mail_client.transport.calls == before_calls
+
+
+def test_retention_rejects_zero_days_and_approve_releases_claim_on_pretransport_error(
+    case_store, mail_client, telemetry, escalation
+):
+    from ecom_ops.cases.retention import count_eligible_cases, purge_closed_cases
+    from ecom_ops.security import SecurityError
+
+    # retention_days=0 must be rejected rather than falling back to 90 days
+    res_zero = purge_closed_cases(store=case_store, retention_days=0)
+    assert res_zero.ok is False
+    assert "retention_days must be >= 1" in res_zero.message
+    with pytest.raises(ValueError, match="retention_days must be >= 1"):
+        count_eligible_cases(store=case_store, retention_days=0)
+
+    # Pre-transport SecurityError from mail.send must release the send claim
+    svc = CaseService(
+        store=case_store,
+        mail_client=mail_client,
+        telemetry=telemetry,
+        escalation=escalation,
+    )
+    case = case_store.create_case(
+        mailbox_id="support_default",
+        subject="Order 1001",
+        from_addr="kund@example.com",
+        body="Status?",
+        category="order_status",
+        draft_reply="Hej, vi kollar!",
+        order_id="1001",
+        message_id="<pretransport-err@x>",
+    )
+
+    def _boom_send(**_kwargs):
+        raise SecurityError("invalid recipient pre-transport")
+
+    svc.mail.send = _boom_send  # type: ignore[method-assign]
+    res = svc.approve_and_send(case.id, actor="jonatan")
+    assert res.ok is False
+    assert "invalid recipient" in res.message
+    assert case_store.get(case.id).status == "open"
+
+    # Invalid site on case fails validation before claiming at all
+    with case_store._conn() as conn:
+        conn.execute("UPDATE cases SET site = '../bad-site' WHERE id = ?", (case.id,))
+    res_bad_site = svc.approve_and_send(case.id, actor="jonatan")
+    assert res_bad_site.ok is False
+    assert case_store.get(case.id).status == "open"

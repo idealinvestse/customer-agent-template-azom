@@ -5,6 +5,7 @@ from __future__ import annotations
 import html as html_lib
 import html.parser
 import json
+import logging
 import re
 import sys
 from typing import Any
@@ -22,6 +23,8 @@ from ecom_ops.seo.policy import (
     is_generic_anchor,
     is_generic_filename,
 )
+
+_log = logging.getLogger("ecom_ops.seo.html_audit")
 
 
 def _resolve_tech(name: str, local_val: Any, orig_val: Any) -> Any:
@@ -440,8 +443,8 @@ def analyze_html_seo(
     try:
         parser.feed(str(html_text or ""))
         parser.close()
-    except Exception:
-        pass
+    except Exception as exc:
+        _log.debug("html_seo_parse_incomplete", extra={"url": url, "error": str(exc)[:160]})
 
     title = " ".join("".join(parser.title_parts).split()).strip()
     meta_desc = " ".join(parser.meta_description.split()).strip()

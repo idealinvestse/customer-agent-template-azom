@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -34,6 +35,8 @@ from ecom_ops.research.models import SearchPolicyError
 from ecom_ops.research.sanitizer import sanitize_untrusted_text
 from ecom_ops.research.store import authorize_target_ref
 from ecom_ops.telemetry import Telemetry, default_telemetry
+
+_log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -875,7 +878,8 @@ class MarketingService:
             return 45
         try:
             return len(self._woo_orders_in_window(days=days))
-        except Exception:
+        except Exception as exc:
+            _log.warning("marketing_woo_purchase_count_failed", extra={"days": days, "error": str(exc)[:160]})
             return 0
 
     def _woo_revenue(self, *, days: int) -> float:
@@ -892,7 +896,8 @@ class MarketingService:
                 except (TypeError, ValueError):
                     continue
             return round(total, 2)
-        except Exception:
+        except Exception as exc:
+            _log.warning("marketing_woo_revenue_failed", extra={"days": days, "error": str(exc)[:160]})
             return 0.0
 
     @staticmethod

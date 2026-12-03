@@ -170,6 +170,7 @@ class ResearchWorkerPool:
         session_ctx = session_fn() if callable(session_fn) else nullcontext()
         with session_ctx:
             while not self._stop.is_set():
+                self._wakeup.clear()
                 try:
                     max_conc = load_research_config().budgets.max_concurrent_jobs
                     job = self.store.claim_next(
@@ -183,7 +184,6 @@ class ResearchWorkerPool:
 
                 if job is None:
                     self._wakeup.wait(timeout=self.poll_interval_s)
-                    self._wakeup.clear()
                     continue
 
                 try:
@@ -195,6 +195,20 @@ class ResearchWorkerPool:
                         type(exc).__name__,
                     )
                     try:
+                        self.store.complete_job(
+                            job.research_id,
+                            status="failed",
+                            error_code=type(exc).__name__,
+                            error_message=f"Worker unhandled error: {str(exc)[:240]}",
+                            worker_id=thread_worker_id,
+                        )
+                    except Exception as comp_exc:
+                        log.warning(
+                            "Research worker failed to mark job failed (%s): %s",
+                            getattr(job, "research_id", "?"),
+                            type(comp_exc).__name__,
+                        )
+                    try:
                         from ecom_ops.runtime_health import record_runtime_error
 
                         store_path = getattr(self.store, "path", None)
@@ -205,8 +219,8 @@ class ResearchWorkerPool:
                             detail=f"Unhandled error in job {getattr(job, 'research_id', '?')}: {exc}",
                             data_dir=err_data_dir,
                         )
-                    except Exception:
-                        pass
+                    except Exception as rec_exc:
+                        log.warning("Failed to record research runtime error: %s", type(rec_exc).__name__)
                     self._stop.wait(timeout=min(0.5, self.poll_interval_s))
 
     def drain_pending_sync(self, *, max_jobs: int = 20) -> int:

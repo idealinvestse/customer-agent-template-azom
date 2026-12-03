@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,7 @@ from ecom_ops.wp_ops.config import ssh_files_enabled
 from ecom_ops.wp_ops.file_paths import component_dir, sensitive_relative
 from ecom_ops.wp_ops.models import Site
 
+_log = logging.getLogger("ecom_ops.shop_intel.collectors")
 _MAX_WEBHOOKS = 50
 _MAX_THEME_FILES = 120
 _MAX_BRIDGE_SNAPSHOT_FILES = 40
@@ -212,7 +214,8 @@ def _default_woo_client(site: Site, *, market: str) -> Any | None:
             domain=market,
             use_mock=is_mock_mode(),
         )
-    except Exception:
+    except Exception as exc:
+        _log.debug("shop_intel_woo_client_unavailable", extra={"site_id": site.id, "error": scrub_text(exc, max_chars=120)})
         return None
 
 
@@ -225,7 +228,8 @@ def _default_wp_client(site: Site, *, market: str) -> Any | None:
             domain=market,
             use_mock=is_mock_mode(),
         )
-    except Exception:
+    except Exception as exc:
+        _log.debug("shop_intel_wp_client_unavailable", extra={"site_id": site.id, "error": scrub_text(exc, max_chars=120)})
         return None
 
 
@@ -234,7 +238,8 @@ def _default_bridge_client(site: Site) -> Any | None:
         from ecom_ops.integrations.wp.bridge_client import bridge_client_for_site
 
         return bridge_client_for_site(site, force_mock=is_mock_mode())
-    except Exception:
+    except Exception as exc:
+        _log.debug("shop_intel_bridge_client_unavailable", extra={"site_id": site.id, "error": scrub_text(exc, max_chars=120)})
         return None
 
 
@@ -248,7 +253,8 @@ def _default_file_transport(site: Site, data_dir: Path) -> Any | None:
         from ecom_ops.integrations.wp_files_ssh import build_file_transport
 
         return build_file_transport(site, data_dir)
-    except Exception:
+    except Exception as exc:
+        _log.debug("shop_intel_file_transport_unavailable", extra={"site_id": site.id, "error": scrub_text(exc, max_chars=120)})
         return None
 
 
@@ -879,7 +885,8 @@ def _local_tree_has_files(transport: Any, files_root: str, slug: str) -> bool:
     try:
         cdir = component_dir(files_root, "theme", slug)
         return bool(transport.list_dir(cdir))
-    except Exception:
+    except Exception as exc:
+        _log.debug("shop_intel_local_tree_probe_failed", extra={"slug": slug, "error": scrub_text(exc, max_chars=120)})
         return False
 
 
@@ -1044,7 +1051,8 @@ def _collect_theme_files(
                 continue
             try:
                 text_files[str(rel)] = data.decode("utf-8", errors="replace")
-            except Exception:
+            except Exception as exc:
+                _log.debug("shop_intel_theme_file_decode_failed", extra={"rel": str(rel), "error": type(exc).__name__})
                 continue
         if parent_slug and parent_slug != slug:
             try:
@@ -1055,8 +1063,8 @@ def _collect_theme_files(
                     prefixed = f"_parent/{rel}"
                     if prefixed not in text_files:
                         text_files[prefixed] = data.decode("utf-8", errors="replace")
-            except Exception:
-                pass
+            except Exception as exc:
+                warnings.append(f"parent_theme_files: {scrub_text(exc, max_chars=120)}")
         sftp_source = "sftp" if is_ssh else "local_tree"
         sources.append(f"wp_files:{sftp_source}")
         return {"sftp_source": sftp_source, "files": text_files}

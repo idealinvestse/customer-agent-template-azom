@@ -207,15 +207,15 @@ def _brand_email_filters(case: Case, messages: list[CaseMessage]) -> tuple[set[s
                 exact.add(addr)
                 if "@" in addr:
                     domains.add(addr.split("@", 1)[1])
-    except Exception:
-        pass
+    except Exception as exc:
+        _log.debug("brand_email_filters_mailboxes_unavailable", extra={"error": str(exc)[:160]})
     try:
         for dom in load_profile().domains:
             d = str(dom or "").strip().lower()
             if d:
                 domains.add(d)
-    except Exception:
-        pass
+    except Exception as exc:
+        _log.debug("brand_email_filters_profile_unavailable", extra={"error": str(exc)[:160]})
     if getattr(case, "to_addr", None):
         _, parsed = parseaddr(str(case.to_addr))
         addr = (parsed or str(case.to_addr)).strip().lower()
