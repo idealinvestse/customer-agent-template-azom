@@ -525,3 +525,28 @@ def test_autonomous_seo_pipeline_e2e_vendor_selection_and_brief_exports(
     _, _, safe_md = render_link_package_brief(poisoned_pkg, fmt="md")
     assert "\\|" in safe_md
     assert "\\`evil" in safe_md
+
+
+def test_vet_vendor_candidate_handles_malformed_numeric_fields_fail_closed() -> None:
+    malformed = {
+        "vendor_id": "bad-num",
+        "name": "Bad Num Shop",
+        "domain": "badnum.example",
+        "guarantee_months": "",
+        "market_inventory": {"no": "not-an-int"},
+        "typical_price_per_link_sek": ["abc", "xyz"],
+        "min_budget_sek": "oops",
+    }
+    vet = vet_vendor_candidate(malformed, market="no")
+    assert vet["hard_reject"] is True
+    assert vet["eligible"] is False
+    assert any("no_warranty" in r for r in vet["hard_reject_reasons"])
+
+    matched = match_vendors_for_link_package(
+        "no",
+        15000.0,
+        6,
+        extra_candidates=[malformed],
+    )
+    assert matched["ok"] is True
+    assert any(r["vendor_id"] == "bad-num" for r in matched["rejected_candidates"])

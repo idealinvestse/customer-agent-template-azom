@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac as hmac
 import html as html_lib
 import inspect as inspect
+import logging
 import math as math
 import re
 from collections.abc import Callable
@@ -221,6 +222,7 @@ from ecom_ops.wp_ops.locks import hold_site as hold_site
 from ecom_ops.wp_ops.models import Site
 from ecom_ops.wp_ops.registry import load_sites, site_by_id
 
+_log = logging.getLogger("ecom_ops.seo.service")
 _ALLOWED_LINK_TRANSITIONS = ALLOWED_LINK_TRANSITIONS
 _OSCAR_ONLY_LINK_STATUSES = OSCAR_ONLY_LINK_STATUSES
 _SEVERITY_ORDER = SEO_SEVERITY_ORDER
@@ -463,7 +465,8 @@ class SeoStudioService(SeoAuditsMixin, SeoProposalsMixin, SeoCampaignsMixin):
             from ecom_ops.integrations.wp.bridge_client import bridge_client_for_site
 
             return bridge_client_for_site(site)
-        except Exception:
+        except Exception as exc:
+            _log.debug("seo_bridge_unavailable", extra={"site_id": site.id, "error": str(exc)[:160]})
             return None
 
     def _get_wp_client(self, site: Site, *, market: str = "no") -> Any | None:
@@ -477,7 +480,8 @@ class SeoStudioService(SeoAuditsMixin, SeoProposalsMixin, SeoCampaignsMixin):
                 domain=market,
                 use_mock=is_mock_mode(),
             )
-        except Exception:
+        except Exception as exc:
+            _log.debug("seo_wp_client_unavailable", extra={"site_id": site.id, "error": str(exc)[:160]})
             return None
 
     def _get_woo_client(self, site: Site, *, market: str = "no") -> Any | None:
@@ -491,7 +495,8 @@ class SeoStudioService(SeoAuditsMixin, SeoProposalsMixin, SeoCampaignsMixin):
                 domain=market,
                 use_mock=is_mock_mode(),
             )
-        except Exception:
+        except Exception as exc:
+            _log.debug("seo_woo_client_unavailable", extra={"site_id": site.id, "error": str(exc)[:160]})
             return None
 
     def _load_entities_and_media(
@@ -533,8 +538,8 @@ class SeoStudioService(SeoAuditsMixin, SeoProposalsMixin, SeoCampaignsMixin):
                     if isinstance(ov, dict) and ov.get("ok"):
                         overview.update(ov)
                         sources.append("azom_ops_bridge:seo_overview")
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log.warning("seo_bridge_overview_failed", extra={"site_id": site.id, "error": str(exc)[:160]})
             if hasattr(bridge, "seo_entities"):
                 ent_ok = False
                 for page_num in range(1, max_pages + 1):
@@ -627,8 +632,8 @@ class SeoStudioService(SeoAuditsMixin, SeoProposalsMixin, SeoCampaignsMixin):
                                     }
                                 )
                             sources.append("wp_rest:pages")
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            _log.warning("seo_wp_pages_fallback_failed", extra={"site_id": site.id, "error": str(exc)[:160]})
                     if object_type in {"all", "post"} and hasattr(wp, "list_posts"):
                         try:
                             for post in wp.list_posts(per_page=min(25, limit)):
@@ -657,8 +662,8 @@ class SeoStudioService(SeoAuditsMixin, SeoProposalsMixin, SeoCampaignsMixin):
                                     }
                                 )
                             sources.append("wp_rest:posts")
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            _log.warning("seo_wp_posts_fallback_failed", extra={"site_id": site.id, "error": str(exc)[:160]})
                 if object_type in {"all", "product"}:
                     woo_fb = self._get_woo_client(site, market=market)
                     if woo_fb is not None and hasattr(woo_fb, "list_products"):
@@ -688,8 +693,8 @@ class SeoStudioService(SeoAuditsMixin, SeoProposalsMixin, SeoCampaignsMixin):
                                     }
                                 )
                             sources.append("woo_rest:products")
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            _log.warning("seo_woo_products_fallback_failed", extra={"site_id": site.id, "error": str(exc)[:160]})
 
         if not media:
             if is_mock_mode():
@@ -719,8 +724,8 @@ class SeoStudioService(SeoAuditsMixin, SeoProposalsMixin, SeoCampaignsMixin):
                                 }
                             )
                         sources.append("wp_rest:media")
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _log.warning("seo_wp_media_fallback_failed", extra={"site_id": site.id, "error": str(exc)[:160]})
 
         # Optional WooCommerce product categories
         woo = self._get_woo_client(site, market=market)
@@ -730,8 +735,8 @@ class SeoStudioService(SeoAuditsMixin, SeoProposalsMixin, SeoCampaignsMixin):
                 if isinstance(cats, list):
                     categories = cats
                     sources.append("woo_rest:categories")
-            except Exception:
-                pass
+            except Exception as exc:
+                _log.warning("seo_woo_categories_failed", extra={"site_id": site.id, "error": str(exc)[:160]})
 
         return overview, entities, media, categories, sources
 
@@ -771,8 +776,8 @@ class SeoStudioService(SeoAuditsMixin, SeoProposalsMixin, SeoCampaignsMixin):
                 ov = bridge.seo_overview()
                 if isinstance(ov, dict) and ov.get("ok"):
                     overview = ov
-            except Exception:
-                pass
+            except Exception as exc:
+                _log.debug("seo_diagnostics_overview_fallback_failed", extra={"site_id": site.id, "error": str(exc)[:160]})
 
         origin = str(overview.get("home_url") or site.canonical_url).rstrip("/")
         return {
@@ -845,8 +850,8 @@ class SeoStudioService(SeoAuditsMixin, SeoProposalsMixin, SeoCampaignsMixin):
                 fixtures = mock_technical_fixtures(site.canonical_url)
                 if isinstance(fixtures, dict):
                     robots_txt = str(fixtures.get("robots_txt") or "")
-            except Exception:
-                pass
+            except Exception as exc:
+                _log.debug("seo_redirects_mock_robots_failed", extra={"site_id": site.id, "error": str(exc)[:160]})
 
         return {
             "ok": True,

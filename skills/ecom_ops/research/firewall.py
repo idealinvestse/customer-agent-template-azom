@@ -165,7 +165,7 @@ def _active_env_secrets(taint: QueryTaintContext | None) -> list[str]:
         if len(val) >= 8:
             secrets_list.append(val)
     for env_key, env_val in os.environ.items():
-        if env_key.startswith("WP_SECRET_"):
+        if env_key.startswith(("WP_SECRET_", "WP_BRIDGE_SECRET_", "WOO_SECRET_")):
             v = (env_val or "").strip()
             if len(v) >= 8:
                 secrets_list.append(v)

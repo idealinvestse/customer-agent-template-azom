@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import logging
 import math
 import re
 from pathlib import Path
@@ -37,6 +38,7 @@ from ecom_ops.seo.vendors import (  # noqa: F401
 )
 from ecom_ops.wp_ops.config import is_mock_mode
 
+_log = logging.getLogger("ecom_ops.seo.planner")
 LINK_PACKAGE_MIN_BUDGET_SEK = 1000.0
 LINK_PACKAGE_MAX_BUDGET_SEK = 500_000.0
 LINK_PACKAGE_MIN_COUNT = 1
@@ -348,8 +350,8 @@ def _collect_marketing_and_research_signals(
         if landings:
             signals["ga4_landing_pages"] = landings[:10]
             signals["data_sources"].append("ga4_landing_pages")
-    except Exception:
-        pass
+    except Exception as exc:
+        _log.debug("seo_planner_ga4_unavailable", extra={"error": str(exc)[:160]})
 
     try:
         from ecom_ops.integrations import google_ads as ads_mod
@@ -362,8 +364,8 @@ def _collect_marketing_and_research_signals(
         final_urls = ads.final_urls()
         if final_urls:
             signals["ads_final_urls"] = final_urls[:10]
-    except Exception:
-        pass
+    except Exception as exc:
+        _log.debug("seo_planner_ads_unavailable", extra={"error": str(exc)[:160]})
 
     if research_brief_id:
         try:
@@ -377,8 +379,11 @@ def _collect_marketing_and_research_signals(
                 summary = str(brief.get("executive_summary") or brief.get("summary") or "").strip()
                 signals["research_summary"] = summary[:600]
                 signals["data_sources"].append(f"web_research:{research_brief_id}")
-        except Exception:
-            pass
+        except Exception as exc:
+            _log.warning(
+                "seo_planner_research_brief_failed",
+                extra={"research_brief_id": research_brief_id, "error": str(exc)[:160]},
+            )
 
     return signals
 

@@ -36,7 +36,7 @@ def _active_extra_secrets(extra_secrets: list[str] | None) -> list[str]:
         if len(val) >= 8:
             out.append(val)
     for env_key, env_val in os.environ.items():
-        if env_key.startswith("WP_SECRET_"):
+        if env_key.startswith(("WP_SECRET_", "WP_BRIDGE_SECRET_", "WOO_SECRET_")):
             val = (env_val or "").strip()
             if len(val) >= 8:
                 out.append(val)

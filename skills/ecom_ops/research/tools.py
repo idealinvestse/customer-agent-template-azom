@@ -601,8 +601,13 @@ def execute_research_tool(
             if on_enqueue is not None:
                 try:
                     on_enqueue(job)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    import logging
+
+                    logging.getLogger(__name__).warning(
+                        "web_research_start_on_enqueue_failed",
+                        extra={"research_id": job.research_id, "error": str(exc)[:160]},
+                    )
             return {
                 "ok": True,
                 "tool": "web_research_start",

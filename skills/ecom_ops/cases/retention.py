@@ -15,7 +15,9 @@ Wired via CLI: ``python -m ecom_ops --actor oscar cases retention-purge``
 from __future__ import annotations
 
 import json
+import logging
 import os
+import sqlite3
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from email.utils import parseaddr
@@ -25,6 +27,8 @@ from typing import Any
 from ecom_ops.cases.store import CaseStore
 from ecom_ops.research.store import ResearchStore
 from ecom_ops.security import SecurityError, validate_email
+
+_log = logging.getLogger("ecom_ops.cases.retention")
 
 # Default retention window (days) for closed + replied cases.
 DEFAULT_RETENTION_DAYS = 90
@@ -61,6 +65,17 @@ def _status_sql() -> str:
     return ",".join("?" * len(TERMINAL_STATUSES))
 
 
+def _open_db(path: Path, *, row_factory: Any = None, wal: bool = False) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(path), timeout=30.0)
+    if row_factory is not None:
+        conn.row_factory = row_factory
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA foreign_keys=ON")
+    if wal:
+        conn.execute("PRAGMA journal_mode=WAL")
+    return conn
+
+
 def count_eligible_cases(
     *,
     store: CaseStore | None = None,
@@ -68,7 +83,9 @@ def count_eligible_cases(
     now: datetime | None = None,
 ) -> int:
     """Count closed+replied cases older than the retention window."""
-    days = int(retention_days or DEFAULT_RETENTION_DAYS)
+    days = DEFAULT_RETENTION_DAYS if retention_days is None else int(retention_days)
+    if days < 1:
+        raise ValueError("retention_days must be >= 1")
     cs = store or CaseStore()
     cutoff = ((now or datetime.now(UTC)) - timedelta(days=days)).isoformat()
     n = 0
@@ -111,8 +128,15 @@ def purge_jsonl(
             continue
         kept.append(s)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
-    os.replace(tmp, path)
+    try:
+        tmp.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                _log.debug("Failed to unlink temp jsonl file %s", tmp)
     return removed
 
 
@@ -174,7 +198,7 @@ def purge_closed_cases(
     now: datetime | None = None,
 ) -> RetentionResult:
     """Delete (or redact) closed+replied cases older than ``retention_days``."""
-    days = int(retention_days or DEFAULT_RETENTION_DAYS)
+    days = DEFAULT_RETENTION_DAYS if retention_days is None else int(retention_days)
     if days < 1:
         return RetentionResult(ok=False, message="retention_days must be >= 1")
     cs = store or CaseStore()
@@ -182,11 +206,9 @@ def purge_closed_cases(
     cutoff_iso = cutoff.isoformat()
     placeholders = _status_sql()
 
-    import sqlite3
-
-    conn = sqlite3.connect(str(cs.path))
-    conn.row_factory = sqlite3.Row
+    conn = _open_db(cs.path, row_factory=sqlite3.Row, wal=True)
     try:
+        conn.execute("BEGIN IMMEDIATE")
         target_ids = [
             str(r[0])
             for r in conn.execute(
@@ -320,10 +342,8 @@ def gdpr_export(*, email: str, db_path: Path) -> dict[str, Any]:
         return {"ok": False, "message": str(exc)}
     if not db_path.is_file():
         return {"ok": False, "message": "cases.db not found"}
-    import sqlite3
 
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
+    conn = _open_db(db_path, row_factory=sqlite3.Row)
     try:
         ids = gdpr_cases_for_email(conn, email)
         if not ids:
@@ -366,10 +386,10 @@ def gdpr_delete(*, email: str, db_path: Path) -> dict[str, Any]:
         return {"ok": False, "message": str(exc)}
     if not db_path.is_file():
         return {"ok": False, "message": "cases.db not found"}
-    import sqlite3
 
-    conn = sqlite3.connect(str(db_path))
+    conn = _open_db(db_path, wal=True)
     try:
+        conn.execute("BEGIN IMMEDIATE")
         ids = gdpr_cases_for_email(conn, email)
         if not ids:
             return {

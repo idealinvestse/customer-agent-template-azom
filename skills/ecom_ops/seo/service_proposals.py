@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import inspect
+import logging
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -31,6 +32,8 @@ from ecom_ops.wp_ops.locks import hold_site
 
 if TYPE_CHECKING:
     from ecom_ops.wp_ops.models import Site
+
+_log = logging.getLogger("ecom_ops.seo.proposals")
 
 
 class TargetNotFound(ValueError):
@@ -182,6 +185,14 @@ def _is_legacy_batch_unsupported(exc: Exception) -> bool:
     return err_code == "rest_no_route" or "rest_no_route" in msg or "404" in msg
 
 
+def _is_legacy_batch_unsupported_response(res: Any) -> bool:
+    if not isinstance(res, dict) or res.get("ok", True):
+        return False
+    code = str(res.get("error_code") or "").lower()
+    err = str(res.get("error") or "").lower()
+    return code == "rest_no_route" or "rest_no_route" in err or "404" in err
+
+
 def _plan_target_writes(
     *,
     fix_type: str,
@@ -324,14 +335,16 @@ class SeoProposalsMixin:
                     return None
         except TypeError:
             pass
-        except Exception:
+        except Exception as exc:
+            _log.warning("bridge_lookup_media_direct_failed", extra={"media_id": target_id, "error": str(exc)[:160]})
             return None
 
         max_pages = _svc_attr("_MAX_BRIDGE_LOOKUP_PAGES", _MAX_BRIDGE_LOOKUP_PAGES)
         for page in range(1, max_pages + 1):
             try:
                 mres = bridge.seo_media_inventory(limit=100, page=page)
-            except Exception:
+            except Exception as exc:
+                _log.warning("bridge_lookup_media_page_failed", extra={"page": page, "error": str(exc)[:160]})
                 return None
             if not isinstance(mres, dict) or not mres.get("ok"):
                 return None
@@ -375,7 +388,11 @@ class SeoProposalsMixin:
                     return None, seo_plugin
         except TypeError:
             pass
-        except Exception:
+        except Exception as exc:
+            _log.warning(
+                "bridge_lookup_entity_direct_failed",
+                extra={"target_type": target_type, "target_id": target_id, "error": str(exc)[:160]},
+            )
             return None, "yoast"
 
         last_plugin = "yoast"
@@ -383,7 +400,11 @@ class SeoProposalsMixin:
         for page in range(1, max_pages + 1):
             try:
                 eres = bridge.seo_entities(object_type=obj_filter, limit=100, page=page)
-            except Exception:
+            except Exception as exc:
+                _log.warning(
+                    "bridge_lookup_entity_page_failed",
+                    extra={"target_type": target_type, "page": page, "error": str(exc)[:160]},
+                )
                 return None, last_plugin
             if not isinstance(eres, dict) or not eres.get("ok"):
                 return None, last_plugin
@@ -428,8 +449,8 @@ class SeoProposalsMixin:
                         before["description"] = str(prod.get("description") or "")
                         before["short_description"] = str(prod.get("short_description") or "")
                         return True
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log.warning("capture_woo_product_failed", extra={"target_id": target_id, "error": str(exc)[:160]})
         elif target_type in {"page", "post"} and ("content" in props or not before):
             wp = self._get_wp_client(site, market=market)
             if wp is not None:
@@ -460,8 +481,11 @@ class SeoProposalsMixin:
                         before.setdefault("excerpt", str(excerpt_val))
                         before["content"] = str(content_val)
                         return True
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log.warning(
+                        "capture_wp_content_failed",
+                        extra={"target_type": target_type, "target_id": target_id, "error": str(exc)[:160]},
+                    )
         return False
 
     def _fetch_current_target_state(
@@ -516,8 +540,8 @@ class SeoProposalsMixin:
                                 "description": _rendered(m.get("description")),
                             }
                             return before, media_sha_fn(before)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _log.warning("wp_get_media_failed", extra={"media_id": mid, "error": str(exc)[:160]})
 
             # Mock fixtures strictly gated on is_mock_mode()
             if not mock_mode:
@@ -1274,8 +1298,13 @@ class SeoProposalsMixin:
                 metadata=ledger_meta,
             )
             rb_vault_id = str(chg.get("change_id") or "")
-        except Exception:
-            pass
+        except Exception as vault_exc:
+            _log.warning(
+                "compensating_vault_record_failed",
+                extra={"ref_id": ref_id, "error": str(vault_exc)[:160]},
+            )
+            if not comp_err:
+                comp_err = f"Change Vault trace failed: {str(vault_exc)[:140]}"
 
         return {
             "attempted": True,
@@ -1694,7 +1723,151 @@ class SeoProposalsMixin:
                     task["error"] = str(exc)[:200]
                 tasks.append(task)
 
-            # Phase B: Chunked Bridge batch writes (<= 50 items) with legacy per-item fallback
+            # Phase B: Chunked Bridge batch writes (<= 50 items) with legacy-only per-item fallback
+            def _record_bridge_result(t: dict[str, Any], row: dict[str, Any], *, is_media_kind: bool) -> None:
+                if is_media_kind:
+                    if row.get("after"):
+                        t["after_data"] = {**t["after_data"], **dict(row["after"])}
+                    if row.get("before"):
+                        t["before"] = {**t["before"], **dict(row["before"])}
+                    t["applied_fields"].update(t["write_plan"]["media_fields"].keys())
+                else:
+                    if row.get("after"):
+                        t["bridge_after"] = dict(row["after"])
+                        t["after_data"] = {**t["after_data"], **t["bridge_after"]}
+                    if row.get("before"):
+                        t["bridge_before"] = dict(row["before"])
+                        t["before"] = {**t["before"], **t["bridge_before"]}
+                    t["bridge_after_sha"] = str(row.get("after_sha256") or "")
+                    t["applied_fields"].update(t["write_plan"]["bridge_fields"].keys())
+                    if t["write_plan"]["bridge_covers_schema_json"]:
+                        t["applied_fields"].add("schema_json")
+                t["transports_used"].append("bridge")
+                t["bridge_done"] = True
+
+            def _run_bridge_batch_phase(
+                phase_tasks: list[dict[str, Any]],
+                *,
+                is_media_kind: bool,
+                batch_method: str,
+                single_method: str,
+                change_prefix: str,
+            ) -> None:
+                use_batch = bridge is not None and hasattr(bridge, batch_method)
+                fail_label = "Bridge media update failed" if is_media_kind else "Bridge meta update failed"
+                for chunk_idx, start in enumerate(range(0, len(phase_tasks), _SEO_BATCH_CHUNK_SIZE), start=1):
+                    chunk = phase_tasks[start : start + _SEO_BATCH_CHUNK_SIZE]
+                    fallback_to_single = not use_batch
+                    if use_batch:
+                        if is_media_kind:
+                            payload_items = [
+                                {
+                                    "media_id": int(t["target_id"]),
+                                    "fields": dict(t["write_plan"]["media_fields"]),
+                                    **(
+                                        {"expected_before_sha256": t["expected_before_sha"]}
+                                        if t["expected_before_sha"]
+                                        else {}
+                                    ),
+                                }
+                                for t in chunk
+                            ]
+                        else:
+                            payload_items = [
+                                {
+                                    "object_type": t["target_type"],
+                                    "object_id": int(t["target_id"]),
+                                    **(
+                                        {"taxonomy": str(tax)}
+                                        if t["target_type"] == "term"
+                                        and (
+                                            tax := (
+                                                t.get("taxonomy")
+                                                or (t.get("item") or {}).get("taxonomy")
+                                                or (t.get("proposed") or {}).get("taxonomy")
+                                            )
+                                        )
+                                        else {}
+                                    ),
+                                    "fields": dict(t["write_plan"]["bridge_fields"]),
+                                    **(
+                                        {"expected_before_sha256": t["expected_before_sha"]}
+                                        if t["expected_before_sha"]
+                                        else {}
+                                    ),
+                                }
+                                for t in chunk
+                            ]
+                        try:
+                            bres = getattr(bridge, batch_method)(
+                                change_id=f"{batch_id}-{change_prefix}{chunk_idx}",
+                                items=payload_items,
+                            )
+                            results = bres.get("results") if isinstance(bres, dict) else None
+                            if isinstance(results, list) and len(results) == len(chunk):
+                                for t, row in zip(chunk, results, strict=True):
+                                    if isinstance(row, dict) and row.get("ok", True):
+                                        _record_bridge_result(t, row, is_media_kind=is_media_kind)
+                                    else:
+                                        t["error"] = str((row or {}).get("error") or fail_label)[:200]
+                                continue
+                            if _is_legacy_batch_unsupported_response(bres):
+                                use_batch = False
+                                fallback_to_single = True
+                            else:
+                                err_msg = str(
+                                    (bres or {}).get("error")
+                                    if isinstance(bres, dict)
+                                    else ""
+                                    or f"{fail_label} (invalid batch response)"
+                                )[:200]
+                                for t in chunk:
+                                    t["error"] = err_msg
+                                continue
+                        except Exception as exc:
+                            if _is_legacy_batch_unsupported(exc):
+                                use_batch = False
+                                fallback_to_single = True
+                            else:
+                                _log.warning(
+                                    "seo_batch_chunk_failed",
+                                    extra={"batch_id": batch_id, "method": batch_method, "error": str(exc)[:200]},
+                                )
+                                err_msg = str(exc)[:200] or fail_label
+                                for t in chunk:
+                                    t["error"] = err_msg
+                                continue
+
+                    if fallback_to_single:
+                        for t in chunk:
+                            try:
+                                if is_media_kind:
+                                    res = getattr(bridge, single_method)(
+                                        change_id=f"{batch_id}-{t['target_id']}",
+                                        media_id=int(t["target_id"]),
+                                        fields=dict(t["write_plan"]["media_fields"]),
+                                        expected_before_sha256=t["expected_before_sha"],
+                                    )
+                                else:
+                                    tax = (
+                                        t.get("taxonomy")
+                                        or (t.get("item") or {}).get("taxonomy")
+                                        or (t.get("proposed") or {}).get("taxonomy")
+                                    )
+                                    res = getattr(bridge, single_method)(
+                                        change_id=f"{batch_id}-{t['target_id']}",
+                                        object_type=t["target_type"],
+                                        object_id=int(t["target_id"]),
+                                        fields=dict(t["write_plan"]["bridge_fields"]),
+                                        expected_before_sha256=t["expected_before_sha"],
+                                        taxonomy=str(tax) if t["target_type"] == "term" and tax else None,
+                                    )
+                                if not isinstance(res, dict) or not res.get("ok", True):
+                                    raise RuntimeError(str((res or {}).get("error") or fail_label))
+                                _record_bridge_result(t, res, is_media_kind=is_media_kind)
+                            except Exception as exc:
+                                t["error"] = str(exc)[:200]
+
             media_bridge_tasks = [
                 t
                 for t in tasks
@@ -1703,65 +1876,13 @@ class SeoProposalsMixin:
                 and t["write_plan"]["is_media"]
                 and has_bridge_media
             ]
-            use_batch_media = bridge is not None and hasattr(bridge, "seo_batch_update_media")
-            for chunk_idx, start in enumerate(range(0, len(media_bridge_tasks), _SEO_BATCH_CHUNK_SIZE), start=1):
-                chunk = media_bridge_tasks[start : start + _SEO_BATCH_CHUNK_SIZE]
-                chunk_done = False
-                if use_batch_media:
-                    payload_items = [
-                        {
-                            "media_id": int(t["target_id"]),
-                            "fields": dict(t["write_plan"]["media_fields"]),
-                            **(
-                                {"expected_before_sha256": t["expected_before_sha"]}
-                                if t["expected_before_sha"]
-                                else {}
-                            ),
-                        }
-                        for t in chunk
-                    ]
-                    try:
-                        bres = bridge.seo_batch_update_media(
-                            change_id=f"{batch_id}-med{chunk_idx}",
-                            items=payload_items,
-                        )
-                        results = bres.get("results") if isinstance(bres, dict) else None
-                        if isinstance(results, list) and len(results) == len(chunk):
-                            for t, row in zip(chunk, results, strict=True):
-                                if isinstance(row, dict) and row.get("ok", True):
-                                    if row.get("after"):
-                                        t["after_data"] = {**t["after_data"], **dict(row["after"])}
-                                    if row.get("before"):
-                                        t["before"] = {**t["before"], **dict(row["before"])}
-                                    t["applied_fields"].update(t["write_plan"]["media_fields"].keys())
-                                    t["transports_used"].append("bridge")
-                                    t["bridge_done"] = True
-                                else:
-                                    t["error"] = str((row or {}).get("error") or "Bridge media update failed")[:200]
-                            chunk_done = True
-                    except Exception as exc:
-                        if _is_legacy_batch_unsupported(exc):
-                            use_batch_media = False
-                if not chunk_done:
-                    for t in chunk:
-                        try:
-                            res = bridge.seo_update_media(
-                                change_id=f"{batch_id}-{t['target_id']}",
-                                media_id=int(t["target_id"]),
-                                fields=dict(t["write_plan"]["media_fields"]),
-                                expected_before_sha256=t["expected_before_sha"],
-                            )
-                            if not isinstance(res, dict) or not res.get("ok", True):
-                                raise RuntimeError(str((res or {}).get("error") or "Bridge media update failed"))
-                            if res.get("after"):
-                                t["after_data"] = {**t["after_data"], **dict(res["after"])}
-                            if res.get("before"):
-                                t["before"] = {**t["before"], **dict(res["before"])}
-                            t["applied_fields"].update(t["write_plan"]["media_fields"].keys())
-                            t["transports_used"].append("bridge")
-                            t["bridge_done"] = True
-                        except Exception as exc:
-                            t["error"] = str(exc)[:200]
+            _run_bridge_batch_phase(
+                media_bridge_tasks,
+                is_media_kind=True,
+                batch_method="seo_batch_update_media",
+                single_method="seo_update_media",
+                change_prefix="med",
+            )
 
             meta_bridge_tasks = [
                 t
@@ -1772,87 +1893,13 @@ class SeoProposalsMixin:
                 and bool(t["write_plan"]["bridge_fields"])
                 and has_bridge_meta
             ]
-            use_batch_meta = bridge is not None and hasattr(bridge, "seo_batch_update_meta")
-            for chunk_idx, start in enumerate(range(0, len(meta_bridge_tasks), _SEO_BATCH_CHUNK_SIZE), start=1):
-                chunk = meta_bridge_tasks[start : start + _SEO_BATCH_CHUNK_SIZE]
-                chunk_done = False
-                if use_batch_meta:
-                    payload_items = [
-                        {
-                            "object_type": t["target_type"],
-                            "object_id": int(t["target_id"]),
-                            **(
-                                {"taxonomy": str(t.get("taxonomy") or (t.get("proposed") or {}).get("taxonomy"))}
-                                if t["target_type"] == "term" and (t.get("taxonomy") or (t.get("proposed") or {}).get("taxonomy"))
-                                else {}
-                            ),
-                            "fields": dict(t["write_plan"]["bridge_fields"]),
-                            **(
-                                {"expected_before_sha256": t["expected_before_sha"]}
-                                if t["expected_before_sha"]
-                                else {}
-                            ),
-                        }
-                        for t in chunk
-                    ]
-                    try:
-                        bres = bridge.seo_batch_update_meta(
-                            change_id=f"{batch_id}-meta{chunk_idx}",
-                            items=payload_items,
-                        )
-                        results = bres.get("results") if isinstance(bres, dict) else None
-                        if isinstance(results, list) and len(results) == len(chunk):
-                            for t, row in zip(chunk, results, strict=True):
-                                if isinstance(row, dict) and row.get("ok", True):
-                                    if row.get("after"):
-                                        t["bridge_after"] = dict(row["after"])
-                                        t["after_data"] = {**t["after_data"], **t["bridge_after"]}
-                                    if row.get("before"):
-                                        t["bridge_before"] = dict(row["before"])
-                                        t["before"] = {**t["before"], **t["bridge_before"]}
-                                    t["bridge_after_sha"] = str(row.get("after_sha256") or "")
-                                    t["bridge_done"] = True
-                                    t["applied_fields"].update(t["write_plan"]["bridge_fields"].keys())
-                                    if t["write_plan"]["bridge_covers_schema_json"]:
-                                        t["applied_fields"].add("schema_json")
-                                    t["transports_used"].append("bridge")
-                                else:
-                                    t["error"] = str((row or {}).get("error") or "Bridge meta update failed")[:200]
-                            chunk_done = True
-                    except Exception as exc:
-                        if _is_legacy_batch_unsupported(exc):
-                            use_batch_meta = False
-                if not chunk_done:
-                    for t in chunk:
-                        try:
-                            res = bridge.seo_update_meta(
-                                change_id=f"{batch_id}-{t['target_id']}",
-                                object_type=t["target_type"],
-                                object_id=int(t["target_id"]),
-                                fields=dict(t["write_plan"]["bridge_fields"]),
-                                expected_before_sha256=t["expected_before_sha"],
-                                taxonomy=(
-                                    str(t.get("taxonomy") or (t.get("proposed") or {}).get("taxonomy"))
-                                    if t["target_type"] == "term" and (t.get("taxonomy") or (t.get("proposed") or {}).get("taxonomy"))
-                                    else None
-                                ),
-                            )
-                            if not isinstance(res, dict) or not res.get("ok", True):
-                                raise RuntimeError(str((res or {}).get("error") or "Bridge meta update failed"))
-                            if res.get("after"):
-                                t["bridge_after"] = dict(res["after"])
-                                t["after_data"] = {**t["after_data"], **t["bridge_after"]}
-                            if res.get("before"):
-                                t["bridge_before"] = dict(res["before"])
-                                t["before"] = {**t["before"], **t["bridge_before"]}
-                            t["bridge_after_sha"] = str(res.get("after_sha256") or "")
-                            t["bridge_done"] = True
-                            t["applied_fields"].update(t["write_plan"]["bridge_fields"].keys())
-                            if t["write_plan"]["bridge_covers_schema_json"]:
-                                t["applied_fields"].add("schema_json")
-                            t["transports_used"].append("bridge")
-                        except Exception as exc:
-                            t["error"] = str(exc)[:200]
+            _run_bridge_batch_phase(
+                meta_bridge_tasks,
+                is_media_kind=False,
+                batch_method="seo_batch_update_meta",
+                single_method="seo_update_meta",
+                change_prefix="meta",
+            )
 
             # Phase C: Execute remaining WP/Woo REST writes + record per-item Change Vault entries
             applied_count = 0
