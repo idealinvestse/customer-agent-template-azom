@@ -511,6 +511,9 @@ def valid_active_wp_review(
     }
     if page_draft is not None:
         out["page_draft"] = page_draft
+    scratchpad = valid_task_scratchpad(review.get("task_scratchpad"), site_id=site_id)
+    if scratchpad is not None:
+        out["task_scratchpad"] = scratchpad
     return out
 
 
@@ -594,16 +597,24 @@ def merge_active_wp_review(
     }
     if page_draft is not None:
         out["page_draft"] = page_draft
+    raw_pad = (
+        m.get("task_scratchpad")
+        if isinstance(m.get("task_scratchpad"), dict)
+        else base.get("task_scratchpad")
+    )
+    scratchpad = valid_task_scratchpad(raw_pad, site_id=resolved_site)
+    if scratchpad is not None:
+        out["task_scratchpad"] = scratchpad
     return out
 
 
 def pick_followup_images(review: dict[str, Any] | None) -> list[str]:
-    """Select up to 2 valid PNGs (latest focus/change preview + original screenshot)."""
+    """Select up to 2 valid PNGs (latest compare/focus/change/preview + original screenshot)."""
     if not isinstance(review, dict):
         return []
     preview_pool = _validate_image_paths(review.get("preview_images"), limit=4)
     chosen_preview = ""
-    for suffix in ("focus-desktop.png", "change-desktop.png", "preview-desktop.png"):
+    for suffix in ("compare-desktop.png", "focus-desktop.png", "change-desktop.png", "preview-desktop.png"):
         hit = next((p for p in preview_pool if Path(p).name == suffix), "")
         if hit:
             chosen_preview = hit
@@ -712,6 +723,89 @@ def resolve_pinned_hashes(
     return None
 
 
+def valid_dialog_mode(raw: Any) -> str:
+    """Validate and normalize a persisted ``dialog_mode`` token."""
+    from ecom_ops.bot.dialog_state import normalize_dialog_mode
+
+    return normalize_dialog_mode(raw)
+
+
+def valid_task_scratchpad(
+    raw: Any,
+    *,
+    site_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Validate and re-sanitize a persisted ``TaskScratchpad`` dict."""
+    from ecom_ops.bot.dialog_state import validate_task_scratchpad
+
+    return validate_task_scratchpad(raw, site_id=site_id)
+
+
+def get_session_dialog_mode(session: dict[str, Any] | None) -> str:
+    """Read validated ``dialog_mode`` from session or ``wp_ops_context``."""
+    if not isinstance(session, dict):
+        return "idle"
+    if session.get("dialog_mode"):
+        return valid_dialog_mode(session.get("dialog_mode"))
+    ctx = session.get("wp_ops_context")
+    if isinstance(ctx, dict) and ctx.get("dialog_mode"):
+        return valid_dialog_mode(ctx.get("dialog_mode"))
+    return "idle"
+
+
+def set_session_dialog_mode(session: dict[str, Any], mode: Any) -> str:
+    """Store validated ``dialog_mode`` on session (and ``wp_ops_context`` when present)."""
+    clean = valid_dialog_mode(mode)
+    session["dialog_mode"] = clean
+    ctx = session.get("wp_ops_context")
+    if isinstance(ctx, dict):
+        ctx["dialog_mode"] = clean
+    return clean
+
+
+def get_session_task_scratchpad(
+    session: dict[str, Any] | None,
+    *,
+    site_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Read validated ``task_scratchpad`` from session, ``wp_ops_context``, or ``active_wp_review``."""
+    if not isinstance(session, dict):
+        return None
+    candidates: list[Any] = [session.get("task_scratchpad")]
+    ctx = session.get("wp_ops_context")
+    if isinstance(ctx, dict):
+        candidates.append(ctx.get("task_scratchpad"))
+    rev = session.get("active_wp_review")
+    if isinstance(rev, dict):
+        candidates.append(rev.get("task_scratchpad"))
+    for cand in candidates:
+        valid = valid_task_scratchpad(cand, site_id=site_id)
+        if valid is not None:
+            return valid
+    return None
+
+
+def set_session_task_scratchpad(
+    session: dict[str, Any],
+    scratchpad: Any,
+    *,
+    site_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Persist validated ``task_scratchpad`` on session (and ``wp_ops_context`` when present)."""
+    valid = valid_task_scratchpad(scratchpad, site_id=site_id)
+    if valid is None:
+        session.pop("task_scratchpad", None)
+        ctx = session.get("wp_ops_context")
+        if isinstance(ctx, dict):
+            ctx.pop("task_scratchpad", None)
+        return None
+    session["task_scratchpad"] = valid
+    ctx = session.get("wp_ops_context")
+    if isinstance(ctx, dict):
+        ctx["task_scratchpad"] = valid
+    return valid
+
+
 def prune_mismatched_wp_session(
     session: dict[str, Any],
     *,
@@ -725,6 +819,7 @@ def prune_mismatched_wp_session(
     """
     updates: dict[str, Any] = {}
     pop_keys: list[str] = []
+    wp_pruned = False
 
     context = session.get("wp_ops_context")
     if context is not None and not context_matches(
@@ -735,6 +830,7 @@ def prune_mismatched_wp_session(
     ):
         session.pop("wp_ops_context", None)
         pop_keys.append("wp_ops_context")
+        wp_pruned = True
 
     kept, hashes_changed = prune_review_hashes(session, actor=actor)
     if hashes_changed:
@@ -756,6 +852,15 @@ def prune_mismatched_wp_session(
     ):
         session.pop("active_wp_review", None)
         pop_keys.append("active_wp_review")
+        wp_pruned = True
+
+    if wp_pruned:
+        if "dialog_mode" in session:
+            session.pop("dialog_mode", None)
+            pop_keys.append("dialog_mode")
+        if "task_scratchpad" in session:
+            session.pop("task_scratchpad", None)
+            pop_keys.append("task_scratchpad")
 
     return updates, pop_keys
 
@@ -770,15 +875,21 @@ __all__ = [
     "build_pending_wp_task",
     "build_pre_clarify_snapshot",
     "drop_review_hash",
+    "get_session_dialog_mode",
+    "get_session_task_scratchpad",
     "is_allowed_chat_image_path",
     "merge_active_wp_review",
     "pick_followup_images",
     "prune_mismatched_wp_session",
     "prune_review_hashes",
     "resolve_pinned_hashes",
+    "set_session_dialog_mode",
+    "set_session_task_scratchpad",
     "valid_active_wp_review",
+    "valid_dialog_mode",
     "valid_pending_wp_task",
     "valid_pre_clarify_snapshot",
+    "valid_task_scratchpad",
     "validate_chat_image_paths",
     "with_review_hashes",
 ]

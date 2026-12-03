@@ -623,6 +623,7 @@ class ReviewMetaTracker:
     research_ids: list[str] = field(default_factory=list)
     page_draft: dict[str, Any] | None = None
     plan_variant_groups: dict[str, str] = field(default_factory=dict)
+    plan_parents: dict[str, str] = field(default_factory=dict)
 
     def record(
         self,
@@ -641,6 +642,7 @@ class ReviewMetaTracker:
             if raw_pid not in self.plan_ids:
                 self.plan_ids.append(raw_pid)
             self.latest_plan_id = raw_pid
+        self._record_lineage(tool_name, args, data, raw_pid=raw_pid)
         self._record_variant_group(
             tool_name,
             args,
@@ -653,6 +655,30 @@ class ReviewMetaTracker:
         self._record_focus_and_theme(tool_name, args, data)
         self._record_changed_files(tool_name, args, data)
         self._record_page_draft(data)
+
+    def _record_lineage(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        data: dict[str, Any],
+        *,
+        raw_pid: str | None,
+    ) -> None:
+        if not raw_pid:
+            return
+        parent_candidates: list[Any] = [
+            data.get("forked_from"),
+            data.get("base_plan_id"),
+            args.get("base_plan_id"),
+        ]
+        if tool_name == "wp_workspace_fork":
+            parent_candidates.append(args.get("plan_id"))
+        for cand in parent_candidates:
+            if isinstance(cand, str):
+                clean = cand.strip()
+                if REVIEW_PLAN_RE.fullmatch(clean) and clean != raw_pid:
+                    self.plan_parents[raw_pid] = clean
+                    return
 
     @staticmethod
     def _extract_plan_id(args: dict[str, Any], data: dict[str, Any]) -> str | None:
@@ -841,11 +867,67 @@ class ReviewMetaTracker:
 
 @dataclass
 class AttachmentTracker:
-    """Tracks preview screenshot attachments, multi-variant deduplication, and comparison sheets."""
+    """Tracks preview screenshot attachments, fork-parent dedup, revision replacement, and comparison sheets."""
 
     attachments: list[str] = field(default_factory=list)
     plan_attachments: dict[str, list[str]] = field(default_factory=dict)
     other_attachments: list[str] = field(default_factory=list)
+    plan_parents: dict[str, str] = field(default_factory=dict)
+    plan_variant_groups: dict[str, str] = field(default_factory=dict)
+
+    def _lookup_plan_row(
+        self,
+        plan_id: str,
+        *,
+        site_id: str | None,
+        review_plans_fn: Callable[[], Any] | None,
+    ) -> dict[str, Any] | None:
+        if (
+            review_plans_fn is None
+            or not isinstance(site_id, str)
+            or SITE_ID_RE.fullmatch(site_id) is None
+        ):
+            return None
+        try:
+            row = review_plans_fn().get(plan_id, site_id=site_id)
+            return row if isinstance(row, dict) else None
+        except Exception:
+            return None
+
+    def _drop_superseded_ancestors(
+        self,
+        child_plan_id: str,
+        *,
+        child_vg: str,
+        site_id: str | None,
+        review_plans_fn: Callable[[], Any] | None,
+    ) -> None:
+        visited: set[str] = {child_plan_id}
+        anc = self.plan_parents.get(child_plan_id)
+        hops = 0
+        while anc and anc not in visited and hops < 10:
+            visited.add(anc)
+            hops += 1
+            anc_vg = self.plan_variant_groups.get(anc, "")
+            if not anc_vg:
+                anc_row = self._lookup_plan_row(anc, site_id=site_id, review_plans_fn=review_plans_fn)
+                if anc_row is not None:
+                    raw_anc_vg = str(anc_row.get("variant_group") or "").strip()
+                    if raw_anc_vg and VARIANT_GROUP_RE.fullmatch(raw_anc_vg):
+                        anc_vg = raw_anc_vg
+                        self.plan_variant_groups[anc] = anc_vg
+                    raw_anc_parent = str(anc_row.get("forked_from") or "").strip()
+                    if (
+                        raw_anc_parent
+                        and REVIEW_PLAN_RE.fullmatch(raw_anc_parent)
+                        and raw_anc_parent != anc
+                        and anc not in self.plan_parents
+                    ):
+                        self.plan_parents[anc] = raw_anc_parent
+            same_variant_group = bool(child_vg) and child_vg == anc_vg
+            if not same_variant_group and anc in self.plan_attachments:
+                self.plan_attachments.pop(anc, None)
+            anc = self.plan_parents.get(anc)
 
     def record(
         self,
@@ -858,12 +940,78 @@ class AttachmentTracker:
         variant_group: str | None = None,
         plan_variant_groups: dict[str, str] | None = None,
         review_plans_fn: Callable[[], Any] | None = None,
+        base_plan_id: str | None = None,
+        plan_parents: dict[str, str] | None = None,
     ) -> None:
+        if plan_variant_groups:
+            for pid, vg in plan_variant_groups.items():
+                if isinstance(pid, str) and isinstance(vg, str) and vg.strip():
+                    self.plan_variant_groups[pid] = vg.strip()
+        if plan_parents:
+            for child_pid, parent_pid in plan_parents.items():
+                if (
+                    isinstance(child_pid, str)
+                    and isinstance(parent_pid, str)
+                    and REVIEW_PLAN_RE.fullmatch(parent_pid)
+                    and child_pid != parent_pid
+                ):
+                    self.plan_parents[child_pid] = parent_pid
+
         if not new_paths:
             return
         raw_plan = data.get("plan_id") or args.get("plan_id")
         if isinstance(raw_plan, str) and REVIEW_PLAN_RE.fullmatch(raw_plan):
-            if tool_name == "wp_preview_page" or raw_plan not in self.plan_attachments:
+            resolved_vg = self.plan_variant_groups.get(raw_plan, "")
+            for vg_cand in (data.get("variant_group"), args.get("variant_group")):
+                if isinstance(vg_cand, str) and VARIANT_GROUP_RE.fullmatch(vg_cand.strip()):
+                    resolved_vg = vg_cand.strip()
+                    self.plan_variant_groups[raw_plan] = resolved_vg
+                    break
+
+            parent_id = self.plan_parents.get(raw_plan, "")
+            for parent_cand in (
+                base_plan_id,
+                data.get("base_plan_id"),
+                data.get("forked_from"),
+                args.get("base_plan_id"),
+            ):
+                if isinstance(parent_cand, str):
+                    clean_p = parent_cand.strip()
+                    if REVIEW_PLAN_RE.fullmatch(clean_p) and clean_p != raw_plan:
+                        parent_id = clean_p
+                        self.plan_parents[raw_plan] = parent_id
+                        break
+
+            if not parent_id or not resolved_vg:
+                plan_row = self._lookup_plan_row(
+                    raw_plan, site_id=site_id, review_plans_fn=review_plans_fn
+                )
+                if plan_row is not None:
+                    if not parent_id:
+                        row_parent = str(plan_row.get("forked_from") or "").strip()
+                        if REVIEW_PLAN_RE.fullmatch(row_parent) and row_parent != raw_plan:
+                            parent_id = row_parent
+                            self.plan_parents[raw_plan] = parent_id
+                    if not resolved_vg:
+                        row_vg = str(plan_row.get("variant_group") or "").strip()
+                        if row_vg and VARIANT_GROUP_RE.fullmatch(row_vg):
+                            resolved_vg = row_vg
+                            self.plan_variant_groups[raw_plan] = resolved_vg
+
+            if parent_id:
+                self._drop_superseded_ancestors(
+                    raw_plan,
+                    child_vg=resolved_vg,
+                    site_id=site_id,
+                    review_plans_fn=review_plans_fn,
+                )
+
+            replace_existing = (
+                tool_name == "wp_preview_page"
+                or (tool_name == "wp_workspace_run_checks" and data.get("preview_status") == "ok")
+                or raw_plan not in self.plan_attachments
+            )
+            if replace_existing:
                 self.plan_attachments[raw_plan] = list(new_paths)
             else:
                 merged_plan = list(self.plan_attachments[raw_plan])
@@ -881,7 +1029,7 @@ class AttachmentTracker:
             is_standalone_preview=(data.get("preview_kind") == "standalone_page"),
             site_id=site_id,
             variant_group=variant_group,
-            plan_variant_groups=plan_variant_groups,
+            plan_variant_groups=self.plan_variant_groups,
             review_plans_fn=review_plans_fn,
         )
 
@@ -896,25 +1044,30 @@ class AttachmentTracker:
         plan_variant_groups: dict[str, str] | None = None,
         review_plans_fn: Callable[[], Any] | None = None,
     ) -> None:
+        merged_vgs = dict(self.plan_variant_groups)
+        if plan_variant_groups:
+            merged_vgs.update(plan_variant_groups)
         if len(self.plan_attachments) > 1:
             self.attachments = self._merge_multi_plan(
                 site_id=site_id,
                 variant_group=variant_group,
-                plan_variant_groups=plan_variant_groups or {},
+                plan_variant_groups=merged_vgs,
                 review_plans_fn=review_plans_fn,
             )
+            return
+        if len(self.plan_attachments) == 1:
+            only_shots = list(next(iter(self.plan_attachments.values())))
+            cap = MAX_MULTI_VARIANT_ATTACHMENTS if is_standalone_preview else 4
+            combined = only_shots + [p for p in self.other_attachments if p not in only_shots]
+            self.attachments = combined[:cap]
             return
         if latest_tool == "wp_preview_page":
             cap = MAX_MULTI_VARIANT_ATTACHMENTS if is_standalone_preview else 4
             self.attachments = (
-                list(latest_paths) + [p for p in self.attachments if p not in latest_paths]
+                list(latest_paths) + [p for p in self.other_attachments if p not in latest_paths]
             )[:cap]
             return
-        for item in latest_paths:
-            if len(self.attachments) >= 4:
-                break
-            if item not in self.attachments:
-                self.attachments.append(item)
+        self.attachments = list(self.other_attachments)[:4]
 
     def _merge_multi_plan(
         self,

@@ -6,7 +6,6 @@ import re
 import sys
 
 import pytest
-from infrastructure.dashboard.app import create_app
 
 
 def _clear_all_rate_limits() -> None:
@@ -27,6 +26,8 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("DASHBOARD_OSCAR_PASSWORD", "test-oscar-pw")
     monkeypatch.delenv("DASHBOARD_OSCAR_PASSWORD_HASH", raising=False)
     _clear_all_rate_limits()
+    from infrastructure.dashboard.app import create_app
+
     app = create_app()
     app.config["TESTING"] = True
     with app.test_client() as c:

@@ -224,6 +224,8 @@ def actions_to_messenger_buttons(actions: ActionMarkup | None) -> list[dict[str,
             return (1, 1)
         if p.startswith(("clarify:go:", "clarify:pick:")):
             return (1, 2)
+        if p.startswith("qr:"):
+            return (2, 5)
         if p.startswith("clarify:other:"):
             return (3, 5)
         if (
@@ -291,7 +293,7 @@ def _should_use_quick_replies(actions: ActionMarkup | None) -> bool:
     postbacks = [btn for btn in buttons if btn.payload]
     if not postbacks:
         return False
-    if any((btn.payload or "").lower().startswith("clarify:") for btn in postbacks):
+    if any((btn.payload or "").lower().startswith(("clarify:", "qr:")) for btn in postbacks):
         return True
     urls = [btn for btn in buttons if btn.url]
     # Messenger button templates cap at 3 buttons total, so switch to Quick Replies +

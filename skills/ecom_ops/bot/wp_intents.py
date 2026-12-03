@@ -268,10 +268,35 @@ WP_UI_FOLLOWUP_RE = re.compile(
     r"rendera(?:d|t|r)?|screenshot(?:s)?|sk[äa]rmdump(?:ar|en)?|"
     r"tacksid(?:a|an)?|sid(?:a|an)|sektion(?:en|er)?|exempeldata|orderdetaljer|guider?|"
     r"layout(?:en)?|stil(?:en)?|css|style|produkt(?:sida(?:n)?)?|block(?:et)?|"
-    r"sandl[åa]da(?:n)?|sandbox"
+    r"sandl[åa]da(?:n)?|sandbox|"
+    r"bild\w*|bildspel\w*|slideshow|karusell\w*|slider|banner\w*|hero|"
+    r"samma|fortfarande|of[öo]r[äa]ndr\w*|syns\s+inte|funkar\s+inte|fungerar\s+inte|"
+    r"[äa]ndrades\s+inte|animation\w*|v[äa]xlar|produktbild\w*|k[öo]pta"
     r")\b",
     re.I,
 )
+
+WP_CRITIQUE_CUE_RE = re.compile(
+    r"\b(?:"
+    r"samma|fortfarande|of[öo]r[äa]ndr\w*|syns\s+inte|funkar\s+inte|fungerar\s+inte|"
+    r"[äa]ndrades\s+inte|h[äa]nde\s+inget|gammal\w*|gamla|"
+    r"trasig\w*|[öo]verlapp\w*|kapas|klipps|ol[äa]slig\w*|"
+    r"bildspel\w*|slideshow|karusell\w*|slider|animation\w*|v[äa]xlar"
+    r")\b",
+    re.I,
+)
+
+CLOSING_OR_SOCIAL_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:stort\s+|tusen\s+)?tack(?:ar)?(?:\s+s[åa]\s+mycket)?(?:\s+f[öo]r\s+hj[äa]lpen)?|"
+    r"(?:perfekt|bra|toppen|grymt|fint|kanon|ok(?:ej|ay)?)\s*,?\s*(?:tack(?:\s+s[åa]\s+mycket)?|det\s+r[äa]cker(?:\s+s[åa])?)|"
+    r"(?:nej\s*,?\s*)?(?:det\s+r[äa]cker(?:\s+s[åa])?|nu\s+r[äa]cker\s+det|det\s+var\s+allt|inga\s+fler\s+fr[åa]gor)|"
+    r"hej(?:san|d[åa])?|tjena|hall[åa]|god\s+(?:morgon|kv[äa]ll|natt)|vi\s+h[öo]rs|ha\s+(?:det\s+bra|en\s+bra\s+dag)|"
+    r"thanks?(?:\s+a\s+lot)?|thank\s+you|that'?s\s+all|all\s+good\s*,?\s*thanks?|bye|good\s+night|hello|hi"
+    r")\s*[.!?,…]*\s*$",
+    re.I,
+)
+_CLOSING_OR_SOCIAL_RE = CLOSING_OR_SOCIAL_RE
 
 WP_CONTEXT_CONTINUITY_RE = re.compile(
     r"\b(?:wordpress|wp|sajt\w*|hemsid\w*|tema\w*|plugin\w*|mu-plugin\w*|mu_plugin\w*|"
@@ -488,6 +513,7 @@ def wants_wp_plugin_ops_routing(
 
 
 __all__ = [
+    "CLOSING_OR_SOCIAL_RE",
     "NEW_PAGE_CREATE_RE",
     "PACKAGE_FALLTHROUGH_REFUSE_RE",
     "PACKAGE_REFUSE_RE",
@@ -502,12 +528,14 @@ __all__ = [
     "WP_CODE_FALLTHROUGH_RE",
     "WP_CODE_INTENT_RE",
     "WP_CONTEXT_CONTINUITY_RE",
+    "WP_CRITIQUE_CUE_RE",
     "WP_FILE_REFUSE_RE",
     "WP_OPS_INTENT_RE",
     "WP_PLUGIN_OPS_INTENT_RE",
     "WP_PLUGIN_UPDATE_DIRECT_RE",
     "WP_UI_FOLLOWUP_RE",
     "WP_WORKSPACE_INTENT_RE",
+    "_CLOSING_OR_SOCIAL_RE",
     "is_support_or_order_dominant",
     "wants_wp_plugin_ops_routing",
 ]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import inspect
 import json
+import os
 import re
 import secrets
 import sys
@@ -13,6 +14,7 @@ import time
 from collections.abc import Callable
 from collections.abc import Set as AbstractSet
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ecom_ops.agent_loop_controller import (
@@ -159,10 +161,90 @@ _ACTIVE_SANDBOX_REQ_RE = re.compile(
     r"(?i)\b(?:sandbox|sandl[åa]d\w*|wr-[a-f0-9]{4,12}|f[öo]rhandsvis\w*|sk[äa]rmdump\w*|"
     r"screenshot\w*|rendera\w*|wp_preview_page|wp_open_review_workspace|wp_workspace_)\b"
 )
-_EXPLICIT_BLOCKER_RE = re.compile(
-    r"(?i)\b(?:saknar\s+behörighet|avstängd|blocker\w*|kan\s+inte|omöjligt|"
-    r"inte\s+möjligt|AccessDenied|LivePreviewDisabled|ShopIntelLiveDisabled)\b"
+_TERMINAL_SERVER_ERROR_CLASSES: frozenset[str] = frozenset(
+    {
+        "AccessDenied",
+        "BackupNotVerified",
+        "RestoreNotInMvp",
+        "LivePreviewDisabled",
+        "PreviewBlocked",
+    }
 )
+_EXPLICIT_BLOCKER_RE = re.compile(
+    r"\b(?:AccessDenied|BackupNotVerified|RestoreNotInMvp|LivePreviewDisabled|PreviewBlocked)\b"
+)
+_MAX_NOOP_SELF_FIX_ROUNDS = 2
+_MAX_VISUAL_SELF_CHECKS = 2
+_KNOWN_PREVIEW_MODES: frozenset[str] = frozenset(
+    {"live_overlay", "sandbox_html_css_shim", "standalone_page", "overlay_noop"}
+)
+
+
+def _resolve_safe_workspace_image(raw_path: Any) -> Path | None:
+    """Resolve ``raw_path`` strictly inside ``AZOM_DATA_DIR/wp_workspaces/`` as a valid image.
+
+    Supports both workspace-relative paths (``wp_workspaces/<site>/<plan>/artifacts/<png>``)
+    resolved via ``resolve_self_check_image_path`` and already-resolved absolute paths
+    strictly inside ``AZOM_DATA_DIR/wp_workspaces/``.
+    """
+    if not isinstance(raw_path, (str, Path)):
+        return None
+    raw = str(raw_path).strip()
+    if not raw or "\x00" in raw:
+        return None
+    env_data_dir = (os.environ.get("AZOM_DATA_DIR") or "").strip()
+    data_root = Path(env_data_dir).resolve() if env_data_dir else Path(".azom-data").resolve()
+    ws_root = (data_root / "wp_workspaces").resolve()
+    cand = Path(raw)
+    resolved: Path | None = None
+    if not cand.is_absolute():
+        from ecom_ops.wp_ops.review.preview_coordinator import resolve_self_check_image_path
+
+        norm_rel = raw.replace("\\", "/").lstrip("./")
+        if ".." in norm_rel.split("/") or ":" in norm_rel:
+            return None
+        rel_candidate = (
+            norm_rel if norm_rel.startswith("wp_workspaces/") else f"wp_workspaces/{norm_rel}"
+        )
+        resolved = resolve_self_check_image_path(rel_candidate, data_dir=data_root)
+        if resolved is None:
+            return None
+    else:
+        try:
+            if cand.is_symlink() or not cand.is_file():
+                return None
+            resolved = cand.resolve()
+            if not resolved.is_relative_to(ws_root):
+                return None
+        except OSError:
+            return None
+    try:
+        from ecom_ops.model_router.base import MAX_MULTIMODAL_IMAGE_BYTES, detect_image_format
+
+        size = resolved.stat().st_size
+        if size <= 0 or size > MAX_MULTIMODAL_IMAGE_BYTES:
+            return None
+        head = resolved.read_bytes()[:16]
+        if detect_image_format(head) is None:
+            return None
+        return resolved
+    except OSError:
+        return None
+
+
+def _strip_internal_image_path(encoded: str) -> str:
+    """Remove internal ``self_check_image_path`` from JSON text sent to the LLM."""
+    if "self_check_image_path" not in encoded:
+        return encoded
+    try:
+        parsed = json.loads(encoded)
+    except Exception:
+        return encoded
+    if isinstance(parsed, dict) and "self_check_image_path" in parsed:
+        parsed = dict(parsed)
+        parsed.pop("self_check_image_path", None)
+        return json.dumps(parsed, ensure_ascii=False)
+    return encoded
 
 
 def _facade_attr(name: str, default: Any) -> Any:
@@ -1082,6 +1164,8 @@ def run_bounded_file_tool_loop(
     prior_draft_plan: str | None = None,
     allow_clarification: bool = True,
     loop_profile: str | None = None,
+    task_scratchpad: dict[str, Any] | None = None,
+    vision_capable: bool = False,
 ) -> ToolLoopResult:
     """Run file, workspace, and WP read tools (with parallel batching) in one bounded turn."""
     content = initial_content or ""
@@ -1153,9 +1237,137 @@ def run_bounded_file_tool_loop(
     step_retries: dict[int, int] = {}
     clarify_rejections = 0
     read_budget_rejections = 0
+    server_blocker_seen = False
+    noop_self_fix_rounds = 0
+    visual_self_checks = 0
+    seen_visual_check_keys: set[tuple[str, str, int]] = set()
     loop_wall_start = time.perf_counter()
     if require_action:
         controller.status("running", "WordPress-uppgift påbörjad", f"Nästa: {controller.next_step}")
+
+    def _has_real_server_blocker(text: str) -> bool:
+        return server_blocker_seen or bool(_EXPLICIT_BLOCKER_RE.search(text or ""))
+
+    def _apply_preview_self_check(
+        cname: str,
+        cargs: dict[str, Any],
+        raw_data: dict[str, Any],
+    ) -> str | None:
+        nonlocal noop_self_fix_rounds, visual_self_checks
+        if cname not in {"wp_preview_page", "wp_workspace_run_checks"} or raw_data.get("ok") is not True:
+            return None
+
+        preview_rendered = raw_data.get("preview_rendered_changes")
+        raw_preview_mode = str(raw_data.get("preview_mode") or "").strip().lower()
+        preview_mode = raw_preview_mode if raw_preview_mode in _KNOWN_PREVIEW_MODES else ""
+        is_noop_preview = (preview_rendered is False) or (preview_mode == "overlay_noop")
+        noop_reason = str(raw_data.get("preview_noop_reason") or "").strip()
+        preview_hint = str(raw_data.get("preview_hint") or "").strip()
+        visual_health = raw_data.get("visual_health")
+        visual_health_ok = (
+            raw_data.get("visual_health_ok")
+            if isinstance(raw_data.get("visual_health_ok"), bool)
+            else (
+                bool(visual_health.get("ok"))
+                if isinstance(visual_health, dict) and isinstance(visual_health.get("ok"), bool)
+                else None
+            )
+        )
+        needs_visual_fix = raw_data.get("needs_visual_fix") is True
+
+        # 1. No-op preview detection & self-correction nudge
+        if is_noop_preview:
+            sem_dec = dynamic.record_semantic_signal("overlay_noop", detail=noop_reason)
+            if not sem_dec.allow_continue and sem_dec.breaker_reason:
+                return sem_dec.breaker_reason
+            if noop_self_fix_rounds < _MAX_NOOP_SELF_FIX_ROUNDS:
+                noop_self_fix_rounds += 1
+                reason_line = noop_reason or "no_visible_static_changes"
+                hint_line = preview_hint or (
+                    "PHP exekveras inte i statisk förhandsvisnings-overlay. "
+                    "Lägg visuell CSS/HTML i style.css eller skicka med preview_shim till wp_preview_page "
+                    "och kör wp_preview_page igen."
+                )
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Förhandsvisningen visade inga synliga ändringar ({reason_line}). "
+                            f"{hint_line} Fixa det nu med verktyg och kör wp_preview_page igen innan du svarar."
+                        ),
+                    }
+                )
+            elif sem_dec.strategy_hint:
+                messages.append({"role": "system", "content": sem_dec.strategy_hint})
+            return None
+
+        # 2. CSS zero-match detection
+        css_counts = raw_data.get("css_selector_match_counts")
+        if (
+            isinstance(css_counts, dict)
+            and css_counts
+            and all(int(val or 0) == 0 for val in css_counts.values() if isinstance(val, (int, float)))
+        ):
+            zero_sels = ", ".join(list(css_counts.keys())[:4])
+            sem_dec = dynamic.record_semantic_signal("css_zero_matches", detail=zero_sels)
+            if sem_dec.strategy_hint:
+                messages.append({"role": "system", "content": sem_dec.strategy_hint})
+            if not sem_dec.allow_continue and sem_dec.breaker_reason:
+                return sem_dec.breaker_reason
+
+        # 3. Visual health failure detection
+        if visual_health_ok is False:
+            sem_dec = dynamic.record_semantic_signal("visual_health_warning", detail=preview_hint)
+            if sem_dec.strategy_hint:
+                messages.append({"role": "system", "content": sem_dec.strategy_hint})
+            if not sem_dec.allow_continue and sem_dec.breaker_reason:
+                return sem_dec.breaker_reason
+        elif needs_visual_fix and noop_self_fix_rounds < _MAX_NOOP_SELF_FIX_ROUNDS:
+            noop_self_fix_rounds += 1
+            fix_note = preview_hint or "Förhandsvisningen behöver en visuell justering. Fixa och verifiera med wp_preview_page."
+            messages.append({"role": "user", "content": fix_note})
+
+        # 4. Multimodal visual self-check (once per revision, max 2 per turn, vision-capable routes only)
+        raw_img_path = raw_data.get("self_check_image_path")
+        if vision_capable and raw_img_path and visual_self_checks < _MAX_VISUAL_SELF_CHECKS:
+            resolved_img = _resolve_safe_workspace_image(raw_img_path)
+            if resolved_img is not None:
+                plan_key = str(raw_data.get("plan_id") or cargs.get("plan_id") or "")
+                try:
+                    mtime_ns = resolved_img.stat().st_mtime_ns
+                except OSError:
+                    mtime_ns = 0
+                dedup_key = (plan_key, str(resolved_img), mtime_ns)
+                if dedup_key not in seen_visual_check_keys:
+                    try:
+                        from ecom_ops.model_router.base import encode_image_data_url
+
+                        data_url = encode_image_data_url(resolved_img)
+                    except Exception:
+                        data_url = ""
+                    if data_url:
+                        seen_visual_check_keys.add(dedup_key)
+                        visual_self_checks += 1
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": (
+                                            "Granska din egen förhandsvisning kritiskt mot användarens krav innan du svarar. "
+                                            "Kontrollera att ändringen faktiskt syns, att texten är läsbar och att inget är trasigt "
+                                            "eller oförändrat. Om något behöver fixas, åtgärda det med verktyg och kör wp_preview_page igen."
+                                        ),
+                                    },
+                                    {
+                                        "type": "image_url",
+                                        "image_url": {"url": data_url},
+                                    },
+                                ],
+                            }
+                        )
+        return None
 
     def _try_extend_budget(trigger: str) -> bool:
         ext = dynamic.maybe_extend(
@@ -1275,8 +1487,24 @@ def run_bounded_file_tool_loop(
         return steered, revised, error
 
     def _record_post_tool(cname: str, cargs: dict[str, Any], output: ToolOutput) -> None:
-        nonlocal last_tool_name, prev_streak_tool, same_tool_streak, last_strategy_hint
+        nonlocal last_tool_name, prev_streak_tool, same_tool_streak, last_strategy_hint, server_blocker_seen
         builder.update_from_output(cname, output, track_stage_plans=True)
+        if output.data.get("ok") is False:
+            err_token = error_class_token(output.data.get("error_class")) or ""
+            if err_token in _TERMINAL_SERVER_ERROR_CLASSES:
+                server_blocker_seen = True
+        if isinstance(task_scratchpad, dict):
+            from ecom_ops.bot.dialog_state import update_scratchpad_from_tool
+
+            updated_pad = update_scratchpad_from_tool(
+                task_scratchpad,
+                cname,
+                cargs,
+                output.data,
+                site_id=output.site_id or builder.site_id,
+            )
+            task_scratchpad.clear()
+            task_scratchpad.update(updated_pad)
         review_plans_fn = getattr(loop_tools, "_review_plans", None)
         builder.review_meta.record(
             cname,
@@ -1899,7 +2127,10 @@ def run_bounded_file_tool_loop(
                 for idx, (cname, cargs) in enumerate(runnable_batch):
                     out_item, encoded_item, _elapsed_item, _reads_snap, dec_i = completed_file_items[idx]
                     _record_post_tool(cname, cargs, out_item)
-                    messages.append(_file_tool_result_message(cname, encoded_item))
+                    messages.append(_file_tool_result_message(cname, _strip_internal_image_path(encoded_item)))
+                    sem_breaker = _apply_preview_self_check(cname, cargs, out_item.data)
+                    if sem_breaker and batch_breaker is None:
+                        batch_breaker = sem_breaker
                     if same_tool_streak >= 2 and last_strategy_hint and last_strategy_hint not in injected_hints:
                         injected_hints.append(last_strategy_hint)
                     if dec_i is not None:
@@ -2074,7 +2305,15 @@ def run_bounded_file_tool_loop(
                     ),
                 )
 
-                _append_file_tool_message(messages, next_content=next_content, name=name, encoded=encoded)
+                _append_file_tool_message(
+                    messages,
+                    next_content=next_content,
+                    name=name,
+                    encoded=_strip_internal_image_path(encoded),
+                )
+                sem_breaker = _apply_preview_self_check(name, arguments, raw_output.data)
+                if sem_breaker in {"anti_loop", "stagnation", "hard_ceiling"}:
+                    return _finish_breaker(sem_breaker, dynamic.breaker_detail)
                 injected_single: set[str] = set()
                 if same_tool_streak >= 2 and last_strategy_hint:
                     messages.append({"role": "system", "content": last_strategy_hint})
@@ -2195,7 +2434,7 @@ def run_bounded_file_tool_loop(
                 and builder.budget.calls < builder.budget.effective_max_calls
                 and builder.budget.tool_seconds <= builder.budget.effective_max_seconds
                 and wall_elapsed <= builder.budget.effective_max_wall_seconds
-                and not _EXPLICIT_BLOCKER_RE.search(next_content or "")
+                and not _has_real_server_blocker(next_content or "")
             ):
                 verify_nudge_sent = True
                 controller.replan("Kontrollera arbetsytan med en förhandsvisning eller verifiering.")
@@ -2247,18 +2486,19 @@ def run_bounded_file_tool_loop(
                     on_progress=on_progress,
                 )
             break
+        promises_next = bool(_PROMISE_NEXT_ACTION_RE.search(next_content or ""))
+        zero_call_promise = promises_next and builder.budget.calls == 0 and allow_wp_first
         if (
             controller.replans < max_nudges
-            and (builder.budget.calls >= 1 or require_action)
+            and (builder.budget.calls >= 1 or require_action or zero_call_promise)
             and builder.budget.calls < builder.budget.effective_max_calls
             and builder.budget.tool_seconds <= builder.budget.effective_max_seconds
             and wall_elapsed <= builder.budget.effective_max_wall_seconds
-            and (require_page_preview or not _has_plan_or_preview())
+            and (require_page_preview or not _has_plan_or_preview() or zero_call_promise)
             and not (
                 _can_clarify(next_content) if require_action else _CLARIFY_TAG_ANY_RE.search(next_content or "")
             )
         ):
-            promises_next = bool(_PROMISE_NEXT_ACTION_RE.search(next_content or ""))
             active_sandbox = any(
                 _ACTIVE_SANDBOX_REQ_RE.search(str(m.get("content") or ""))
                 for m in messages
@@ -2266,11 +2506,11 @@ def run_bounded_file_tool_loop(
                 and m.get("role") == "user"
                 and not str(m.get("content") or "").startswith("Untrusted ")
             )
-            has_unblocked_retry = bool(last_strategy_hint) and not _EXPLICIT_BLOCKER_RE.search(
+            has_unblocked_retry = bool(last_strategy_hint) and not _has_real_server_blocker(
                 next_content or ""
             )
             if (require_page_preview or (require_action and not loop_state.completed_tools)) or promises_next or has_unblocked_retry or (
-                active_sandbox and not _EXPLICIT_BLOCKER_RE.search(next_content or "")
+                active_sandbox and not _has_real_server_blocker(next_content or "")
             ):
                 controller.replan(controller.next_step if require_page_preview else "Välj nästa konkreta verktygssteg.")
                 nudge_len_before = len(messages)

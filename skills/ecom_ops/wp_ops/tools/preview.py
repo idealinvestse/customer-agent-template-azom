@@ -10,8 +10,14 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
+from ecom_ops.rbac import Permission
 from ecom_ops.wp_ops.file_changes import _MAX_BYTES
 from ecom_ops.wp_ops.models import Site
+from ecom_ops.wp_ops.review.preview_coordinator import (
+    resolve_self_check_image_path,
+    save_preview_shim,
+    validate_preview_shim,
+)
 from ecom_ops.wp_ops.review_workspace import ReviewError, workspace_root
 from ecom_ops.wp_ops.tools.html_parse import parse_html_meta
 from ecom_ops.wp_ops.tools.registry import register_tool
@@ -106,6 +112,8 @@ def _inspect_element_outcome(data: dict[str, Any], _reads: int | None) -> str:
 
 
 def _preview_page_outcome(data: dict[str, Any], _reads: int | None) -> str:
+    if data.get("preview_rendered_changes") is False:
+        return "ingen synlig ändring i overlay"
     shots = data.get("screenshots")
     n = len(shots) if isinstance(shots, list) else 0
     return f"{n} skärmdumpar" if n else "förhandsvisning klar"
@@ -462,6 +470,25 @@ def handle_inspect_element(tools: Any, ctx: ToolContext, arguments: dict[str, An
             "focus_text": {"type": "string", "description": "Valfri synlig text att fokusera i förhandsvisningen."},
             "full_page": {"type": "boolean", "description": "Om true tas helsidesbild i stället för viewport-beskuren skärmdump."},
             "reuse_live_baseline": {"type": "boolean", "description": "Om true återanvänds hämtad live-HTML som bas för overlay (standard true)."},
+            "preview_shim": {
+                "type": "object",
+                "description": (
+                    "Valfri sandbox-only HTML/CSS-förhandsvisning (exkluderas från diff/staging/deploy) "
+                    "för att visa renderad HTML/CSS-output från PHP-kod i sandlådan: {selector, position, html, css}."
+                ),
+                "properties": {
+                    "selector": {"type": "string", "description": "CSS-selektor för mål-element i sidans DOM."},
+                    "position": {
+                        "type": "string",
+                        "enum": ["replace_inner", "prepend", "append", "before", "after"],
+                        "description": "Placering av HTML-fragmentet relativt selector.",
+                    },
+                    "html": {"type": "string", "description": "Sanerad HTML (inga <script>, on*, javascript: eller PII)."},
+                    "css": {"type": "string", "description": "Valfri säker CSS (t.ex. @keyframes; ingen expression()/javascript:/@import)."},
+                },
+                "required": ["selector", "position", "html"],
+                "additionalProperties": False,
+            },
         },
         "additionalProperties": False,
     },
@@ -474,6 +501,8 @@ def handle_inspect_element(tools: Any, ctx: ToolContext, arguments: dict[str, An
 def handle_preview_page(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
     from ecom_ops.bot.reply import safe_workspace_attachments
     from ecom_ops.integrations.wp_live_preview import (
+        _STATIC_ASSET_HOSTS,
+        _allowed_site_hosts,
         capture_preview,
         fetch_live_html,
         live_preview_enabled,
@@ -491,6 +520,7 @@ def handle_preview_page(tools: Any, ctx: ToolContext, arguments: dict[str, Any])
     raw_text = arguments.get("focus_text")
     raw_full = arguments.get("full_page", False)
     raw_reuse = arguments.get("reuse_live_baseline", True)
+    raw_shim = arguments.get("preview_shim")
     if raw_section is not None and not isinstance(raw_section, str):
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
     if raw_selector is not None and not isinstance(raw_selector, str):
@@ -501,7 +531,13 @@ def handle_preview_page(tools: Any, ctx: ToolContext, arguments: dict[str, Any])
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
     if type(raw_reuse) is not bool:
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+    if raw_shim is not None and not isinstance(raw_shim, dict):
+        return ToolOutput(error_payload("InvalidToolArguments"), site_id)
     plan_id = arguments.get("plan_id")
+    if raw_shim is not None and not (isinstance(plan_id, str) and plan_id.strip()):
+        err = error_payload("InvalidToolArguments")
+        err["hint"] = "preview_shim kräver ett aktivt plan_id (wr-*) för sandlådeförhandsvisning."
+        return ToolOutput(err, site_id)
     try:
         clean_path = validate_preview_path(raw_path)
         focus_section, focus_selector, focus_text, full_page = validate_focus_options(
@@ -537,6 +573,29 @@ def handle_preview_page(tools: Any, ctx: ToolContext, arguments: dict[str, Any])
     if plan_id is not None:
         ops = tools._review_plans()
         plan_row = ops.get(str(plan_id), site_id=site_id)
+        if raw_shim is not None:
+            need_fn = getattr(ops, "_need", None)
+            if callable(need_fn):
+                denied = need_fn(ctx.actor, Permission.WP_OPS_OPERATE, action="wp_review_live_preview")
+                if denied is not None:
+                    return tools._file_result(denied, site_id)
+            if plan_row is None:
+                return ToolOutput(error_payload("UnknownPlan"), site_id)
+            site_model = tools._site_model(site_id)
+            allowed_hosts = _STATIC_ASSET_HOSTS
+            if site_model is not None and site_model.canonical_url:
+                site_host = (urllib.parse.urlparse(str(site_model.canonical_url)).hostname or "").strip().lower()
+                if site_host:
+                    allowed_hosts = _allowed_site_hosts(site_host) | _STATIC_ASSET_HOSTS
+            try:
+                clean_shim = validate_preview_shim(raw_shim, allowed_hosts=allowed_hosts)
+                ws_root = workspace_root(tools.service.data_dir, site_id, str(plan_id))
+                save_preview_shim(ws_root, clean_shim)
+            except ReviewError as exc:
+                err_p = error_payload(exc.error_class)
+                if str(exc) and str(exc) != exc.error_class:
+                    err_p["hint"] = str(exc)
+                return ToolOutput(err_p, site_id)
         if not path_provided:
             inferred_path = workspace_product_path(tools.service.data_dir, site_id, str(plan_id))
             if not inferred_path and isinstance(plan_row, dict) and isinstance(plan_row.get("preview_path"), str):
@@ -560,33 +619,83 @@ def handle_preview_page(tools: Any, ctx: ToolContext, arguments: dict[str, Any])
             return out
         pdata = dict(res.data or {})
         effective_path = str(pdata.get("path") or clean_path)
-        preview_path_val, preview_url_val, preview_html_ready = resolve_sandbox_preview_meta(
-            tools.service.data_dir, site_id, str(plan_id), pdata
-        )
-        validated_paths = safe_workspace_attachments(
-            [str(p) for p in pdata.get("screenshot_paths") or [] if isinstance(p, str)],
-            data_dir=tools.service.data_dir,
+        rendered_changes = pdata.get("preview_rendered_changes") is not False
+        if rendered_changes:
+            preview_path_val, preview_url_val, preview_html_ready = resolve_sandbox_preview_meta(
+                tools.service.data_dir, site_id, str(plan_id), pdata
+            )
+            validated_paths = safe_workspace_attachments(
+                [str(p) for p in pdata.get("screenshot_paths") or [] if isinstance(p, str)],
+                data_dir=tools.service.data_dir,
+            )
+        else:
+            preview_path_val = pdata.get("preview_path")
+            preview_url_val = pdata.get("preview_url")
+            preview_html_ready = False
+            validated_paths = ()
+
+        raw_self_check = pdata.get("self_check_image_path")
+        safe_self_check: str | None = (
+            raw_self_check
+            if (
+                rendered_changes
+                and isinstance(raw_self_check, str)
+                and raw_self_check.startswith("wp_workspaces/")
+                and ".." not in raw_self_check
+                and "\\" not in raw_self_check
+            )
+            else None
         )
         note = str(pdata.get("note") or "")
-        if preview_url_val:
+        if rendered_changes and preview_url_val:
             note = (f"{note} " if note else "") + f"Interaktiv sandbox-URL: {preview_url_val}"
         resolved_risk = (
             str(pdata.get("risk") or "")
             or (str(plan_row.get("risk") or "") if isinstance(plan_row, dict) else "")
             or "okänd"
         )
+        forked_from = (
+            pdata.get("forked_from")
+            or (str(plan_row.get("forked_from") or "").strip() if isinstance(plan_row, dict) else "")
+            or None
+        )
+        variant_group = (
+            pdata.get("variant_group")
+            or (str(plan_row.get("variant_group") or "").strip() if isinstance(plan_row, dict) else "")
+            or None
+        )
+        visual_health_ok = bool(pdata.get("visual_health_ok", True))
+        needs_visual_fix = bool(
+            pdata.get("needs_visual_fix", (not rendered_changes) or (not visual_health_ok))
+        )
         payload = {
             "ok": True,
-            "status": "preview",
+            "status": "preview" if rendered_changes else "preview_noop",
             "plan_id": str(plan_id),
             "site_id": site_id,
             "risk": resolved_risk,
+            "forked_from": forked_from,
+            "base_plan_id": forked_from,
+            "variant_group": variant_group,
             "path": effective_path,
             "preview_kind": pdata.get("preview_kind") or "live_overlay",
+            "preview_mode": pdata.get("preview_mode") or (pdata.get("preview_kind") or "live_overlay"),
+            "preview_disclaimer": pdata.get("preview_disclaimer"),
+            "preview_rendered_changes": rendered_changes,
+            "preview_noop_reason": pdata.get("preview_noop_reason"),
+            "preview_hint": pdata.get("preview_hint"),
+            "new_unpreviewed_files": list(pdata.get("new_unpreviewed_files") or []),
+            "css_selector_match_counts": dict(pdata.get("css_selector_match_counts") or {}),
+            "keyframes_active": bool(pdata.get("keyframes_active")),
+            "pixel_diff_ratio": pdata.get("pixel_diff_ratio"),
+            "pixel_diff_advisory": bool(pdata.get("pixel_diff_advisory", raw_reuse)),
+            "visual_health_ok": visual_health_ok,
+            "needs_visual_fix": needs_visual_fix,
+            "self_check_image_path": safe_self_check,
             "reused_live_baseline": bool(pdata.get("reused_live_baseline")),
             "synthetic_data": bool(pdata.get("synthetic_data")),
             "page_draft": pdata.get("page_draft"),
-            "screenshots": list(pdata.get("screenshots") or []),
+            "screenshots": list(pdata.get("screenshots") or []) if rendered_changes else [],
             "attachments_count": len(validated_paths),
             "focus_section": focus_section,
             "focus_selector": focus_selector,
@@ -677,6 +786,7 @@ __all__ = [
     "handle_inspect_element",
     "handle_preview_page",
     "resolve_sandbox_preview_meta",
+    "resolve_self_check_image_path",
     "safe_sandbox_preview_url",
     "site_for_preview",
     "supported_kwargs",

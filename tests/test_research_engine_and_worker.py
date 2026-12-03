@@ -120,7 +120,12 @@ def test_five_prompt_registries_sync_and_research_profiles(tmp_path: Path, monke
 
     catalog = load_profiles(force=True)
     assert len(catalog.profiles) == 9
-    assert "Återställa alla 9 modellprofiler" in oscar_html
+    expected_confirm_expr = "Återställa alla {{ (model_profiles or {}) | length }} modellprofiler till standard?"
+    assert expected_confirm_expr in oscar_html
+    import jinja2
+
+    rendered_confirm = jinja2.Template(expected_confirm_expr).render(model_profiles=catalog.profiles)
+    assert rendered_confirm == "Återställa alla 9 modellprofiler till standard?"
 
     planner = catalog.profiles["research_planner"]
     synth = catalog.profiles["research_synthesizer"]
