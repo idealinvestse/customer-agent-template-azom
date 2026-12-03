@@ -528,8 +528,13 @@ def evaluate_overlay_noop(
             "counts": counts,
         }
 
-    has_php_unpreviewed = counts["php_skipped"] > 0 or any(
-        p.lower().endswith((".php", ".phtml", ".inc")) for p in unpreviewed
+    has_php_unpreviewed = (
+        counts["php_skipped"] > 0
+        or any(p.lower().endswith((".php", ".phtml", ".inc")) for p in unpreviewed)
+        or any(
+            h.kind != "applied" and h.path.lower().endswith((".php", ".phtml", ".inc"))
+            for h in overlay.hunks
+        )
     )
     reason = (
         "php_not_executed_in_static_overlay"
