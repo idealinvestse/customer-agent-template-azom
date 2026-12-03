@@ -109,6 +109,8 @@ def list_work_changes(root: Path) -> list[dict[str, str]]:
     work_files = dict(iter_files(root / "work"))
     changes: list[dict[str, str]] = []
     for rel in sorted(set(base_files) | set(work_files)):
+        if rel == "preview_overlay.json":
+            continue
         in_base = rel in base_files
         in_work = rel in work_files
         if not in_base and in_work:
@@ -263,7 +265,7 @@ def work_diff(
         work_files = dict(iter_files(work))
         pairs = []
         for rel in sorted(set(base_files) | set(work_files)):
-            if sensitive_relative(rel):
+            if rel == "preview_overlay.json" or sensitive_relative(rel):
                 continue
             old_b = base_files.get(rel)
             new_b = work_files.get(rel)

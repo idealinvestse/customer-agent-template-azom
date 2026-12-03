@@ -5,9 +5,12 @@ from __future__ import annotations
 import html
 import html.parser
 import json
+import logging
 import re
 import urllib.parse
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 _VOID_TAGS = frozenset(
     {
@@ -147,8 +150,8 @@ def parse_html_meta(raw_html: str, *, site_host: str = "") -> HtmlMetaParser:
     try:
         parser.feed(raw_html)
         parser.close()
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("HTML metadata parsing failed: %s", exc)
     return parser
 
 
@@ -157,8 +160,8 @@ def parse_product_links(raw_html: str) -> list[tuple[str, str]]:
     try:
         parser.feed(raw_html)
         parser.close()
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Product link HTML parsing failed: %s", exc)
     candidates: list[tuple[str, str]] = list(parser.links)
     for loc_match in re.finditer(r"(?is)<loc>\s*(https?://[^<\s]+)\s*</loc>", raw_html):
         candidates.append((loc_match.group(1).strip(), ""))

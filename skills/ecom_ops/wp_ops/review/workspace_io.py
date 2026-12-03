@@ -116,6 +116,8 @@ def tree_hash(folder: Path) -> str:
             if path.is_symlink() or not path.is_file():
                 continue
             relative = path.relative_to(folder).as_posix()
+            if relative == "preview_overlay.json":
+                continue
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
             rows.append(f"{relative} {digest}")
     return hashlib.sha256("\n".join(rows).encode("utf-8")).hexdigest()

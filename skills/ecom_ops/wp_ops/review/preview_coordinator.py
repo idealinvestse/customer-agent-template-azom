@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import logging
 import os
 import re
 import secrets
@@ -60,6 +61,7 @@ from ecom_ops.wp_ops.review.workspace_io import (
 from ecom_ops.wp_ops.store import atomic_write_text
 
 _FACADE_MODULE = "ecom_ops.wp_ops.review_plan"
+logger = logging.getLogger(__name__)
 PREVIEW_OVERLAY_SHIM_FILE = "preview_overlay.json"
 SHIM_DISCLAIMER_SV = "HTML/CSS-förhandsvisning — PHP ej exekverad"
 _SHIM_ALLOWED_KEYS = frozenset({"selector", "position", "html", "css", "schema_version"})
@@ -293,8 +295,8 @@ def compute_pixel_diff_ratio(live_path: Path, preview_path: Path) -> float | Non
             return compute_pixel_diff_from_pil(im1, im2)
     except ImportError:
         pass
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("PIL pixel diff fallback to stdlib decoder: %s", type(exc).__name__)
 
     dec_live = _decode_png_rgb(raw_live)
     dec_prev = _decode_png_rgb(raw_prev)
@@ -360,8 +362,14 @@ def resolve_self_check_image_path(rel_path: str | None, *, data_dir: Path) -> Pa
         return None
     site_id, plan_id, filename = match.group(1), match.group(2), match.group(3)
     try:
-        art_dir = (workspace_root(data_dir, site_id, plan_id) / "artifacts").resolve()
+        ws_root = workspace_root(data_dir, site_id, plan_id)
     except ReviewError:
+        return None
+    raw_art = ws_root / "artifacts"
+    if raw_art.is_symlink() or not raw_art.is_dir():
+        return None
+    art_dir = raw_art.resolve()
+    if art_dir.parent != ws_root.resolve():
         return None
     raw_file = art_dir / filename
     if raw_file.is_symlink():
@@ -1084,6 +1092,8 @@ def _prepare_artifact_dir_and_baseline(
     reuse_live_baseline: bool,
     is_standalone: bool,
 ) -> bool:
+    if artifact_dir.is_symlink():
+        raise ReviewError("PathRejected")
     artifact_dir.mkdir(parents=True, exist_ok=True)
     reused_baseline = False
     baseline_dir: Path | None = None
@@ -1289,8 +1299,8 @@ def live_preview(
         bound_cred = bind_credential(site)
         if bound_cred.present and bound_cred.value:
             secrets_list.append(bound_cred.value)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("bind_credential failed while scrubbing preview: %s", type(exc).__name__)
 
     preview_route_path = f"/wp/{site_id}/reviews/{plan_id}/preview"
     preview_public_url = sandbox_preview_url(site_id, plan_id)
@@ -1786,8 +1796,14 @@ def artifact_file(
     if plan is None:
         return None, _fail("UnknownPlan", "Okänd plan.")
     try:
-        art_dir = (workspace_root(plans_obj.data_dir, site_id, plan_id) / "artifacts").resolve()
+        ws_root = workspace_root(plans_obj.data_dir, site_id, plan_id)
     except ReviewError:
+        return None, _fail("ArtifactNotFound", "Okänd artefakt.")
+    raw_art = ws_root / "artifacts"
+    if raw_art.is_symlink() or not raw_art.is_dir():
+        return None, _fail("ArtifactNotFound", "Okänd artefakt.")
+    art_dir = raw_art.resolve()
+    if art_dir.parent != ws_root.resolve():
         return None, _fail("ArtifactNotFound", "Okänd artefakt.")
     raw_candidate = art_dir / name
     if raw_candidate.is_symlink():

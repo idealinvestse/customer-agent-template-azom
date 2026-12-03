@@ -82,8 +82,12 @@ def _best_effort_bridge_cache_flush(site: Site | None, bridge_client: Any = None
         )
         if bc is not None:
             bc.flush_cache()
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug(
+            "Best-effort bridge cache flush failed for %s: %s",
+            getattr(site, "id", ""),
+            type(exc).__name__,
+        )
 
 
 def _deploy_kill_active() -> bool:
@@ -1426,8 +1430,10 @@ class ChangeRollbackService:
                     backup_id=backup_id,
                     probe_health=True,
                 )
-                if not res.get("ok"):
-                    raise ValueError("Bridge plugin rollback failed")
+                if not isinstance(res, dict) or not res.get("ok"):
+                    raise ValueError(
+                        str((res or {}).get("error") or "Bridge plugin rollback failed")[:180]
+                    )
                 return {"transport": "bridge", "live_calls": bool(getattr(bc, "is_live", not use_mock))}
 
             if cat == "plugin_autoupdate":
@@ -1607,9 +1613,7 @@ class ChangeRollbackService:
                         if "title" in rest_needed and "name" not in woo_fields:
                             woo_fields["name"] = rest_needed["title"]
                         if woo_fields:
-                            from ecom_ops.integrations.woocommerce import client_from_env
-
-                            woo = woo_client or client_from_env(use_mock=use_mock, domain=domain)
+                            woo = woo_client or self._woo_client(site, domain=domain, use_mock=use_mock)
                             woo.update_product(str(obj_id), woo_fields, allow_empty=True)
                             transports_used.append("woo_rest")
                             live_used = live_used or (not use_mock)
@@ -1663,9 +1667,16 @@ class ChangeRollbackService:
                     raise ValueError("MissingBeforeSnapshot")
 
                 if bridge_client is not None or record.get("transport") == "bridge":
-                    from ecom_ops.integrations.wp.bridge_client import bridge_client_for_site
+                    from ecom_ops.integrations.wp.bridge_client import (
+                        bridge_client_for_site,
+                        bridge_enabled,
+                    )
 
-                    bc = bridge_client or (bridge_client_for_site(site) if site is not None else None)
+                    bc = bridge_client or (
+                        bridge_client_for_site(site)
+                        if (site is not None and (use_mock or bridge_enabled()))
+                        else None
+                    )
                     if bc is not None:
                         res = bc.seo_update_media(
                             change_id=f"rb-{record['change_id']}",
@@ -1808,13 +1819,15 @@ class ChangeRollbackService:
         if bridge_enabled():
             bc = bridge_client_for_site(site)
             if bc is not None:
-                bc.rollback(
+                rb_res = bc.rollback(
                     change_id=record["change_id"],
                     kind=kind,
                     slug=slug,
                     entries=reverse_entries,
                     files=before_files,
                 )
+                if isinstance(rb_res, dict) and rb_res.get("ok") is False:
+                    raise ValueError(str(rb_res.get("error") or "BridgeRollbackFailed")[:180])
                 return {"transport": "bridge", "live_calls": True, "reverse_entries": reverse_entries}
 
         raise ValueError("Ingen live-rollbacktransport (AZOM_WP_DEPLOY_SSH / AZOM_WP_BRIDGE_ENABLED) är aktiverad.")

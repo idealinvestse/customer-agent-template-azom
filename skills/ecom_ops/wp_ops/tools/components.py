@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import logging
 import os
 import re
 import sys
@@ -62,6 +63,8 @@ from ecom_ops.wp_ops.tools.validation import (
 )
 from ecom_ops.wp_ops.tools.workspace_io import authorize_editor_site
 from ecom_ops.wp_ops.wporg_intel import fetch_component_intel
+
+logger = logging.getLogger(__name__)
 
 _COMPONENT_KINDS = frozenset({"theme", "plugin", "mu_plugin"})
 _DEFAULT_CRITICAL_PLUGIN_SLUGS = frozenset(
@@ -1562,8 +1565,8 @@ def handle_plugin_overview(tools: Any, ctx: ToolContext, arguments: dict[str, An
                     if not rest_meta["requires_php"] and isinstance(prow.get("requires_php"), str) and prow["requires_php"]:
                         rest_meta["requires_php"] = short_text(prow["requires_php"], 24)
                     break
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Plugin inventory enrichment failed in wp_plugin_overview for %s: %s", site_id, exc)
     try:
         recommended: str | None = site_plugin_slug(site_id)
     except ReviewError:

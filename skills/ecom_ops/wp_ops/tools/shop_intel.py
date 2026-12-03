@@ -8,6 +8,7 @@ calls; never accesses customer/order PII or mutates WordPress/WooCommerce.
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 from ecom_ops.rbac import AccessDenied, Permission, require_permission, resolve_actor
@@ -28,6 +29,8 @@ from ecom_ops.wp_ops.tools.validation import (
     safe_failure,
     short_text,
 )
+
+logger = logging.getLogger(__name__)
 
 _VALID_SEVERITIES_SET = frozenset(VALID_SEVERITIES)
 
@@ -594,16 +597,16 @@ def handle_shop_intel_security_audit(
             all_findings = store.list_security_findings(site_id, run_id=run_id, severity=severity, limit=500)
             if isinstance(all_findings, list):
                 findings_total = max(findings_total, len(all_findings))
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed to count total security findings for %s: %s", site_id, exc)
     diff_cap = min(limit, 20)
     if len(diffs) >= diff_cap and callable(getattr(store, "list_diffs", None)):
         try:
             all_diffs = store.list_diffs(site_id, limit=200)
             if isinstance(all_diffs, list):
                 diffs_total = max(diffs_total, len(all_diffs))
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed to count total shop_intel diffs for %s: %s", site_id, exc)
     trunc_state: dict[str, bool] = {
         "truncated": findings_total > len(findings[:limit]) or diffs_total > len(diffs[:20])
     }

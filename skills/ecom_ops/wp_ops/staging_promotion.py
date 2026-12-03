@@ -1097,6 +1097,7 @@ class StagingPromotionService:
             # Validate staging safety gate BEFORE mutating staging!
             stg_bc = self._bridge_for(target_staging, override=bridge_client)
             safety_verified = False
+            safety_live_called = False
             if staging_safety_required():
                 if stg_bc is None:
                     if not is_mock_mode():
@@ -1108,6 +1109,7 @@ class StagingPromotionService:
                             staging_site_id=target_staging.id,
                         )
                 else:
+                    safety_live_called = bool(stg_bc.is_live)
                     try:
                         safety = stg_bc.staging_safety()
                     except BridgeHostMismatch as exc:
@@ -1155,7 +1157,7 @@ class StagingPromotionService:
             primary_transport = ""
             canary_ok = True
             canary_results: list[dict[str, Any]] = []
-            live_calls = False
+            live_calls = safety_live_called
             staging_page_id: int | None = existing_staging_page_id
             staging_page_url = ""
             staging_page_status = ""
@@ -1579,7 +1581,11 @@ class StagingPromotionService:
                         return rb_res
                     rb_data = dict(rb_res.data or {})
                     rollback_results.append(rb_data)
-                rollback_result = rollback_results[0] if rollback_results else None
+                rollback_result = next(
+                    (r for r in rollback_results if not r.get("already_rolled_back")),
+                    rollback_results[0] if rollback_results else None,
+                )
+            rolled_back_executed = any(not r.get("already_rolled_back") for r in rollback_results)
 
             now = self._now()
             with self.plans._locks(site_id, plan_id):
@@ -1595,7 +1601,7 @@ class StagingPromotionService:
                         "rejected_by": human_actor,
                         "reason": "staging_rejected",
                         "note": clean_note,
-                        "rolled_back": bool(rollback_result),
+                        "rolled_back": rolled_back_executed,
                         "rollback_change_id": (rollback_result or {}).get("rollback_change_id", ""),
                         "rollback_change_ids": [
                             str(r.get("rollback_change_id") or "")
@@ -1627,7 +1633,7 @@ class StagingPromotionService:
                 "plan_id": plan_id,
                 "staging_site_id": staging_site_id,
                 "staging_change_id": staging_change_id,
-                "rolled_back": bool(rollback_result),
+                "rolled_back": rolled_back_executed,
                 "has_note": bool(clean_note),
             },
         )
@@ -1636,10 +1642,10 @@ class StagingPromotionService:
             plan_id=plan_id,
             site_id=site_id,
             status="tests_passed",
-            rolled_back=bool(rollback_result),
+            rolled_back=rolled_back_executed,
             rollback=rollback_result,
             rollbacks=rollback_results,
-            executed=bool(rollback_result),
+            executed=rolled_back_executed,
             live_calls=any(bool(r.get("live_calls")) for r in rollback_results),
         )
 
@@ -1792,7 +1798,9 @@ class StagingPromotionService:
             prod_bc = self._bridge_for(prod_site, override=bridge_client)
 
             # Live host pinning check before any production Bridge writes.
+            health_live_called = False
             if not is_mock_mode() and prod_bc is not None and prod_bc.is_live:
+                health_live_called = True
                 try:
                     try:
                         prod_bc.health(require_host=True)
@@ -1829,7 +1837,7 @@ class StagingPromotionService:
             primary_transport = ""
             canary_ok = True
             canary_results: list[dict[str, Any]] = []
-            live_calls = False
+            live_calls = health_live_called
             prod_page_id: int | None = existing_prod_page_id
             prod_page_url = ""
             prod_page_status = ""
