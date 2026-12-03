@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import logging
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -95,6 +96,8 @@ from ecom_ops.wp_ops.tools.registry import (
 )
 from ecom_ops.wp_ops.tools.types import FILE_PLAN_RE, RESEARCH_ID_RE, REVIEW_PLAN_RE
 from ecom_ops.wp_ops.tools.validation import parse_tool_call, parse_tool_calls
+
+log = logging.getLogger(__name__)
 
 VISION_SYSTEM_GUIDE = (
     "Bifogad skärmdump (vision-läge): "
@@ -411,18 +414,20 @@ _ROUTE_SUPPORTS_VISION_DEFAULTS: dict[str, bool] = {
 }
 
 
-def route_supports_vision(
-    router: Any | None = None,
-    route_id: str | None = None,
+def _route_capability_flag(
+    router: Any | None,
+    route_id: str | None,
+    cap_attr: str,
+    defaults: dict[str, bool],
 ) -> bool:
-    """Return True when the active model route supports multimodal image inputs."""
     eff_route = (route_id or "").strip().lower()
     if not eff_route and router is not None:
         pref_fn = getattr(router, "preferred_route_id", None)
         if callable(pref_fn):
             try:
                 eff_route = str(pref_fn() or "").strip().lower()
-            except Exception:
+            except Exception as exc:
+                log.debug("preferred_route_id lookup failed (%s)", type(exc).__name__)
                 eff_route = ""
     if not eff_route:
         return False
@@ -434,11 +439,24 @@ def route_supports_vision(
             try:
                 route_obj = route_fn(eff_route)
                 caps = getattr(route_obj, "capabilities", None)
-                if caps is not None and hasattr(caps, "supports_vision"):
-                    return bool(caps.supports_vision)
-            except Exception:
-                pass
-    return bool(_ROUTE_SUPPORTS_VISION_DEFAULTS.get(eff_route, False))
+                if caps is not None and hasattr(caps, cap_attr):
+                    return bool(getattr(caps, cap_attr))
+            except Exception as exc:
+                log.debug(
+                    "Route capability lookup failed for %s.%s (%s)",
+                    eff_route,
+                    cap_attr,
+                    type(exc).__name__,
+                )
+    return bool(defaults.get(eff_route, False))
+
+
+def route_supports_vision(
+    router: Any | None = None,
+    route_id: str | None = None,
+) -> bool:
+    """Return True when the active model route supports multimodal image inputs."""
+    return _route_capability_flag(router, route_id, "supports_vision", _ROUTE_SUPPORTS_VISION_DEFAULTS)
 
 
 def native_tools_active_for_route(
@@ -452,29 +470,7 @@ def native_tools_active_for_route(
         return False
     if supports_tools is not None:
         return bool(supports_tools)
-    eff_route = (route_id or "").strip().lower()
-    if not eff_route and router is not None:
-        pref_fn = getattr(router, "preferred_route_id", None)
-        if callable(pref_fn):
-            try:
-                eff_route = str(pref_fn() or "").strip().lower()
-            except Exception:
-                eff_route = ""
-    if not eff_route:
-        return False
-    if eff_route == "openrouter_api_key":
-        eff_route = "openrouter"
-    if router is not None:
-        route_fn = getattr(router, "_route", None)
-        if callable(route_fn):
-            try:
-                route_obj = route_fn(eff_route)
-                caps = getattr(route_obj, "capabilities", None)
-                if caps is not None and hasattr(caps, "supports_tools"):
-                    return bool(caps.supports_tools)
-            except Exception:
-                pass
-    return bool(_ROUTE_SUPPORTS_TOOLS_DEFAULTS.get(eff_route, False))
+    return _route_capability_flag(router, route_id, "supports_tools", _ROUTE_SUPPORTS_TOOLS_DEFAULTS)
 
 
 def _export_canonical_fast_read_schemas(*, read_only_only: bool = False) -> list[dict[str, Any]]:

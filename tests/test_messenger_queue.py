@@ -118,3 +118,13 @@ def test_messenger_webhook_async_returns_fast(tmp_path, monkeypatch):
         time.sleep(0.05)
     assert q.stats()["done"] == 1
     q.stop()
+
+
+def test_messenger_mid_already_seen_atomic_dedup(tmp_path):
+    from ecom_ops.bot.messenger_adapter import mid_already_seen
+
+    assert mid_already_seen(tmp_path, "mid-atomic-1") is False
+    assert mid_already_seen(tmp_path, "mid-atomic-1") is True
+    assert mid_already_seen(tmp_path, "mid-atomic-2") is False
+    leftover_tmps = list(tmp_path.glob(".*.tmp"))
+    assert leftover_tmps == []

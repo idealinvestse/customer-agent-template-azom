@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import logging
 import re
 import sys
 import time
@@ -49,6 +50,8 @@ from ecom_ops.bot.wp_session import with_review_hashes as _with_review_hashes
 from ecom_ops.rbac import AccessDenied, Actor, Permission, require_permission, resolve_actor
 from ecom_ops.research import get_research_service
 from ecom_ops.research.models import RESEARCH_ID_RE
+
+log = logging.getLogger(__name__)
 
 _FILE_PLAN_ID = re.compile(r"fe-[a-f0-9]{12}")
 _REVIEW_PLAN_ID = re.compile(r"wr-[a-f0-9]{12}")
@@ -1193,8 +1196,8 @@ class CallbacksMixin:
                     case = svc.store.resolve_id_prefix(case_key) or svc.get(case_key)
                     if case:
                         case_key = case.id
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.debug("CaseService prefix resolution failed (%s)", type(exc).__name__)
                 ok, msg = exec_case_regen(case_id=case_key, actor=actor)
                 if ok:
                     self._touch_session_case(chat_id, case_key[:8])
@@ -1207,8 +1210,8 @@ class CallbacksMixin:
                                 self._update_session_atomic(
                                     chat_id, session_updates={"last_market": market}
                                 )
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        log.debug("Failed updating last_market on case regen (%s)", type(exc).__name__)
         except Exception:
             elapsed_ms = int((time_mod.monotonic() - t0) * 1000)
             emit(
@@ -1376,13 +1379,13 @@ class CallbacksMixin:
             if hasattr(self.proposal_store, "cancel_open_proposals_by_kind"):
                 try:
                     self.proposal_store.cancel_open_proposals_by_kind(chat_id, "quick_reply")
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.warning("Failed cancelling open quick_replies (%s)", type(exc).__name__)
             elif active_id and hasattr(self.proposal_store, "cancel_proposal"):
                 try:
                     self.proposal_store.cancel_proposal(active_id, chat_id=chat_id)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.warning("Failed cancelling quick_reply %s (%s)", active_id, type(exc).__name__)
 
         cache_raw = session.get("quick_reply_proposals")
         cache_changed = False

@@ -316,11 +316,16 @@ class TelegramConversationStore:
         conn.execute("PRAGMA busy_timeout=10000")
         try:
             yield conn
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
         finally:
             conn.close()
 
     def _migrate_legacy_once(self) -> None:
         with self._connection() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS telegram_conversations ("
                 "chat_id TEXT PRIMARY KEY,state_json TEXT NOT NULL,updated_at REAL NOT NULL)"

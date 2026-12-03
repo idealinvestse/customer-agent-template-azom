@@ -244,13 +244,13 @@ def actions_to_messenger_buttons(actions: ActionMarkup | None) -> list[dict[str,
             break
         if btn.url:
             buttons.append(
-                {"type": "web_url", "url": btn.url, "title": btn.label[:20]}
+                {"type": "web_url", "url": btn.url, "title": btn.label[:20].rstrip() or "Öppna"}
             )
         elif btn.payload:
             buttons.append(
                 {
                     "type": "postback",
-                    "title": btn.label[:20],
+                    "title": btn.label[:20].rstrip() or "Välj",
                     "payload": btn.payload[:1000],
                 }
             )
@@ -905,18 +905,26 @@ def mid_already_seen(
                 }
         except Exception:
             seen = {}
+    def _write_mids(payload: dict[str, float]) -> None:
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError as exc:
+            log.warning("Failed writing messenger_mids.json (%s)", type(exc).__name__)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+
     # prune
     seen = {k: ts for k, ts in seen.items() if now - ts < ttl_sec}
     if mid in seen:
-        try:
-            path.write_text(json.dumps(seen), encoding="utf-8")
-        except Exception:
-            pass
+        _write_mids(seen)
         return True
     seen[mid] = now
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(seen), encoding="utf-8")
-    except Exception:
-        pass
+    _write_mids(seen)
     return False

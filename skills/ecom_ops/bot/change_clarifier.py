@@ -11,6 +11,7 @@ Clarification never writes files, executes mutations, or bypasses HITL/RBAC.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -34,6 +35,8 @@ from ecom_ops.research.clarifier import (
     RESEARCH_CLARIFY_CATEGORIES,
     is_research_clarify_category,
 )
+
+log = logging.getLogger(__name__)
 
 MAX_CLARIFY_ROUNDS = 3
 MAX_CLARIFY_OPTIONS = 4
@@ -104,14 +107,14 @@ def known_tool_names() -> frozenset[str]:
         from ecom_ops.research.tools import RESEARCH_TOOL_NAMES
 
         names.update(RESEARCH_TOOL_NAMES)
-    except Exception:
-        pass
+    except Exception as exc:
+        log.debug("RESEARCH_TOOL_NAMES import skipped (%s)", type(exc).__name__)
     try:
         from ecom_ops.wp_ops.tools.registry import TOOL_REGISTRY
 
         names.update(TOOL_REGISTRY.keys())
-    except Exception:
-        pass
+    except Exception as exc:
+        log.debug("TOOL_REGISTRY import skipped (%s)", type(exc).__name__)
     return frozenset(names)
 
 

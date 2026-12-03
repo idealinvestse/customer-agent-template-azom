@@ -7,6 +7,7 @@ Theme files, theme switches, and plugin install/update/delete stay out.
 from __future__ import annotations
 
 import html
+import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -48,6 +49,8 @@ from ecom_ops.wp_ops.plugin_policy import (
     is_bridge_plugin,
     normalize_plugin_slug,
 )
+
+log = logging.getLogger(__name__)
 
 _POST_NOUN_RE = re.compile(
     r"\b(?:inl[äa]gg(?:et|en|ets|ens)?|blogginl[äa]gg(?:et)?|posts?)\b",
@@ -462,8 +465,8 @@ def execute_plugin_status(
                 if str(row.get("plugin") or "").strip().lower() == plugin_id:
                     prev_status = str(row.get("status") or prev_status).strip().lower()
                     break
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("Pre-toggle plugin list lookup skipped (%s)", type(exc).__name__)
         updated = wp.set_plugin_status(plugin_id, normalized)
         safe_record_change(
             site_id=resolve_ledger_site_id(domain=domain),
