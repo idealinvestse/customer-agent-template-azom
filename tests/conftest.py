@@ -13,7 +13,44 @@ from ecom_ops.integrations.ssh import LocalMockSSHRunner, SSHClient
 from ecom_ops.integrations.woocommerce import InMemoryWooTransport, WooCommerceClient
 from ecom_ops.model_router import reset_model_router
 from ecom_ops.rbac import clear_rbac_cache
+from ecom_ops.runtime_env import reset_bootstrap_for_tests
 from ecom_ops.telemetry import Telemetry
+
+_ISOLATED_ENV_PREFIXES = (
+    "AZOM_",
+    "DASHBOARD_",
+    "OPENROUTER_",
+    "OPENAI_",
+    "XAI_",
+    "TELEGRAM_",
+    "MESSENGER_",
+    "WOO_",
+    "WP_",
+    "WORDPRESS_",
+    "MAIL_",
+    "MAILCOW_",
+    "SMTP_",
+    "IMAP_",
+    "GRAPH_",
+    "GMAIL_",
+    "GOOGLE_",
+    "GA4_",
+    "GSC_",
+    "SSH_",
+    "METRICS_",
+    "TRUSTED_PROXY_",
+    "PARALLEL_",
+    "EXA_",
+    "BRAVE_",
+    "TAVILY_",
+    "SEARXNG_",
+)
+
+_PRESERVED_ENV_KEYS = frozenset(
+    {
+        "AZOM_WP_RUNTIME_E2E",
+    }
+)
 
 
 def _reset_research_state() -> None:
@@ -42,52 +79,24 @@ def _reset_research_state() -> None:
 
 @pytest.fixture(autouse=True)
 def _isolate_env(tmp_path, monkeypatch):
+    # Clear any host or local overlay (.azom-data/*.env) secrets and feature flags
+    # before setting clean per-test mock defaults.
+    for name in tuple(
+        k
+        for k in list(os.environ)
+        if k.startswith(_ISOLATED_ENV_PREFIXES) and k not in _PRESERVED_ENV_KEYS
+    ):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("AZOM_USE_MOCK", "1")
     monkeypatch.setenv("AZOM_NULL_SEND", "0")
     monkeypatch.setenv("AZOM_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("AZOM_CONFIG_DIR", str(Path(__file__).resolve().parents[1] / "config"))
-    dynamic_prefixes = (
-        "AZOM_WEB_SEARCH_",
-        "AZOM_WEB_FETCH_",
-        "AZOM_RESEARCH_",
-        "AZOM_SEARCH_",
-    )
-    dynamic_keys = tuple(k for k in list(os.environ) if k.startswith(dynamic_prefixes))
-    for name in (
-        "OPENAI_SIWC_CLIENT_ID",
-        "OPENAI_SIWC_REDIRECT_URI",
-        "OPENAI_SIWC_AUTHORIZATION_URL",
-        "OPENAI_SIWC_TOKEN_URL",
-        "OPENAI_SIWC_HOST_ID",
-        "OPENAI_MODEL",
-        "XAI_API_KEY",
-        "XAI_GROK_BIN",
-        "XAI_MODEL",
-        "AZOM_XAI_GROK_BUILD",
-        "AZOM_MODEL_ROUTE_ORDER",
-        "AZOM_TELEGRAM_MODEL_ROUTE",
-        "AZOM_WEB_SEARCH_ENABLED",
-        "AZOM_WEB_FETCH_ENABLED",
-        "AZOM_RESEARCH_ENABLED",
-        "AZOM_WEB_SEARCH_KILL",
-        "AZOM_RESEARCH_KILL",
-        "AZOM_SEARCH_ALLOWED_DOMAINS",
-        "AZOM_SEARCH_ROUTE_ORDER",
-        "AZOM_RESEARCH_DEFAULT_COUNTRY",
-        "AZOM_RESEARCH_DEFAULT_LANG",
-        "PARALLEL_API_KEY",
-        "EXA_API_KEY",
-        "BRAVE_SEARCH_API_KEY",
-        "TAVILY_API_KEY",
-        "SEARXNG_BASE_URL",
-        "SEARXNG_API_KEY",
-        *dynamic_keys,
-    ):
-        monkeypatch.delenv(name, raising=False)
+    reset_bootstrap_for_tests()
     _reset_research_state()
     reset_model_router()
     clear_rbac_cache()
     yield
+    reset_bootstrap_for_tests()
     _reset_research_state()
     reset_model_router()
     clear_rbac_cache()
