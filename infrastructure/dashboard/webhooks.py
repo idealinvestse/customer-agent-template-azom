@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import threading
 from collections import deque
@@ -10,6 +11,8 @@ from pathlib import Path
 from typing import Any
 
 from flask import Flask, Response, jsonify, request
+
+_log = logging.getLogger("azom.dashboard.webhooks")
 
 _woo_webhook_receiver: object | None = None
 _woo_webhook_secret_hash: str | None = None
@@ -140,7 +143,8 @@ class _MessengerImageHandlerProxy:
                 for url in urls[:4]:
                     try:
                         saved = downloader(url, peer_id=str(chat_id), data_dir=self._data_dir)
-                    except Exception:
+                    except Exception as exc:
+                        _log.warning("Messenger image download failed: %s", type(exc).__name__)
                         saved = None
                     if saved is not None:
                         resolved_paths.append(str(saved))
@@ -218,7 +222,8 @@ def register_webhook_routes(app: Flask) -> None:
 
         try:
             payload = request.get_json(force=True, silent=True) or {}
-        except Exception:
+        except Exception as exc:
+            _log.warning("Messenger webhook JSON parse failed: %s", type(exc).__name__)
             payload = {}
         events = parse_webhook_payload(payload if isinstance(payload, dict) else {})
         data_dir = Path(os.environ.get("AZOM_DATA_DIR", ".azom-data"))

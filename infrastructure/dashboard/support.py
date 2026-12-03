@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 from datetime import UTC, datetime
@@ -26,6 +27,20 @@ from settings_store import apply_env_overlays, secrets_status
 from status import runtime_status
 
 _FLASH_LEVELS = frozenset({"ok", "info", "warn", "error"})
+_ALLOWED_CASE_STATUSES = frozenset(
+    {"open,escalated", "open", "escalated", "replied", "closed", "sending", "all"}
+)
+_log = logging.getLogger("azom.dashboard")
+
+
+def _safe_exc_text(exc: Exception | str, *, limit: int = 200) -> str:
+    """Return a secret-scrubbed, length-bounded error string for UI/JSON responses."""
+    try:
+        from secret_probes import _scrub_error
+
+        return _scrub_error(exc)[:limit]
+    except Exception:
+        return type(exc).__name__ if isinstance(exc, Exception) else "error"
 
 
 def _fmt_dt(value: Any) -> str:
@@ -175,15 +190,15 @@ def _ops_counts() -> dict[str, int]:
         open_cases = cs.store.count_by_status("open")
         escalated_cases = cs.store.count_by_status("escalated")
         suggest_cases = cs.store.count_suggest_approve(status="open,escalated")
-    except Exception:
-        pass
+    except Exception as exc:
+        _log.warning("Failed to load case counts: %s", type(exc).__name__)
     open_escalations = 0
     try:
         for e in _tail_jsonl(_data_dir() / "escalations.jsonl", 500):
             if e.get("status", "open") == "open":
                 open_escalations += 1
-    except Exception:
-        pass
+    except Exception as exc:
+        _log.warning("Failed to count open escalations: %s", type(exc).__name__)
     return {
         "open_cases": open_cases,
         "escalated_cases": escalated_cases,
@@ -194,15 +209,16 @@ def _ops_counts() -> dict[str, int]:
 
 
 def _queue_filter_from_request() -> dict[str, str | bool]:
-    status = (request.args.get("status") or request.form.get("q_status") or "open,escalated").strip()
-    mailbox = (request.args.get("mailbox") or request.form.get("q_mailbox") or "").strip()
-    category = (request.args.get("category") or request.form.get("q_category") or "").strip()
+    raw_status = (request.args.get("status") or request.form.get("q_status") or "open,escalated").strip()
+    status = raw_status if raw_status in _ALLOWED_CASE_STATUSES else "open,escalated"
+    mailbox = (request.args.get("mailbox") or request.form.get("q_mailbox") or "").strip()[:80]
+    category = (request.args.get("category") or request.form.get("q_category") or "").strip()[:80]
     suggest_raw = (
         request.args.get("suggest") or request.form.get("q_suggest") or ""
     ).strip().lower()
     suggest_only = suggest_raw in {"1", "true", "yes", "on"}
     return {
-        "status": status or "open,escalated",
+        "status": status,
         "mailbox": mailbox,
         "category": category,
         "suggest_only": suggest_only,
@@ -210,7 +226,10 @@ def _queue_filter_from_request() -> dict[str, str | bool]:
 
 
 def _case_queue_query(filt: dict[str, str | bool]) -> str:
-    parts: list[str] = [f"status={filt.get('status') or 'open,escalated'}"]
+    status_val = str(filt.get("status") or "open,escalated")
+    if status_val not in _ALLOWED_CASE_STATUSES:
+        status_val = "open,escalated"
+    parts: list[str] = [f"status={quote(status_val, safe=',')}"]
     if filt.get("mailbox"):
         parts.append(f"mailbox={quote(str(filt['mailbox']), safe='')}")
     if filt.get("category"):

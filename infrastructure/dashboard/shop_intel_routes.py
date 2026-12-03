@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
 
@@ -26,8 +27,9 @@ from ecom_ops.shop_intel.models import (
     VALID_MODES,
     VALID_SEVERITIES_SET,
 )
-from support import _dashboard_context, _data_dir, _flash, _fmt_dt, _is_mock
+from support import _dashboard_context, _data_dir, _flash, _fmt_dt, _is_mock, _safe_exc_text
 
+_log = logging.getLogger("azom.dashboard.shop_intel")
 shop_intel_bp = Blueprint("shop_intel", __name__)
 
 SITE_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
@@ -133,8 +135,8 @@ def _load_sites_list(actor_name: str) -> list[dict[str, str]]:
                             "canonical_url": str(row.get("canonical_url") or ""),
                         }
                     )
-    except Exception:
-        pass
+    except Exception as exc:
+        _log.warning("shop_intel list_sites failed: %s", type(exc).__name__)
 
     if not out:
         try:
@@ -149,8 +151,8 @@ def _load_sites_list(actor_name: str) -> list[dict[str, str]]:
                         "canonical_url": str(getattr(site, "canonical_url", "") or ""),
                     }
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            _log.warning("shop_intel load_sites fallback failed: %s", type(exc).__name__)
 
     if not out and _is_mock():
         out.append(
@@ -407,10 +409,10 @@ def shop_intel_run():
     except AccessDenied:
         return Response("Saknar behörighet", 403)
     except ValueError as exc:
-        _flash(f"Butiksanalys kunde inte köras: {exc}", "error")
+        _flash(f"Butiksanalys kunde inte köras: {_safe_exc_text(exc)}", "error")
         return redirect(url_for("shop_intel.shop_intel_index", site_id=site_id))
     except Exception as exc:
-        _flash(f"Butiksanalys misslyckades: {exc}", "error")
+        _flash(f"Butiksanalys misslyckades: {_safe_exc_text(exc)}", "error")
         return redirect(url_for("shop_intel.shop_intel_index", site_id=site_id))
 
     if not res.get("ok"):
@@ -474,7 +476,8 @@ def shop_intel_run_detail(run_id: str):
     for purpose, label in _CONTEXT_PREVIEW_PURPOSES:
         try:
             text = build_tailored_context(site_id, purpose=purpose, data_dir=data_dir)
-        except Exception:
+        except Exception as exc:
+            _log.warning("build_tailored_context failed (%s): %s", purpose, type(exc).__name__)
             text = None
         context_previews.append(
             {

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import logging
 import re
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,6 +23,8 @@ from support import _dashboard_context, _flash, _fmt_dt
 
 from .changes_routes import (
     _load_cached_bridge_health,
+    _load_cached_site_payload,
+    _save_cached_site_payload,
     bridge_package_info,
     bridge_version_drifted,
     expected_bridge_version,
@@ -56,6 +59,7 @@ _PLUGIN_CHANGE_CATEGORIES = frozenset(
     }
 )
 _BRIDGE_SLUG = "azom-ops-bridge"
+_log = logging.getLogger("azom.dashboard.wp.plugins")
 
 
 def _is_oscar_admin() -> bool:
@@ -85,46 +89,15 @@ def _diagnostics_cache_path(data_dir: Path) -> Path:
 
 
 def _load_cached_diagnostics(data_dir: Path, site_id: str) -> dict[str, Any]:
-    from ecom_ops.wp_ops.config import is_mock_mode
-
-    path = _diagnostics_cache_path(data_dir)
-    if not path.is_file():
-        return {}
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        row = raw.get(site_id) if isinstance(raw, dict) else None
-        if not isinstance(row, dict):
-            return {}
-        if bool(row.get("mock_mode")) != bool(is_mock_mode()):
-            return {}
-        diag = row.get("diagnostics")
-        return dict(diag) if isinstance(diag, dict) else {}
-    except Exception:
-        return {}
+    return _load_cached_site_payload(
+        data_dir, "wp_plugin_diagnostics.json", "diagnostics", site_id
+    )
 
 
 def _save_cached_diagnostics(data_dir: Path, site_id: str, diagnostics: dict[str, Any]) -> None:
-    from ecom_ops.wp_ops.config import is_mock_mode
-    from ecom_ops.wp_ops.locks import advisory_file_lock
-    from ecom_ops.wp_ops.ssh_settings import atomic_write_text
-
-    path = _diagnostics_cache_path(data_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with advisory_file_lock(path.with_suffix(".json.lock"), mode=0o600):
-        existing: dict[str, Any] = {}
-        if path.is_file():
-            try:
-                loaded = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    existing = loaded
-            except Exception:
-                existing = {}
-        existing[site_id] = {
-            "mock_mode": bool(is_mock_mode()),
-            "checked_at": datetime.now(UTC).isoformat(),
-            "diagnostics": diagnostics,
-        }
-        atomic_write_text(path, json.dumps(existing, indent=2, ensure_ascii=False))
+    _save_cached_site_payload(
+        data_dir, "wp_plugin_diagnostics.json", "diagnostics", site_id, diagnostics
+    )
 
 
 def _load_plans_from_file(path: Path, site_id: str, *, limit: int = 10) -> list[dict[str, Any]]:
@@ -134,7 +107,8 @@ def _load_plans_from_file(path: Path, site_id: str, *, limit: int = 10) -> list[
         return []
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+    except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+        _log.warning("Failed loading plugin plans from %s: %s", path.name, type(exc).__name__)
         return []
     items: list[dict[str, Any]] = []
     if isinstance(raw, list):

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
+
 from flask import Flask, g, redirect, render_template, request, url_for
 
 from auth import _auth_required, _dashboard_actor
 from support import _dashboard_context, _flash, _is_mock
 
+_log = logging.getLogger("azom.dashboard.marketing")
 _ALLOWED_DAYS = (7, 14, 30)
 
 
@@ -115,7 +118,8 @@ def register_marketing_routes(app: Flask) -> None:
                 target_ref_prefix="marketing:",
                 limit=10,
             )
-        except Exception:
+        except Exception as exc:
+            _log.warning("Failed to load marketing linked research jobs: %s", type(exc).__name__)
             marketing_research_jobs = []
         return render_template(
             "marketing.html",

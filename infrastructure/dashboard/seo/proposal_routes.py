@@ -9,7 +9,7 @@ from flask import Blueprint, Response, g, redirect, request, url_for
 
 from auth import _auth_required, _dashboard_actor
 from ecom_ops.rbac import AccessDenied
-from support import _data_dir, _flash
+from support import _data_dir, _flash, _safe_exc_text
 
 from . import common
 from .common import (
@@ -81,7 +81,7 @@ def register_proposal_routes(bp: Blueprint) -> None:
         except AccessDenied:
             return _forbidden()
         except Exception as exc:
-            _flash(f"Kunde inte skapa batch-fixplan: {exc}", "error")
+            _flash(f"Kunde inte skapa batch-fixplan: {_safe_exc_text(exc)}", "error")
             return redirect(next_url)
 
         if not isinstance(res, dict) or not res.get("ok"):
@@ -134,7 +134,7 @@ def register_proposal_routes(bp: Blueprint) -> None:
         except AccessDenied:
             return _forbidden()
         except Exception as exc:
-            _flash(f"Batch-applicering misslyckades: {exc}", "error")
+            _flash(f"Batch-applicering misslyckades: {_safe_exc_text(exc)}", "error")
             return redirect(next_url)
 
         if _is_denied_result(res):
@@ -193,7 +193,7 @@ def register_proposal_routes(bp: Blueprint) -> None:
         except AccessDenied:
             return _forbidden()
         except Exception as exc:
-            _flash(f"Batch-återställning misslyckades: {exc}", "error")
+            _flash(f"Batch-återställning misslyckades: {_safe_exc_text(exc)}", "error")
             return redirect(next_url)
 
         if isinstance(res, dict):
@@ -253,7 +253,7 @@ def register_proposal_routes(bp: Blueprint) -> None:
                     raise ValueError("JSON måste vara ett objekt.")
                 proposed.update(loaded)
             except Exception as exc:
-                _flash(f"Ogiltig JSON i föreslagna fält: {exc}", "error")
+                _flash(f"Ogiltig JSON i föreslagna fält: {_safe_exc_text(exc)}", "error")
                 return redirect(next_url)
         else:
             for field_name in (
@@ -291,7 +291,7 @@ def register_proposal_routes(bp: Blueprint) -> None:
         except AccessDenied:
             return _forbidden()
         except Exception as exc:
-            _flash(f"Kunde inte skapa fixplan: {exc}", "error")
+            _flash(f"Kunde inte skapa fixplan: {_safe_exc_text(exc)}", "error")
             return redirect(next_url)
 
         if not res.get("ok"):
@@ -337,7 +337,7 @@ def register_proposal_routes(bp: Blueprint) -> None:
         except AccessDenied:
             return _forbidden()
         except Exception as exc:
-            _flash(f"Applicering misslyckades: {exc}", "error")
+            _flash(f"Applicering misslyckades: {_safe_exc_text(exc)}", "error")
             return redirect(next_url)
 
         if _is_denied_result(res):

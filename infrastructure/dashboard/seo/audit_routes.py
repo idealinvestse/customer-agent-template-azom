@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import inspect
 import json
+import logging
+import os
+import tempfile
+from pathlib import Path
 from typing import Any
 
 from flask import Blueprint, Response, g, redirect, render_template, request, url_for
 
 from auth import _auth_required, _dashboard_actor
 from ecom_ops.rbac import AccessDenied
-from support import _data_dir, _flash, _fmt_dt, _is_mock
+from support import _data_dir, _flash, _fmt_dt, _is_mock, _safe_exc_text
 
 from . import common
 from .common import (
@@ -25,11 +29,14 @@ from .common import (
     _load_seo_research_jobs,
     _load_sites_list,
     _parse_market,
+    _resolve_site_filter,
     _resolve_site_id,
     _safe_seo_next,
     _safe_service_call,
     _seo_common_ctx,
 )
+
+_log = logging.getLogger("azom.dashboard.seo.audit")
 
 
 def _seo_panel_cache_path():
@@ -50,30 +57,48 @@ def _load_seo_panel_cache(site_id: str, key: str) -> dict[str, Any]:
             return {}
         payload = entry.get("payload")
         return dict(payload) if isinstance(payload, dict) else {}
-    except Exception:
+    except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+        _log.warning("Failed to load seo_panel_cache (%s): %s", key, type(exc).__name__)
         return {}
 
 
 def _save_seo_panel_cache(site_id: str, key: str, payload: dict[str, Any]) -> None:
     path = _seo_panel_cache_path()
     try:
+        from ecom_ops.wp_ops.locks import advisory_file_lock
+
         path.parent.mkdir(parents=True, exist_ok=True)
-        existing: dict[str, Any] = {}
-        if path.is_file():
+        with advisory_file_lock(path.with_suffix(".json.lock"), mode=0o600):
+            existing: dict[str, Any] = {}
+            if path.is_file():
+                try:
+                    loaded = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        existing = loaded
+                except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+                    _log.warning("Resetting corrupt seo_panel_cache: %s", type(exc).__name__)
+                    existing = {}
+            site_map = existing.get(site_id)
+            if not isinstance(site_map, dict):
+                site_map = {}
+            site_map[key] = {"mock_mode": bool(_is_mock()), "payload": payload}
+            existing[site_id] = site_map
+            text = json.dumps(existing, indent=2, ensure_ascii=False, default=str)
+            fd, tmp_name = tempfile.mkstemp(prefix=".seo_panel_cache.", suffix=".tmp", dir=str(path.parent))
+            tmp_path = Path(tmp_name)
             try:
-                loaded = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    existing = loaded
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                try:
+                    os.chmod(tmp_path, 0o600)
+                except OSError:
+                    pass
+                os.replace(tmp_path, path)
             except Exception:
-                existing = {}
-        site_map = existing.get(site_id)
-        if not isinstance(site_map, dict):
-            site_map = {}
-        site_map[key] = {"mock_mode": bool(_is_mock()), "payload": payload}
-        existing[site_id] = site_map
-        path.write_text(json.dumps(existing, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
-    except Exception:
-        pass
+                tmp_path.unlink(missing_ok=True)
+                raise
+    except Exception as exc:
+        _log.warning("Failed to save seo_panel_cache (%s): %s", key, type(exc).__name__)
 
 
 def _load_recent_seo_changes(site_id: str, *, limit: int = 8) -> list[dict[str, Any]]:
@@ -92,7 +117,8 @@ def _load_recent_seo_changes(site_id: str, *, limit: int = 8) -> list[dict[str, 
             if len(seo_rows) >= limit:
                 break
         return seo_rows
-    except Exception:
+    except Exception as exc:
+        _log.warning("Failed to load recent SEO changes for %s: %s", site_id, type(exc).__name__)
         return []
 
 
@@ -122,7 +148,8 @@ def _load_drift_digest(
             kwargs["include_live_probes"] = include_live_probes
         res = build_seo_plugin_drift_digest(site_id, **kwargs)
         return dict(res) if isinstance(res, dict) else {}
-    except Exception:
+    except Exception as exc:
+        _log.warning("Failed to build SEO drift digest for %s: %s", site_id, type(exc).__name__)
         return {}
 
 
@@ -231,7 +258,7 @@ def _render_seo_hub(
     sites = _load_sites_list()
     requested_site = (request.args.get("site") or "").strip().lower()
     selected_site = _resolve_site_id(sites, requested_site)
-    site_filter = requested_site if requested_site and requested_site in {s["id"] for s in sites} else None
+    site_filter = _resolve_site_filter(sites, requested_site)
 
     svc = common._seo_service()
     actor_name = g.actor["name"]
@@ -403,7 +430,7 @@ def register_audit_routes(bp: Blueprint) -> None:
         except AccessDenied:
             return _forbidden()
         except Exception as exc:
-            _flash(f"Paritetskontroll misslyckades: {exc}", "error")
+            _flash(f"Paritetskontroll misslyckades: {_safe_exc_text(exc)}", "error")
             return redirect(next_url)
         if not isinstance(res, dict) or not res.get("ok"):
             if _is_denied_result(res):
@@ -441,7 +468,7 @@ def register_audit_routes(bp: Blueprint) -> None:
         except AccessDenied:
             return _forbidden()
         except Exception as exc:
-            _flash(f"Djup crawl misslyckades: {exc}", "error")
+            _flash(f"Djup crawl misslyckades: {_safe_exc_text(exc)}", "error")
             return redirect(next_url)
         if not isinstance(res, dict) or not res.get("ok"):
             if _is_denied_result(res):
@@ -482,7 +509,7 @@ def register_audit_routes(bp: Blueprint) -> None:
         except AccessDenied:
             return _forbidden()
         except Exception as exc:
-            _flash(f"SEO-audit misslyckades: {exc}", "error")
+            _flash(f"SEO-audit misslyckades: {_safe_exc_text(exc)}", "error")
             return redirect(url_for("seo.seo_hub"))
 
         if not res.get("ok"):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import secrets
 import threading
@@ -35,6 +36,7 @@ _LOGIN_MAX_FAILURES = 10
 _SESSION_HOUR_CHOICES = (8, 24, 168)
 _login_failures: dict[str, list[float]] = defaultdict(list)
 _login_failures_lock = threading.Lock()
+_log = logging.getLogger("azom.dashboard.auth")
 
 
 def init_auth(app: Flask) -> None:
@@ -79,7 +81,7 @@ def _password_ok(expected_plain: str, expected_hash: str, password: str) -> bool
         if expected_hash.startswith(("pbkdf2:", "scrypt:", "argon2:")):
             try:
                 return check_password_hash(expected_hash, password)
-            except Exception:
+            except (ValueError, TypeError):
                 return False
         got = hashlib.sha256(password.encode("utf-8")).hexdigest()
         return secrets.compare_digest(got, expected_hash)
@@ -97,7 +99,8 @@ def _authenticate(username: str, password: str) -> dict | None:
 
         prof = load_profile()
         viewer_name, admin_name = prof.actor_usernames()
-    except Exception:
+    except Exception as exc:
+        _log.debug("Profile lookup fallback in _authenticate: %s", type(exc).__name__)
         viewer_name, admin_name = "jonatan", "oscar"
     if user == viewer_name:
         plain = os.environ.get("DASHBOARD_PASSWORD", "").strip()
@@ -191,7 +194,11 @@ def _clear_login_failures(ip: str) -> None:
 
 def _safe_next_url(raw: str | None) -> str:
     candidate = (raw or "").strip()
-    if not candidate or "\\" in candidate:
+    if (
+        not candidate
+        or "\\" in candidate
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in candidate)
+    ):
         return "/"
     parsed = urlsplit(candidate)
     if parsed.scheme or parsed.netloc:
@@ -346,8 +353,8 @@ def _auth_required(view):
                         401,
                         {"WWW-Authenticate": 'Basic realm="Azom Dashboard"'},
                     )
-            except Exception:
-                pass
+            except (ValueError, TypeError):
+                _log.debug("Ignoring malformed session _last_seen timestamp")
         session["_last_seen"] = now.isoformat()
         if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
             failed = _validate_csrf()

@@ -729,7 +729,15 @@ def register_oscar_routes(app: Flask) -> None:
         if show not in {"open", "resolved", "all"}:
             show = "open"
         raw_rows = _tail_jsonl(_data_dir() / "escalations.jsonl", 200)
-        all_rows = [_normalize_escalation(e) for e in raw_rows if isinstance(e, dict)]
+        from ecom_ops.security import redact_secrets
+
+        all_rows = []
+        for raw_row in raw_rows:
+            if not isinstance(raw_row, dict):
+                continue
+            norm = _normalize_escalation(raw_row)
+            norm["details"] = redact_secrets(norm["details"])
+            all_rows.append(norm)
         open_count = sum(1 for e in all_rows if e["status"] == "open")
         resolved_count = sum(1 for e in all_rows if e["status"] == "resolved")
         if show == "open":
@@ -925,7 +933,7 @@ def register_oscar_routes(app: Flask) -> None:
 
         def _safe_next(raw: str | None) -> str:
             text = str(raw or "").strip()
-            if not text or any(ch in text for ch in ("\r", "\n", "\\")):
+            if not text or any(ord(ch) < 32 or ord(ch) == 127 or ch == "\\" for ch in text):
                 return ""
             if not text.startswith("/") or text.startswith("//"):
                 return ""

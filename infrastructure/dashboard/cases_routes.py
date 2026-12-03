@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import logging
+
 from flask import Flask, abort, g, redirect, render_template, request, url_for
 
 from auth import _auth_required, _dashboard_actor
 from support import (
+    _ALLOWED_CASE_STATUSES,
     _case_queue_query,
     _dashboard_context,
     _flash,
@@ -15,9 +18,8 @@ from support import (
     _redirect_next_or_list,
 )
 
-_ALLOWED_STATUSES = frozenset(
-    {"open,escalated", "open", "escalated", "replied", "closed", "sending", "all"}
-)
+_log = logging.getLogger("azom.dashboard.cases")
+_ALLOWED_STATUSES = _ALLOWED_CASE_STATUSES
 _ALLOWED_CASE_ACTIONS = frozenset(
     {
         "reply",
@@ -419,7 +421,8 @@ def register_cases_routes(app: Flask) -> None:
                 target_ref=f"case:{case.id}",
                 limit=10,
             )
-        except Exception:
+        except Exception as exc:
+            _log.warning("Failed to load linked research jobs for case %s: %s", case.id, type(exc).__name__)
             case_research_jobs = []
         return render_template(
             "case_detail.html",

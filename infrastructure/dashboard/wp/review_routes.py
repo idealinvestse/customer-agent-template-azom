@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import logging
 from collections.abc import Callable
 from typing import Any
 
@@ -29,8 +30,14 @@ from .common import (
     wp_service,
 )
 
+_log = logging.getLogger("azom.dashboard.wp.review")
 _ALLOWED_TRANSPORTS = frozenset({"auto", "bridge", "sftp_deploy"})
 _ALLOWED_STAGING_PAGE_STATUSES = frozenset({"publish", "draft"})
+
+
+def _posted_transport_mode() -> str:
+    mode = (request.form.get("transport_mode") or "auto").strip().lower()
+    return mode if mode in _ALLOWED_TRANSPORTS else "auto"
 _PROD_UNTOUCHED_ERRORS = frozenset(
     {
         "BackupNotVerified",
@@ -178,7 +185,8 @@ def _make_post_deploy_health(
                 read_timeout=10.0,
             )
             return 200 <= int(status_code) < 400
-        except Exception:
+        except Exception as exc:
+            _log.warning("Post-deploy health probe failed for %s: %s", site_id, type(exc).__name__)
             return False
 
     return _post_deploy_health
@@ -339,7 +347,8 @@ def render_review(
                 prod_site = paired_production_site(all_sites, reg_site.id)
                 if prod_site is not None:
                     paired_prod_id = prod_site.id
-    except Exception:
+    except Exception as exc:
+        _log.warning("Registry lookup failed in render_review (%s): %s", site_id, type(exc).__name__)
         site_display_name = site_id
         reg_site = None
     payload = shown.data or {}
@@ -488,7 +497,8 @@ def render_review(
                 extra_ids=list(plan.get("research_ids") or []),
                 limit=10,
             )
-        except Exception:
+        except Exception as exc:
+            _log.warning("Failed to load WP review research jobs (%s): %s", plan_id, type(exc).__name__)
             wp_research_jobs = []
     return render_template(
         "wp_review.html",
@@ -727,7 +737,7 @@ def register_review_routes(app: Flask) -> None:
         if not (file_admin() and g.actor.get("is_oscar")):
             return Response("Saknar behörighet", 403)
         base, work = _posted_hashes()
-        transport_mode = (request.form.get("transport_mode") or "auto").strip().lower()
+        transport_mode = _posted_transport_mode()
         from ecom_ops.wp_ops.deploy_orchestrator import DeployOrchestrator
         from ecom_ops.wp_ops.registry import load_sites, site_by_id
 
@@ -794,9 +804,7 @@ def register_review_routes(app: Flask) -> None:
         if not (file_admin() and g.actor.get("is_oscar")):
             return Response("Saknar behörighet", 403)
         base, work = _posted_hashes()
-        transport_mode = (request.form.get("transport_mode") or "auto").strip().lower()
-        if transport_mode not in _ALLOWED_TRANSPORTS:
-            transport_mode = "auto"
+        transport_mode = _posted_transport_mode()
         page_status = (request.form.get("page_status") or "publish").strip().lower()
         if page_status not in _ALLOWED_STAGING_PAGE_STATUSES:
             page_status = "publish"
@@ -809,7 +817,8 @@ def register_review_routes(app: Flask) -> None:
             cur = site_by_id(all_sites, site_id)
             if cur is not None:
                 target_staging = cur if cur.environment == "staging" else paired_staging_site(all_sites, cur.id)
-        except Exception:
+        except Exception as exc:
+            _log.warning("Staging target lookup failed (%s): %s", site_id, type(exc).__name__)
             target_staging = None
         health_fn = _make_post_deploy_health(
             target_staging,
@@ -910,9 +919,7 @@ def register_review_routes(app: Flask) -> None:
         if not (file_admin() and g.actor.get("is_oscar")):
             return Response("Saknar behörighet", 403)
         base, work = _posted_hashes()
-        transport_mode = (request.form.get("transport_mode") or "auto").strip().lower()
-        if transport_mode not in _ALLOWED_TRANSPORTS:
-            transport_mode = "auto"
+        transport_mode = _posted_transport_mode()
         publish_page = (request.form.get("publish_page") or "").strip().lower() in {"1", "true", "yes", "on"}
         svc = wp_service()
         prod_site = None
@@ -920,7 +927,8 @@ def register_review_routes(app: Flask) -> None:
             from ecom_ops.wp_ops.registry import load_sites, site_by_id
 
             prod_site = site_by_id(load_sites(svc.registry_path, data_dir=svc.data_dir), site_id)
-        except Exception:
+        except Exception as exc:
+            _log.warning("Prod site lookup failed (%s): %s", site_id, type(exc).__name__)
             prod_site = None
         health_fn = _make_post_deploy_health(
             prod_site,

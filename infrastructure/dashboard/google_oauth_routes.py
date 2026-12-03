@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from typing import Any
 
@@ -30,6 +31,7 @@ _GSC_CONFIG_KEYS = (
     "AZOM_GSC_PROPERTY_URL_SE",
     "AZOM_GSC_PROPERTY_URL_DK",
 )
+_log = logging.getLogger("azom.dashboard.google_oauth")
 
 
 def _find_probe(probe_id: str) -> dict[str, Any] | None:
@@ -109,7 +111,8 @@ def register_google_oauth_routes(app: Flask) -> None:
                 verified_properties = _safe_property_suggestions(
                     list_gsc_properties("mock-gsc-access")
                 )
-            except Exception:
+            except Exception as exc:
+                _log.warning("Mock GSC property listing failed: %s", type(exc).__name__)
                 verified_properties = []
 
         return render_template(
@@ -281,23 +284,24 @@ def register_google_oauth_routes(app: Flask) -> None:
                 session["gsc_verified_properties"] = _safe_property_suggestions(
                     list_gsc_properties("mock-gsc-access")
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                _log.warning("Mock GSC property refresh failed: %s", type(exc).__name__)
         else:
             creds = _isolated_gsc_credentials()
             tok = creds.get("access_token", "")
             if not tok and creds.get("refresh_token") and GscOAuthStore().has_tokens():
                 try:
                     tok = refresh_gsc_access_token().access_token
-                except Exception:
+                except Exception as exc:
+                    _log.warning("GSC token refresh failed in probe: %s", type(exc).__name__)
                     tok = ""
             if tok:
                 try:
                     session["gsc_verified_properties"] = _safe_property_suggestions(
                         list_gsc_properties(tok)
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log.warning("GSC property list failed in probe: %s", type(exc).__name__)
 
         if single.status == "error":
             _flash(f"GSC-test fel: {single.message}", "error")
@@ -362,7 +366,8 @@ def register_google_oauth_routes(app: Flask) -> None:
             return Response("Invalid or expired OAuth state", 400, mimetype="text/plain")
         try:
             bundle = exchange_gsc_code(code, store=store)
-        except Exception:
+        except Exception as exc:
+            _log.warning("GSC OAuth token exchange failed: %s", type(exc).__name__)
             return Response("Token exchange failed", 502, mimetype="text/plain")
         log_action(
             actor=g.actor["name"],

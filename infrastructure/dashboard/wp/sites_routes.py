@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from flask import Flask, Response, g, redirect, render_template, request, url_for
@@ -29,6 +30,7 @@ from .common import (
 )
 from .review_routes import site_review_plans
 
+_log = logging.getLogger("azom.dashboard.wp.sites")
 _STAGING_SAFETY_CACHE_FILE = "wp_staging_safety.json"
 
 
@@ -174,7 +176,8 @@ def _staging_mirror_context(
             else:
                 staging_site = reg_site
                 prod_site = paired_production_site(all_sites, reg_site.id)
-    except Exception:
+    except Exception as exc:
+        _log.warning("Staging registry lookup failed (%s): %s", site_id, type(exc).__name__)
         prod_site = None
         staging_site = None
 
@@ -295,7 +298,8 @@ def register_sites_routes(app: Flask) -> None:
                         seen_ids.add(jid)
                         wp_research_jobs.append(item)
                 wp_research_jobs = wp_research_jobs[:10]
-            except Exception:
+            except Exception as exc:
+                _log.warning("Failed to load WP site research jobs (%s): %s", site_id, type(exc).__name__)
                 wp_research_jobs = []
         return render_template(
             "wp_site.html",
