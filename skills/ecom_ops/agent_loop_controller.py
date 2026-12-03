@@ -114,7 +114,18 @@ _MILESTONE_LABELS_SV: dict[str, str] = {
     "workspace_opened": "arbetsyta öppnad",
     "multi_step_discovery": "flerstegs-inspektion",
     "authored_needs_verify": "ändring sparad, verifiering kvar",
+    "multi_variant_in_progress": "flera varianter pågår",
     "sustained_progress": "fortsatt unikt framsteg",
+}
+
+DEFAULT_TOOL_TIMEOUTS_SECONDS: dict[str, float] = {
+    "default": 20.0,
+    "wp_preview_page": 45.0,
+    "wp_workspace_run_checks": 45.0,
+    "wp_inspect_element": 25.0,
+    "wp_fetch_page_html": 15.0,
+    "web_search": 15.0,
+    "web_fetch_extract": 15.0,
 }
 
 
@@ -481,6 +492,40 @@ def get_loop_profile(name: str, config_path: str | Path | None = None) -> LoopPr
     return profiles.get(resolved) or profiles["wp_file"]
 
 
+def load_tool_timeouts(config_path: str | Path | None = None) -> dict[str, float]:
+    """Load per-tool timeout seconds from ``config/loop_controller.yaml`` with safe defaults."""
+    timeouts = dict(DEFAULT_TOOL_TIMEOUTS_SECONDS)
+    path = Path(config_path) if config_path is not None else _default_config_path()
+    if yaml is None or not path.is_file():
+        return timeouts
+    try:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except Exception:
+        return timeouts
+    raw_timeouts = loaded.get("tool_timeouts_seconds") if isinstance(loaded, dict) else None
+    if not isinstance(raw_timeouts, Mapping):
+        return timeouts
+    for key, raw_val in raw_timeouts.items():
+        if not isinstance(key, str) or not key.strip() or isinstance(raw_val, bool):
+            continue
+        try:
+            parsed = float(raw_val)
+        except (TypeError, ValueError):
+            continue
+        if parsed > 0.0:
+            timeouts[key.strip()] = parsed
+    return timeouts
+
+
+def get_tool_timeout(tool_name: str, config_path: str | Path | None = None) -> float:
+    """Resolve configured timeout in seconds for ``tool_name`` (falling back to ``default``)."""
+    timeouts = load_tool_timeouts(config_path)
+    clean_name = str(tool_name or "").strip()
+    if clean_name in timeouts:
+        return timeouts[clean_name]
+    return timeouts.get("default", DEFAULT_TOOL_TIMEOUTS_SECONDS["default"])
+
+
 @dataclass(frozen=True)
 class BudgetExtension:
     """Record of one progress-earned dynamic budget extension."""
@@ -820,13 +865,19 @@ class DynamicLoopController:
         self.distinct_successful_tools: set[str] = set()
         self.distinct_successful_tools_before_authoring: int = 0
         self.progress_since_last_extension: int = 0
+        self.progress_since_time_extension: int = 0
         self.total_attempts: int = 0
         self.recovery_retries_used: int = 0
         self.workspace_opened: bool = False
         self.workspace_mutated: bool = False
         self.verification_completed: bool = False
+        self.opened_plans: set[str] = set()
+        self.mutated_plans: set[str] = set()
+        self.verified_plans: set[str] = set()
+        self.authored_milestone_plans: set[str] = set()
 
         self.call_fingerprints: dict[tuple[str, str], int] = {}
+        self.cached_hit_counts: dict[tuple[str, str], int] = {}
         self.error_signatures: dict[tuple[str, str, str], int] = {}
         self.recent_window: deque[tuple[str, str, bool, bool]] = deque(maxlen=12)
         self.calls_since_last_progress: int = 0
@@ -841,6 +892,11 @@ class DynamicLoopController:
         self.attempted_mutations: set[tuple[str, str | None, str]] = set()
         self.semantic_signals: dict[str, int] = {}
         self.semantic_stall_history: list[str] = []
+
+    @property
+    def unverified_plans(self) -> set[str]:
+        """Return workspace plan IDs that were mutated and not yet verified since their last mutation."""
+        return self.mutated_plans - self.verified_plans
 
     # Convenience aliases for non_wp_read / fast_read callers
     @property
@@ -991,6 +1047,7 @@ class DynamicLoopController:
         wall_elapsed_s: float = 0.0,
         tool_elapsed_s: float = 0.0,
         record_attempt: bool = True,
+        is_cache_hit: bool = False,
     ) -> CallDecision:
         """Observe one completed tool invocation and return recovery/progress/breaker guidance."""
         if record_attempt:
@@ -1059,10 +1116,14 @@ class DynamicLoopController:
                     "Du kan göra ett nytt försök eller använda alternativ inspektion."
                 )
         else:
-            # Phase transitions on successful calls
+            # Phase transitions and per-plan lifecycle tracking on successful calls
             is_dry_run = payload.get("dry_run") is True or args.get("dry_run") is True
+            raw_plan = payload.get("plan_id") or args.get("plan_id")
+            clean_plan = raw_plan.strip() if isinstance(raw_plan, str) and raw_plan.strip() else None
             if tool_name in self._workspace_open_tools:
                 self.workspace_opened = True
+                if clean_plan:
+                    self.opened_plans.add(clean_plan)
                 phase_advanced = self._advance_phase("workspace_open") or phase_advanced
             elif (is_mutating or tool_name in self._authoring_tools) and not is_dry_run:
                 if not self.workspace_mutated:
@@ -1070,15 +1131,33 @@ class DynamicLoopController:
                         self.distinct_successful_tools - {tool_name}
                     )
                 self.workspace_mutated = True
+                if clean_plan:
+                    self.opened_plans.add(clean_plan)
+                    self.mutated_plans.add(clean_plan)
+                    was_verified = clean_plan in self.verified_plans
+                    self.verified_plans.discard(clean_plan)
+                    if was_verified:
+                        self.authored_milestone_plans.discard(clean_plan)
+                self.verification_completed = False
                 phase_advanced = self._advance_phase("authoring") or phase_advanced
             elif tool_name in self._verification_tools:
-                self.verification_completed = True
+                if clean_plan:
+                    self.verified_plans.add(clean_plan)
+                self.verification_completed = (
+                    (bool(self.mutated_plans) and not self.unverified_plans)
+                    or not self.mutated_plans
+                )
                 phase_advanced = self._advance_phase("verification") or phase_advanced
 
         # Progress and stagnation tracking
         progress_key = f"{tool_name}|{target_key}"
         counted_as_progress = False
         is_duplicate = False
+        if is_cache_hit:
+            self.cached_hit_counts[fp] = self.cached_hit_counts.get(fp, 0) + 1
+        elif ok:
+            self.cached_hit_counts.pop(fp, None)
+
         if ok and not is_empty:
             self._only_site_required_failures = False
             self.consecutive_fail_or_empty = 0
@@ -1086,6 +1165,7 @@ class DynamicLoopController:
                 self.unique_progress_keys.add(progress_key)
                 self.distinct_successful_tools.add(tool_name)
                 self.progress_since_last_extension += 1
+                self.progress_since_time_extension += 1
                 self.calls_since_last_progress = 0
                 counted_as_progress = True
             else:
@@ -1184,7 +1264,7 @@ class DynamicLoopController:
             return True
         return eff >= hard
 
-    def _select_milestone(self, *, wall_elapsed_s: float) -> str | None:
+    def _select_milestone(self, *, wall_elapsed_s: float, trigger_dim: str = "calls") -> str | None:
         if self.profile_name in {"wp_file", "wp_file_pre_clarify"}:
             if (
                 self.workspace_opened
@@ -1193,6 +1273,8 @@ class DynamicLoopController:
                 and "workspace_opened" not in self.earned_milestones
             ):
                 return "workspace_opened"
+            unverified = self.unverified_plans
+            unclaimed_unverified = unverified - self.authored_milestone_plans
             if (
                 self.workspace_mutated
                 and not self.verification_completed
@@ -1200,6 +1282,21 @@ class DynamicLoopController:
                 and "authored_needs_verify" not in self.earned_milestones
             ):
                 return "authored_needs_verify"
+            if (
+                unclaimed_unverified
+                and self.distinct_successful_tools_before_authoring >= 2
+            ):
+                if len(self.opened_plans) >= 2 or bool(self.verified_plans):
+                    return "multi_variant_in_progress"
+                return "authored_needs_verify"
+            if (
+                trigger_dim in {"tool_seconds", "wall_seconds"}
+                and bool(self.opened_plans)
+                and self.progress_since_time_extension >= 2
+                and len(self.distinct_successful_tools) >= 2
+                and (not self.workspace_mutated or self.distinct_successful_tools_before_authoring >= 2)
+            ):
+                return "multi_variant_in_progress" if len(self.opened_plans) >= 2 else "multi_step_discovery"
             if self.progress_since_last_extension >= 4:
                 return "multi_step_discovery"
             return None
@@ -1230,7 +1327,16 @@ class DynamicLoopController:
             return None
         if self.breaker_tripped is not None:
             return None
-        if self.calls_since_last_progress >= 2:
+        max_stale_calls = (
+            3
+            if (
+                dim in {"tool_seconds", "wall_seconds"}
+                and bool(self.unverified_plans)
+                and self.consecutive_fail_or_empty < 3
+            )
+            else 2
+        )
+        if self.calls_since_last_progress >= max_stale_calls:
             return None
         if self.extensions_used >= self.max_extensions:
             return None
@@ -1243,7 +1349,7 @@ class DynamicLoopController:
         if self.hard_max_tool_seconds is not None and tool_elapsed_s >= self.hard_max_tool_seconds:
             return None
 
-        milestone = self._select_milestone(wall_elapsed_s=wall_elapsed_s)
+        milestone = self._select_milestone(wall_elapsed_s=wall_elapsed_s, trigger_dim=dim)
         if milestone is None:
             return None
         # Keep WP file-loop web sub-budgets isolated unless a WP workspace/authoring phase is active.
@@ -1322,7 +1428,7 @@ class DynamicLoopController:
                 )
                 or old_rec
             )
-            if milestone in {"workspace_opened", "authored_needs_verify"}
+            if milestone in {"workspace_opened", "authored_needs_verify", "multi_variant_in_progress"}
             else old_rec
         )
 
@@ -1354,7 +1460,11 @@ class DynamicLoopController:
 
         self.extensions_used += 1
         self.progress_since_last_extension = 0
-        if milestone != "multi_step_discovery":
+        if dim in {"tool_seconds", "wall_seconds"}:
+            self.progress_since_time_extension = 0
+        if milestone in {"authored_needs_verify", "multi_variant_in_progress"}:
+            self.authored_milestone_plans.update(self.unverified_plans)
+        if milestone in {"workspace_opened", "authored_needs_verify"}:
             self.earned_milestones.add(milestone)
 
         ext = BudgetExtension(
@@ -1444,6 +1554,7 @@ __all__ = [
     "DEFAULT_AUTHORING_TOOLS",
     "DEFAULT_CHUNKED_READ_TOOLS",
     "DEFAULT_LOOP_PROFILES",
+    "DEFAULT_TOOL_TIMEOUTS_SECONDS",
     "DEFAULT_VERIFICATION_TOOLS",
     "DEFAULT_WORKSPACE_OPEN_TOOLS",
     "DynamicLoopController",
@@ -1453,5 +1564,7 @@ __all__ = [
     "SOFT_RECOVERY_ERROR_CLASSES",
     "TRANSIENT_READ_ERROR_CLASSES",
     "get_loop_profile",
+    "get_tool_timeout",
     "load_loop_profiles",
+    "load_tool_timeouts",
 ]

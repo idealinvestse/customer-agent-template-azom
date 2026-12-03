@@ -359,6 +359,16 @@ def run_bounded_wp_tool_loop(
     )
 
     def _emit_extension(ext: BudgetExtension) -> None:
+        time_part = ""
+        time_budget_s: int | None = None
+        if ext.new_max_tool_seconds is not None:
+            time_budget_s = int(round(ext.new_max_tool_seconds))
+        if (
+            ext.old_max_tool_seconds is not None
+            and ext.new_max_tool_seconds is not None
+            and ext.new_max_tool_seconds > ext.old_max_tool_seconds
+        ):
+            time_part = f" · {int(round(ext.old_max_tool_seconds))}s → {int(round(ext.new_max_tool_seconds))}s"
         emit_progress(
             on_progress,
             build_progress_event(
@@ -369,7 +379,9 @@ def run_bounded_wp_tool_loop(
                 phase="info",
                 step_total=ext.new_max_calls,
                 budget_extended_to=ext.new_max_calls,
-                outcome=f"{ext.old_max_calls} → {ext.new_max_calls} ({ext.label_sv})",
+                outcome=f"{ext.old_max_calls} → {ext.new_max_calls}{time_part} ({ext.label_sv})",
+                workflow_phase=ext.phase,
+                time_budget_s=time_budget_s,
             ),
         )
 
@@ -385,10 +397,21 @@ def run_bounded_wp_tool_loop(
     step_retries: dict[int, int] = {}
     loop_wall_start = _perf_counter()
 
+    def _sync_wall_elapsed(*, force: bool = False) -> float:
+        if not loops_mod._is_perf_counter_patched() or force:
+            try:
+                elapsed = max(0.0, _perf_counter() - loop_wall_start)
+            except StopIteration:
+                elapsed = builder.budget.wall_seconds
+            builder.budget.wall_seconds = elapsed
+            return elapsed
+        return builder.budget.wall_seconds
+
     def _try_extend(trigger: str) -> bool:
+        wall_now = _sync_wall_elapsed()
         ext = dynamic.maybe_extend(
             trigger,
-            wall_elapsed_s=builder.budget.wall_seconds,
+            wall_elapsed_s=wall_now,
             tool_elapsed_s=builder.budget.tool_seconds,
         )
         if ext is None:
@@ -570,6 +593,17 @@ def run_bounded_wp_tool_loop(
             state_lock = threading.Lock()
             batch_step_ids: list[str] = []
             batch_labels: list[str] = []
+            item_cancelled_flags: dict[int, threading.Event] = {
+                i: threading.Event() for i in range(batch_size)
+            }
+            rem_wall_batch = max(0.0, builder.budget.effective_max_wall_seconds - _sync_wall_elapsed())
+            item_timeouts: list[float | None] = [
+                loops_mod._resolve_call_timeout(cname, remaining_wall_s=rem_wall_batch)
+                for cname, _cargs in parallel_batch
+            ]
+            finite_timeouts = [t for t in item_timeouts if t is not None]
+            batch_timeout: float | None = max(finite_timeouts) if finite_timeouts else None
+
             for idx, (cname, cargs) in enumerate(parallel_batch):
                 item_step_num = base_step + idx
                 item_step_id = f"wp-{item_step_num}-{cname}"
@@ -591,6 +625,8 @@ def run_bounded_wp_tool_loop(
                         batch_id=batch_id,
                         batch_size=batch_size,
                         retry_count=step_retries.get(item_step_num, 0),
+                        workflow_phase=dynamic.phase,
+                        time_budget_s=int(round(builder.budget.effective_max_seconds)),
                     ),
                 )
 
@@ -602,7 +638,8 @@ def run_bounded_wp_tool_loop(
                 item_sticky_site: str | None = sticky_site,
                 lock: threading.Lock = state_lock,
                 item_base_step: int = base_step,
-            ) -> tuple[int, ToolOutput, str, float, bool, CallDecision, int]:
+                cancel_flags: dict[int, threading.Event] = item_cancelled_flags,
+            ) -> tuple[int, ToolOutput, str, float, CallDecision | None, int]:
                 elapsed_item = 0.0
                 try:
                     resolve_actor_fn(actor)
@@ -621,11 +658,14 @@ def run_bounded_wp_tool_loop(
                         )
                     except Exception:
                         out_item = ToolOutput(error_payload("ToolFailed"))
-                    elapsed_item = monotonic_fn() - t0
+                    elapsed_item = max(0.0, monotonic_fn() - t0)
                 raw_ok = out_item.data.get("ok") is True
                 raw_err = None if raw_ok else (error_class_token(out_item.data.get("error_class")) or "ToolFailed")
                 with lock:
+                    if cancel_flags[idx].is_set():
+                        return idx, out_item, json.dumps(out_item.data, separators=(",", ":")), elapsed_item, None, 0
                     builder.budget.total_attempts += 1
+                    wall_now = _sync_wall_elapsed()
                     dec_item = dynamic.record_call(
                         cname,
                         cargs,
@@ -635,15 +675,14 @@ def run_bounded_wp_tool_loop(
                         site_id=out_item.site_id or item_sticky_site,
                         is_read_only=(cname in READ_ONLY_TOOLS),
                         is_mutating=False,
-                        wall_elapsed_s=builder.budget.wall_seconds,
+                        wall_elapsed_s=wall_now,
                         tool_elapsed_s=builder.budget.tool_seconds + elapsed_item,
                     )
-                    timed_out = builder.budget.record_wp_call(
-                        elapsed_item,
+                    builder.budget.record_wp_call(
+                        0.0,
                         counted_as_recovery=dec_item.counted_as_recovery,
+                        charge_time=False,
                     )
-                    if timed_out and _try_extend("tool_seconds"):
-                        timed_out = builder.budget.tool_seconds > builder.budget.effective_max_seconds
                     s_num = item_base_step + idx
                     if dec_item.counted_as_recovery:
                         step_retries[s_num] = step_retries.get(s_num, 0) + 1
@@ -652,77 +691,159 @@ def run_bounded_wp_tool_loop(
                         retry_item = step_retries.get(s_num, 0)
                         if raw_ok:
                             step_retries.pop(s_num, None)
-                    if timed_out:
-                        out_item = ToolOutput(
-                            error_payload("ToolTimeBudgetExceeded"),
-                            site_id=item_sticky_site,
-                        )
-                        encoded_item = json.dumps(out_item.data, separators=(",", ":"))
-                    else:
-                        out_item, encoded_item = builder.budget.enforce_result_size(
-                            out_item, fallback_site_id=item_sticky_site
-                        )
-                return idx, out_item, encoded_item, elapsed_item, timed_out, dec_item, retry_item
+                    out_item, encoded_item = builder.budget.enforce_result_size(
+                        out_item, fallback_site_id=item_sticky_site
+                    )
+                    builder.record_timing(
+                        tool=cname,
+                        elapsed_s=elapsed_item,
+                        ok=out_item.data.get("ok") is True,
+                        error_class=None
+                        if out_item.data.get("ok") is True
+                        else (error_class_token(out_item.data.get("error_class")) or "ToolFailed"),
+                        cached=False,
+                    )
+                return idx, out_item, encoded_item, elapsed_item, dec_item, retry_item
 
-            completed_items: dict[int, tuple[ToolOutput, str, float, bool, CallDecision]] = {}
-            with ThreadPoolExecutor(max_workers=4) as executor:
+            completed_items: dict[int, tuple[ToolOutput, str, float, CallDecision | None]] = {}
+            batch_t0 = monotonic_fn()
+            executor = ThreadPoolExecutor(max_workers=4)
+            try:
                 fut_map = {
                     executor.submit(_run_wp_item, idx, cname, cargs): idx
                     for idx, (cname, cargs) in enumerate(parallel_batch)
                 }
-                for fut in as_completed(fut_map):
-                    idx, out_item, encoded_item, elapsed_item, timed_out, dec_item, retry_item = fut.result()
-                    completed_items[idx] = (out_item, encoded_item, elapsed_item, timed_out, dec_item)
-                    cname, cargs = parallel_batch[idx]
-                    ok_item = out_item.data.get("ok") is True
-                    err_item = (
-                        None
-                        if ok_item
-                        else (error_class_token(out_item.data.get("error_class")) or "ToolFailed")
-                    )
-                    report_status(on_tool_status, cname, "result" if ok_item else "failed")
-                    emit_progress(
-                        on_progress,
-                        build_progress_event(
-                            ProgressEvent,
-                            step_id=batch_step_ids[idx],
-                            tool=cname,
-                            label=batch_labels[idx],
-                            phase="completed" if ok_item else "failed",
-                            step_index=base_step + idx,
-                            step_total=builder.budget.effective_max_calls,
-                            elapsed_ms=int(elapsed_item * 1000),
-                            provenance="mock" if timed_out else provenance_for(cname, out_item.data),
-                            detail=safe_tool_detail(cname, cargs, out_item.site_id or sticky_site),
-                            outcome=(
-                                "ToolTimeBudgetExceeded"
-                                if timed_out
-                                else safe_tool_outcome(cname, out_item.data)
+                try:
+                    for fut in as_completed(fut_map, timeout=batch_timeout):
+                        idx, out_item, encoded_item, elapsed_item, dec_item, retry_item = fut.result()
+                        completed_items[idx] = (out_item, encoded_item, elapsed_item, dec_item)
+                        cname, cargs = parallel_batch[idx]
+                        ok_item = out_item.data.get("ok") is True
+                        err_item = (
+                            None
+                            if ok_item
+                            else (error_class_token(out_item.data.get("error_class")) or "ToolFailed")
+                        )
+                        report_status(on_tool_status, cname, "result" if ok_item else "failed")
+                        emit_progress(
+                            on_progress,
+                            build_progress_event(
+                                ProgressEvent,
+                                step_id=batch_step_ids[idx],
+                                tool=cname,
+                                label=batch_labels[idx],
+                                phase="completed" if ok_item else "failed",
+                                step_index=base_step + idx,
+                                step_total=builder.budget.effective_max_calls,
+                                elapsed_ms=int(elapsed_item * 1000),
+                                provenance=provenance_for(cname, out_item.data),
+                                detail=safe_tool_detail(cname, cargs, out_item.site_id or sticky_site),
+                                outcome=safe_tool_outcome(cname, out_item.data),
+                                error_class=err_item,
+                                batch_id=batch_id,
+                                batch_size=batch_size,
+                                retry_count=retry_item,
+                                workflow_phase=dynamic.phase,
+                                cache_hit=False,
+                                time_budget_s=int(round(builder.budget.effective_max_seconds)),
                             ),
-                            error_class=err_item,
-                            batch_id=batch_id,
-                            batch_size=batch_size,
-                            retry_count=retry_item,
-                        ),
-                    )
+                        )
+                except TimeoutError:
+                    elapsed_to = max(0.0, monotonic_fn() - batch_t0)
+                    for fut, idx in fut_map.items():
+                        if idx in completed_items:
+                            continue
+                        fut.cancel()
+                        cname, cargs = parallel_batch[idx]
+                        item_to = float(item_timeouts[idx] or batch_timeout or 20.0)
+                        with state_lock:
+                            item_cancelled_flags[idx].set()
+                            builder.timeout_count += 1
+                            builder.budget.total_attempts += 1
+                            out_to = loops_mod._timeout_error_output(
+                                cname, timeout_s=item_to, site_id=sticky_site
+                            )
+                            wall_now = _sync_wall_elapsed()
+                            dec_to = dynamic.record_call(
+                                cname,
+                                cargs,
+                                ok=False,
+                                error_class="UpstreamTimeout",
+                                data=out_to.data,
+                                site_id=sticky_site,
+                                is_read_only=(cname in READ_ONLY_TOOLS),
+                                is_mutating=False,
+                                wall_elapsed_s=wall_now,
+                                tool_elapsed_s=builder.budget.tool_seconds + elapsed_to,
+                            )
+                            builder.budget.record_wp_call(
+                                0.0,
+                                counted_as_recovery=dec_to.counted_as_recovery,
+                                charge_time=False,
+                            )
+                            s_num = base_step + idx
+                            if dec_to.counted_as_recovery:
+                                step_retries[s_num] = step_retries.get(s_num, 0) + 1
+                            retry_to = step_retries.get(s_num, 0)
+                            out_to, encoded_to = builder.budget.enforce_result_size(
+                                out_to, fallback_site_id=sticky_site
+                            )
+                            builder.record_timing(
+                                tool=cname,
+                                elapsed_s=elapsed_to,
+                                ok=False,
+                                error_class="UpstreamTimeout",
+                                cached=False,
+                            )
+                        completed_items[idx] = (out_to, encoded_to, elapsed_to, dec_to)
+                        report_status(on_tool_status, cname, "failed")
+                        emit_progress(
+                            on_progress,
+                            build_progress_event(
+                                ProgressEvent,
+                                step_id=batch_step_ids[idx],
+                                tool=cname,
+                                label=batch_labels[idx],
+                                phase="failed",
+                                step_index=base_step + idx,
+                                step_total=builder.budget.effective_max_calls,
+                                elapsed_ms=int(elapsed_to * 1000),
+                                provenance=provenance_for(cname, out_to.data),
+                                detail=safe_tool_detail(cname, cargs, sticky_site),
+                                outcome=safe_tool_outcome(cname, out_to.data),
+                                error_class="UpstreamTimeout",
+                                batch_id=batch_id,
+                                batch_size=batch_size,
+                                retry_count=retry_to,
+                                workflow_phase=dynamic.phase,
+                                cache_hit=False,
+                                time_budget_s=int(round(builder.budget.effective_max_seconds)),
+                            ),
+                        )
+            finally:
+                executor.shutdown(wait=False, cancel_futures=True)
 
-            any_timeout = False
+            batch_wall = max(0.0, monotonic_fn() - batch_t0)
+            builder.budget.tool_seconds += batch_wall
+
             batch_breaker: str | None = None
             batch_hints: list[str] = []
             messages.append({"role": "assistant", "content": next_content[:16000]})
             for idx, (cname, _cargs) in enumerate(parallel_batch):
-                out_item, encoded_item, _elapsed_item, timed_out, dec_item = completed_items[idx]
+                out_item, encoded_item, _elapsed_item, dec_item = completed_items[idx]
                 builder.update_from_output(cname, out_item, track_stage_plans=False)
                 messages.append(wp_msg_fn(cname, encoded_item))
-                if dec_item.strategy_hint and dec_item.strategy_hint not in batch_hints:
-                    batch_hints.append(dec_item.strategy_hint)
-                if not dec_item.allow_continue and dec_item.breaker_reason and batch_breaker is None:
-                    batch_breaker = dec_item.breaker_reason
-                if timed_out:
-                    any_timeout = True
+                if dec_item is not None:
+                    if dec_item.strategy_hint and dec_item.strategy_hint not in batch_hints:
+                        batch_hints.append(dec_item.strategy_hint)
+                    if not dec_item.allow_continue and dec_item.breaker_reason and batch_breaker is None:
+                        batch_breaker = dec_item.breaker_reason
             for h_msg in batch_hints:
                 messages.append({"role": "system", "content": h_msg})
-            if any_timeout:
+            while builder.budget.tool_seconds > builder.budget.effective_max_seconds and _try_extend("tool_seconds"):
+                pass
+            if builder.budget.tool_seconds > builder.budget.effective_max_seconds:
+                builder.results.append(error_payload("ToolTimeBudgetExceeded"))
                 return builder.build(
                     True,
                     fmt_fn(builder.results, "Tidsgränsen för WordPress-verktyg nåddes."),
@@ -749,11 +870,14 @@ def run_bounded_wp_tool_loop(
                     step_total=eff_calls,
                     detail=start_detail,
                     retry_count=current_retry,
+                    workflow_phase=dynamic.phase,
+                    time_budget_s=int(round(builder.budget.effective_max_seconds)),
                 ),
             )
             elapsed = 0.0
             builder.budget.total_attempts += 1
             step_decision: CallDecision | None = None
+            wall_before_step = _sync_wall_elapsed()
             try:
                 resolve_actor_fn(actor)
             except Exception:
@@ -767,23 +891,29 @@ def run_bounded_wp_tool_loop(
                     site_id=builder.site_id,
                     is_read_only=(name in READ_ONLY_TOOLS),
                     is_mutating=False,
-                    wall_elapsed_s=builder.budget.wall_seconds,
+                    wall_elapsed_s=wall_before_step,
                     tool_elapsed_s=builder.budget.tool_seconds,
                 )
             else:
+                rem_wall_single = max(0.0, builder.budget.effective_max_wall_seconds - wall_before_step)
+                single_timeout = loops_mod._resolve_call_timeout(name, remaining_wall_s=rem_wall_single)
                 started = monotonic_fn()
-                try:
-                    output = loop_tools.execute(
-                        name,
-                        arguments,
+                output, call_timed_out = loops_mod._execute_with_timeout(
+                    lambda _name=name, _args=arguments: loop_tools.execute(
+                        _name,
+                        _args,
                         actor=actor,
                         sticky_site_id=builder.site_id,
                         channel=channel,
                         conversation_id=conversation_id,
-                    )
-                except Exception:
-                    output = ToolOutput(error_payload("ToolFailed"))
-                elapsed = monotonic_fn() - started
+                    ),
+                    timeout_s=single_timeout,
+                    site_id=builder.site_id,
+                    tool_name=name,
+                )
+                elapsed = max(0.0, monotonic_fn() - started)
+                if call_timed_out:
+                    builder.timeout_count += 1
                 raw_ok = output.data.get("ok") is True
                 raw_err = None if raw_ok else (error_class_token(output.data.get("error_class")) or "ToolFailed")
                 step_decision = dynamic.record_call(
@@ -795,18 +925,25 @@ def run_bounded_wp_tool_loop(
                     site_id=output.site_id or builder.site_id,
                     is_read_only=(name in READ_ONLY_TOOLS),
                     is_mutating=False,
-                    wall_elapsed_s=builder.budget.wall_seconds,
+                    wall_elapsed_s=_sync_wall_elapsed(),
                     tool_elapsed_s=builder.budget.tool_seconds + elapsed,
                 )
                 timed_out = builder.budget.record_wp_call(
                     elapsed,
                     counted_as_recovery=step_decision.counted_as_recovery,
                 )
-                if timed_out and _try_extend("tool_seconds"):
+                while timed_out and _try_extend("tool_seconds"):
                     timed_out = builder.budget.tool_seconds > builder.budget.effective_max_seconds
                 if timed_out:
                     timeout_out = ToolOutput(error_payload("ToolTimeBudgetExceeded"), site_id=builder.site_id)
                     builder.results.append(timeout_out.data)
+                    builder.record_timing(
+                        tool=name,
+                        elapsed_s=elapsed,
+                        ok=False,
+                        error_class="ToolTimeBudgetExceeded",
+                        cached=False,
+                    )
                     report_status(on_tool_status, name, "failed")
                     emit_progress(
                         on_progress,
@@ -821,9 +958,12 @@ def run_bounded_wp_tool_loop(
                             elapsed_ms=int(elapsed * 1000),
                             provenance="mock",
                             detail=start_detail,
-                            outcome="ToolTimeBudgetExceeded",
+                            outcome=safe_tool_outcome(name, timeout_out.data),
                             error_class="ToolTimeBudgetExceeded",
                             retry_count=current_retry,
+                            workflow_phase=dynamic.phase,
+                            cache_hit=False,
+                            time_budget_s=int(round(builder.budget.effective_max_seconds)),
                         ),
                     )
                     return builder.build(
@@ -836,6 +976,13 @@ def run_bounded_wp_tool_loop(
             builder.update_from_output(name, output, track_stage_plans=False)
             ok = output.data.get("ok") is True
             err_cls = None if ok else (error_class_token(output.data.get("error_class")) or "ToolFailed")
+            builder.record_timing(
+                tool=name,
+                elapsed_s=elapsed,
+                ok=ok,
+                error_class=err_cls,
+                cached=False,
+            )
             if step_decision is not None and step_decision.counted_as_recovery:
                 step_retries[step_num] = current_retry + 1
                 emit_retry = step_retries[step_num]
@@ -861,6 +1008,9 @@ def run_bounded_wp_tool_loop(
                     outcome=safe_tool_outcome(name, output.data),
                     error_class=err_cls,
                     retry_count=emit_retry,
+                    workflow_phase=dynamic.phase,
+                    cache_hit=False,
+                    time_budget_s=int(round(builder.budget.effective_max_seconds)),
                 ),
             )
 
@@ -874,10 +1024,9 @@ def run_bounded_wp_tool_loop(
             ):
                 return _finish_drift_breaker(step_decision.breaker_reason)
 
-        wall_elapsed = max(0.0, _perf_counter() - loop_wall_start)
-        builder.budget.wall_seconds = wall_elapsed
-        if wall_elapsed > builder.budget.effective_max_wall_seconds:
-            _try_extend("wall_seconds")
+        wall_elapsed = _sync_wall_elapsed(force=True)
+        while wall_elapsed > builder.budget.effective_max_wall_seconds and _try_extend("wall_seconds"):
+            pass
         if wall_elapsed > builder.budget.effective_max_wall_seconds:
             builder.results.append(error_payload("ToolTimeBudgetExceeded"))
             return builder.build(

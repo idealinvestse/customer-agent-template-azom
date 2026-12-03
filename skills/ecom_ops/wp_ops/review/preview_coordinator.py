@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
+import os
 import re
+import secrets
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -15,17 +18,22 @@ from ecom_ops.rbac import Permission
 from ecom_ops.wp_ops.credentials import bind_credential, scrub_secrets
 from ecom_ops.wp_ops.file_paths import PathRejected, TransportError, resolve_file
 from ecom_ops.wp_ops.file_policy import normalize_css_for_check
+from ecom_ops.wp_ops.file_transport import transport_open_batch
 from ecom_ops.wp_ops.html_sanitize import _is_safe_url, sanitize_page_draft_html
 from ecom_ops.wp_ops.models import WpOpsResult
 from ecom_ops.wp_ops.pii import contains_real_pii
 from ecom_ops.wp_ops.review.preview.diff_overlay import (
     SHIM_POSITIONS,
+    _extract_css_selectors,
+    _split_pure_html_blocks,
     apply_overlay,
     apply_preview_shim,
     count_css_selector_matches,
     evaluate_overlay_noop,
+    extract_landmark_selectors,
     find_new_unpreviewed_files,
     has_active_keyframes,
+    has_previewable_static_html_diff,
 )
 from ecom_ops.wp_ops.review.preview.shell import (
     OverlayHunk,
@@ -251,7 +259,7 @@ def save_preview_shim(root: Path, shim_data: dict[str, Any]) -> Path:
 
 
 def compute_pixel_diff_ratio(live_path: Path, preview_path: Path) -> float | None:
-    """Compute pure-Python stdlib RGB pixel diff ratio ``[0.0, 1.0]`` between two PNG files."""
+    """Compute RGB pixel diff ratio ``[0.0, 1.0]`` between two PNG files (Pillow fast-path + stdlib fallback)."""
     for p in (live_path, preview_path):
         if p.is_symlink() or not p.is_file():
             return None
@@ -265,50 +273,34 @@ def compute_pixel_diff_ratio(live_path: Path, preview_path: Path) -> float | Non
         raw_prev = preview_path.read_bytes()
     except OSError:
         return None
+    if raw_live[:8] != _PNG_MAGIC or raw_prev[:8] != _PNG_MAGIC:
+        return None
     if raw_live == raw_prev:
-        if raw_live[:8] != _PNG_MAGIC:
-            return None
         return 0.0
 
-    from ecom_ops.integrations.wp.png_composite import _decode_png_rgb
+    from ecom_ops.integrations.wp.png_composite import (
+        _decode_png_rgb,
+        compute_pixel_diff_from_pil,
+        compute_pixel_diff_from_rgb,
+    )
+
+    try:
+        import io
+
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw_live)) as im1, Image.open(io.BytesIO(raw_prev)) as im2:
+            return compute_pixel_diff_from_pil(im1, im2)
+    except ImportError:
+        pass
+    except Exception:
+        pass
 
     dec_live = _decode_png_rgb(raw_live)
     dec_prev = _decode_png_rgb(raw_prev)
     if dec_live is None or dec_prev is None:
         return None
-    w1, h1, rgb1 = dec_live
-    w2, h2, rgb2 = dec_prev
-    if w1 == w2 and h1 == h2 and rgb1 == rgb2:
-        return 0.0
-
-    max_w = max(w1, w2)
-    max_h = max(h1, h2)
-    min_w = min(w1, w2)
-    min_h = min(h1, h2)
-    total_pixels = max_w * max_h
-    if total_pixels <= 0:
-        return None
-
-    changed = total_pixels - (min_w * min_h)
-    row_bytes_cmp = min_w * 3
-    stride1 = w1 * 3
-    stride2 = w2 * 3
-    for y in range(min_h):
-        off1 = y * stride1
-        off2 = y * stride2
-        slice1 = rgb1[off1 : off1 + row_bytes_cmp]
-        slice2 = rgb2[off2 : off2 + row_bytes_cmp]
-        if slice1 == slice2:
-            continue
-        for idx in range(0, row_bytes_cmp, 3):
-            if (
-                abs(slice1[idx] - slice2[idx])
-                + abs(slice1[idx + 1] - slice2[idx + 1])
-                + abs(slice1[idx + 2] - slice2[idx + 2])
-                > 12
-            ):
-                changed += 1
-    return round(min(1.0, changed / float(total_pixels)), 6)
+    return compute_pixel_diff_from_rgb(dec_live, dec_prev)
 
 
 def _evaluate_visual_health_ok(visual_health: dict[str, Any] | None) -> bool:
@@ -522,6 +514,78 @@ def read_page_draft_meta(data_dir: Path, site_id: str, plan_id: str) -> dict[str
     }
 
 
+def _shared_baseline_cache_dir(
+    data_dir: Path,
+    site_id: str,
+    *,
+    clean_path: str,
+    full_page: bool,
+) -> Path | None:
+    clean_site = str(site_id or "").strip()
+    if not clean_site or "/" in clean_site or "\\" in clean_site or ".." in clean_site:
+        return None
+    digest = hashlib.sha256(
+        f"{clean_path}|full={1 if full_page else 0}".encode("utf-8", errors="replace")
+    ).hexdigest()[:24]
+    root = (Path(data_dir) / "wp_preview_cache").resolve()
+    target = (root / clean_site / digest).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError:
+        return None
+    return target
+
+
+def _atomic_write_bytes(dest: Path, raw: bytes) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f"{dest.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        tmp.write_bytes(raw)
+        tmp.replace(dest)
+    except OSError:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
+def _save_shared_live_baseline(
+    data_dir: Path,
+    site_id: str,
+    artifact_dir: Path,
+    *,
+    clean_path: str,
+    full_page: bool,
+) -> None:
+    """Persist reusable ``live-{desktop,mobile}.png`` in ``data_dir/wp_preview_cache/`` for sibling plans."""
+    cache_dir = _shared_baseline_cache_dir(data_dir, site_id, clean_path=clean_path, full_page=full_page)
+    if cache_dir is None:
+        return
+    ld = artifact_dir / "live-desktop.png"
+    lm = artifact_dir / "live-mobile.png"
+    if ld.is_symlink() or not ld.is_file() or lm.is_symlink() or not lm.is_file():
+        return
+    try:
+        ld_bytes = ld.read_bytes()
+        lm_bytes = lm.read_bytes()
+    except OSError:
+        return
+    if ld_bytes[:8] != _PNG_MAGIC or lm_bytes[:8] != _PNG_MAGIC:
+        return
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        _atomic_write_bytes(cache_dir / "live-desktop.png", ld_bytes)
+        _atomic_write_bytes(cache_dir / "live-mobile.png", lm_bytes)
+        meta_payload = json.dumps(
+            {"site_id": site_id, "path": clean_path, "full_page": bool(full_page)},
+            ensure_ascii=False,
+        )
+        atomic_write_text(cache_dir / "preview.json", meta_payload)
+    except OSError:
+        pass
+
+
 def reusable_live_baseline_dir(
     plans_obj: Any,
     site_id: str,
@@ -530,30 +594,40 @@ def reusable_live_baseline_dir(
     clean_path: str,
     full_page: bool,
 ) -> Path | None:
-    """Find a recent artifact dir (same plan or same variant_group) with matching live-*.png."""
+    """Find a recent artifact or cross-plan cache dir with matching ``live-{desktop,mobile}.png``."""
     now_ts = plans_obj._now().timestamp()
-    candidates: list[str] = [str(plan.get("plan_id") or "")]
+    candidate_dirs: list[Path] = []
+    seen_plan_ids: list[str] = [str(plan.get("plan_id") or "")]
     vg = str(plan.get("variant_group") or "").strip()
     if vg:
         for row in plans_obj._load():
             if (
                 row.get("site_id") == site_id
                 and str(row.get("variant_group") or "") == vg
-                and row.get("plan_id") not in candidates
+                and row.get("plan_id") not in seen_plan_ids
             ):
-                candidates.append(str(row.get("plan_id") or ""))
-    for cand_id in candidates:
+                seen_plan_ids.append(str(row.get("plan_id") or ""))
+    for cand_id in seen_plan_ids:
         if not PLAN_ID.fullmatch(cand_id):
             continue
         try:
-            art = workspace_root(plans_obj.data_dir, site_id, cand_id) / "artifacts"
+            candidate_dirs.append(workspace_root(plans_obj.data_dir, site_id, cand_id) / "artifacts")
         except ReviewError:
             continue
+
+    shared_dir = _shared_baseline_cache_dir(
+        plans_obj.data_dir, site_id, clean_path=clean_path, full_page=full_page
+    )
+    if shared_dir is not None:
+        candidate_dirs.append(shared_dir)
+
+    for art in candidate_dirs:
         pv_json = art / "preview.json"
         ld = art / "live-desktop.png"
         lm = art / "live-mobile.png"
         if (
-            pv_json.is_symlink()
+            art.is_symlink()
+            or pv_json.is_symlink()
             or not pv_json.is_file()
             or ld.is_symlink()
             or not ld.is_file()
@@ -586,10 +660,9 @@ def _collect_work_changes(
     work_dir = root / "work"
     base_dir = root / "base"
     origin_dir = root / "origin"
-    parent_slug: str | None = None
-    parent_checked = False
-    transport: Any = None
     changes: list[tuple[str, str, str]] = []
+    parent_candidates: list[tuple[str, bytes]] = []
+
     for rel, after_bytes in iter_files(work_dir):
         base_file = base_dir / rel
         origin_file = origin_dir / rel
@@ -598,21 +671,8 @@ def _collect_work_changes(
         elif origin_file.is_file() and not origin_file.is_symlink():
             before_bytes = origin_file.read_bytes()
         elif plan.get("kind") == "theme" and site.files_root:
-            if not parent_checked:
-                parent_checked = True
-                parent_slug = _resolve_parent_theme(root, str(plan.get("slug") or ""), None)
-                if parent_slug:
-                    transport = plans_obj._transport(site)
-            if not parent_slug or transport is None:
-                continue
-            try:
-                abs_path = resolve_file(site.files_root, "theme", parent_slug, rel)
-                raw_parent = transport.read_bytes(abs_path)
-            except (PathRejected, TransportError, OSError):
-                continue
-            if len(raw_parent) > 65536 or b"\x00" in raw_parent:
-                continue
-            before_bytes = raw_parent
+            parent_candidates.append((rel, after_bytes))
+            continue
         else:
             continue
         if before_bytes == after_bytes:
@@ -624,7 +684,164 @@ def _collect_work_changes(
                 after_bytes.decode("utf-8", errors="replace"),
             )
         )
+
+    if parent_candidates:
+        parent_slug = _resolve_parent_theme(root, str(plan.get("slug") or ""), None)
+        if parent_slug:
+            transport = plans_obj._transport(site)
+            if transport is not None:
+                with transport_open_batch(transport):
+                    for rel, after_bytes in parent_candidates:
+                        try:
+                            abs_path = resolve_file(site.files_root, "theme", parent_slug, rel)
+                            raw_parent = transport.read_bytes(abs_path)
+                        except (PathRejected, TransportError, OSError):
+                            continue
+                        if len(raw_parent) > 65536 or b"\x00" in raw_parent:
+                            continue
+                        if raw_parent == after_bytes:
+                            continue
+                        changes.append(
+                            (
+                                rel,
+                                raw_parent.decode("utf-8", errors="replace"),
+                                after_bytes.decode("utf-8", errors="replace"),
+                            )
+                        )
     return changes
+
+
+def _preflight_static_noop(
+    site: Any,
+    plan: dict[str, Any],
+    root: Path,
+    *,
+    clean_path: str,
+    product_edits: dict[str, Any] | None,
+    page_draft: dict[str, Any] | None,
+    preview_shim: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Fast (<50ms) local pre-flight detecting guaranteed static-overlay no-op BEFORE HTTPS/SFTP."""
+    if page_draft is not None or product_edits is not None:
+        return None
+    if preview_shim is not None or _load_preview_shim(root) is not None:
+        return None
+
+    work_dir = root / "work"
+    base_dir = root / "base"
+    origin_dir = root / "origin"
+
+    # Check child style.css or any extra .css change first.
+    css_work = work_dir / "style.css"
+    css_base = base_dir / "style.css"
+    if css_work.is_file() and not css_work.is_symlink():
+        css_text = css_work.read_text(encoding="utf-8", errors="replace")
+        base_css_text = (
+            css_base.read_text(encoding="utf-8", errors="replace")
+            if css_base.is_file() and not css_base.is_symlink()
+            else ""
+        )
+        rel_kind = plan.get("theme_relationship")
+        if rel_kind == "no_child" and (css_text != base_css_text or len(base_css_text) < 200):
+            return None
+        if rel_kind == "child" and css_text != base_css_text:
+            return None
+    if collect_extra_css_files(work_dir, base_dir, include_style_css=False):
+        return None
+
+    parent_slug = (
+        _resolve_parent_theme(root, str(plan.get("slug") or ""), None)
+        if plan.get("kind") == "theme" and site.files_root
+        else ""
+    )
+    existing_paths = {rel for rel, _b in iter_files(base_dir)} | {
+        rel for rel, _b in iter_files(origin_dir)
+    }
+    work_items = [(rel, raw) for rel, raw in iter_files(work_dir) if rel not in _SANDBOX_ONLY_FILES]
+    preflight_hunks: list[OverlayHunk] = []
+
+    for rel, after_bytes in work_items:
+        base_file = base_dir / rel
+        origin_file = origin_dir / rel
+        low_rel = rel.lower()
+        if base_file.is_file() and not base_file.is_symlink():
+            before_bytes = base_file.read_bytes()
+        elif origin_file.is_file() and not origin_file.is_symlink():
+            before_bytes = origin_file.read_bytes()
+        else:
+            # New file in work/ (not in base/ or origin/).
+            if low_rel.endswith(".html"):
+                return None
+            if parent_slug and low_rel.endswith(".php"):
+                # Might override a parent theme template containing static HTML.
+                after_text = after_bytes.decode("utf-8", errors="replace")
+                html_blocks, _had_php = _split_pure_html_blocks(after_text.splitlines(), start_in_php=False)
+                if html_blocks:
+                    return None
+            continue
+
+        if before_bytes == after_bytes:
+            continue
+        if low_rel.endswith((".php", ".html")):
+            before_text = before_bytes.decode("utf-8", errors="replace")
+            after_text = after_bytes.decode("utf-8", errors="replace")
+            if has_previewable_static_html_diff(before_text, after_text):
+                return None
+            if low_rel.endswith(".php"):
+                preflight_hunks.append(
+                    OverlayHunk(
+                        rel,
+                        "php_skipped",
+                        _excerpt(before_text.splitlines()[:2]),
+                        _excerpt(after_text.splitlines()[:2]),
+                    )
+                )
+
+    work_paths = [rel for rel, _b in work_items]
+    new_unpreviewed_files = find_new_unpreviewed_files(work_paths, existing_paths)
+
+    # Zero-network lookup in warm _LIVE_HTML_CACHE for actionable suggested selectors.
+    suggested_selectors: list[str] = []
+    parsed_base = urlparse(str(site.canonical_url or ""))
+    site_host = (parsed_base.hostname or "").lower()
+    if site_host:
+        try:
+            from ecom_ops.integrations.wp import http_guard as _hg
+
+            cache_key = (f"{site.id}:{site_host}", clean_path)
+            with _hg._LIVE_HTML_CACHE_LOCK:
+                cached_entry = _hg._LIVE_HTML_CACHE.get(cache_key)
+            if cached_entry is not None:
+                cached_html = str((cached_entry[1] or {}).get("html") or "")
+                if cached_html:
+                    suggested_selectors = extract_landmark_selectors(cached_html, max_selectors=6)
+        except Exception:
+            suggested_selectors = []
+
+    target_url = f"https://{parsed_base.netloc}{clean_path}" if parsed_base.netloc else clean_path
+    return {
+        "site": site,
+        "plan": plan,
+        "root": root,
+        "clean_path": clean_path,
+        "fetched": {"status": 200, "final_url": target_url, "html": "", "bytes": 0},
+        "live_html": "",
+        "overlay": OverlayResult(
+            html="",
+            hunks=tuple(preflight_hunks),
+            injected_css_bytes=0,
+            highlight_token=None,
+        ),
+        "mode": "live_overlay",
+        "page_draft": None,
+        "new_unpreviewed_files": new_unpreviewed_files,
+        "injected_css_texts": [],
+        "has_product_edits": False,
+        "shim_applied": False,
+        "shim_selector_missing": None,
+        "preflight_noop": True,
+        "suggested_selectors": suggested_selectors,
+    }
 
 
 def build_overlay_html(
@@ -733,6 +950,17 @@ def build_overlay_html(
             elif isinstance(plan.get("preview_path"), str) and str(plan.get("preview_path")).strip():
                 effective_path = str(plan["preview_path"]).strip()
         clean_path = validate_preview_path(effective_path)
+        preflight = _preflight_static_noop(
+            site,
+            plan,
+            root,
+            clean_path=clean_path,
+            product_edits=product_edits,
+            page_draft=page_draft,
+            preview_shim=preview_shim,
+        )
+        if preflight is not None:
+            return preflight, None
         fetched = _call_with_supported_kwargs(
             fetch_live_html, site, clean_path, optional_kwargs=fetch_opt
         )
@@ -917,7 +1145,13 @@ def _write_standalone_meta(artifact_dir: Path, draft_summary: dict[str, Any]) ->
         pass
 
 
-def _maybe_build_before_after_composite(artifact_dir: Path, plan_id: str) -> None:
+def _maybe_build_before_after_composite(
+    artifact_dir: Path,
+    plan_id: str,
+    *,
+    compute_diff: bool = False,
+) -> tuple[bool, float | None]:
+    """Build ``compare-desktop.png`` and optionally return ``pixel_diff_ratio`` in a single decode."""
     live_shot = artifact_dir / "live-desktop.png"
     after_shot: Path | None = None
     for cand_name in ("preview-desktop.png", "focus-desktop.png", "change-desktop.png"):
@@ -925,16 +1159,34 @@ def _maybe_build_before_after_composite(artifact_dir: Path, plan_id: str) -> Non
         if cand_path.is_file() and not cand_path.is_symlink():
             after_shot = cand_path
             break
-    if live_shot.is_file() and not live_shot.is_symlink() and after_shot is not None:
-        try:
-            from ecom_ops.integrations.wp_live_preview import build_comparison_composite
+    if not (live_shot.is_file() and not live_shot.is_symlink() and after_shot is not None):
+        return False, None
 
-            build_comparison_composite(
-                [("Före (Live)", live_shot), (f"Efter ({plan_id})", after_shot)],
+    try:
+        from ecom_ops.integrations.wp import png_composite as _png_comp
+        from ecom_ops.integrations.wp_live_preview import build_comparison_composite
+
+        if (
+            compute_diff
+            and after_shot.name == "preview-desktop.png"
+            and build_comparison_composite is _png_comp.build_comparison_composite
+        ):
+            comp, ratio = _png_comp.build_composite_and_pixel_diff(
+                live_shot,
+                after_shot,
                 artifact_dir / "compare-desktop.png",
+                live_label="Före (Live)",
+                preview_label=f"Efter ({plan_id})",
             )
-        except Exception:
-            pass
+            return comp is not None, ratio
+
+        comp = build_comparison_composite(
+            [("Före (Live)", live_shot), (f"Efter ({plan_id})", after_shot)],
+            artifact_dir / "compare-desktop.png",
+        )
+        return comp is not None, None
+    except Exception:
+        return False, None
 
 
 def live_preview(
@@ -950,6 +1202,8 @@ def live_preview(
     full_page: bool = False,
     reuse_live_baseline: bool = True,
     preview_shim: dict[str, Any] | None = None,
+    mode: str = "full",
+    viewports: list[str] | None = None,
 ) -> WpOpsResult:
     """Render a read-only live HTML overlay preview for a workspace without writing prod."""
     from ecom_ops.bot.dashboard_links import sandbox_preview_url
@@ -958,6 +1212,26 @@ def live_preview(
         capture_preview,
         validate_focus_options,
     )
+
+    clean_mode = str(mode or "full").strip().lower()
+    if clean_mode not in {"full", "quick"}:
+        return _fail("InvalidToolArguments", "mode måste vara 'full' eller 'quick'.")
+    is_quick = clean_mode == "quick"
+
+    clean_viewports: list[str] | None = None
+    if viewports is not None:
+        if isinstance(viewports, (str, bytes)) or not isinstance(viewports, Sequence):
+            return _fail("InvalidToolArguments", "viewports måste vara en lista med 'desktop'/'mobile'.")
+        dedup_vp: list[str] = []
+        for raw_vp in viewports:
+            if not isinstance(raw_vp, str) or raw_vp.strip().lower() not in {"desktop", "mobile"}:
+                return _fail("InvalidToolArguments", "viewports får endast innehålla 'desktop' eller 'mobile'.")
+            vp_norm = raw_vp.strip().lower()
+            if vp_norm not in dedup_vp:
+                dedup_vp.append(vp_norm)
+        if not dedup_vp:
+            return _fail("InvalidToolArguments", "viewports får inte vara tom.")
+        clean_viewports = dedup_vp
 
     try:
         clean_section, clean_selector, clean_text, clean_full_page = validate_focus_options(
@@ -1003,6 +1277,10 @@ def live_preview(
     has_product_edits = bool(built.get("has_product_edits"))
     shim_applied = bool(built.get("shim_applied"))
     shim_selector_missing = built.get("shim_selector_missing")
+    is_preflight_noop = bool(built.get("preflight_noop"))
+    suggested_selectors = [
+        str(s) for s in (built.get("suggested_selectors") or []) if isinstance(s, str) and s
+    ][:6]
     forked_from = str(plan.get("forked_from") or "").strip() or None
     variant_group = str(plan.get("variant_group") or "").strip() or None
 
@@ -1042,14 +1320,17 @@ def live_preview(
         if noop_diag["overlay_noop"]:
             noop_counts = noop_diag["counts"]
             noop_reason = noop_diag["preview_noop_reason"]
-            noop_hint = noop_diag["preview_hint"]
+            noop_hint = str(noop_diag["preview_hint"] or "")
+            if suggested_selectors:
+                noop_hint = f"{noop_hint} Föreslagna selektorer: {', '.join(suggested_selectors[:5])}."
             noop_unpreviewed = noop_diag["new_unpreviewed_files"]
+            requires_shim = noop_reason == "php_not_executed_in_static_overlay"
             plans_obj._audit(
                 actor,
                 plan,
                 "wp_review_live_preview",
                 True,
-                live_calls=True,
+                live_calls=not is_preflight_noop,
                 writes=False,
                 path=clean_path,
                 applied=noop_counts["applied"],
@@ -1063,6 +1344,7 @@ def live_preview(
                 reused_baseline=False,
                 standalone_page=False,
                 overlay_noop=True,
+                preflight_noop=is_preflight_noop,
                 preview_noop_reason=noop_reason,
             )
             return _ok(
@@ -1083,11 +1365,15 @@ def live_preview(
                 focus_matched=False,
                 focus_target=None,
                 full_page=clean_full_page,
+                render_mode=clean_mode,
                 visual_health=None,
                 visual_health_ok=True,
                 needs_visual_fix=True,
                 preview_rendered_changes=False,
                 preview_noop_reason=noop_reason,
+                preview_requires_shim=requires_shim,
+                preflight_noop=is_preflight_noop,
+                suggested_selectors=suggested_selectors,
                 preview_hint=noop_hint,
                 preview_mode="overlay_noop",
                 preview_disclaimer=(
@@ -1111,7 +1397,7 @@ def live_preview(
                 },
                 blocked_counts={},
                 preview_kind="live_overlay",
-                live_calls=True,
+                live_calls=not is_preflight_noop,
                 note=noop_hint,
             )
 
@@ -1146,13 +1432,13 @@ def live_preview(
         artifact_dir,
         clean_path=clean_path,
         clean_full_page=clean_full_page,
-        reuse_live_baseline=reuse_live_baseline,
+        reuse_live_baseline=(False if is_quick else reuse_live_baseline),
         is_standalone=is_standalone,
     )
 
     revisions_arg: list[tuple[str, str]] = (
         [("preview", overlay.html)]
-        if (reused_baseline or is_standalone)
+        if (reused_baseline or is_standalone or is_quick)
         else [("live", live_html), ("preview", overlay.html)]
     )
     capture_optional: dict[str, Any] = {}
@@ -1163,8 +1449,29 @@ def live_preview(
                 "synthetic_data": True,
                 "page_draft": draft_summary,
             }
-    elif reused_baseline:
+    elif reused_baseline or is_quick:
         capture_optional["preview_kind_override"] = "live_overlay"
+
+    effective_viewports = clean_viewports if clean_viewports is not None else (["desktop"] if is_quick else None)
+    if effective_viewports is not None:
+        capture_optional["viewports"] = effective_viewports
+    if is_quick:
+        capture_optional["skip_visible_focus_crop"] = True
+
+    extracted_css_selectors: list[str] = []
+    if injected_css_texts:
+        seen_sels: set[str] = set()
+        for css_body in injected_css_texts:
+            for sel in _extract_css_selectors(css_body, max_selectors=30):
+                if sel not in seen_sels:
+                    seen_sels.add(sel)
+                    extracted_css_selectors.append(sel)
+                if len(extracted_css_selectors) >= 30:
+                    break
+            if len(extracted_css_selectors) >= 30:
+                break
+        if extracted_css_selectors:
+            capture_optional["css_selectors_for_count"] = extracted_css_selectors
 
     try:
         rendered = _call_with_supported_kwargs(
@@ -1186,8 +1493,22 @@ def live_preview(
 
     if is_standalone and draft_summary is not None:
         _write_standalone_meta(artifact_dir, draft_summary)
-    if not is_standalone:
-        _maybe_build_before_after_composite(artifact_dir, plan_id)
+
+    # Persist freshly rendered live baseline PNGs into cross-plan cache for sibling plans.
+    if not is_standalone and not is_quick and not reused_baseline:
+        _save_shared_live_baseline(
+            plans_obj.data_dir,
+            site_id,
+            artifact_dir,
+            clean_path=clean_path,
+            full_page=clean_full_page,
+        )
+
+    precomputed_pixel_diff: float | None = None
+    if not is_standalone and not is_quick:
+        _built_comp, precomputed_pixel_diff = _maybe_build_before_after_composite(
+            artifact_dir, plan_id, compute_diff=True
+        )
 
     preferred_order = (
         (
@@ -1271,13 +1592,22 @@ def live_preview(
     safe_visual_health = scrub_secrets(raw_vh, secrets_list) if isinstance(raw_vh, dict) else None
     focus_matched = bool(rendered.get("focus_matched"))
 
-    css_selector_match_counts = count_css_selector_matches(overlay.html, injected_css_texts)
+    cdp_css_counts = rendered.get("css_selector_match_counts")
+    if isinstance(cdp_css_counts, dict) and extracted_css_selectors:
+        css_selector_match_counts = {
+            str(k): int(v) for k, v in cdp_css_counts.items() if isinstance(k, str) and isinstance(v, (int, float))
+        }
+    else:
+        css_selector_match_counts = count_css_selector_matches(overlay.html, injected_css_texts)
     keyframes_active = has_active_keyframes(injected_css_texts)
-    pixel_diff_ratio = (
-        compute_pixel_diff_ratio(artifact_dir / "live-desktop.png", artifact_dir / "preview-desktop.png")
-        if not is_standalone
-        else None
-    )
+    if is_standalone or is_quick:
+        pixel_diff_ratio = None
+    elif precomputed_pixel_diff is not None:
+        pixel_diff_ratio = precomputed_pixel_diff
+    else:
+        pixel_diff_ratio = compute_pixel_diff_ratio(
+            artifact_dir / "live-desktop.png", artifact_dir / "preview-desktop.png"
+        )
     pixel_diff_advisory = bool(reuse_live_baseline)
     visual_health_ok = _evaluate_visual_health_ok(safe_visual_health)
     preview_rendered_changes = True
@@ -1324,6 +1654,7 @@ def live_preview(
         screenshots=len(ordered_shots),
         focus_matched=focus_matched,
         full_page=clean_full_page,
+        render_mode=clean_mode,
         preview_html_ready=True,
         reused_baseline=reused_baseline,
         standalone_page=is_standalone,
@@ -1356,6 +1687,7 @@ def live_preview(
         focus_matched=focus_matched,
         focus_target=safe_focus_target,
         full_page=clean_full_page,
+        render_mode=clean_mode,
         visual_health=safe_visual_health,
         visual_health_ok=visual_health_ok,
         needs_visual_fix=needs_visual_fix,

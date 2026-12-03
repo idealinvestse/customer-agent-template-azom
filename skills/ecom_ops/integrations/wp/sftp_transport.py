@@ -7,7 +7,9 @@ authentication, refuses symlinks, and permits only bounded file reads.
 
 from __future__ import annotations
 
+import atexit
 import errno
+import hashlib
 import os
 import posixpath
 import re
@@ -15,6 +17,8 @@ import socket
 import stat
 import sys
 import threading
+import time
+from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -50,6 +54,147 @@ _MAX_BYTES = 65536
 _MAX_DIRECTORY_ENTRIES = 256
 _CONNECT_TIMEOUT = 10
 _CHANNEL_TIMEOUT = 10
+_POOL_IDLE_TTL_S = 45.0
+_POOL_MAX_ENTRIES = 16
+_PREFIX_LSTAT_TTL_S = 10.0
+
+
+class _PooledTransportEntry:
+    __slots__ = ("transport", "sock", "last_used")
+
+    def __init__(self, transport: Any, sock: Any, last_used: float) -> None:
+        self.transport = transport
+        self.sock = sock
+        self.last_used = last_used
+
+
+class _ReadOnlySshPool:
+    """Thread-safe pool of verified read-only SSH ``Transport`` connections (``*-wp-reader`` ONLY).
+
+    Strictly isolated to ``SshFileTransport`` — NEVER shared with ``SshDeployTransport``.
+    Parallel SFTP reads multiplex channels over a single authenticated ``Transport`` via
+    ``SFTPClient.from_transport(transport)``.
+    """
+
+    def __init__(
+        self,
+        *,
+        idle_ttl_s: float = _POOL_IDLE_TTL_S,
+        max_entries: int = _POOL_MAX_ENTRIES,
+    ) -> None:
+        self.idle_ttl_s = float(idle_ttl_s)
+        self.max_entries = max(1, int(max_entries))
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[tuple[Any, ...], _PooledTransportEntry] = OrderedDict()
+
+    @staticmethod
+    def _is_alive(entry: _PooledTransportEntry) -> bool:
+        tr = entry.transport
+        try:
+            is_active = getattr(tr, "is_active", None)
+            if callable(is_active) and not is_active():
+                return False
+            return bool(tr.is_authenticated())
+        except Exception:
+            return False
+
+    @staticmethod
+    def _close_entry(entry: _PooledTransportEntry) -> None:
+        try:
+            entry.transport.close()
+        except Exception:
+            pass
+        if entry.sock is not None:
+            try:
+                entry.sock.close()
+            except OSError:
+                pass
+
+    def _evict_expired_locked(self, now: float) -> list[_PooledTransportEntry]:
+        to_close: list[_PooledTransportEntry] = []
+        expired_keys = [
+            k
+            for k, v in self._entries.items()
+            if (now - v.last_used) > self.idle_ttl_s or not self._is_alive(v)
+        ]
+        for k in expired_keys:
+            ev = self._entries.pop(k, None)
+            if ev is not None:
+                to_close.append(ev)
+        return to_close
+
+    def get(self, key: tuple[Any, ...]) -> Any | None:
+        now = time.monotonic()
+        to_close: list[_PooledTransportEntry] = []
+        result: Any | None = None
+        with self._lock:
+            to_close.extend(self._evict_expired_locked(now))
+            entry = self._entries.get(key)
+            if entry is not None:
+                if self._is_alive(entry):
+                    entry.last_used = now
+                    self._entries.move_to_end(key)
+                    result = entry.transport
+                else:
+                    self._entries.pop(key, None)
+                    to_close.append(entry)
+        for ev in to_close:
+            self._close_entry(ev)
+        return result
+
+    def put(self, key: tuple[Any, ...], transport: Any, sock: Any) -> None:
+        now = time.monotonic()
+        to_close: list[_PooledTransportEntry] = []
+        with self._lock:
+            to_close.extend(self._evict_expired_locked(now))
+            prev = self._entries.pop(key, None)
+            if prev is not None and prev.transport is not transport:
+                to_close.append(prev)
+            while len(self._entries) >= self.max_entries:
+                _k, ev = self._entries.popitem(last=False)
+                to_close.append(ev)
+            self._entries[key] = _PooledTransportEntry(transport, sock, now)
+        for ev in to_close:
+            self._close_entry(ev)
+
+    def touch(self, key: tuple[Any, ...], transport: Any) -> None:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None and entry.transport is transport:
+                entry.last_used = now
+                self._entries.move_to_end(key)
+
+    def discard(self, key: tuple[Any, ...], transport: Any | None = None) -> None:
+        ev: _PooledTransportEntry | None = None
+        with self._lock:
+            existing = self._entries.get(key)
+            if existing is not None and (transport is None or existing.transport is transport):
+                ev = self._entries.pop(key, None)
+        if ev is not None:
+            self._close_entry(ev)
+
+    def close_all(self) -> None:
+        with self._lock:
+            entries = list(self._entries.values())
+            self._entries.clear()
+        for ev in entries:
+            self._close_entry(ev)
+
+    def size(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+
+_READ_ONLY_SSH_POOL = _ReadOnlySshPool()
+
+
+def close_read_only_ssh_pool() -> None:
+    """Close all pooled read-only SFTP ``Transport`` connections (registered via ``atexit``)."""
+    _READ_ONLY_SSH_POOL.close_all()
+
+
+atexit.register(close_read_only_ssh_pool)
 
 
 def _facade_attr(name: str, default: Any) -> Any:
@@ -117,12 +262,14 @@ class SshFileTransport:
         sftp = cm.__enter__()
         state.cm = cm
         state.sftp = sftp
+        state.prefix_cache = {}
         state.depth = 1
         try:
             yield self
         finally:
             state.depth = 0
             state.sftp = None
+            state.prefix_cache = None
             state.cm = None
             cm.__exit__(None, None, None)
 
@@ -135,6 +282,14 @@ class SshFileTransport:
             return
         with self._session() as fresh:
             yield fresh
+
+    def _active_prefix_cache(self) -> dict[str, float] | None:
+        state = self._batch_state
+        if getattr(state, "depth", 0) > 0:
+            cache = getattr(state, "prefix_cache", None)
+            if isinstance(cache, dict):
+                return cache
+        return None
 
     def list_dir(self, absolute_dir: str) -> list[str]:
         return [name for name, _is_dir in self._list_entries_abs(absolute_dir)]
@@ -158,7 +313,12 @@ class SshFileTransport:
     def _list_entries_abs(self, absolute_dir: str) -> list[tuple[str, bool]]:
         path = self._safe_path(absolute_dir, listing=True)
         with self._active_session() as sftp:
-            self._check_remote_path(sftp, path, directory=True)
+            self._check_remote_path(
+                sftp,
+                path,
+                directory=True,
+                prefix_cache=self._active_prefix_cache(),
+            )
             # internal-sftp does not finish listdir_iter, so the channel times out.
             entries: list[Any] | None = None
             if hasattr(sftp, "listdir_attr") and callable(sftp.listdir_attr):
@@ -208,7 +368,12 @@ class SshFileTransport:
         if require_css and Path(path).suffix.lower() != ".css":
             raise PathRejected("extension")
         with self._active_session() as sftp:
-            attrs = self._check_remote_path(sftp, path, directory=False)
+            attrs = self._check_remote_path(
+                sftp,
+                path,
+                directory=False,
+                prefix_cache=self._active_prefix_cache(),
+            )
             size = getattr(attrs, "st_size", None)
             if size is None or size > cap:
                 raise TransportError("FileTooLarge")
@@ -272,7 +437,7 @@ class SshFileTransport:
             raise TransportError("SshFailed")
         return host, user, port
 
-    def _load_private_key(self) -> paramiko.PKey:
+    def _load_private_key_with_mtime(self) -> tuple[paramiko.PKey, int]:
         paramiko_mod = _facade_attr("paramiko", paramiko)
         key_path = stored_key_path(self.data_dir, self.site.id)
         try:
@@ -292,9 +457,14 @@ class SshFileTransport:
         if os.name != "nt" and stat.S_IMODE(key_stat.st_mode) & 0o077:
             raise TransportError("SshIdentityPermissions")
         try:
-            return paramiko_mod.PKey.from_path(key_path)
+            pkey = paramiko_mod.PKey.from_path(key_path)
         except (OSError, paramiko.SSHException, ValueError) as exc:
             raise TransportError("SshIdentityRejected") from exc
+        return pkey, int(getattr(key_stat, "st_mtime_ns", 0))
+
+    def _load_private_key(self) -> paramiko.PKey:
+        pkey, _mtime = self._load_private_key_with_mtime()
+        return pkey
 
     def _parse_host_key(self, host: str) -> paramiko.PKey:
         try:
@@ -315,44 +485,81 @@ class SshFileTransport:
         user: str,
         private_key: paramiko.PKey,
         expected_key: paramiko.PKey,
+        key_mtime_ns: int = 0,
     ) -> Iterator[SFTPClient]:
         socket_mod = _facade_attr("socket", socket)
         paramiko_mod = _facade_attr("paramiko", paramiko)
+        expected_key_sha256 = hashlib.sha256(expected_key.asbytes()).hexdigest()
+        pool_key = (
+            self.site.id,
+            host,
+            port,
+            user,
+            expected_key_sha256,
+            int(key_mtime_ns),
+            id(socket_mod.create_connection),
+            id(paramiko_mod.Transport),
+        )
         sock: socket.socket | None = None
         transport: Transport | None = None
         sftp: SFTPClient | None = None
+        pooled = False
+        transport_broken = False
         try:
-            sock = socket_mod.create_connection((host, port), timeout=_CONNECT_TIMEOUT)
-            transport = paramiko_mod.Transport(sock)
-            sec_opts = getattr(transport, "get_security_options", None)
-            if callable(sec_opts):
-                sec_opts().key_types = _pinned_host_key_types(expected_key)
-            transport.set_log_channel("ecom_ops.wp_sftp")
-            transport.banner_timeout = _CONNECT_TIMEOUT
-            transport.auth_timeout = _CONNECT_TIMEOUT
-            transport.start_client(timeout=_CONNECT_TIMEOUT)
-            actual = transport.get_remote_server_key()
-            if actual.get_name() != expected_key.get_name() or actual.asbytes() != expected_key.asbytes():
-                raise TransportError("SshHostKeyMismatch")
-            transport.auth_publickey(user, private_key)
-            if not transport.is_authenticated():
-                raise TransportError("SshAuthenticationFailed")
-            sftp = paramiko_mod.SFTPClient.from_transport(transport)
+            cached_transport = _READ_ONLY_SSH_POOL.get(pool_key)
+            if cached_transport is not None:
+                try:
+                    sftp = paramiko_mod.SFTPClient.from_transport(cached_transport)
+                    if sftp is not None:
+                        sftp.get_channel().settimeout(_CHANNEL_TIMEOUT)
+                        transport = cached_transport
+                        pooled = True
+                except (OSError, EOFError, TimeoutError, paramiko.SSHException):
+                    _READ_ONLY_SSH_POOL.discard(pool_key, cached_transport)
+                    sftp = None
+                    transport = None
+
             if sftp is None:
-                raise TransportError("SftpUnavailable")
-            sftp.get_channel().settimeout(_CHANNEL_TIMEOUT)
+                sock = socket_mod.create_connection((host, port), timeout=_CONNECT_TIMEOUT)
+                transport = paramiko_mod.Transport(sock)
+                sec_opts = getattr(transport, "get_security_options", None)
+                if callable(sec_opts):
+                    sec_opts().key_types = _pinned_host_key_types(expected_key)
+                transport.set_log_channel("ecom_ops.wp_sftp")
+                transport.banner_timeout = _CONNECT_TIMEOUT
+                transport.auth_timeout = _CONNECT_TIMEOUT
+                transport.start_client(timeout=_CONNECT_TIMEOUT)
+                actual = transport.get_remote_server_key()
+                if actual.get_name() != expected_key.get_name() or actual.asbytes() != expected_key.asbytes():
+                    raise TransportError("SshHostKeyMismatch")
+                transport.auth_publickey(user, private_key)
+                if not transport.is_authenticated():
+                    raise TransportError("SshAuthenticationFailed")
+                sftp = paramiko_mod.SFTPClient.from_transport(transport)
+                if sftp is None:
+                    raise TransportError("SftpUnavailable")
+                sftp.get_channel().settimeout(_CHANNEL_TIMEOUT)
+                _READ_ONLY_SSH_POOL.put(pool_key, transport, sock)
+                pooled = True
+
             yield sftp
         except TransportError:
             raise
         except (OSError, EOFError, TimeoutError, paramiko.SSHException) as exc:
+            transport_broken = True
             raise TransportError("SshFailed") from exc
         finally:
             if sftp is not None:
                 try:
                     sftp.close()
                 except Exception:
-                    pass
-            if transport is not None:
+                    transport_broken = True
+            if pooled and transport is not None:
+                if transport_broken:
+                    _READ_ONLY_SSH_POOL.discard(pool_key, transport)
+                else:
+                    _READ_ONLY_SSH_POOL.touch(pool_key, transport)
+            elif transport is not None:
                 try:
                     transport.close()
                 except Exception:
@@ -366,7 +573,7 @@ class SshFileTransport:
     @contextmanager
     def _session(self) -> Iterator[SFTPClient]:
         host, user, port = self._validate_ssh_config()
-        private_key = self._load_private_key()
+        private_key, key_mtime_ns = self._load_private_key_with_mtime()
         expected = self._parse_host_key(host)
         with self._open_sftp_connection(
             host=host,
@@ -374,6 +581,7 @@ class SshFileTransport:
             user=user,
             private_key=private_key,
             expected_key=expected,
+            key_mtime_ns=key_mtime_ns,
         ) as sftp:
             yield sftp
 
@@ -425,24 +633,47 @@ class SshFileTransport:
         return path
 
     @staticmethod
-    def _check_remote_path(sftp: SFTPClient, path: str, *, directory: bool) -> Any:
-        """lstat every path segment and refuse symlinks and special files."""
+    def _check_remote_path(
+        sftp: SFTPClient,
+        path: str,
+        *,
+        directory: bool,
+        prefix_cache: dict[str, float] | None = None,
+    ) -> Any:
+        """lstat every path segment and refuse symlinks and special files.
+
+        Verified non-symlink ancestor directory prefixes may be cached for up to
+        ``_PREFIX_LSTAT_TTL_S`` (10s) within an active SFTP session; the leaf segment is
+        ALWAYS freshly ``lstat``ed and callers still perform TOCTOU ``fstat``/``lstat`` checks.
+        """
         current = "/"
         attrs: Any = None
         segments = [segment for segment in path.split("/") if segment]
         if not segments:
             raise PathRejected("root")
+        now = time.monotonic()
         for index, segment in enumerate(segments):
             current = posixpath.join(current, segment)
+            is_last = index == len(segments) - 1
+            if not is_last and prefix_cache is not None:
+                cached_ts = prefix_cache.get(current)
+                if cached_ts is not None and (now - cached_ts) <= _PREFIX_LSTAT_TTL_S:
+                    continue
             with SshFileTransport._sftp_errors():
                 attrs = sftp.lstat(current)
             mode = getattr(attrs, "st_mode", None)
             if mode is None or stat.S_ISLNK(mode):
+                if prefix_cache is not None:
+                    prefix_cache.pop(current, None)
                 raise PathRejected("remote symlink")
-            is_last = index == len(segments) - 1
-            if not is_last and not stat.S_ISDIR(mode):
-                raise PathRejected("remote parent")
-            if is_last:
+            if not is_last:
+                if not stat.S_ISDIR(mode):
+                    if prefix_cache is not None:
+                        prefix_cache.pop(current, None)
+                    raise PathRejected("remote parent")
+                if prefix_cache is not None:
+                    prefix_cache[current] = now
+            else:
                 if directory and not stat.S_ISDIR(mode):
                     raise PathRejected("remote directory")
                 if not directory and not stat.S_ISREG(mode):
@@ -473,10 +704,15 @@ __all__ = [
     "_HOST",
     "_MAX_BYTES",
     "_MAX_DIRECTORY_ENTRIES",
+    "_POOL_IDLE_TTL_S",
+    "_PREFIX_LSTAT_TTL_S",
+    "_READ_ONLY_SSH_POOL",
+    "_ReadOnlySshPool",
     "_SEGMENT",
     "_SENSITIVE_NAME",
     "_SLUG",
     "_is_missing_error",
     "build_file_transport",
+    "close_read_only_ssh_pool",
     "host_allowed",
 ]

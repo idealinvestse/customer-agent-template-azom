@@ -14,6 +14,7 @@ Provides:
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sqlite3
@@ -705,6 +706,180 @@ def _collect_recent_errors(root: Path, limit: int) -> tuple[list[dict[str, Any]]
     return entries[:cap], total
 
 
+_SAFE_OBS_KEY_RE = re.compile(r"[^A-Za-z0-9_.:-]")
+
+
+def _parse_iso_ts(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        val = float(value)
+        return val if math.isfinite(val) and val > 0 else None
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        iso = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _percentile_int(values: list[int], pct: float) -> int:
+    if not values:
+        return 0
+    ordered = sorted(values)
+    idx = max(0, min(len(ordered) - 1, math.ceil((pct / 100.0) * len(ordered)) - 1))
+    return int(ordered[idx])
+
+
+def _collect_loop_observability(
+    root: Path,
+    *,
+    window_hours: int = 24,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Aggregate zero-PII 24h tool-loop & callback-dedup metrics from ``telemetry.jsonl``."""
+    hours = max(1, min(168, int(window_hours)))
+    now_val = float(now_ts) if now_ts is not None else time.time()
+    cutoff = now_val - (hours * 3600.0)
+
+    wp_turns = 0
+    wp_tool_calls = 0
+    extensions = 0
+    retries = 0
+    timeouts = 0
+    breakers = 0
+    cache_hits = 0
+    callback_dedups = 0
+    stop_reasons: dict[str, int] = {}
+    tool_stats: dict[str, dict[str, Any]] = {}
+
+    tel_path = root / "telemetry.jsonl"
+    if tel_path.is_file():
+        try:
+            with tel_path.open(encoding="utf-8") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        row = json.loads(s)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(row, dict):
+                        continue
+                    ts = _parse_iso_ts(row.get("created_at") or row.get("ts"))
+                    if ts is not None and ts < cutoff:
+                        continue
+                    action = str(row.get("action") or "").strip().lower()
+                    meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+
+                    if action == "telegram_callback_dedup":
+                        callback_dedups += 1
+                        continue
+                    if action != "llm_telegram_chat":
+                        continue
+
+                    calls = int(meta.get("wp_tool_calls") or 0) if isinstance(meta.get("wp_tool_calls"), (int, float)) and not isinstance(meta.get("wp_tool_calls"), bool) else 0
+                    t_sec = float(meta.get("wp_tool_seconds") or 0.0) if isinstance(meta.get("wp_tool_seconds"), (int, float)) and not isinstance(meta.get("wp_tool_seconds"), bool) else 0.0
+                    raw_reason = str(meta.get("wp_stop_reason") or "").strip()
+                    clean_reason = _SAFE_OBS_KEY_RE.sub("", raw_reason)[:60]
+                    ext_n = int(meta.get("wp_budget_extensions") or 0) if isinstance(meta.get("wp_budget_extensions"), (int, float)) and not isinstance(meta.get("wp_budget_extensions"), bool) else 0
+                    ret_n = int(meta.get("wp_recovery_retries") or 0) if isinstance(meta.get("wp_recovery_retries"), (int, float)) and not isinstance(meta.get("wp_recovery_retries"), bool) else 0
+                    to_n = int(meta.get("wp_timeout_count") or 0) if isinstance(meta.get("wp_timeout_count"), (int, float)) and not isinstance(meta.get("wp_timeout_count"), bool) else 0
+                    ch_n = int(meta.get("wp_cache_hits") or 0) if isinstance(meta.get("wp_cache_hits"), (int, float)) and not isinstance(meta.get("wp_cache_hits"), bool) else 0
+                    brk = str(meta.get("wp_breaker_tripped") or "").strip()
+                    timings = meta.get("tool_timings_ms") if isinstance(meta.get("tool_timings_ms"), list) else []
+
+                    is_wp_turn = bool(
+                        calls > 0
+                        or t_sec > 0.0
+                        or clean_reason
+                        or ext_n > 0
+                        or ret_n > 0
+                        or to_n > 0
+                        or ch_n > 0
+                        or brk
+                        or timings
+                    )
+                    if not is_wp_turn:
+                        continue
+
+                    wp_turns += 1
+                    wp_tool_calls += max(0, calls)
+                    extensions += max(0, ext_n)
+                    retries += max(0, ret_n)
+                    if to_n > 0:
+                        timeouts += to_n
+                    elif "timeout" in clean_reason.lower():
+                        timeouts += 1
+                    if brk:
+                        breakers += 1
+                    cache_hits += max(0, ch_n)
+                    if clean_reason:
+                        stop_reasons[clean_reason] = stop_reasons.get(clean_reason, 0) + 1
+
+                    for item in timings[:20]:
+                        if not isinstance(item, dict):
+                            continue
+                        tname = _SAFE_OBS_KEY_RE.sub("", str(item.get("tool") or "").strip())[:60]
+                        if not tname:
+                            continue
+                        raw_ms = item.get("ms")
+                        ms_val = (
+                            max(0, min(3_600_000, int(round(raw_ms))))
+                            if isinstance(raw_ms, (int, float)) and not isinstance(raw_ms, bool)
+                            else 0
+                        )
+                        err_cls = _SAFE_OBS_KEY_RE.sub("", str(item.get("error_class") or "").strip()).lower()
+                        is_to = "timeout" in err_cls
+                        is_cached = bool(item.get("cached", False))
+                        bucket = tool_stats.setdefault(
+                            tname,
+                            {"ms": [], "calls": 0, "timeouts": 0, "cache_hits": 0},
+                        )
+                        bucket["calls"] += 1
+                        bucket["ms"].append(ms_val)
+                        if is_to:
+                            bucket["timeouts"] += 1
+                        if is_cached:
+                            bucket["cache_hits"] += 1
+        except OSError:
+            pass
+
+    slowest_tools: list[dict[str, Any]] = []
+    for tname, info in tool_stats.items():
+        ms_list: list[int] = info["ms"]
+        slowest_tools.append(
+            {
+                "tool": tname,
+                "calls": int(info["calls"]),
+                "p95_ms": _percentile_int(ms_list, 95.0),
+                "max_ms": max(ms_list) if ms_list else 0,
+                "timeouts": int(info["timeouts"]),
+                "cache_hits": int(info["cache_hits"]),
+            }
+        )
+    slowest_tools.sort(key=lambda x: (-x["p95_ms"], -x["max_ms"], -x["calls"], x["tool"]))
+    sorted_reasons = dict(sorted(stop_reasons.items(), key=lambda kv: (-kv[1], kv[0]))[:8])
+
+    return {
+        "window_hours": hours,
+        "wp_turns_24h": wp_turns,
+        "wp_tool_calls_24h": wp_tool_calls,
+        "extensions_24h": extensions,
+        "retries_24h": retries,
+        "timeouts_24h": timeouts,
+        "breakers_24h": breakers,
+        "cache_hits_24h": cache_hits,
+        "callback_dedups_24h": callback_dedups,
+        "stop_reasons": sorted_reasons,
+        "slowest_tools": slowest_tools[:5],
+    }
+
+
 def _configured_waitress_threads() -> int:
     raw = os.environ.get("DASHBOARD_THREADS", "12")
     try:
@@ -735,6 +910,7 @@ def collect_runtime_snapshot(
     search_router = _collect_search_router(root, now_ts)
     disk_usage = _collect_disk_usage(root, now_dt)
     recent_errors, recent_errors_total = _collect_recent_errors(root, recent_error_limit)
+    tool_loop = _collect_loop_observability(root, window_hours=24, now_ts=now_ts)
 
     return {
         "generated_at": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -754,6 +930,7 @@ def collect_runtime_snapshot(
         "disk_usage": disk_usage,
         "recent_errors": recent_errors,
         "recent_errors_total": recent_errors_total,
+        "tool_loop": tool_loop,
         "waitress": {
             "configured_threads": _configured_waitress_threads(),
         },
@@ -833,6 +1010,17 @@ def format_ops_telegram_summary(snapshot: dict[str, Any]) -> str:
     ]
     sr_breaker_line = "OK (0 öppna)" if not sr_open_list else ", ".join(sr_open_list[:3])
     sr_mode = "mock" if sr.get("mock_mode") else ("på" if sr.get("enabled") else "av")
+    tl = snapshot.get("tool_loop") or {}
+    tl_slowest = tl.get("slowest_tools") or []
+    if tl_slowest:
+        slow_parts = [
+            f"{item.get('tool', '?')} p95 {int(item.get('p95_ms') or 0)}ms"
+            for item in tl_slowest[:3]
+            if isinstance(item, dict)
+        ]
+        slowest_line = ", ".join(slow_parts) if slow_parts else "inga mätvärden (24h)"
+    else:
+        slowest_line = "inga mätvärden (24h)"
 
     lines = [
         f"Azom Runtime /ops ({snapshot.get('generated_at', '')})",
@@ -859,6 +1047,16 @@ def format_ops_telegram_summary(snapshot: dict[str, Any]) -> str:
             f"${float(sr.get('monthly_external_usd_cap') or 0.0):.2f}"
         ),
         f"ChatGPT OAuth: {oauth_line}",
+        (
+            f"WP-loop (24h): {int(tl.get('wp_turns_24h') or 0)} körningar · "
+            f"{int(tl.get('extensions_24h') or 0)} utökningar · "
+            f"{int(tl.get('retries_24h') or 0)} omförsök · "
+            f"{int(tl.get('timeouts_24h') or 0)} timeouts · "
+            f"{int(tl.get('breakers_24h') or 0)} breakers · "
+            f"{int(tl.get('cache_hits_24h') or 0)} cache · "
+            f"{int(tl.get('callback_dedups_24h') or 0)} dubbelklick"
+        ),
+        f"Långsammaste verktyg (24h): {slowest_line}",
         (
             f"Disk: {float(disk.get('total_mb') or 0.0):.2f} MB "
             f"(wp {wp_mb:.2f} · media {media_mb:.2f} · research {res_mb:.2f} · "

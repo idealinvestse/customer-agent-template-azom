@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import difflib
+import hashlib
+import inspect
 from pathlib import Path
 from typing import Any
 
@@ -17,11 +20,13 @@ from ecom_ops.wp_ops.files import (
     resolve_file,
 )
 from ecom_ops.wp_ops.models import Site, WpOpsResult
+from ecom_ops.wp_ops.review.preview_coordinator import PREVIEW_OVERLAY_SHIM_FILE
 from ecom_ops.wp_ops.review_workspace import (
     ReviewError,
     VerifiedPlugin,
     VerifiedTheme,
     iter_files,
+    list_work_changes,
     site_plugin_slug,
     workspace_root,
 )
@@ -31,6 +36,7 @@ from ecom_ops.wp_ops.tools.components import (
     _call_load_live_plugin_rows,
     _rest_reads_allowed,
     active_live_theme,
+    build_file_outline,
     is_parent_theme_on_site,
     known_parent_slug,
     parse_style_headers,
@@ -59,8 +65,221 @@ from ecom_ops.wp_ops.tools.validation import (
     error_payload,
     parse_line_range,
     short_text,
+    utf8_window,
 )
 from ecom_ops.wp_ops.tools.workspace_io import authorize_editor_site, resolve_sandbox_preview_meta
+
+_SHIM_CODE_EXTS = (".php", ".phtml", ".inc", ".js", ".jsx", ".ts", ".tsx", ".mjs")
+_DIRECT_PREVIEW_EXTS = (".css", ".scss", ".html", ".htm")
+_DIRECT_PREVIEW_FILES = frozenset({"page_draft.json", "product_edits.json"})
+
+
+def _safe_workspace_subfile(ws_root: Path, folder: str, rel_path: str) -> Path | None:
+    if not isinstance(rel_path, str) or not rel_path or FILE_PATH_RE.fullmatch(rel_path) is None:
+        return None
+    if sensitive_relative(rel_path):
+        return None
+    base_dir = ws_root / folder
+    if not base_dir.is_dir() or base_dir.is_symlink():
+        return None
+    cur = base_dir
+    for part in rel_path.split("/"):
+        if not part or part in {".", ".."}:
+            return None
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    try:
+        resolved_base = base_dir.resolve()
+        resolved_cur = cur.resolve()
+        if resolved_base not in resolved_cur.parents and resolved_cur != resolved_base:
+            return None
+    except OSError:
+        return None
+    return cur
+
+
+def _current_work_file_sha256(ws_root: Path, rel_path: str) -> str | None:
+    target = _safe_workspace_subfile(ws_root, "work", rel_path)
+    if target is None or not target.is_file():
+        return None
+    try:
+        return hashlib.sha256(target.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _maybe_add_preview_requires_shim(
+    data_dir: Path,
+    site_id: str,
+    plan_id: str,
+    out: ToolOutput,
+) -> ToolOutput:
+    if out.data.get("ok") is not True:
+        return out
+    try:
+        ws_root = workspace_root(data_dir, site_id, plan_id)
+        changed = list_work_changes(ws_root)
+    except ReviewError:
+        return out
+    if not changed:
+        return out
+    has_code_only = False
+    has_direct_preview = False
+    for row in changed:
+        p = str(row.get("path") or "").lower()
+        if p in _DIRECT_PREVIEW_FILES or p.endswith(_DIRECT_PREVIEW_EXTS):
+            has_direct_preview = True
+        elif p.endswith(_SHIM_CODE_EXTS):
+            has_code_only = True
+    has_shim = (ws_root / "artifacts" / PREVIEW_OVERLAY_SHIM_FILE).is_file() or (
+        ws_root / "work" / PREVIEW_OVERLAY_SHIM_FILE
+    ).is_file()
+    if not has_code_only or has_direct_preview or has_shim:
+        return out
+    data = dict(out.data)
+    data["preview_requires_shim"] = True
+    shim_hint = (
+        "Arbetsytan innehåller bara PHP/JS-ändringar (ingen CSS/HTML/shim ännu). "
+        "Statisk live-overlay exekverar inte PHP — skicka med preview_shim={selector, position, html, css} "
+        "till wp_preview_page för att visuellt verifiera renderat resultat."
+    )
+    data["preview_shim_hint"] = shim_hint
+    data.setdefault("hint", shim_hint)
+    return ToolOutput(
+        data,
+        site_id=out.site_id,
+        operation_ids=out.operation_ids,
+        attachments=out.attachments,
+        review_stage_plan_id=out.review_stage_plan_id,
+    )
+
+
+def _diagnose_apply_changes_failure(
+    ws_root: Path,
+    changes: list[dict[str, Any]],
+    error_class: str,
+) -> dict[str, Any]:
+    """Read-only diagnostics returning failing item index and current_sha256."""
+    diag: dict[str, Any] = {}
+    for idx, item in enumerate(changes):
+        rel = str(item.get("path") or "")
+        op = str(item.get("op") or "")
+        target = _safe_workspace_subfile(ws_root, "work", rel)
+        exists = target is not None and target.is_file()
+        cur_sha = _current_work_file_sha256(ws_root, rel) if exists else None
+        if error_class == "AlreadyExists" and op == "create" and exists:
+            diag = {
+                "failed_index": idx,
+                "failed_path": rel,
+                "current_sha256": cur_sha,
+                "hint": f"Ändring #{idx} ('{rel}') misslyckades eftersom filen redan finns. Använd op='edit' eller op='upsert'.",
+            }
+            break
+        if error_class == "FileMissing" and op in {"edit", "delete"} and not exists:
+            diag = {
+                "failed_index": idx,
+                "failed_path": rel,
+                "current_sha256": None,
+                "hint": f"Ändring #{idx} ('{rel}') misslyckades eftersom filen saknas i work/. Använd op='create'/'upsert' eller wp_workspace_copy_from_parent.",
+            }
+            break
+        if error_class in {"DigestMismatch", "ShaMismatch"} and exists:
+            req_sha = item.get("base_sha256")
+            if isinstance(req_sha, str) and req_sha and cur_sha and req_sha != cur_sha:
+                diag = {
+                    "failed_index": idx,
+                    "failed_path": rel,
+                    "current_sha256": cur_sha,
+                    "hint": f"Ändring #{idx} ('{rel}') har fel base_sha256. Uppdatera till current_sha256='{cur_sha}' eller läs om filen.",
+                }
+                break
+        if error_class in {"PatchTargetNotFound", "OldTextNotFound", "PatchAmbiguous"} and op == "edit" and exists and target is not None:
+            try:
+                text = target.read_bytes().decode("utf-8", errors="replace")
+            except OSError:
+                continue
+            edits = item.get("edits") if isinstance(item.get("edits"), list) else []
+            for patch in edits:
+                old_t = patch.get("old_text") if isinstance(patch, dict) else None
+                if not isinstance(old_t, str):
+                    continue
+                cnt = 0 if old_t == "" else text.count(old_t)
+                if (error_class in {"PatchTargetNotFound", "OldTextNotFound"} and cnt == 0) or (
+                    error_class == "PatchAmbiguous" and cnt > 1
+                ):
+                    diag = {
+                        "failed_index": idx,
+                        "failed_path": rel,
+                        "current_sha256": cur_sha,
+                        "hint": (
+                            f"Ändring #{idx} ('{rel}') kunde inte matcha old_text "
+                            f"({'0 träffar' if cnt == 0 else f'{cnt} träffar — ange mer kontext'}). "
+                            f"Läs om filen med wp_workspace_read_file (current_sha256='{cur_sha}')."
+                        ),
+                    }
+                    break
+            if diag:
+                break
+    return diag
+
+
+def _compute_change_line_stats(
+    ws_root: Path,
+    changed: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Compute +added/-removed line counts without exposing raw file content."""
+    enriched: list[dict[str, Any]] = []
+    total_added = 0
+    total_removed = 0
+    for row in changed:
+        rel = str(row.get("path") or "")
+        change = str(row.get("change") or "modified")
+        base_f = _safe_workspace_subfile(ws_root, "base", rel)
+        work_f = _safe_workspace_subfile(ws_root, "work", rel)
+        base_lines: list[str] = []
+        work_lines: list[str] = []
+        if base_f is not None and base_f.is_file():
+            try:
+                raw_b = base_f.read_bytes()
+                if b"\x00" not in raw_b:
+                    base_lines = raw_b.decode("utf-8", errors="replace").splitlines()
+            except OSError:
+                pass
+        if work_f is not None and work_f.is_file():
+            try:
+                raw_w = work_f.read_bytes()
+                if b"\x00" not in raw_w:
+                    work_lines = raw_w.decode("utf-8", errors="replace").splitlines()
+            except OSError:
+                pass
+        added = 0
+        removed = 0
+        if change == "created":
+            added = len(work_lines)
+        elif change == "deleted":
+            removed = len(base_lines)
+        else:
+            sm = difflib.SequenceMatcher(a=base_lines, b=work_lines)
+            for tag, i1, i2, j1, j2 in sm.get_opcodes():
+                if tag in {"replace", "insert"}:
+                    added += j2 - j1
+                if tag in {"replace", "delete"}:
+                    removed += i2 - i1
+        total_added += added
+        total_removed += removed
+        enriched.append(
+            {
+                **row,
+                "added_lines": added,
+                "removed_lines": removed,
+            }
+        )
+    return enriched, {
+        "files": len(enriched),
+        "added_lines": total_added,
+        "removed_lines": total_removed,
+    }
 
 
 def workspace_file_list(data_dir: Path, site_id: str, plan_id: str, *, limit: int = 30) -> list[str]:
@@ -756,11 +975,23 @@ def handle_workspace_list_files(tools: Any, ctx: ToolContext, arguments: dict[st
         "properties": {
             "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
             "plan_id": {"type": "string", "description": "Arbetsyte-ID på formatet 'wr-<12 hextecken>'."},
-            "path": {"type": "string", "description": "Relativ filsökväg i arbetsytans work/ (t.ex. 'style.css')."},
+            "path": {"type": "string", "description": "Relativ filsökväg i arbetsytans work/ (t.ex. 'style.css'; krävs om paths utelämnas)."},
+            "paths": {
+                "type": "array",
+                "items": {"type": "string"},
+                "maxItems": 4,
+                "description": "Valfri lista med upp till 4 relativa filsökvägar att läsa i ett anrop.",
+            },
             "start_line": {"type": "integer", "minimum": 1, "maximum": 50000, "description": "1-baserat startradnummer (1–50000)."},
             "end_line": {"type": "integer", "minimum": 1, "maximum": 50000, "description": "1-baserat slutradnummer (>= start_line, max 50000)."},
+            "outline": {"type": "boolean", "description": "Om true returneras radnumrerad symbol-/selektoröversikt i stället för hel fil."},
+            "mode": {
+                "type": "string",
+                "enum": ["content", "outline"],
+                "description": "Läsläge: 'content' (standard) eller 'outline' (kompakt strukturöversikt).",
+            },
         },
-        "required": ["plan_id", "path"],
+        "required": ["plan_id"],
         "additionalProperties": False,
     },
     outcome=read_budget_outcome("läsning", fallback="fil läst", with_truncated=True),
@@ -779,8 +1010,31 @@ def handle_workspace_read_file(tools: Any, ctx: ToolContext, arguments: dict[str
     site_id = str(ctx.site_id)
     plan_id = str(arguments["plan_id"])
     rel_path = arguments.get("path")
-    if not isinstance(rel_path, str) or not rel_path or FILE_PATH_RE.fullmatch(rel_path) is None:
+    raw_paths = arguments.get("paths")
+    raw_outline = arguments.get("outline", False)
+    raw_mode = arguments.get("mode")
+    if type(raw_outline) is not bool:
+        return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+    if raw_mode is not None and (not isinstance(raw_mode, str) or raw_mode not in {"content", "outline"}):
+        return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+    want_outline = raw_outline or raw_mode == "outline"
+
+    has_paths = raw_paths is not None
+    if has_paths:
+        if (
+            not isinstance(raw_paths, list)
+            or not raw_paths
+            or len(raw_paths) > 4
+            or any(not isinstance(p, str) or not p or FILE_PATH_RE.fullmatch(p) is None for p in raw_paths)
+        ):
+            return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+    if rel_path is None and not has_paths:
+        err = error_payload("InvalidToolArguments")
+        err["hint"] = "Ange antingen path (en fil i work/) eller paths (lista med 1–4 relativa sökvägar)."
+        return ToolOutput(err, site_id)
+    if rel_path is not None and (not isinstance(rel_path, str) or not rel_path or FILE_PATH_RE.fullmatch(rel_path) is None):
         return ToolOutput(error_payload("InvalidFileTarget"), site_id)
+
     start_line, end_line, range_ok = parse_line_range(arguments)
     if not range_ok:
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
@@ -801,25 +1055,117 @@ def handle_workspace_read_file(tools: Any, ctx: ToolContext, arguments: dict[str
         return tools._file_result(denied, site_id)
     assert site_obj is not None
 
-    res = ops.workspace_read_file(
-        site_id,
-        plan_id,
-        rel_path,
-        actor=ctx.actor,
-        start_line=start_line,
-        end_line=end_line,
-    )
-    if not res.ok:
+    def _read_and_format_one(target_rel: str, byte_cap: int) -> tuple[dict[str, Any] | None, Any]:
+        res_one = ops.workspace_read_file(
+            site_id,
+            plan_id,
+            target_rel,
+            actor=ctx.actor,
+            start_line=1 if want_outline else start_line,
+            end_line=50000 if want_outline else end_line,
+        )
+        if not res_one.ok:
+            return None, res_one
+        data_one = dict(res_one.data or {})
+        if want_outline:
+            raw_source = ""
+            try:
+                ws_root = workspace_root(tools.service.data_dir, site_id, plan_id)
+                sf = _safe_workspace_subfile(ws_root, "work", target_rel)
+                if sf is not None and sf.is_file():
+                    raw_b = sf.read_bytes()
+                    if b"\x00" not in raw_b and len(raw_b) <= _MAX_BYTES:
+                        raw_source = raw_b.decode("utf-8", errors="replace")
+            except (ReviewError, OSError):
+                raw_source = ""
+            if not raw_source:
+                raw_source = str(data_one.get("content") or "")
+            scrubbed = redact_secret_text(editor._scrub(site_obj, raw_source), redact_whole_lines=True)
+            ol = build_file_outline(target_rel, scrubbed)
+            formatted_text, next_off = utf8_window(ol["formatted"].encode("utf-8"), 0, byte_cap)
+            data_one["mode"] = "outline"
+            data_one["outline"] = ol["entries"]
+            data_one["outline_count"] = ol["count"]
+            data_one["content"] = formatted_text
+            data_one["truncated"] = bool(ol["truncated"] or next_off is not None)
+            data_one.setdefault("status", "read")
+            return data_one, res_one
+
+        body = data_one.get("content")
+        if isinstance(body, str):
+            scrubbed = redact_secret_text(editor._scrub(site_obj, body), redact_whole_lines=True)
+            encoded = scrubbed.encode("utf-8")
+            if len(encoded) > byte_cap:
+                scrubbed, _ = utf8_window(encoded, 0, byte_cap)
+                data_one["truncated"] = True
+            data_one["content"] = scrubbed
+        data_one.setdefault("status", "read")
+        return data_one, res_one
+
+    if has_paths:
+        target_paths: list[str] = []
+        if isinstance(rel_path, str) and rel_path:
+            target_paths.append(rel_path)
+        for p in raw_paths:
+            if p not in target_paths:
+                target_paths.append(p)
+        target_paths = target_paths[:4]
+        remaining = 20480
+        files_out: list[dict[str, Any]] = []
+        combined_chunks: list[str] = []
+        any_truncated = False
+        ok_count = 0
+        last_fail: Any = None
+        for idx, target_rel in enumerate(target_paths):
+            slots_left = max(1, len(target_paths) - idx)
+            per_cap = max(512, remaining // slots_left)
+            item_data, raw_res = _read_and_format_one(target_rel, per_cap)
+            if item_data is None:
+                last_fail = raw_res
+                err_cls = str((raw_res.data or {}).get("error_class") or "FileMissing")
+                files_out.append({"path": target_rel, "ok": False, "error_class": err_cls})
+                continue
+            used = len(str(item_data.get("content") or "").encode("utf-8"))
+            remaining = max(512, remaining - used)
+            any_truncated = any_truncated or bool(item_data.get("truncated"))
+            ok_count += 1
+            files_out.append(item_data)
+            combined_chunks.append(f"=== {target_rel} ===\n{item_data.get('content', '')}")
+        if ok_count == 0 and last_fail is not None:
+            return enrich_workspace_missing(
+                tools,
+                tools._file_result(last_fail, site_id),
+                site_id,
+                plan_id,
+                target_paths[0],
+                actor=ctx.actor,
+                ops=ops,
+            )
+        return tools._file_result(
+            WpOpsResult(
+                True,
+                "Filer lästa från arbetsytan.",
+                {
+                    "plan_id": plan_id,
+                    "site_id": site_id,
+                    "status": "read",
+                    "mode": "outline" if want_outline else "content",
+                    "paths": target_paths,
+                    "files": files_out,
+                    "count": ok_count,
+                    "content": "\n\n".join(combined_chunks),
+                    "truncated": any_truncated,
+                },
+            ),
+            site_id,
+        )
+
+    assert isinstance(rel_path, str)
+    data, res = _read_and_format_one(rel_path, 20480)
+    if data is None:
         return enrich_workspace_missing(
             tools, tools._file_result(res, site_id), site_id, plan_id, rel_path, actor=ctx.actor, ops=ops
         )
-    data = dict(res.data or {})
-    body = data.get("content")
-    if isinstance(body, str):
-        scrubbed = editor._scrub(site_obj, body)
-        scrubbed = redact_secret_text(scrubbed, redact_whole_lines=True)
-        data["content"] = scrubbed
-    data.setdefault("status", "read")
     return tools._file_result(WpOpsResult(True, res.message, data), site_id)
 
 
@@ -933,6 +1279,23 @@ def handle_workspace_patch_file(tools: Any, ctx: ToolContext, arguments: dict[st
         ops.patch_file(site_id, plan_id, rel_path, old_text, new_text, actor=ctx.actor, base_sha256=base_sha256),
         site_id,
     )
+    if patched_out.data.get("ok") is True:
+        return _maybe_add_preview_requires_shim(tools.service.data_dir, site_id, plan_id, patched_out)
+    err_cls = str(patched_out.data.get("error_class") or "")
+    if err_cls in {"PatchTargetNotFound", "PatchAmbiguous", "DigestMismatch", "ShaMismatch"}:
+        try:
+            ws_root = workspace_root(tools.service.data_dir, site_id, plan_id)
+            cur_sha = _current_work_file_sha256(ws_root, rel_path)
+        except ReviewError:
+            cur_sha = None
+        if cur_sha:
+            enriched = dict(patched_out.data)
+            enriched["current_sha256"] = cur_sha
+            enriched.setdefault(
+                "hint",
+                f"Filen '{rel_path}' har current_sha256='{cur_sha}'. Läs om med wp_workspace_read_file före ny patch.",
+            )
+            return ToolOutput(enriched, site_id=patched_out.site_id)
     return enrich_workspace_missing(tools, patched_out, site_id, plan_id, rel_path, actor=ctx.actor, ops=ops)
 
 
@@ -970,7 +1333,8 @@ def handle_workspace_create_file(tools: Any, ctx: ToolContext, arguments: dict[s
     content = arguments.get("content")
     if not isinstance(content, str):
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
-    return tools._file_result(ops.create_file(site_id, plan_id, rel_path, content, actor=ctx.actor), site_id)
+    created_out = tools._file_result(ops.create_file(site_id, plan_id, rel_path, content, actor=ctx.actor), site_id)
+    return _maybe_add_preview_requires_shim(tools.service.data_dir, site_id, plan_id, created_out)
 
 
 @register_tool(
@@ -994,13 +1358,13 @@ def handle_workspace_create_file(tools: Any, ctx: ToolContext, arguments: dict[s
                         "path": {"type": "string", "description": "Relativ filsökväg i arbetsytans work/."},
                         "op": {
                             "type": "string",
-                            "enum": ["edit", "create", "delete", "revert"],
-                            "description": "Operationstyp: 'edit', 'create', 'delete' eller 'revert'.",
+                            "enum": ["edit", "create", "delete", "revert", "upsert"],
+                            "description": "Operationstyp: 'edit', 'create', 'delete', 'revert' eller 'upsert' (skapa eller uppdatera).",
                         },
                         "edits": {
                             "type": "array",
                             "minItems": 1,
-                            "description": "Lista med old_text/new_text-patchar (krävs för op='edit').",
+                            "description": "Lista med old_text/new_text-patchar (krävs för op='edit'; valfritt för op='upsert').",
                             "items": {
                                 "type": "object",
                                 "properties": {
@@ -1011,7 +1375,7 @@ def handle_workspace_create_file(tools: Any, ctx: ToolContext, arguments: dict[s
                                 "additionalProperties": False,
                             },
                         },
-                        "content": {"type": "string", "description": "Filinnehåll (krävs för op='create')."},
+                        "content": {"type": "string", "description": "Filinnehåll (krävs för op='create' eller op='upsert' utan edits)."},
                         "base_sha256": {"type": "string", "description": "Valfri 64-teckens SHA-256 före ändring."},
                     },
                     "required": ["path", "op"],
@@ -1038,22 +1402,33 @@ def handle_workspace_apply_changes(tools: Any, ctx: ToolContext, arguments: dict
     if not isinstance(changes, list) or not changes or len(changes) > 50:
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
     allowed_item_keys = {"path", "op", "edits", "content", "base_sha256"}
-    for item in changes:
+    for idx, item in enumerate(changes):
         if not isinstance(item, dict) or (set(item) - allowed_item_keys):
-            return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+            err = error_payload("InvalidToolArguments")
+            err["failed_index"] = idx
+            err["hint"] = f"Ändring #{idx} har okända fält. Tillåtna fält: path, op, edits, content, base_sha256."
+            return ToolOutput(err, site_id)
         op = item.get("op")
         rel = item.get("path")
-        if op not in {"edit", "create", "delete", "revert"}:
-            return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+        if op not in {"edit", "create", "delete", "revert", "upsert"}:
+            err = error_payload("InvalidToolArguments")
+            err["failed_index"] = idx
+            err["hint"] = f"Ändring #{idx} har ogiltig op. Använd 'edit', 'create', 'delete', 'revert' eller 'upsert'."
+            return ToolOutput(err, site_id)
         if not isinstance(rel, str) or not rel or FILE_PATH_RE.fullmatch(rel) is None:
             return ToolOutput(error_payload("InvalidFileTarget"), site_id)
         if "base_sha256" in item and item["base_sha256"] is not None:
             if not isinstance(item["base_sha256"], str) or not FILE_SHA_RE.fullmatch(item["base_sha256"]):
-                return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+                err = error_payload("InvalidToolArguments")
+                err["failed_index"] = idx
+                return ToolOutput(err, site_id)
         if op == "edit":
             edits = item.get("edits")
             if not isinstance(edits, list) or not edits:
-                return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+                err = error_payload("InvalidToolArguments")
+                err["failed_index"] = idx
+                err["hint"] = f"Ändring #{idx} (op='edit') kräver edits=[{{old_text, new_text}}] (eller platta old_text+new_text)."
+                return ToolOutput(err, site_id)
             for patch in edits:
                 if (
                     not isinstance(patch, dict)
@@ -1061,14 +1436,103 @@ def handle_workspace_apply_changes(tools: Any, ctx: ToolContext, arguments: dict
                     or not isinstance(patch.get("old_text"), str)
                     or not isinstance(patch.get("new_text"), str)
                 ):
-                    return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+                    err = error_payload("InvalidToolArguments")
+                    err["failed_index"] = idx
+                    return ToolOutput(err, site_id)
         elif op == "create":
             if not isinstance(item.get("content"), str):
-                return ToolOutput(error_payload("InvalidToolArguments"), site_id)
-    res = ops.workspace_apply_changes(site_id, plan_id, changes, actor=ctx.actor)
+                err = error_payload("InvalidToolArguments")
+                err["failed_index"] = idx
+                err["hint"] = f"Ändring #{idx} (op='create') kräver content (textsträng)."
+                return ToolOutput(err, site_id)
+        elif op == "upsert":
+            has_content = isinstance(item.get("content"), str)
+            edits = item.get("edits")
+            has_edits = isinstance(edits, list) and bool(edits)
+            if not has_content and not has_edits:
+                err = error_payload("InvalidToolArguments")
+                err["failed_index"] = idx
+                err["hint"] = f"Ändring #{idx} (op='upsert') kräver antingen content eller edits."
+                return ToolOutput(err, site_id)
+            if has_edits:
+                for patch in edits:
+                    if (
+                        not isinstance(patch, dict)
+                        or set(patch) != {"old_text", "new_text"}
+                        or not isinstance(patch.get("old_text"), str)
+                        or not isinstance(patch.get("new_text"), str)
+                    ):
+                        err = error_payload("InvalidToolArguments")
+                        err["failed_index"] = idx
+                        return ToolOutput(err, site_id)
+
+    ws_root: Path | None = None
+    try:
+        ws_root = workspace_root(tools.service.data_dir, site_id, plan_id)
+    except ReviewError:
+        ws_root = None
+
+    resolved_changes: list[dict[str, Any]] = []
+    for item in changes:
+        if item.get("op") != "upsert":
+            resolved_changes.append(item)
+            continue
+        rel = str(item["path"])
+        target = _safe_workspace_subfile(ws_root, "work", rel) if ws_root is not None else None
+        exists = target is not None and target.is_file()
+        if not exists:
+            if isinstance(item.get("content"), str):
+                resolved_changes.append({"path": rel, "op": "create", "content": item["content"]})
+            else:
+                # Let underlying handler return FileMissing consistently
+                resolved_changes.append({"path": rel, "op": "edit", "edits": item.get("edits")})
+        else:
+            if isinstance(item.get("edits"), list) and item["edits"]:
+                entry: dict[str, Any] = {"path": rel, "op": "edit", "edits": item["edits"]}
+                if item.get("base_sha256"):
+                    entry["base_sha256"] = item["base_sha256"]
+                resolved_changes.append(entry)
+            else:
+                new_content = str(item.get("content") or "")
+                assert target is not None
+                try:
+                    cur_text = target.read_bytes().decode("utf-8")
+                except (OSError, UnicodeDecodeError):
+                    cur_text = ""
+                if cur_text == "":
+                    resolved_changes.append({"path": rel, "op": "delete"})
+                    resolved_changes.append({"path": rel, "op": "create", "content": new_content})
+                else:
+                    entry = {
+                        "path": rel,
+                        "op": "edit",
+                        "edits": [{"old_text": cur_text, "new_text": new_content}],
+                    }
+                    if item.get("base_sha256"):
+                        entry["base_sha256"] = item["base_sha256"]
+                    resolved_changes.append(entry)
+
+    res = ops.workspace_apply_changes(site_id, plan_id, resolved_changes, actor=ctx.actor)
     out = tools._file_result(res, site_id)
-    if out.data.get("error_class") == "FileMissing":
-        first_path = str(changes[0].get("path") or "") if changes else ""
+    if out.data.get("ok") is True:
+        return _maybe_add_preview_requires_shim(tools.service.data_dir, site_id, plan_id, out)
+    err_cls = str(out.data.get("error_class") or "")
+    if ws_root is not None and err_cls in {
+        "PatchTargetNotFound",
+        "PatchAmbiguous",
+        "OldTextNotFound",
+        "DigestMismatch",
+        "ShaMismatch",
+        "FileMissing",
+        "AlreadyExists",
+    }:
+        diag = _diagnose_apply_changes_failure(ws_root, resolved_changes, err_cls)
+        if diag:
+            enriched = dict(out.data)
+            enriched.update(diag)
+            out = ToolOutput(enriched, site_id=out.site_id)
+    if err_cls == "FileMissing":
+        first_path = str(out.data.get("failed_path") or (changes[0].get("path") if changes else "") or "")
         return enrich_workspace_missing(tools, out, site_id, plan_id, first_path, actor=ctx.actor, ops=ops)
     return out
 
@@ -1409,6 +1873,10 @@ def handle_workspace_copy_woo_template(
         "properties": {
             "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
             "plan_id": {"type": "string", "description": "Arbetsyte-ID på formatet 'wr-<12 hextecken>'."},
+            "include_diff_summary": {
+                "type": "boolean",
+                "description": "Om true (standard) inkluderas +added/-removed radstatistik, preview_status och staging_ready (noll råfilsinnehåll).",
+            },
         },
         "required": ["plan_id"],
         "additionalProperties": False,
@@ -1425,7 +1893,128 @@ def handle_workspace_copy_woo_template(
 def handle_workspace_status(tools: Any, ctx: ToolContext, arguments: dict[str, Any], *, ops: Any) -> ToolOutput:
     site_id = str(ctx.site_id)
     plan_id = str(arguments["plan_id"])
-    return tools._file_result(ops.workspace_status(site_id, plan_id, actor=ctx.actor), site_id)
+    include_diff_summary = arguments.get("include_diff_summary", True)
+    if type(include_diff_summary) is not bool:
+        return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+    status_kwargs: dict[str, Any] = {"actor": ctx.actor}
+    try:
+        sig = inspect.signature(ops.workspace_status)
+        if "include_diff_summary" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            status_kwargs["include_diff_summary"] = include_diff_summary
+    except (TypeError, ValueError):
+        pass
+    res = ops.workspace_status(site_id, plan_id, **status_kwargs)
+    out = tools._file_result(res, site_id)
+    if not res.ok or not include_diff_summary:
+        return out
+
+    data = dict(out.data)
+    changed_files = list(data.get("changed_files") or [])
+    try:
+        ws_root = workspace_root(tools.service.data_dir, site_id, plan_id)
+    except ReviewError:
+        ws_root = None
+
+    if "diff_summary" in data and isinstance(data["diff_summary"], dict):
+        # Authoritative stats already computed by ReviewPlans.workspace_status
+        ds = data["diff_summary"]
+        normalized_files: list[dict[str, Any]] = []
+        for row in changed_files:
+            if not isinstance(row, dict):
+                continue
+            item = dict(row)
+            if "added" in item and "added_lines" not in item:
+                item["added_lines"] = int(item["added"] or 0)
+            if "removed" in item and "removed_lines" not in item:
+                item["removed_lines"] = int(item["removed"] or 0)
+            normalized_files.append(item)
+        data["changed_files"] = normalized_files
+        data["diff_stats"] = {
+            "files": int(ds.get("files_changed", len(normalized_files))),
+            "added_lines": int(ds.get("total_added", 0)),
+            "removed_lines": int(ds.get("total_removed", 0)),
+        }
+    elif ws_root is not None:
+        enriched_files, diff_stats = _compute_change_line_stats(ws_root, changed_files)
+        data["changed_files"] = enriched_files
+        data["diff_stats"] = diff_stats
+        data["diff_summary"] = {
+            "files_changed": diff_stats["files"],
+            "total_added": diff_stats["added_lines"],
+            "total_removed": diff_stats["removed_lines"],
+        }
+    else:
+        data["diff_stats"] = {"files": len(changed_files), "added_lines": 0, "removed_lines": 0}
+        data["diff_summary"] = {"files_changed": len(changed_files), "total_added": 0, "total_removed": 0}
+
+    plan_dict: dict[str, Any] = {}
+    if (
+        "preview_status" not in data
+        or "staging_ready" not in data
+        or "next_required_step" not in data
+    ):
+        plan_row = ops.get(plan_id, site_id=site_id) if callable(getattr(ops, "get", None)) else None
+        plan_dict = plan_row if isinstance(plan_row, dict) else {}
+
+    if "preview_status" not in data:
+        preview_path_val, preview_url_val, preview_html_ready = resolve_sandbox_preview_meta(
+            tools.service.data_dir, site_id, plan_id, plan_dict
+        )
+        screenshots: list[str] = []
+        if ws_root is not None:
+            art_dir = ws_root / "artifacts"
+            if art_dir.is_dir() and not art_dir.is_symlink():
+                try:
+                    screenshots = sorted(
+                        p.name
+                        for p in art_dir.iterdir()
+                        if p.is_file() and not p.is_symlink() and p.suffix.lower() == ".png"
+                    )[:12]
+                except OSError:
+                    screenshots = []
+        data["preview_status"] = {
+            "preview_path": preview_path_val,
+            "preview_url": preview_url_val,
+            "preview_html_ready": preview_html_ready,
+            "preview_rendered_changes": bool(preview_html_ready or screenshots),
+            "visual_health_ok": None,
+            "screenshots": screenshots,
+        }
+
+    if "staging_ready" not in data:
+        staging_ready = False
+        staging_reason = ""
+        staging_fn = getattr(ops, "staging_readiness", None)
+        if callable(staging_fn) and plan_dict:
+            try:
+                staging_ready, staging_reason = staging_fn(plan_dict, changed_count=len(changed_files))
+            except Exception:
+                staging_ready, staging_reason = False, ""
+        data["staging_ready"] = bool(staging_ready)
+        if staging_reason:
+            data["staging_reason"] = str(staging_reason)
+
+    if "next_required_step" not in data:
+        st = str(data.get("status") or "")
+        pv_rendered = bool((data.get("preview_status") or {}).get("preview_rendered_changes"))
+        if st in {"deployed", "verified"}:
+            next_step = "done"
+        elif st == "staging_approved":
+            next_step = "promote_to_production"
+        elif st == "staging_deployed":
+            next_step = "human_staging_approval"
+        elif data.get("staging_ready"):
+            next_step = "deploy_to_staging"
+        elif len(changed_files) == 0:
+            next_step = "make_workspace_changes"
+        elif st != "tests_passed":
+            next_step = "run_checks" if pv_rendered else "preview_and_run_checks"
+        else:
+            next_step = "review_and_stage"
+        data["next_required_step"] = next_step
+    return ToolOutput(data, site_id=out.site_id)
 
 
 @register_tool(

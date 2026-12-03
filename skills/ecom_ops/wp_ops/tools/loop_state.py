@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -63,17 +64,107 @@ def primary_attachment(paths: list[str]) -> str | None:
     return paths[0]
 
 
+TURN_IMMUTABLE_READ_TOOLS: frozenset[str] = frozenset(
+    {
+        "wp_read_theme_plugin_file",
+        "wp_theme_overview",
+        "wp_plugin_overview",
+        "wp_list_component_tree",
+        "wp_code_index",
+        "wp_search_component",
+        "wp_template_hierarchy",
+        "wp_component_context",
+        "wp_playbook",
+        "wp_site_status",
+        "wp_get_product",
+        "wp_get_page",
+        "wp_fetch_page_html",
+        "web_search",
+        "web_fetch_extract",
+    }
+)
+WORKSPACE_SCOPED_READ_TOOLS: frozenset[str] = frozenset(
+    {
+        "wp_workspace_read_file",
+        "wp_workspace_list_files",
+        "wp_workspace_diff",
+        "wp_workspace_status",
+    }
+)
+_LOWER_NORM_ARG_KEYS: frozenset[str] = frozenset(
+    {"kind", "slug", "theme_slug", "topic", "context", "domain", "scope", "profile", "locale"}
+)
+_INT_ONLY_ARG_KEYS: frozenset[str] = frozenset(
+    {"offset", "limit", "start_line", "end_line", "max_results", "max_chars", "freshness_days", "product_id", "page_id"}
+)
+
+
+def _freeze_cache_value(key: str, value: Any) -> tuple[bool, Any]:
+    """Normalize an argument value into a hashable cache component, rejecting bool for int fields."""
+    if value is None:
+        return True, None
+    if key in _INT_ONLY_ARG_KEYS:
+        if isinstance(value, bool):
+            return False, None
+        if isinstance(value, int):
+            if key == "offset" and value == 0:
+                return True, None
+            return True, value
+        if isinstance(value, str) and value.strip().isdigit():
+            parsed = int(value.strip())
+            if key == "offset" and parsed == 0:
+                return True, None
+            return True, parsed
+        return False, None
+    if isinstance(value, bool):
+        return True, value
+    if isinstance(value, (int, float)):
+        return True, value
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return True, (cleaned.lower() if key in _LOWER_NORM_ARG_KEYS else cleaned)
+    if isinstance(value, (list, tuple)):
+        items: list[Any] = []
+        for elem in value:
+            ok_elem, norm_elem = _freeze_cache_value(key, elem)
+            if not ok_elem:
+                return False, None
+            items.append(norm_elem)
+        return True, tuple(items)
+    if isinstance(value, Mapping):
+        pairs: list[tuple[str, Any]] = []
+        for sub_k in sorted(str(k) for k in value):
+            ok_sub, norm_sub = _freeze_cache_value(sub_k, value[sub_k])
+            if not ok_sub:
+                return False, None
+            if norm_sub is not None:
+                pairs.append((sub_k, norm_sub))
+        return True, tuple(pairs)
+    return False, None
+
+
 def read_cache_key(
     site_id: str | None,
     arguments: dict[str, Any],
 ) -> tuple[str | int | None, ...] | None:
     """Build a hashable cache key for identical within-turn file reads."""
+    raw_offset = arguments.get("offset")
+    if isinstance(raw_offset, bool):
+        return None
+    norm_offset = None if raw_offset == 0 else raw_offset
+    raw_site = site_id.strip().lower() if isinstance(site_id, str) and site_id.strip() else site_id
+    raw_kind = arguments.get("kind")
+    norm_kind = raw_kind.strip().lower() if isinstance(raw_kind, str) else raw_kind
+    raw_slug = arguments.get("slug")
+    norm_slug = raw_slug.strip().lower() if isinstance(raw_slug, str) else raw_slug
+    raw_path = arguments.get("path")
+    norm_path = raw_path.strip() if isinstance(raw_path, str) else raw_path
     parts = (
-        site_id,
-        arguments.get("kind"),
-        arguments.get("slug"),
-        arguments.get("path"),
-        arguments.get("offset"),
+        raw_site,
+        norm_kind,
+        norm_slug,
+        norm_path,
+        norm_offset,
         arguments.get("limit"),
         arguments.get("start_line"),
         arguments.get("end_line"),
@@ -128,27 +219,294 @@ def web_cache_key(
     return None
 
 
+def turn_cache_key(
+    name: str,
+    site_id: str | None,
+    arguments: Mapping[str, Any] | None,
+    *,
+    plan_epochs: Mapping[str, int] | None = None,
+) -> tuple[Any, ...] | None:
+    """Build a canonical turn-level cache key supporting live and workspace-epoch-scoped reads."""
+    args = dict(arguments) if isinstance(arguments, Mapping) else {}
+    if name in {"web_search", "web_fetch_extract"}:
+        w_key = web_cache_key(name, args)
+        return (name, None, None, 0, w_key) if w_key is not None else None
+
+    raw_site = args.get("site_id") if isinstance(args.get("site_id"), str) else site_id
+    norm_site = raw_site.strip().lower() if isinstance(raw_site, str) and raw_site.strip() else None
+
+    if name == "wp_read_theme_plugin_file":
+        r_key = read_cache_key(norm_site, args)
+        return (name, norm_site, None, 0, r_key) if r_key is not None else None
+
+    is_live = name in TURN_IMMUTABLE_READ_TOOLS
+    is_workspace = name in WORKSPACE_SCOPED_READ_TOOLS
+    plan_id: str | None = None
+    if name == "wp_inspect_element":
+        raw_pid = args.get("plan_id")
+        if isinstance(raw_pid, str) and raw_pid.strip():
+            is_workspace = True
+            plan_id = raw_pid.strip()
+        else:
+            is_live = True
+    elif is_workspace:
+        raw_pid = args.get("plan_id")
+        if not isinstance(raw_pid, str) or not raw_pid.strip():
+            return None
+        plan_id = raw_pid.strip()
+
+    if not (is_live or is_workspace):
+        return None
+
+    epoch = int((plan_epochs or {}).get(plan_id, 0)) if plan_id is not None else 0
+    norm_items: list[tuple[str, Any]] = []
+    for k in sorted(str(key) for key in args):
+        if k == "site_id":
+            continue
+        ok_val, norm_val = _freeze_cache_value(k, args[k])
+        if not ok_val:
+            return None
+        if norm_val is not None:
+            norm_items.append((k, norm_val))
+    return (name, norm_site, plan_id, epoch, tuple(norm_items))
+
+
 _UNTRUSTED_TAG_LINE_RE = re.compile(r"^\s*<<<\s*(?:END_)?UNTRUSTED_[A-Z0-9_]+[^>]*>>>\s*$")
 _UNTRUSTED_TAG_ANY_RE = re.compile(r"<<<\s*(?:END_)?UNTRUSTED_[A-Z0-9_]+[^>]*>>>")
+_COMPACT_PRESERVE_KEYS: tuple[str, ...] = (
+    "ok",
+    "status",
+    "error_class",
+    "site_id",
+    "plan_id",
+    "variant_group",
+    "path",
+    "preview_path",
+    "preview_url",
+    "preview_mode",
+    "preview_rendered_changes",
+    "visual_health_ok",
+    "changed_files",
+    "base_sha256",
+    "work_sha256",
+    "selector",
+    "found",
+    "selector_matched",
+    "suggested_selectors",
+    "truncated",
+    "next_offset",
+    "next_line",
+    "hint",
+)
+_COMPACT_LIST_SUMMARY_KEYS: tuple[str, ...] = (
+    "products",
+    "pages",
+    "files",
+    "hits",
+    "entries",
+    "items",
+    "matches",
+)
+_BULKY_ASSISTANT_ARG_KEYS: frozenset[str] = frozenset(
+    {"new_text", "old_text", "content", "html", "css", "preview_shim", "body"}
+)
+_ASSISTANT_TOOL_TAG_RE = re.compile(r"(?is)(<tool_calls?\b[^>]*>)(.*?)(</tool_calls?>)")
+_COMPACTED_IMAGE_PLACEHOLDER = "[komprimerad tidigare skärmdump — redan granskad]"
 
 
-def compact_older_file_messages(messages: list[dict[str, str]]) -> None:
-    """Trim older consumed file-tool and web/research payloads after step 10 while keeping the last 4 tool results intact."""
-    if len(messages) <= 10:
-        return
-    cutoff = len(messages) - 8
+def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
+    """Estimate prompt tokens across text and multimodal image messages."""
+    total_chars = 0
+    image_tokens = 0
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            total_chars += len(content)
+        elif isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    total_chars += len(str(part))
+                    continue
+                if part.get("type") == "image_url":
+                    image_tokens += 2000
+                elif isinstance(part.get("text"), str):
+                    total_chars += len(part["text"])
+                else:
+                    total_chars += len(str(part))
+    return int(total_chars / 3.5) + image_tokens
+
+
+def _compact_list_sample(rows: list[Any], *, max_items: int = 3) -> list[Any]:
+    sample: list[Any] = []
+    for item in rows[:max_items]:
+        if isinstance(item, dict):
+            ident = (
+                item.get("path")
+                or item.get("slug")
+                or item.get("id")
+                or item.get("name")
+                or item.get("selector")
+            )
+            if ident is not None:
+                sample.append(str(ident)[:60])
+        elif isinstance(item, (str, int, float)):
+            sample.append(str(item)[:60])
+    return sample
+
+
+def _summarize_json_payload(raw_json: str, *, max_chars: int = 750) -> str | None:
+    """Build a compact key-preserving JSON summary for older tool results."""
+    try:
+        obj = json.loads(raw_json)
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    summary: dict[str, Any] = {}
+    for key in _COMPACT_PRESERVE_KEYS:
+        if key not in obj or obj[key] is None:
+            continue
+        val = obj[key]
+        if key == "hint" and isinstance(val, str) and len(val) > 200:
+            summary[key] = val[:200] + "…"
+        elif key == "changed_files" and isinstance(val, list):
+            summary[key] = [
+                (str(e.get("path"))[:80] if isinstance(e, dict) and e.get("path") else str(e)[:80])
+                for e in val[:10]
+            ]
+        elif key == "suggested_selectors" and isinstance(val, list):
+            summary[key] = [str(s)[:80] for s in val[:5]]
+        else:
+            summary[key] = val
+    for lkey in _COMPACT_LIST_SUMMARY_KEYS:
+        val = obj.get(lkey)
+        if isinstance(val, list):
+            summary[f"{lkey}_count"] = len(val)
+            sample = _compact_list_sample(val)
+            if sample:
+                summary[f"{lkey}_sample"] = sample
+    if not summary:
+        return None
+    encoded = json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
+    if len(encoded) > max_chars:
+        return encoded[:max_chars] + "…"
+    return encoded
+
+
+def _compact_tool_call_obj(obj: Any) -> Any:
+    if isinstance(obj, list):
+        return [_compact_tool_call_obj(item) for item in obj]
+    if not isinstance(obj, dict):
+        return obj
+    out = dict(obj)
+    args = out.get("arguments")
+    if isinstance(args, dict):
+        new_args: dict[str, Any] = {}
+        for k, v in args.items():
+            if k in _BULKY_ASSISTANT_ARG_KEYS and isinstance(v, str) and len(v) > 200:
+                new_args[k] = f"[omitted {len(v.encode('utf-8'))} bytes]"
+            elif k == "changes" and isinstance(v, list):
+                compacted_changes: list[Any] = []
+                for ch in v[:12]:
+                    if isinstance(ch, dict):
+                        cdict = dict(ch)
+                        for bk in _BULKY_ASSISTANT_ARG_KEYS:
+                            if isinstance(cdict.get(bk), str) and len(cdict[bk]) > 200:
+                                cdict[bk] = f"[omitted {len(cdict[bk].encode('utf-8'))} bytes]"
+                        compacted_changes.append(cdict)
+                    else:
+                        compacted_changes.append(ch)
+                new_args[k] = compacted_changes
+            else:
+                new_args[k] = v
+        out["arguments"] = new_args
+    return out
+
+
+def _compact_assistant_message(content: str) -> str:
+    """Compact bulky assistant ``<tool_call>`` payloads while preserving tool names and targets."""
+    if "<tool_call" in content.lower():
+        changed = False
+
+        def _replace_tag(match: re.Match[str]) -> str:
+            nonlocal changed
+            open_t, inner, close_t = match.group(1), match.group(2), match.group(3)
+            try:
+                parsed = json.loads(inner.strip())
+            except Exception:
+                return match.group(0)
+            compacted = _compact_tool_call_obj(parsed)
+            encoded = json.dumps(compacted, ensure_ascii=False, separators=(",", ":"))
+            if len(encoded) < len(inner):
+                changed = True
+                return f"{open_t}{encoded}{close_t}"
+            return match.group(0)
+
+        rewritten = _ASSISTANT_TOOL_TAG_RE.sub(_replace_tag, content)
+        if changed:
+            if len(rewritten) > 1200:
+                return rewritten[:1200] + "\n...[kortad historik]"
+            return rewritten
+    return content[:800] + "\n...[kortad historik]"
+
+
+def _strip_old_multimodal_images(messages: list[dict[str, Any]], *, keep_recent_images: int = 2) -> None:
+    """Replace base64 ``image_url`` blocks in already-reviewed older user messages."""
+    cutoff = max(1, len(messages) - keep_recent_images)
     for idx in range(1, cutoff):
         msg = messages[idx]
-        content = str(msg.get("content") or "")
-        if len(content) <= 1200:
+        if not isinstance(msg, dict):
             continue
-        if content.startswith(("Untrusted file-tool data.", "Untrusted source-file data")):
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        has_image = any(isinstance(part, dict) and part.get("type") == "image_url" for part in content)
+        if not has_image:
+            continue
+        new_parts: list[Any] = []
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "image_url":
+                new_parts.append({"type": "text", "text": _COMPACTED_IMAGE_PLACEHOLDER})
+            else:
+                new_parts.append(part)
+        msg["content"] = new_parts
+
+
+def _compact_text_range(messages: list[dict[str, Any]], cutoff: int) -> None:
+    for idx in range(1, cutoff):
+        msg = messages[idx]
+        if not isinstance(msg, dict):
+            continue
+        raw_content = msg.get("content")
+        if not isinstance(raw_content, str):
+            continue
+        content = raw_content
+        role = msg.get("role")
+        if content.startswith("Server tool result for ") and len(content) > 900:
+            brace_idx = content.find("{")
+            if brace_idx != -1:
+                prefix = content[:brace_idx].strip()
+                raw_json = content[brace_idx:].strip()
+                summarized = _summarize_json_payload(raw_json, max_chars=750)
+                if summarized is not None:
+                    msg["content"] = f"{prefix} [komprimerad tidigare resultat: {summarized}]"
+                else:
+                    msg["content"] = f"{prefix} [komprimerad tidigare resultat: {raw_json[:450]}...]"
+            else:
+                msg["content"] = f"{content[:250].strip()} [komprimerad tidigare resultat: ...]"
+        elif content.startswith(("Untrusted file-tool data.", "Untrusted source-file data")) and len(content) > 900:
             if "{" in content:
                 head, _, tail = content.partition("{")
-                msg["content"] = f"{head.strip()} [komprimerad tidigare läsning: {{{tail[:450]}...]"
+                summarized = _summarize_json_payload("{" + tail, max_chars=700)
+                if summarized is not None:
+                    msg["content"] = f"{head.strip()} [komprimerad tidigare läsning: {summarized}]"
+                else:
+                    msg["content"] = f"{head.strip()} [komprimerad tidigare läsning: {{{tail[:450]}...]"
             else:
                 msg["content"] = f"{content[:200].strip()} [komprimerad tidigare läsning: ...]"
-        elif content.startswith("Untrusted tool data for "):
+        elif content.startswith("Untrusted tool data for ") and len(content) > 900:
             first_line, _, rest = content.partition("\n")
             lines = [ln for ln in rest.splitlines() if ln.strip()]
             open_tag = lines[0].strip() if lines and _UNTRUSTED_TAG_LINE_RE.match(lines[0]) else ""
@@ -159,18 +517,53 @@ def compact_older_file_messages(messages: list[dict[str, str]]) -> None:
             )
             inner_lines = lines[1:-1] if (open_tag and close_tag) else lines
             cleaned_body = _UNTRUSTED_TAG_ANY_RE.sub("", "\n".join(inner_lines)).strip()
-            snippet = cleaned_body[:450]
+            summarized = _summarize_json_payload(cleaned_body, max_chars=700)
+            snippet = summarized if summarized is not None else f"{cleaned_body[:450]}..."
             if open_tag and close_tag:
                 msg["content"] = (
                     f"{first_line.strip()}\n"
                     f"{open_tag}\n"
-                    f"[komprimerad tidigare data: {snippet}...]\n"
+                    f"[komprimerad tidigare data: {snippet}]\n"
                     f"{close_tag}"
                 )
             else:
-                msg["content"] = f"{first_line.strip()} [komprimerad tidigare data: {snippet}...]"
-        elif msg.get("role") == "assistant":
-            msg["content"] = content[:800] + "\n...[kortad historik]"
+                msg["content"] = f"{first_line.strip()} [komprimerad tidigare data: {snippet}]"
+        elif role == "assistant" and len(content) > 1000:
+            msg["content"] = _compact_assistant_message(content)
+
+
+def compact_file_loop_messages(
+    messages: list[dict[str, Any]],
+    *,
+    target_tokens: int = 12_000,
+    hard_tokens: int = 16_000,
+    keep_recent: int = 4,
+    calls: int = 0,
+) -> None:
+    """Token-aware, artifact-lossless context compaction for bounded tool loops."""
+    if len(messages) <= 2:
+        return
+    _strip_old_multimodal_images(messages, keep_recent_images=2)
+    est_tokens = estimate_messages_tokens(messages)
+    if est_tokens <= target_tokens and calls < 4 and len(messages) <= 10:
+        return
+    cutoff = max(1, len(messages) - max(2, keep_recent))
+    if cutoff > 1:
+        _compact_text_range(messages, cutoff)
+    if estimate_messages_tokens(messages) > hard_tokens and len(messages) > 3:
+        aggressive_cutoff = max(1, len(messages) - 2)
+        if aggressive_cutoff > cutoff:
+            _compact_text_range(messages, aggressive_cutoff)
+
+
+def compact_older_file_messages(messages: list[dict[str, Any]]) -> None:
+    """Backward-compatible compaction wrapper preserving legacy prefixes and nonce framing."""
+    if len(messages) <= 2:
+        return
+    _strip_old_multimodal_images(messages, keep_recent_images=2)
+    if len(messages) <= 10 and estimate_messages_tokens(messages) <= 12_000:
+        return
+    compact_file_loop_messages(messages, target_tokens=12_000, hard_tokens=16_000, keep_recent=4, calls=10)
 
 
 @dataclass(frozen=True)
@@ -389,9 +782,16 @@ class LoopBudget:
     def add_cost(self, cost: float | None) -> None:
         self.followup_cost += float(cost or 0.0)
 
-    def record_wp_call(self, elapsed: float, *, counted_as_recovery: bool = False) -> bool:
+    def record_wp_call(
+        self,
+        elapsed: float,
+        *,
+        counted_as_recovery: bool = False,
+        charge_time: bool = True,
+    ) -> bool:
         """Record one WP-loop call and return True when the time budget is exceeded."""
-        self.tool_seconds += elapsed
+        if charge_time:
+            self.tool_seconds += elapsed
         if counted_as_recovery:
             self.recovery_retries += 1
         else:
@@ -403,6 +803,7 @@ class LoopBudget:
         name: str,
         *,
         skip_read_check: bool = False,
+        skip_search_check: bool = False,
     ) -> tuple[str, str, bool] | None:
         """Check file-loop read, search, and active-time budgets before executing a tool."""
         max_reads = self.effective_max_reads
@@ -419,7 +820,8 @@ class LoopBudget:
             )
         max_searches = self.effective_max_searches
         if (
-            max_searches is not None
+            not skip_search_check
+            and max_searches is not None
             and name in SEARCH_BUDGET_TOOLS
             and self.searches >= max_searches
         ):
@@ -494,11 +896,15 @@ class LoopBudget:
         elapsed: float,
         using_preview_bonus: bool,
         web_cache_hit: bool = False,
+        cache_hit: bool = False,
+        charge_time: bool = True,
         counted_as_recovery: bool | None = None,
         skip_read_charge: bool = False,
     ) -> bool:
-        """Record one file-loop tool execution with recovery-retry, chunk-continuation, and preview-bonus exemptions."""
-        self.tool_seconds += elapsed
+        """Record one file-loop tool execution with recovery-retry, cache, batch-time, and preview-bonus handling."""
+        is_cached = bool(cache_hit or web_cache_hit)
+        if charge_time and not is_cached:
+            self.tool_seconds += elapsed
         if counted_as_recovery is None:
             is_recovery = (
                 not ok
@@ -516,13 +922,15 @@ class LoopBudget:
                 self.reads += 1
             if name in SEARCH_BUDGET_TOOLS:
                 self.searches += 1
-            if not web_cache_hit:
+            if not is_cached:
                 if name in WEB_SEARCH_BUDGET_TOOLS:
                     self.web_searches += 1
-                    self.web_seconds += elapsed
+                    if charge_time:
+                        self.web_seconds += elapsed
                 if name in WEB_FETCH_BUDGET_TOOLS:
                     self.web_fetches += 1
-                    self.web_seconds += elapsed
+                    if charge_time:
+                        self.web_seconds += elapsed
         return is_recovery
 
     def enforce_result_size(
@@ -585,6 +993,9 @@ class FileLoopState:
 
     read_cache: dict[tuple[str | int | None, ...], ToolOutput] = field(default_factory=dict)
     web_cache: dict[tuple[Any, ...], ToolOutput] = field(default_factory=dict)
+    turn_cache: dict[tuple[Any, ...], ToolOutput] = field(default_factory=dict)
+    plan_epochs: dict[str, int] = field(default_factory=dict)
+    inflight_events: dict[tuple[Any, ...], threading.Event] = field(default_factory=dict)
     patched_plan_id: str | None = None
     preview_ran: bool = False
     checks_ran: bool = False
@@ -592,6 +1003,35 @@ class FileLoopState:
     completed_tools: list[str] = field(default_factory=list)
     read_files: list[str] = field(default_factory=list)
     discovery_notes: list[str] = field(default_factory=list)
+    cache_hits: int = 0
+    timeout_count: int = 0
+
+    def get_cached(self, key: tuple[Any, ...] | None) -> ToolOutput | None:
+        if key is None:
+            return None
+        return self.turn_cache.get(key)
+
+    def put_cached(self, key: tuple[Any, ...] | None, output: ToolOutput) -> None:
+        if key is None or output.data.get("ok") is not True:
+            return
+        if len(self.turn_cache) >= 256 and key not in self.turn_cache:
+            try:
+                self.turn_cache.pop(next(iter(self.turn_cache)), None)
+            except StopIteration:
+                pass
+        self.turn_cache[key] = output
+
+    def invalidate_plan(self, plan_id: str) -> int:
+        """Increment workspace epoch for ``plan_id`` and purge stale cached entries for that plan."""
+        clean = str(plan_id or "").strip()
+        if not clean:
+            return 0
+        new_epoch = self.plan_epochs.get(clean, 0) + 1
+        self.plan_epochs[clean] = new_epoch
+        stale_keys = [k for k in self.turn_cache if len(k) >= 3 and k[2] == clean]
+        for k in stale_keys:
+            self.turn_cache.pop(k, None)
+        return new_epoch
 
     def record_completed(self, name: str) -> None:
         if name and name not in self.completed_tools:
@@ -1132,6 +1572,9 @@ class LoopResultBuilder:
     completed_tools: list[str] = field(default_factory=list)
     read_files: list[str] = field(default_factory=list)
     discovery_notes: list[str] = field(default_factory=list)
+    cache_hits: int = 0
+    timeout_count: int = 0
+    tool_timings_ms: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def safe_site_id(self) -> str | None:
@@ -1140,6 +1583,28 @@ class LoopResultBuilder:
     def record_completed_tool(self, name: str) -> None:
         if name and name not in self.completed_tools:
             self.completed_tools.append(name)
+
+    def record_timing(
+        self,
+        *,
+        tool: str,
+        elapsed_s: float,
+        ok: bool,
+        error_class: str | None = None,
+        cached: bool = False,
+    ) -> None:
+        """Record zero-PII tool timing entry (capped at 20 items)."""
+        if len(self.tool_timings_ms) >= 20:
+            return
+        self.tool_timings_ms.append(
+            {
+                "tool": str(tool),
+                "ms": int(max(0.0, float(elapsed_s)) * 1000),
+                "ok": bool(ok),
+                "error_class": error_class,
+                "cached": bool(cached),
+            }
+        )
 
     def update_from_output(
         self,
@@ -1195,6 +1660,11 @@ class LoopResultBuilder:
         read_files_tuple = tuple(self.read_files[-16:])
         theme_slug = self.review_meta.theme_slug
         notes_tuple = tuple(self.discovery_notes[-10:])
+        wall_seconds = float(self.budget.wall_seconds)
+        workflow_phase = dyn.phase if dyn is not None else None
+        cache_hits = int(self.cache_hits)
+        timeout_count = int(self.timeout_count)
+        timings_tuple = tuple(self.tool_timings_ms[:20])
         if not self.include_file_fields:
             return ToolLoopResult(
                 handled,
@@ -1218,6 +1688,11 @@ class LoopResultBuilder:
                 read_files=read_files_tuple,
                 theme_slug=theme_slug,
                 discovery_notes=notes_tuple,
+                wall_seconds=wall_seconds,
+                workflow_phase=workflow_phase,
+                cache_hits=cache_hits,
+                timeout_count=timeout_count,
+                tool_timings_ms=timings_tuple,
             )
         return ToolLoopResult(
             handled,
@@ -1249,6 +1724,11 @@ class LoopResultBuilder:
             read_files=read_files_tuple,
             theme_slug=theme_slug,
             discovery_notes=notes_tuple,
+            wall_seconds=wall_seconds,
+            workflow_phase=workflow_phase,
+            cache_hits=cache_hits,
+            timeout_count=timeout_count,
+            tool_timings_ms=timings_tuple,
         )
 
 
@@ -1263,8 +1743,13 @@ __all__ = [
     "PRIMARY_SHOT_ORDER",
     "ReviewMetaTracker",
     "TOOL_RESULT_BYTE_CAPS",
+    "TURN_IMMUTABLE_READ_TOOLS",
+    "WORKSPACE_SCOPED_READ_TOOLS",
+    "compact_file_loop_messages",
     "compact_older_file_messages",
+    "estimate_messages_tokens",
     "primary_attachment",
     "read_cache_key",
+    "turn_cache_key",
     "web_cache_key",
 ]

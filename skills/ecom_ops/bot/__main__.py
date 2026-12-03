@@ -31,6 +31,7 @@ from ecom_ops.bot.progress_events import (
     RESEARCH_PHASE_LABELS,
     LiveStatusBoard,
     ProgressEvent,
+    format_elapsed,
     mark_event_consumer,
     progress_event_from_research_event,
     sanitize_status_fragment,
@@ -73,10 +74,14 @@ _ACTION_CALLBACK = re.compile(
     r"product:desc:(?:0|[1-9]\d{0,11}):[01]|action:yes|escalate:yes|"
     r"wpfile:stage:fe-[a-f0-9]{12}|wpreview:stage:wr-[a-f0-9]{12}|"
     r"wpreview:push_draft:wr-[a-f0-9]{12}|"
+    r"wpreview:stg_(?:push|ok|no):wr-[a-f0-9]{12}|"
     r"proposal:yes:pr-[0-9a-f]{12})$",
     re.I,
 )
 _PROPOSAL_CALLBACK = re.compile(r"^proposal:yes:(pr-[0-9a-f]{12})$", re.I)
+_SINGLE_USE_CB_PREFIXES = ("clarify:", "qr:")
+_ACTIVE_LIVE_BOARDS_LOCK = threading.Lock()
+_ACTIVE_LIVE_BOARDS: dict[str, LiveStatusBoard] = {}
 
 _DEFAULT_RATE_LIMITER = PerChatRateLimiter()
 _XAI_WATCH_LOCK = threading.Lock()
@@ -1153,7 +1158,15 @@ _ACTION_LOCKS_GUARD = threading.Lock()
 def _action_lock_key(job: dict, handler: BotHandler) -> str:
     payload = job.get("payload") or {}
     data = str(payload.get("data") or "")
-    if data.startswith(("wpfile:stage:", "wpreview:stage:")):
+    if data.startswith(
+        (
+            "wpfile:stage:",
+            "wpreview:stage:",
+            "wpreview:stg_push:",
+            "wpreview:stg_ok:",
+            "wpreview:stg_no:",
+        )
+    ):
         return "wp-file-edits"
     if data == "action:yes":
         state = handler.store.get(job.get("chat_id")) or {}
@@ -1230,6 +1243,57 @@ def _release_delivery(job_id: str) -> None:
         _IN_FLIGHT_DELIVERIES.discard(job_id)
 
 
+def _resolve_job_display_title(
+    payload: dict[str, Any] | None,
+    store: TelegramJobStore | None,
+    chat_id: object,
+) -> str:
+    """Resolve a human-readable Swedish title for a job without exposing raw callback tokens."""
+    data_dict = payload if isinstance(payload, dict) else {}
+    stored_title = str(data_dict.get("display_title") or "").strip()
+    if stored_title:
+        return sanitize_status_fragment(stored_title, max_len=72)
+    text_val = str(data_dict.get("text") or "").strip()
+    if text_val:
+        return sanitize_status_fragment(text_val, max_len=72)
+    cb_data = str(data_dict.get("data") or "").strip()
+    if cb_data:
+        proposal: dict[str, Any] | None = None
+        prop_id = str(
+            data_dict.get("single_use_proposal_id") or data_dict.get("proposal_id") or ""
+        ).strip().lower()
+        if not prop_id:
+            parts = cb_data.split(":")
+            for part in parts:
+                low = part.strip().lower()
+                if re.fullmatch(r"(?:cl|qr|pr)-[0-9a-f]{12}", low):
+                    prop_id = low
+                    break
+        if prop_id and store is not None:
+            get_prop = getattr(store, "get_proposal", None)
+            if callable(get_prop):
+                try:
+                    proposal = _call_supported(get_prop, prop_id, chat_id=str(chat_id))
+                except Exception:
+                    proposal = None
+        resolved = TelegramJobStore.resolve_callback_display_title(cb_data, proposal)
+        if resolved:
+            return sanitize_status_fragment(resolved, max_len=72)
+        if cb_data.lower().startswith("clarify:"):
+            return "Bekräftad uppgift"
+        if cb_data.lower().startswith("qr:"):
+            return "Snabbval"
+        return sanitize_status_fragment(cb_data, max_len=72)
+    job_image_paths = [
+        str(p).strip()
+        for p in (data_dict.get("image_paths") or [])
+        if isinstance(p, str) and str(p).strip()
+    ]
+    if job_image_paths:
+        return "Skärmdump"
+    return ""
+
+
 def _deliver_job_result(token: str, store: TelegramJobStore, job: dict) -> bool:
     job_id = str(job["job_id"])
     if not _try_claim_delivery(job_id):
@@ -1247,17 +1311,7 @@ def _deliver_job_result(token: str, store: TelegramJobStore, job: dict) -> bool:
                 job = refreshed
         reply = _reply_from_result(job.get("result"))
         payload = job.get("payload") or {}
-        job_image_paths = [
-            str(p).strip()
-            for p in (payload.get("image_paths") or [])
-            if isinstance(p, str) and str(p).strip()
-        ]
-        title = sanitize_status_fragment(
-            payload.get("text")
-            or payload.get("data")
-            or ("Skärmdump" if job_image_paths else ""),
-            max_len=72,
-        )
+        title = _resolve_job_display_title(payload, store, job.get("chat_id"))
         live = _LiveTelegramTurn(
             token,
             job["chat_id"],
@@ -1383,12 +1437,7 @@ def _process_job(
         for p in (payload.get("image_paths") or [])
         if isinstance(p, str) and str(p).strip()
     ]
-    title = sanitize_status_fragment(
-        payload.get("text")
-        or payload.get("data")
-        or ("Skärmdump" if job_image_paths else ""),
-        max_len=72,
-    )
+    title = _resolve_job_display_title(payload, store, chat_id)
     live = _LiveTelegramTurn(
         token,
         chat_id,
@@ -1401,6 +1450,8 @@ def _process_job(
         reply_to_message_id=payload.get("source_message_id"),
         rate_limiter=_DEFAULT_RATE_LIMITER,
     )
+    with _ACTIVE_LIVE_BOARDS_LOCK:
+        _ACTIVE_LIVE_BOARDS[job_id] = live.board
     # A read job recovered after a crash is safe to replay. Remove its partial
     # answer draft and retain the status message so the user sees one resumed job.
     if job.get("answer_message_ids"):
@@ -1626,6 +1677,8 @@ def _process_job(
             # Result and Telegram message ids remain in SQLite for outbox retry.
             print(f"Telegram job {job_id[:8]} delivery deferred", file=sys.stderr)
     finally:
+        with _ACTIVE_LIVE_BOARDS_LOCK:
+            _ACTIVE_LIVE_BOARDS.pop(job_id, None)
         if delivery_claimed:
             _release_delivery(job_id)
 
@@ -2098,13 +2151,25 @@ def _control_reply(
         queued_count = sum(1 for item in jobs if item.get("state") == "queued")
         if active_list:
             lines = [f"Pågående jobb ({len(active_list)}):"]
+            now_wall = time.time()
             for item in active_list:
                 jid = str(item.get("job_id") or "")
-                events = store.events(jid, limit=3)
-                phase = events[-1]["summary"] if events else "Arbetet pågår"
-                lines.append(
-                    f"• #{jid[:8]} ({item.get('kind', 'read_turn')}): {phase}"
-                )
+                item_payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+                human_title = _resolve_job_display_title(item_payload, store, chat_id)
+                started_ts = item.get("started_at") or item.get("created_at")
+                elapsed_str = ""
+                if isinstance(started_ts, (int, float)) and started_ts > 0:
+                    elapsed_str = format_elapsed(max(0.0, now_wall - float(started_ts)))
+                with _ACTIVE_LIVE_BOARDS_LOCK:
+                    live_board = _ACTIVE_LIVE_BOARDS.get(jid)
+                if live_board is not None:
+                    phase = live_board.compact_phase_summary()
+                else:
+                    events = store.events(jid, limit=3)
+                    phase = events[-1]["summary"] if events else "Arbetet pågår"
+                kind_str = str(item.get("kind") or "read_turn")
+                label_bits = [bit for bit in (human_title or kind_str, elapsed_str) if bit]
+                lines.append(f"• #{jid[:8]} ({' · '.join(label_bits)}): {phase}")
             if queued_count:
                 lines.append(f"Köade jobb: {queued_count}")
             reply = BotReply(text="\n".join(lines))
@@ -2540,6 +2605,141 @@ def _lease_heartbeat_loop(
             _record_poller_error("telegram_poller", exc, label="lease_heartbeat")
 
 
+def _callback_dedup_kind(data: str) -> str:
+    """Return a zero-PII coarse category for callback dedup telemetry."""
+    low = str(data or "").strip().lower()
+    if low.startswith("clarify:"):
+        return "clarify"
+    if low.startswith("qr:"):
+        return "quick_reply"
+    if low.startswith("wpreview:"):
+        return "wpreview"
+    if low.startswith("wpfile:"):
+        return "wpfile"
+    if low.startswith("proposal:"):
+        return "proposal"
+    if low.startswith(("cases:", "order:", "product:", "action:", "escalate:")):
+        return "action"
+    return "callback"
+
+
+def _handle_accepted_update_feedback(
+    token: str,
+    handler: BotHandler,
+    store: TelegramJobStore,
+    update: dict[str, Any],
+    accepted: dict[str, Any],
+) -> None:
+    """Deliver immediate Telegram UX feedback for an accepted/deduped update."""
+    disposition = str(accepted.get("disposition") or "")
+    callback = update.get("callback_query") or {}
+    callback_id = callback.get("id")
+    cb_data = str(
+        accepted.get("callback_data") or callback.get("data") or ""
+    ).strip()
+    cb_low = cb_data.lower()
+    is_single_use_cb = bool(accepted.get("single_use_callback")) or cb_low.startswith(
+        _SINGLE_USE_CB_PREFIXES
+    )
+    is_duplicate = disposition in {"duplicate_callback", "duplicate_action"}
+
+    if callback_id:
+        cb_kwargs: dict[str, Any] = {
+            "_http_timeout": 4,
+            "callback_query_id": callback_id,
+        }
+        if is_duplicate:
+            cb_kwargs["text"] = "Redan startad — pågår…"
+        elif disposition == "queued" and cb_low.startswith(("clarify:go:", "clarify:pick:")):
+            cb_kwargs["text"] = "Startar…"
+        try:
+            _api(token, "answerCallbackQuery", **cb_kwargs)
+        except Exception:
+            pass
+
+    if is_duplicate:
+        try:
+            from ecom_ops.telemetry import Telemetry
+
+            tel_path = _resolve_store_data_dir(store) / "telemetry.jsonl"
+            Telemetry(path=tel_path).record(
+                action="telegram_callback_dedup",
+                site="telegram",
+                cost_usd=0.0,
+                meta={
+                    "kind": _callback_dedup_kind(cb_data),
+                    "reason": disposition,
+                },
+            )
+        except Exception:
+            pass
+        return
+
+    if disposition == "queued" and is_single_use_cb:
+        cb_msg = callback.get("message") if isinstance(callback.get("message"), dict) else {}
+        src_msg_id = accepted.get("source_message_id") or cb_msg.get("message_id")
+        cb_chat_id = accepted.get("chat_id") or (cb_msg.get("chat") or {}).get("id")
+        if cb_chat_id is not None and src_msg_id is not None:
+            try:
+                _api(
+                    token,
+                    "editMessageReplyMarkup",
+                    _http_timeout=4,
+                    chat_id=cb_chat_id,
+                    message_id=src_msg_id,
+                    reply_markup={"inline_keyboard": []},
+                )
+            except Exception:
+                pass
+
+    if disposition == "control" and accepted.get("control"):
+        _control_reply(token, handler, store, accepted["control"])
+    elif disposition == "steer":
+        try:
+            raw_jid = str(accepted.get("job_id") or "")
+            id8 = raw_jid[:16] if raw_jid.startswith("res-") else raw_jid[:8]
+            _send_reply(
+                token,
+                accepted["chat_id"],
+                BotReply(
+                    text=(
+                        f"↪ Styrning köad till pågående uppgift #{id8} "
+                        "(nästa säkra kontrollpunkt)."
+                    )
+                ),
+                reply_to_message_id=accepted.get("source_message_id"),
+            )
+        except Exception:
+            pass
+    elif disposition == "queued" and accepted.get("parallel") and not is_single_use_cb:
+        try:
+            id8 = str(accepted.get("job_id") or "")[:8]
+            _send_reply(
+                token,
+                accepted["chat_id"],
+                BotReply(
+                    text=(
+                        f"⚡ Startar ny parallell uppgift #{id8} "
+                        "bredvid pågående körning."
+                    )
+                ),
+                reply_to_message_id=accepted.get("source_message_id"),
+            )
+        except Exception:
+            pass
+    elif disposition == "overloaded":
+        msg = update.get("message") or {}
+        chat_id = (msg.get("chat") or {}).get("id")
+        if chat_id is not None:
+            _send_reply(
+                token,
+                chat_id,
+                BotReply(
+                    text="Jobbkön är full för den här chatten. Försök igen när ett jobb är klart."
+                ),
+            )
+
+
 def main() -> int:
     from ecom_ops.runtime_env import bootstrap_runtime
 
@@ -2642,62 +2842,7 @@ def main() -> int:
                         update,
                         image_paths=inbound_images or None,
                     )
-                    callback = update.get("callback_query") or {}
-                    callback_id = callback.get("id")
-                    if callback_id:
-                        try:
-                            _api(
-                                token,
-                                "answerCallbackQuery",
-                                _http_timeout=4,
-                                callback_query_id=callback_id,
-                            )
-                        except Exception:
-                            pass
-                    if accepted.get("disposition") == "control" and accepted.get("control"):
-                        _control_reply(token, handler, store, accepted["control"])
-                    elif accepted.get("disposition") == "steer":
-                        try:
-                            raw_jid = str(accepted.get("job_id") or "")
-                            id8 = raw_jid[:16] if raw_jid.startswith("res-") else raw_jid[:8]
-                            _send_reply(
-                                token,
-                                accepted["chat_id"],
-                                BotReply(
-                                    text=(
-                                        f"↪ Styrning köad till pågående uppgift #{id8} "
-                                        "(nästa säkra kontrollpunkt)."
-                                    )
-                                ),
-                                reply_to_message_id=accepted.get("source_message_id"),
-                            )
-                        except Exception:
-                            pass
-                    elif accepted.get("disposition") == "queued" and accepted.get("parallel"):
-                        try:
-                            id8 = str(accepted.get("job_id") or "")[:8]
-                            _send_reply(
-                                token,
-                                accepted["chat_id"],
-                                BotReply(
-                                    text=(
-                                        f"⚡ Startar ny parallell uppgift #{id8} "
-                                        "bredvid pågående körning."
-                                    )
-                                ),
-                                reply_to_message_id=accepted.get("source_message_id"),
-                            )
-                        except Exception:
-                            pass
-                    elif accepted.get("disposition") == "overloaded":
-                        msg = update.get("message") or {}
-                        chat_id = (msg.get("chat") or {}).get("id")
-                        if chat_id is not None:
-                            _send_reply(
-                                token,
-                                chat_id,
-                                BotReply(text="Jobbkön är full för den här chatten. Försök igen när ett jobb är klart."),
-                            )
+                    _handle_accepted_update_feedback(token, handler, store, update, accepted)
                 _service_pending_controls(token, handler, store)
                 _sync_research_updates(token, handler, store)
             except TimeoutError as exc:

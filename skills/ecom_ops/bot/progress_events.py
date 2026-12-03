@@ -79,6 +79,18 @@ def format_elapsed(seconds: float | None) -> str:
     return f"{mins}m {secs:02d}s"
 
 
+_ALLOWED_WORKFLOW_PHASES = frozenset(
+    {"discovery", "workspace_open", "authoring", "verification"}
+)
+
+_WORKFLOW_PHASE_PILLS: dict[str, str] = {
+    "discovery": "🧭 Inspektion",
+    "workspace_open": "🛠 Bygger",
+    "authoring": "🛠 Bygger",
+    "verification": "🧪 Verifierar",
+}
+
+
 @dataclass(frozen=True)
 class ProgressEvent:
     """Structured progress update for a named tool step or model phase."""
@@ -99,6 +111,9 @@ class ProgressEvent:
     batch_id: str | None = None
     batch_size: int | None = None
     budget_extended_to: int | None = None
+    workflow_phase: str | None = None
+    cache_hit: bool = False
+    time_budget_s: int | None = None
 
     def sanitized(self) -> ProgressEvent:
         try:
@@ -126,6 +141,17 @@ class ProgressEvent:
                     budget_ext_val = min(999, parsed_ext)
             except (TypeError, ValueError):
                 budget_ext_val = None
+        wf_phase_raw = str(self.workflow_phase or "").strip().lower()
+        wf_phase_val = wf_phase_raw if wf_phase_raw in _ALLOWED_WORKFLOW_PHASES else None
+        cache_hit_val = bool(self.cache_hit)
+        time_budget_val: int | None = None
+        if self.time_budget_s is not None and not isinstance(self.time_budget_s, bool):
+            try:
+                parsed_tb = int(self.time_budget_s)
+                if parsed_tb >= 1:
+                    time_budget_val = min(3600, parsed_tb)
+            except (TypeError, ValueError):
+                time_budget_val = None
         return replace(
             self,
             step_id=sanitize_status_fragment(self.step_id, max_len=80) or "step",
@@ -161,6 +187,9 @@ class ProgressEvent:
             batch_id=batch_id_val,
             batch_size=batch_size_val,
             budget_extended_to=budget_ext_val,
+            workflow_phase=wf_phase_val,
+            cache_hit=cache_hit_val,
+            time_budget_s=time_budget_val,
         )
 
 
@@ -335,6 +364,7 @@ def format_progress_line(event: ProgressEvent) -> str:
     dur = ""
     if ev.elapsed_ms is not None and ev.elapsed_ms >= 0:
         dur = f" · {format_elapsed(ev.elapsed_ms / 1000.0)}"
+    cache_tag = " ⚡ cache" if ev.cache_hit else ""
 
     if _is_budget_extension_event(ev):
         ext_label = label if label and label != "Steg" else "Stegbudget utökad"
@@ -349,21 +379,21 @@ def format_progress_line(event: ProgressEvent) -> str:
 
     if ev.phase in {"started", "running"} or ev.phase in RESEARCH_PHASE_LABELS:
         tail = ev.outcome or "pågår…"
-        return f"{icon} {step_prefix}{label}{retry_tag}{meta} — {tail}{dur}"
+        return f"{icon} {step_prefix}{label}{retry_tag}{meta} — {tail}{dur}{cache_tag}"
     if ev.phase == "failed":
         err = f" ({ev.error_class})" if ev.error_class else ""
         tail = ev.outcome or f"misslyckades{err}"
         if err and ev.error_class not in tail:
             tail = f"{tail}{err}"
-        return f"{icon} {step_prefix}{label}{retry_tag}{meta} — {tail}{dur}"
+        return f"{icon} {step_prefix}{label}{retry_tag}{meta} — {tail}{dur}{cache_tag}"
     if ev.phase == "skipped":
         tail = ev.outcome or "ej körd"
-        return f"{icon} {step_prefix}{label}{retry_tag}{meta} — {tail}{dur}"
+        return f"{icon} {step_prefix}{label}{retry_tag}{meta} — {tail}{dur}{cache_tag}"
     if ev.phase in {"steer", "route_switch", "info"}:
         tail = f": {ev.outcome}" if ev.outcome else ""
-        return f"{icon} {step_prefix}{label}{retry_tag}{meta}{tail}{dur}"
+        return f"{icon} {step_prefix}{label}{retry_tag}{meta}{tail}{dur}{cache_tag}"
     tail = ev.outcome or "resultat mottaget"
-    return f"{icon} {step_prefix}{label}{retry_tag}{meta} — {tail}{dur}"
+    return f"{icon} {step_prefix}{label}{retry_tag}{meta} — {tail}{dur}{cache_tag}"
 
 
 def mark_event_consumer(fn: Callable[[Any], None]) -> Callable[[Any], None]:
@@ -438,6 +468,10 @@ class LiveStatusBoard:
         self.effective_step_total: int | None = None
         self.budget_extensions: int = 0
         self._counted_budget_ext_ids: set[str] = set()
+        self.workflow_phase: str | None = None
+        self.time_budget_s: int | None = None
+        self._has_wp_tool_activity: bool = False
+        self._has_tool_activity: bool = False
         self.terminal_line: str = ""
         self.finished_ok: bool | None = None
 
@@ -473,6 +507,14 @@ class LiveStatusBoard:
         ts = now if now is not None else time.monotonic()
         if isinstance(item, ProgressEvent):
             ev = item.sanitized()
+            if ev.workflow_phase:
+                self.workflow_phase = ev.workflow_phase
+            if ev.time_budget_s is not None:
+                self.time_budget_s = ev.time_budget_s
+            if ev.tool.startswith("wp_") or ev.tool == "wp_loop_controller":
+                self._has_wp_tool_activity = True
+            elif ev.tool not in {"model_router", "steer", "tool", ""}:
+                self._has_tool_activity = True
             if ev.phase == "steer":
                 self.steer_count += 1
             is_budget_ext = _is_budget_extension_event(ev)
@@ -774,8 +816,32 @@ class LiveStatusBoard:
             "research": "Djupresearch",
         }
         kind_label = kind_labels.get(self.kind, self.kind)
+        if self.kind == "callback":
+            if self._has_wp_tool_activity:
+                kind_label = "WordPress-sandlåda"
+            elif self._has_tool_activity:
+                kind_label = "Analys & verktyg"
         badge = f"#{self.job_id}" if self.job_id else ""
-        header_parts = [p for p in [f"⚡ Azom Live {badge}".strip(), kind_label, format_elapsed(elapsed)] if p]
+        phase_pill = (
+            _WORKFLOW_PHASE_PILLS.get(self.workflow_phase or "", "")
+            if not self.terminal_line
+            else ""
+        )
+        time_display = (
+            f"tid {format_elapsed(elapsed)}/{self.time_budget_s}s"
+            if (self.time_budget_s is not None and not self.terminal_line)
+            else format_elapsed(elapsed)
+        )
+        header_parts = [
+            p
+            for p in [
+                f"⚡ Azom Live {badge}".strip(),
+                kind_label,
+                phase_pill,
+                time_display,
+            ]
+            if p
+        ]
         lines.append(" · ".join(header_parts))
         if self.title:
             lines.append(f"Uppgift: {self.title}")

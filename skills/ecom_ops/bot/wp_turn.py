@@ -1598,6 +1598,48 @@ class WpLoopOutcome:
     task_scratchpad: dict[str, Any] | None = None
     preview_rendered_changes: bool | None = None
     visual_health_ok: bool | None = None
+    tool_seconds: float = 0.0
+    wall_seconds: float = 0.0
+    workflow_phase: str | None = None
+    cache_hits: int = 0
+    timeout_count: int = 0
+    tool_timings_ms: tuple[dict[str, Any], ...] = ()
+
+
+_SAFE_TOOL_TIMING_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]")
+_ALLOWED_WP_PHASES = frozenset({"discovery", "workspace_open", "authoring", "verification"})
+
+
+def _sanitize_tool_timings_ms(raw: Any, *, max_items: int = 20) -> tuple[dict[str, Any], ...]:
+    """Return a bounded, strictly zero-PII tuple of per-tool latency summaries."""
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    out: list[dict[str, Any]] = []
+    for item in raw[:max_items]:
+        if not isinstance(item, dict):
+            continue
+        raw_tool = str(item.get("tool") or "").strip()
+        tool = _SAFE_TOOL_TIMING_NAME_RE.sub("", raw_tool)[:60]
+        if not tool:
+            continue
+        raw_ms = item.get("ms")
+        ms_val = 0
+        if isinstance(raw_ms, (int, float)) and not isinstance(raw_ms, bool):
+            ms_val = max(0, min(3_600_000, int(round(raw_ms))))
+        ok_val = bool(item.get("ok", True))
+        raw_err = str(item.get("error_class") or "").strip()
+        err_val = _SAFE_TOOL_TIMING_NAME_RE.sub("", raw_err)[:60]
+        cached_val = bool(item.get("cached", False))
+        out.append(
+            {
+                "tool": tool,
+                "ms": ms_val,
+                "ok": ok_val,
+                "error_class": err_val,
+                "cached": cached_val,
+            }
+        )
+    return tuple(out)
 
 
 _MSG_TOOL_NAME_RE = re.compile(
@@ -2307,6 +2349,33 @@ def dispatch_wp_tool_loop(
         str(r).strip() for r in raw_ext_reasons if str(r or "").strip()
     )
     breaker_tripped = str(getattr(wp_loop, "breaker_tripped", None) or "").strip() or None
+    raw_tool_seconds = getattr(wp_loop, "tool_seconds", 0.0)
+    tool_seconds = (
+        max(0.0, round(float(raw_tool_seconds), 3))
+        if isinstance(raw_tool_seconds, (int, float)) and not isinstance(raw_tool_seconds, bool)
+        else 0.0
+    )
+    raw_wall_seconds = getattr(wp_loop, "wall_seconds", 0.0)
+    wall_seconds = (
+        max(0.0, round(float(raw_wall_seconds), 3))
+        if isinstance(raw_wall_seconds, (int, float)) and not isinstance(raw_wall_seconds, bool)
+        else 0.0
+    )
+    raw_wf_phase = str(getattr(wp_loop, "workflow_phase", None) or "").strip().lower()
+    workflow_phase = raw_wf_phase if raw_wf_phase in _ALLOWED_WP_PHASES else None
+    raw_cache_hits = getattr(wp_loop, "cache_hits", 0)
+    cache_hits = (
+        max(0, int(raw_cache_hits))
+        if isinstance(raw_cache_hits, int) and not isinstance(raw_cache_hits, bool)
+        else 0
+    )
+    raw_timeout_count = getattr(wp_loop, "timeout_count", 0)
+    timeout_count = (
+        max(0, int(raw_timeout_count))
+        if isinstance(raw_timeout_count, int) and not isinstance(raw_timeout_count, bool)
+        else 0
+    )
+    tool_timings_ms = _sanitize_tool_timings_ms(getattr(wp_loop, "tool_timings_ms", ()))
 
     return WpLoopOutcome(
         handled=True,
@@ -2328,6 +2397,12 @@ def dispatch_wp_tool_loop(
         task_scratchpad=final_scratchpad,
         preview_rendered_changes=preview_rendered_changes,
         visual_health_ok=visual_health_ok,
+        tool_seconds=tool_seconds,
+        wall_seconds=wall_seconds,
+        workflow_phase=workflow_phase,
+        cache_hits=cache_hits,
+        timeout_count=timeout_count,
+        tool_timings_ms=tool_timings_ms,
     )
 
 

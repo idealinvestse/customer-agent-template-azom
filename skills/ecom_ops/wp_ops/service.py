@@ -24,6 +24,7 @@ from ecom_ops.wp_ops.backup import BackupProvider, BackupService, MockBackup
 from ecom_ops.wp_ops.config import data_dir_path
 from ecom_ops.wp_ops.connectors import MockRest, MockUptime, RestConnector, UptimeConnector
 from ecom_ops.wp_ops.file_changes import FileChangeOps
+from ecom_ops.wp_ops.file_plans import RawFileReadCache
 from ecom_ops.wp_ops.files import FileEditor
 from ecom_ops.wp_ops.health import HealthChecker
 from ecom_ops.wp_ops.locks import hold_site as _hold_site
@@ -77,6 +78,11 @@ class WpOpsService:
         self.rest = rest or MockRest()
         self.backup = backup or MockBackup()
         self.clock = clock or (lambda: datetime.now(UTC))
+        self._raw_read_cache = RawFileReadCache()
+
+    def clear_read_cache(self) -> None:
+        """Clear the bounded short-TTL raw file read cache on this service instance."""
+        self._raw_read_cache.clear()
 
     def _policy(self) -> WpOpsPolicy:
         return WpOpsPolicy(
@@ -202,6 +208,7 @@ class WpOpsService:
 
             return build_file_transport(site, self.data_dir)
 
+        factory_token = id(self.files_factory) if self.files_factory is not None else 0
         return FileEditor(
             registry_path=self.registry_path,
             store=self.store,
@@ -210,6 +217,8 @@ class WpOpsService:
             audit=self._audit_raw,
             need=self._need,
             lock=_site_lock,
+            read_cache=self._raw_read_cache,
+            factory_token=factory_token,
         )
 
     def _file_changes(self) -> FileChangeOps:

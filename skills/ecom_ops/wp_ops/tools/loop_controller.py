@@ -29,6 +29,8 @@ class WpLoopController:
     preview_verified: bool = False
     attempted_mutations: set[tuple[str, str | None, str]] = field(default_factory=set)
     dynamic: DynamicLoopController | None = None
+    site_id: str | None = None
+    active_plan_id: str | None = None
 
     def allow_mutation(self, tool: str, site: str | None, arguments: dict[str, Any]) -> bool:
         """Reserve before dispatch: even a failed response may have changed the workspace."""
@@ -44,18 +46,35 @@ class WpLoopController:
 
     def status(self, phase: str, label: str, next_step: str) -> None:
         from ecom_ops.bot.progress_events import ProgressEvent, emit_progress
+        from ecom_ops.wp_ops.tools.loops import _build_progress_event
 
-        emit_progress(self.progress, ProgressEvent(
-            step_id="wp-file-controller",
-            tool="wp_loop_controller",
-            label=label,
-            phase=phase,
-            outcome=next_step,
-        ))
+        emit_progress(
+            self.progress,
+            _build_progress_event(
+                ProgressEvent,
+                step_id="wp-file-controller",
+                tool="wp_loop_controller",
+                label=label,
+                phase=phase,
+                outcome=next_step,
+                workflow_phase=(self.dynamic.phase if self.dynamic is not None else None),
+            ),
+        )
 
     def emit_budget_extension(self, ext: BudgetExtension) -> None:
         from ecom_ops.bot.progress_events import ProgressEvent, emit_progress
         from ecom_ops.wp_ops.tools.loops import _build_progress_event
+
+        time_part = ""
+        time_budget_s: int | None = None
+        if ext.new_max_tool_seconds is not None:
+            time_budget_s = int(round(ext.new_max_tool_seconds))
+        if (
+            ext.old_max_tool_seconds is not None
+            and ext.new_max_tool_seconds is not None
+            and ext.new_max_tool_seconds > ext.old_max_tool_seconds
+        ):
+            time_part = f" · {int(round(ext.old_max_tool_seconds))}s → {int(round(ext.new_max_tool_seconds))}s"
 
         emit_progress(
             self.progress,
@@ -67,23 +86,28 @@ class WpLoopController:
                 phase="info",
                 step_total=ext.new_max_calls,
                 budget_extended_to=ext.new_max_calls,
-                outcome=f"{ext.old_max_calls} → {ext.new_max_calls} ({ext.label_sv})",
+                outcome=f"{ext.old_max_calls} → {ext.new_max_calls}{time_part} ({ext.label_sv})",
+                workflow_phase=ext.phase,
+                time_budget_s=time_budget_s,
             ),
         )
 
     def emit_breaker_stop(self, breaker_reason: str, detail: str | None = None) -> None:
         from ecom_ops.bot.progress_events import ProgressEvent, emit_progress
+        from ecom_ops.wp_ops.tools.loops import _build_progress_event
 
         label = "Loop-skydd aktiverat" if breaker_reason == "anti_loop" else "Stagnationsskydd aktiverat"
         emit_progress(
             self.progress,
-            ProgressEvent(
+            _build_progress_event(
+                ProgressEvent,
                 step_id="wp-file-controller",
                 tool="wp_loop_controller",
                 label=label,
                 phase="failed",
                 outcome=detail or breaker_reason,
                 error_class=breaker_reason,
+                workflow_phase=(self.dynamic.phase if self.dynamic is not None else None),
             ),
         )
 
@@ -95,9 +119,15 @@ class WpLoopController:
         return True
 
     def observe(self, tool: str, data: dict[str, Any], *, site: str | None, has_render: bool = False) -> None:
-        if not self.require_page_preview or not site or data.get("ok") is not True:
+        if isinstance(site, str) and site.strip():
+            self.site_id = site.strip()
+        if data.get("ok") is not True:
             return
         plan = data.get("plan_id")
+        if isinstance(plan, str) and REVIEW_PLAN_RE.fullmatch(plan):
+            self.active_plan_id = plan
+        if not self.require_page_preview or not site:
+            return
         if not isinstance(plan, str) or not REVIEW_PLAN_RE.fullmatch(plan):
             return
         if tool == "wp_workspace_page_draft" and isinstance(data.get("page_draft"), dict):
@@ -115,7 +145,21 @@ class WpLoopController:
             return "Rendera en förhandsvisning av det sparade sidutkastet."
         if self.require_page_preview:
             return "Hämta underlag och spara ett sidutkast i en isolerad arbetsyta."
-        return "Välj nästa konkreta, behörighetskontrollerade WordPress-steg."
+        site = self.site_id or self.draft_site or "sajten"
+        dyn = self.dynamic
+        if dyn is not None:
+            unverified = sorted(dyn.unverified_plans)
+            if unverified:
+                return f"Förhandsvisar och kör kontroller för {unverified[-1]}."
+            plan = self.active_plan_id or (sorted(dyn.opened_plans)[-1] if dyn.opened_plans else None)
+            if dyn.phase == "verification" and plan:
+                return f"Slutför verifiering av {plan}."
+            if dyn.phase == "authoring" and plan:
+                return f"Förhandsvisar och kör kontroller för {plan}."
+            if dyn.phase == "workspace_open" and plan:
+                return f"Applicerar ändring i isolerad arbetsyta {plan}."
+            return f"Inspekterar målobjekt och tema på {site}."
+        return f"Inspekterar målobjekt och tema på {site}."
 
     def partial(self, reason: str | None = None, *, emit_status: bool = True) -> str:
         if self.require_page_preview:

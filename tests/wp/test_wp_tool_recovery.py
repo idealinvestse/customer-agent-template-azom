@@ -345,6 +345,8 @@ def test_preview_page_focus_schema_validation_and_forwarding(
         "focus_selector",
         "focus_text",
         "full_page",
+        "mode",
+        "viewports",
         "reuse_live_baseline",
         "preview_shim",
     }

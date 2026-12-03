@@ -6,6 +6,7 @@ public/test-imported symbols and monkeypatch hooks on this module.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -111,6 +112,9 @@ def capture_preview(
     target_url: str | None = None,
     preview_kind_override: str | None = None,
     extra_preview_meta: dict[str, Any] | None = None,
+    viewports: Sequence[str] | None = None,
+    skip_visible_focus_crop: bool = False,
+    css_selectors_for_count: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Render live / overlay HTML revisions in headless Chrome with read-only Fetch interception."""
     return _preview_capture.capture_preview(
@@ -128,6 +132,9 @@ def capture_preview(
         target_url=target_url,
         preview_kind_override=preview_kind_override,
         extra_preview_meta=extra_preview_meta,
+        viewports=viewports,
+        skip_visible_focus_crop=skip_visible_focus_crop,
+        css_selectors_for_count=css_selectors_for_count,
     )
 
 
@@ -137,7 +144,9 @@ def inspect_element(
     path: str = "/",
     html_override: str | None = None,
     selector: str | None = None,
+    selectors: list[str] | None = None,
     text: str | None = None,
+    viewports: list[str] | None = None,
     browser_binary: str | None = None,
     timeout_s: float = 30.0,
     target_url: str | None = None,
@@ -148,7 +157,9 @@ def inspect_element(
         path=path,
         html_override=html_override,
         selector=selector,
+        selectors=selectors,
         text=text,
+        viewports=viewports,
         browser_binary=browser_binary,
         timeout_s=timeout_s,
         target_url=target_url,

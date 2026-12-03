@@ -7,6 +7,7 @@ previews to ``review.preview_coordinator``, and HITL deploys to ``review.deploy`
 from __future__ import annotations
 
 import contextlib
+import difflib
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -868,7 +869,84 @@ class ReviewPlans:
             use_str_error=True,
         )
 
-    def workspace_status(self, site_id: str, plan_id: str, *, actor: str) -> WpOpsResult:
+    @staticmethod
+    def _workspace_diff_stats(root: Path) -> tuple[list[dict[str, Any]], int, int]:
+        """Compute per-file ``+added/-removed`` line counts without exposing raw file content."""
+        base_files = dict(iter_files(root / "base"))
+        work_files = dict(iter_files(root / "work"))
+        rows: list[dict[str, Any]] = []
+        total_added = 0
+        total_removed = 0
+        for rel in sorted(set(base_files) | set(work_files)):
+            old_b = base_files.get(rel)
+            new_b = work_files.get(rel)
+            if old_b == new_b:
+                continue
+            change = "created" if old_b is None else "deleted" if new_b is None else "modified"
+            old_lines = old_b.decode("utf-8", errors="replace").splitlines() if old_b is not None else []
+            new_lines = new_b.decode("utf-8", errors="replace").splitlines() if new_b is not None else []
+            added = 0
+            removed = 0
+            if change == "created":
+                added = len(new_lines)
+            elif change == "deleted":
+                removed = len(old_lines)
+            else:
+                matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+                for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+                    if tag in {"replace", "insert"}:
+                        added += j2 - j1
+                    if tag in {"replace", "delete"}:
+                        removed += i2 - i1
+            total_added += added
+            total_removed += removed
+            rows.append(
+                {
+                    "path": rel,
+                    "change": change,
+                    "added": added,
+                    "removed": removed,
+                }
+            )
+        return rows, total_added, total_removed
+
+    @staticmethod
+    def _next_required_step(
+        plan: dict[str, Any],
+        *,
+        changed_count: int,
+        has_preview: bool,
+        staging_ready: bool,
+    ) -> str:
+        status = str(plan.get("status") or "")
+        if status in {"deployed", "verified"}:
+            return "done"
+        if status in _TERMINAL or status == "rolled_back" or plan.get("superseded_by"):
+            return "open_new_workspace"
+        if status == "staging_approved":
+            return "promote_to_production"
+        if status == "staging_deployed":
+            return "human_staging_approval"
+        if status == "staged":
+            return "verify_staging"
+        if changed_count == 0:
+            return "make_workspace_changes"
+        if status == "tests_failed":
+            return "fix_failed_checks"
+        if staging_ready:
+            return "deploy_to_staging"
+        if status != "tests_passed":
+            return "run_checks" if has_preview else "preview_and_run_checks"
+        return "review_and_stage"
+
+    def workspace_status(
+        self,
+        site_id: str,
+        plan_id: str,
+        *,
+        actor: str,
+        include_diff_summary: bool = False,
+    ) -> WpOpsResult:
         """Return workspace status, changed file list, and check summary."""
         denied = self._need(actor, Permission.WP_OPS_READ, action="wp_review_status")
         if denied is not None:
@@ -888,11 +966,73 @@ class ReviewPlans:
                 site_id=site_id,
                 status="not_resumable",
             )
+        root: Path | None = None
         try:
-            changed = list_work_changes(workspace_root(self.data_dir, site_id, plan_id))
+            root = workspace_root(self.data_dir, site_id, plan_id)
         except ReviewError:
-            changed = []
+            root = None
+
+        diff_summary_meta: dict[str, int] | None = None
+        if include_diff_summary and root is not None:
+            changed, total_added, total_removed = self._workspace_diff_stats(root)
+            diff_summary_meta = {
+                "files_changed": len(changed),
+                "total_added": total_added,
+                "total_removed": total_removed,
+            }
+        else:
+            changed = list_work_changes(root) if root is not None else []
+
         pub = self._public(plan)
+        extra_fields: dict[str, Any] = {}
+        if include_diff_summary:
+            from ecom_ops.bot.dashboard_links import sandbox_preview_url
+
+            preview_meta = preview_coordinator.read_preview_meta(self.data_dir, site_id, plan_id)
+            raw_pv_json = (
+                preview_coordinator.load_workspace_json(
+                    root / "artifacts", "preview.json", max_bytes=512 * 1024
+                )
+                if root is not None
+                else None
+            )
+            screenshots = (
+                preview_coordinator.list_artifact_pngs(root / "artifacts")
+                if root is not None
+                else []
+            )
+            has_preview_html = self.safe_preview_html_path(site_id, plan_id) is not None
+            raw_vh = raw_pv_json.get("visual_health") if isinstance(raw_pv_json, dict) else None
+            visual_health_ok: bool | None = (
+                preview_coordinator._evaluate_visual_health_ok(raw_vh)
+                if isinstance(raw_vh, dict)
+                else None
+            )
+            preview_rendered = bool(has_preview_html or screenshots)
+            ready, ready_reason = self.staging_readiness(plan, changed_count=len(changed))
+            extra_fields["diff_summary"] = diff_summary_meta or {
+                "files_changed": len(changed),
+                "total_added": 0,
+                "total_removed": 0,
+            }
+            extra_fields["preview_status"] = {
+                "preview_url": sandbox_preview_url(site_id, plan_id),
+                "preview_html_ready": has_preview_html,
+                "preview_rendered_changes": preview_rendered,
+                "visual_health_ok": visual_health_ok,
+                "screenshots": screenshots,
+                "preview_kind": str(preview_meta.get("preview_kind") or ""),
+                "path": str(preview_meta.get("path") or plan.get("preview_path") or ""),
+            }
+            extra_fields["staging_ready"] = ready
+            extra_fields["staging_reason"] = ready_reason
+            extra_fields["next_required_step"] = self._next_required_step(
+                plan,
+                changed_count=len(changed),
+                has_preview=preview_rendered,
+                staging_ready=ready,
+            )
+
         return _ok(
             "Arbetsytestatus.",
             plan_id=plan_id,
@@ -919,6 +1059,7 @@ class ReviewPlans:
             ],
             review_path=plan.get("review_path"),
             login_required=True,
+            **extra_fields,
         )
 
     def get(self, plan_id: str, *, site_id: str | None = None) -> dict[str, Any] | None:
@@ -1120,6 +1261,9 @@ class ReviewPlans:
         focus_text: str | None = None,
         full_page: bool = False,
         reuse_live_baseline: bool = True,
+        preview_shim: dict[str, Any] | None = None,
+        mode: str = "full",
+        viewports: list[str] | None = None,
     ) -> WpOpsResult:
         return preview_coordinator.live_preview(
             self,
@@ -1132,6 +1276,9 @@ class ReviewPlans:
             focus_text=focus_text,
             full_page=full_page,
             reuse_live_baseline=reuse_live_baseline,
+            preview_shim=preview_shim,
+            mode=mode,
+            viewports=viewports,
         )
 
     def build_variant_comparison(

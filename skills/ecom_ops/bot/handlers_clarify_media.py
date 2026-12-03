@@ -18,6 +18,7 @@ from ecom_ops.bot.change_clarifier import (
     build_clarified_request_message,
     build_fallback_clarification,
     detect_change_ambiguity,
+    has_explicit_clarify_target,
     render_clarification_message,
 )
 from ecom_ops.bot.chat_agent import (
@@ -669,13 +670,23 @@ class ClarifyMediaMixin:
             if clarify_id:
                 self._consume_clarification(chat_id, clarify_id)
             self._clear_clarify_flow(chat_id)
+            auto_confirmed = (
+                round_num >= max_rounds
+                or (
+                    active_dialog_kind != "research"
+                    and (
+                        (round_num >= 1 and has_explicit_clarify_target(text))
+                        or (round_num >= 2 and len((text or "").strip()) >= 12)
+                    )
+                )
+            )
             return self._execute_clarified_step(
                 chat_id,
                 message=text,
                 original_request=original_request,
                 picks=append_note_fn(prior_picks, text),
                 round_num=round_num + 1,
-                confirmed=round_num >= max_rounds,
+                confirmed=auto_confirmed,
                 extra_note=text,
                 proposal=proposal,
                 image_paths=stored_images or None,
@@ -734,13 +745,23 @@ class ClarifyMediaMixin:
             if clarify_id:
                 self._consume_clarification(chat_id, clarify_id)
             self._clear_clarify_flow(chat_id)
+            auto_confirmed = (
+                round_num >= max_rounds
+                or (
+                    active_dialog_kind != "research"
+                    and (
+                        (round_num >= 1 and has_explicit_clarify_target(text))
+                        or (round_num >= 2 and len((text or "").strip()) >= 12)
+                    )
+                )
+            )
             return self._execute_clarified_step(
                 chat_id,
                 message=text,
                 original_request=original_request,
                 picks=append_note_fn(prior_picks, text),
                 round_num=round_num + 1,
-                confirmed=round_num >= max_rounds,
+                confirmed=auto_confirmed,
                 extra_note=text,
                 proposal=proposal,
                 image_paths=stored_images or None,
@@ -771,13 +792,23 @@ class ClarifyMediaMixin:
                     task_id=task_id,
                 )
             self._clear_clarify_flow(chat_id)
+            auto_confirmed = (
+                round_num >= max_rounds
+                or (
+                    active_dialog_kind != "research"
+                    and (
+                        (round_num >= 1 and has_explicit_clarify_target(text))
+                        or (round_num >= 2 and len((text or "").strip()) >= 12)
+                    )
+                )
+            )
             return self._execute_clarified_step(
                 chat_id,
                 message=text,
                 original_request=original_request,
                 picks=append_note_fn(prior_picks, text),
                 round_num=round_num + 1,
-                confirmed=round_num >= max_rounds,
+                confirmed=auto_confirmed,
                 extra_note=text,
                 proposal=proposal,
                 image_paths=stored_images or None,

@@ -55,7 +55,7 @@ _RATE_LIMIT_ERROR_CODES = frozenset(
     {"rate_limit_exceeded", "insufficient_quota", "usage_limit_reached", "plan_limit_exceeded"}
 )
 _UNKNOWN_MODEL_ERROR_CODES = frozenset(
-    {"model_not_found", "invalid_model", "unsupported_model"}
+    {"model_not_found", "invalid_model", "unsupported_model", "model_not_supported", "not_found"}
 )
 _SAFE_CODE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -1170,12 +1170,19 @@ class OpenAIChatGPTOAuthRoute:
                     resp_obj = event.get("response") if isinstance(event.get("response"), dict) else {}
                     err_obj = event.get("error") if isinstance(event.get("error"), dict) else resp_obj.get("error")
                     safe_code = ""
+                    safe_param = ""
                     if isinstance(err_obj, dict):
                         safe_code = _safe_error_code(err_obj.get("code") or err_obj.get("type"))
+                        safe_param = _safe_error_code(err_obj.get("param"))
                     if safe_code in _RATE_LIMIT_ERROR_CODES:
                         raise ModelRateLimitError(
                             "ChatGPT Responses rate limit reached",
                             code=safe_code,
+                        )
+                    if safe_code in _UNKNOWN_MODEL_ERROR_CODES or safe_param == "model":
+                        raise ModelUnavailableError(
+                            "ChatGPT Responses model unavailable",
+                            code="unknown_model",
                         )
                     raise ModelUnavailableError(
                         "ChatGPT Responses stream failed",
@@ -1242,6 +1249,8 @@ class OpenAIChatGPTOAuthRoute:
             if response.status_code != 400:
                 break
             err_code, err_param = _extract_response_error_meta(response)
+            if err_code in _UNKNOWN_MODEL_ERROR_CODES or err_param == "model":
+                break
             drop_keys: tuple[str, ...] = ()
             if "tools" in payload and (
                 err_param in {"tools", "tool_choice"}
@@ -1280,9 +1289,9 @@ class OpenAIChatGPTOAuthRoute:
             raise ModelAuthError("ChatGPT Responses authorization denied", code="forbidden")
         if response.status_code >= 400:
             status = response.status_code
-            err_code, _ = _extract_response_error_meta(response)
+            err_code, err_param = _extract_response_error_meta(response)
             response.close()
-            if status == 404 or err_code in _UNKNOWN_MODEL_ERROR_CODES:
+            if status == 404 or err_code in _UNKNOWN_MODEL_ERROR_CODES or err_param == "model":
                 code = "unknown_model"
             else:
                 code = err_code or f"http_{status}"

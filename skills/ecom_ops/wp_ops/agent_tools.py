@@ -48,6 +48,18 @@ from ecom_ops.wp_ops.models import Site, WpOpsResult
 from ecom_ops.wp_ops.pii import contains_real_pii, normalize_pii_text
 from ecom_ops.wp_ops.registry import load_sites, site_by_id
 from ecom_ops.wp_ops.service import WpOpsService
+from ecom_ops.wp_ops.tools.arg_normalizer import (
+    RAW_CONTENT_ARG_KEYS as _RAW_CONTENT_ARG_KEYS,  # noqa: F401
+)
+from ecom_ops.wp_ops.tools.arg_normalizer import (
+    enrich_invalid_tool_arguments as _enrich_invalid_tool_arguments,
+)
+from ecom_ops.wp_ops.tools.arg_normalizer import (
+    normalize_tool_arguments as _normalize_tool_arguments_for_schema,
+)
+from ecom_ops.wp_ops.tools.arg_normalizer import (
+    strip_outer_backticks as _strip_outer_backticks,
+)
 from ecom_ops.wp_ops.tools.catalog import (
     handle_get_product,
     handle_list_products,
@@ -453,57 +465,20 @@ def _audit_details(
     return details
 
 
-_RAW_CONTENT_ARG_KEYS = frozenset(
-    {
-        "badge_text",
-        "body_html",
-        "button_text",
-        "changes",
-        "content",
-        "css",
-        "description",
-        "diff",
-        "html",
-        "new_text",
-        "old_text",
-        "page_css",
-        "patch",
-        "query",
-        "replacement",
-        "search",
-        "short_description",
-        "summary",
-        "title",
-    }
-)
-
-
-def _strip_outer_backticks(value: str) -> str:
-    trimmed = value.strip()
-    if len(trimmed) >= 2 and trimmed.startswith("`") and trimmed.endswith("`"):
-        return trimmed.strip("`").strip()
-    return value
-
-
-def _normalize_tool_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
-    """Strip ``None`` values and accidental markdown backtick wrappers around keys/scalar args."""
-    cleaned: dict[str, Any] = {}
-    for raw_key, raw_val in arguments.items():
-        if isinstance(raw_key, str):
-            norm_key = raw_key.strip().strip("`").strip() or raw_key
-        else:
-            norm_key = raw_key
-        if raw_val is None:
-            continue
-        val: Any = raw_val
-        if isinstance(norm_key, str) and norm_key not in _RAW_CONTENT_ARG_KEYS:
-            if isinstance(val, str):
-                val = _strip_outer_backticks(val)
-            elif isinstance(val, list):
-                val = [_strip_outer_backticks(item) if isinstance(item, str) else item for item in val]
-        if norm_key not in cleaned:
-            cleaned[norm_key] = val
-    return cleaned
+def _normalize_tool_arguments(
+    arguments: dict[str, Any],
+    *,
+    name: str = "",
+    schema: dict[str, Any] | None = None,
+    site_canonical_url: str | None = None,
+) -> dict[str, Any]:
+    """Strip ``None`` values, outer backticks, and apply safe aliases/coercions when schema is provided."""
+    return _normalize_tool_arguments_for_schema(
+        name,
+        arguments,
+        schema,
+        site_canonical_url=site_canonical_url,
+    )
 
 
 _LIVE_SFTP_TRAP_TOOLS = frozenset(
@@ -578,17 +553,19 @@ class WpAgentTools:
         channel: str = "",
         conversation_id: str = "",
     ) -> ToolOutput:
-        output = _enrich_live_sftp_trap(
+        raw_output = self._execute(
             name,
             arguments,
-            self._execute(
-                name,
-                arguments,
-                actor=actor,
-                sticky_site_id=sticky_site_id,
-                channel=channel,
-                conversation_id=conversation_id,
-            ),
+            actor=actor,
+            sticky_site_id=sticky_site_id,
+            channel=channel,
+            conversation_id=conversation_id,
+        )
+        spec_for_enrich = TOOL_REGISTRY.get(name)
+        output = _enrich_invalid_tool_arguments(
+            name,
+            spec_for_enrich.schema if spec_for_enrich is not None else None,
+            _enrich_live_sftp_trap(name, arguments, raw_output),
         )
         args = arguments if isinstance(arguments, dict) else {}
         site_id = output.site_id or args.get("site_id") or sticky_site_id
@@ -644,15 +621,49 @@ class WpAgentTools:
             hints.append(f"Tillåtna argument: {', '.join(sorted_allowed) or 'inga'}.")
         if hints:
             err["hint"] = " ".join(hints)
-        return ToolOutput(err)
+        return _enrich_invalid_tool_arguments(name, schema, ToolOutput(err))
+
+    def _site_canonical_url_hint(
+        self,
+        arguments: dict[str, Any],
+        *,
+        sticky_site_id: str | None = None,
+        actor: str | None = None,
+    ) -> str | None:
+        raw_sid = arguments.get("site_id")
+        cand = (
+            _strip_outer_backticks(raw_sid)
+            if isinstance(raw_sid, str) and raw_sid.strip()
+            else sticky_site_id
+        )
+        if not isinstance(cand, str) or not _SITE_ID.fullmatch(cand):
+            if actor:
+                cand = self._resolve_single_live_site(actor)
+        if not isinstance(cand, str) or not _SITE_ID.fullmatch(cand):
+            return None
+        try:
+            site_model = self._site_model(cand)
+        except Exception:
+            return None
+        if site_model is None:
+            return None
+        url = str(getattr(site_model, "canonical_url", "") or "").strip()
+        return url or None
 
     def _validate_and_normalize_args(
         self,
         name: str,
         arguments: dict[str, Any],
         schema: dict[str, Any],
+        *,
+        site_canonical_url: str | None = None,
     ) -> tuple[dict[str, Any] | None, ToolOutput | None]:
-        cleaned_args = _normalize_tool_arguments(arguments)
+        cleaned_args = _normalize_tool_arguments(
+            arguments,
+            name=name,
+            schema=schema,
+            site_canonical_url=site_canonical_url,
+        )
         allowed_keys = set(schema.get("properties", {}))
         unexpected = sorted(set(cleaned_args) - allowed_keys)
         required_list = list(schema.get("required", []))
@@ -690,7 +701,12 @@ class WpAgentTools:
                 channel=channel,
                 conversation_id=conversation_id,
             )
-        cleaned_args, invalid_out = self._validate_and_normalize_args(name, arguments, spec.schema)
+        site_url_hint = self._site_canonical_url_hint(
+            arguments, sticky_site_id=sticky_site_id, actor=actor
+        )
+        cleaned_args, invalid_out = self._validate_and_normalize_args(
+            name, arguments, spec.schema, site_canonical_url=site_url_hint
+        )
         if invalid_out is not None:
             return invalid_out
         assert cleaned_args is not None
@@ -739,7 +755,12 @@ class WpAgentTools:
         if spec is None or not spec.in_file_schemas:
             return ToolOutput(_error("InvalidToolRequest"))
         schema = spec.schema
-        cleaned_args, invalid_out = self._validate_and_normalize_args(name, arguments, schema)
+        site_url_hint = self._site_canonical_url_hint(
+            arguments, sticky_site_id=sticky_site_id, actor=actor
+        )
+        cleaned_args, invalid_out = self._validate_and_normalize_args(
+            name, arguments, schema, site_canonical_url=site_url_hint
+        )
         if invalid_out is not None:
             return invalid_out
         assert cleaned_args is not None
@@ -760,7 +781,7 @@ class WpAgentTools:
                 channel=channel,
                 conversation_id=conversation_id,
             )
-            return spec.handler(self, ctx, cleaned_args)
+            return _enrich_invalid_tool_arguments(name, schema, spec.handler(self, ctx, cleaned_args))
 
         site_id = cleaned_args.get("site_id", sticky_site_id)
         if site_id is None:
@@ -775,8 +796,10 @@ class WpAgentTools:
             conversation_id=conversation_id,
         )
         if spec.workspace_tool:
-            return spec.handler(self, ctx, cleaned_args, ops=self._review_plans())
-        return spec.handler(self, ctx, cleaned_args)
+            res_out = spec.handler(self, ctx, cleaned_args, ops=self._review_plans())
+        else:
+            res_out = spec.handler(self, ctx, cleaned_args)
+        return _enrich_invalid_tool_arguments(name, schema, res_out)
 
     # --- Preserved compatibility & monkeypatch delegation hooks ---
 

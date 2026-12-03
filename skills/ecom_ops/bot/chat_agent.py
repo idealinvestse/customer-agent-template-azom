@@ -2424,35 +2424,52 @@ def _run_fast_read_loop(
                         step_meta.append((sid, tname, targs, tlabel, step_idx, event_detail, time.monotonic()))
 
                     fulfill_extra = {"actor": actor} if _accepts_kwarg(_fulfill_model_tool_call, "actor") else {}
-                    with ThreadPoolExecutor(max_workers=4) as pool:
-                        futures = [
-                            pool.submit(
-                                _fulfill_model_tool_call,
+
+                    def _run_fast_batch_item(
+                        raw_name: Any,
+                        raw_args: Any,
+                        *,
+                        offset_val: int = cursor,
+                        extra_kw: dict[str, Any] = fulfill_extra,
+                    ) -> tuple[tuple[str, int | None] | None, Exception | None, int]:
+                        item_t0 = time.monotonic()
+                        try:
+                            res = _fulfill_model_tool_call(
                                 json.dumps(
-                                    {"name": str(raw_n or "").strip(), "arguments": raw_a},
+                                    {"name": str(raw_name or "").strip(), "arguments": raw_args},
                                     ensure_ascii=False,
                                 ),
                                 domain=domain,
-                                offset=cursor,
-                                **fulfill_extra,
+                                offset=offset_val,
+                                **extra_kw,
                             )
+                            return res, None, int(round((time.monotonic() - item_t0) * 1000))
+                        except Exception as item_exc:
+                            return None, item_exc, int(round((time.monotonic() - item_t0) * 1000))
+
+                    with ThreadPoolExecutor(max_workers=4) as pool:
+                        futures = [
+                            pool.submit(_run_fast_batch_item, raw_n, raw_a)
                             for raw_n, raw_a in batch_calls
                         ]
-                        batch_results: list[tuple[tuple[str, int | None] | None, Exception | None]] = []
+                        batch_results: list[
+                            tuple[tuple[str, int | None] | None, Exception | None, int]
+                        ] = []
                         for fut in futures:
                             try:
-                                batch_results.append((fut.result(), None))
+                                batch_results.append(fut.result())
                             except Exception as exc:
-                                batch_results.append((None, exc))
+                                batch_results.append((None, exc, 0))
 
                     calls += batch_size
                     batch_tool_msgs: list[dict[str, str]] = []
                     batch_hints: list[str] = []
                     breaker_hit: tuple[str, str] | None = None
-                    for (sid, tname, targs, tlabel, step_idx, event_detail, t0), (fulfilled, exc) in zip(
-                        step_meta, batch_results, strict=True
-                    ):
-                        tool_elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+                    for (sid, tname, targs, tlabel, step_idx, event_detail, _t0), (
+                        fulfilled,
+                        exc,
+                        tool_elapsed_ms,
+                    ) in zip(step_meta, batch_results, strict=True):
                         if exc is not None or not fulfilled:
                             err_cls = _classify_bot_tool_error("", exc) if exc is not None else "tool_unavailable"
                             decision = controller.record_call(
@@ -3175,35 +3192,54 @@ def _run_non_wp_read_loop(
                     )
                     step_meta.append((sid, tname, targs, tlabel, step_idx, time.monotonic()))
 
-                with ThreadPoolExecutor(max_workers=4) as pool:
-                    futures = [
-                        pool.submit(
-                            _fulfill_model_tool_call,
-                            json.dumps({"name": tname, "arguments": targs}, ensure_ascii=False),
+                def _run_non_wp_batch_item(
+                    tname_arg: str,
+                    targs_arg: dict[str, Any],
+                    *,
+                    offset_val: int = cursor,
+                    peer_val: str | None = peer_id,
+                ) -> tuple[tuple[str, int | None] | None, Exception | None, int]:
+                    item_t0 = time.monotonic()
+                    try:
+                        res = _fulfill_model_tool_call(
+                            json.dumps(
+                                {"name": tname_arg, "arguments": targs_arg},
+                                ensure_ascii=False,
+                            ),
                             domain=domain,
-                            offset=cursor,
+                            offset=offset_val,
                             actor=actor,
                             channel=channel,
-                            peer_id=peer_id,
+                            peer_id=peer_val,
                             taint=taint,
                             on_enqueue=on_enqueue,
                         )
+                        return res, None, int(round((time.monotonic() - item_t0) * 1000))
+                    except Exception as item_exc:
+                        return None, item_exc, int(round((time.monotonic() - item_t0) * 1000))
+
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    futures = [
+                        pool.submit(_run_non_wp_batch_item, tname, targs)
                         for tname, targs in batch_calls
                     ]
-                    batch_results: list[tuple[tuple[str, int | None] | None, Exception | None]] = []
+                    batch_results: list[
+                        tuple[tuple[str, int | None] | None, Exception | None, int]
+                    ] = []
                     for fut in futures:
                         try:
-                            batch_results.append((fut.result(), None))
+                            batch_results.append(fut.result())
                         except Exception as exc:
-                            batch_results.append((None, exc))
+                            batch_results.append((None, exc, 0))
 
                 wrapped_msgs: list[dict[str, str]] = []
                 batch_hints: list[str] = []
                 breaker_hit: tuple[str, str] | None = None
-                for (sid, tname, targs, tlabel, step_idx, t0), (fulfilled, exc) in zip(
-                    step_meta, batch_results, strict=True
-                ):
-                    tool_elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+                for (sid, tname, targs, tlabel, step_idx, _t0), (
+                    fulfilled,
+                    exc,
+                    tool_elapsed_ms,
+                ) in zip(step_meta, batch_results, strict=True):
                     is_fetch = tname == "web_fetch_extract"
                     is_read_tool = tname in _FAST_READ_ALLOWED_TOOLS
                     if exc is not None or not fulfilled:
@@ -4900,11 +4936,38 @@ def run_chat(
             "soft_escalate_nudge": soft_nudge or soft_extra,
             "pending": pref.pending_action.kind if pref.pending_action else None,
             "wp_tool_calls": wp_loop.calls if wp_loop.handled else 0,
+            "wp_tool_seconds": (
+                round(float(getattr(wp_loop, "tool_seconds", 0.0) or 0.0), 3)
+                if wp_loop.handled
+                else 0.0
+            ),
+            "wp_wall_seconds": (
+                round(float(getattr(wp_loop, "wall_seconds", 0.0) or 0.0), 3)
+                if wp_loop.handled
+                else 0.0
+            ),
+            "wp_phase": (
+                (getattr(wp_loop, "workflow_phase", None) or "")
+                if wp_loop.handled
+                else ""
+            ),
             "wp_stop_reason": (getattr(wp_loop, "stop_reason", None) or "") if wp_loop.handled else "",
             "wp_budget_extensions": int(getattr(wp_loop, "extensions_used", 0) or 0) if wp_loop.handled else 0,
+            "wp_extension_reasons": (
+                list(getattr(wp_loop, "extension_reasons", ()) or ())[:10]
+                if wp_loop.handled
+                else []
+            ),
             "wp_effective_max_calls": getattr(wp_loop, "effective_max_calls", None) if wp_loop.handled else None,
             "wp_recovery_retries": int(getattr(wp_loop, "recovery_retries", 0) or 0) if wp_loop.handled else 0,
             "wp_breaker_tripped": (getattr(wp_loop, "breaker_tripped", None) or "") if wp_loop.handled else "",
+            "wp_cache_hits": int(getattr(wp_loop, "cache_hits", 0) or 0) if wp_loop.handled else 0,
+            "wp_timeout_count": int(getattr(wp_loop, "timeout_count", 0) or 0) if wp_loop.handled else 0,
+            "tool_timings_ms": (
+                list(getattr(wp_loop, "tool_timings_ms", ()) or ())[:20]
+                if wp_loop.handled
+                else []
+            ),
             "non_wp_tool_calls": non_wp_tool_calls,
             "has_images": bool(valid_images),
             "image_count": len(valid_images),

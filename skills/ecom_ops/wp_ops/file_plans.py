@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import difflib
 import json
+import threading
+import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -51,6 +54,89 @@ from ecom_ops.wp_ops.store import WpOpsStore, atomic_write_text
 _MAX_SUMMARY = 200
 _MAX_DIFF_BYTES = 65536
 _TREE_CAP = 256
+_RAW_READ_CACHE_TTL_S = 15.0
+_RAW_READ_CACHE_MAX_ENTRIES = 32
+_RAW_READ_CACHE_MAX_BYTES = 2 * 1024 * 1024
+
+
+class RawFileReadCache:
+    """Thread-safe bounded LRU raw-file bytes cache (15s TTL) for chunked read-only reads."""
+
+    def __init__(
+        self,
+        *,
+        ttl_s: float = _RAW_READ_CACHE_TTL_S,
+        max_entries: int = _RAW_READ_CACHE_MAX_ENTRIES,
+        max_bytes: int = _RAW_READ_CACHE_MAX_BYTES,
+    ) -> None:
+        self.ttl_s = max(0.5, float(ttl_s))
+        self.max_entries = max(1, int(max_entries))
+        self.max_bytes = max(65536, int(max_bytes))
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[tuple[Any, ...], tuple[float, bytes, tuple[int, int] | None]] = (
+            OrderedDict()
+        )
+        self._total_bytes = 0
+
+    def get(
+        self,
+        key: tuple[Any, ...],
+        *,
+        local_stat: tuple[int, int] | None = None,
+    ) -> bytes | None:
+        now = time.monotonic()
+        with self._lock:
+            item = self._entries.get(key)
+            if item is None:
+                return None
+            ts, data, saved_stat = item
+            if (now - ts) > self.ttl_s or (local_stat is not None and saved_stat != local_stat):
+                self._entries.pop(key, None)
+                self._total_bytes = max(0, self._total_bytes - len(data))
+                return None
+            self._entries.move_to_end(key)
+            return data
+
+    def put(
+        self,
+        key: tuple[Any, ...],
+        data: bytes,
+        *,
+        local_stat: tuple[int, int] | None = None,
+    ) -> None:
+        size = len(data)
+        if size > self.max_bytes:
+            return
+        now = time.monotonic()
+        with self._lock:
+            prev = self._entries.pop(key, None)
+            if prev is not None:
+                self._total_bytes = max(0, self._total_bytes - len(prev[1]))
+            expired = [k for k, v in self._entries.items() if (now - v[0]) > self.ttl_s]
+            for k in expired:
+                ev = self._entries.pop(k, None)
+                if ev is not None:
+                    self._total_bytes = max(0, self._total_bytes - len(ev[1]))
+            while self._entries and (
+                len(self._entries) >= self.max_entries or (self._total_bytes + size) > self.max_bytes
+            ):
+                _k, ev = self._entries.popitem(last=False)
+                self._total_bytes = max(0, self._total_bytes - len(ev[1]))
+            self._entries[key] = (now, data, local_stat)
+            self._total_bytes += size
+
+    def invalidate_path(self, site_id: str, path: str) -> None:
+        with self._lock:
+            victims = [k for k in self._entries if len(k) >= 3 and k[0] == site_id and k[2] == path]
+            for k in victims:
+                ev = self._entries.pop(k, None)
+                if ev is not None:
+                    self._total_bytes = max(0, self._total_bytes - len(ev[1]))
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._total_bytes = 0
 
 
 def _redact_secret_lines(text: str) -> str:
@@ -145,6 +231,8 @@ class FileEditor:
         need: Callable[..., WpOpsResult | None],
         lock: Callable[[str], Any],
         policy: WpOpsPolicy | None = None,
+        read_cache: RawFileReadCache | None = None,
+        factory_token: int | None = None,
     ) -> None:
         self.registry_path = registry_path
         self.store = store
@@ -158,6 +246,9 @@ class FileEditor:
             data_dir=store.path.parent,
             lock_fn=lock,
         )
+        self._read_cache = read_cache if read_cache is not None else RawFileReadCache()
+        self._factory_token = factory_token if factory_token is not None else id(factory)
+        self._uses_ssh_cache: dict[tuple[str, str], bool] = {}
 
     def list_components(self, site_id: str, kind: str, *, actor: str) -> WpOpsResult:
         site, denied = self.resolve_site(site_id, actor, write=False)
@@ -251,7 +342,7 @@ class FileEditor:
                 return denied
         try:
             path = resolve_file(site.files_root, kind, slug, relative)
-            body = self.read_text(site, path)
+            body = self.read_text(site, path, use_cache=True)
         except PathRejected:
             return self.fail_result("PathRejected", "Kind or path is not editable.")
         except TransportError as exc:
@@ -439,6 +530,7 @@ class FileEditor:
         try:
             transport = self.transport_for(site)
             transport.write_bytes(resolved, proposed.encode())
+            self.invalidate_read_cache(site.id, resolved)
             written = self.read_text(site, resolved)
         except (PathRejected, TransportError) as exc:
             error = exc.error_class if isinstance(exc, TransportError) else "PathRejected"
@@ -544,7 +636,15 @@ class FileEditor:
         return transport
 
     def uses_ssh(self, site: Site) -> bool:
-        return site.ssh_host != "" and transport_is_remote(self.factory(site))
+        if site.ssh_host == "":
+            return False
+        cache_key = (site.id, site.ssh_host)
+        cached = self._uses_ssh_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        is_remote = transport_is_remote(self.factory(site))
+        self._uses_ssh_cache[cache_key] = is_remote
+        return is_remote
 
     def ledger_transport(self, site: Site, transport: FileTransport | None = None) -> str:
         tr = transport if transport is not None else self.transport_for(site)
@@ -564,12 +664,40 @@ class FileEditor:
             "mock_mode": is_mock_mode(),
         }
 
-    def read_text(self, site: Site, path: str) -> str:
-        data = self.transport_for(site).read_bytes(path)
-        if len(data) > MAX_FILE_BYTES:
-            raise TransportError("FileTooLarge")
-        if b"\x00" in data:
-            raise TransportError("NotText")
+    def invalidate_read_cache(self, site_id: str, path: str) -> None:
+        """Invalidate any cached raw bytes for ``(site_id, path)`` after a write."""
+        self._read_cache.invalidate_path(site_id, path)
+
+    def read_text(self, site: Site, path: str, *, use_cache: bool = False) -> str:
+        cache_key = (site.id, site.files_root, path, self._factory_token)
+        data: bytes | None = None
+        transport: FileTransport | None = None
+        cache_eligible = False
+
+        if use_cache:
+            transport = self.transport_for(site)
+            # Only cache non-LocalTree (remote SFTP / custom) transports; LocalTree reads local
+            # disk in <0.1ms and must reflect immediate on-disk edits/symlinks without private reach-ins.
+            cache_eligible = not isinstance(transport, LocalTree)
+            if cache_eligible:
+                data = self._read_cache.get(cache_key)
+
+        if data is None:
+            if transport is None:
+                transport = self.transport_for(site)
+            data = transport.read_bytes(path)
+            if len(data) > MAX_FILE_BYTES:
+                raise TransportError("FileTooLarge")
+            if b"\x00" in data:
+                raise TransportError("NotText")
+            if cache_eligible:
+                self._read_cache.put(cache_key, data)
+        else:
+            if len(data) > MAX_FILE_BYTES:
+                raise TransportError("FileTooLarge")
+            if b"\x00" in data:
+                raise TransportError("NotText")
+
         try:
             return data.decode("utf-8")
         except UnicodeDecodeError as exc:
@@ -1112,6 +1240,7 @@ class FileChangeOps:
                 return editor.fail_result("PathRejected", "Kind or path is not editable.")
             except TransportError as exc:
                 return editor.fail_result(exc.error_class, transport_message(exc.error_class))
+            editor.invalidate_read_cache(site.id, resolved)
             written = editor.read_text(site, resolved)
             if sha256_digest(written.encode()) != plan.get("after_digest"):
                 return editor.fail_result("DigestMismatch", "The written file does not match the plan.")

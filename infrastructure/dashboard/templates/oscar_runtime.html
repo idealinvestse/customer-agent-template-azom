@@ -335,6 +335,95 @@
     {% endif %}
   </section>
 
+  <!-- 3c. WP-verktygsloop & Callback-dedup (24h) -->
+  {% set tl = snapshot.get('tool_loop') or {} %}
+  {% set tl_reasons = tl.get('stop_reasons') or {} %}
+  {% set tl_slowest = tl.get('slowest_tools') or [] %}
+  <section class="az-card-oscar space-y-4" data-runtime-card="tool-loop">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div class="flex flex-wrap items-center gap-2">
+        <h2 class="font-display text-base font-semibold text-oscar-300">WP-verktygsloop &amp; Callback-dedup (24h)</h2>
+        {% if (tl.get('breakers_24h') or 0) > 0 or (tl.get('timeouts_24h') or 0) > 0 %}
+          {{ ui.status_badge('warn', 'Timeouts/breakers registrerade') }}
+        {% else %}
+          {{ ui.status_badge('ok', 'Stabil drift') }}
+        {% endif %}
+      </div>
+      <span class="az-badge az-badge-neutral font-mono tabular-nums">{{ tl.get('wp_turns_24h', 0) }} WP-körningar</span>
+    </div>
+
+    <dl class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7 text-xs">
+      <div class="az-inset">
+        <dt class="text-mist-400">WP-körningar</dt>
+        <dd class="mt-1 font-mono text-sm font-semibold text-mist-100 tabular-nums">{{ tl.get('wp_turns_24h', 0) }}</dd>
+      </div>
+      <div class="az-inset">
+        <dt class="text-mist-400">Budgetutökningar</dt>
+        <dd class="mt-1 font-mono text-sm font-semibold text-mist-100 tabular-nums">{{ tl.get('extensions_24h', 0) }}</dd>
+      </div>
+      <div class="az-inset">
+        <dt class="text-mist-400">Omförsök</dt>
+        <dd class="mt-1 font-mono text-sm font-semibold text-mist-100 tabular-nums">{{ tl.get('retries_24h', 0) }}</dd>
+      </div>
+      <div class="az-inset">
+        <dt class="text-mist-400">Timeouts</dt>
+        <dd class="mt-1 font-mono text-sm font-semibold text-mist-100 tabular-nums">{{ tl.get('timeouts_24h', 0) }}</dd>
+      </div>
+      <div class="az-inset">
+        <dt class="text-mist-400">Breakers</dt>
+        <dd class="mt-1 font-mono text-sm font-semibold text-mist-100 tabular-nums">{{ tl.get('breakers_24h', 0) }}</dd>
+      </div>
+      <div class="az-inset">
+        <dt class="text-mist-400">Cache-träffar</dt>
+        <dd class="mt-1 font-mono text-sm font-semibold text-mist-100 tabular-nums">{{ tl.get('cache_hits_24h', 0) }}</dd>
+      </div>
+      <div class="az-inset">
+        <dt class="text-mist-400">Dubbelklick dedup</dt>
+        <dd class="mt-1 font-mono text-sm font-semibold text-mist-100 tabular-nums">{{ tl.get('callback_dedups_24h', 0) }}</dd>
+      </div>
+    </dl>
+
+    {% if tl_reasons %}
+    <div class="flex flex-wrap items-center gap-2 text-xs">
+      <span class="text-mist-400">Stopporsaker (24h):</span>
+      {% for rkey, rcount in tl_reasons.items() %}
+      <span class="az-badge az-badge-neutral font-mono">{{ rkey }}: {{ rcount }}</span>
+      {% endfor %}
+    </div>
+    {% endif %}
+
+    {% if tl_slowest %}
+    <div class="az-table-wrap" tabindex="0" role="region" aria-label="Långsammaste verktyg (24h)">
+      <table class="az-table az-table-compact">
+        <thead>
+          <tr>
+            <th scope="col">Verktyg</th>
+            <th scope="col" class="text-right">Anrop</th>
+            <th scope="col" class="text-right">p95 (ms)</th>
+            <th scope="col" class="text-right">Max (ms)</th>
+            <th scope="col" class="text-right">Timeouts</th>
+            <th scope="col" class="text-right">Cache</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for titem in tl_slowest %}
+          <tr>
+            <td><code class="az-code font-mono">{{ titem.get('tool') or '—' }}</code></td>
+            <td class="az-num">{{ titem.get('calls', 0) }}</td>
+            <td class="az-num font-mono tabular-nums">{{ titem.get('p95_ms', 0) }}</td>
+            <td class="az-num font-mono tabular-nums">{{ titem.get('max_ms', 0) }}</td>
+            <td class="az-num">{{ titem.get('timeouts', 0) }}</td>
+            <td class="az-num">{{ titem.get('cache_hits', 0) }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="az-muted text-sm">Inga verktygsmätningar registrerade under senaste 24 timmarna.</p>
+    {% endif %}
+  </section>
+
   <!-- 4. Diskförbrukning (.azom-data) + Städning (GC) -->
   <section class="az-card-oscar space-y-4" data-runtime-card="disk-gc">
     <div class="flex flex-wrap items-center justify-between gap-2">

@@ -306,24 +306,163 @@ def _atomic_write_png(out_path: Path, png_bytes: bytes) -> Path | None:
     return out_path
 
 
-def _compose_with_stdlib_png(
-    valid_panels: list[tuple[str, Path]],
+def _pil_to_rgb_white_bg(img: Any) -> Any:
+    """Convert a Pillow image to RGB, compositing transparency onto white to match stdlib PNG decode."""
+    from PIL import Image
+
+    if img.mode == "RGB":
+        return img.copy()
+    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+        rgba = img.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.split()[3])
+        return bg
+    return img.convert("RGB")
+
+
+def compute_pixel_diff_from_pil(im1: Any, im2: Any, *, threshold: int = 12) -> float | None:
+    """Compute exact L1 RGB pixel diff ratio ``[0.0, 1.0]`` in C via Pillow ImageChops + histogram."""
+    from PIL import ImageChops
+
+    rgb1 = _pil_to_rgb_white_bg(im1)
+    rgb2 = _pil_to_rgb_white_bg(im2)
+    w1, h1 = rgb1.size
+    w2, h2 = rgb2.size
+    max_w = max(w1, w2)
+    max_h = max(h1, h2)
+    total_pixels = max_w * max_h
+    if total_pixels <= 0:
+        return None
+
+    min_w = min(w1, w2)
+    min_h = min(h1, h2)
+    changed = total_pixels - (min_w * min_h)
+    if min_w > 0 and min_h > 0:
+        c1 = rgb1 if (w1 == min_w and h1 == min_h) else rgb1.crop((0, 0, min_w, min_h))
+        c2 = rgb2 if (w2 == min_w and h2 == min_h) else rgb2.crop((0, 0, min_w, min_h))
+        diff = ImageChops.difference(c1, c2)
+        r_band, g_band, b_band = diff.split()
+        # Saturating C addition: min(255, |dr| + |dg| + |db|). Since threshold=12 < 255,
+        # sum > threshold is mathematically identical to |dr| + |dg| + |db| > threshold.
+        l1_sum = ImageChops.add(ImageChops.add(r_band, g_band), b_band)
+        hist = l1_sum.histogram()
+        cutoff = max(0, min(255, int(threshold))) + 1
+        changed += sum(hist[cutoff:])
+    return round(min(1.0, changed / float(total_pixels)), 6)
+
+
+def compute_pixel_diff_from_rgb(
+    dec_live: tuple[int, int, bytearray],
+    dec_prev: tuple[int, int, bytearray],
+    *,
+    threshold: int = 12,
+) -> float | None:
+    """Compute exact L1 RGB pixel diff ratio ``[0.0, 1.0]`` from two decoded ``(w, h, rgb)`` tuples."""
+    w1, h1, rgb1 = dec_live
+    w2, h2, rgb2 = dec_prev
+    if w1 == w2 and h1 == h2 and rgb1 == rgb2:
+        return 0.0
+
+    max_w = max(w1, w2)
+    max_h = max(h1, h2)
+    min_w = min(w1, w2)
+    min_h = min(h1, h2)
+    total_pixels = max_w * max_h
+    if total_pixels <= 0:
+        return None
+
+    changed = total_pixels - (min_w * min_h)
+    row_bytes_cmp = min_w * 3
+    stride1 = w1 * 3
+    stride2 = w2 * 3
+    for y in range(min_h):
+        off1 = y * stride1
+        off2 = y * stride2
+        slice1 = rgb1[off1 : off1 + row_bytes_cmp]
+        slice2 = rgb2[off2 : off2 + row_bytes_cmp]
+        if slice1 == slice2:
+            continue
+        for idx in range(0, row_bytes_cmp, 3):
+            if (
+                abs(slice1[idx] - slice2[idx])
+                + abs(slice1[idx + 1] - slice2[idx + 1])
+                + abs(slice1[idx + 2] - slice2[idx + 2])
+                > threshold
+            ):
+                changed += 1
+    return round(min(1.0, changed / float(total_pixels)), 6)
+
+
+def _compose_pil_loaded(
+    loaded: list[tuple[str, Any]],
+    out_path: Path,
+    *,
+    cap_w: int,
+    cap_h: int,
+) -> Path | None:
+    from PIL import Image, ImageDraw, ImageFont
+
+    resized: list[tuple[str, Any]] = []
+    resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+    for label, rgb in loaded:
+        im = rgb
+        if im.width > cap_w:
+            new_h = max(1, int(round(im.height * (cap_w / float(im.width)))))
+            im = im.resize((cap_w, new_h), resample)
+        if im.height > cap_h:
+            im = im.crop((0, 0, im.width, cap_h))
+        resized.append((label, im))
+    if len(resized) < 2:
+        return None
+
+    header_h = 38
+    divider_w = 2
+    total_w = sum(im.width for _, im in resized) + divider_w * (len(resized) - 1)
+    body_h = max(im.height for _, im in resized)
+    total_h = header_h + body_h
+
+    canvas = Image.new("RGB", (total_w, total_h), (15, 23, 42))
+    draw = ImageDraw.Draw(canvas)
+    draw.rectangle([(0, 0), (total_w - 1, 1)], fill=(34, 197, 94))
+    draw.line([(0, header_h - 1), (total_w - 1, header_h - 1)], fill=(51, 65, 85), width=1)
+    font = ImageFont.load_default()
+
+    cursor_x = 0
+    for idx, (label, im) in enumerate(resized):
+        draw.text((cursor_x + 10, 12), label, fill=(248, 250, 252), font=font)
+        canvas.paste(im, (cursor_x, header_h))
+        cursor_x += im.width
+        if idx < len(resized) - 1:
+            draw.rectangle([(cursor_x, 0), (cursor_x + divider_w - 1, total_h - 1)], fill=(51, 65, 85))
+            cursor_x += divider_w
+
+    target = Path(out_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        canvas.save(tmp, format="PNG", optimize=True)
+        tmp.replace(target)
+    except OSError:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        return None
+    return target
+
+
+def _compose_stdlib_decoded(
+    decoded_raw: list[tuple[str, int, int, bytearray]],
     out_path: Path,
     *,
     max_panel_width: int,
     max_height: int,
 ) -> Path | None:
     decoded: list[tuple[str, int, int, bytearray]] = []
-    for label, path in valid_panels:
-        try:
-            raw = path.read_bytes()
-        except OSError:
-            continue
-        parsed = _decode_png_rgb(raw)
-        if parsed is None:
-            continue
+    for label, raw_w, raw_h, raw_rgb in decoded_raw:
         w, h, rgb = _resize_and_crop_rgb(
-            parsed[0], parsed[1], parsed[2], max_width=max_panel_width, max_height=max_height
+            raw_w, raw_h, raw_rgb, max_width=max_panel_width, max_height=max_height
         )
         decoded.append((label, w, h, rgb))
     if len(decoded) < 2:
@@ -375,6 +514,100 @@ def _compose_with_stdlib_png(
     return _atomic_write_png(out_path, _encode_png_rgb(total_w, total_h, canvas))
 
 
+def _compose_with_stdlib_png(
+    valid_panels: list[tuple[str, Path]],
+    out_path: Path,
+    *,
+    max_panel_width: int,
+    max_height: int,
+) -> Path | None:
+    decoded_raw: list[tuple[str, int, int, bytearray]] = []
+    for label, path in valid_panels:
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            continue
+        parsed = _decode_png_rgb(raw)
+        if parsed is None:
+            continue
+        decoded_raw.append((label, parsed[0], parsed[1], parsed[2]))
+    return _compose_stdlib_decoded(
+        decoded_raw,
+        out_path,
+        max_panel_width=max_panel_width,
+        max_height=max_height,
+    )
+
+
+def build_composite_and_pixel_diff(
+    live_path: Path,
+    preview_path: Path,
+    out_path: Path,
+    *,
+    live_label: str = "Före (Live)",
+    preview_label: str = "Efter",
+    max_panel_width: int = 720,
+    max_height: int = 1200,
+    max_png_bytes: int = 16 * 1024 * 1024,
+) -> tuple[Path | None, float | None]:
+    """Decode live & preview PNGs once to compute both ``pixel_diff_ratio`` and ``compare-desktop.png``."""
+    lp = Path(live_path)
+    pp = Path(preview_path)
+    for p in (lp, pp):
+        if p.is_symlink() or not p.is_file():
+            return None, None
+        try:
+            if p.stat().st_size > max_png_bytes:
+                return None, None
+        except OSError:
+            return None, None
+
+    lbl1 = " ".join(str(live_label or "").split()).strip()[:48] or "Panel"
+    lbl2 = " ".join(str(preview_label or "").split()).strip()[:48] or "Panel"
+    cap_w = max(64, min(1440, int(max_panel_width)))
+    cap_h = max(64, min(2400, int(max_height)))
+
+    try:
+        from PIL import Image
+    except ImportError:
+        try:
+            raw_live = lp.read_bytes()
+            raw_prev = pp.read_bytes()
+        except OSError:
+            return None, None
+        if raw_live[:8] != PNG_MAGIC or raw_prev[:8] != PNG_MAGIC:
+            return None, None
+        dec_live = _decode_png_rgb(raw_live)
+        dec_prev = _decode_png_rgb(raw_prev)
+        if dec_live is None or dec_prev is None:
+            return None, None
+        ratio = 0.0 if raw_live == raw_prev else compute_pixel_diff_from_rgb(dec_live, dec_prev)
+        comp = _compose_stdlib_decoded(
+            [(lbl1, dec_live[0], dec_live[1], dec_live[2]), (lbl2, dec_prev[0], dec_prev[1], dec_prev[2])],
+            Path(out_path),
+            max_panel_width=cap_w,
+            max_height=cap_h,
+        )
+        return comp, ratio
+
+    try:
+        with Image.open(lp) as im_live_raw:
+            im_live = _pil_to_rgb_white_bg(im_live_raw)
+        with Image.open(pp) as im_prev_raw:
+            im_prev = _pil_to_rgb_white_bg(im_prev_raw)
+    except Exception:
+        return None, None
+
+    ratio = compute_pixel_diff_from_pil(im_live, im_prev)
+    comp = _compose_pil_loaded(
+        [(lbl1, im_live), (lbl2, im_prev)],
+        Path(out_path),
+        cap_w=cap_w,
+        cap_h=cap_h,
+    )
+    return comp, ratio
+
+
 def build_comparison_composite(
     panels: Sequence[tuple[str, Path]],
     out_path: Path,
@@ -401,7 +634,7 @@ def build_comparison_composite(
     cap_h = max(64, min(2400, int(max_height)))
 
     try:
-        from PIL import Image, ImageDraw, ImageFont
+        from PIL import Image
     except ImportError:
         return _compose_with_stdlib_png(
             valid_panels,
@@ -414,51 +647,7 @@ def build_comparison_composite(
     for label, path in valid_panels:
         try:
             with Image.open(path) as img:
-                rgb = img.convert("RGB")
-                if rgb.width > cap_w:
-                    new_h = max(1, int(round(rgb.height * (cap_w / float(rgb.width)))))
-                    resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
-                    rgb = rgb.resize((cap_w, new_h), resample)
-                if rgb.height > cap_h:
-                    rgb = rgb.crop((0, 0, rgb.width, cap_h))
-                loaded.append((label, rgb))
+                loaded.append((label, _pil_to_rgb_white_bg(img)))
         except Exception:
             continue
-    if len(loaded) < 2:
-        return None
-
-    header_h = 38
-    divider_w = 2
-    total_w = sum(im.width for _, im in loaded) + divider_w * (len(loaded) - 1)
-    body_h = max(im.height for _, im in loaded)
-    total_h = header_h + body_h
-
-    canvas = Image.new("RGB", (total_w, total_h), (15, 23, 42))
-    draw = ImageDraw.Draw(canvas)
-    draw.rectangle([(0, 0), (total_w - 1, 1)], fill=(34, 197, 94))
-    draw.line([(0, header_h - 1), (total_w - 1, header_h - 1)], fill=(51, 65, 85), width=1)
-    font = ImageFont.load_default()
-
-    cursor_x = 0
-    for idx, (label, im) in enumerate(loaded):
-        draw.text((cursor_x + 10, 12), label, fill=(248, 250, 252), font=font)
-        canvas.paste(im, (cursor_x, header_h))
-        cursor_x += im.width
-        if idx < len(loaded) - 1:
-            draw.rectangle([(cursor_x, 0), (cursor_x + divider_w - 1, total_h - 1)], fill=(51, 65, 85))
-            cursor_x += divider_w
-
-    target = Path(out_path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(f"{target.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-    try:
-        canvas.save(tmp, format="PNG", optimize=True)
-        tmp.replace(target)
-    except OSError:
-        try:
-            if tmp.exists():
-                tmp.unlink()
-        except OSError:
-            pass
-        return None
-    return target
+    return _compose_pil_loaded(loaded, Path(out_path), cap_w=cap_w, cap_h=cap_h)

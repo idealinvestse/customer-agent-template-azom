@@ -19,6 +19,7 @@ from ecom_ops.wp_ops.review.preview_coordinator import (
     validate_preview_shim,
 )
 from ecom_ops.wp_ops.review_workspace import ReviewError, workspace_root
+from ecom_ops.wp_ops.tools.arg_normalizer import normalize_same_site_url_path
 from ecom_ops.wp_ops.tools.html_parse import parse_html_meta
 from ecom_ops.wp_ops.tools.registry import register_tool
 from ecom_ops.wp_ops.tools.scrub import scrub_nested
@@ -213,6 +214,8 @@ def handle_fetch_page_html(tools: Any, ctx: ToolContext, arguments: dict[str, An
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
 
     raw_path_str = str(raw_path or "/").strip()
+    if raw_path_str.lower().startswith(("http://", "https://")):
+        raw_path_str = normalize_same_site_url_path(raw_path_str, site_obj.canonical_url)
     dash_match = DASHBOARD_REVIEW_PATH_RE.fullmatch(raw_path_str)
     if dash_match is not None or raw_path_str.lower().startswith(("http://127.0.0.1", "http://localhost")):
         matched_pid = dash_match.group(2) if dash_match is not None else ""
@@ -231,9 +234,13 @@ def handle_fetch_page_html(tools: Any, ctx: ToolContext, arguments: dict[str, An
         return ToolOutput(err, site_id)
 
     try:
-        clean_path = validate_preview_path(raw_path)
+        clean_path = validate_preview_path(raw_path_str)
         _sec, clean_selector, _txt, _full = validate_focus_options(focus_selector=raw_selector)
-        fetched = fetch_live_html(site_obj, clean_path)
+        fetched = fetch_live_html(
+            site_obj,
+            clean_path,
+            **supported_kwargs(fetch_live_html, {"use_cache": True}),
+        )
     except ReviewError as exc:
         return ToolOutput(error_payload(exc.error_class), site_id)
 
@@ -324,7 +331,19 @@ def handle_fetch_page_html(tools: Any, ctx: ToolContext, arguments: dict[str, An
             "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
             "path": {"type": "string", "description": "Publik URL-sökväg på sajten (standard '/')."},
             "selector": {"type": "string", "description": "CSS-selektor för elementet som ska inspekteras (t.ex. '.single_add_to_cart_button')."},
+            "selectors": {
+                "type": "array",
+                "items": {"type": "string"},
+                "maxItems": 8,
+                "description": "Valfri lista med upp till 8 CSS-selektorer att inspektera i en enda sidladdning.",
+            },
             "text": {"type": "string", "description": "Synlig text i elementet att matcha om selector utelämnas."},
+            "viewports": {
+                "type": "array",
+                "items": {"type": "string", "enum": ["desktop", "mobile"]},
+                "maxItems": 2,
+                "description": "Valfria vyer att inspektera (standard ['desktop', 'mobile']).",
+            },
             "plan_id": {"type": "string", "description": "Valfritt wr-*-plan-ID för att inspektera renderad sandlåde-overlay."},
         },
         "additionalProperties": False,
@@ -355,7 +374,9 @@ def handle_inspect_element(tools: Any, ctx: ToolContext, arguments: dict[str, An
 
     raw_path = arguments.get("path")
     raw_selector = arguments.get("selector")
+    raw_selectors = arguments.get("selectors")
     raw_text = arguments.get("text")
+    raw_viewports = arguments.get("viewports")
     plan_id = arguments.get("plan_id")
     if raw_path is not None and not isinstance(raw_path, str):
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
@@ -363,8 +384,29 @@ def handle_inspect_element(tools: Any, ctx: ToolContext, arguments: dict[str, An
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
     if raw_text is not None and not isinstance(raw_text, str):
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+    clean_selectors: list[str] | None = None
+    if raw_selectors is not None:
+        if (
+            not isinstance(raw_selectors, list)
+            or not raw_selectors
+            or len(raw_selectors) > 8
+            or any(not isinstance(item, str) or not item.strip() for item in raw_selectors)
+        ):
+            return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+    clean_viewports: list[str] | None = None
+    if raw_viewports is not None:
+        if (
+            not isinstance(raw_viewports, list)
+            or not raw_viewports
+            or len(raw_viewports) > 2
+            or any(not isinstance(v, str) or v not in {"desktop", "mobile"} for v in raw_viewports)
+        ):
+            return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+        clean_viewports = list(dict.fromkeys(raw_viewports))
 
     if isinstance(raw_path, str) and raw_path.strip():
+        if raw_path.strip().lower().startswith(("http://", "https://")):
+            raw_path = normalize_same_site_url_path(raw_path.strip(), site_obj.canonical_url)
         dm = DASHBOARD_REVIEW_PATH_RE.fullmatch(raw_path.strip())
         if dm is not None:
             if plan_id is None:
@@ -376,6 +418,15 @@ def handle_inspect_element(tools: Any, ctx: ToolContext, arguments: dict[str, An
             focus_selector=raw_selector,
             focus_text=raw_text,
         )
+        if raw_selectors is not None:
+            validated_sels: list[str] = []
+            for sel in raw_selectors:
+                _, v_sel, _, _ = validate_focus_options(focus_selector=sel)
+                if v_sel and v_sel not in validated_sels:
+                    validated_sels.append(v_sel)
+            if clean_selector and clean_selector not in validated_sels:
+                validated_sels.insert(0, clean_selector)
+            clean_selectors = validated_sels[:8] if validated_sels else None
     except ReviewError as exc:
         return ToolOutput(error_payload(exc.error_class), site_id)
 
@@ -399,7 +450,7 @@ def handle_inspect_element(tools: Any, ctx: ToolContext, arguments: dict[str, An
         html_override = str(built["overlay"].html)
         target_url = str((built.get("fetched") or {}).get("final_url") or "") or None
         plan_row = built.get("plan") if isinstance(built.get("plan"), dict) else {}
-        if not clean_selector and not clean_text:
+        if not clean_selector and not clean_selectors and not clean_text:
             stored_sel = str(plan_row.get("focus_selector") or "").strip()
             if not stored_sel and isinstance(plan_row.get("page_draft"), dict):
                 stored_sel = str(plan_row["page_draft"].get("focus_selector") or "").strip()
@@ -417,20 +468,52 @@ def handle_inspect_element(tools: Any, ctx: ToolContext, arguments: dict[str, An
         except ReviewError as exc:
             return ToolOutput(error_payload(exc.error_class), site_id)
 
-    if not clean_selector and not clean_text:
+    if not clean_selector and not clean_selectors and not clean_text:
         err = error_payload("InvalidToolArguments")
-        err["hint"] = "Ange minst en av selector (CSS-selektor, t.ex. '.single_add_to_cart_button') eller text (synlig knapptext) för wp_inspect_element."
+        err["hint"] = "Ange minst en av selector, selectors (upp till 8 CSS-selektorer) eller text (synlig knapptext) för wp_inspect_element."
         return ToolOutput(err, site_id)
 
+    extra_inspect: dict[str, Any] = {}
+    if clean_selectors is not None:
+        extra_inspect["selectors"] = clean_selectors
+    if clean_viewports is not None:
+        extra_inspect["viewports"] = clean_viewports
+    supported_extra = supported_kwargs(inspect_element, extra_inspect)
+
     try:
-        inspected = inspect_element(
-            site_obj,
-            path=effective_path,
-            html_override=html_override,
-            selector=clean_selector,
-            text=clean_text,
-            target_url=target_url,
-        )
+        if clean_selectors is not None and "selectors" not in supported_extra:
+            per_selector: dict[str, Any] = {}
+            primary_inspected: dict[str, Any] | None = None
+            vp_only = {k: v for k, v in supported_extra.items() if k != "selectors"}
+            for sel in clean_selectors:
+                one = inspect_element(
+                    site_obj,
+                    path=effective_path,
+                    html_override=html_override,
+                    selector=sel,
+                    text=None,
+                    target_url=target_url,
+                    **vp_only,
+                )
+                one_dict = dict(one) if isinstance(one, dict) else {}
+                per_selector[sel] = one_dict
+                if primary_inspected is None or (
+                    not primary_inspected.get("found") and one_dict.get("found")
+                ):
+                    primary_inspected = one_dict
+            inspected = dict(primary_inspected or {})
+            inspected["elements"] = per_selector
+        else:
+            primary_sel = clean_selector or (clean_selectors[0] if clean_selectors else None)
+            inspected = inspect_element(
+                site_obj,
+                path=effective_path,
+                html_override=html_override,
+                selector=primary_sel,
+                text=clean_text,
+                target_url=target_url,
+                **supported_extra,
+            )
     except ReviewError as exc:
         return ToolOutput(error_payload(exc.error_class), site_id)
 
@@ -445,6 +528,10 @@ def handle_inspect_element(tools: Any, ctx: ToolContext, arguments: dict[str, An
         **safe_inspected,
         "live_calls": True,
     }
+    if clean_selectors is not None:
+        payload.setdefault("selectors", clean_selectors)
+    if clean_viewports is not None:
+        payload.setdefault("viewports_requested", clean_viewports)
     if overlay_meta is not None:
         payload["overlay"] = overlay_meta
     return ToolOutput(payload, site_id=site_id)
@@ -470,6 +557,17 @@ def handle_inspect_element(tools: Any, ctx: ToolContext, arguments: dict[str, An
             "focus_text": {"type": "string", "description": "Valfri synlig text att fokusera i förhandsvisningen."},
             "full_page": {"type": "boolean", "description": "Om true tas helsidesbild i stället för viewport-beskuren skärmdump."},
             "reuse_live_baseline": {"type": "boolean", "description": "Om true återanvänds hämtad live-HTML som bas för overlay (standard true)."},
+            "mode": {
+                "type": "string",
+                "enum": ["full", "quick"],
+                "description": "Förhandsvisningsläge: 'full' (standard) eller 'quick' (snabb en-vy vid iteration).",
+            },
+            "viewports": {
+                "type": "array",
+                "items": {"type": "string", "enum": ["desktop", "mobile"]},
+                "maxItems": 2,
+                "description": "Valfria vyer att rendera (t.ex. ['desktop'] eller ['mobile']).",
+            },
             "preview_shim": {
                 "type": "object",
                 "description": (
@@ -520,6 +618,8 @@ def handle_preview_page(tools: Any, ctx: ToolContext, arguments: dict[str, Any])
     raw_text = arguments.get("focus_text")
     raw_full = arguments.get("full_page", False)
     raw_reuse = arguments.get("reuse_live_baseline", True)
+    raw_mode = arguments.get("mode", "full")
+    raw_viewports = arguments.get("viewports")
     raw_shim = arguments.get("preview_shim")
     if raw_section is not None and not isinstance(raw_section, str):
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
@@ -531,6 +631,18 @@ def handle_preview_page(tools: Any, ctx: ToolContext, arguments: dict[str, Any])
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
     if type(raw_reuse) is not bool:
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+    if not isinstance(raw_mode, str) or raw_mode not in {"full", "quick"}:
+        return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+    clean_viewports: list[str] | None = None
+    if raw_viewports is not None:
+        if (
+            not isinstance(raw_viewports, list)
+            or not raw_viewports
+            or len(raw_viewports) > 2
+            or any(not isinstance(v, str) or v not in {"desktop", "mobile"} for v in raw_viewports)
+        ):
+            return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+        clean_viewports = list(dict.fromkeys(raw_viewports))
     if raw_shim is not None and not isinstance(raw_shim, dict):
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
     plan_id = arguments.get("plan_id")
@@ -538,6 +650,10 @@ def handle_preview_page(tools: Any, ctx: ToolContext, arguments: dict[str, Any])
         err = error_payload("InvalidToolArguments")
         err["hint"] = "preview_shim kräver ett aktivt plan_id (wr-*) för sandlådeförhandsvisning."
         return ToolOutput(err, site_id)
+    if isinstance(raw_path, str) and raw_path.strip().lower().startswith(("http://", "https://")):
+        site_for_url = tools._site_model(site_id)
+        if site_for_url is not None and site_for_url.canonical_url:
+            raw_path = normalize_same_site_url_path(raw_path.strip(), site_for_url.canonical_url)
     try:
         clean_path = validate_preview_path(raw_path)
         focus_section, focus_selector, focus_text, full_page = validate_focus_options(
@@ -563,12 +679,16 @@ def handle_preview_page(tools: Any, ctx: ToolContext, arguments: dict[str, Any])
                 )
         return ToolOutput(err_payload, site_id)
 
-    focus_kwargs = {
+    focus_kwargs: dict[str, Any] = {
         "focus_section": focus_section,
         "focus_selector": focus_selector,
         "focus_text": focus_text,
         "full_page": full_page,
     }
+    if raw_mode != "full":
+        focus_kwargs["mode"] = raw_mode
+    if clean_viewports is not None:
+        focus_kwargs["viewports"] = clean_viewports
 
     if plan_id is not None:
         ops = tools._review_plans()
@@ -680,9 +800,13 @@ def handle_preview_page(tools: Any, ctx: ToolContext, arguments: dict[str, Any])
             "path": effective_path,
             "preview_kind": pdata.get("preview_kind") or "live_overlay",
             "preview_mode": pdata.get("preview_mode") or (pdata.get("preview_kind") or "live_overlay"),
+            "render_mode": pdata.get("render_mode") or raw_mode,
             "preview_disclaimer": pdata.get("preview_disclaimer"),
             "preview_rendered_changes": rendered_changes,
             "preview_noop_reason": pdata.get("preview_noop_reason"),
+            "preview_requires_shim": bool(pdata.get("preview_requires_shim", False)),
+            "preflight_noop": bool(pdata.get("preflight_noop", False)),
+            "suggested_selectors": list(pdata.get("suggested_selectors") or []),
             "preview_hint": pdata.get("preview_hint"),
             "new_unpreviewed_files": list(pdata.get("new_unpreviewed_files") or []),
             "css_selector_match_counts": dict(pdata.get("css_selector_match_counts") or {}),
@@ -712,7 +836,7 @@ def handle_preview_page(tools: Any, ctx: ToolContext, arguments: dict[str, Any])
             "review_path": f"/wp/{site_id}/reviews/{plan_id}",
             "login_required": True,
             "note": note,
-            "live_calls": True,
+            "live_calls": bool(pdata.get("live_calls", True)),
         }
         return ToolOutput(payload, site_id=site_id, attachments=validated_paths)
 
@@ -723,15 +847,23 @@ def handle_preview_page(tools: Any, ctx: ToolContext, arguments: dict[str, Any])
     if not live_preview_enabled():
         return _live_preview_disabled_output(site_id)
     artifact_dir = Path(tools.service.data_dir) / "wp_workspaces" / site_id / f"pv-{secrets.token_hex(6)}" / "artifacts"
+    capture_kwargs = dict(focus_kwargs)
+    if raw_mode == "quick":
+        capture_kwargs.setdefault("viewports", ["desktop"])
+        capture_kwargs["skip_visible_focus_crop"] = True
     try:
-        fetched = fetch_live_html(site_obj, clean_path)
+        fetched = fetch_live_html(
+            site_obj,
+            clean_path,
+            **supported_kwargs(fetch_live_html, {"use_cache": raw_reuse}),
+        )
         rendered = capture_preview(
             site_obj,
             path=clean_path,
             artifact_dir=artifact_dir,
             revisions=[("live", str(fetched.get("html") or ""))],
             target_url=str(fetched.get("final_url") or "") or None,
-            **supported_kwargs(capture_preview, focus_kwargs),
+            **supported_kwargs(capture_preview, capture_kwargs),
         )
     except ReviewError as exc:
         return ToolOutput(error_payload(exc.error_class), site_id)
@@ -759,6 +891,7 @@ def handle_preview_page(tools: Any, ctx: ToolContext, arguments: dict[str, Any])
             "site_id": site_id,
             "path": clean_path,
             "preview_kind": "live_read_only",
+            "render_mode": raw_mode,
             "screenshots": shot_names,
             "attachments_count": len(validated_paths),
             "focus_section": focus_section,

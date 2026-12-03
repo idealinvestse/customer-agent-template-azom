@@ -596,12 +596,143 @@ def _has_php(line: str) -> bool:
     return "<?" in line or "?>" in line
 
 
+def _advance_php_state(line: str, in_php: bool) -> tuple[bool, bool]:
+    """Return ``(line_has_php, next_in_php)`` tracking multi-line ``<?php ... ?>`` blocks."""
+    has_marker = "<?" in line or "?>" in line
+    if not has_marker:
+        return in_php, in_php
+    pos = 0
+    state = in_php
+    n = len(line)
+    while pos < n:
+        if not state:
+            open_idx = line.find("<?", pos)
+            if open_idx == -1:
+                break
+            state = True
+            pos = open_idx + 2
+        else:
+            close_idx = line.find("?>", pos)
+            if close_idx == -1:
+                break
+            state = False
+            pos = close_idx + 2
+    return True, state
+
+
+def _php_open_before(lines: Sequence[str], end_idx: int) -> bool:
+    """Return True if ``lines[:end_idx]`` leaves a ``<?php`` block open at ``end_idx``."""
+    state = False
+    for line in lines[: max(0, end_idx)]:
+        _has, state = _advance_php_state(line, state)
+    return state
+
+
+def _split_pure_html_blocks(
+    lines: Sequence[str],
+    *,
+    start_in_php: bool = False,
+) -> tuple[list[list[str]], bool]:
+    """Split a diff hunk's rendered lines into contiguous pure-HTML sub-blocks vs PHP lines."""
+    blocks: list[list[str]] = []
+    cur: list[str] = []
+    saw_php = False
+    state = start_in_php
+    for line in lines:
+        line_is_php, state = _advance_php_state(line, state)
+        if line_is_php:
+            saw_php = True
+            if cur:
+                trimmed = _trim_blank_lines(cur)
+                if trimmed:
+                    blocks.append(trimmed)
+                cur = []
+        else:
+            cur.append(line)
+    if cur:
+        trimmed = _trim_blank_lines(cur)
+        if trimmed:
+            blocks.append(trimmed)
+    return blocks, saw_php
+
+
+def _trim_blank_lines(lines: Sequence[str]) -> list[str]:
+    start = 0
+    end = len(lines)
+    while start < end and not lines[start].strip():
+        start += 1
+    while end > start and not lines[end - 1].strip():
+        end -= 1
+    return list(lines[start:end])
+
+
 def _find_anchor_line(before_lines: list[str], insert_idx: int) -> str | None:
+    # Precompute open-PHP state across before_lines[:insert_idx] so pure-PHP lines are never used as anchors.
+    in_php_flags: list[bool] = []
+    state = False
+    for line in before_lines[: max(0, insert_idx)]:
+        expanded = _expand_php_i18n_literals(line)
+        is_php, state = _advance_php_state(expanded, state)
+        in_php_flags.append(is_php)
     for idx in range(insert_idx - 1, -1, -1):
+        if in_php_flags[idx]:
+            continue
         candidate = _expand_php_i18n_literals(before_lines[idx])
         if candidate.strip() and not _has_php(candidate):
             return candidate
     return None
+
+
+def has_previewable_static_html_diff(before_text: str, after_text: str) -> bool:
+    """Fast local check (<1ms) for whether a ``.php``/``.html`` diff contains any non-PHP HTML hunk."""
+    before_lines = before_text.splitlines()
+    after_lines = after_text.splitlines()
+    matcher = difflib.SequenceMatcher(None, before_lines, after_lines, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        old_in_php = _php_open_before(before_lines, i1)
+        new_in_php = _php_open_before(after_lines, j1)
+        rendered_old = [_expand_php_i18n_literals(line) for line in before_lines[i1:i2]]
+        rendered_new = [_expand_php_i18n_literals(line) for line in after_lines[j1:j2]]
+        old_blocks, old_php = _split_pure_html_blocks(rendered_old, start_in_php=old_in_php)
+        new_blocks, new_php = _split_pure_html_blocks(rendered_new, start_in_php=new_in_php)
+        if not old_php and not new_php:
+            if old_blocks or new_blocks:
+                return True
+        elif old_blocks and len(old_blocks) == len(new_blocks):
+            if any(ob != nb for ob, nb in zip(old_blocks, new_blocks, strict=True)):
+                return True
+        elif tag == "insert" and not old_blocks and new_blocks:
+            return True
+    return False
+
+
+def extract_landmark_selectors(html: str, *, max_selectors: int = 6) -> list[str]:
+    """Extract concise landmark CSS selectors from HTML without network I/O (for preview_shim hints)."""
+    if not html:
+        return []
+    nodes = _parse_dom_nodes(html)
+    out: list[str] = []
+    seen: set[str] = set()
+    landmark_tags = ("main", "header", "footer", "section", "article")
+    for node in nodes:
+        if len(out) >= max_selectors:
+            break
+        sel: str | None = None
+        if node.node_id and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,48}", node.node_id):
+            if node.tag in landmark_tags or node.tag == "div":
+                sel = f"#{node.node_id}"
+        elif node.tag in landmark_tags:
+            cls = next(
+                (c for c in sorted(node.classes) if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{1,40}", c)),
+                "",
+            )
+            sel = f"{node.tag}.{cls}" if cls else node.tag
+        if sel and sel not in seen:
+            seen.add(sel)
+            out.append(sel)
+    return out
 
 
 def apply_overlay(
@@ -618,6 +749,49 @@ def apply_overlay(
     html = live_html
     hunks: list[OverlayHunk] = []
     first_applied_pair: tuple[str, str] | None = None
+
+    def _apply_replace_block(rel_path: str, old_sub: list[str], new_sub: list[str]) -> None:
+        nonlocal html, first_applied_pair
+        if len(hunks) >= _MAX_HUNKS:
+            return
+        old_ex_sub = _excerpt(old_sub)
+        new_ex_sub = _excerpt(new_sub)
+        old_block = "\n".join(old_sub)
+        new_block = _neutralize_overlay_fragment("\n".join(new_sub))
+        pattern = _build_ws_regex(old_block)
+        match = pattern.search(html) if pattern is not None else None
+        if match is None:
+            hunks.append(OverlayHunk(rel_path, "unmatched", old_ex_sub, new_ex_sub))
+            return
+        html = html[: match.start()] + new_block + html[match.end() :]
+        _check_html_size(html)
+        hunks.append(OverlayHunk(rel_path, "applied", old_ex_sub, new_ex_sub))
+        if first_applied_pair is None:
+            first_applied_pair = (old_block, new_block)
+
+    def _apply_insert_block(
+        rel_path: str,
+        before_lines: list[str],
+        insert_idx: int,
+        new_sub: list[str],
+    ) -> None:
+        nonlocal html, first_applied_pair
+        if len(hunks) >= _MAX_HUNKS:
+            return
+        new_ex_sub = _excerpt(new_sub)
+        anchor = _find_anchor_line(before_lines, insert_idx)
+        anchor_re = _build_ws_regex(anchor) if anchor is not None else None
+        match = anchor_re.search(html) if anchor_re is not None else None
+        if match is None:
+            hunks.append(OverlayHunk(rel_path, "insert_unanchored", "", new_ex_sub))
+            return
+        new_block = _neutralize_overlay_fragment("\n".join(new_sub))
+        insertion = f"\n{new_block}" if new_sub else ""
+        html = html[: match.end()] + insertion + html[match.end() :]
+        _check_html_size(html)
+        hunks.append(OverlayHunk(rel_path, "applied", "", new_ex_sub))
+        if first_applied_pair is None:
+            first_applied_pair = ("", new_block)
 
     for rel_path, before_text, after_text in changes:
         if len(hunks) >= _MAX_HUNKS:
@@ -642,42 +816,30 @@ def apply_overlay(
             old_ex = _excerpt(old_lines)
             new_ex = _excerpt(new_lines)
 
-            if any(_has_php(line) for line in rendered_old_lines) or any(
-                _has_php(line) for line in rendered_new_lines
-            ):
+            old_in_php = _php_open_before(before_lines, i1)
+            new_in_php = _php_open_before(after_lines, j1)
+            old_blocks, old_had_php = _split_pure_html_blocks(rendered_old_lines, start_in_php=old_in_php)
+            new_blocks, new_had_php = _split_pure_html_blocks(rendered_new_lines, start_in_php=new_in_php)
+
+            if old_had_php or new_had_php:
                 hunks.append(OverlayHunk(rel_path, "php_skipped", old_ex, new_ex))
+                # Mixed PHP+HTML hunk: salvage contiguous pure-HTML sub-blocks instead of dropping all HTML.
+                if old_blocks and len(old_blocks) == len(new_blocks):
+                    for ob, nb in zip(old_blocks, new_blocks, strict=True):
+                        if ob == nb:
+                            continue
+                        _apply_replace_block(rel_path, ob, nb)
+                elif tag == "insert" and not old_blocks and new_blocks:
+                    for nb in new_blocks:
+                        _apply_insert_block(rel_path, before_lines, i1, nb)
                 continue
 
             is_insert = tag == "insert" or not "".join(rendered_old_lines).strip()
             if is_insert:
-                anchor = _find_anchor_line(before_lines, i1)
-                anchor_re = _build_ws_regex(anchor) if anchor is not None else None
-                match = anchor_re.search(html) if anchor_re is not None else None
-                if match is None:
-                    hunks.append(OverlayHunk(rel_path, "insert_unanchored", old_ex, new_ex))
-                    continue
-                new_block = _neutralize_overlay_fragment("\n".join(rendered_new_lines))
-                insertion = f"\n{new_block}" if rendered_new_lines else ""
-                html = html[: match.end()] + insertion + html[match.end() :]
-                _check_html_size(html)
-                hunks.append(OverlayHunk(rel_path, "applied", old_ex, new_ex))
-                if first_applied_pair is None:
-                    first_applied_pair = ("", new_block)
+                _apply_insert_block(rel_path, before_lines, i1, rendered_new_lines)
                 continue
 
-            old_block = "\n".join(rendered_old_lines)
-            new_block = _neutralize_overlay_fragment("\n".join(rendered_new_lines))
-            pattern = _build_ws_regex(old_block)
-            match = pattern.search(html) if pattern is not None else None
-            if match is None:
-                hunks.append(OverlayHunk(rel_path, "unmatched", old_ex, new_ex))
-                continue
-
-            html = html[: match.start()] + new_block + html[match.end() :]
-            _check_html_size(html)
-            hunks.append(OverlayHunk(rel_path, "applied", old_ex, new_ex))
-            if first_applied_pair is None:
-                first_applied_pair = (old_block, new_block)
+            _apply_replace_block(rel_path, rendered_old_lines, rendered_new_lines)
 
     css_blocks: list[tuple[str, str]] = []
     if child_css:
@@ -712,11 +874,14 @@ def apply_overlay(
 __all__ = [
     "SHIM_POSITIONS",
     "UNPREVIEWED_CODE_SUFFIXES",
+    "_extract_css_selectors",
     "apply_overlay",
     "apply_preview_shim",
     "count_css_selector_matches",
     "evaluate_overlay_noop",
+    "extract_landmark_selectors",
     "find_new_unpreviewed_files",
     "has_active_keyframes",
+    "has_previewable_static_html_diff",
     "match_dom_selector",
 ]

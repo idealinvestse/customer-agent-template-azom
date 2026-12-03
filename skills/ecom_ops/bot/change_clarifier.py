@@ -341,6 +341,7 @@ CLARIFY_PROTOCOL_GUIDE = (
     "När användaren redan har angett tydliga sidkrav för en ny sida/tacksida, gå direkt "
     "vidare till att bygga och förhandsvisa i wr-* med riktiga katalogprodukter + "
     "syntetisk zero-PII exempeldata utan onödiga extra rundor. "
+    "När mål-URL/ID/fil är känt i wr-*, starta verktyg direkt utan extra bekräftelse. "
     "När <clarify> skickas för en WP-/visuell ändring, behåll alltid kända "
     "site_id, plan_id, path och focus_selector i target_summary och action_hint "
     "så att nästa runda aldrig tappar kontext. "
@@ -991,6 +992,29 @@ _EXPLICIT_FILE_PATH_RE = re.compile(
     r"\b[a-z0-9_./-]+\.(?:php|css|scss|js|json|html)\b",
     re.I,
 )
+_EXPLICIT_URL_OR_PATH_RE = re.compile(
+    r"(?:https?://[^\s/]+/[^\s]+|"
+    r"(?<!\w)/(?:product-category|product|shop|produkt-kategori|produkt|butik|category|page)/[a-z0-9_./-]+)",
+    re.I,
+)
+_EXPLICIT_OBJECT_ID_RE = re.compile(
+    r"(?:#\d{1,12}\b|"
+    r"\b(?:wr|fe)-[a-f0-9]{12}\b|"
+    r"\b(?:order|ordernr|produkt|product|sida|page|post|inl[äa]gg|id)\s*#?\d{1,12}\b)",
+    re.I,
+)
+
+
+def has_explicit_clarify_target(text: str) -> bool:
+    """Return True when user text names an explicit URL, WP/Woo path, file path, plan ID, or object ID."""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    return bool(
+        _EXPLICIT_URL_OR_PATH_RE.search(raw)
+        or _EXPLICIT_FILE_PATH_RE.search(raw)
+        or _EXPLICIT_OBJECT_ID_RE.search(raw)
+    )
 _EXACT_CSS_OR_DIFF_RE = re.compile(
     r"(?:"
     r"[.#][a-z0-9_-]+\s*\{[^}]+\}|"
@@ -1137,6 +1161,7 @@ def detect_change_ambiguity(
     reasons: list[str] = []
 
     has_file_path = bool(_EXPLICIT_FILE_PATH_RE.search(raw))
+    has_explicit_url_or_path = bool(_EXPLICIT_URL_OR_PATH_RE.search(raw))
     has_exact_diff = bool(_EXACT_CSS_OR_DIFF_RE.search(raw))
     has_numeric_id = bool(_NUMERIC_ID_RE.search(raw))
     has_target_value = bool(_TARGET_VALUE_RE.search(raw))
@@ -1146,16 +1171,26 @@ def detect_change_ambiguity(
             "Hänvisar till skärmdump eller markering/inringning utan exakt teknisk specifikation"
         )
 
-    if category == "wp_visual" and not (has_file_path and has_exact_diff):
-        reasons.append("Visuell/layoutändring utan exakt CSS-, fil- eller diff-specifikation")
-
     # Check vague words outside the literal replacement value when an explicit value exists.
     vague_scope = _prefix_before_target_value(raw) if has_target_value else raw
-    if _VAGUE_WORDS_RE.search(vague_scope):
+    has_vague_words = bool(_VAGUE_WORDS_RE.search(vague_scope))
+
+    resolved_visual_url_target = bool(
+        category == "wp_visual"
+        and has_explicit_url_or_path
+        and (has_target_value or has_exact_diff)
+        and not mentions_screenshot
+        and not has_vague_words
+    )
+
+    if category == "wp_visual" and not (has_file_path and has_exact_diff) and not resolved_visual_url_target:
+        reasons.append("Visuell/layoutändring utan exakt CSS-, fil- eller diff-specifikation")
+
+    if has_vague_words:
         reasons.append("Innehåller vaga uttryck (t.ex. här, snyggare, bättre, fixa) som behöver preciseras")
 
     if category in {"order", "product", "page_content"}:
-        if not has_numeric_id:
+        if not has_numeric_id and not has_explicit_url_or_path:
             reasons.append("Saknar tydligt numeriskt mål-ID (order-, produkt-, sid- eller inläggsnummer)")
         if not has_target_value and not _EXPLICIT_PRODUCT_DESC_RE.search(raw):
             reasons.append("Saknar tydligt målvärde (vad fältet ska ändras till)")
@@ -1172,11 +1207,12 @@ def detect_change_ambiguity(
         if not has_exact_diff and not has_target_value:
             reasons.append("Saknar exakt kod- eller CSS-specifikation (diff/värde)")
     elif category == "wp_visual":
-        if not has_target_value and not has_exact_diff:
-            reasons.append("Saknar tydligt målvärde eller exakt visuell specifikation")
-        reasons.append("Kan lösas på flera tekniska lager (t.ex. sidinnehåll, tema-CSS eller mallfil)")
+        if not resolved_visual_url_target:
+            if not has_target_value and not has_exact_diff:
+                reasons.append("Saknar tydligt målvärde eller exakt visuell specifikation")
+            reasons.append("Kan lösas på flera tekniska lager (t.ex. sidinnehåll, tema-CSS eller mallfil)")
     else:
-        if not has_numeric_id and not has_file_path:
+        if not has_numeric_id and not has_file_path and not has_explicit_url_or_path:
             reasons.append("Saknar tydligt mål (ID, slug eller filnamn)")
         if not has_target_value:
             reasons.append("Saknar tydligt målvärde (vad som ska ändras och till vad)")
@@ -1310,11 +1346,12 @@ def build_clarified_request_message(
             )
         elif is_wp_sandbox:
             lines.append(
-                "Status: Användaren har valt ett WP-spår. Om ett avgörande val fortfarande saknas, skicka "
-                "ett strukturerat <clarify mode='confirm'>...</clarify>-block — annars BÖRJA ARBETA "
-                "DIREKT genom att skicka ditt första <tool_call> i detta svar (svara inte bara med "
-                "plan/textlöften utan <tool_call>): läs/inspektera -> wr-*-arbetsyta -> ändring i sandlådan -> "
-                "wp_preview_page med preview_url (utför aldrig tysta liveskrivningar)."
+                "Status: Användaren har redan svarat på förtydligandet för en isolerad WP-sandlåda. "
+                "BÖRJA ARBETA DIREKT med ditt första <tool_call> i detta svar så snart målsidan/objektet "
+                "är känt (wr-*-sandlådan är helt isolerad och kräver ändå wpreview:stg_push/stg_ok och "
+                "Oscars promovering för live): läs/inspektera -> wr-*-arbetsyta -> ändring i sandlådan -> "
+                "wp_preview_page med preview_url (svara aldrig bara med löften utan <tool_call>). "
+                "Använd <clarify mode='confirm'> ENDAST om målsidan/objektet fortfarande är helt okänt."
             )
         else:
             lines.append(

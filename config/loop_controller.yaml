@@ -129,3 +129,12 @@ profiles:
     ext_recovery_retries: 1
     hard_recovery_retries: 3
     max_total_attempts: 16
+
+tool_timeouts_seconds:
+  default: 20.0
+  wp_preview_page: 45.0
+  wp_workspace_run_checks: 45.0
+  wp_inspect_element: 25.0
+  wp_fetch_page_html: 15.0
+  web_search: 15.0
+  web_fetch_extract: 15.0

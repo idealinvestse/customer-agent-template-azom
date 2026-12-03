@@ -71,7 +71,7 @@ _GUIDE_SEC_2_RO = (
     "- wp_theme_overview(slug?) / wp_plugin_overview(slug) (Oscar; 3p skrivskyddad; använd azom-site-<site_id>)\n"
     "- wp_template_hierarchy(context, slug?, post_type?, taxonomy?, theme_slug?) / wc_template_overrides_audit / wp_component_intel(kind, slug, installed_version?)\n"
     "- wp_fetch_page_html(path?, selector?, include_styles?) — live-HTML (ej /wp/.../preview, /checkout)\n"
-    "- wp_inspect_element(path?, selector?, text?, plan_id?: wr-*) — DOM, computed_styles, matched_rules, health_checks\n"
+    "- wp_inspect_element(path?, selector?|selectors?: <=8, text?, viewports?, plan_id?: wr-*) — DOM/CSS/health\n"
     "- wp_list_products(search?, limit?) / wp_get_product(product_id?, slug?, path?) — image_url, pris, upsells\n"
     "- wp_list_pages(search?, post_type?, per_page?) / wp_get_page(page_id?, slug?, post_type?) / wp_build_sample_data(scenario?) — noll-PII\n"
 )
@@ -81,23 +81,23 @@ _GUIDE_SEC_2 = (
     "- wp_theme_overview(slug?) / wp_plugin_overview(slug) (Oscar; 3p skrivskyddad; använd azom-site-<site_id>)\n"
     "- wp_template_hierarchy(context, slug?, post_type?, taxonomy?, theme_slug?) / wc_template_overrides_audit / wp_component_intel(kind, slug, installed_version?)\n"
     "- wp_fetch_page_html(path?, selector?, include_styles?) — live-HTML (ej /wp/.../preview, /checkout)\n"
-    "- wp_inspect_element(path?, selector?, text?, plan_id?: wr-*) — DOM, computed_styles, matched_rules, health_checks\n"
+    "- wp_inspect_element(path?, selector?|selectors?: <=8, text?, viewports?, plan_id?: wr-*) — DOM/CSS/health\n"
     "- wp_list_products(search?, limit?) / wp_get_product(product_id?, slug?, path?) — image_url, pris, upsells\n"
     "- wp_list_pages(search?, post_type?, per_page?) / wp_get_page(page_id?, slug?, post_type?) / wp_build_sample_data(scenario?) — noll-PII\n"
-    "- wp_preview_page(path?, plan_id?: wr-*, focus_section?, focus_selector?, focus_text?, full_page?, reuse_live_baseline?) — PNG, visual_health, preview_url.\n"
+    "- wp_preview_page(path?, plan_id?: wr-*, focus_section?, focus_selector?, focus_text?, full_page?, mode?: full|quick, viewports?) — PNG, visual_health, preview_url.\n"
     "Ny sida: wp_build_sample_data → wp_open_review_workspace → wp_workspace_page_draft → wp_preview_page → wp_workspace_run_checks.\n"
 )
 _GUIDE_SEC_3 = (
     "3. Kodindex & sökning:\n"
     "- wp_list_component_tree(kind, slug, path?) / wp_code_index(kind?, slug?, path?, plan_id?, query?, symbols?)\n"
     "- wp_search_component(query, kind?, slug?, path?, plan_id?: wr-*, mode?, context_lines?, extensions?, case_insensitive?) — ej plan_id + kind/slug\n"
-    "- wp_read_theme_plugin_file(kind, slug, path, offset?, limit?: <=20480, start_line?, end_line?) — Oscar\n"
+    "- wp_read_theme_plugin_file(kind, slug, path?|paths?: <=4, offset?, limit?: <=20480, start_line?, end_line?, outline?) — Oscar\n"
 )
 _GUIDE_SEC_4 = (
     "4. Arbetsyta (wr-[a-f0-9]{12}):\n"
     "- wp_open_review_workspace(kind, slug?, summary?, variant_group?, base_plan_id?) / wp_workspace_fork / wp_list_workspaces\n"
-    "- wp_workspace_status / wp_workspace_list_files / wp_workspace_read_file / wp_workspace_diff\n"
-    "- wp_workspace_patch_file / wp_workspace_create_file / wp_workspace_apply_changes / wp_workspace_bulk_replace(dry_run=true först)\n"
+    "- wp_workspace_status / wp_workspace_list_files / wp_workspace_read_file(path?|paths?: <=4, outline?) / wp_workspace_diff\n"
+    "- wp_workspace_patch_file / wp_workspace_create_file / wp_workspace_apply_changes(op: edit|create|delete|revert|upsert) / wp_workspace_bulk_replace(dry_run=true)\n"
     "- wp_workspace_page_draft / wp_workspace_product_edit / wp_workspace_theme_json / wp_workspace_copy_from_parent / wp_workspace_copy_woo_template\n"
     "- wp_workspace_scaffold(template: child_theme_basics|site_plugin_basics|woo_compat_declaration|mu_plugin_basics|mu_plugin_loader|plugin_hook_extension|custom_plugin_full)\n"
 )

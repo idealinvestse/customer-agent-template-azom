@@ -69,10 +69,22 @@ _ACTION_COMMAND = re.compile(
 _ACTION_CALLBACK = re.compile(
     r"^(?:cases:approve:|cases:regen:|order:set:|product:desc:|action:yes$|"
     r"escalate:yes$|wpfile:stage:fe-[a-f0-9]{12}$|"
-    r"wpreview:(?:stage|push_draft):wr-[a-f0-9]{12}$|proposal:yes:pr-[0-9a-f]{12}$)",
+    r"wpreview:(?:stage|push_draft|stg_push|stg_ok|stg_no):wr-[a-f0-9]{12}$|"
+    r"proposal:yes:pr-[0-9a-f]{12}$)",
     re.I,
 )
 _PROPOSAL_YES_CALLBACK = re.compile(r"^proposal:yes:(pr-[0-9a-f]{12})$", re.I)
+_SINGLE_USE_CB_RE = re.compile(
+    r"^(?:clarify:(go|pick|other|cancel):(cl-[0-9a-f]{12})(?::([a-z0-9_-]{1,32}))?|"
+    r"qr:(qr-[0-9a-f]{12}):([12]))$",
+    re.I,
+)
+_WPREVIEW_CB_RE = re.compile(
+    r"^wpreview:(stage|push_draft|stg_push|stg_ok|stg_no):(wr-[a-f0-9]{12})$",
+    re.I,
+)
+_WPFILE_CB_RE = re.compile(r"^wpfile:stage:(fe-[a-f0-9]{12})$", re.I)
+_SINGLE_USE_RECENT_COMPLETION_SECONDS = 15.0
 
 
 def _now() -> float:
@@ -738,6 +750,142 @@ class TelegramJobStore:
         encoded = json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
+    @staticmethod
+    def _single_use_cb_key(chat_id: str, data: str, source_message_id: Any) -> str:
+        identity = {
+            "chat_id": str(chat_id),
+            "kind": "single_use_cb",
+            "data": str(data),
+            "source_message_id": source_message_id,
+        }
+        encoded = json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def resolve_callback_display_title(
+        data: str,
+        proposal: dict[str, Any] | None = None,
+    ) -> str | None:
+        """Resolve a human-readable Swedish task title for callback payloads."""
+        raw = str(data or "").strip()
+        if not raw:
+            return None
+
+        single_match = _SINGLE_USE_CB_RE.fullmatch(raw)
+        if single_match:
+            cl_action = (single_match.group(1) or "").lower()
+            cl_id = (single_match.group(2) or "").lower()
+            cl_opt_id = (single_match.group(3) or "").strip()
+            qr_id = (single_match.group(4) or "").lower()
+            qr_slot = single_match.group(5) or ""
+
+            p_payload = (
+                proposal.get("payload")
+                if isinstance(proposal, dict) and isinstance(proposal.get("payload"), dict)
+                else {}
+            )
+            p_site = (
+                str(proposal.get("site_id") or p_payload.get("site_id") or "").strip()
+                if isinstance(proposal, dict)
+                else ""
+            )
+
+            if cl_id:
+                if cl_action == "cancel":
+                    return "Avbryter förtydligande"
+                if cl_action == "other":
+                    return "Eget förtydligande"
+                inner = p_payload.get("proposal") if isinstance(p_payload.get("proposal"), dict) else {}
+                target_summary = str(
+                    inner.get("target_summary") or p_payload.get("target_summary") or ""
+                ).strip()
+                original_req = str(
+                    p_payload.get("original_request") or inner.get("original_request") or ""
+                ).strip()
+                picked_label = ""
+                if cl_action == "pick" and cl_opt_id:
+                    for opt in inner.get("options") or []:
+                        if isinstance(opt, dict) and str(opt.get("id") or "").strip() == cl_opt_id:
+                            picked_label = str(opt.get("label") or "").strip()
+                            break
+                base = target_summary or original_req or picked_label
+                if base and p_site and p_site.lower() not in base.lower():
+                    candidate = f"{base} ({p_site})"
+                else:
+                    candidate = base
+                cleaned = sanitize_status_fragment(candidate, max_len=72)
+                return cleaned or "Bekräftad uppgift"
+
+            if qr_id:
+                options = p_payload.get("options") if isinstance(p_payload.get("options"), list) else []
+                try:
+                    idx = int(qr_slot) - 1
+                except ValueError:
+                    idx = -1
+                if 0 <= idx < len(options) and isinstance(options[idx], dict):
+                    lbl = str(options[idx].get("label") or options[idx].get("text") or "").strip()
+                    cleaned = sanitize_status_fragment(lbl, max_len=72)
+                    if cleaned:
+                        return cleaned
+                return "Snabbval"
+
+        wp_match = _WPREVIEW_CB_RE.fullmatch(raw)
+        if wp_match:
+            action = wp_match.group(1).lower()
+            plan_id = wp_match.group(2).lower()
+            labels = {
+                "stg_push": f"Staging {plan_id}",
+                "stg_ok": f"Godkänn staging {plan_id}",
+                "stg_no": f"Avvisa staging {plan_id}",
+                "stage": f"WordPress-ändring {plan_id}",
+                "push_draft": f"Utkast {plan_id}",
+            }
+            return labels.get(action, f"WordPress {plan_id}")
+
+        wf_match = _WPFILE_CB_RE.fullmatch(raw)
+        if wf_match:
+            return f"Filändring {wf_match.group(1).lower()}"
+
+        prop_match = _PROPOSAL_YES_CALLBACK.fullmatch(raw)
+        if prop_match:
+            pr_id = prop_match.group(1).lower()
+            p_payload = (
+                proposal.get("payload")
+                if isinstance(proposal, dict) and isinstance(proposal.get("payload"), dict)
+                else {}
+            )
+            summary = str(p_payload.get("summary") or p_payload.get("title") or "").strip()
+            cleaned = sanitize_status_fragment(summary, max_len=72)
+            return cleaned or f"Godkänd åtgärd {pr_id}"
+
+        return None
+
+    @classmethod
+    def _resolve_callback_display_title_conn(
+        cls,
+        conn: sqlite3.Connection,
+        chat_id: str,
+        data: str,
+    ) -> str | None:
+        raw = str(data or "").strip()
+        prop_id: str | None = None
+        single_match = _SINGLE_USE_CB_RE.fullmatch(raw)
+        if single_match:
+            prop_id = (single_match.group(2) or single_match.group(4) or "").lower() or None
+        else:
+            prop_match = _PROPOSAL_YES_CALLBACK.fullmatch(raw)
+            if prop_match:
+                prop_id = prop_match.group(1).lower()
+        proposal_dict: dict[str, Any] | None = None
+        if prop_id:
+            row = conn.execute(
+                "SELECT * FROM bot_proposals WHERE proposal_id=? AND chat_id=? LIMIT 1",
+                (prop_id, str(chat_id)),
+            ).fetchone()
+            if row is not None:
+                proposal_dict = cls._proposal(row)
+        return cls.resolve_callback_display_title(raw, proposal_dict)
+
     def acknowledge_ephemeral_update(self, update_id: int) -> bool:
         """Record an ephemeral OAuth update_id and advance offset without storing message text."""
         now = _now()
@@ -1080,6 +1228,9 @@ class TelegramJobStore:
                     "callback_query_id": parsed["callback_query_id"],
                     "source_message_id": source_message_id,
                 }
+                display_title = self._resolve_callback_display_title_conn(conn, chat_id, data)
+                if display_title:
+                    payload["display_title"] = display_title
                 proposal_match = _PROPOSAL_YES_CALLBACK.fullmatch(data)
                 if proposal_match:
                     payload["proposal_id"] = proposal_match.group(1).lower()
@@ -1095,8 +1246,77 @@ class TelegramJobStore:
                     )
                     payload["approval_snapshot_required"] = True
                     payload["approval_snapshot"] = self.approval_snapshot(current_state)
+
+                single_use_match = _SINGLE_USE_CB_RE.fullmatch(data) if kind == "callback" else None
                 approval_key = self._approval_key(chat_id, payload) if kind == "action" else None
-                if approval_key:
+                if single_use_match is not None:
+                    single_prop_id = (
+                        single_use_match.group(2) or single_use_match.group(4) or ""
+                    ).lower()
+                    payload["single_use_proposal_id"] = single_prop_id
+                    dedup_key = self._single_use_cb_key(chat_id, data, source_message_id)
+                    duplicate_job_id: str | None = None
+                    dup_row = conn.execute(
+                        "SELECT job_id FROM bot_jobs WHERE chat_id=? AND approval_key=? LIMIT 1",
+                        (chat_id, dedup_key),
+                    ).fetchone()
+                    if dup_row is not None:
+                        duplicate_job_id = str(dup_row["job_id"])
+                    elif single_prop_id:
+                        prop_state_row = conn.execute(
+                            "SELECT state FROM bot_proposals WHERE proposal_id=? AND chat_id=? LIMIT 1",
+                            (single_prop_id, chat_id),
+                        ).fetchone()
+                        prop_not_open = (
+                            prop_state_row is not None
+                            and str(prop_state_row["state"] or "") != "open"
+                        )
+                        cand_rows = conn.execute(
+                            "SELECT job_id, state, updated_at, payload_json FROM bot_jobs "
+                            "WHERE chat_id=? AND kind='callback' AND state IN ('running','completed') "
+                            "ORDER BY created_at DESC LIMIT 25",
+                            (chat_id,),
+                        ).fetchall()
+                        for cand in cand_rows:
+                            cand_payload = _decode_json(cand["payload_json"], {})
+                            cand_pid = str(cand_payload.get("single_use_proposal_id") or "").lower()
+                            if not cand_pid:
+                                cm = _SINGLE_USE_CB_RE.fullmatch(
+                                    str(cand_payload.get("data") or "").strip()
+                                )
+                                if cm:
+                                    cand_pid = (cm.group(2) or cm.group(4) or "").lower()
+                            if cand_pid != single_prop_id:
+                                continue
+                            cand_state = str(cand["state"] or "")
+                            if cand_state == "running":
+                                duplicate_job_id = str(cand["job_id"])
+                                break
+                            if (
+                                prop_not_open
+                                and cand_state == "completed"
+                                and (now - float(cand["updated_at"] or 0.0))
+                                <= _SINGLE_USE_RECENT_COMPLETION_SECONDS
+                            ):
+                                duplicate_job_id = str(cand["job_id"])
+                                break
+                    if duplicate_job_id is not None:
+                        conn.execute(
+                            "UPDATE telegram_inbox SET state='done',disposition='duplicate_callback',"
+                            "payload_json=NULL WHERE update_id=?",
+                            (update_id,),
+                        )
+                        conn.commit()
+                        return {
+                            "disposition": "duplicate_callback",
+                            "job_id": duplicate_job_id,
+                            "chat_id": chat_id,
+                            "update_id": update_id,
+                            "callback_data": data,
+                            "source_message_id": source_message_id,
+                        }
+                    approval_key = dedup_key
+                elif approval_key:
                     duplicate = conn.execute(
                         "SELECT job_id FROM bot_jobs WHERE chat_id=? AND approval_key=? LIMIT 1",
                         (chat_id, approval_key),
@@ -1113,6 +1333,8 @@ class TelegramJobStore:
                             "job_id": duplicate["job_id"],
                             "chat_id": chat_id,
                             "update_id": update_id,
+                            "callback_data": data,
+                            "source_message_id": source_message_id,
                         }
                 task_id = uuid.uuid4().hex
                 job_id = self._insert_job(
@@ -1159,7 +1381,7 @@ class TelegramJobStore:
             )
             conn.commit()
         self.notify_work()
-        return {
+        result: dict[str, Any] = {
             "disposition": "queued",
             "job_id": job_id,
             "task_id": task_id,
@@ -1168,6 +1390,10 @@ class TelegramJobStore:
             "parallel": parallel,
             "source_message_id": source_message_id,
         }
+        if payload.get("type") == "callback":
+            result["callback_data"] = payload.get("data")
+            result["single_use_callback"] = bool(payload.get("single_use_proposal_id"))
+        return result
 
     @staticmethod
     def _insert_job(

@@ -183,7 +183,15 @@ def safe_tool_outcome(
     if not isinstance(data, dict):
         return "resultat mottaget"
     if data.get("ok") is not True:
-        return error_class_token(data.get("error_class")) or "ToolFailed"
+        err = error_class_token(data.get("error_class")) or "ToolFailed"
+        if err in {"UpstreamTimeout", "TimeoutError"}:
+            timeout_s = data.get("timeout_seconds")
+            if isinstance(timeout_s, (int, float)) and not isinstance(timeout_s, bool) and timeout_s > 0:
+                return f"tidsgräns överskriden ({int(round(timeout_s))}s)"
+            return "tidsgräns överskriden — verktyget svarade inte i tid"
+        if err == "ToolTimeBudgetExceeded":
+            return "verktygens tidsbudget nådd"
+        return err
     return _safe_tool_outcome(name, data, reads=reads)
 
 

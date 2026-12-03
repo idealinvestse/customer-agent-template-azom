@@ -301,6 +301,12 @@ profiles:
         recommended_model: gpt-6-luna
         tier: fast
         enabled: true
+      - slot_id: fallback_chatgpt_env
+        route_id: chatgpt_oauth
+        model_id: inherit_env
+        recommended_model: gpt-6.2-sol
+        tier: balanced
+        enabled: true
       - slot_id: fallback_grok_build
         route_id: xai_grok_build
         model_id: grok-4.7-build-fast
@@ -413,7 +419,7 @@ profiles:
     mounts:
       - slot_id: primary
         route_id: chatgpt_oauth
-        model_id: gpt-6-luna
+        model_id: inherit_env
         recommended_model: gpt-6-luna
         tier: fast
         enabled: true

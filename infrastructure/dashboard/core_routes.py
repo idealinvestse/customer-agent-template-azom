@@ -46,10 +46,12 @@ def _telemetry_rows(
     action_filter: str,
     route_filter: str,
     errors_only: bool,
+    stop_reason_filter: str = "",
 ) -> list[dict]:
     shown: list[dict] = []
     action_q = action_filter.lower()
     route_q = route_filter.lower()
+    stop_q = stop_reason_filter.lower()
     for raw in rows:
         if not isinstance(raw, dict):
             continue
@@ -57,9 +59,12 @@ def _telemetry_rows(
         action = str(raw.get("action") or "")
         route_id = str(meta.get("route_id") or meta.get("selected_route") or "")
         error_class = str(meta.get("error_class") or meta.get("error") or "")
+        wp_stop_reason = str(meta.get("wp_stop_reason") or "")
         if action_q and action_q not in action.lower():
             continue
         if route_q and route_q not in route_id.lower():
+            continue
+        if stop_q and stop_q not in wp_stop_reason.lower():
             continue
         is_error = bool(error_class) or "error" in action.lower()
         if errors_only and not is_error:
@@ -76,6 +81,45 @@ def _telemetry_rows(
         row["prompt_tokens"] = meta.get("prompt_tokens")
         row["completion_tokens"] = meta.get("completion_tokens")
         row["error_class"] = error_class
+        row["wp_tool_calls"] = (
+            int(meta["wp_tool_calls"])
+            if isinstance(meta.get("wp_tool_calls"), (int, float))
+            and not isinstance(meta.get("wp_tool_calls"), bool)
+            else 0
+        )
+        row["wp_tool_seconds"] = (
+            round(float(meta["wp_tool_seconds"]), 2)
+            if isinstance(meta.get("wp_tool_seconds"), (int, float))
+            and not isinstance(meta.get("wp_tool_seconds"), bool)
+            else 0.0
+        )
+        row["wp_stop_reason"] = wp_stop_reason
+        row["wp_budget_extensions"] = (
+            int(meta["wp_budget_extensions"])
+            if isinstance(meta.get("wp_budget_extensions"), (int, float))
+            and not isinstance(meta.get("wp_budget_extensions"), bool)
+            else 0
+        )
+        row["wp_recovery_retries"] = (
+            int(meta["wp_recovery_retries"])
+            if isinstance(meta.get("wp_recovery_retries"), (int, float))
+            and not isinstance(meta.get("wp_recovery_retries"), bool)
+            else 0
+        )
+        row["wp_breaker_tripped"] = str(meta.get("wp_breaker_tripped") or "")
+        row["wp_cache_hits"] = (
+            int(meta["wp_cache_hits"])
+            if isinstance(meta.get("wp_cache_hits"), (int, float))
+            and not isinstance(meta.get("wp_cache_hits"), bool)
+            else 0
+        )
+        row["wp_timeout_count"] = (
+            int(meta["wp_timeout_count"])
+            if isinstance(meta.get("wp_timeout_count"), (int, float))
+            and not isinstance(meta.get("wp_timeout_count"), bool)
+            else 0
+        )
+        row["wp_phase"] = str(meta.get("wp_phase") or "")
         row["meta"] = safe_meta
         row["safe_meta"] = safe_meta
         shown.append(row)
@@ -423,6 +467,7 @@ def register_core_routes(app: Flask) -> None:
     def data_telemetry():
         action_filter = (request.args.get("action") or "").strip()[:80]
         route_filter = (request.args.get("route") or "").strip()[:80]
+        stop_reason_filter = (request.args.get("stop_reason") or "").strip()[:64]
         errors_only = request.args.get("errors") == "1"
         raw_rows = _tail_jsonl(_data_dir() / "telemetry.jsonl", 200)
         rows = _telemetry_rows(
@@ -430,6 +475,7 @@ def register_core_routes(app: Flask) -> None:
             action_filter=action_filter,
             route_filter=route_filter,
             errors_only=errors_only,
+            stop_reason_filter=stop_reason_filter,
         )
         error_count = sum(
             1
@@ -438,6 +484,10 @@ def register_core_routes(app: Flask) -> None:
         )
         total_cost = 0.0
         total_tokens = 0
+        wp_tool_calls_total = 0
+        wp_extensions_total = 0
+        wp_timeouts_total = 0
+        wp_cache_hits_total = 0
         for r in rows:
             try:
                 total_cost += float(r.get("cost_usd") or 0)
@@ -447,11 +497,19 @@ def register_core_routes(app: Flask) -> None:
                 val = r.get(tk)
                 if isinstance(val, (int, float)) and not isinstance(val, bool):
                     total_tokens += int(val)
+            wp_tool_calls_total += int(r.get("wp_tool_calls") or 0)
+            wp_extensions_total += int(r.get("wp_budget_extensions") or 0)
+            wp_timeouts_total += int(r.get("wp_timeout_count") or 0)
+            wp_cache_hits_total += int(r.get("wp_cache_hits") or 0)
         summary = {
             "count": len(rows),
             "error_count": error_count,
             "total_cost_usd": round(total_cost, 4),
             "total_tokens": total_tokens,
+            "wp_tool_calls_total": wp_tool_calls_total,
+            "wp_extensions_total": wp_extensions_total,
+            "wp_timeouts_total": wp_timeouts_total,
+            "wp_cache_hits_total": wp_cache_hits_total,
             "cap": 200,
             "capped": len(raw_rows) >= 200,
         }
@@ -461,11 +519,16 @@ def register_core_routes(app: Flask) -> None:
                 rows=rows,
                 action_filter=action_filter,
                 route_filter=route_filter,
+                stop_reason_filter=stop_reason_filter,
                 errors_only=errors_only,
                 summary=summary,
                 total_cost_usd=summary["total_cost_usd"],
                 error_count=error_count,
                 total_tokens=total_tokens,
+                wp_tool_calls_total=wp_tool_calls_total,
+                wp_extensions_total=wp_extensions_total,
+                wp_timeouts_total=wp_timeouts_total,
+                wp_cache_hits_total=wp_cache_hits_total,
                 row_cap=200,
                 capped=summary["capped"],
             ),

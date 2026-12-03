@@ -183,6 +183,11 @@ class ToolLoopResult:
     read_files: tuple[str, ...] = ()
     theme_slug: str | None = None
     discovery_notes: tuple[str, ...] = ()
+    wall_seconds: float = 0.0
+    workflow_phase: str | None = None
+    cache_hits: int = 0
+    timeout_count: int = 0
+    tool_timings_ms: tuple[dict[str, Any], ...] = ()
 
 
 __all__ = [

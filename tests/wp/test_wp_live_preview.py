@@ -492,9 +492,17 @@ def test_preview_page_argument_normalization_and_schema_hints(monkeypatch, tmp_p
     )
     assert res_none.data["ok"] is True
 
-    res_bad = tools.execute(
+    res_url = tools.execute(
         "wp_preview_page",
         {"site_id": "azom-no", "url": "https://azom.no/"},
+        actor="oscar",
+    )
+    assert res_url.data["ok"] is True
+    assert res_url.data["path"] == "/"
+
+    res_bad = tools.execute(
+        "wp_preview_page",
+        {"site_id": "azom-no", "bogus_arg": "https://azom.no/"},
         actor="oscar",
     )
     assert res_bad.data["error_class"] == "InvalidToolArguments"
@@ -503,11 +511,13 @@ def test_preview_page_argument_normalization_and_schema_hints(monkeypatch, tmp_p
         "focus_selector",
         "focus_text",
         "full_page",
+        "mode",
         "path",
         "plan_id",
         "preview_shim",
         "reuse_live_baseline",
         "site_id",
+        "viewports",
     ]
 
     res_tick = tools.execute(

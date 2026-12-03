@@ -753,6 +753,96 @@ def _playbook_outcome(data: dict[str, Any], _reads: int | None) -> str:
     return "åtgärdsguide hämtad"
 
 
+_CSS_OUTLINE_RULE_RE = re.compile(
+    r"(?m)^[ \t]*(@media\b[^{;\n]{1,120}|@keyframes\b[^{;\n]{1,80}|[.#A-Za-z_][^{};/\n]{0,120})\s*\{"
+)
+_HTML_OUTLINE_LANDMARK_RE = re.compile(
+    r"<(header|nav|main|section|article|aside|footer|form|h1|h2)\b([^>]{0,200})>",
+    re.IGNORECASE,
+)
+_HTML_ATTR_ID_RE = re.compile(r"""\bid\s*=\s*["']([A-Za-z0-9_-]{1,64})["']""", re.IGNORECASE)
+_HTML_ATTR_CLS_RE = re.compile(r"""\bclass\s*=\s*["']([^"']{1,120})["']""", re.IGNORECASE)
+_OUTLINE_CSS_EXTS = frozenset({".css", ".scss", ".sass", ".less"})
+_OUTLINE_HTML_EXTS = frozenset({".php", ".phtml", ".html", ".htm"})
+
+
+def build_file_outline(
+    rel_path: str,
+    content: str,
+    *,
+    max_entries: int = 80,
+) -> dict[str, Any]:
+    """Build a compact line-numbered outline (PHP/JS symbols, CSS selectors, HTML landmarks)."""
+    entries: list[dict[str, Any]] = []
+    seen: set[tuple[int, str, str]] = set()
+
+    def _add(line: int, kind: str, name: str, signature: str) -> None:
+        key = (line, kind, name)
+        if key in seen:
+            return
+        seen.add(key)
+        entries.append(
+            {
+                "line": line,
+                "kind": kind,
+                "name": short_text(name, 80),
+                "signature": short_text(signature, 140),
+            }
+        )
+
+    indexed = index_sources({rel_path: content}, max_results=max_entries)
+    for item in indexed.get("entries") or []:
+        _add(
+            int(item.get("line") or 1),
+            str(item.get("kind") or "symbol"),
+            str(item.get("name") or ""),
+            str(item.get("signature") or item.get("name") or ""),
+        )
+
+    lower = rel_path.lower()
+    if any(lower.endswith(ext) for ext in _OUTLINE_CSS_EXTS):
+        for match in _CSS_OUTLINE_RULE_RE.finditer(content):
+            raw_sel = " ".join(match.group(1).split()).strip()
+            if not raw_sel or raw_sel.startswith("/*") or raw_sel.startswith("*"):
+                continue
+            line_no = content.count("\n", 0, match.start()) + 1
+            kind = "at_rule" if raw_sel.startswith("@") else "css_selector"
+            _add(line_no, kind, raw_sel, raw_sel)
+            if len(entries) >= max_entries * 2:
+                break
+
+    if any(lower.endswith(ext) for ext in _OUTLINE_HTML_EXTS):
+        for match in _HTML_OUTLINE_LANDMARK_RE.finditer(content):
+            tag = match.group(1).lower()
+            attrs = match.group(2) or ""
+            id_m = _HTML_ATTR_ID_RE.search(attrs)
+            cls_m = _HTML_ATTR_CLS_RE.search(attrs)
+            label = tag
+            if id_m:
+                label += f"#{id_m.group(1)}"
+            if cls_m:
+                classes = [c for c in cls_m.group(1).split() if c and not c.startswith("<?")][:3]
+                if classes:
+                    label += "." + ".".join(classes)
+            line_no = content.count("\n", 0, match.start()) + 1
+            _add(line_no, "html_landmark", label, f"<{label}>")
+            if len(entries) >= max_entries * 2:
+                break
+
+    entries.sort(key=lambda it: (int(it["line"]), str(it["kind"]), str(it["name"])))
+    truncated = len(entries) > max_entries
+    bounded = entries[:max_entries]
+    formatted = "\n".join(
+        f"{it['line']}: [{it['kind']}] {it['signature']}" for it in bounded
+    )
+    return {
+        "entries": bounded,
+        "count": len(bounded),
+        "truncated": truncated,
+        "formatted": formatted,
+    }
+
+
 # --- Tool handlers (12 tools) ---
 
 @register_tool(
@@ -766,13 +856,25 @@ def _playbook_outcome(data: dict[str, Any], _reads: int | None) -> str:
             "site_id": {"type": "string", "pattern": SITE_ID_RE.pattern, "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
             "kind": {"type": "string", "enum": ["theme", "plugin", "mu_plugin"], "description": "Komponenttyp: 'theme', 'plugin' eller 'mu_plugin'."},
             "slug": {"type": "string", "pattern": r"^[a-z0-9][a-z0-9_-]{0,60}$", "description": "Komponentens slug (a-z, 0-9, -, _)."},
-            "path": {"type": "string", "pattern": r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,219}$", "description": "Relativ filsökväg inom komponenten (t.ex. 'style.css')."},
+            "path": {"type": "string", "pattern": r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,219}$", "description": "Relativ filsökväg inom komponenten (t.ex. 'style.css'; krävs om paths utelämnas)."},
+            "paths": {
+                "type": "array",
+                "items": {"type": "string"},
+                "maxItems": 4,
+                "description": "Valfri lista med upp till 4 relativa filsökvägar att läsa i ett anrop (delar byte-taket).",
+            },
             "offset": {"type": "integer", "minimum": 0, "maximum": 65536, "description": "Byte-offset för sidbläddring (ej tillsammans med start_line/end_line)."},
             "limit": {"type": "integer", "minimum": 1, "maximum": FILE_READ_MAX, "description": "Max antal byte att läsa (1–20480, standard 8192)."},
             "start_line": {"type": "integer", "minimum": 1, "maximum": 50000, "description": "1-baserat startradnummer (1–50000)."},
             "end_line": {"type": "integer", "minimum": 1, "maximum": 50000, "description": "1-baserat slutradnummer (>= start_line, max 50000)."},
+            "outline": {"type": "boolean", "description": "Om true returneras radnumrerad symbol-/selektoröversikt i stället för hel fil."},
+            "mode": {
+                "type": "string",
+                "enum": ["content", "outline"],
+                "description": "Läsläge: 'content' (standard) eller 'outline' (kompakt strukturöversikt).",
+            },
         },
-        "required": ["kind", "slug", "path"],
+        "required": ["kind", "slug"],
         "additionalProperties": False,
     },
     outcome=read_budget_outcome("läsning", fallback="fil läst", with_truncated=True),
@@ -794,15 +896,39 @@ def handle_read_theme_plugin_file(
     kind = arguments.get("kind")
     slug = arguments.get("slug")
     relative = arguments.get("path")
+    raw_paths = arguments.get("paths")
+    raw_outline = arguments.get("outline", False)
+    raw_mode = arguments.get("mode")
+    if type(raw_outline) is not bool:
+        return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+    if raw_mode is not None and (not isinstance(raw_mode, str) or raw_mode not in {"content", "outline"}):
+        return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+    want_outline = raw_outline or raw_mode == "outline"
+
     if (
         not isinstance(kind, str)
         or kind not in _COMPONENT_KINDS
         or not isinstance(slug, str)
         or not SLUG_RE.fullmatch(slug)
-        or not isinstance(relative, str)
-        or len(relative) > 220
     ):
         return ToolOutput(error_payload("InvalidFileTarget"), site_id)
+
+    has_paths = raw_paths is not None
+    if has_paths:
+        if (
+            not isinstance(raw_paths, list)
+            or not raw_paths
+            or len(raw_paths) > 4
+            or any(not isinstance(p, str) or not p or len(p) > 220 for p in raw_paths)
+        ):
+            return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+    if relative is None and not has_paths:
+        err = error_payload("InvalidToolArguments")
+        err["hint"] = "Ange antingen path (en fil) eller paths (lista med 1–4 relativa filsökvägar)."
+        return ToolOutput(err, site_id)
+    if relative is not None and (not isinstance(relative, str) or len(relative) > 220):
+        return ToolOutput(error_payload("InvalidFileTarget"), site_id)
+
     has_offset = "offset" in arguments
     has_start = "start_line" in arguments
     has_end = "end_line" in arguments
@@ -821,18 +947,171 @@ def handle_read_theme_plugin_file(
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
     if offset < 0 or offset > 65536 or limit < 1 or limit > FILE_READ_MAX:
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
-    read = tools.service.read_file(
-        site_id,
-        kind,
-        slug,
-        relative,
-        actor=ctx.actor,
-        admin_only=True,
-    )
-    if _should_bridge_fallback(read):
-        bridged = _bridge_read_component_file(tools, site_id, kind, slug, relative, actor=ctx.actor)
-        if bridged is not None:
-            read = bridged
+
+    def _read_one_raw(rel_target: str) -> Any:
+        read_res = tools.service.read_file(
+            site_id,
+            kind,
+            slug,
+            rel_target,
+            actor=ctx.actor,
+            admin_only=True,
+        )
+        if _should_bridge_fallback(read_res):
+            bridged = _bridge_read_component_file(tools, site_id, kind, slug, rel_target, actor=ctx.actor)
+            if bridged is not None:
+                read_res = bridged
+        return read_res
+
+    def _format_single_body(
+        rel_target: str,
+        body_text: str,
+        data_dict: dict[str, Any],
+        byte_limit: int,
+    ) -> dict[str, Any]:
+        clean_body = redact_secret_text(body_text, redact_whole_lines=True)
+        lines = clean_body.splitlines()
+        total_lines = len(lines)
+        live = data_dict.get("live_calls") is True
+        source_name = str(data_dict.get("source") or ("sftp" if data_dict.get("ssh") is True else "mock"))
+        transport_name = str(data_dict.get("transport") or source_name)
+        if want_outline:
+            ol = build_file_outline(rel_target, clean_body)
+            formatted_text, next_off = utf8_window(ol["formatted"].encode("utf-8"), 0, byte_limit)
+            return {
+                "ok": True,
+                "status": "read",
+                "site_id": site_id,
+                "path": rel_target,
+                "mode": "outline",
+                "source": source_name,
+                "transport": transport_name,
+                "outline": ol["entries"],
+                "outline_count": ol["count"],
+                "content": formatted_text,
+                "total_lines": total_lines,
+                "truncated": bool(ol["truncated"] or next_off is not None),
+                "sha256": data_dict.get("digest"),
+                "ssh": source_name == "sftp",
+                "live_calls": live,
+            }
+        if start_line is not None or end_line is not None:
+            s_line = start_line if start_line is not None else 1
+            e_line = end_line if end_line is not None else min(total_lines, s_line + 119)
+            out_lines: list[str] = []
+            used_bytes = 0
+            actual_end = total_lines if s_line > total_lines else s_line - 1
+            for idx in range(s_line, min(e_line, total_lines) + 1):
+                formatted = f"{idx}: {lines[idx - 1]}"
+                chunk = formatted.encode("utf-8")
+                sep_bytes = 1 if out_lines else 0
+                if out_lines and used_bytes + sep_bytes + len(chunk) > byte_limit:
+                    break
+                if not out_lines and len(chunk) > byte_limit:
+                    formatted, _ = utf8_window(chunk, 0, byte_limit)
+                    out_lines.append(formatted)
+                    actual_end = idx
+                    break
+                out_lines.append(formatted)
+                used_bytes += sep_bytes + len(chunk)
+                actual_end = idx
+            next_line = actual_end + 1 if actual_end < total_lines else None
+            return {
+                "ok": True,
+                "status": "read",
+                "site_id": site_id,
+                "path": rel_target,
+                "source": source_name,
+                "transport": transport_name,
+                "content": "\n".join(out_lines),
+                "start_line": s_line,
+                "end_line": actual_end,
+                "total_lines": total_lines,
+                "next_line": next_line,
+                "truncated": next_line is not None,
+                "sha256": data_dict.get("digest"),
+                "ssh": source_name == "sftp",
+                "live_calls": live,
+            }
+        encoded_body = clean_body.encode()
+        preview, next_offset = utf8_window(encoded_body, offset, byte_limit)
+        return {
+            "ok": True,
+            "status": "read",
+            "site_id": site_id,
+            "path": rel_target,
+            "source": source_name,
+            "transport": transport_name,
+            "content": preview,
+            "offset": offset,
+            "next_offset": next_offset,
+            "total_lines": total_lines,
+            "truncated": next_offset is not None,
+            "sha256": data_dict.get("digest"),
+            "ssh": source_name == "sftp",
+            "live_calls": live,
+        }
+
+    if has_paths:
+        target_paths: list[str] = []
+        if isinstance(relative, str) and relative:
+            target_paths.append(relative)
+        for p in raw_paths:
+            if p not in target_paths:
+                target_paths.append(p)
+        target_paths = target_paths[:4]
+        remaining_bytes = max(512, limit)
+        file_entries: list[dict[str, Any]] = []
+        combined_chunks: list[str] = []
+        any_truncated = False
+        any_live = False
+        any_ssh = False
+        ok_count = 0
+        last_failure: dict[str, Any] | None = None
+        for idx, rel_target in enumerate(target_paths):
+            slots_left = max(1, len(target_paths) - idx)
+            per_cap = max(256, remaining_bytes // slots_left)
+            read_res = _read_one_raw(rel_target)
+            if not read_res.ok:
+                fail_dict = safe_failure(read_res)
+                last_failure = fail_dict
+                file_entries.append({"path": rel_target, "ok": False, "error_class": fail_dict.get("error_class")})
+                continue
+            rdata = read_res.data or {}
+            body = rdata.get("content")
+            if not isinstance(body, str):
+                file_entries.append({"path": rel_target, "ok": False, "error_class": "FileUnavailable"})
+                continue
+            item = _format_single_body(rel_target, body, rdata, per_cap)
+            content_bytes = len(str(item.get("content") or "").encode("utf-8"))
+            remaining_bytes = max(256, remaining_bytes - content_bytes)
+            any_truncated = any_truncated or bool(item.get("truncated"))
+            any_live = any_live or bool(item.get("live_calls"))
+            any_ssh = any_ssh or bool(item.get("ssh"))
+            ok_count += 1
+            file_entries.append(item)
+            combined_chunks.append(f"=== {rel_target} ===\n{item.get('content', '')}")
+        if ok_count == 0 and last_failure is not None:
+            return ToolOutput(last_failure, site_id)
+        return ToolOutput(
+            {
+                "ok": True,
+                "status": "read",
+                "site_id": site_id,
+                "mode": "outline" if want_outline else "content",
+                "paths": target_paths,
+                "files": file_entries,
+                "count": ok_count,
+                "content": "\n\n".join(combined_chunks),
+                "truncated": any_truncated,
+                "ssh": any_ssh,
+                "live_calls": any_live,
+            },
+            site_id=site_id,
+        )
+
+    assert isinstance(relative, str)
+    read = _read_one_raw(relative)
     if not read.ok:
         failure = safe_failure(read)
         if failure.get("error_class") == "FileMissing":
@@ -848,74 +1127,7 @@ def handle_read_theme_plugin_file(
     body = data.get("content")
     if not isinstance(body, str):
         return ToolOutput(error_payload("FileUnavailable"), site_id)
-    body = redact_secret_text(body, redact_whole_lines=True)
-    lines = body.splitlines()
-    total_lines = len(lines)
-    live = data.get("live_calls") is True
-    source_name = str(data.get("source") or ("sftp" if data.get("ssh") is True else "mock"))
-    transport_name = str(data.get("transport") or source_name)
-    if start_line is not None or end_line is not None:
-        s_line = start_line if start_line is not None else 1
-        e_line = end_line if end_line is not None else min(total_lines, s_line + 119)
-        out_lines: list[str] = []
-        used_bytes = 0
-        actual_end = total_lines if s_line > total_lines else s_line - 1
-        for idx in range(s_line, min(e_line, total_lines) + 1):
-            formatted = f"{idx}: {lines[idx - 1]}"
-            chunk = formatted.encode("utf-8")
-            sep_bytes = 1 if out_lines else 0
-            if out_lines and used_bytes + sep_bytes + len(chunk) > limit:
-                break
-            if not out_lines and len(chunk) > limit:
-                formatted, _ = utf8_window(chunk, 0, limit)
-                out_lines.append(formatted)
-                actual_end = idx
-                break
-            out_lines.append(formatted)
-            used_bytes += sep_bytes + len(chunk)
-            actual_end = idx
-        next_line = actual_end + 1 if actual_end < total_lines else None
-        return ToolOutput(
-            {
-                "ok": True,
-                "status": "read",
-                "site_id": site_id,
-                "path": relative,
-                "source": source_name,
-                "transport": transport_name,
-                "content": "\n".join(out_lines),
-                "start_line": s_line,
-                "end_line": actual_end,
-                "total_lines": total_lines,
-                "next_line": next_line,
-                "truncated": next_line is not None,
-                "sha256": data.get("digest"),
-                "ssh": source_name == "sftp",
-                "live_calls": live,
-            },
-            site_id=site_id,
-        )
-    encoded_body = body.encode()
-    preview, next_offset = utf8_window(encoded_body, offset, limit)
-    return ToolOutput(
-        {
-            "ok": True,
-            "status": "read",
-            "site_id": site_id,
-            "path": relative,
-            "source": source_name,
-            "transport": transport_name,
-            "content": preview,
-            "offset": offset,
-            "next_offset": next_offset,
-            "total_lines": total_lines,
-            "truncated": next_offset is not None,
-            "sha256": data.get("digest"),
-            "ssh": source_name == "sftp",
-            "live_calls": live,
-        },
-        site_id=site_id,
-    )
+    return ToolOutput(_format_single_body(relative, body, data, limit), site_id=site_id)
 
 
 @register_tool(

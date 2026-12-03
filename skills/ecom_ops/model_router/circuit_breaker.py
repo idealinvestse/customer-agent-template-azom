@@ -23,6 +23,7 @@ from ecom_ops.model_router.errors import (
 from ecom_ops.model_router.store import atomic_write_text, data_dir, file_lock
 
 _BACKOFF_STEPS_S = (30, 60, 180, 300)
+_UNKNOWN_MODEL_BACKOFF_STEPS_S = (600, 1800, 3600, 21600)
 _READ_CACHE_TTL_S = 2.0
 
 _CACHE_LOCK = threading.Lock()
@@ -137,8 +138,11 @@ def allow_attempt(
         state = str(entry.get("state") or "closed")
         if state == "closed":
             continue
-        if state == "open_auth" and int(entry.get("auth_epoch") or 0) != int(auth_epoch):
-            # Auth was refreshed/rotated — clear stale auth lock immediately.
+        if (
+            (state == "open_auth" or entry.get("last_error_code") == "unknown_model")
+            and int(entry.get("auth_epoch") or 0) != int(auth_epoch)
+        ):
+            # Auth or config epoch changed — clear stale auth/unknown_model lock immediately.
             needs_probe.append(key)
             continue
         cooldown_until = float(entry.get("cooldown_until") or 0.0)
@@ -164,7 +168,10 @@ def allow_attempt(
             st = str(ent.get("state") or "closed")
             if st == "closed":
                 continue
-            if st == "open_auth" and int(ent.get("auth_epoch") or 0) != int(auth_epoch):
+            if (
+                (st == "open_auth" or ent.get("last_error_code") == "unknown_model")
+                and int(ent.get("auth_epoch") or 0) != int(auth_epoch)
+            ):
                 to_clear.append(key)
                 continue
             cd = float(ent.get("cooldown_until") or 0.0)
@@ -280,7 +287,21 @@ def record_failure(
 
         if isinstance(exc, ModelUnavailableError):
             if err_code == "unknown_model":
-                _bump(sk, state="open", duration_s=600.0, threshold=1)
+                ent = entries.get(sk) or {}
+                consec = int(ent.get("consecutive_opens") or 0)
+                dur = float(
+                    _UNKNOWN_MODEL_BACKOFF_STEPS_S[
+                        min(consec, len(_UNKNOWN_MODEL_BACKOFF_STEPS_S) - 1)
+                    ]
+                )
+                _bump(sk, state="open", duration_s=dur, threshold=1)
+                return
+            if err_code == "http_400":
+                ent = entries.get(sk) or {}
+                consec = int(ent.get("consecutive_opens") or 0)
+                dur = float(_BACKOFF_STEPS_S[min(consec, len(_BACKOFF_STEPS_S) - 1)])
+                slot_thresh = 1 if batch_mode else 2
+                _bump(sk, state="open", duration_s=dur, threshold=slot_thresh)
                 return
             ent = entries.get(sk) or {}
             consec = int(ent.get("consecutive_opens") or 0)
