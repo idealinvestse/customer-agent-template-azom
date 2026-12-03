@@ -628,6 +628,13 @@ class InMemoryWooTransport:
             if method.upper() == "GET":
                 rows = list(self.products.values())
                 params = params or {}
+                slug_q = str(params.get("slug") or "").strip().lower()
+                if slug_q:
+                    rows = [
+                        r
+                        for r in rows
+                        if str(r.get("slug") or "").strip().lower() == slug_q
+                    ]
                 search = str(params.get("search") or "").lower()
                 if search:
                     rows = [
@@ -1483,3 +1490,62 @@ def client_from_env(
         timeout=timeout,
         domain=domain,
     )
+
+
+def woo_secret_env_name(site_id: str) -> str:
+    """Return the per-site WooCommerce secret env var name (``WOO_SECRET_<SITE_ID_UPPER>``)."""
+    clean = "".join(ch if ch.isalnum() else "_" for ch in str(site_id or "").upper()).strip("_")
+    return f"WOO_SECRET_{clean}"
+
+
+def woo_client_for_site(
+    site: Any,
+    *,
+    use_mock: bool | None = None,
+    fallback_to_env: bool = True,
+    timeout: float = 30.0,
+) -> WooCommerceClient | None:
+    """Bind a per-site ``WooCommerceClient`` strictly to ``site.canonical_url``.
+
+    Reads ``WOO_SECRET_<SITE_ID_UPPER>`` (``ck_...:cs_...``).
+    CRITICAL: When ``site.environment == "staging"``, NEVER falls back to production
+    ``WOO_CONSUMER_KEY_*`` or ``WOO_CONSUMER_KEY`` environment variables.
+    """
+    mock = use_mock
+    if mock is None:
+        mock = os.environ.get("AZOM_USE_MOCK", "1").strip().lower() not in {"0", "false", "no", "off"}
+    if mock:
+        return WooCommerceClient(
+            base_url=str(getattr(site, "canonical_url", None) or "https://mock.local"),
+            transport=InMemoryWooTransport(),
+            timeout=timeout,
+        )
+    if site is None:
+        return client_from_env(use_mock=False, timeout=timeout) if fallback_to_env else None
+    site_id = str(getattr(site, "id", "") or "").strip()
+    site_url = str(getattr(site, "canonical_url", "") or "").strip()
+    site_env = str(getattr(site, "environment", "") or "").strip().lower()
+    if not site_url:
+        return None
+    env_name = woo_secret_env_name(site_id)
+    raw_secret = os.environ.get(env_name, "").strip()
+    if raw_secret and ":" in raw_secret:
+        ck, cs = raw_secret.split(":", 1)
+        ck_clean = ck.strip()
+        cs_clean = cs.strip()
+        if ck_clean and cs_clean:
+            return WooCommerceClient(
+                base_url=site_url,
+                consumer_key=ck_clean,
+                consumer_secret=cs_clean,
+                timeout=timeout,
+            )
+    # Fail-closed isolation: staging MUST NEVER fall back to production WOO_CONSUMER_KEY_* envs.
+    if site_env == "staging" or not fallback_to_env:
+        return None
+    from urllib.parse import urlparse
+
+    host = (urlparse(site_url).hostname or "").lower()
+    tail = host.rsplit(".", 1)[-1] if "." in host else ""
+    domain = tail if tail in {"no", "se", "dk", "fi"} else None
+    return client_from_env(base_url=site_url, use_mock=False, domain=domain, timeout=timeout)

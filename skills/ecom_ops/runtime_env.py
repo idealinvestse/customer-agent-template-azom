@@ -31,6 +31,10 @@ PROTECTED_OVERLAY_KEYS = frozenset(
         "AZOM_WP_DEPLOY_SSH",
         "AZOM_WP_BRIDGE_ENABLED",
         "AZOM_WP_LIVE_DEPLOY_ENABLED",
+        "AZOM_WP_STAGING_DEPLOY_ENABLED",
+        "AZOM_WP_STAGING_FIRST_REQUIRED",
+        "AZOM_WP_STAGING_SAFETY_REQUIRED",
+        "AZOM_WP_ALLOW_PROD_PAGE_PUBLISH",
         "AZOM_WP_RESTORE_ENABLED",
         "AZOM_WP_DEPLOY_KILL",
         "AZOM_WP_PLUGIN_UPDATES_ENABLED",
@@ -120,6 +124,26 @@ def env_flag(name: str, default: bool = False) -> bool:
     if raw is None or str(raw).strip() == "":
         return default
     return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def staging_deploy_enabled() -> bool:
+    """True when live staging mirror writes are enabled in process env (default False)."""
+    return env_flag("AZOM_WP_STAGING_DEPLOY_ENABLED", default=False)
+
+
+def staging_first_required() -> bool:
+    """True when production writes must pass staging deploy + human approval first (default True)."""
+    return env_flag("AZOM_WP_STAGING_FIRST_REQUIRED", default=True)
+
+
+def staging_safety_required() -> bool:
+    """True when live staging deploys require Bridge /staging/safety safe_for_staging_deploy==True (default True)."""
+    return env_flag("AZOM_WP_STAGING_SAFETY_REQUIRED", default=True)
+
+
+def allow_prod_page_publish() -> bool:
+    """True only when explicit production page publish is enabled in process env (default False)."""
+    return env_flag("AZOM_WP_ALLOW_PROD_PAGE_PUBLISH", default=False)
 
 
 def overlay_key_allowed(key: str) -> bool:

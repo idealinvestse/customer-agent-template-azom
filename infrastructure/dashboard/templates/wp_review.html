@@ -15,7 +15,7 @@
   data-status="{{ plan.status if plan else '' }}"
 >
   {% set plan_st_low = (plan.status if plan else '') | lower %}
-  {% set plan_st_tone = 'ok' if plan_st_low in ['tests_passed', 'staged', 'deployed', 'applied', 'passed'] else ('error' if plan_st_low in ['failed', 'rejected', 'expired', 'blocked'] else ('warn' if plan_st_low in ['pending', 'production_review'] else 'info')) %}
+  {% set plan_st_tone = 'ok' if plan_st_low in ['tests_passed', 'staged', 'staging_approved', 'deployed', 'applied', 'passed'] else ('error' if plan_st_low in ['failed', 'rejected', 'expired', 'blocked'] else ('warn' if plan_st_low in ['pending', 'production_review', 'staging_deployed'] else 'info')) %}
   {% if plan %}
   {{ ui.breadcrumb([
     {'label': 'Webbplatser', 'href': url_for('wp_sites')},
@@ -56,6 +56,7 @@
 
   <nav aria-label="Hoppa till sektion" class="flex flex-wrap items-center gap-1.5">
     <a class="az-pill" href="#review-status">Status &amp; Kontroller</a>
+    <a class="az-pill" href="#review-pipeline">4-stegsflöde</a>
     {% if can_review %}<a class="az-pill" href="#review-diff">Diff</a>{% endif %}
     {% if can_review or comments %}<a class="az-pill" href="#review-comments">Synpunkter ({{ (comments or []) | length }})</a>{% endif %}
     {% if can_drill or can_review %}<a class="az-pill" href="#review-actions">Åtgärder &amp; Beslut</a>{% endif %}
@@ -314,6 +315,343 @@
     {% endif %}
   </section>
 
+  <!-- 4-stegsflöde: Sandbox -> Staging-kopia -> Mänsklig kontroll -> Produktion -->
+  {% set step1_done = plan_st_low in ['tests_passed', 'staged', 'staging_deployed', 'staging_approved', 'deployed'] %}
+  {% set step2_done = staging_deploy and plan_st_low in ['staging_deployed', 'staging_approved', 'deployed'] %}
+  {% set step3_done = staging_approved_exact or (plan_st_low == 'deployed' and staging_approval) %}
+  {% set step4_done = plan_st_low == 'deployed' and production_promotion %}
+  <section id="review-pipeline" class="az-card space-y-4" data-staging-pipeline="true">
+    <div class="flex flex-wrap items-start justify-between gap-2">
+      <div>
+        <div class="flex flex-wrap items-center gap-2">
+          <h2 class="font-display text-base font-semibold text-mist-100">4-stegsflöde till Produktion</h2>
+          {% if has_paired_staging %}
+          <a
+            class="az-badge az-badge-info hover:underline"
+            href="{{ url_for('wp_site_detail', site_id=paired_staging_id) }}"
+            data-pipeline-staging-site="{{ paired_staging_id }}"
+          >Staging-kopia: {{ paired_staging_id }}</a>
+          {% else %}
+          {{ ui.status_badge('warn', 'Saknar staging-kopia') }}
+          {% endif %}
+        </div>
+        <p class="az-muted mt-0.5 text-xs">
+          Varje ändring testas på riktig staging-kopia och godkänns av en människa (Jonatan eller Oscar) innan produktionspromovering.
+        </p>
+      </div>
+    </div>
+
+    <div class="grid gap-4 lg:grid-cols-2">
+      <!-- Steg 1: Sandbox -->
+      <div class="az-subcard space-y-2.5" data-pipeline-step="1" data-step-state="{{ 'done' if step1_done else 'pending' }}">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h3 class="text-xs font-semibold uppercase tracking-wider text-mist-200">Steg 1: Sandbox (tests_passed)</h3>
+          {{ ui.status_badge('ok' if step1_done else 'neutral', 'Klar' if step1_done else 'Väntar') }}
+        </div>
+        <p class="az-muted text-xs">
+          Kontroller och diff i isolerad arbetsyta (<code class="az-code font-mono">{{ plan.plan_id }}</code>).
+        </p>
+        <div class="flex flex-wrap items-center gap-2 text-xs text-mist-300">
+          <span>Publicerade kontroller: <strong class="text-mist-100">{{ 'Ja' if plan.check_run and plan.check_run.published else 'Nej' }}</strong></span>
+          <span>·</span>
+          <span>Revision: <code class="az-code font-mono">{{ (plan.work_sha256 or '')[:12] }}</code></span>
+        </div>
+      </div>
+
+      <!-- Steg 2: Skicka till Staging-kopia -->
+      <div class="az-subcard space-y-3" data-pipeline-step="2" data-step-state="{{ 'done' if step2_done else 'pending' }}">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h3 class="text-xs font-semibold uppercase tracking-wider text-mist-200">Steg 2: Skicka till Staging-kopia (staging_deployed)</h3>
+          {{ ui.status_badge('ok' if step2_done else 'neutral', 'På staging' if step2_done else 'Ej deployad') }}
+        </div>
+
+        {% if is_oscar %}
+        <form
+          method="post"
+          action="{{ url_for('wp_review_deploy_staging', site_id=plan.site_id, plan_id=plan.plan_id) }}"
+          class="flex flex-wrap items-center gap-2"
+          data-deploy-staging-form="true"
+        >
+          <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
+          <input type="hidden" name="base_sha256" value="{{ plan.base_sha256 }}" />
+          <input type="hidden" name="work_sha256" value="{{ plan.work_sha256 }}" />
+          <select name="transport_mode" aria-label="Staging-transport" class="az-select-auto text-xs">
+            <option value="auto" selected>Auto (Bridge / SFTP)</option>
+            <option value="bridge">Azom Ops Bridge</option>
+            <option value="sftp_deploy">*-wp-deployer SFTP</option>
+          </select>
+          {% if has_page_draft %}
+          <select name="page_status" aria-label="Sidstatus på staging" class="az-select-auto text-xs">
+            <option value="publish" selected>Publicera på staging</option>
+            <option value="draft">Utkast på staging</option>
+          </select>
+          {% endif %}
+          <button
+            class="az-btn-oscar az-btn-sm shrink-0"
+            type="submit"
+            data-review-action="deploy-staging"
+            {% if not can_deploy_to_staging %}disabled aria-disabled="true"{% endif %}
+            data-confirm="Skicka {{ plan.plan_id }} till staging-kopian {{ paired_staging_id or '' }}?"
+            data-confirm-title="Skicka till staging-kopia"
+            data-confirm-ok="Skicka till staging"
+            data-busy-label="Skickar till staging..."
+          >Skicka till staging-kopia</button>
+        </form>
+        {% if not has_paired_staging %}
+        <p class="text-xs text-warn">Webbplatsen saknar kopplad staging-kopia (<code class="az-code font-mono">staging_site_id</code>).</p>
+        {% elif not can_deploy_to_staging %}
+          {% if plan_st_low == 'deployed' %}
+        <p class="text-xs text-teal-400" data-staging-deploy-hint="deployed">Redan promoverad till produktion</p>
+          {% elif superseded_by %}
+        <p class="text-xs text-warn" data-staging-deploy-hint="superseded">Ersatt av nyare plan ({{ superseded_by }}) — kan inte skickas till staging</p>
+          {% elif plan.risk == 'high' %}
+        <p class="text-xs text-warn" data-staging-deploy-hint="high_risk">Hög risk — kräver manuell hantering och kan inte auto-deployas</p>
+          {% elif plan_st_low == 'staging_approved' %}
+        <p class="text-xs text-teal-400" data-staging-deploy-hint="staging_approved">Redan godkänd på staging — redo för Steg 4 (Promovera till produktion)</p>
+          {% else %}
+        <p class="text-xs text-mist-400" data-staging-deploy-hint="tests_required">Kräver godkända kontroller (<code class="az-code font-mono">tests_passed</code>) innan deploy till staging</p>
+          {% endif %}
+        {% endif %}
+        {% else %}
+        <p class="az-muted text-xs">Endast Oscar kan skicka ändringar till staging-kopian.</p>
+        {% endif %}
+
+        {% if staging_deploy %}
+        <div class="rounded-lg border border-ink-700/80 bg-ink-950/70 p-2.5 space-y-2 text-xs" data-staging-deploy-summary="true">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span data-staging-canary="{{ 'ok' if staging_deploy.canary_ok else 'fail' }}">
+              {{ ui.status_badge('ok' if staging_deploy.canary_ok else 'error', 'Canary OK' if staging_deploy.canary_ok else 'Canary FEL') }}
+            </span>
+            {% for ak in staging_deploy.artifact_kinds %}
+            {{ ui.status_badge('info', ak) }}
+            {% endfor %}
+            {% if staging_deploy.change_id %}
+            <a
+              class="az-badge az-badge-neutral font-mono hover:underline"
+              href="{{ url_for('wp_change_detail', site_id=staging_deploy.staging_site_id or paired_staging_id or plan.site_id, change_id=staging_deploy.change_id) }}"
+              data-staging-change-id="{{ staging_deploy.change_id }}"
+            >{{ staging_deploy.change_id }}</a>
+            {% endif %}
+          </div>
+          {% if staging_deploy.live_url %}
+          <div>
+            <a
+              class="az-btn-primary az-btn-sm"
+              href="{{ staging_deploy.live_url }}"
+              target="_blank"
+              rel="noopener noreferrer"
+              data-staging-live-link="true"
+            >{{ icon('external-link', 'xs') }}<span>Öppna på staging-kopian</span></a>
+          </div>
+          {% endif %}
+          <div class="text-mist-400 tabular-nums">
+            Deployad av {{ staging_deploy.deployed_by or '—' }}{% if staging_deploy.deployed_at_fmt %} · {{ staging_deploy.deployed_at_fmt }}{% endif %}
+          </div>
+        </div>
+        {% endif %}
+      </div>
+
+      <!-- Steg 3: Mänsklig kontroll på Staging (Jonatan OCH Oscar) -->
+      <div class="az-subcard space-y-3" data-pipeline-step="3" data-step-state="{{ 'done' if step3_done else ('active' if can_staging_review else 'locked') }}">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h3 class="text-xs font-semibold uppercase tracking-wider text-mist-200">Steg 3: Mänsklig kontroll på Staging (staging_approved)</h3>
+          {% if step3_done %}
+            {{ ui.status_badge('ok', 'Godkänd') }}
+          {% elif can_staging_review %}
+            {{ ui.status_badge('warn', 'Väntar på test') }}
+          {% else %}
+            {{ ui.status_badge('neutral', 'Låst') }}
+          {% endif %}
+        </div>
+
+        {% if can_staging_review %}
+        <p class="text-xs text-mist-200">
+          Testa ändringen på staging-kopian{% if staging_deploy and staging_deploy.live_url %} (<a class="text-steel-300 hover:underline" href="{{ staging_deploy.live_url }}" target="_blank" rel="noopener noreferrer">öppna staging</a>){% endif %} och bekräfta eller avvisa nedan. Både Jonatan och Oscar kan granska.
+        </p>
+
+        <form
+          method="post"
+          action="{{ url_for('wp_review_staging_approve', site_id=plan.site_id, plan_id=plan.plan_id) }}"
+          class="space-y-2 rounded-lg border border-ok/30 bg-ink-950/60 p-3"
+          data-staging-approve-form="true"
+        >
+          <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
+          <input type="hidden" name="work_sha256" value="{{ plan.work_sha256 }}" />
+          <div>
+            <label class="az-label" for="staging-approve-note">Granskningsnotering (valfri)</label>
+            <input
+              id="staging-approve-note"
+              name="note"
+              type="text"
+              maxlength="500"
+              class="az-input text-xs"
+              placeholder="T.ex. Testat desktop + mobil på staging, ser bra ut."
+            />
+          </div>
+          <button
+            class="az-btn-primary az-btn-sm"
+            type="submit"
+            data-review-action="staging-approve"
+            data-confirm="Godkänna {{ plan.plan_id }} efter manuell kontroll på staging-kopian?"
+            data-confirm-title="Godkänn efter test på staging"
+            data-confirm-ok="Godkänn staging"
+            data-busy-label="Godkänner..."
+          >Godkänn efter test på staging</button>
+        </form>
+
+        <form
+          method="post"
+          action="{{ url_for('wp_review_staging_reject', site_id=plan.site_id, plan_id=plan.plan_id) }}"
+          class="space-y-2 rounded-lg border border-warn/30 bg-ink-950/60 p-3"
+          data-staging-reject-form="true"
+        >
+          <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
+          <input type="hidden" name="work_sha256" value="{{ plan.work_sha256 }}" />
+          <div>
+            <label class="az-label" for="staging-reject-note">Orsak / önskad ändring</label>
+            <input
+              id="staging-reject-note"
+              name="note"
+              type="text"
+              maxlength="500"
+              class="az-input text-xs"
+              placeholder="Beskriv vad som behöver justeras innan ny staging-deploy..."
+            />
+          </div>
+          {% if is_oscar %}
+          <label class="flex items-center gap-2 text-xs text-mist-200 cursor-pointer">
+            <input type="checkbox" name="rollback" value="1" class="rounded border-ink-600 bg-ink-900" data-staging-reject-rollback="true" />
+            <span>Rulla tillbaka ändringen på staging-kopian (Oscar)</span>
+          </label>
+          {% endif %}
+          <button
+            class="az-btn-secondary az-btn-sm border-warn/40 text-warn hover:bg-warn/10"
+            type="submit"
+            data-review-action="staging-reject"
+            data-confirm="Avvisa staging-granskningen för {{ plan.plan_id }} och återföra planen till tests_passed?"
+            data-confirm-title="Begär ändring / avvisa staging"
+            data-confirm-ok="Avvisa staging"
+            data-busy-label="Avvisar..."
+          >Begär ändring / avvisa staging</button>
+        </form>
+        {% elif step3_done and staging_approval %}
+        <div class="rounded-lg border border-ok/30 bg-teal-500/15 p-3 space-y-1 text-xs" data-staging-approval-summary="true">
+          <div class="font-semibold text-teal-400">
+            Godkänd efter test på staging av <span data-staging-approved-by="{{ staging_approval.approved_by }}">{{ staging_approval.approved_by }}</span>
+          </div>
+          {% if staging_approval.approved_at_fmt or staging_approval.approved_at %}
+          <div class="text-mist-300 tabular-nums">Tidpunkt: {{ staging_approval.approved_at_fmt or staging_approval.approved_at }}</div>
+          {% endif %}
+          {% if staging_approval.note %}
+          <div class="text-mist-100" data-staging-approval-note="true">Notering: {{ staging_approval.note }}</div>
+          {% endif %}
+        </div>
+        {% else %}
+        <p class="az-muted text-xs">Väntar på att ändringen först skickas till staging-kopian i Steg 2.</p>
+        {% endif %}
+      </div>
+
+      <!-- Steg 4: Promovera till Produktion (Oscar-only, hårdspärrad tills Steg 3 är godkänd) -->
+      <div class="az-subcard space-y-3" data-pipeline-step="4" data-step-state="{{ 'done' if step4_done else ('ready' if can_promote_to_prod else 'locked') }}">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h3 class="text-xs font-semibold uppercase tracking-wider text-oscar-300">Steg 4: Promovera till Produktion (deployed)</h3>
+          {% if step4_done %}
+            {{ ui.status_badge('ok', 'Promoverad') }}
+          {% elif staging_approved_exact %}
+            {{ ui.status_badge('info', 'Redo för Oscar') }}
+          {% else %}
+            {{ ui.status_badge('warn', 'Låst') }}
+          {% endif %}
+        </div>
+
+        {% if step4_done and production_promotion %}
+        <div class="rounded-lg border border-ok/30 bg-teal-500/15 p-3 space-y-1.5 text-xs" data-production-promotion-summary="true">
+          <div class="font-semibold text-teal-400">Promoverad till produktion ({{ production_promotion.production_site_id }})</div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            {% if production_promotion.change_id %}
+            <a
+              class="az-badge az-badge-ok font-mono hover:underline"
+              href="{{ url_for('wp_change_detail', site_id=production_promotion.production_site_id or plan.site_id, change_id=production_promotion.change_id) }}"
+              data-prod-change-id="{{ production_promotion.change_id }}"
+            >Prod: {{ production_promotion.change_id }}</a>
+            {% endif %}
+            {% if production_promotion.staging_change_id %}
+            <span class="az-badge az-badge-neutral font-mono" data-linked-staging-change-id="{{ production_promotion.staging_change_id }}">Staging: {{ production_promotion.staging_change_id }}</span>
+            {% endif %}
+            {% for ak in production_promotion.artifact_kinds %}
+            {{ ui.status_badge('info', ak) }}
+            {% endfor %}
+          </div>
+          <div class="text-mist-300 tabular-nums">
+            Promoverad av {{ production_promotion.promoted_by or '—' }}{% if production_promotion.promoted_at_fmt %} · {{ production_promotion.promoted_at_fmt }}{% endif %}
+            {% if production_promotion.staging_approved_by %} · Staging-godkänd av {{ production_promotion.staging_approved_by }}{% endif %}
+          </div>
+          {% if production_promotion.prod_page_url %}
+          <div class="pt-1 flex flex-wrap items-center gap-2">
+            <a
+              class="az-btn-primary az-btn-sm"
+              href="{{ production_promotion.prod_page_url }}"
+              target="_blank"
+              rel="noopener noreferrer"
+              data-prod-page-link="true"
+            >{{ icon('external-link', 'xs') }}<span>Öppna produktionssida</span></a>
+            {% if production_promotion.prod_page_status %}
+            {{ ui.status_badge('info', 'status: ' ~ production_promotion.prod_page_status) }}
+            {% endif %}
+          </div>
+          {% endif %}
+        </div>
+        {% else %}
+        {% if not staging_approved_exact %}
+        <p class="text-xs text-warn" data-prod-promote-locked="true">
+          Kräver först deploy och mänskligt godkännande på staging-kopian.
+        </p>
+        {% endif %}
+
+        {% if is_oscar and is_production_site %}
+        <form
+          method="post"
+          action="{{ url_for('wp_review_promote_prod', site_id=plan.site_id, plan_id=plan.plan_id) }}"
+          class="space-y-2.5"
+          data-promote-prod-form="true"
+        >
+          <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
+          <input type="hidden" name="base_sha256" value="{{ plan.base_sha256 }}" />
+          <input type="hidden" name="work_sha256" value="{{ plan.work_sha256 }}" />
+          <div class="flex flex-wrap items-center gap-2">
+            <select name="transport_mode" aria-label="Produktions-transport" class="az-select-auto text-xs" {% if not can_promote_to_prod %}disabled{% endif %}>
+              <option value="auto" selected>Auto (Bridge / SFTP)</option>
+              <option value="bridge">Azom Ops Bridge</option>
+              <option value="sftp_deploy">*-wp-deployer SFTP</option>
+            </select>
+            <button
+              class="az-btn-oscar az-btn-sm shrink-0"
+              type="submit"
+              data-review-action="promote-prod"
+              {% if not can_promote_to_prod %}disabled aria-disabled="true"{% endif %}
+              data-confirm="Promovera staging-godkända {{ plan.plan_id }} till PRODUKTION ({{ plan.site_id }}) med automatiskt före-snapshot?"
+              data-confirm-title="Promovera till Produktion (Oscar)"
+              data-confirm-ok="Promovera till produktion"
+              data-busy-label="Promoverar..."
+            >Promovera till produktion</button>
+          </div>
+          {% if has_page_draft and prod_page_publish_allowed %}
+          <label class="flex items-center gap-2 text-xs text-mist-200 cursor-pointer" data-prod-page-publish-opt="true">
+            <input type="checkbox" name="publish_page" value="1" class="rounded border-ink-600 bg-ink-900" {% if not can_promote_to_prod %}disabled{% endif %} />
+            <span>Publicera sidan direkt i produktion (annars skapas den som utkast/draft)</span>
+          </label>
+          {% endif %}
+        </form>
+        {% elif not is_production_site %}
+        <p class="az-muted text-xs">Denna arbetsyta tillhör en staging-sajt. Produktionspromovering görs från produktionssajtens plan.</p>
+        {% else %}
+        <p class="az-muted text-xs">Endast Oscar kan promovera staging-godkända ändringar till produktion.</p>
+        {% endif %}
+        {% endif %}
+      </div>
+    </div>
+  </section>
+
   {% if can_review %}
   <section id="review-diff" class="az-card space-y-3">
     {{ ui.card_header("Diff") }}
@@ -422,10 +760,13 @@
         </div>
       </div>
 
-      {% set can_deploy_live = plan.status in ['tests_passed', 'staged', 'production_review'] %}
+      {% set can_deploy_live = (staging_approved_exact and not superseded_by and plan.risk != 'high') if (is_production_site and staging_first_required) else (plan.status in ['tests_passed', 'staged', 'production_review'] and not superseded_by and plan.risk != 'high') %}
       <div class="az-subcard space-y-2.5" data-deploy-live-panel="true">
         <h3 class="text-xs font-semibold uppercase tracking-wider text-oscar-300">2. Kontrollerad deploy med snapshot</h3>
         <p class="az-muted text-xs">Deploy via <strong>Azom Ops Bridge</strong> eller <strong>*-wp-deployer SFTP</strong> med automatiskt före-snapshot i <a class="text-steel-300 hover:underline" href="{{ url_for('wp_changes', site_id=plan.site_id) }}">Ändringsloggen</a>.</p>
+        {% if is_production_site and staging_first_required and not staging_approved_exact %}
+        <p class="text-xs text-warn" data-deploy-live-staging-gate="true">Produktionssajt med staging-först aktiv: slutför Steg 2 &amp; Steg 3 i 4-stegsflödet ovan innan produktionsdeploy.</p>
+        {% endif %}
         <form method="post" action="{{ url_for('wp_review_deploy_live', site_id=plan.site_id, plan_id=plan.plan_id) }}" class="flex flex-wrap items-center gap-2">
           <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
           <input type="hidden" name="base_sha256" value="{{ plan.base_sha256 }}" />
@@ -447,7 +788,19 @@
           >Deploya med snapshot</button>
         </form>
         {% if not can_deploy_live %}
-        <p class="text-xs text-warn">Kräver godkända kontroller eller staging först (aktuell status: <code class="az-code font-mono">{{ plan.status or '—' }}</code>).</p>
+        <p class="text-xs text-warn">
+          {% if superseded_by %}
+            Ersatt av nyare plan ({{ superseded_by }}) — kan inte deployas.
+          {% elif plan.risk == 'high' %}
+            Hög risk — kräver manuell hantering och kan inte auto-deployas.
+          {% elif plan_st_low == 'deployed' %}
+            Redan promoverad till produktion.
+          {% elif is_production_site and staging_first_required %}
+            Kräver verifierat staging-godkännande (<code class="az-code font-mono">staging_approved</code>) först (aktuell status: <code class="az-code font-mono">{{ plan.status or '—' }}</code>).
+          {% else %}
+            Kräver godkända kontroller eller staging först (aktuell status: <code class="az-code font-mono">{{ plan.status or '—' }}</code>).
+          {% endif %}
+        </p>
         {% endif %}
       </div>
 
@@ -455,6 +808,9 @@
       <div class="az-subcard space-y-2.5" data-push-draft-section="true">
         <h3 class="text-xs font-semibold uppercase tracking-wider text-mist-300">Sidutkast till WordPress</h3>
         <p class="az-muted text-xs">Skapar endast ett WordPress-utkast (<code class="az-code font-mono">status="draft"</code>) — publicerar aldrig automatiskt.</p>
+        {% if is_production_site and staging_first_required and not staging_approved_exact %}
+        <p class="text-xs text-warn" data-push-draft-staging-gate="true">På produktionssajt krävs staging-deploy och mänskligt godkännande i Steg 2–3 först.</p>
+        {% endif %}
         <form method="post" action="{{ url_for('wp_review_push_draft', site_id=plan.site_id, plan_id=plan.plan_id) }}">
           <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
           <input type="hidden" name="base_sha256" value="{{ plan.base_sha256 }}" />
@@ -463,6 +819,7 @@
             class="az-btn-primary az-btn-sm"
             type="submit"
             data-review-action="push-draft"
+            {% if is_production_site and staging_first_required and not staging_approved_exact %}disabled aria-disabled="true"{% endif %}
             data-confirm="Skicka sidutkastet i {{ plan.plan_id }} till WordPress som draft?"
             data-confirm-title="Skicka WordPress-utkast"
             data-confirm-ok="Skicka utkast"

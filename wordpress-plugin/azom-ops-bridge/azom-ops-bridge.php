@@ -2,8 +2,8 @@
 /**
  * Plugin Name: Azom Ops Bridge
  * Plugin URI:  https://azom.no
- * Description: Authenticated, fail-closed health, capabilities, diagnostics, file discovery, multilingual, cache, snapshot, plugin lifecycle, SEO/batch/redirect, async job, and atomic rollback bridge for AzomOps-Agent.
- * Version:     2.1.0
+ * Description: Authenticated, fail-closed health, capabilities, diagnostics, file discovery, multilingual, cache, snapshot, plugin lifecycle, SEO/batch/redirect, staging safety, page upsert, async job, and atomic rollback bridge for AzomOps-Agent.
+ * Version:     2.2.0
  * Requires at least: 6.4
  * Requires PHP: 8.1
  * Author:      Azom Ops
@@ -17,7 +17,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('AZOM_OPS_BRIDGE_VERSION', '2.1.0');
+define('AZOM_OPS_BRIDGE_VERSION', '2.2.0');
 define('AZOM_OPS_BRIDGE_DIR', plugin_dir_path(__FILE__));
 
 require_once AZOM_OPS_BRIDGE_DIR . 'includes/class-auth.php';
@@ -29,6 +29,7 @@ require_once AZOM_OPS_BRIDGE_DIR . 'includes/class-plugins.php';
 require_once AZOM_OPS_BRIDGE_DIR . 'includes/class-seo.php';
 require_once AZOM_OPS_BRIDGE_DIR . 'includes/class-diagnostics.php';
 require_once AZOM_OPS_BRIDGE_DIR . 'includes/class-jobs.php';
+require_once AZOM_OPS_BRIDGE_DIR . 'includes/class-staging.php';
 
 register_activation_hook(__FILE__, [Azom_Ops_Bridge_Auth::class, 'install_table']);
 register_deactivation_hook(__FILE__, [Azom_Ops_Bridge_Ops::class, 'clear_maintenance_on_deactivation']);
@@ -60,6 +61,7 @@ add_filter('rest_pre_dispatch', [Azom_Ops_Bridge_Ops::class, 'maybe_block_rest_m
 add_action('init', [Azom_Ops_Bridge_Ops::class, 'maybe_block_ajax_maintenance'], 0);
 add_action('template_redirect', [Azom_Ops_Bridge_Ops::class, 'maybe_render_maintenance'], 0);
 add_action('template_redirect', [Azom_Ops_Bridge_Seo::class, 'maybe_serve_option_redirects'], 1);
+add_action('wp_head', [Azom_Ops_Bridge_Staging::class, 'maybe_output_page_css'], 20);
 
 add_filter('rest_post_dispatch', static function ($result, $server, $request) {
     unset($server);
@@ -390,6 +392,24 @@ add_action('rest_api_init', static function (): void {
     register_rest_route($namespace, '/jobs/(?P<job_id>[a-zA-Z0-9_-]+)', [
         'methods'             => WP_REST_Server::READABLE,
         'callback'            => [Azom_Ops_Bridge_Jobs::class, 'handle_get_job'],
+        'permission_callback' => [Azom_Ops_Bridge_Auth::class, 'verify_request'],
+    ]);
+
+    register_rest_route($namespace, '/staging/safety', [
+        'methods'             => WP_REST_Server::READABLE,
+        'callback'            => [Azom_Ops_Bridge_Staging::class, 'handle_staging_safety'],
+        'permission_callback' => [Azom_Ops_Bridge_Auth::class, 'verify_request'],
+    ]);
+
+    register_rest_route($namespace, '/files/manifest', [
+        'methods'             => WP_REST_Server::READABLE,
+        'callback'            => [Azom_Ops_Bridge_Staging::class, 'handle_files_manifest'],
+        'permission_callback' => [Azom_Ops_Bridge_Auth::class, 'verify_request'],
+    ]);
+
+    register_rest_route($namespace, '/pages/upsert', [
+        'methods'             => WP_REST_Server::CREATABLE,
+        'callback'            => [Azom_Ops_Bridge_Staging::class, 'handle_pages_upsert'],
         'permission_callback' => [Azom_Ops_Bridge_Auth::class, 'verify_request'],
     ]);
 });

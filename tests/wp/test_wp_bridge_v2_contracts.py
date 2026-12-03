@@ -70,15 +70,15 @@ def _make_site(*, site_id: str = "azom-no", url: str = "https://azom.no/") -> Si
 
 def test_bridge_packager_v2_manifest_and_php_lint_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     mod = _load_bridge_builder()
-    assert mod.expected_bridge_version() == "2.1.0"
+    assert mod.expected_bridge_version() == "2.2.0"
 
     check = mod.validate_plugin_source()
     assert check["ok"] is True
-    assert check["php_files"] == 11
+    assert check["php_files"] == 12
 
     raw_zip, meta = mod.build_plugin_zip_bytes()
     assert meta["ok"] is True
-    assert meta["version"] == "2.1.0"
+    assert meta["version"] == "2.2.0"
     assert meta["schema_version"] == 2
     assert "azom-ops-bridge/manifest.json" in meta["files"]
     assert "azom-ops-bridge/includes/class-diagnostics.php" in meta["files"]
@@ -87,7 +87,7 @@ def test_bridge_packager_v2_manifest_and_php_lint_failure(monkeypatch: pytest.Mo
 
     with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
         manifest = json.loads(zf.read("azom-ops-bridge/manifest.json").decode("utf-8"))
-        assert manifest["version"] == "2.1.0"
+        assert manifest["version"] == "2.2.0"
         assert manifest["schema_version"] == 2
         files_sha = manifest["files_sha256"]
         assert isinstance(files_sha, dict) and len(files_sha) >= 12
@@ -139,15 +139,15 @@ def test_bridge_packager_wordpress_zip_structure_version_match_and_package_metad
 
     pkg = mod.package_metadata()
     assert pkg["ok"] is True
-    assert pkg["version"] == "2.1.0"
+    assert pkg["version"] == "2.2.0"
     assert pkg["schema_version"] == 2
     assert pkg["filename"] == "azom-ops-bridge.zip"
-    assert pkg["versioned_filename"] == "azom-ops-bridge-2.1.0.zip"
+    assert pkg["versioned_filename"] == "azom-ops-bridge-2.2.0.zip"
     assert pkg["bytes"] == len(raw1) == meta1["bytes"]
     assert pkg["sha256"] == meta1["sha256"] == hashlib.sha256(raw1).hexdigest()
     assert pkg["manifest_sha256"] == meta1["manifest_sha256"]
-    assert pkg["php_files"] == 11
-    assert pkg["file_count"] == meta1["file_count"] >= 13
+    assert pkg["php_files"] == 12
+    assert pkg["file_count"] == meta1["file_count"] >= 14
     assert pkg["requires_wp"] == "6.4"
     assert pkg["requires_php"] == "8.1"
 
@@ -498,7 +498,7 @@ def test_in_memory_bridge_v2_contracts() -> None:
     client = WpBridgeClient(site_id="mock-shop", transport=tr)
 
     health = client.health()
-    assert health["bridge_version"] == "2.1.0"
+    assert health["bridge_version"] == "2.2.0"
     assert health["schema_version"] == 2
     assert health["vault_in_uploads"] is False
 

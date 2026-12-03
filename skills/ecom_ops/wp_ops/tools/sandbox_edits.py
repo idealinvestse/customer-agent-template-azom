@@ -259,7 +259,9 @@ def handle_workspace_product_edit(
             "hint": (
                 f"Produktändringen är sparad i sandlådan ({plan_id}) utan skrivning till live WooCommerce. "
                 f"Kör wp_preview_page(site_id='{site_id}', plan_id='{plan_id}', path='{clean_product_path}', focus_text=...) "
-                "för att ta skärmdumpar och skapa klickbar sandbox-URL (preview_url)."
+                "för att ta skärmdumpar och skapa klickbar sandbox-URL (preview_url), "
+                f"och kör därefter wp_workspace_run_checks(site_id='{site_id}', plan_id='{plan_id}') "
+                "för att låsa upp knappen 'Skicka till staging'."
             ),
         },
         site_id=site_id,
@@ -504,7 +506,11 @@ def handle_workspace_page_draft(
             "contains_real_pii": False,
             "executed": False,
             "live_calls": False,
-            "note": "Sidutkast sparat i arbetsytans work/page_draft.json. Kör wp_preview_page(plan_id=...) för att rendera sidan i sajtens riktiga skal (desktop + mobil).",
+            "note": (
+                "Sidutkast sparat i arbetsytans work/page_draft.json. "
+                "Kör wp_preview_page(plan_id=...) för att rendera sidan i sajtens riktiga skal (desktop + mobil), "
+                "och kör därefter wp_workspace_run_checks(plan_id=...) för att låsa upp knappen 'Skicka till staging'."
+            ),
         },
         site_id=site_id,
     )

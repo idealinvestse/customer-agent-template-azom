@@ -67,6 +67,7 @@ Completer = Callable[[list[dict[str, str]]], tuple[str, float]]
 _BRIDGE_READ_TOOLS: frozenset[str] = frozenset(
     {
         "wp_bridge_health",
+        "wp_staging_status",
         "wp_list_translations",
         "wp_change_history",
         "wp_plugin_inventory",

@@ -160,6 +160,8 @@ class Site:
     host_public_key: str = ""
     woo_version: str = ""
     canary_paths: tuple[str, ...] = ()
+    staging_site_id: str = ""
+    production_site_id: str = ""
 
     def capability_map(self) -> dict[str, str]:
         return dict(self.capabilities)
@@ -201,6 +203,8 @@ class Site:
             "ssh_host": self.ssh_host,
             "ssh_user": self.ssh_user,
             "ssh_port": self.ssh_port,
+            "staging_site_id": self.staging_site_id,
+            "production_site_id": self.production_site_id,
             "pending_updates": None,
         }
 
@@ -250,6 +254,22 @@ def parse_site(raw: Any) -> Site:
     woo = raw.get("woocommerce")
     if not isinstance(woo, bool):
         raise ValueError(f"{site_id}: woocommerce must be true or false")
+    staging_site_id = str(raw.get("staging_site_id") or "").strip()
+    if staging_site_id:
+        if not _SITE_ID.fullmatch(staging_site_id):
+            raise ValueError(f"{site_id}: invalid staging_site_id: {staging_site_id!r}")
+        if environment != "production":
+            raise ValueError(f"{site_id}: staging_site_id is only allowed on production sites")
+        if staging_site_id == site_id:
+            raise ValueError(f"{site_id}: staging_site_id cannot reference itself")
+    production_site_id = str(raw.get("production_site_id") or "").strip()
+    if production_site_id:
+        if not _SITE_ID.fullmatch(production_site_id):
+            raise ValueError(f"{site_id}: invalid production_site_id: {production_site_id!r}")
+        if environment != "staging":
+            raise ValueError(f"{site_id}: production_site_id is only allowed on staging sites")
+        if production_site_id == site_id:
+            raise ValueError(f"{site_id}: production_site_id cannot reference itself")
     return Site(
         id=site_id,
         display_name=_short_text(raw.get("display_name"), field=f"{site_id} display_name", limit=80),
@@ -293,6 +313,8 @@ def parse_site(raw: Any) -> Site:
             allow_empty=True,
         ),
         canary_paths=_validate_canary_paths(raw.get("canary_paths"), site_id=site_id),
+        staging_site_id=staging_site_id,
+        production_site_id=production_site_id,
     )
 
 

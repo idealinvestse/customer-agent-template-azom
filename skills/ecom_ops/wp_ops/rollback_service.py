@@ -32,7 +32,7 @@ from ecom_ops.wp_ops.ssh_settings import load_deploy_overlay, stored_deploy_key_
 
 logger = logging.getLogger(__name__)
 
-_FILE_CATEGORIES = frozenset({"file_edit", "workspace_deploy", "mu_plugin_deploy"})
+_FILE_CATEGORIES = frozenset({"file_edit", "workspace_deploy", "mu_plugin_deploy", "staging_deploy"})
 _PLUGIN_MUTATE_CATEGORIES = frozenset(
     {"plugin_update", "plugin_autoupdate", "plugin_quarantine", "plugin_rollback", "plugin_toggle"}
 )
@@ -92,6 +92,23 @@ def _deploy_kill_active() -> bool:
 
 def _plugin_mutate_kill_active() -> bool:
     return env_flag("AZOM_WP_PLUGIN_MUTATE_KILL")
+
+
+def _page_draft_is_rollbackable(snap: dict[str, Any] | None) -> bool:
+    """Return True if a ``page_draft`` snapshot can be safely rolled back (update or publish)."""
+    if not isinstance(snap, dict) or snap.get("kind") != "entity":
+        return False
+    before = snap.get("before") if isinstance(snap.get("before"), dict) else {}
+    after = snap.get("after") if isinstance(snap.get("after"), dict) else {}
+    if not before:
+        return False
+    existed = before.get("exists") is True or str(before.get("exists")) == "True"
+    if existed:
+        return any(before.get(k) is not None for k in ("title", "content", "status"))
+    was_created = before.get("exists") is False or str(before.get("exists")) == "False"
+    if was_created and str(after.get("status") or "").strip().lower() == "publish":
+        return True
+    return False
 
 
 def _seo_kill_active() -> bool:
@@ -190,6 +207,19 @@ class ChangeRollbackService:
             record["category"] == "plugin_rollback"
             and rec_meta.get("recovery_action") != "deactivate"
         )
+        snap_for_preview: dict[str, Any] | None = None
+        if verify.get("verified"):
+            try:
+                snap_for_preview = self.ledger.snapshots.read_snapshot(
+                    record["site_id"], record["change_id"]
+                )
+            except Exception:
+                snap_for_preview = None
+
+        page_draft_manual_trash = (
+            record["category"] == "page_draft"
+            and not _page_draft_is_rollbackable(snap_for_preview)
+        )
         if not verify.get("verified"):
             block_reason = str(verify.get("error_class") or "SnapshotCorrupted")
         elif record.get("status") == "rolled_back" or record.get("rolled_back_by"):
@@ -204,13 +234,15 @@ class ChangeRollbackService:
             block_reason = "RestoreGateDisabled"
         elif record["category"] in {"cache_flush", "maintenance"} or non_reversible_plugin_rb:
             block_reason = "NonReversibleOperation"
-        elif record["category"] == "page_draft":
+        elif page_draft_manual_trash:
             block_reason = "DraftManualTrash"
 
         # Best-effort live/mock drift check (compares current state to recorded after_data).
         if verify.get("verified") and can_see_diff:
             try:
-                snap = self.ledger.snapshots.read_snapshot(record["site_id"], record["change_id"])
+                snap = snap_for_preview or self.ledger.snapshots.read_snapshot(
+                    record["site_id"], record["change_id"]
+                )
                 drift_detected, drift_note = self._detect_drift(
                     record,
                     snap,
@@ -227,10 +259,11 @@ class ChangeRollbackService:
             and not plugin_kill
             and not seo_kill
             and not non_reversible_plugin_rb
+            and not page_draft_manual_trash
             and (is_mock_mode() or _restore_live_enabled())
             and record.get("status") != "rolled_back"
             and not record.get("rolled_back_by")
-            and record["category"] not in {"cache_flush", "maintenance", "page_draft"}
+            and record["category"] not in {"cache_flush", "maintenance"}
         )
         return {
             "ok": True,
@@ -822,12 +855,10 @@ class ChangeRollbackService:
         site = self._resolve_site(record["site_id"])
         if snap["kind"] == "entity":
             after = snap.get("after") or {}
-            if cat == "product":
+            if cat in {"product", "staging_product_deploy"}:
                 client = woo_client
                 if client is None and is_mock_mode():
-                    from ecom_ops.integrations.woocommerce import client_from_env
-
-                    client = client_from_env(use_mock=True, domain=domain)
+                    client = self._woo_client(site, domain=domain, use_mock=True)
                 if client is not None:
                     pid = str(meta.get("product_id") or record["target_ref"].split(":")[-1])
                     curr = client.get_product(pid)
@@ -851,6 +882,40 @@ class ChangeRollbackService:
                         return True, "Titel har ändrats sedan snapshot togs."
                     if after.get("status") is not None and curr.status != after.get("status"):
                         return True, "Status har ändrats sedan snapshot togs."
+            elif cat in {"staging_page_deploy", "page_draft"}:
+                iid = str(meta.get("item_id") or record["target_ref"].split(":")[-1])
+                use_bridge = record.get("transport") == "bridge" or bridge_client is not None
+                if use_bridge and wp_client is None:
+                    from ecom_ops.integrations.wp.bridge_client import (
+                        bridge_client_for_site,
+                        bridge_enabled,
+                    )
+
+                    bc = bridge_client or (
+                        bridge_client_for_site(site)
+                        if (site is not None and (is_mock_mode() or bridge_enabled()))
+                        else None
+                    )
+                    if bc is not None and hasattr(getattr(bc, "transport", None), "pages_store"):
+                        pages_store = bc.transport.pages_store
+                        curr_row = pages_store.get(int(iid)) if iid.isdigit() else None
+                        if curr_row is not None:
+                            if after.get("title") is not None and str(curr_row.get("title") or "") != str(after.get("title")):
+                                return True, "Titel har ändrats sedan snapshot togs."
+                            if after.get("status") is not None and str(curr_row.get("status") or "") != str(after.get("status")):
+                                return True, "Status har ändrats sedan snapshot togs."
+                    elif not is_mock_mode():
+                        return False, "Driftkontroll hoppades över i live-läge."
+                else:
+                    client = wp_client or (
+                        self._wp_client(site, domain=domain, use_mock=True) if is_mock_mode() else None
+                    )
+                    if client is not None and hasattr(client, "get_page"):
+                        curr = client.get_page(iid, context="edit")
+                        if after.get("title") is not None and curr.title != after.get("title"):
+                            return True, "Titel har ändrats sedan snapshot togs."
+                        if after.get("status") is not None and curr.status != after.get("status"):
+                            return True, "Status har ändrats sedan snapshot togs."
             elif cat == "seo_meta":
                 from ecom_ops.integrations.wp.bridge_client import (
                     bridge_client_for_site,
@@ -949,7 +1014,12 @@ class ChangeRollbackService:
                                     return True, f"Mediafält '{k}' har ändrats sedan {record['change_id']}."
             elif cat == "file_edit":
                 pass
-            if not is_mock_mode() and cat in {"product", "page", "post"} and woo_client is None and wp_client is None:
+            if (
+                not is_mock_mode()
+                and cat in {"product", "staging_product_deploy", "page", "post", "staging_page_deploy", "page_draft"}
+                and woo_client is None
+                and wp_client is None
+            ):
                 return False, "Driftkontroll hoppades över i live-läge."
             return False, ""
         # Files drift check against LocalTree in mock mode or read-only Bridge snapshot in live mode
@@ -1024,10 +1094,9 @@ class ChangeRollbackService:
 
         if snap["kind"] == "entity":
             before = dict(snap.get("before") or {})
-            if cat == "product":
-                from ecom_ops.integrations.woocommerce import client_from_env
-
-                woo = woo_client or client_from_env(use_mock=use_mock, domain=domain)
+            after = dict(snap.get("after") or {})
+            if cat in {"product", "staging_product_deploy"}:
+                woo = woo_client or self._woo_client(site, domain=domain, use_mock=use_mock)
                 pid = str(meta.get("product_id") or record["target_ref"].split(":")[-1])
                 fields = {k: v for k, v in before.items() if v is not None and k != "id"}
                 if not fields:
@@ -1036,9 +1105,7 @@ class ChangeRollbackService:
                 return {"transport": "woo_rest", "live_calls": not use_mock}
 
             if cat == "order":
-                from ecom_ops.integrations.woocommerce import client_from_env
-
-                woo = woo_client or client_from_env(use_mock=use_mock, domain=domain)
+                woo = woo_client or self._woo_client(site, domain=domain, use_mock=use_mock)
                 oid = str(meta.get("order_id") or record["target_ref"].split(":")[-1])
                 prev_status = str(before.get("status") or "").strip()
                 if not prev_status:
@@ -1046,13 +1113,90 @@ class ChangeRollbackService:
                 woo.update_order_status(oid, prev_status)
                 return {"transport": "woo_rest", "live_calls": not use_mock}
 
-            if cat in {"page", "post", "page_draft"}:
+            if cat in {"staging_page_deploy", "page_draft"}:
+                iid = str(meta.get("item_id") or record["target_ref"].split(":")[-1])
+                existed = before.get("exists") is True or str(before.get("exists")) == "True"
+                was_created = before.get("exists") is False or str(before.get("exists")) == "False"
+                if cat == "page_draft":
+                    if not before or (not existed and not was_created):
+                        raise ValueError("Draft-skapande kräver manuell papperskorg i wp-admin.")
+                    if was_created and str(after.get("status") or "").strip().lower() != "publish":
+                        raise ValueError("Draft-skapande kräver manuell papperskorg i wp-admin.")
+                    if existed and before.get("id"):
+                        iid = str(before["id"])
+                if not was_created:
+                    # Existing page updated: restore real prior fields (never clobber with <p></p>).
+                    target_title = before.get("title")
+                    target_content = before.get("content")
+                    target_status = before.get("status")
+                    if target_title is None and target_content is None and target_status is None:
+                        raise ValueError("MissingBeforeSnapshot")
+                    restore_status = str(target_status or "draft")
+                    target_slug = str(
+                        before.get("slug") or after.get("slug") or meta.get("slug") or ""
+                    )
+                    target_css: str | None = (
+                        str(before["page_css"]) if "page_css" in before and before["page_css"] is not None else None
+                    )
+                    target_template: str | None = (
+                        str(before["page_template"])
+                        if "page_template" in before and before["page_template"] is not None
+                        else None
+                    )
+                else:
+                    # Newly created page: demote to draft while keeping content intact.
+                    restore_status = "draft"
+                    target_title = after.get("title")
+                    target_content = after.get("content")
+                    target_slug = str(after.get("slug") or meta.get("slug") or "")
+                    target_css = None
+                    target_template = None
+
+                use_bridge = record.get("transport") == "bridge" or bridge_client is not None
+                if use_bridge and wp_client is None:
+                    bc = self._resolve_bridge_client(
+                        site,
+                        bridge_client,
+                        use_mock=use_mock,
+                        missing_msg="Ingen aktiv Bridge-transport för sidåterställning.",
+                    )
+                    allow_prod_pub = bool(
+                        restore_status == "publish"
+                        and site is not None
+                        and site.environment == "production"
+                    )
+                    res = bc.pages_upsert(
+                        slug=target_slug,
+                        title=str(target_title if target_title is not None else (target_slug or f"page-{iid}")),
+                        content=str(target_content if target_content is not None else "<p></p>"),
+                        page_css=target_css,
+                        status=restore_status,
+                        page_id=int(iid) if iid.isdigit() else None,
+                        page_template=target_template,
+                        allow_prod_publish=allow_prod_pub,
+                        change_id=f"rb-{record['change_id']}",
+                    )
+                    if not isinstance(res, dict) or not res.get("ok"):
+                        raise ValueError(
+                            str((res or {}).get("error") or "BridgePageRollbackFailed")[:180]
+                        )
+                    return {"transport": "bridge", "live_calls": bool(getattr(bc, "is_live", not use_mock))}
+
+                wp = wp_client or self._wp_client(site, domain=domain, use_mock=use_mock)
+                wp.update_page(
+                    iid,
+                    title=target_title if not was_created else None,
+                    content=target_content if not was_created else None,
+                    status=restore_status,
+                    page_template=target_template if not was_created else None,
+                    allow_empty=True,
+                    max_content_len=131_072,
+                )
+                return {"transport": "wp_rest", "live_calls": not use_mock}
+
+            if cat in {"page", "post"}:
                 wp = wp_client or self._wp_client(site, domain=domain, use_mock=use_mock)
                 iid = str(meta.get("item_id") or record["target_ref"].split(":")[-1])
-                if cat == "page_draft":
-                    if str(before.get("exists")) == "False" or not before.get("id"):
-                        raise ValueError("Draft-skapande kräver manuell papperskorg i wp-admin.")
-                    iid = str(before["id"])
                 title_v = before.get("title")
                 content_v = before.get("content")
                 status_v = before.get("status")
@@ -1576,10 +1720,41 @@ class ChangeRollbackService:
             return {"transport": "sftp_deploy", "live_calls": not use_mock, "reverse_entries": reverse_entries}
 
         if bridge_client is not None:
-            bridge_client.rollback(change_id=record["change_id"], kind=kind, slug=slug, entries=reverse_entries, files=before_files)
-            return {"transport": "bridge", "live_calls": not use_mock, "reverse_entries": reverse_entries}
+            rb_res = bridge_client.rollback(
+                change_id=record["change_id"],
+                kind=kind,
+                slug=slug,
+                entries=reverse_entries,
+                files=before_files,
+            )
+            if isinstance(rb_res, dict) and rb_res.get("ok") is False:
+                raise ValueError(str(rb_res.get("error") or "BridgeRollbackFailed")[:180])
+            return {
+                "transport": "bridge",
+                "live_calls": bool(getattr(bridge_client, "is_live", not use_mock)),
+                "reverse_entries": reverse_entries,
+            }
 
         if use_mock:
+            if record.get("transport") == "bridge":
+                from ecom_ops.integrations.wp.bridge_client import bridge_client_for_site
+
+                mock_bc = bridge_client_for_site(site)
+                if mock_bc is not None:
+                    rb_res = mock_bc.rollback(
+                        change_id=record["change_id"],
+                        kind=kind,
+                        slug=slug,
+                        entries=reverse_entries,
+                        files=before_files,
+                    )
+                    if isinstance(rb_res, dict) and rb_res.get("ok") is False:
+                        raise ValueError(str(rb_res.get("error") or "BridgeRollbackFailed")[:180])
+                    return {
+                        "transport": "bridge",
+                        "live_calls": False,
+                        "reverse_entries": reverse_entries,
+                    }
             from ecom_ops.integrations.wp_files_ssh import build_file_transport
 
             transport = build_file_transport(site, self.data_dir)
@@ -1667,12 +1842,36 @@ class ChangeRollbackService:
         return bc
 
     @staticmethod
+    def _woo_client(site: Site | None, *, domain: str | None, use_mock: bool) -> Any:
+        from ecom_ops.integrations.woocommerce import client_from_env, woo_client_for_site
+
+        if site is not None:
+            if site.environment == "staging":
+                client = woo_client_for_site(site, use_mock=use_mock, fallback_to_env=False)
+                if client is None:
+                    raise ValueError(
+                        f"Staging WooCommerce-klient saknar isolerade nycklar för {site.id} (WOO_SECRET_*)."
+                    )
+                return client
+            client = woo_client_for_site(site, use_mock=use_mock, fallback_to_env=False)
+            if client is not None:
+                return client
+        return client_from_env(use_mock=use_mock, domain=domain)
+
+    @staticmethod
     def _wp_client(site: Site | None, *, domain: str | None, use_mock: bool) -> Any:
         from ecom_ops.integrations import wp_client_from_env
         from ecom_ops.integrations.wp_component_reads import wp_client_for_site
 
         dom_clean = str(domain or "").strip().lower().lstrip(".")
         if not use_mock and site is not None:
+            if site.environment == "staging":
+                per_site = wp_client_for_site(site, fallback_to_env=False)
+                if per_site is None:
+                    raise ValueError(
+                        f"Staging WordPress-klient saknar isolerad hemlighet ({site.secret_ref}) för {site.id}."
+                    )
+                return per_site
             site_host = (urlparse(str(site.canonical_url or "")).hostname or "").lower()
             if not dom_clean or site_host.endswith(f".{dom_clean}"):
                 per_site = wp_client_for_site(site, fallback_to_env=False)

@@ -538,13 +538,15 @@ def _collect_disk_usage(root: Path, now_dt: datetime) -> dict[str, Any]:
     plans_path = root / "wp_review_plans.json"
     if plans_path.is_file() and not plans_path.is_symlink():
         try:
+            from ecom_ops.wp_ops.review.store import effective_expires_at
+
             raw = json.loads(plans_path.read_text(encoding="utf-8"))
             items = raw.get("plans") if isinstance(raw, dict) else raw
             if isinstance(items, list):
                 for plan in items:
                     if not isinstance(plan, dict):
                         continue
-                    exp = _parse_iso_utc(plan.get("expires_at"))
+                    exp = effective_expires_at(plan)
                     if plan.get("status") == "expired" or (exp is not None and exp <= now_dt):
                         expired_plans_count += 1
         except (OSError, json.JSONDecodeError):

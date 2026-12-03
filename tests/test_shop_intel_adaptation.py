@@ -76,7 +76,7 @@ def _make_tools(tmp_path: Path) -> WpAgentTools:
 
 
 def test_registry_playbooks_and_prompts_include_shop_intel() -> None:
-    assert len(TOOL_REGISTRY) == 79
+    assert len(TOOL_REGISTRY) == 80
     expected_tools = {
         "wp_shop_intel_run",
         "wp_shop_intel_status",
@@ -98,7 +98,7 @@ def test_registry_playbooks_and_prompts_include_shop_intel() -> None:
     for tool_name in expected_tools:
         assert tool_name in caps_lines
 
-    assert len(PLAYBOOK_TOPICS) == 22
+    assert len(PLAYBOOK_TOPICS) == 23
     assert "shop_intel_learning" in PLAYBOOK_TOPICS
     assert "shop_intel_security_drift" in PLAYBOOK_TOPICS
     pb_learn = get_playbook("shop_intel_learning")
@@ -109,14 +109,14 @@ def test_registry_playbooks_and_prompts_include_shop_intel() -> None:
     assert select_playbooks("Visa säkerhetspoäng och driftvarning för plugins")[0]["topic"] == "shop_intel_security_drift"
 
     prompts_yaml = yaml.safe_load((REPO_ROOT / "config" / "prompts.yaml").read_text(encoding="utf-8"))
-    assert prompts_yaml["chat"]["version"] == "1.8"
-    assert prompts_yaml["wp_coder"]["version"] == "1.7"
+    assert prompts_yaml["chat"]["version"] == "1.9"
+    assert prompts_yaml["wp_coder"]["version"] == "1.8"
     for key in _PROMPT_NAMES:
         assert str(prompts_yaml[key]["system"]).strip() == str(_BUILTIN[key]["system"]).strip()
     chat_sys, chat_ver = get_prompt("chat")
     coder_sys, coder_ver = get_prompt("wp_coder")
-    assert chat_ver == "1.8"
-    assert coder_ver == "1.7"
+    assert chat_ver == "1.9"
+    assert coder_ver == "1.8"
     assert "wp_shop_intel_" in chat_sys and "SHOP_INTEL_CONTEXT" in chat_sys
     assert "wp_shop_intel_" in coder_sys and "SHOP_INTEL_CONTEXT" in coder_sys
 

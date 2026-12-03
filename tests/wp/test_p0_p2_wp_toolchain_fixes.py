@@ -619,7 +619,7 @@ def test_post_call_timeout_triggers_auto_preview_when_within_grace(
 def test_drift_loop_executes_all_four_shop_intel_tools_without_growing_wp_schemas(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert len(WP_TOOL_SCHEMAS) == 16
+    assert len(WP_TOOL_SCHEMAS) == 17
     assert "wp_shop_intel_run" not in WP_TOOL_SCHEMAS
     tools = _tools(tmp_path, monkeypatch)
     seeded = tools.execute("wp_shop_intel_run", {"site_id": "mock-shop", "mode": "full"}, actor="oscar")

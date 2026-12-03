@@ -148,17 +148,20 @@ from ecom_ops.bot.telegram_oauth import (  # noqa: F401
     match_natural_oauth_intent,
 )
 from ecom_ops.bot.wp_handlers import (  # noqa: F401
+    bind_staging_callback_proposals,
+    handle_wp_context_command,
+    handle_wp_plan_command,
+    handle_wp_plans_command,
+    handle_wp_staging_command,
+    handle_wpfile_callback,
+    handle_wpreview_callback,
+    paired_staging_site_id_for,
+)
+from ecom_ops.bot.wp_handlers import (  # noqa: F401
     format_changed_files as _format_changed_files,
 )
 from ecom_ops.bot.wp_handlers import (  # noqa: F401
     format_check_rows as _format_check_rows,
-)
-from ecom_ops.bot.wp_handlers import (  # noqa: F401
-    handle_wp_context_command,
-    handle_wp_plan_command,
-    handle_wp_plans_command,
-    handle_wpfile_callback,
-    handle_wpreview_callback,
 )
 from ecom_ops.bot.wp_handlers import (  # noqa: F401
     review_plan_ready as _review_plan_ready,
@@ -1055,8 +1058,54 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
                 isinstance(review_plan_row, dict)
                 and str(review_plan_row.get("environment") or "").lower() == "production"
             )
+            paired_staging_id = (
+                paired_staging_site_id_for(site_id) if (is_prod_site and site_id) else ""
+            )
+            if is_prod_site and paired_staging_id:
+                if can_push_draft and isinstance(review_plan_row, dict):
+                    bind_staging_callback_proposals(
+                        self,
+                        chat_id,
+                        plan=review_plan_row,
+                        actor=actor,
+                        callbacks=(f"wpreview:stg_push:{review_plan_id}",),
+                        allow_human_reviewers=False,
+                    )
+                    review_actions = _wpreview_stage_actions(
+                        review_plan_id,
+                        review_url=url,
+                        include_stage=False,
+                        include_push_draft=False,
+                        include_staging_push=True,
+                    )
+                    return _finish_reply(
+                        bot_reply(
+                            text,
+                            actions=review_actions,
+                            needs_typing=True,
+                            **attachment_kwargs,
+                        )
+                    )
+                final_text = text + (
+                    f"\n\nGranskning: {url}" if url and url not in text else ""
+                )
+                dash_actions = (
+                    ActionMarkup(
+                        rows=[[ActionButton(label="Öppna granskning", url=url)]]
+                    )
+                    if url
+                    else None
+                )
+                return _finish_reply(
+                    bot_reply(
+                        final_text,
+                        actions=dash_actions,
+                        needs_typing=True,
+                        **attachment_kwargs,
+                    )
+                )
             include_stage = not is_prod_site
-            include_push = has_page_draft and can_push_draft
+            include_push = has_page_draft and can_push_draft and not is_prod_site
             if include_stage or include_push:
                 review_actions = _wpreview_stage_actions(
                     review_plan_id,

@@ -378,6 +378,9 @@ def _render_files(
         )
         if blocked is not None:
             return blocked
+    from ecom_ops.runtime_env import staging_first_required
+
+    is_production_site = bool(site and site.get("environment") == "production")
     return render_template(
         "wp_files.html",
         **_dashboard_context(
@@ -398,6 +401,8 @@ def _render_files(
             search_source=search_source,
             can_edit=can_edit(site),
             can_admin=bool(file_admin() and g.actor.get("is_oscar")),
+            is_production_site=is_production_site,
+            staging_first_required=staging_first_required(),
             error=None if shown.ok else shown.message,
         ),
     )

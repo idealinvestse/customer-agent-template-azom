@@ -105,7 +105,7 @@ def test_release_gate_100_percent_parameter_descriptions() -> None:
     """P2 gate: every property across TOOL_REGISTRY, _FAST_READ_TOOL_SCHEMAS, and RESEARCH_TOOL_SCHEMAS has a non-empty description."""
     missing: list[str] = []
 
-    assert len(TOOL_REGISTRY) == 79
+    assert len(TOOL_REGISTRY) == 80
     for name, spec in sorted(TOOL_REGISTRY.items()):
         missing.extend(_walk_schema_properties(spec.schema, f"TOOL_REGISTRY.{name}"))
 
@@ -126,14 +126,14 @@ def test_release_gate_100_percent_parameter_descriptions() -> None:
 
 
 def test_release_gate_zero_three_way_drift_in_drift_loop_and_shop_intel_guides() -> None:
-    """P2/P3 gate: WP_TOOL_NAMES == WP_TOOL_SCHEMAS == WP_DRIFT_TOOL_GUIDE (16 tools) and shop_intel in WP_TOOL_GUIDE."""
-    assert len(WP_TOOL_NAMES) == 16
+    """P2/P3 gate: WP_TOOL_NAMES == WP_TOOL_SCHEMAS == WP_DRIFT_TOOL_GUIDE (17 tools) and shop_intel in WP_TOOL_GUIDE."""
+    assert len(WP_TOOL_NAMES) == 17
     assert WP_TOOL_NAMES == set(WP_TOOL_SCHEMAS)
     assert _WP_DRIFT_ALLOWED_TOOLS == WP_TOOL_NAMES
 
     drift_guide_tools = set(re.findall(r"\b(?:wp|wc|web)_[a-z0-9_]+\b", WP_DRIFT_TOOL_GUIDE))
     assert drift_guide_tools == WP_TOOL_NAMES
-    assert len(drift_guide_tools) == 16
+    assert len(drift_guide_tools) == 17
 
     for tool_name in (
         "wp_shop_intel_run",
@@ -179,7 +179,7 @@ def test_release_gate_p5_safety_invariants_and_llm_exposure() -> None:
         assert spec.expose_to_llm is True
 
     all_exported = export_openai_tools()
-    assert len(all_exported) == 79
+    assert len(all_exported) == 80
     all_exported_names = {entry["name"] for entry in all_exported}
     assert _REMOVED_LEGACY_FE_TOOLS.isdisjoint(all_exported_names)
     assert _REMOVED_LEGACY_FE_TOOLS.isdisjoint(ro_names)

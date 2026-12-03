@@ -511,6 +511,7 @@ class WordPressClient:
         status: str | None = None,
         excerpt: str | None = None,
         slug: str | None = None,
+        page_template: str | None = None,
         allow_empty: bool = False,
         max_content_len: int = 8000,
     ) -> WpPost:
@@ -529,6 +530,8 @@ class WordPressClient:
             if not clean_slug and not allow_empty:
                 raise SecurityError(f"Invalid {label} slug: {slug}")
             payload["slug"] = clean_slug
+        if page_template is not None and collection == "pages":
+            payload["template"] = sanitize_text(page_template, max_len=120, allow_empty=True)
         if status is not None:
             normalized = str(status).strip().lower()
             if normalized not in _PAGE_STATUSES:
@@ -731,8 +734,9 @@ class WordPressClient:
         status: str | None = None,
         excerpt: str | None = None,
         slug: str | None = None,
+        page_template: str | None = None,
         allow_empty: bool = False,
-        max_content_len: int = 8000,
+        max_content_len: int = 131_072,
     ) -> WpPost:
         """Update one page over the REST API. Does not delete or create."""
         return self._update_entry(
@@ -744,6 +748,7 @@ class WordPressClient:
             status=status,
             excerpt=excerpt,
             slug=slug,
+            page_template=page_template,
             allow_empty=allow_empty,
             max_content_len=max_content_len,
         )

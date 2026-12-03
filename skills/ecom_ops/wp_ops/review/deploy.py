@@ -12,13 +12,15 @@ from typing import Any
 from urllib.parse import urlparse
 
 from ecom_ops.rbac import Permission
-from ecom_ops.wp_ops.config import rest_reads_allowed
+from ecom_ops.runtime_env import env_flag, staging_deploy_enabled, staging_first_required
+from ecom_ops.wp_ops.config import is_mock_mode, rest_reads_allowed
 from ecom_ops.wp_ops.file_paths import PathRejected, TransportError, resolve_file
 from ecom_ops.wp_ops.file_policy import is_safe_pure_css_file, production_deploy_block
 from ecom_ops.wp_ops.file_transport import LocalTree
 from ecom_ops.wp_ops.html_sanitize import sanitize_page_draft_html
 from ecom_ops.wp_ops.models import WpOpsResult
 from ecom_ops.wp_ops.pii import contains_real_pii
+from ecom_ops.wp_ops.registry import paired_staging_site
 from ecom_ops.wp_ops.review.preview_coordinator import _load_page_draft
 from ecom_ops.wp_ops.review.store import (
     _SANDBOX_ONLY_FILES,
@@ -28,6 +30,7 @@ from ecom_ops.wp_ops.review.store import (
     _fail,
     _ok,
     _sha,
+    check_staging_approval,
 )
 from ecom_ops.wp_ops.review.workspace_io import (
     ReviewError,
@@ -288,6 +291,31 @@ def push_page_draft(
         site, missing = plans_obj._site(site_id)
         if missing is not None or site is None:
             return _err("UnknownSite", "Okänd webbplats.")
+        if env_flag("AZOM_WP_DEPLOY_KILL"):
+            return _err("DeployKillSwitchActive", "Nödstopp (AZOM_WP_DEPLOY_KILL) är aktivt.")
+        if site.environment == "staging":
+            if not is_mock_mode() and not (
+                staging_deploy_enabled() or env_flag("AZOM_WP_LIVE_DEPLOY_ENABLED")
+            ):
+                return _err(
+                    "StagingDeployDisabled",
+                    "Live staging-deploy är avstängd (kräver AZOM_WP_STAGING_DEPLOY_ENABLED=1 i processmiljön).",
+                )
+        elif site.environment == "production":
+            if not is_mock_mode() and not env_flag("AZOM_WP_LIVE_DEPLOY_ENABLED"):
+                return _err(
+                    "LiveDeployDisabled",
+                    "Live-deploy är avstängd (kräver AZOM_WP_LIVE_DEPLOY_ENABLED=1 i processmiljön).",
+                )
+            if staging_first_required():
+                paired_stg = paired_staging_site(plans_obj._sites(), site.id)
+                gate_err = check_staging_approval(
+                    plan,
+                    expected_staging_site_id=paired_stg.id if paired_stg is not None else "",
+                    work_sha256=work_sha256,
+                )
+                if gate_err is not None:
+                    return _err(gate_err[0], gate_err[1])
         try:
             root = workspace_root(plans_obj.data_dir, site_id, plan_id)
         except ReviewError as exc:
@@ -351,6 +379,18 @@ def push_page_draft(
 
                     wp_client = wp_client_for_site(site, fallback_to_env=False)
                     if wp_client is None:
+                        if site.environment == "staging":
+                            plans_obj._audit(
+                                actor,
+                                plan,
+                                "wp_review_push_draft",
+                                False,
+                                error_class="WpClientUnavailable",
+                            )
+                            return _err(
+                                "WpClientUnavailable",
+                                f"Staging-sajten {site.id} saknar isolerad hemlighet ({site.secret_ref}) — fallback till produktionsnycklar nekas.",
+                            )
                         wp_client = wp_client_from_env(
                             base_url=str(site.canonical_url or "https://mock.local"),
                             use_mock=False,

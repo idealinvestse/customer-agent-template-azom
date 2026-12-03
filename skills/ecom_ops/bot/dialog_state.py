@@ -56,6 +56,63 @@ TASK_SCRATCHPAD_MAX_BYTES = 1500
 TASK_SCRATCHPAD_MAX_ATTEMPTS = 5
 QUOTED_REPLY_MAX_CHARS = 400
 
+STAGING_LOCKED_PLAN_STATUSES: frozenset[str] = frozenset(
+    {"staging_deployed", "staging_approved", "deployed"}
+)
+_WR_PLAN_ID_RE = re.compile(r"^wr-[a-f0-9]{12}$")
+
+
+def resolve_review_plan_status(
+    review: Mapping[str, Any] | None = None,
+    *,
+    plan_id: str | None = None,
+    site_id: str | None = None,
+) -> str:
+    """Return the live status of a ``wr-*`` review plan (falls back to review metadata)."""
+    eff_plan = str(
+        plan_id
+        or (review.get("latest_plan_id") if isinstance(review, Mapping) else "")
+        or (review.get("plan_id") if isinstance(review, Mapping) else "")
+        or ""
+    ).strip().lower()
+    eff_site = (
+        str(
+            site_id
+            or (review.get("site_id") if isinstance(review, Mapping) else "")
+            or ""
+        ).strip()
+        or None
+    )
+    if _WR_PLAN_ID_RE.fullmatch(eff_plan):
+        try:
+            from ecom_ops.wp_ops.review.plans import ReviewPlans
+
+            row = ReviewPlans().get(eff_plan, site_id=eff_site)
+            if isinstance(row, Mapping):
+                live_status = str(row.get("status") or "").strip().lower()
+                if live_status:
+                    return live_status
+        except Exception:
+            pass
+    if isinstance(review, Mapping):
+        fallback = str(review.get("status") or review.get("plan_status") or "").strip().lower()
+        if fallback:
+            return fallback
+    return ""
+
+
+def is_review_plan_staging_locked(
+    review: Mapping[str, Any] | None = None,
+    *,
+    plan_id: str | None = None,
+    site_id: str | None = None,
+) -> bool:
+    """True when the ``wr-*`` plan is deployed/approved on staging or promoted to prod."""
+    return (
+        resolve_review_plan_status(review, plan_id=plan_id, site_id=site_id)
+        in STAGING_LOCKED_PLAN_STATUSES
+    )
+
 _SUBSCRIPTION_ONLY_ROUTES: frozenset[str] = frozenset({"chatgpt_oauth", "xai_grok_build"})
 _VALID_ACTIONS: frozenset[str] = frozenset(
     {"continue_active", "critique_active", "clarify", "switch_domain", "general"}
@@ -885,8 +942,20 @@ def classify_turn_route(
     # ------------------------------------------------------------------
     # Stage 1A: Active-Workspace Sticky Logic (45-minute TTL)
     # ------------------------------------------------------------------
-    has_active_review = isinstance(prior_active_review, Mapping) and not site_switch and not is_new_page_request
-    has_pending_task = isinstance(pending_wp_task, Mapping) and not site_switch and not is_new_page_request
+    review_locked = is_review_plan_staging_locked(prior_active_review)
+    pending_locked = is_review_plan_staging_locked(pending_wp_task)
+    has_active_review = (
+        isinstance(prior_active_review, Mapping)
+        and not site_switch
+        and not is_new_page_request
+        and not review_locked
+    )
+    has_pending_task = (
+        isinstance(pending_wp_task, Mapping)
+        and not site_switch
+        and not is_new_page_request
+        and not pending_locked
+    )
 
     review_fresh = (
         has_active_review
@@ -1024,6 +1093,7 @@ __all__ = [
     "ACTIVE_WP_STICKY_TTL_SECONDS",
     "DialogMode",
     "QUOTED_REPLY_MAX_CHARS",
+    "STAGING_LOCKED_PLAN_STATUSES",
     "TASK_SCRATCHPAD_MAX_ATTEMPTS",
     "TASK_SCRATCHPAD_MAX_BYTES",
     "TurnRouteDecision",
@@ -1032,7 +1102,9 @@ __all__ = [
     "classify_turn_route",
     "format_quoted_reply_untrusted_block",
     "format_scratchpad_untrusted_block",
+    "is_review_plan_staging_locked",
     "normalize_dialog_mode",
+    "resolve_review_plan_status",
     "scratchpad_has_prior_failure",
     "update_scratchpad_from_tool",
     "validate_task_scratchpad",

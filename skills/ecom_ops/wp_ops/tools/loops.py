@@ -2422,8 +2422,8 @@ def run_bounded_file_tool_loop(
             )
         if (
             loop_state.patched_plan_id is not None
-            and not loop_state.preview_ran
             and not loop_state.checks_ran
+            and builder.review_stage_plan_id != loop_state.patched_plan_id
             and not require_page_preview
             and not read_only_only
             and not _CLARIFY_TAG_ANY_RE.search(next_content or "")
@@ -2437,15 +2437,24 @@ def run_bounded_file_tool_loop(
                 and not _has_real_server_blocker(next_content or "")
             ):
                 verify_nudge_sent = True
-                controller.replan("Kontrollera arbetsytan med en förhandsvisning eller verifiering.")
+                if loop_state.preview_ran:
+                    controller.replan("Kör arbetsytans kontroller för att låsa upp staging.")
+                    verify_prompt = (
+                        f"Förhandsvisningen för arbetsytan {loop_state.patched_plan_id} är klar, "
+                        f"men arbetsytans kontroller har ännu inte körts. "
+                        f"Kör wp_workspace_run_checks (plan_id='{loop_state.patched_plan_id}') som <tool_call> "
+                        "innan du avslutar så att knappen 'Skicka till staging' låses upp."
+                    )
+                else:
+                    controller.replan("Kontrollera arbetsytan med en förhandsvisning eller verifiering.")
+                    verify_prompt = (
+                        f"Du har ändrat arbetsytan {loop_state.patched_plan_id} men ännu inte verifierat den. "
+                        f"Kör wp_preview_page (plan_id='{loop_state.patched_plan_id}') eller "
+                        f"wp_workspace_run_checks (plan_id='{loop_state.patched_plan_id}') som <tool_call> "
+                        "innan du avslutar."
+                    )
                 nudge_len_before = len(messages)
                 messages.append({"role": "assistant", "content": (next_content or "")[:16000]})
-                verify_prompt = (
-                    f"Du har ändrat arbetsytan {loop_state.patched_plan_id} men ännu inte verifierat den. "
-                    f"Kör wp_preview_page (plan_id='{loop_state.patched_plan_id}') eller "
-                    f"wp_workspace_run_checks (plan_id='{loop_state.patched_plan_id}') som <tool_call> "
-                    "innan du avslutar."
-                )
                 messages.append({"role": "user", "content": verify_prompt})
                 try:
                     nudged, cost = phase_completer.select(

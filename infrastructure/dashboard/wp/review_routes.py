@@ -19,13 +19,169 @@ from .common import (
     file_admin,
     review_http,
     review_ops,
+    safe_http_url,
     safe_review_id,
     safe_variant_group,
     sanitize_draft_page,
     scrub_page_draft_meta,
+    scrub_posted,
     scrub_preview_meta,
     wp_service,
 )
+
+_ALLOWED_TRANSPORTS = frozenset({"auto", "bridge", "sftp_deploy"})
+_ALLOWED_STAGING_PAGE_STATUSES = frozenset({"publish", "draft"})
+_PROD_UNTOUCHED_ERRORS = frozenset(
+    {
+        "BackupNotVerified",
+        "RestoreNotInMvp",
+        "StagingApprovalRequired",
+        "StagingMirrorNotConfigured",
+        "StagingUnsafe",
+        "StagingDeployDisabled",
+        "StagingNotDeployed",
+        "StagingCanaryFailed",
+        "AgentCannotSelfApproveStaging",
+        "ProdPagePublishDisabled",
+        "ProductionSiteRequired",
+        "LiveDeployDisabled",
+        "DeployKillSwitchActive",
+        "DigestMismatch",
+    }
+)
+
+
+def _is_human_reviewer() -> bool:
+    actor_name = str(g.actor.get("name") or "").strip().lower()
+    return bool(can_read_wp() and actor_name and actor_name != "agent")
+
+
+def _sanitize_staging_deploy(site_id: str, raw: object) -> dict[str, Any]:
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    staging_page_url = safe_http_url(raw.get("staging_page_url"))
+    preview_url = safe_http_url(raw.get("preview_url"))
+    live_url = staging_page_url or preview_url
+    return {
+        "staging_site_id": str(raw.get("staging_site_id") or "").strip(),
+        "work_sha256": str(raw.get("work_sha256") or "").strip(),
+        "base_sha256": str(raw.get("base_sha256") or "").strip(),
+        "change_id": str(raw.get("change_id") or "").strip(),
+        "change_ids": [str(c) for c in (raw.get("change_ids") or []) if str(c).strip()],
+        "transport": str(raw.get("transport") or "").strip(),
+        "deployed_by": scrub_posted(site_id, str(raw.get("deployed_by") or "").strip())[:60],
+        "deployed_at": str(raw.get("deployed_at") or "").strip()[:40],
+        "deployed_at_fmt": _fmt_dt(raw.get("deployed_at")),
+        "preview_url": preview_url,
+        "staging_page_url": staging_page_url,
+        "live_url": live_url,
+        "staging_page_id": raw.get("staging_page_id"),
+        "staging_page_status": str(raw.get("staging_page_status") or "").strip()[:30],
+        "canary_ok": raw.get("canary_ok") is True,
+        "canary_results": [dict(r) for r in (raw.get("canary_results") or []) if isinstance(r, dict)],
+        "artifact_kinds": [str(k) for k in (raw.get("artifact_kinds") or []) if str(k).strip()],
+        "safety_verified": raw.get("safety_verified") is True,
+    }
+
+
+def _sanitize_staging_approval(site_id: str, raw: object) -> dict[str, Any]:
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    return {
+        "staging_site_id": str(raw.get("staging_site_id") or "").strip(),
+        "staging_change_id": str(raw.get("staging_change_id") or "").strip(),
+        "work_sha256": str(raw.get("work_sha256") or "").strip(),
+        "approved_by": scrub_posted(site_id, str(raw.get("approved_by") or "").strip())[:60],
+        "approved_at": str(raw.get("approved_at") or "").strip()[:40],
+        "approved_at_fmt": _fmt_dt(raw.get("approved_at")),
+        "note": scrub_posted(site_id, str(raw.get("note") or "").strip())[:500],
+    }
+
+
+def _sanitize_production_promotion(site_id: str, raw: object) -> dict[str, Any]:
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    return {
+        "production_site_id": str(raw.get("production_site_id") or "").strip(),
+        "staging_site_id": str(raw.get("staging_site_id") or "").strip(),
+        "staging_change_id": str(raw.get("staging_change_id") or "").strip(),
+        "staging_approved_by": scrub_posted(site_id, str(raw.get("staging_approved_by") or "").strip())[:60],
+        "staging_approved_at": str(raw.get("staging_approved_at") or "").strip()[:40],
+        "staging_approved_at_fmt": _fmt_dt(raw.get("staging_approved_at")),
+        "change_id": str(raw.get("change_id") or "").strip(),
+        "change_ids": [str(c) for c in (raw.get("change_ids") or []) if str(c).strip()],
+        "work_sha256": str(raw.get("work_sha256") or "").strip(),
+        "base_sha256": str(raw.get("base_sha256") or "").strip(),
+        "transport": str(raw.get("transport") or "").strip(),
+        "promoted_by": scrub_posted(site_id, str(raw.get("promoted_by") or "").strip())[:60],
+        "promoted_at": str(raw.get("promoted_at") or "").strip()[:40],
+        "promoted_at_fmt": _fmt_dt(raw.get("promoted_at")),
+        "artifact_kinds": [str(k) for k in (raw.get("artifact_kinds") or []) if str(k).strip()],
+        "canary_ok": raw.get("canary_ok") is True,
+        "canary_results": [dict(r) for r in (raw.get("canary_results") or []) if isinstance(r, dict)],
+        "prod_page_id": raw.get("prod_page_id"),
+        "prod_page_url": safe_http_url(raw.get("prod_page_url")),
+        "prod_page_status": str(raw.get("prod_page_status") or "").strip()[:30],
+    }
+
+
+def _make_post_deploy_health(
+    site_obj: Any,
+    *,
+    site_id: str,
+    transport_mode: str,
+    registry_path: Any,
+) -> Callable[[dict[str, Any] | None], bool]:
+    def _post_deploy_health(bridge_result: dict[str, Any] | None = None) -> bool:
+        from ecom_ops.integrations.wp.bridge_client import (
+            bridge_client_for_site,
+            bridge_enabled,
+        )
+        from ecom_ops.wp_ops.config import is_mock_mode
+        from ecom_ops.wp_ops.registry import load_sites, site_by_id
+
+        if isinstance(bridge_result, dict):
+            c_results = bridge_result.get("canary_results")
+            if isinstance(c_results, list) and c_results:
+                return all(
+                    bool(cr.get("ok")) and not cr.get("fatal_detected")
+                    for cr in c_results
+                    if isinstance(cr, dict)
+                )
+            if bridge_result.get("http_status") is not None:
+                try:
+                    code = int(bridge_result["http_status"])
+                    return 200 <= code < 400 and not bool(bridge_result.get("fatal_detected"))
+                except (TypeError, ValueError):
+                    return False
+
+        if is_mock_mode():
+            return True
+        live_site = site_obj or site_by_id(load_sites(registry_path), site_id)
+        if (
+            live_site is not None
+            and transport_mode in {"auto", "bridge"}
+            and bridge_enabled()
+            and bridge_client_for_site(live_site) is not None
+        ):
+            return True
+        url = str(getattr(live_site, "canonical_url", "") or "").strip()
+        if not url:
+            return False
+        try:
+            from ecom_ops.integrations._http_guard import pinned_https_request
+
+            status_code, _headers, _body, _final_url = pinned_https_request(
+                url,
+                method="GET",
+                connect_timeout=5.0,
+                read_timeout=10.0,
+            )
+            return 200 <= int(status_code) < 400
+        except Exception:
+            return False
+
+    return _post_deploy_health
 
 
 def build_live_overlay_comparison(
@@ -154,14 +310,38 @@ def render_review(
     if blocked is not None:
         return blocked
     site_display_name = site_id
+    reg_site = None
+    paired_staging_id = ""
+    paired_staging_url = ""
+    paired_prod_id = ""
     try:
-        from ecom_ops.wp_ops.registry import load_sites, site_by_id
+        from ecom_ops.wp_ops.registry import (
+            load_sites,
+            paired_production_site,
+            paired_staging_site,
+            site_by_id,
+        )
 
-        reg_site = site_by_id(load_sites(ops.registry_path, data_dir=ops.data_dir), site_id)
-        if reg_site is not None and getattr(reg_site, "display_name", ""):
-            site_display_name = str(reg_site.display_name)
+        all_sites = load_sites(ops.registry_path, data_dir=ops.data_dir)
+        reg_site = site_by_id(all_sites, site_id)
+        if reg_site is not None:
+            if getattr(reg_site, "display_name", ""):
+                site_display_name = str(reg_site.display_name)
+            if reg_site.environment == "production":
+                paired_prod_id = reg_site.id
+                stg_site = paired_staging_site(all_sites, reg_site.id)
+                if stg_site is not None:
+                    paired_staging_id = stg_site.id
+                    paired_staging_url = safe_http_url(stg_site.canonical_url)
+            else:
+                paired_staging_id = reg_site.id
+                paired_staging_url = safe_http_url(reg_site.canonical_url)
+                prod_site = paired_production_site(all_sites, reg_site.id)
+                if prod_site is not None:
+                    paired_prod_id = prod_site.id
     except Exception:
         site_display_name = site_id
+        reg_site = None
     payload = shown.data or {}
     plan = dict(payload.get("plan") or {})
     if not admin:
@@ -230,6 +410,58 @@ def render_review(
         live_overlay_screenshots,
         standalone=is_standalone_page,
     )
+    staging_deploy = _sanitize_staging_deploy(site_id, plan.get("staging_deploy"))
+    staging_approval = _sanitize_staging_approval(site_id, plan.get("staging_approval"))
+    production_promotion = _sanitize_production_promotion(site_id, plan.get("production_promotion"))
+    is_oscar = bool(admin and g.actor.get("is_oscar"))
+    is_human_reviewer = _is_human_reviewer()
+    plan_status = str(plan.get("status") or "")
+    plan_work_sha = str(plan.get("work_sha256") or "")
+    plan_env = str(plan.get("environment") or (reg_site.environment if reg_site is not None else ""))
+    is_production_site = plan_env == "production"
+    has_paired_staging = bool(paired_staging_id)
+    staging_approved_exact = bool(
+        plan_status == "staging_approved"
+        and bool(plan_work_sha)
+        and has_paired_staging
+        and staging_approval.get("work_sha256") == plan_work_sha
+        and staging_deploy.get("work_sha256") == plan_work_sha
+        and staging_deploy.get("canary_ok") is True
+        and staging_deploy.get("staging_site_id") == paired_staging_id
+        and staging_approval.get("staging_site_id") == paired_staging_id
+        and bool(staging_deploy.get("change_id"))
+        and staging_approval.get("staging_change_id") == staging_deploy.get("change_id")
+        and bool(staging_approval.get("approved_by"))
+        and str(staging_approval.get("approved_by") or "").strip().lower() != "agent"
+        and not superseded_by
+        and plan.get("risk") != "high"
+    )
+    can_deploy_to_staging = bool(
+        is_oscar
+        and has_paired_staging
+        and plan_status in {"tests_passed", "staged", "staging_deployed"}
+        and not superseded_by
+        and plan.get("risk") != "high"
+    )
+    can_staging_review = bool(
+        is_human_reviewer
+        and plan_status == "staging_deployed"
+        and not superseded_by
+    )
+    can_promote_to_prod = bool(
+        is_oscar
+        and is_production_site
+        and has_paired_staging
+        and staging_approved_exact
+        and not superseded_by
+        and plan.get("risk") != "high"
+    )
+    from ecom_ops.runtime_env import allow_prod_page_publish, staging_first_required
+
+    prod_page_publish_allowed = bool(allow_prod_page_publish())
+    staging_first_req = bool(staging_first_required())
+    has_page_draft = bool(page_draft or is_standalone_page)
+
     outcome = result or {}
     effective_err = error_class or str(outcome.get("error_class") or "")
     review_feedback = None
@@ -240,8 +472,8 @@ def render_review(
             "message": str(getattr(result_obj, "message", "") or ""),
             "error_class": effective_err,
             "production_untouched": (
-                action_name == "production"
-                or effective_err in {"BackupNotVerified", "RestoreNotInMvp"}
+                action_name in {"production", "deploy_staging", "staging_approve", "staging_reject"}
+                or effective_err in _PROD_UNTOUCHED_ERRORS
             ),
         }
     wp_research_allowed = bool(admin or drill)
@@ -266,6 +498,23 @@ def render_review(
             diff=diff,
             can_review=admin,
             can_drill=drill,
+            is_oscar=is_oscar,
+            is_human_reviewer=is_human_reviewer,
+            is_production_site=is_production_site,
+            paired_staging_id=paired_staging_id,
+            paired_staging_url=paired_staging_url,
+            paired_prod_id=paired_prod_id,
+            has_paired_staging=has_paired_staging,
+            staging_deploy=staging_deploy,
+            staging_approval=staging_approval,
+            production_promotion=production_promotion,
+            staging_approved_exact=staging_approved_exact,
+            can_deploy_to_staging=can_deploy_to_staging,
+            can_staging_review=can_staging_review,
+            can_promote_to_prod=can_promote_to_prod,
+            prod_page_publish_allowed=prod_page_publish_allowed,
+            staging_first_required=staging_first_req,
+            has_page_draft=has_page_draft,
             wp_research_allowed=wp_research_allowed,
             can_wp_research=wp_research_allowed,
             wp_research_jobs=wp_research_jobs,
@@ -499,54 +748,12 @@ def register_review_routes(app: Flask) -> None:
         else:
             canary_paths = resolve_site_canary_paths(site_obj)
 
-        def _post_deploy_health(bridge_result: dict[str, Any] | None = None) -> bool:
-            from ecom_ops.integrations.wp.bridge_client import (
-                bridge_client_for_site,
-                bridge_enabled,
-            )
-            from ecom_ops.wp_ops.config import is_mock_mode
-
-            if isinstance(bridge_result, dict):
-                c_results = bridge_result.get("canary_results")
-                if isinstance(c_results, list) and c_results:
-                    return all(
-                        bool(cr.get("ok")) and not cr.get("fatal_detected")
-                        for cr in c_results
-                        if isinstance(cr, dict)
-                    )
-                if bridge_result.get("http_status") is not None:
-                    try:
-                        code = int(bridge_result["http_status"])
-                        return 200 <= code < 400 and not bool(bridge_result.get("fatal_detected"))
-                    except (TypeError, ValueError):
-                        return False
-
-            if is_mock_mode():
-                return True
-            live_site = site_obj or site_by_id(load_sites(ops.registry_path), site_id)
-            if (
-                live_site is not None
-                and transport_mode in {"auto", "bridge"}
-                and bridge_enabled()
-                and bridge_client_for_site(live_site) is not None
-            ):
-                # Bridge apply_files already ran loopback canary_paths probes and returned http_status/canary_results.
-                return True
-            url = str(getattr(live_site, "canonical_url", "") or "").strip()
-            if not url:
-                return False
-            try:
-                from ecom_ops.integrations._http_guard import pinned_https_request
-
-                status_code, _headers, _body, _final_url = pinned_https_request(
-                    url,
-                    method="GET",
-                    connect_timeout=5.0,
-                    read_timeout=10.0,
-                )
-                return 200 <= int(status_code) < 400
-            except Exception:
-                return False
+        _post_deploy_health = _make_post_deploy_health(
+            site_obj,
+            site_id=site_id,
+            transport_mode=transport_mode,
+            registry_path=ops.registry_path,
+        )
 
         deploy_kwargs: dict[str, Any] = {
             "actor": g.actor["name"],
@@ -577,6 +784,171 @@ def register_review_routes(app: Flask) -> None:
             result=data,
             result_obj=result,
             action_name="deploy_live",
+        )
+
+    @app.route("/wp/<site_id>/reviews/<plan_id>/deploy-staging", methods=["POST"])
+    @_auth_required
+    def wp_review_deploy_staging(site_id: str, plan_id: str):
+        if not SITE_ID_RE.fullmatch(str(site_id or "")) or not REVIEW_ID_RE.fullmatch(str(plan_id or "")):
+            return Response("Okänd plan", 404)
+        if not (file_admin() and g.actor.get("is_oscar")):
+            return Response("Saknar behörighet", 403)
+        base, work = _posted_hashes()
+        transport_mode = (request.form.get("transport_mode") or "auto").strip().lower()
+        if transport_mode not in _ALLOWED_TRANSPORTS:
+            transport_mode = "auto"
+        page_status = (request.form.get("page_status") or "publish").strip().lower()
+        if page_status not in _ALLOWED_STAGING_PAGE_STATUSES:
+            page_status = "publish"
+        svc = wp_service()
+        target_staging = None
+        try:
+            from ecom_ops.wp_ops.registry import load_sites, paired_staging_site, site_by_id
+
+            all_sites = load_sites(svc.registry_path, data_dir=svc.data_dir)
+            cur = site_by_id(all_sites, site_id)
+            if cur is not None:
+                target_staging = cur if cur.environment == "staging" else paired_staging_site(all_sites, cur.id)
+        except Exception:
+            target_staging = None
+        health_fn = _make_post_deploy_health(
+            target_staging,
+            site_id=target_staging.id if target_staging is not None else site_id,
+            transport_mode=transport_mode,
+            registry_path=svc.registry_path,
+        )
+        result = svc.deploy_to_staging(
+            site_id,
+            plan_id,
+            base_sha256=base,
+            work_sha256=work,
+            actor=g.actor["name"],
+            transport_mode=transport_mode,
+            page_status=page_status,
+            health_check_fn=health_fn,
+        )
+        blocked = review_http(result)
+        if blocked is not None:
+            return blocked
+        data = result.data or {}
+        return render_review(
+            site_id,
+            plan_id,
+            error_class=str(data.get("error_class") or ""),
+            result=data,
+            result_obj=result,
+            action_name="deploy_staging",
+        )
+
+    @app.route("/wp/<site_id>/reviews/<plan_id>/staging-approve", methods=["POST"])
+    @_auth_required
+    def wp_review_staging_approve(site_id: str, plan_id: str):
+        if not SITE_ID_RE.fullmatch(str(site_id or "")) or not REVIEW_ID_RE.fullmatch(str(plan_id or "")):
+            return Response("Okänd plan", 404)
+        if not _is_human_reviewer():
+            return Response("Saknar behörighet", 403)
+        work = (request.form.get("work_sha256") or "").strip()
+        note = (request.form.get("note") or "").strip()
+        result = wp_service().approve_staging_review(
+            site_id,
+            plan_id,
+            work_sha256=work,
+            actor=g.actor["name"],
+            note=note,
+        )
+        blocked = review_http(result)
+        if blocked is not None:
+            return blocked
+        data = result.data or {}
+        return render_review(
+            site_id,
+            plan_id,
+            error_class=str(data.get("error_class") or ""),
+            result=data,
+            result_obj=result,
+            action_name="staging_approve",
+        )
+
+    @app.route("/wp/<site_id>/reviews/<plan_id>/staging-reject", methods=["POST"])
+    @_auth_required
+    def wp_review_staging_reject(site_id: str, plan_id: str):
+        if not SITE_ID_RE.fullmatch(str(site_id or "")) or not REVIEW_ID_RE.fullmatch(str(plan_id or "")):
+            return Response("Okänd plan", 404)
+        if not _is_human_reviewer():
+            return Response("Saknar behörighet", 403)
+        rollback = (request.form.get("rollback") or "").strip().lower() in {"1", "true", "yes", "on"}
+        if rollback and not (file_admin() and g.actor.get("is_oscar")):
+            return Response("Saknar behörighet", 403)
+        work = (request.form.get("work_sha256") or "").strip()
+        note = (request.form.get("note") or "").strip()
+        result = wp_service().reject_staging_review(
+            site_id,
+            plan_id,
+            work_sha256=work,
+            actor=g.actor["name"],
+            note=note,
+            rollback=rollback,
+        )
+        blocked = review_http(result)
+        if blocked is not None:
+            return blocked
+        data = result.data or {}
+        return render_review(
+            site_id,
+            plan_id,
+            error_class=str(data.get("error_class") or ""),
+            result=data,
+            result_obj=result,
+            action_name="staging_reject",
+        )
+
+    @app.route("/wp/<site_id>/reviews/<plan_id>/promote-prod", methods=["POST"])
+    @_auth_required
+    def wp_review_promote_prod(site_id: str, plan_id: str):
+        if not SITE_ID_RE.fullmatch(str(site_id or "")) or not REVIEW_ID_RE.fullmatch(str(plan_id or "")):
+            return Response("Okänd plan", 404)
+        if not (file_admin() and g.actor.get("is_oscar")):
+            return Response("Saknar behörighet", 403)
+        base, work = _posted_hashes()
+        transport_mode = (request.form.get("transport_mode") or "auto").strip().lower()
+        if transport_mode not in _ALLOWED_TRANSPORTS:
+            transport_mode = "auto"
+        publish_page = (request.form.get("publish_page") or "").strip().lower() in {"1", "true", "yes", "on"}
+        svc = wp_service()
+        prod_site = None
+        try:
+            from ecom_ops.wp_ops.registry import load_sites, site_by_id
+
+            prod_site = site_by_id(load_sites(svc.registry_path, data_dir=svc.data_dir), site_id)
+        except Exception:
+            prod_site = None
+        health_fn = _make_post_deploy_health(
+            prod_site,
+            site_id=site_id,
+            transport_mode=transport_mode,
+            registry_path=svc.registry_path,
+        )
+        result = svc.promote_to_production(
+            site_id,
+            plan_id,
+            base_sha256=base,
+            work_sha256=work,
+            actor=g.actor["name"],
+            transport_mode=transport_mode,
+            publish_page=publish_page,
+            health_check_fn=health_fn,
+        )
+        blocked = review_http(result)
+        if blocked is not None:
+            return blocked
+        data = result.data or {}
+        return render_review(
+            site_id,
+            plan_id,
+            error_class=str(data.get("error_class") or ""),
+            result=data,
+            result_obj=result,
+            action_name="promote_prod",
         )
 
     @app.route("/wp/<site_id>/reviews/<plan_id>/artifact/<name>")

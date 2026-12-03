@@ -23,7 +23,7 @@ from ecom_ops.integrations.wp.sftp_deploy_transport import (
     deploy_ssh_enabled,
 )
 from ecom_ops.rbac import Permission
-from ecom_ops.runtime_env import env_flag
+from ecom_ops.runtime_env import env_flag, staging_deploy_enabled, staging_first_required
 from ecom_ops.wp_ops.change_ledger import ChangeLedger
 from ecom_ops.wp_ops.config import data_dir_path, is_mock_mode
 from ecom_ops.wp_ops.file_paths import (
@@ -31,9 +31,15 @@ from ecom_ops.wp_ops.file_paths import (
     resolve_mu_root_file,
     sha256_digest,
 )
-from ecom_ops.wp_ops.models import WpOpsResult, fail_result, ok_result
+from ecom_ops.wp_ops.models import Site, WpOpsResult, fail_result, ok_result
+from ecom_ops.wp_ops.registry import paired_staging_site
 from ecom_ops.wp_ops.review.plans import ReviewPlans
-from ecom_ops.wp_ops.review.store import _SANDBOX_ONLY_FILES, _TERMINAL, _diff_ops
+from ecom_ops.wp_ops.review.store import (
+    _SANDBOX_ONLY_FILES,
+    _TERMINAL,
+    _diff_ops,
+    check_staging_approval,
+)
 from ecom_ops.wp_ops.review.workspace_io import workspace_root, write_manifest
 
 
@@ -99,10 +105,11 @@ class DeployOrchestrator:
         *,
         data_dir: Path | None = None,
         registry_path: Path | None = None,
+        clock: Any = None,
     ) -> None:
         self.data_dir = data_dir_path(data_dir)
         self.registry_path = registry_path
-        self.plans = ReviewPlans(data_dir=self.data_dir, registry_path=registry_path)
+        self.plans = ReviewPlans(data_dir=self.data_dir, registry_path=registry_path, clock=clock)
         self.ledger = ChangeLedger(data_dir=self.data_dir)
 
     def deploy_workspace(
@@ -120,6 +127,11 @@ class DeployOrchestrator:
         dry_run: bool = False,
         preflight_dry_run: bool = True,
         canary_paths: list[str] | None = None,
+        target_site_override: Site | None = None,
+        parent_change_id: str | None = None,
+        category_override: str | None = None,
+        update_plan_status: bool = True,
+        extra_metadata: dict[str, Any] | None = None,
     ) -> WpOpsResult:
         if env_flag("AZOM_WP_DEPLOY_KILL"):
             return fail_result(
@@ -134,13 +146,33 @@ class DeployOrchestrator:
         if denied is not None:
             return denied
 
-        if not is_mock_mode() and not live_deploy_enabled():
-            return fail_result(
-                "LiveDeployDisabled",
-                "Live-deploy är avstängd (kräver AZOM_WP_LIVE_DEPLOY_ENABLED=1 i processmiljön).",
-                executed=False,
-                live_calls=False,
+        resolved_target_site: Site | None = target_site_override
+        if resolved_target_site is None:
+            try:
+                plan_site_probe, _ = self.plans._site(site_id)
+                resolved_target_site = plan_site_probe
+            except Exception:
+                resolved_target_site = None
+
+        if not is_mock_mode():
+            is_staging_target = (
+                resolved_target_site is not None and resolved_target_site.environment == "staging"
             )
+            if is_staging_target:
+                if not (staging_deploy_enabled() or live_deploy_enabled()):
+                    return fail_result(
+                        "StagingDeployDisabled",
+                        "Live staging-deploy är avstängd (kräver AZOM_WP_STAGING_DEPLOY_ENABLED=1 i processmiljön).",
+                        executed=False,
+                        live_calls=False,
+                    )
+            elif not live_deploy_enabled():
+                return fail_result(
+                    "LiveDeployDisabled",
+                    "Live-deploy är avstängd (kräver AZOM_WP_LIVE_DEPLOY_ENABLED=1 i processmiljön).",
+                    executed=False,
+                    live_calls=False,
+                )
 
         with self.plans._locks(site_id, plan_id):
             plan = self.plans._row(site_id, plan_id)
@@ -157,7 +189,13 @@ class DeployOrchestrator:
                     executed=False,
                     status=status_val,
                 )
-            if status_val not in {"tests_passed", "staged", "production_review"}:
+            if status_val not in {
+                "tests_passed",
+                "staged",
+                "production_review",
+                "staging_deployed",
+                "staging_approved",
+            }:
                 return fail_result(
                     "TestsNotPassed",
                     "Kontrollerna är inte godkända för deploy.",
@@ -170,9 +208,28 @@ class DeployOrchestrator:
                 return evidence
             if plan.get("risk") == "high":
                 return fail_result("HighRiskBlocked", "Hög risk deployas inte automatiskt.", executed=False)
-            site, missing = self.plans._site(site_id)
-            if missing is not None or site is None:
+            plan_site, missing = self.plans._site(site_id)
+            if missing is not None or plan_site is None:
                 return missing or fail_result("UnknownSite", "Okänd webbplats.", executed=False)
+            site = target_site_override if target_site_override is not None else plan_site
+
+            if site.environment == "production" and staging_first_required():
+                paired_stg = paired_staging_site(self.plans._sites(), site.id)
+                gate_err = check_staging_approval(
+                    plan,
+                    expected_staging_site_id=paired_stg.id if paired_stg is not None else "",
+                    work_sha256=work_sha256,
+                )
+                if gate_err is not None:
+                    return fail_result(
+                        gate_err[0],
+                        gate_err[1],
+                        executed=False,
+                        plan_id=plan_id,
+                        site_id=site.id,
+                        staging_site_id=paired_stg.id if paired_stg is not None else "",
+                        status=status_val,
+                    )
 
             root = workspace_root(self.data_dir, site_id, plan_id)
             diff_ops = [
@@ -230,7 +287,17 @@ class DeployOrchestrator:
                         if kind == "theme"
                         else ("mu_plugin_file" if kind == "mu_plugin" else "plugin_file")
                     )
-                    ledger_category = "mu_plugin_deploy" if kind == "mu_plugin" else "workspace_deploy"
+                    ledger_category = (
+                        str(category_override)
+                        if category_override
+                        else ("mu_plugin_deploy" if kind == "mu_plugin" else "workspace_deploy")
+                    )
+                    prior_after_hashes: dict[str, set[str]] = {}
+                    prior_created_paths: set[str] = set()
+                    if site.environment == "staging":
+                        prior_after_hashes, prior_created_paths = self._prior_staging_file_state(
+                            site.id, plan
+                        )
                     for entry in file_entries:
                         rel = entry["path"]
                         snap = client_obj.get_snapshot(
@@ -239,25 +306,46 @@ class DeployOrchestrator:
                             path=rel,
                         )
                         if snap.get("exists"):
-                            if entry["op"] == "created":
-                                return fail_result(
-                                    "FileExistsConflict",
-                                    f"Filen {rel} finns redan på live-sajten.",
-                                    executed=False,
-                                    live_calls=client_obj.is_live,
-                                )
                             import base64
 
                             raw_b = base64.b64decode(str(snap.get("content") or ""))
                             live_sha = sha256_digest(raw_b)
+                            after_sha = (
+                                sha256_digest(after_files[rel]) if rel in after_files else ""
+                            )
+                            prior_hashes = prior_after_hashes.get(rel, set())
+                            if entry["op"] == "created":
+                                allow_staging_overwrite = site.environment == "staging" and (
+                                    rel in prior_created_paths
+                                    or live_sha in prior_hashes
+                                    or (bool(after_sha) and live_sha == after_sha)
+                                )
+                                if not allow_staging_overwrite:
+                                    return fail_result(
+                                        "FileExistsConflict",
+                                        f"Filen {rel} finns redan på live-sajten.",
+                                        executed=False,
+                                        live_calls=client_obj.is_live,
+                                    )
+                                entry["op"] = "updated"
+                                before_files[rel] = raw_b
+                                expected_before_hashes[rel] = live_sha
+                                continue
                             base_sha = expected_before_hashes.get(rel, "")
                             if base_sha and live_sha != base_sha:
-                                return fail_result(
-                                    "StaleFile",
-                                    f"Live-filen {rel} har ändrats sedan arbetsytan skapades (digest-avvikelse).",
-                                    executed=False,
-                                    live_calls=client_obj.is_live,
+                                # Allow idempotent or iterate-on-staging re-deploy when remote matches
+                                # either the new work bytes or a prior staging deploy of the same plan_id.
+                                allow_staging_drift = site.environment == "staging" and (
+                                    (bool(after_sha) and live_sha == after_sha)
+                                    or live_sha in prior_hashes
                                 )
+                                if not allow_staging_drift:
+                                    return fail_result(
+                                        "StaleFile",
+                                        f"Live-filen {rel} har ändrats sedan arbetsytan skapades (digest-avvikelse).",
+                                        executed=False,
+                                        live_calls=client_obj.is_live,
+                                    )
                             before_files[rel] = raw_b
                             expected_before_hashes[rel] = live_sha
                         else:
@@ -319,11 +407,14 @@ class DeployOrchestrator:
                         before_files=before_files,
                         after_files=after_files,
                         status="pending",
+                        parent_change_id=parent_change_id,
                         metadata={
                             "plan_id": plan_id,
+                            "plan_site_id": site_id,
                             "kind": kind,
                             "slug": slug,
                             "canary_paths": resolved_canary_paths,
+                            **dict(extra_metadata or {}),
                         },
                     )
                     res = _apply_files_with_compat(
@@ -447,9 +538,10 @@ class DeployOrchestrator:
                         live_calls=client_obj.is_live,
                     )
                 self.ledger.mark_status(site.id, change_row["change_id"], "applied")
-                plan["status"] = "deployed"
-                self.plans._replace(plan)
-                write_manifest(root, plan)
+                if update_plan_status:
+                    plan["status"] = "deployed"
+                    self.plans._replace(plan)
+                    write_manifest(root, plan)
                 log_action(
                     actor=actor,
                     action="wp_live_deploy",
@@ -550,10 +642,15 @@ class DeployOrchestrator:
             ledger_warning = False
             change_id_val = ""
             try:
+                sftp_category = (
+                    str(category_override)
+                    if category_override
+                    else ("mu_plugin_deploy" if kind == "mu_plugin" else "workspace_deploy")
+                )
                 change_row = self.ledger.record_change(
                     site_id=site.id,
                     environment=site.environment,
-                    category="mu_plugin_deploy" if kind == "mu_plugin" else "workspace_deploy",
+                    category=sftp_category,
                     transport="sftp_deploy",
                     actor=actor,
                     summary=str(plan.get("summary") or f"SFTP deploy {plan_id}"),
@@ -562,14 +659,22 @@ class DeployOrchestrator:
                     before_files=remote_before,
                     after_files=after_files,
                     status="applied",
-                    metadata={"plan_id": plan_id, "kind": kind, "slug": slug},
+                    parent_change_id=parent_change_id,
+                    metadata={
+                        "plan_id": plan_id,
+                        "plan_site_id": site_id,
+                        "kind": kind,
+                        "slug": slug,
+                        **dict(extra_metadata or {}),
+                    },
                 )
                 change_id_val = str(change_row["change_id"])
             except Exception:
                 ledger_warning = True
-            plan["status"] = "deployed"
-            self.plans._replace(plan)
-            write_manifest(root, plan)
+            if update_plan_status:
+                plan["status"] = "deployed"
+                self.plans._replace(plan)
+                write_manifest(root, plan)
             log_action(
                 actor=actor,
                 action="wp_live_deploy",
@@ -594,6 +699,71 @@ class DeployOrchestrator:
                 live_calls=sftp_live,
                 ledger_warning=ledger_warning,
             )
+
+    def _prior_staging_file_state(
+        self,
+        staging_site_id: str,
+        plan: dict[str, Any],
+    ) -> tuple[dict[str, set[str]], set[str]]:
+        """Collect previously deployed staging file hashes and created paths for ``plan_id``.
+
+        Enables the iterate-on-staging loop (Jonatan rejects with ``rollback=False``,
+        agent edits ``wr-*`` to v2 while ``base/`` still holds prod v0, Oscar re-deploys v2).
+        """
+        plan_id = str(plan.get("plan_id") or "")
+        change_ids: list[str] = []
+        seen: set[str] = set()
+
+        def _collect_sd(sd: Any) -> None:
+            if not isinstance(sd, dict):
+                return
+            if str(sd.get("staging_site_id") or "") not in {"", staging_site_id}:
+                return
+            raw_ids: list[Any] = []
+            if sd.get("change_id"):
+                raw_ids.append(sd["change_id"])
+            if isinstance(sd.get("change_ids"), list):
+                raw_ids.extend(sd["change_ids"])
+            for raw_cid in raw_ids:
+                cid = str(raw_cid or "").strip()
+                if cid and cid not in seen:
+                    seen.add(cid)
+                    change_ids.append(cid)
+
+        _collect_sd(plan.get("staging_deploy"))
+        for hist in list(plan.get("staging_history") or []):
+            if isinstance(hist, dict):
+                _collect_sd(hist.get("staging_deploy"))
+
+        if plan_id:
+            try:
+                for row in self.ledger.list_changes(site_id=staging_site_id, limit=100):
+                    meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+                    if str(meta.get("plan_id") or "") != plan_id:
+                        continue
+                    cid = str(row.get("change_id") or "").strip()
+                    if cid and cid not in seen:
+                        seen.add(cid)
+                        change_ids.append(cid)
+            except Exception:
+                pass
+
+        prior_after_hashes: dict[str, set[str]] = {}
+        prior_created_paths: set[str] = set()
+        for cid in change_ids:
+            try:
+                snap = self.ledger.snapshots.read_snapshot(staging_site_id, cid)
+            except Exception:
+                continue
+            if not isinstance(snap, dict) or snap.get("kind") != "files":
+                continue
+            for rel, content_bytes in (snap.get("after_files") or {}).items():
+                if isinstance(content_bytes, (bytes, bytearray)):
+                    prior_after_hashes.setdefault(str(rel), set()).add(sha256_digest(bytes(content_bytes)))
+            for entry in snap.get("entries") or []:
+                if isinstance(entry, dict) and not entry.get("before_present") and entry.get("path"):
+                    prior_created_paths.add(str(entry["path"]))
+        return prior_after_hashes, prior_created_paths
 
     def _select_transport(
         self,

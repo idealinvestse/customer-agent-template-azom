@@ -319,6 +319,14 @@ class FileEditor:
         if not PLAN_ID_RE.fullmatch(str(plan_id or "")):
             return self.fail_result("UnknownPlan", "Unknown edit plan.")
         assert isinstance(site, Site)
+        from ecom_ops.runtime_env import staging_first_required
+
+        if site.environment == "production" and staging_first_required():
+            return self.fail_result(
+                "StagingApprovalRequired",
+                "Direkt filändring (fe-*) i produktion är spärrad när staging-first krävs; använd sandbox -> staging -> godkännande -> produktion.",
+                executed=False,
+            )
         locked = self.lock(site.id)
         if not locked.acquire(blocking=False):
             return self.fail_result("SiteBusy", "Site check already running", executed=False)

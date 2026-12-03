@@ -26,6 +26,7 @@ from ecom_ops.bot.change_clarifier import (
     _SECRET_KV_RE,
     _repair_mojibake,
 )
+from ecom_ops.bot.dialog_state import is_review_plan_staging_locked
 from ecom_ops.wp_ops.pii import contains_real_pii
 
 MAX_QUICK_REPLIES = 2
@@ -488,40 +489,53 @@ def build_fallback_quick_replies(
             ).strip()
             or None
         )
-        cont_reply = (
-            f"Fortsätt i sandboxen {plan_id} från utförda steg"
-            if plan_id
-            else "Fortsätt från utförda steg"
-        )
-        return QuickReplySet(
-            options=(
-                QuickReplyOption(
-                    id="1",
-                    label="▶ Fortsätt",
-                    reply_text=cont_reply,
-                    kind="wp_continue",
-                ),
-                QuickReplyOption(
-                    id="2",
-                    label="📊 Visa status",
-                    reply_text="Sammanfatta vad som är klart och vad som återstår",
-                    kind="reply",
-                ),
-            ),
-            source="fallback_pending_wp_task",
+        if not is_review_plan_staging_locked(
+            pending_wp_task, plan_id=plan_id, site_id=site_id
+        ) and not is_review_plan_staging_locked(
+            active_wp_review if isinstance(active_wp_review, dict) else None,
             plan_id=plan_id,
             site_id=site_id,
-        )
+        ):
+            cont_reply = (
+                f"Fortsätt i sandboxen {plan_id} från utförda steg"
+                if plan_id
+                else "Fortsätt från utförda steg"
+            )
+            return QuickReplySet(
+                options=(
+                    QuickReplyOption(
+                        id="1",
+                        label="▶ Fortsätt",
+                        reply_text=cont_reply,
+                        kind="wp_continue",
+                    ),
+                    QuickReplyOption(
+                        id="2",
+                        label="📊 Visa status",
+                        reply_text="Sammanfatta vad som är klart och vad som återstår",
+                        kind="reply",
+                    ),
+                ),
+                source="fallback_pending_wp_task",
+                plan_id=plan_id,
+                site_id=site_id,
+            )
 
     # 2. Active wr-* review with broken/no-op preview, visual_health warning, or next-step narration
     if isinstance(active_wp_review, dict) and actor_can_wp_operate:
         plan_id = _safe_plan_id(active_wp_review.get("latest_plan_id"))
-        if plan_id and (
-            preview_rendered_changes is False
-            or visual_health_ok is False
-            or _NEXT_STEP_NARRATION_RE.search(text) is not None
+        site_id = str(active_wp_review.get("site_id") or "").strip() or None
+        if (
+            plan_id
+            and not is_review_plan_staging_locked(
+                active_wp_review, plan_id=plan_id, site_id=site_id
+            )
+            and (
+                preview_rendered_changes is False
+                or visual_health_ok is False
+                or _NEXT_STEP_NARRATION_RE.search(text) is not None
+            )
         ):
-            site_id = str(active_wp_review.get("site_id") or "").strip() or None
             return QuickReplySet(
                 options=(
                     QuickReplyOption(

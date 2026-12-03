@@ -579,7 +579,8 @@ def test_single_site_live_autoresolve_and_site_required_contract(
     single_reg.write_text(
         (ROOT / "config" / "wp_sites.mock.yaml")
         .read_text(encoding="utf-8")
-        .split("  - id: mock-staging")[0],
+        .split("  - id: mock-staging")[0]
+        .replace("    staging_site_id: mock-staging\n", ""),
         encoding="utf-8",
     )
     # 1. Mock mode preserves SiteRequired even with 1 site

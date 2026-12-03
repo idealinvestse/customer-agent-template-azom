@@ -672,11 +672,42 @@ def test_deploy_orchestrator_sftp_mode_bridge_failures_dry_run_and_canary_paths(
     latest_row = ChangeLedger(data_dir=tmp_path).list_changes("mock-staging", limit=5)[0]
     assert latest_row["status"] == "rolled_back"
 
-    # Woo site (mock-shop) defaults canary_paths to full funnel
+    # Woo site (mock-shop) requires staging-first approval before prod deploy, and defaults canary_paths to full funnel
     plan_woo, base_w, work_w = _seed_ready_review_plan(tmp_path, site_id="mock-shop")
     tr_woo = InMemoryWpBridgeTransport(site_id="mock-shop", base_url="https://mock-shop.example.test")
     tr_woo.files["theme/azom-child/style.css"] = orig_style_bytes
     bc_woo = WpBridgeClient(site_id="mock-shop", transport=tr_woo)
+    direct_blocked = orch.deploy_workspace(
+        "mock-shop",
+        plan_woo,
+        actor="oscar",
+        base_sha256=base_w,
+        work_sha256=work_w,
+        transport_mode="bridge",
+        bridge_client=bc_woo,
+    )
+    assert direct_blocked.ok is False
+    assert direct_blocked.data["error_class"] == "StagingApprovalRequired"
+
+    from ecom_ops.wp_ops.staging_promotion import StagingPromotionService
+
+    tr_woo_stg = InMemoryWpBridgeTransport(site_id="mock-staging", base_url="https://mock-staging.example.test")
+    tr_woo_stg.files["theme/azom-child/style.css"] = orig_style_bytes
+    bc_woo_stg = WpBridgeClient(site_id="mock-staging", transport=tr_woo_stg)
+    promo_svc = StagingPromotionService(data_dir=tmp_path, registry_path=MOCK_REGISTRY)
+    stg_dep = promo_svc.deploy_to_staging(
+        "mock-shop",
+        plan_woo,
+        base_sha256=base_w,
+        work_sha256=work_w,
+        actor="oscar",
+        transport_mode="bridge",
+        bridge_client=bc_woo_stg,
+    )
+    assert stg_dep.ok is True
+    stg_app = promo_svc.approve_staging_review("mock-shop", plan_woo, work_sha256=work_w, actor="jonatan")
+    assert stg_app.ok is True
+
     woo_ok = orch.deploy_workspace(
         "mock-shop",
         plan_woo,

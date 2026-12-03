@@ -201,6 +201,8 @@ def _expire_due_plans(
     dry_run: bool,
     errors: list[str],
 ) -> int:
+    from ecom_ops.wp_ops.review.store import effective_expires_at
+
     plans = _load_plans_list(root)
     if not plans:
         return 0
@@ -208,7 +210,7 @@ def _expire_due_plans(
     for plan in plans:
         if plan.get("status") == "expired":
             continue
-        exp = _parse_iso_utc(plan.get("expires_at"))
+        exp = effective_expires_at(plan)
         if exp is not None and exp <= now_dt:
             due_count += 1
     if dry_run or due_count == 0:
@@ -257,10 +259,14 @@ def _clean_expired_wr_workspaces(
             continue
         seen_targets.add(key)
 
-        exp = _parse_iso_utc(plan.get("expires_at"))
-        is_expired = plan.get("status") == "expired" or (exp is not None and exp <= now_dt)
-        # Never touch active plans, plans without an expiry timestamp, or plans inside grace window.
-        if not is_expired or exp is None or exp > grace_cutoff:
+        from ecom_ops.wp_ops.review.store import effective_expires_at
+
+        exp = effective_expires_at(plan)
+        if exp is None:
+            continue
+        is_expired = plan.get("status") == "expired" or exp <= now_dt
+        # Never touch active plans, non-expiring plans, or plans inside grace window.
+        if not is_expired or exp > grace_cutoff:
             continue
 
         plan_dir = ws_root / site_id / plan_id

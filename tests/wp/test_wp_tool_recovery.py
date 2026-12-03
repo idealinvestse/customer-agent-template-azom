@@ -155,7 +155,8 @@ def test_site_required_includes_available_sites_for_authorized_only(
     single_reg.write_text(
         (ROOT / "config" / "wp_sites.mock.yaml")
         .read_text(encoding="utf-8")
-        .split("  - id: mock-staging")[0],
+        .split("  - id: mock-staging")[0]
+        .replace("    staging_site_id: mock-staging\n", ""),
         encoding="utf-8",
     )
     svc = _service(tmp_path, monkeypatch, registry=single_reg)

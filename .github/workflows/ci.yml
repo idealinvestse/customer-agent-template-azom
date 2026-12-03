@@ -37,7 +37,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq php-cli
-          find wordpress-plugin/azom-ops-bridge -type f -name '*.php' -print0 | xargs -0 -n1 php -l
+          find wordpress-plugin -type f -name '*.php' -print0 | xargs -0 -n1 php -l
           python bin/build-wp-bridge-plugin.py --check
           if [ -f tests/php/run_tests.php ]; then php tests/php/run_tests.php; fi
 

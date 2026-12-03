@@ -177,16 +177,18 @@ def test_guardrails_and_ecom_ops_match_exact_tool_registry_counts() -> None:
         len(READ_ONLY_TOOLS),
         len(PARALLEL_SAFE_TOOLS),
         shared_count,
-    ) == (79, 72, 16, 47, 47, 9)
+    ) == (80, 73, 17, 48, 48, 10)
 
     guardrails = GUARDRAILS_DOC.read_text(encoding="utf-8")
     ecom_skill = (ROOT / "skills" / "ecom-ops" / "SKILL.md").read_text(encoding="utf-8")
 
     for text, label in ((guardrails, "WP_SKILL_GUARDRAILS.md"), (ecom_skill, "ecom-ops/SKILL.md")):
-        assert "79" in text, f"{label} missing total TOOL_REGISTRY count 79"
-        assert "72" in text, f"{label} missing ALL_FILE_TOOLS count 72"
-        assert "16" in text, f"{label} missing WP_TOOL_NAMES count 16"
-        assert "47" in text, f"{label} missing READ_ONLY/PARALLEL_SAFE count 47"
+        assert "80" in text, f"{label} missing total TOOL_REGISTRY count 80"
+        assert "73" in text, f"{label} missing ALL_FILE_TOOLS count 73"
+        assert "17" in text, f"{label} missing WP_TOOL_NAMES count 17"
+        assert "48" in text, f"{label} missing READ_ONLY/PARALLEL_SAFE count 48"
+        assert "wp_staging_status" in text, f"{label} missing wp_staging_status"
+        assert "79`" not in text and "(**79**" not in text, f"{label} still has stale 79 tool count"
         assert "81`" not in text and "(**81**" not in text, f"{label} still has stale 81 tool count"
         assert "84`" not in text and "(**84**" not in text, f"{label} still has stale 84 tool count"
         assert "77`" not in text and "**77**" not in text, f"{label} still has stale 77 tool count"

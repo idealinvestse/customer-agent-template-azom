@@ -612,7 +612,14 @@ class CallbacksMixin:
             )
             return wpfile_cb(actor, raw, on_progress=on_progress)
         if raw == "wpreview:no" or raw.startswith(
-            ("wpreview:no:", "wpreview:stage:", "wpreview:push_draft:")
+            (
+                "wpreview:no:",
+                "wpreview:stage:",
+                "wpreview:push_draft:",
+                "wpreview:stg_push:",
+                "wpreview:stg_ok:",
+                "wpreview:stg_no:",
+            )
         ):
             return self._handle_wpreview_callback(
                 chat_id, actor, raw, on_progress=on_progress

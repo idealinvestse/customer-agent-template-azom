@@ -1893,3 +1893,142 @@ class WpOpsService:
         return self._plugin_service().unquarantine_plugin(
             site_id, slug, actor=actor, quarantine_name=quarantine_name, kind=kind
         )
+
+    # --- Staging mirror & 4-stage production promotion facade ------------ #
+
+    def _staging_promotion(self) -> Any:
+        from ecom_ops.wp_ops.staging_promotion import StagingPromotionService
+
+        return StagingPromotionService(
+            data_dir=self.data_dir,
+            registry_path=self.registry_path,
+            clock=self.clock,
+            bridge_factory=self.bridge_factory,
+            deploy_transport_factory=self.deploy_transport_factory,
+            files_factory=self.files_factory,
+        )
+
+    def staging_status(
+        self,
+        site_id: str,
+        *,
+        actor: str,
+        component_kind: str = "",
+        component_slug: str = "",
+    ) -> WpOpsResult:
+        return self._staging_promotion().staging_status(
+            site_id,
+            actor=actor,
+            component_kind=component_kind,
+            component_slug=component_slug,
+        )
+
+    def deploy_to_staging(
+        self,
+        site_id: str,
+        plan_id: str,
+        *,
+        base_sha256: str,
+        work_sha256: str,
+        actor: str,
+        transport_mode: str = "auto",
+        page_status: str = "publish",
+        bridge_client: Any = None,
+        deploy_transport: Any = None,
+        wp_client: Any = None,
+        woo_client: Any = None,
+        health_check_fn: Any = None,
+        canary_paths: list[str] | None = None,
+    ) -> WpOpsResult:
+        return self._staging_promotion().deploy_to_staging(
+            site_id,
+            plan_id,
+            base_sha256=base_sha256,
+            work_sha256=work_sha256,
+            actor=actor,
+            transport_mode=transport_mode,
+            page_status=page_status,
+            bridge_client=bridge_client,
+            deploy_transport=deploy_transport,
+            wp_client=wp_client,
+            woo_client=woo_client,
+            health_check_fn=health_check_fn,
+            canary_paths=canary_paths,
+        )
+
+    def approve_staging_review(
+        self,
+        site_id: str,
+        plan_id: str,
+        *,
+        work_sha256: str,
+        actor: str,
+        note: str = "",
+    ) -> WpOpsResult:
+        return self._staging_promotion().approve_staging_review(
+            site_id,
+            plan_id,
+            work_sha256=work_sha256,
+            actor=actor,
+            note=note,
+        )
+
+    def reject_staging_review(
+        self,
+        site_id: str,
+        plan_id: str,
+        *,
+        work_sha256: str,
+        actor: str,
+        note: str = "",
+        rollback: bool = False,
+        bridge_client: Any = None,
+        deploy_transport: Any = None,
+        wp_client: Any = None,
+        woo_client: Any = None,
+    ) -> WpOpsResult:
+        return self._staging_promotion().reject_staging_review(
+            site_id,
+            plan_id,
+            work_sha256=work_sha256,
+            actor=actor,
+            note=note,
+            rollback=rollback,
+            bridge_client=bridge_client,
+            deploy_transport=deploy_transport,
+            wp_client=wp_client,
+            woo_client=woo_client,
+        )
+
+    def promote_to_production(
+        self,
+        site_id: str,
+        plan_id: str,
+        *,
+        base_sha256: str,
+        work_sha256: str,
+        actor: str,
+        transport_mode: str = "auto",
+        publish_page: bool = False,
+        bridge_client: Any = None,
+        deploy_transport: Any = None,
+        wp_client: Any = None,
+        woo_client: Any = None,
+        health_check_fn: Any = None,
+        canary_paths: list[str] | None = None,
+    ) -> WpOpsResult:
+        return self._staging_promotion().promote_to_production(
+            site_id,
+            plan_id,
+            base_sha256=base_sha256,
+            work_sha256=work_sha256,
+            actor=actor,
+            transport_mode=transport_mode,
+            publish_page=publish_page,
+            bridge_client=bridge_client,
+            deploy_transport=deploy_transport,
+            wp_client=wp_client,
+            woo_client=woo_client,
+            health_check_fn=health_check_fn,
+            canary_paths=canary_paths,
+        )

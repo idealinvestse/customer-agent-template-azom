@@ -39,7 +39,7 @@ Dashboard ──kö, marknad, webb, research, Oscar──► samma spärrar, ful
 | **Telegram** | Samma hjärna, plus livestatus, styrning och bakgrundsjobb. | Samma fail-closed-regel. Fritext skickar inte mejl. |
 | **Google Ads + GA4** | Digest, svinn, pacing och förslag, med Woo som intäktssanning. Live-läsning finns. | Ändring av kampanj, Measurement Protocol och Merchant-skriv är avstängda. |
 | **Woo / WordPress-innehåll** | Order, spårning, sidor, inlägg och inställningar, per marknad `se` / `no` / `dk`. | Innehållsskriv väntar på bekräftelse. |
-| **WordPress-drift** | Sajtkarta, hälsokoll i mock, granskning av startsida eller namngiven sida, tema- och pluginarbete i en isolerad arbetsyta. | Produktionsskriv returnerar `BackupNotVerified`. Återställning är avstängd. |
+| **WordPress-drift** | Sajtkarta med 1:1 staging-par (`azom-no ↔ azom-no-staging`), granskning, isolerad arbetsyta (`wr-*`), 4-stegs staging-first promotion (`Sandbox → Staging → Mänskligt godkännande → Produktion`) och Change Vault-återställning. | `AZOM_WP_STAGING_FIRST_REQUIRED=1` stoppar direktskrivning till produktion. Jonatan/Oscar godkänner staging; endast Oscar promoverar. Live `staging.azom.no` provisioneras av Oscar. |
 | **Modellrouter** | Ett anropssätt: ChatGPT-OAuth, valfri Grok Build, valfri xAI-nyckel, OpenRouter sist. | En misslyckad route räknas som misslyckad. OpenRouter-taket är 100 USD. |
 | **Webbsök och research** | Sök och asynkron djupresearch mot publika källor, med källmärkning. | Av mot nätet tills Oscar slår på process-flaggorna. PII stoppas före anropet. Egen kostnadstak, skilt från OpenRouter. |
 | **SSH-hälsa** | Fast lista av läskommandon. | Av i drift tills pinnad värd, egen nyckel och ett icke-root-konto är satta. |
@@ -50,6 +50,7 @@ Roller: **Jonatan** läser, godkänner ärenden och marknadsförslag, och får k
 ## Det som medvetet väntar
 
 - Live-soak på riktig värd är **inte körd**. Bara Oscar och Jonatan får bocka av den ([`docs/PILOT_OPS.md`](docs/PILOT_OPS.md)).
+- Provisionering av live-staging (`staging.azom.no`), isolerade staging-hemligheter och första körningen av `bin/wp-staging-sync.sh --execute` ägs av Oscar ([`docs/runbooks/wp-ops-staging-mirror.md`](docs/runbooks/wp-ops-staging-mirror.md)).
 - Auto-send (FU9) har räls och nödstopp, och är **inte** kopplat till poll ([`docs/CASES.md`](docs/CASES.md)).
 - NO- och DK-brevlådor ligger `enabled: false` tills Oscar ger både uppgifter och ett skriftligt ja.
 - Multi-tenant SaaS, FAQ-bas, Meta/TikTok-annonser och hanterad WordPress-hosting ingår inte.
@@ -150,7 +151,8 @@ bash tests/test_spinup.sh
 | [`docs/MARKETING_GOOGLE.md`](docs/MARKETING_GOOGLE.md) | Ads + GA4 (EN) |
 | [`docs/WOO_WORDPRESS.md`](docs/WOO_WORDPRESS.md) | Butiks- och innehålls-API (EN) |
 | [`docs/WORDPRESS_OPS.md`](docs/WORDPRESS_OPS.md) | Webbdrift, granskning, tema, plugin och SEO Studio (EN) |
-| [`docs/WP_LIVE_BRIDGE_ARCHITECTURE.md`](docs/WP_LIVE_BRIDGE_ARCHITECTURE.md) | Live REST fixes, `azom-ops-bridge`, deploy SFTP & Change Vault rollback (EN) |
+| [`docs/WP_LIVE_BRIDGE_ARCHITECTURE.md`](docs/WP_LIVE_BRIDGE_ARCHITECTURE.md) | Live REST fixes, `azom-ops-bridge` v2.2.0, `azom-staging-guard`, deploy SFTP & Change Vault rollback (EN) |
+| [`docs/runbooks/wp-ops-staging-mirror.md`](docs/runbooks/wp-ops-staging-mirror.md) | Driftmanual för `staging.azom.no`, `bin/wp-staging-sync.sh` och 4-stegs promotion-flöde (SV) |
 | [`docs/SEO_STUDIO.md`](docs/SEO_STUDIO.md) | SEO Studio SE/NO/DK, strategi/kampanj, autonoma länkpaket & Change Vault (EN) |
 | [`docs/MODEL_ROUTER.md`](docs/MODEL_ROUTER.md) | Modeller (EN) |
 | [`docs/WEB_SEARCH_RESEARCH.md`](docs/WEB_SEARCH_RESEARCH.md) | Webbsök och djupresearch (EN) |

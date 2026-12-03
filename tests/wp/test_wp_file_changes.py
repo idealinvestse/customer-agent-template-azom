@@ -408,7 +408,10 @@ def test_staging_local_tree_writes_and_production_does_not(tmp_path, monkeypatch
 def test_missing_staging_site_is_reported(tmp_path, monkeypatch):
     registry = tmp_path / "sites.yaml"
     text = (ROOT / "config" / "wp_sites.mock.yaml").read_text(encoding="utf-8")
-    registry.write_text(text.split("  - id: mock-staging")[0], encoding="utf-8")
+    registry.write_text(
+        text.split("  - id: mock-staging")[0].replace("    staging_site_id: mock-staging\n", ""),
+        encoding="utf-8",
+    )
     service = _service(tmp_path, monkeypatch, registry)
     path = _style(tmp_path, "mock-shop")
     before = path.read_bytes()

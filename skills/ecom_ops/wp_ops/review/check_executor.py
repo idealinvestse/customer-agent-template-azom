@@ -29,6 +29,7 @@ from ecom_ops.wp_ops.review.checks import (
 from ecom_ops.wp_ops.review.preview_coordinator import list_artifact_pngs
 from ecom_ops.wp_ops.review.runner import sandbox_enabled
 from ecom_ops.wp_ops.review.store import (
+    _NON_EDITABLE,
     _fail,
     _generation,
     _ok,
@@ -251,10 +252,19 @@ def execute_checks(
         blocked = plans_obj._fresh(plan)
         if blocked is not None:
             return blocked
-        if plan.get("status") in {"rejected", "fork_not_approved", "draft"}:
+        cur_status = str(plan.get("status") or "")
+        if cur_status in {"rejected", "fork_not_approved", "draft"}:
             return _fail(
                 str(plan.get("error_class") or "NotValidated"),
                 "Planen är inte validerad.",
+            )
+        if cur_status in (_NON_EDITABLE | {"staging_deployed", "staging_approved"}):
+            return _fail(
+                "PlanNotEditable",
+                f"Kontroller kan inte köras för en plan med status '{cur_status}'.",
+                plan_id=plan_id,
+                site_id=site_id,
+                status=cur_status,
             )
         root = workspace_root(plans_obj.data_dir, site_id, plan_id)
         files = _text_files(root / "work")

@@ -734,7 +734,13 @@ final class Azom_Ops_Bridge_Snapshots {
             }
             $snap_raw = @file_get_contents($snap_file);
             $snap_data = is_string($snap_raw) ? json_decode($snap_raw, true) : null;
-            if (!is_array($snap_data) || empty($snap_data['files']) || !is_array($snap_data['files'])) {
+            if (!is_array($snap_data)) {
+                return self::error_response('snapshot_corrupt', 'Local snapshot is unreadable or corrupt.', 500);
+            }
+            if (($snap_data['kind'] ?? '') === 'page') {
+                return self::rollback_page_snapshot($change_id, $snap_data, $payload);
+            }
+            if (empty($snap_data['files']) || !is_array($snap_data['files'])) {
                 return self::error_response('snapshot_corrupt', 'Local snapshot is unreadable or corrupt.', 500);
             }
             if ($comp_kind === '') {
@@ -928,6 +934,137 @@ final class Azom_Ops_Bridge_Snapshots {
         }
         if (self::is_opcache_restricted() && function_exists('opcache_invalidate')) {
             $resp['opcache_warning'] = 'opcache_invalidate blocked by opcache.restrict_api';
+        }
+        return new WP_REST_Response($resp, 200);
+    }
+
+    private static function rollback_page_snapshot(
+        string $change_id,
+        array $snap_data,
+        array $payload
+    ): WP_REST_Response {
+        $probe_health = !empty($payload['probe_health']);
+        $canary_paths = ['/'];
+        if (array_key_exists('canary_paths', $payload) && $payload['canary_paths'] !== null) {
+            if (class_exists('Azom_Ops_Bridge_Ops') && method_exists('Azom_Ops_Bridge_Ops', 'sanitize_canary_paths')) {
+                $sanitized = Azom_Ops_Bridge_Ops::sanitize_canary_paths($payload['canary_paths']);
+                if (is_wp_error($sanitized)) {
+                    return self::error_response((string) $sanitized->get_error_code(), $sanitized->get_error_message(), 400);
+                }
+                $canary_paths = $sanitized;
+            }
+        }
+
+        $existed = !empty($snap_data['existed']) && (($snap_data['action'] ?? '') !== 'create');
+        $page_id = 0;
+        $action_taken = 'restored';
+
+        if (!$existed) {
+            $page_id = (int) ($snap_data['created_page_id'] ?? $snap_data['page_id'] ?? ($snap_data['page']['ID'] ?? 0));
+            if ($page_id <= 0) {
+                return self::error_response('snapshot_corrupt', 'Page snapshot missing created page_id.', 500);
+            }
+            $post = get_post($page_id);
+            if ($post instanceof \WP_Post) {
+                $trashed = false;
+                if (function_exists('wp_trash_post')) {
+                    $res = wp_trash_post($page_id);
+                    $trashed = ($res !== false && !is_wp_error($res));
+                }
+                if (!$trashed) {
+                    $upd = wp_update_post([
+                        'ID'          => $page_id,
+                        'post_status' => 'draft',
+                    ], true);
+                    if (is_wp_error($upd) || (int) $upd <= 0) {
+                        $msg = is_wp_error($upd) ? $upd->get_error_message() : 'Failed to demote created page.';
+                        return self::error_response('page_rollback_failed', $msg, 500, true);
+                    }
+                    $action_taken = 'demoted_draft';
+                } else {
+                    $action_taken = 'trashed';
+                }
+            } else {
+                $action_taken = 'already_absent';
+            }
+        } else {
+            $page = $snap_data['page'] ?? null;
+            if (!is_array($page) || (int) ($page['ID'] ?? 0) <= 0) {
+                return self::error_response('snapshot_corrupt', 'Page snapshot is missing prior page data.', 500);
+            }
+            $page_id = (int) $page['ID'];
+            $postarr = [
+                'ID'           => $page_id,
+                'post_title'   => function_exists('wp_slash') ? wp_slash((string) ($page['post_title'] ?? '')) : (string) ($page['post_title'] ?? ''),
+                'post_content' => function_exists('wp_slash') ? wp_slash((string) ($page['post_content'] ?? '')) : (string) ($page['post_content'] ?? ''),
+                'post_status'  => (string) ($page['post_status'] ?? 'draft'),
+                'post_name'    => (string) ($page['post_name'] ?? ''),
+            ];
+            $upd = wp_update_post($postarr, true);
+            if (is_wp_error($upd) || (int) $upd <= 0) {
+                $msg = is_wp_error($upd) ? $upd->get_error_message() : 'Failed to restore page snapshot.';
+                return self::error_response('page_rollback_failed', $msg, 500, true);
+            }
+
+            $orig_css = (string) ($page['page_css'] ?? '');
+            if ($orig_css === '') {
+                delete_post_meta($page_id, '_azom_page_css');
+            } else {
+                update_post_meta(
+                    $page_id,
+                    '_azom_page_css',
+                    function_exists('wp_slash') ? wp_slash($orig_css) : $orig_css
+                );
+            }
+
+            $orig_tpl = (string) ($page['page_template'] ?? '');
+            if ($orig_tpl === '' || $orig_tpl === 'default') {
+                delete_post_meta($page_id, '_wp_page_template');
+            } else {
+                update_post_meta($page_id, '_wp_page_template', $orig_tpl);
+            }
+        }
+
+        if ($page_id > 0 && function_exists('clean_post_cache')) {
+            clean_post_cache($page_id);
+        }
+        Azom_Ops_Bridge_Ops::flush_all_caches();
+
+        $http_status = 200;
+        $canary_results = [];
+        if ($probe_health) {
+            $probe = self::run_canary_probe($canary_paths);
+            $http_status = (int) ($probe['http_status'] ?? 500);
+            $canary_results = is_array($probe['canary_results'] ?? null) ? $probe['canary_results'] : [];
+            if (empty($probe['ok']) || $http_status >= 400 || $http_status === 0) {
+                return self::error_response(
+                    'canary_probe_failed',
+                    'Post-rollback health probe failed.',
+                    500,
+                    true,
+                    [
+                        'change_id'      => $change_id,
+                        'kind'           => 'page',
+                        'page_id'        => $page_id,
+                        'restored'       => true,
+                        'http_status'    => $http_status,
+                        'canary_results' => $canary_results,
+                    ]
+                );
+            }
+        }
+
+        $resp = [
+            'ok'          => true,
+            'change_id'   => $change_id,
+            'kind'        => 'page',
+            'page_id'     => $page_id,
+            'restored'    => true,
+            'action'      => $action_taken,
+            'http_status' => $http_status,
+        ];
+        if ($probe_health) {
+            $resp['canary_results'] = $canary_results;
         }
         return new WP_REST_Response($resp, 200);
     }
@@ -1685,7 +1822,11 @@ final class Azom_Ops_Bridge_Snapshots {
         return $target;
     }
 
-    private static function resolve_component_root_readonly(string $kind, string $slug) {
+    public static function allowed_extensions(): array {
+        return self::ALLOWED_EXTENSIONS;
+    }
+
+    public static function resolve_component_root_readonly(string $kind, string $slug) {
         if ($kind === 'mu_plugin') {
             $is_root_slug = ($slug === '' || $slug === '_root' || $slug === 'mu-plugins');
             if (!$is_root_slug && (!preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$/', $slug) || strpos($slug, '..') !== false)) {
@@ -1747,11 +1888,14 @@ final class Azom_Ops_Bridge_Snapshots {
         return ['root_exists' => true, 'root_dir' => $real_base, 'single_file' => ''];
     }
 
-    private static function is_excluded_rel_path(string $rel, bool $is_dir): bool {
+    public static function is_excluded_rel_path(string $rel, bool $is_dir, array $extra_excluded_dirs = []): bool {
         $norm = trim(str_replace('\\', '/', $rel), '/');
         if ($norm === '') {
             return true;
         }
+        $excluded_dirs = empty($extra_excluded_dirs)
+            ? self::EXCLUDED_DIRS
+            : array_values(array_unique(array_merge(self::EXCLUDED_DIRS, $extra_excluded_dirs)));
         $segments = explode('/', $norm);
         foreach ($segments as $idx => $seg) {
             if ($seg === '' || $seg === '.' || $seg === '..' || $seg[0] === '.') {
@@ -1759,7 +1903,7 @@ final class Azom_Ops_Bridge_Snapshots {
             }
             $seg_lower = strtolower($seg);
             $seg_is_dir = $is_dir || ($idx < count($segments) - 1);
-            if ($seg_is_dir && in_array($seg_lower, self::EXCLUDED_DIRS, true)) {
+            if ($seg_is_dir && in_array($seg_lower, $excluded_dirs, true)) {
                 return true;
             }
         }
@@ -1777,7 +1921,13 @@ final class Azom_Ops_Bridge_Snapshots {
         return in_array($ext, self::SENSITIVE_EXTENSIONS, true);
     }
 
-    private static function collect_component_files(string $real_root, int $depth, int $limit, bool $text_only): array {
+    public static function collect_component_files(
+        string $real_root,
+        int $depth,
+        int $limit,
+        bool $text_only,
+        array $extra_excluded_dirs = []
+    ): array {
         $norm_root = rtrim(str_replace('\\', '/', $real_root), '/');
         $files = [];
         $truncated = false;
@@ -1785,14 +1935,14 @@ final class Azom_Ops_Bridge_Snapshots {
             $dir_iter = new \RecursiveDirectoryIterator($real_root, \FilesystemIterator::SKIP_DOTS);
             $filter_iter = new \RecursiveCallbackFilterIterator(
                 $dir_iter,
-                static function ($current) use ($norm_root): bool {
+                static function ($current) use ($norm_root, $extra_excluded_dirs): bool {
                     $pathname = $current->getPathname();
                     if (is_link($pathname)) {
                         return false;
                     }
                     $norm_path = str_replace('\\', '/', $pathname);
                     $rel = ltrim(substr($norm_path, strlen($norm_root)), '/');
-                    return !self::is_excluded_rel_path($rel, $current->isDir());
+                    return !self::is_excluded_rel_path($rel, $current->isDir(), $extra_excluded_dirs);
                 }
             );
             $iter = new \RecursiveIteratorIterator($filter_iter, \RecursiveIteratorIterator::LEAVES_ONLY);

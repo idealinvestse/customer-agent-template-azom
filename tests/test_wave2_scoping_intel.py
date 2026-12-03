@@ -307,8 +307,8 @@ def test_cases_drafting_injects_shop_intel_without_research_brief(
 
 def test_prompts_draft_and_product_desc_include_untrusted_notice_and_stay_synced() -> None:
     prompts_yaml = yaml.safe_load((REPO_ROOT / "config" / "prompts.yaml").read_text(encoding="utf-8"))
-    assert prompts_yaml["chat"]["version"] == "1.8"
-    assert prompts_yaml["wp_coder"]["version"] == "1.7"
+    assert prompts_yaml["chat"]["version"] == "1.9"
+    assert prompts_yaml["wp_coder"]["version"] == "1.8"
     assert prompts_yaml["draft"]["version"] == "1.2"
     assert prompts_yaml["product_desc"]["version"] == "1.0"
     for key in _PROMPT_NAMES:

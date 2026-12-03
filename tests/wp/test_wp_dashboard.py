@@ -1104,7 +1104,9 @@ def test_wave4_draft_already_pushed_and_bot_rollback_preview_and_bridge_health(
     handler = _Handler()
     plan_reply = handle_wp_plan_command(handler, "chat:1", "oscar", ["plan", plan_id_2])
     payloads = [btn.payload for row in plan_reply.actions.rows for btn in row] if plan_reply.actions else []
-    assert any(f"wpreview:push_draft:{plan_id_2}" in p for p in payloads)
+    # Paired production site enforces staging-first: offers staging deploy, not direct prod push-draft
+    assert any(f"wpreview:stg_push:{plan_id_2}" in p for p in payloads)
+    assert not any(f"wpreview:push_draft:{plan_id_2}" in p for p in payloads)
 
     # V-28: /wp rollback preview shows target/before hash cleanly
     ledger = ChangeLedger(data_dir=tmp_path)

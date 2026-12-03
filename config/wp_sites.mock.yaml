@@ -5,6 +5,7 @@ sites:
     display_name: Mock Shop
     canonical_url: https://mock-shop.example.test
     environment: production
+    staging_site_id: mock-staging
     business_owner: customer
     hosting_provider: unconfigured
     wordpress_version: "6.7"
@@ -34,6 +35,7 @@ sites:
     display_name: Mock Staging
     canonical_url: https://mock-staging.example.test
     environment: staging
+    production_site_id: mock-shop
     business_owner: customer
     hosting_provider: unconfigured
     wordpress_version: "6.7"

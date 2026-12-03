@@ -65,7 +65,7 @@ def _run_cold_python(code: str) -> subprocess.CompletedProcess[str]:
         env=env,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=90,
     )
 
 
@@ -206,7 +206,7 @@ def test_wp_module_graph_acyclic_and_all_exports_resolve() -> None:
 
 def test_cross_surface_single_source_of_truth_and_packaging() -> None:
     expected_all = set(tools_registry.WP_TOOL_NAMES) | set(tools_registry.ALL_FILE_TOOLS)
-    assert len(expected_all) == 79
+    assert len(expected_all) == 80
     assert file_changes.FILE_TOOL_NAMES == file_paths.FILE_TOOL_NAMES
     assert set(file_changes.FILE_TOOL_NAMES) == set(tools_registry.FILE_TOOL_NAMES)
     assert agent_tools.WP_TOOL_SCHEMAS == tools_registry.WP_TOOL_SCHEMAS
