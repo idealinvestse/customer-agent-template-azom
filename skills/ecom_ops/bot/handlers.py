@@ -64,6 +64,8 @@ from ecom_ops.bot.handlers_callbacks import (  # noqa: F401
     _PENDING_PROGRESS_LABELS,
     _PROPOSAL_NO_RE,
     _PROPOSAL_YES_RE,
+    _QUICK_REPLY_CB_RE,
+    _QUICK_REPLY_ID_RE,
     _REVIEW_PLAN_ID,
     CallbacksMixin,
 )
@@ -99,6 +101,11 @@ from ecom_ops.bot.progress_events import (  # noqa: F401
     ProgressEvent,
     emit_progress,
 )
+from ecom_ops.bot.quick_replies import (  # noqa: F401
+    QuickReplyOption,
+    QuickReplySet,
+    build_fallback_quick_replies,
+)
 from ecom_ops.bot.recovery import (  # noqa: F401
     FOOTER_UNKNOWN_CALLBACK,
     deny_actor_reply,
@@ -116,6 +123,7 @@ from ecom_ops.bot.reply import (  # noqa: F401
     order_status_confirm_actions,
     product_desc_confirm_actions,
     proposal_confirm_actions,
+    quick_reply_actions,
     safe_workspace_attachments,
     telegram_markup_to_actions,
     triage_cases_actions,
@@ -432,6 +440,7 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
         on_checkpoint: Callable[[], list[str]] | None = None,
         task_id: str | None = None,
         image_paths: list[str] | tuple[str, ...] | None = None,
+        quoted_reply_text: str | None = None,
     ) -> BotReply:
         if not self._peer_allowed(chat_id):
             return self._deny_allowlist()
@@ -443,7 +452,28 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
         incoming_images = _normalize_inbound_image_paths(image_paths)
         raw = (text or "").strip()
         if incoming_images and not raw:
-            return self._stage_pending_inbound_images(chat_id, incoming_images)
+            self._cancel_active_quick_replies(chat_id)
+            photo_reply = self._stage_pending_inbound_images(chat_id, incoming_images)
+            if photo_reply.actions is None:
+                actor_can_wp = False
+                try:
+                    actor_can_wp = resolve_actor(actor).has(Permission.WP_OPS_OPERATE)
+                except Exception:
+                    actor_can_wp = False
+                qr_set = build_fallback_quick_replies(
+                    text=photo_reply.text,
+                    actor_can_wp_operate=actor_can_wp,
+                    photo_only_wait=True,
+                )
+                if qr_set is not None and qr_set.options:
+                    qr_id = self._store_quick_replies(
+                        chat_id, qr_set, actor=actor, task_id=task_id
+                    )
+                    return bot_reply(
+                        photo_reply.text,
+                        actions=quick_reply_actions(qr_id, qr_set),
+                    )
+            return photo_reply
         if not raw:
             return BotReply(text="Skriv /help eller /commands — eller bara fråga.")
 
@@ -451,6 +481,9 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
             return handle_ephemeral_oauth_callback(
                 chat_id, raw, channel=self.channel
             )
+
+        # Invalidate any open quick-reply buttons on inbound free-text without touching state["flow"].
+        self._cancel_active_quick_replies(chat_id)
 
         wp_command = self._wp_context_command(chat_id, raw, on_progress=on_progress)
         if wp_command is not None:
@@ -523,6 +556,7 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
                     on_checkpoint=on_checkpoint,
                     task_id=task_id,
                     image_paths=effective_images or None,
+                    quoted_reply_text=quoted_reply_text,
                 )
             )
 
@@ -556,6 +590,7 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
             on_checkpoint=on_checkpoint,
             task_id=task_id,
             image_paths=effective_images or None,
+            quoted_reply_text=quoted_reply_text,
         )
 
     def _continue_flow(
@@ -572,6 +607,7 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
         on_checkpoint: Callable[[], list[str]] | None = None,
         task_id: str | None = None,
         image_paths: list[str] | tuple[str, ...] | None = None,
+        quoted_reply_text: str | None = None,
     ) -> str | BotReply:
         flow = state.get("flow")
         step = state.get("step")
@@ -638,6 +674,7 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
                     on_checkpoint=on_checkpoint,
                     task_id=task_id,
                     image_paths=image_paths,
+                    quoted_reply_text=quoted_reply_text,
                 )
             if self.proposal_store is not None and proposal_id:
                 return bot_reply(
@@ -683,6 +720,7 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
                     on_checkpoint=on_checkpoint,
                     task_id=task_id,
                     image_paths=image_paths,
+                    quoted_reply_text=quoted_reply_text,
                 )
             if self.proposal_store is not None and proposal_id:
                 return bot_reply(
@@ -711,6 +749,7 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
             on_checkpoint=on_checkpoint,
             task_id=task_id,
             image_paths=image_paths,
+            quoted_reply_text=quoted_reply_text,
         )
 
     def _run_llm_chat(
@@ -732,6 +771,8 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
         original_request: str | None = None,
         prior_picks: list[dict[str, Any]] | None = None,
         image_paths: list[str] | tuple[str, ...] | None = None,
+        force_wp_continuation: bool = False,
+        quoted_reply_text: str | None = None,
     ) -> BotReply:
         prev = self.store.get(chat_id) or {}
         session = dict(prev.get("session") or {})
@@ -778,6 +819,10 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
             chat_kwargs["clarification_history_label"] = clarification_history_label
         if image_paths and _accepts_kwarg(run_chat, "image_paths"):
             chat_kwargs["image_paths"] = list(image_paths)
+        if force_wp_continuation and _accepts_kwarg(run_chat, "force_wp_continuation"):
+            chat_kwargs["force_wp_continuation"] = True
+        if quoted_reply_text and _accepts_kwarg(run_chat, "quoted_reply_text"):
+            chat_kwargs["quoted_reply_text"] = quoted_reply_text
         prev_llm_res = get_last_result()
         result = run_chat(message, **chat_kwargs)
         curr_llm_res = get_last_result()
@@ -1061,10 +1106,31 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
             actions = triage_cases_actions(result.suggest_case_ids)
         else:
             wr_url = _extract_https_wr_review_url(text)
-            if wr_url:
-                actions = ActionMarkup(
-                    rows=[[ActionButton(label="🔗 Öppna i Dashboard", url=wr_url)]]
+            url_button = (
+                ActionButton(label="🔗 Öppna i Dashboard", url=wr_url)
+                if wr_url
+                else None
+            )
+            qr_raw = getattr(result, "quick_replies", None)
+            qr_set = (
+                QuickReplySet.from_dict(qr_raw)
+                if isinstance(qr_raw, dict)
+                else (qr_raw if isinstance(qr_raw, QuickReplySet) else None)
+            )
+            if qr_set is not None and qr_set.options and not is_fallback_error:
+                qr_id = self._store_quick_replies(
+                    chat_id,
+                    qr_set,
+                    actor=actor,
+                    task_id=task_id,
                 )
+                actions = quick_reply_actions(
+                    qr_id,
+                    qr_set,
+                    extra_url_button=url_button,
+                )
+            elif url_button is not None:
+                actions = ActionMarkup(rows=[[url_button]])
 
         return _finish_reply(
             self._bind_actions_in_reply(

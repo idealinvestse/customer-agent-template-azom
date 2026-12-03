@@ -66,12 +66,16 @@ _OPTION_ID_RE = re.compile(r"^[a-z0-9_-]{1,12}$")
 
 _TOOL_CALL_BLOCK_RE = re.compile(r"<(tool_calls?)>.*?</\1>", re.I | re.S)
 _TOOL_CALL_TAG_RE = re.compile(r"</?tool_calls?>", re.I)
+_QUICK_REPLIES_BLOCK_RE = re.compile(
+    r"<\s*quick_replies\b[^>]*>.*?<\s*/\s*quick_replies\s*>", re.I | re.S
+)
+_QUICK_REPLIES_TAG_ANY_RE = re.compile(r"<\s*/?\s*quick_replies\b[^>]*>", re.I)
 _CHANNEL_PREAMBLE_LINE_RE = re.compile(
     r"^(?:quicklich|commentary|analysis|assistant(?:commentary)?|to=[a-z0-9_.:-]+)\s*$",
     re.I,
 )
 _CHANNEL_PREAMBLE_INLINE_RE = re.compile(
-    r"(?i)(?:^|\n)[ \t]*(?:quicklich|commentary|analysis|assistant(?:commentary)?|to=[a-z0-9_.:-]+)[ \t\r\n]*(?=$|(?:\{|\[|<\s*(?:tool_calls?|clarify)\b|```))",
+    r"(?i)(?:^|\n)[ \t]*(?:quicklich|commentary|analysis|assistant(?:commentary)?|to=[a-z0-9_.:-]+)[ \t\r\n]*(?=$|(?:\{|\[|<\s*(?:tool_calls?|clarify|quick_replies)\b|```))",
 )
 _BARE_CHAT_TOOL_NAMES: frozenset[str] = frozenset(
     {
@@ -267,7 +271,12 @@ def strip_tool_call_artifacts(
     cleaned = _TOOL_CALL_BLOCK_RE.sub("", raw)
     cleaned = _TOOL_CALL_TAG_RE.sub("", cleaned)
     spans = _iter_tool_json_spans(cleaned, allowed_names=allowed_names)
-    had_tool_or_clarify = bool(spans) or (cleaned != raw) or bool(_CLARIFY_TAG_ANY_RE.search(raw))
+    had_tool_or_clarify = (
+        bool(spans)
+        or (cleaned != raw)
+        or bool(_CLARIFY_TAG_ANY_RE.search(raw))
+        or bool(_QUICK_REPLIES_TAG_ANY_RE.search(raw))
+    )
     if spans:
         parts: list[str] = []
         cursor = 0
@@ -375,6 +384,8 @@ def _scrub_text(value: Any, *, max_len: int, single_line: bool = False) -> str:
     cleaned = strip_tool_call_artifacts(raw)
     cleaned = _CLARIFY_BLOCK_RE.sub("", cleaned)
     cleaned = _CLARIFY_TAG_ANY_RE.sub("", cleaned)
+    cleaned = _QUICK_REPLIES_BLOCK_RE.sub("", cleaned)
+    cleaned = _QUICK_REPLIES_TAG_ANY_RE.sub("", cleaned)
     cleaned = _AUTH_SECRET_RE.sub(r"\1 [REDACTED]", cleaned)
     cleaned = _KEY_SECRET_RE.sub("[REDACTED]", cleaned)
     cleaned = _SECRET_KV_RE.sub(r"\1=[REDACTED]", cleaned)

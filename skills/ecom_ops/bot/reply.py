@@ -18,6 +18,7 @@ _WORKSPACE_PNG = re.compile(
 _SAFE_SITE_DIR_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _SAFE_REVIEW_DIR_RE = re.compile(r"^(?:wr|pv)-[a-z0-9][a-z0-9_-]{0,31}$")
 _CLARIFY_ID_RE = re.compile(r"^cl-[0-9a-f]{12}$")
+_QUICK_REPLY_ID_RE = re.compile(r"^qr-[0-9a-f]{12}$")
 _WP_PLAN_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024
@@ -329,6 +330,59 @@ def clarification_actions(
             ActionButton("✖️ Avbryt", payload=f"clarify:cancel:{cid}"),
         ]
     )
+    return ActionMarkup(rows=rows)
+
+
+def quick_reply_actions(
+    qr_id: str,
+    qr_set: Any,
+    *,
+    extra_url_button: ActionButton | None = None,
+) -> ActionMarkup:
+    """Build channel-neutral 1–2 quick-reply buttons bound to a ``qr-<hex12>`` token.
+
+    Payload format is ``qr:<qr_id>:<opt.id>`` (strictly 20 UTF-8 bytes <= 64B).
+    Telegram layout places 2 buttons on one row when combined labels <= 28 chars,
+    otherwise stacked one per row; an optional URL button is appended as the bottom row.
+    """
+    qid = str(qr_id or "").strip().lower()
+    if _QUICK_REPLY_ID_RE.fullmatch(qid) is None:
+        raise ValueError(f"Invalid qr_id: {qr_id!r}")
+
+    if isinstance(qr_set, dict):
+        raw_options = list(qr_set.get("options") or ())
+    else:
+        raw_options = list(getattr(qr_set, "options", ()) or ())
+
+    buttons: list[ActionButton] = []
+    for idx, opt in enumerate(raw_options[:2], start=1):
+        if isinstance(opt, dict):
+            raw_id = str(opt.get("id") or idx).strip()
+            raw_label = str(opt.get("label") or "").strip()
+        else:
+            raw_id = str(getattr(opt, "id", idx) or idx).strip()
+            raw_label = str(getattr(opt, "label", "") or "").strip()
+        opt_id = raw_id if raw_id in {"1", "2"} else str(idx)
+        payload = f"qr:{qid}:{opt_id}"
+        encoded_len = len(payload.encode("utf-8"))
+        if encoded_len != 20 or encoded_len > 64:
+            raise ValueError(f"Invalid quick-reply callback payload: {payload!r}")
+        label = " ".join(raw_label.split())[:20].rstrip()
+        if not label:
+            continue
+        buttons.append(ActionButton(label=label, payload=payload))
+
+    if not buttons:
+        raise ValueError("quick_reply_actions requires at least 1 valid option")
+
+    if len(buttons) == 2 and (len(buttons[0].label) + len(buttons[1].label)) <= 28:
+        rows: list[list[ActionButton]] = [[buttons[0], buttons[1]]]
+    else:
+        rows = [[btn] for btn in buttons]
+
+    if extra_url_button is not None and extra_url_button.url:
+        rows.append([extra_url_button])
+
     return ActionMarkup(rows=rows)
 
 

@@ -25,14 +25,25 @@ from ecom_ops.research.tools import RESEARCH_TOOL_NAMES
 from ecom_ops.wp_ops.tools.validation import parse_tool_call, parse_tool_calls
 
 _CONTROL_TAG_BLOCK_RE = re.compile(
-    r"<\s*(tool_calls?|clarify)\b[^>]*>.*?<\s*/\s*\1\s*>",
+    r"<\s*(tool_calls?|clarify|quick_replies)\b[^>]*>.*?<\s*/\s*\1\s*>",
     re.I | re.S,
 )
-_CONTROL_TAG_STRIP_RE = re.compile(r"<\s*/?\s*(?:tool_calls?|clarify)\b[^>]*>", re.I)
+_CONTROL_TAG_STRIP_RE = re.compile(
+    r"<\s*/?\s*(?:tool_calls?|clarify|quick_replies)\b[^>]*>", re.I
+)
 _TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.I | re.S)
 
-_STREAM_CONTROL_TAG_PUSH_RE = re.compile(r"<\s*/?\s*(?:tool_calls?|clarify)(?=[\s>/])", re.I)
-_STREAM_CONTROL_TAG_ANY_RE = re.compile(r"<\s*/?\s*(?:tool_calls?|clarify)\b", re.I)
+_STREAM_CONTROL_TAG_PUSH_RE = re.compile(
+    r"<\s*/?\s*(?:tool_calls?|clarify|quick_replies)(?=[\s>/])", re.I
+)
+_STREAM_CONTROL_TAG_ANY_RE = re.compile(
+    r"<\s*/?\s*(?:tool_calls?|clarify|quick_replies)\b", re.I
+)
+_NON_QR_CONTROL_TAG_ANY_RE = re.compile(r"<\s*/?\s*(?:tool_calls?|clarify)\b", re.I)
+_QUICK_REPLIES_TAG_ANY_RE = re.compile(r"<\s*/?\s*quick_replies\b", re.I)
+_QUICK_REPLIES_FENCE_TAIL_RE = re.compile(
+    r"(?:^|\r?\n)[ \t]*```(?:[a-z0-9_-]*)?[ \t]*\r?\n?[ \t]*$", re.I
+)
 _STREAM_PREAMBLE_TOKENS = (
     "quicklich",
     "commentary",
@@ -83,9 +94,9 @@ def _resolve_chat_agent_attr(name: str, local_val: Any, orig_val: Any) -> Any:
 
 
 class _SafeTextStream:
-    """Stream natural text while withholding tool-call, bare JSON, preamble, and clarify markers."""
+    """Stream natural text while withholding tool-call, bare JSON, preamble, clarify, and quick_replies markers."""
 
-    _MARKER_NAMES = ("tool_calls", "tool_call", "clarify")
+    _MARKER_NAMES = ("tool_calls", "tool_call", "clarify", "quick_replies")
 
     def __init__(
         self,
@@ -318,30 +329,71 @@ class _SafeTextStream:
             self._emit(combined)
             self.pending = ""
 
+    @classmethod
+    def _prefix_before_quick_replies(cls, text: str) -> str:
+        raw = str(text or "")
+        if not raw:
+            return ""
+        hit = _QUICK_REPLIES_TAG_ANY_RE.search(raw)
+        if hit is not None:
+            prefix = raw[: hit.start()]
+            prefix = _QUICK_REPLIES_FENCE_TAIL_RE.sub("", prefix)
+        else:
+            prefix = raw
+        lt_hold = cls._trailing_partial_len(prefix)
+        if lt_hold:
+            prefix = prefix[:-lt_hold]
+        return cls._strip_trailing_preamble(prefix).rstrip()
+
     def finish(self, content: str) -> None:
         has_artifact = _resolve_chat_agent_attr(
             "has_tool_call_artifact", has_tool_call_artifact, _ORIG_HAS_TOOL_CALL_ARTIFACT
         )
+        raw_content = content or ""
         if (
-            _STREAM_CONTROL_TAG_ANY_RE.search(content or "") is not None
-            or _STREAM_CONTROL_TAG_ANY_RE.search(self.pending) is not None
-            or has_artifact(content or "")
+            _NON_QR_CONTROL_TAG_ANY_RE.search(raw_content) is not None
+            or _NON_QR_CONTROL_TAG_ANY_RE.search(self.pending) is not None
+            or has_artifact(raw_content)
             or has_artifact(self.pending)
         ):
             self.pending = ""
             self.blocked = True
             return
+        if (
+            _QUICK_REPLIES_TAG_ANY_RE.search(raw_content) is not None
+            or _QUICK_REPLIES_TAG_ANY_RE.search(self.pending) is not None
+        ):
+            if self.pending:
+                pend_prefix = self._prefix_before_quick_replies(self.pending)
+                self.pending = ""
+                if pend_prefix and not raw_content:
+                    self._emit(pend_prefix)
+            cleaned = self._prefix_before_quick_replies(raw_content)
+            self.blocked = True
+            if not cleaned:
+                return
+            if cleaned.strip() == self.emitted.strip():
+                return
+            if not self.emitted:
+                self._emit(cleaned)
+            elif cleaned.startswith(self.emitted):
+                self._emit(cleaned[len(self.emitted) :])
+            elif self.emitted.rstrip() != cleaned.rstrip():
+                self.clear()
+                self._emit(cleaned)
+                self.blocked = True
+            return
         self._emit(self.pending)
         self.pending = ""
-        if content and content.strip() == self.emitted.strip():
+        if raw_content and raw_content.strip() == self.emitted.strip():
             return
-        if content and not self.emitted:
-            self._emit(content)
-        elif self.emitted and content.startswith(self.emitted):
-            self._emit(content[len(self.emitted) :])
-        elif content and self.emitted != content:
+        if raw_content and not self.emitted:
+            self._emit(raw_content)
+        elif self.emitted and raw_content.startswith(self.emitted):
+            self._emit(raw_content[len(self.emitted) :])
+        elif raw_content and self.emitted != raw_content:
             self.clear()
-            self._emit(content)
+            self._emit(raw_content)
 
     def clear(self) -> None:
         self.pending = ""
@@ -373,16 +425,17 @@ def _provenance() -> str:
 
 
 def _strip_control_tags(text: str) -> str:
-    """Remove any leaked ``<tool_call>`` or ``<clarify>`` blocks, bare tool JSON, and tags."""
+    """Remove any leaked ``<tool_call>``, ``<clarify>``, or ``<quick_replies>`` blocks, bare tool JSON, and tags."""
     raw = str(text or "")
     if not raw:
         return ""
-    cleaned = _CONTROL_TAG_BLOCK_RE.sub("", raw)
-    cleaned = _CONTROL_TAG_STRIP_RE.sub("", cleaned)
     strip_artifacts = _resolve_chat_agent_attr(
         "strip_tool_call_artifacts", strip_tool_call_artifacts, _ORIG_STRIP_TOOL_CALL_ARTIFACTS
     )
-    return strip_artifacts(cleaned)
+    cleaned = strip_artifacts(raw)
+    cleaned = _CONTROL_TAG_BLOCK_RE.sub("", cleaned)
+    cleaned = _CONTROL_TAG_STRIP_RE.sub("", cleaned)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
 
 
 def _strip_redundant_xml_tool_instructions(system_prompt: str) -> str:
@@ -744,7 +797,12 @@ def _clip_history_for_profile(
         role = str(item.get("role") or "user")
         content = str(item.get("content") or "")
         if role == "assistant":
-            if has_artifact(content) or "<clarify" in content.lower():
+            low_content = content.lower()
+            if (
+                has_artifact(content)
+                or "<clarify" in low_content
+                or "<quick_replies" in low_content
+            ):
                 content = strip_tags(content)
                 if not content.strip():
                     continue
