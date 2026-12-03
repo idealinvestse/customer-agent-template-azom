@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import base64
 import inspect
+import logging
 from typing import Any
 from urllib.parse import urlencode
 
 from flask import Flask, Response, g, redirect, render_template, request, url_for
 
 from auth import _auth_required
-from support import _dashboard_context, _flash_q
+from support import _dashboard_context, _flash, _flash_q
 
 from .common import (
     KINDS,
@@ -24,13 +25,16 @@ from .common import (
     wp_service,
 )
 
+_log = logging.getLogger("azom.dashboard.wp.files")
+
 
 def _bridge_active() -> bool:
     try:
         from ecom_ops.integrations.wp.bridge_client import bridge_enabled
 
         return bool(bridge_enabled())
-    except Exception:
+    except Exception as exc:
+        _log.debug("bridge_enabled check failed: %s", type(exc).__name__)
         return False
 
 
@@ -128,7 +132,8 @@ def _bridge_list_files(svc: Any, site_id: str, kind: str, slug: str, *, actor: s
         kwargs["max_entries"] = 250
     try:
         res = fn(site_id, **kwargs)
-    except Exception:
+    except Exception as exc:
+        _log.warning("bridge_files_tree failed for %s: %s", site_id, type(exc).__name__)
         return None, None
     if is_denied(res):
         return Response("Saknar behörighet", 403), None
@@ -175,7 +180,8 @@ def _bridge_read_file(svc: Any, site_id: str, kind: str, slug: str, relative: st
             return None, None
         text = raw_bytes.decode("utf-8", errors="replace")
         return None, _scrub_file_text(site_id, text)
-    except Exception:
+    except Exception as exc:
+        _log.warning("bridge get_snapshot failed for %s: %s", site_id, type(exc).__name__)
         return None, None
 
 
@@ -205,8 +211,8 @@ def _search_files(
                             }
                         )
                     return None, cleaned, "bridge"
-            except Exception:
-                pass
+            except Exception as exc:
+                _log.warning("bridge_files_search failed for %s: %s", site_id, type(exc).__name__)
     sres = svc.search_component(site_id, kind, slug, "", query, actor=actor)
     if is_denied(sres):
         return Response("Saknar behörighet", 403), [], ""
@@ -491,6 +497,7 @@ def register_files_routes(app: Flask) -> None:
         if blocked is not None:
             return blocked
         if not result.ok:
+            _flash(result.message, "error")
             return redirect(_files_location(site_id, kind, slug, relative, err=result.message))
         plan = str(((result.data or {}).get("plan") or {}).get("id") or "")
         if PLAN_ID_RE.fullmatch(plan):
@@ -541,6 +548,7 @@ def register_files_routes(app: Flask) -> None:
             return redirect(
                 _files_location(site_id, kind, slug, relative, plan=plan, notice="applied")
             )
+        _flash(result.message, "error")
         return redirect(_files_location(site_id, kind, slug, relative, err=result.message))
 
     @app.route("/wp/<site_id>/files/plan/<plan_id>")

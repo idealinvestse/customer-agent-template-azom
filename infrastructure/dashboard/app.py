@@ -275,8 +275,10 @@ def create_app() -> Flask:
         try:
             if getattr(g, "actor", None):
                 return {"csrf_token": _ensure_csrf_token()}
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.getLogger("azom.dashboard.http").warning(
+                "CSRF context injection failed: %s", type(exc).__name__
+            )
         return {"csrf_token": ""}
 
     @application.context_processor
@@ -285,7 +287,10 @@ def create_app() -> Flask:
             from ecom_ops.runtime_profile import null_send_active
 
             return {"null_send_active": bool(null_send_active())}
-        except Exception:
+        except Exception as exc:
+            logging.getLogger("azom.dashboard.http").warning(
+                "null_send_active check failed: %s", type(exc).__name__
+            )
             return {"null_send_active": False}
 
     @application.route("/favicon.ico")
@@ -324,8 +329,10 @@ def create_app() -> Flask:
                     ),
                     status,
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logging.getLogger("azom.dashboard.http").warning(
+                    "Error template render failed (%d): %s", status, type(exc).__name__
+                )
         return Response(message, status, mimetype="text/plain")
 
     @application.errorhandler(403)
@@ -342,6 +349,20 @@ def create_app() -> Flask:
             404,
             "Sidan hittades inte",
             "Sidan eller resursen du sökte finns inte.",
+        )
+
+    @application.errorhandler(500)
+    def _handle_500(exc):
+        logging.getLogger("azom.dashboard.http").error(
+            "Unhandled 500 on %s %s: %s",
+            request.method,
+            request.path,
+            type(exc).__name__,
+        )
+        return _render_http_error(
+            500,
+            "Ett oväntat fel uppstod",
+            "Servern kunde inte slutföra begäran. Försök igen eller kontrollera driftloggarna.",
         )
 
     @application.before_request
@@ -367,7 +388,8 @@ def create_app() -> Flask:
         resp.headers.setdefault(
             "Permissions-Policy", "geolocation=(), microphone=(), camera=()"
         )
-        if request.is_secure or request.headers.get("X-Forwarded-Proto") == "https":
+        proto_hdr = (request.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        if request.is_secure or proto_hdr == "https":
             resp.headers.setdefault(
                 "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
             )

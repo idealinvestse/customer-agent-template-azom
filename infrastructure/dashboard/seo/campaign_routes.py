@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import logging
 import math
 import re
 from typing import Any
@@ -12,7 +13,7 @@ from flask import Blueprint, Response, g, redirect, render_template, request, ur
 
 from auth import _auth_required, _dashboard_actor
 from ecom_ops.rbac import AccessDenied
-from support import _flash, _fmt_dt
+from support import _flash, _fmt_dt, _safe_exc_text
 
 from . import common
 from .common import (
@@ -36,6 +37,7 @@ from .common import (
     _parse_budget_and_links,
     _parse_market,
     _parse_web_research_form_flag,
+    _resolve_site_filter,
     _resolve_site_id,
     _safe_budget_int,
     _safe_seo_next,
@@ -43,6 +45,8 @@ from .common import (
     _seo_common_ctx,
     _split_csv_or_lines,
 )
+
+_log = logging.getLogger("azom.dashboard.seo.campaign")
 
 
 def _normalize_vendor_selection(raw: Any, pkg: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -184,7 +188,8 @@ def _load_recent_research_briefs(actor: str) -> list[dict[str, Any]]:
                 }
             )
         return out
-    except Exception:
+    except Exception as exc:
+        _log.warning("Failed to load recent research briefs: %s", type(exc).__name__)
         return []
 
 
@@ -280,7 +285,7 @@ def register_campaign_routes(bp: Blueprint) -> None:
             except AccessDenied:
                 return _forbidden()
             except Exception as exc:
-                _flash(f"Kunde inte skapa strategi: {exc}", "error")
+                _flash(f"Kunde inte skapa strategi: {_safe_exc_text(exc)}", "error")
                 return redirect(url_for("seo.seo_strategies", site=site_id))
 
             if not res.get("ok"):
@@ -296,9 +301,7 @@ def register_campaign_routes(bp: Blueprint) -> None:
         sites = _load_sites_list()
         requested_site = (request.args.get("site") or "").strip().lower()
         selected_site = _resolve_site_id(sites, requested_site)
-        site_filter = (
-            requested_site if requested_site and requested_site in {s["id"] for s in sites} else None
-        )
+        site_filter = _resolve_site_filter(sites, requested_site)
         svc = common._seo_service()
         strategies = _decorate_timestamps(svc.list_strategies(site_id=site_filter, limit=30))
         campaigns = _decorate_timestamps(svc.list_campaigns(site_id=site_filter, limit=30))
@@ -357,7 +360,7 @@ def register_campaign_routes(bp: Blueprint) -> None:
             except AccessDenied:
                 return _forbidden()
             except Exception as exc:
-                _flash(f"Kunde inte skapa kampanj: {exc}", "error")
+                _flash(f"Kunde inte skapa kampanj: {_safe_exc_text(exc)}", "error")
                 return redirect(url_for("seo.seo_campaigns", site=site_id))
 
             if not res.get("ok"):
@@ -373,9 +376,7 @@ def register_campaign_routes(bp: Blueprint) -> None:
         sites = _load_sites_list()
         requested_site = (request.args.get("site") or "").strip().lower()
         selected_site = _resolve_site_id(sites, requested_site)
-        site_filter = (
-            requested_site if requested_site and requested_site in {s["id"] for s in sites} else None
-        )
+        site_filter = _resolve_site_filter(sites, requested_site)
         svc = common._seo_service()
         strategies = _decorate_timestamps(svc.list_strategies(site_id=site_filter, limit=30))
         campaigns = _decorate_timestamps(svc.list_campaigns(site_id=site_filter, limit=30))
@@ -450,7 +451,7 @@ def register_campaign_routes(bp: Blueprint) -> None:
         except AccessDenied:
             return _forbidden()
         except Exception as exc:
-            _flash(f"Autonom SEO-pipeline misslyckades: {exc}", "error")
+            _flash(f"Autonom SEO-pipeline misslyckades: {_safe_exc_text(exc)}", "error")
             return redirect(next_url)
 
         if not isinstance(res, dict) or not res.get("ok"):
@@ -479,8 +480,14 @@ def register_campaign_routes(bp: Blueprint) -> None:
                     sel_res = sel_fn(pkg_id, vendor_id=requested_vendor_id, actor=g.actor["name"])
                     if isinstance(sel_res, dict) and sel_res.get("ok"):
                         selected_vendor = requested_vendor_id
-                except Exception:
-                    pass
+                except AccessDenied:
+                    return _forbidden()
+                except Exception as exc:
+                    _log.warning("Autopilot vendor select failed for %s: %s", pkg_id, type(exc).__name__)
+                    _flash(
+                        f"Vald SEO-butik '{requested_vendor_id}' kunde inte kopplas automatiskt.",
+                        "warn",
+                    )
 
         batch_id = str((res.get("batch_fix") or {}).get("batch_id") or "")
         parts = [
@@ -535,17 +542,20 @@ def register_campaign_routes(bp: Blueprint) -> None:
             include_web_research = _parse_bool_flag(raw_web, default=True)
 
         svc = common._seo_service()
-        raw_res = _safe_service_call(
-            svc,
-            "vet_link_vendors",
-            market=market,
-            budget_sek=budget_sek,
-            link_count=link_count,
-            goal=goal,
-            include_web_research=include_web_research,
-            actor=g.actor["name"],
-            default={},
-        )
+        try:
+            raw_res = _safe_service_call(
+                svc,
+                "vet_link_vendors",
+                market=market,
+                budget_sek=budget_sek,
+                link_count=link_count,
+                goal=goal,
+                include_web_research=include_web_research,
+                actor=g.actor["name"],
+                default={},
+            )
+        except AccessDenied:
+            return _forbidden()
         if _is_denied_result(raw_res):
             return _forbidden()
 
@@ -628,7 +638,7 @@ def register_campaign_routes(bp: Blueprint) -> None:
             except AccessDenied:
                 return _forbidden()
             except Exception as exc:
-                _flash(f"Kunde inte skapa länkpaket: {exc}", "error")
+                _flash(f"Kunde inte skapa länkpaket: {_safe_exc_text(exc)}", "error")
                 return redirect(url_for("seo.seo_link_packages", site=site_id))
 
             if not res.get("ok"):
@@ -654,8 +664,14 @@ def register_campaign_routes(bp: Blueprint) -> None:
                                 ),
                                 "warn",
                             )
-                    except Exception:
-                        pass
+                    except AccessDenied:
+                        return _forbidden()
+                    except Exception as exc:
+                        _log.warning("Vendor attach failed for %s: %s", pkg_id, type(exc).__name__)
+                        _flash(
+                            f"Vald SEO-butik '{selected_vendor_id}' kunde inte kopplas.",
+                            "warn",
+                        )
 
             if pkg.get("guardrail_blocked"):
                 _flash(
@@ -674,9 +690,7 @@ def register_campaign_routes(bp: Blueprint) -> None:
         sites = _load_sites_list()
         requested_site = (request.args.get("site") or "").strip().lower()
         selected_site = _resolve_site_id(sites, requested_site)
-        site_filter = (
-            requested_site if requested_site and requested_site in {s["id"] for s in sites} else None
-        )
+        site_filter = _resolve_site_filter(sites, requested_site)
         prefill_market = _parse_market(request.args.get("market"))
         prefill_budget, prefill_links, _ = _parse_budget_and_links(request.args)
         prefill_budget_val = float(prefill_budget) if prefill_budget is not None else 15000.0
@@ -870,7 +884,7 @@ def register_campaign_routes(bp: Blueprint) -> None:
         except AccessDenied:
             return _forbidden()
         except Exception as exc:
-            _flash(f"Kunde inte uppdatera vald SEO-butik: {exc}", "error")
+            _flash(f"Kunde inte uppdatera vald SEO-butik: {_safe_exc_text(exc)}", "error")
             return redirect(url_for("seo.seo_link_package_detail", pkg_id=pkg_id))
 
         if _is_denied_result(res):
@@ -940,7 +954,7 @@ def register_campaign_routes(bp: Blueprint) -> None:
         except AccessDenied:
             return _forbidden()
         except Exception as exc:
-            _flash(f"Kunde inte uppdatera utkast: {exc}", "error")
+            _flash(f"Kunde inte uppdatera utkast: {_safe_exc_text(exc)}", "error")
             return redirect(url_for("seo.seo_link_package_detail", pkg_id=pkg_id))
 
         if _is_denied_result(res):
@@ -976,7 +990,11 @@ def register_campaign_routes(bp: Blueprint) -> None:
             return redirect(url_for("seo.seo_link_package_detail", pkg_id=pkg_id))
         published_url = (request.form.get("published_url") or "").strip()
         published_at = (request.form.get("published_at") or "").strip()
-        if not published_url or not published_url.startswith(("https://", "http://")):
+        if (
+            not published_url
+            or not published_url.startswith(("https://", "http://"))
+            or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in published_url)
+        ):
             _flash("Ange en giltig publicerad URL (https://...).", "error")
             return redirect(url_for("seo.seo_link_package_detail", pkg_id=pkg_id))
 
@@ -991,7 +1009,7 @@ def register_campaign_routes(bp: Blueprint) -> None:
         except AccessDenied:
             return _forbidden()
         except Exception as exc:
-            _flash(f"Leveransregistrering misslyckades: {exc}", "error")
+            _flash(f"Leveransregistrering misslyckades: {_safe_exc_text(exc)}", "error")
             return redirect(url_for("seo.seo_link_package_detail", pkg_id=pkg_id))
 
         if _is_denied_result(res):
@@ -1025,7 +1043,7 @@ def register_campaign_routes(bp: Blueprint) -> None:
         except AccessDenied:
             return _forbidden()
         except Exception as exc:
-            _flash(f"Placeringverifiering misslyckades: {exc}", "error")
+            _flash(f"Placeringverifiering misslyckades: {_safe_exc_text(exc)}", "error")
             return redirect(url_for("seo.seo_link_package_detail", pkg_id=pkg_id))
 
         if _is_denied_result(res):
@@ -1077,7 +1095,7 @@ def register_campaign_routes(bp: Blueprint) -> None:
         except AccessDenied:
             return _forbidden()
         except Exception as exc:
-            _flash(f"Statusändring misslyckades: {exc}", "error")
+            _flash(f"Statusändring misslyckades: {_safe_exc_text(exc)}", "error")
             return redirect(url_for("seo.seo_link_package_detail", pkg_id=pkg_id))
 
         if _is_denied_result(res):

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import logging
+
 from flask import Flask, Response, flash, jsonify, redirect, request, url_for
 from flask import session as flask_session
 
 from auth import _auth_required, _oscar_required
 from support import _flash, _flash_q, _is_mock
+
+_log = logging.getLogger("azom.dashboard.oauth")
 
 _OPENAI_ERR_MSG_MAP = {
     "incomplete_registration": "ChatGPT OAuth saknar utfärdat client_id — prova Ny registrering",
@@ -179,7 +183,8 @@ def register_oauth_routes(app: Flask) -> None:
             return Response("Invalid or expired OAuth state", 400)
         try:
             exchange_code(code)
-        except Exception:
+        except Exception as exc:
+            _log.warning("Google marketing OAuth token exchange failed: %s", type(exc).__name__)
             return Response("Token exchange failed", 502, mimetype="text/plain")
         _flash("Google marketing kopplad", "ok")
         if flask_session.pop("google_oauth_next", "") == "oscar_google":
@@ -242,7 +247,8 @@ def register_oauth_routes(app: Flask) -> None:
             return Response("Invalid or expired OAuth state", 400)
         try:
             store.exchange_code(code)
-        except Exception:
+        except Exception as exc:
+            _log.warning("Gmail OAuth token exchange failed: %s", type(exc).__name__)
             return Response("Token exchange failed", 502, mimetype="text/plain")
         finally:
             store.clear_state()

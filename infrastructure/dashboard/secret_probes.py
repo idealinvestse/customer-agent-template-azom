@@ -698,11 +698,27 @@ def _persist_probe_history(results: list[ProbeResult]) -> None:
         for r in results:
             entry = {"checked_at": ts, **r.to_dict()}
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    # Cap history at 1000 lines (rotate)
+    # Cap history at 1000 lines (atomic rotate)
     if hist_path.is_file() and hist_path.stat().st_size > 200_000:
+        import tempfile
+
         lines = hist_path.read_text(encoding="utf-8").strip().split("\n")
-        with hist_path.open("w", encoding="utf-8") as fh:
-            fh.write("\n".join(lines[-1000:]) + "\n")
+        rotated_text = "\n".join(lines[-1000:]) + "\n"
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".probe_history.", suffix=".tmp", dir=str(base)
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(rotated_text)
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_path, hist_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
 
 def read_probe_history(*, limit: int = 100) -> list[dict[str, Any]]:
