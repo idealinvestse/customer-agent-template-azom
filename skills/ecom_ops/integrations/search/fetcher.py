@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import logging
 import re
 import ssl
 import threading
@@ -32,6 +33,7 @@ from ecom_ops.research.firewall import OutboundQueryFirewall, QueryTaintContext
 from ecom_ops.research.sanitizer import sanitize_untrusted_text
 from ecom_ops.telemetry import Telemetry, default_telemetry
 
+_logger = logging.getLogger(__name__)
 ALLOWED_FETCH_MIME_TYPES: frozenset[str] = frozenset(
     {
         "text/html",
@@ -805,8 +807,11 @@ class SafePublicHttpClient:
                             else:
                                 next_rem.append(u)
                         remaining = next_rem
-                    except SearchRouteError:
-                        pass
+                    except SearchRouteError as exc:
+                        _logger.debug(
+                            "extract_many parallel fallback (%s)",
+                            getattr(exc, "code", "") or type(exc).__name__,
+                        )
 
             if use_exa and remaining:
                 e_route = exa_route
@@ -833,8 +838,11 @@ class SafePublicHttpClient:
                             else:
                                 next_rem.append(u)
                         remaining = next_rem
-                    except SearchRouteError:
-                        pass
+                    except SearchRouteError as exc:
+                        _logger.debug(
+                            "extract_many exa fallback (%s)",
+                            getattr(exc, "code", "") or type(exc).__name__,
+                        )
 
             if remaining:
                 http_results = self.fetch_many(

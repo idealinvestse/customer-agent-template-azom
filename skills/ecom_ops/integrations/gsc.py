@@ -15,6 +15,7 @@ Mock-first and fail-closed:
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from collections.abc import Callable
@@ -343,15 +344,17 @@ class GoogleSearchConsoleClient:
             raise SecurityError(f"GSC OAuth token refresh failed (HTTP {status}).")
         try:
             decoded = json.loads(raw.decode("utf-8")) if raw else {}
-        except Exception as exc:
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
             raise SecurityError("GSC OAuth token endpoint returned non-JSON response.") from exc
         token = str(decoded.get("access_token") or "").strip() if isinstance(decoded, dict) else ""
         if not token:
             raise SecurityError("GSC OAuth token refresh returned no access_token.")
         expires_in = 3000
         try:
-            expires_in = max(60, int(decoded.get("expires_in") or 3600))
-        except (TypeError, ValueError):
+            exp_val = float(decoded.get("expires_in") or 3600)
+            if math.isfinite(exp_val):
+                expires_in = max(60, int(exp_val))
+        except (TypeError, ValueError, OverflowError):
             expires_in = 3000
         self._access_token = token
         self._access_token_expires_at = now + max(30, expires_in - 60)
@@ -435,7 +438,7 @@ class GoogleSearchConsoleClient:
 
         try:
             decoded = json.loads(raw.decode("utf-8")) if raw else {}
-        except Exception as exc:
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
             raise SecurityError("GSC Search Analytics returned non-JSON response.") from exc
 
         if not isinstance(decoded, dict):
@@ -454,6 +457,8 @@ class GoogleSearchConsoleClient:
                 ctr = float(item.get("ctr") or 0.0)
                 position = float(item.get("position") or 0.0)
             except (TypeError, ValueError):
+                continue
+            if not all(math.isfinite(v) for v in (clicks, impressions, ctr, position)):
                 continue
             parsed_rows.append(
                 {

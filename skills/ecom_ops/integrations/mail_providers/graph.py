@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import quote
 
 import requests
 
+from ecom_ops.integrations._http_transport import _redact_error_text
 from ecom_ops.integrations.mail_providers.models import MailConfig, MailMessage
 from ecom_ops.security import SecurityError
 
@@ -15,7 +17,10 @@ class GraphMailTransport:
 
     def __init__(self, config: MailConfig, *, session: Any | None = None) -> None:
         self.config = config
-        self.session = session or requests.Session()
+        if session is None:
+            session = requests.Session()
+            session.trust_env = False
+        self.session = session
         self._access_token = config.oauth_access_token
 
     def _token(self) -> str:
@@ -27,8 +32,9 @@ class GraphMailTransport:
                 "Graph requires graph_tenant_id, graph_client_id, graph_client_secret "
                 "or oauth_access_token"
             )
+        tenant = quote(str(cfg.graph_tenant_id).strip(), safe="")
         url = (
-            f"https://login.microsoftonline.com/{cfg.graph_tenant_id}"
+            f"https://login.microsoftonline.com/{tenant}"
             "/oauth2/v2.0/token"
         )
         data = {
@@ -37,10 +43,27 @@ class GraphMailTransport:
             "scope": "https://graph.microsoft.com/.default",
             "grant_type": "client_credentials",
         }
-        resp = self.session.post(url, data=data, timeout=30)
-        if resp.status_code >= 400:
-            raise SecurityError(f"Graph token failed: {resp.status_code} {resp.text[:200]}")
-        payload = resp.json()
+        try:
+            resp = self.session.post(url, data=data, timeout=30)
+        except requests.RequestException as exc:
+            raise SecurityError(
+                _redact_error_text(f"Graph token transport error: {exc}")
+            ) from exc
+        try:
+            if resp.status_code >= 400:
+                raise SecurityError(
+                    _redact_error_text(f"Graph token failed: {resp.status_code} {resp.text[:200]}")
+                )
+            try:
+                payload = resp.json()
+            except ValueError as exc:
+                raise SecurityError("Graph token response was not valid JSON") from exc
+        finally:
+            close = getattr(resp, "close", None)
+            if callable(close):
+                close()
+        if not isinstance(payload, dict):
+            raise SecurityError("Graph token response had unexpected shape")
         self._access_token = str(payload.get("access_token", ""))
         if not self._access_token:
             raise SecurityError("Graph token response missing access_token")
@@ -56,7 +79,7 @@ class GraphMailTransport:
         user = self.config.graph_user or self.config.username
         if not user:
             raise SecurityError("graph_user (mailbox UPN) is required")
-        return f"/users/{user}"
+        return f"/users/{quote(str(user).strip(), safe='@._-')}"
 
     def send(self, message: MailMessage) -> dict[str, Any]:
         base = self.config.graph_base_url.rstrip("/")
@@ -85,11 +108,23 @@ class GraphMailTransport:
             "message": graph_msg,
             "saveToSentItems": True,
         }
-        resp = self.session.post(url, headers=self._headers(), json=payload, timeout=30)
-        if resp.status_code not in (200, 202):
+        try:
+            resp = self.session.post(url, headers=self._headers(), json=payload, timeout=30)
+        except requests.RequestException as exc:
             raise SecurityError(
-                f"Graph sendMail failed: {resp.status_code} {resp.text[:300]}"
-            )
+                _redact_error_text(f"Graph sendMail transport error: {exc}")
+            ) from exc
+        try:
+            if resp.status_code not in (200, 202):
+                raise SecurityError(
+                    _redact_error_text(
+                        f"Graph sendMail failed: {resp.status_code} {resp.text[:300]}"
+                    )
+                )
+        finally:
+            close = getattr(resp, "close", None)
+            if callable(close):
+                close()
         return {
             "status": "sent",
             "to": message.to_addrs,
@@ -107,7 +142,7 @@ class GraphMailTransport:
         base = self.config.graph_base_url.rstrip("/")
         top = max(1, min(limit, 100))
         filter_q = "isRead eq false" if unread_only else ""
-        folder_path = "inbox" if folder.upper() == "INBOX" else folder
+        folder_path = "inbox" if folder.upper() == "INBOX" else quote(str(folder).strip(), safe="")
         url = f"{base}{self._user_path()}/mailFolders/{folder_path}/messages"
         params: dict[str, Any] = {
             "$top": top,
@@ -117,12 +152,29 @@ class GraphMailTransport:
         }
         if filter_q:
             params["$filter"] = filter_q
-        resp = self.session.get(url, headers=self._headers(), params=params, timeout=30)
-        if resp.status_code >= 400:
+        try:
+            resp = self.session.get(url, headers=self._headers(), params=params, timeout=30)
+        except requests.RequestException as exc:
             raise SecurityError(
-                f"Graph list messages failed: {resp.status_code} {resp.text[:300]}"
-            )
-        data = resp.json()
+                _redact_error_text(f"Graph list messages transport error: {exc}")
+            ) from exc
+        try:
+            if resp.status_code >= 400:
+                raise SecurityError(
+                    _redact_error_text(
+                        f"Graph list messages failed: {resp.status_code} {resp.text[:300]}"
+                    )
+                )
+            try:
+                data = resp.json()
+            except ValueError as exc:
+                raise SecurityError("Graph list messages returned non-JSON body") from exc
+        finally:
+            close = getattr(resp, "close", None)
+            if callable(close):
+                close()
+        if not isinstance(data, dict):
+            return []
         result: list[MailMessage] = []
         for item in data.get("value") or []:
             from_obj = (item.get("from") or {}).get("emailAddress") or {}
@@ -156,12 +208,24 @@ class GraphMailTransport:
     def mark_read(self, uid: str, *, folder: str = "INBOX") -> None:
         del folder
         base = self.config.graph_base_url.rstrip("/")
-        url = f"{base}{self._user_path()}/messages/{uid}"
-        resp = self.session.patch(
-            url, headers=self._headers(), json={"isRead": True}, timeout=30
-        )
-        if resp.status_code >= 400:
-            raise SecurityError(
-                f"Graph mark_read failed: {resp.status_code} {resp.text[:200]}"
+        url = f"{base}{self._user_path()}/messages/{quote(str(uid).strip(), safe='')}"
+        try:
+            resp = self.session.patch(
+                url, headers=self._headers(), json={"isRead": True}, timeout=30
             )
+        except requests.RequestException as exc:
+            raise SecurityError(
+                _redact_error_text(f"Graph mark_read transport error: {exc}")
+            ) from exc
+        try:
+            if resp.status_code >= 400:
+                raise SecurityError(
+                    _redact_error_text(
+                        f"Graph mark_read failed: {resp.status_code} {resp.text[:200]}"
+                    )
+                )
+        finally:
+            close = getattr(resp, "close", None)
+            if callable(close):
+                close()
 

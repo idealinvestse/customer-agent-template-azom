@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from ecom_ops.model_router.errors import ModelUnavailableError
+from ecom_ops.model_router.errors import ModelRouteError, ModelUnavailableError
+
+_logger = logging.getLogger(__name__)
 
 
 def _decode_line(line: str | bytes) -> str:
@@ -80,11 +83,11 @@ def read_chat_completion_sse(
             if on_text_delta:
                 try:
                     on_text_delta(text)
-                except ModelUnavailableError:
+                except ModelRouteError:
                     raise
-                except Exception:
+                except Exception as exc:
                     # A transport callback must not fail model inference.
-                    pass
+                    _logger.debug("on_text_delta callback failed: %s", type(exc).__name__)
 
     if parts:
         return "".join(parts).strip(), usage
@@ -106,9 +109,9 @@ def read_chat_completion_sse(
                 if text and on_text_delta:
                     try:
                         on_text_delta(text)
-                    except ModelUnavailableError:
+                    except ModelRouteError:
                         raise
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _logger.debug("on_text_delta callback failed: %s", type(exc).__name__)
                 return text.strip(), usage
     return "", usage

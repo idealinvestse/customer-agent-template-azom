@@ -154,3 +154,77 @@ def test_smtp_imap_refreshes_when_cached_access_token_expired(tmp_path, monkeypa
 
     transport = SmtpImapTransport(cfg)
     assert transport._ensure_oauth_token() == "fresh-access"
+
+
+def test_oauth_stores_csrf_expiry_nan_and_refresh_token_preservation(tmp_path, monkeypatch):
+    import pytest
+    import requests as req_mod
+
+    from ecom_ops.oauth.gmail import GmailOAuthStore, GmailTokenBundle
+    from ecom_ops.oauth.google_marketing import (
+        GoogleMarketingOAuthStore,
+    )
+    from ecom_ops.oauth.google_marketing import (
+        exchange_code as gmk_exchange_code,
+    )
+    from ecom_ops.security import SecurityError
+
+    monkeypatch.setenv("AZOM_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("AZOM_USE_MOCK", "0")
+    monkeypatch.setenv("MAIL_OAUTH_CLIENT_ID", "cid")
+    monkeypatch.setenv("MAIL_OAUTH_CLIENT_SECRET", "csec-super-secret")
+    monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_ID", "gcid")
+    monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_SECRET", "gcsec-super-secret")
+
+    g_store = GmailOAuthStore(data_dir=tmp_path)
+    st = g_store.create_state()
+    # Wrong state does not validate or consume pending state
+    assert g_store.consume_state("wrong-state") is False
+    assert g_store.validate_state(st) is True
+    assert g_store.consume_state(st) is True
+    assert g_store.validate_state(st) is False
+
+    # Non-finite or non-dict state file fails closed
+    g_store.state_path.write_text("[]", encoding="utf-8")
+    assert g_store.validate_state(st) is False
+    g_store.state_path.write_text(json.dumps({"state": "s1", "expires_at": float("nan")}), encoding="utf-8")
+    assert g_store.validate_state("s1") is False
+
+    # Gmail exchange_code preserves existing refresh_token when omitted in response
+    g_store.save_tokens(
+        GmailTokenBundle(
+            access_token="old",
+            refresh_token="keep-me",
+            expires_at=0.0,
+            token_type="Bearer",
+            scope="mail",
+        )
+    )
+
+    class _GmailResp:
+        status_code = 200
+
+        def json(self):
+            return {"access_token": "new-tok", "expires_in": 3600}
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr("ecom_ops.oauth.gmail.requests.post", lambda *a, **k: _GmailResp())
+    bundle = g_store.exchange_code("auth-code-1")
+    assert bundle.access_token == "new-tok"
+    assert bundle.refresh_token == "keep-me"
+
+    # Google Marketing state NaN guard + redacted transport failure
+    gm_store = GoogleMarketingOAuthStore(data_dir=tmp_path)
+    gm_store.state_path.parent.mkdir(parents=True, exist_ok=True)
+    gm_store.state_path.write_text(json.dumps({"state": "s2", "expires_at": float("nan")}), encoding="utf-8")
+    assert gm_store.validate_state("s2") is False
+
+    def _boom(*_a, **_kw):
+        raise req_mod.RequestException("failed with gcsec-super-secret")
+
+    monkeypatch.setattr("ecom_ops.oauth.google_marketing.requests.post", _boom)
+    with pytest.raises(SecurityError) as exc_info:
+        gmk_exchange_code("real-code")
+    assert "gcsec-super-secret" not in str(exc_info.value)

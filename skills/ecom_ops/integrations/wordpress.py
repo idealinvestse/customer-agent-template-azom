@@ -209,7 +209,10 @@ class InMemoryWpTransport:
     ) -> list[dict[str, Any]]:
         if verb != "GET":
             raise SecurityError(f"Unhandled WP revisions op: {verb}")
-        iid = int(item_id)
+        try:
+            iid = int(item_id)
+        except ValueError as exc:
+            raise SecurityError(f"WP API error 404: invalid id {item_id}") from exc
         if iid not in store:
             raise SecurityError(f"WP API error 404: {collection}/{item_id}")
         row = store[iid]
@@ -484,10 +487,13 @@ class WordPressClient:
         status: str = "draft",
         excerpt: str | None = None,
     ) -> WpPost:
+        normalized_status = str(status or "").strip().lower()
+        if normalized_status not in _PAGE_STATUSES:
+            raise SecurityError(f"Invalid post status: {status}")
         payload: dict[str, Any] = {
             "title": sanitize_text(title, max_len=300),
             "content": content,
-            "status": status,
+            "status": normalized_status,
         }
         if excerpt:
             payload["excerpt"] = sanitize_text(excerpt, max_len=600)
@@ -965,6 +971,8 @@ class WordPressClient:
 
     @staticmethod
     def _to_post(data: dict[str, Any]) -> WpPost:
+        if not isinstance(data, dict):
+            raise SecurityError("WordPress API returned unexpected post payload")
         title = data.get("title")
         if isinstance(title, dict):
             title = title.get("raw") or title.get("rendered") or ""

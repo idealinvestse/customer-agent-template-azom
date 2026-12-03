@@ -8,6 +8,7 @@ OpenRouter cap.
 
 from __future__ import annotations
 
+import logging
 import os
 from typing import Any
 
@@ -22,6 +23,7 @@ from ecom_ops.model_router.base import (
     format_chat_completions_messages,
     format_tool_calls_xml,
     normalize_chat_tools,
+    parse_retry_after,
     tee_chat_completion_sse_tool_calls,
 )
 from ecom_ops.model_router.base import emit_phase as _emit_phase
@@ -29,10 +31,14 @@ from ecom_ops.model_router.errors import (
     ModelAuthError,
     ModelConfigError,
     ModelRateLimitError,
+    ModelRouteError,
     ModelUnavailableError,
 )
-from ecom_ops.model_router.streaming import read_chat_completion_sse
+from ecom_ops.model_router.streaming import _content_text, read_chat_completion_sse
 from ecom_ops.telemetry import Telemetry, default_telemetry
+
+_logger = logging.getLogger(__name__)
+_parse_retry_after = parse_retry_after
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash-1017"
@@ -85,25 +91,13 @@ def estimate_cost_usd(
     return max(_MIN_COST_USD, raw)
 
 
-def _parse_retry_after(headers: Any) -> float | None:
-    if not headers:
-        return None
-    raw = headers.get("Retry-After") or headers.get("retry-after")
-    if raw is None:
-        return None
-    try:
-        val = float(str(raw).strip())
-        return val if val >= 0 else None
-    except (TypeError, ValueError):
-        return None
-
-
 def openrouter_cap_usd() -> float:
     try:
         from ecom_ops.config import load_app_config
 
         return float(load_app_config().limits.openrouter_cap)
-    except Exception:
+    except Exception as exc:
+        _logger.debug("Using env OPENROUTER_CAP_USD fallback: %s", type(exc).__name__)
         return float(os.environ.get("OPENROUTER_CAP_USD", "100") or 100)
 
 
@@ -216,24 +210,24 @@ class OpenRouterRoute:
         except requests.RequestException as exc:
             raise ModelUnavailableError("OpenRouter endpoint unreachable") from exc
 
-        if response.status_code == 401:
+        try:
+            if response.status_code == 401:
+                raise ModelAuthError("OpenRouter API key was rejected")
+            if response.status_code == 403:
+                raise ModelAuthError("OpenRouter request forbidden", code="forbidden")
+            if response.status_code == 429:
+                retry_after = _parse_retry_after(getattr(response, "headers", None))
+                raise ModelRateLimitError("OpenRouter rate limit reached", retry_after=retry_after)
+            if response.status_code >= 400:
+                status = response.status_code
+                code = classify_http_error_code(response, status)
+                raise ModelUnavailableError(
+                    f"OpenRouter request rejected ({status})",
+                    code=code,
+                )
+        except Exception:
             response.close()
-            raise ModelAuthError("OpenRouter API key was rejected")
-        if response.status_code == 403:
-            response.close()
-            raise ModelAuthError("OpenRouter request forbidden", code="forbidden")
-        if response.status_code == 429:
-            retry_after = _parse_retry_after(getattr(response, "headers", None))
-            response.close()
-            raise ModelRateLimitError("OpenRouter rate limit reached", retry_after=retry_after)
-        if response.status_code >= 400:
-            status = response.status_code
-            code = classify_http_error_code(response, status)
-            response.close()
-            raise ModelUnavailableError(
-                f"OpenRouter request rejected ({status})",
-                code=code,
-            )
+            raise
 
         tool_calls: list[dict[str, Any]] = []
         try:
@@ -278,13 +272,15 @@ class OpenRouterRoute:
                 if not isinstance(data, dict):
                     raise ModelUnavailableError("OpenRouter response was invalid")
                 choices = data.get("choices") or []
-                if not choices:
+                if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
                     raise ModelUnavailableError("OpenRouter response missing choices")
-                msg_obj = choices[0].get("message") or {}
-                content = str(msg_obj.get("content") or "").strip()
+                msg_obj = choices[0].get("message")
+                if not isinstance(msg_obj, dict):
+                    msg_obj = {}
+                content = _content_text(msg_obj.get("content")).strip()
                 tool_calls = extract_chat_message_tool_calls(msg_obj)
                 usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-        except ModelUnavailableError:
+        except ModelRouteError:
             raise
         except requests.RequestException as exc:
             raise ModelUnavailableError("OpenRouter stream interrupted", code="stream_error") from exc

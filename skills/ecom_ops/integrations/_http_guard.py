@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import http.client
 import ipaddress
+import logging
+import math
 import os
 import re
 import socket
@@ -17,6 +19,7 @@ import urllib.parse
 import zlib
 from collections.abc import Callable, Collection, Mapping, Sequence
 
+_logger = logging.getLogger(__name__)
 _VALID_HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _VALID_TLD_LABEL_RE = re.compile(r"^(?:[a-z]{2,63}|xn--[a-z0-9-]{2,59})$")
 _LEGACY_IPV4_PART_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|[0-9]+)$")
@@ -267,6 +270,8 @@ class PinnedHTTPSConnection(http.client.HTTPSConnection):
         ips = [str(ip) for ip in pinned_ips if str(ip).strip()]
         if not ips or not all(is_public_global_ip(ip) for ip in ips):
             raise ValueError("PinnedHTTPSConnection requires validated public IPs")
+        if not math.isfinite(float(connect_timeout)) or not math.isfinite(float(read_timeout)):
+            raise ValueError("Timeouts must be finite")
         tls_context = context if context is not None else ssl.create_default_context()
         tls_context.check_hostname = True
         tls_context.verify_mode = ssl.CERT_REQUIRED
@@ -478,6 +483,13 @@ def pinned_https_request(
         raise ValueError(f"Invalid HTTP method: {method!r}")
     if max_redirects < 0:
         raise ValueError("max_redirects must be >= 0")
+    if (
+        not math.isfinite(float(connect_timeout))
+        or float(connect_timeout) <= 0
+        or not math.isfinite(float(read_timeout))
+        or float(read_timeout) <= 0
+    ):
+        raise ValueError("Timeouts must be positive and finite")
 
     allowed_origins = _normalize_allowed_origins(allowed_auth_origins)
     allowed_mimes = (
@@ -530,6 +542,7 @@ def pinned_https_request(
             connect_timeout=connect_timeout,
             read_timeout=read_timeout,
         )
+        resp: http.client.HTTPResponse | None = None
         try:
             conn.request(current_verb, request_target, body=current_body, headers=hop_headers)
             resp = conn.getresponse()
@@ -573,7 +586,12 @@ def pinned_https_request(
                 )
             return status, resp_headers, payload, current_url
         finally:
-            conn.close()
+            close_resp = getattr(resp, "close", None)
+            if callable(close_resp):
+                close_resp()
+            close_conn = getattr(conn, "close", None)
+            if callable(close_conn):
+                close_conn()
 
     raise ValueError(f"Exceeded max_redirects ({max_redirects})")
 
@@ -616,7 +634,7 @@ def safe_public_https_url(
             if nh:
                 denied.add(nh)
         except ValueError:
-            pass
+            _logger.debug("Ignoring malformed AZOM_DASHBOARD_PUBLIC_URL")
     if any(host == d or host.endswith(f".{d}") for d in denied):
         return None
     return urllib.parse.urlunsplit(

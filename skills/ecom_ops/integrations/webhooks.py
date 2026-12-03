@@ -65,7 +65,7 @@ def verify_webhook_signature(
     ``X-WC-Webhook-Signature``. WooCommerce typically sends **base64**;
     this helper also accepts hex (tests / some proxies).
     """
-    if not secret or not signature:
+    if not secret or not signature or not isinstance(raw_body, (bytes, bytearray)):
         return False
     digest = hmac.new(
         key=secret.encode("utf-8"),
@@ -141,15 +141,23 @@ class WebhookReceiver:
             except _q.Empty:
                 continue
             if event is None:  # shutdown sentinel
+                self._queue.task_done()
                 break
-            self._run_handlers(event)
-            self._queue.task_done()
+            try:
+                self._run_handlers(event)
+            finally:
+                self._queue.task_done()
 
     def _drain(self) -> None:
         """Drain remaining events on shutdown."""
         if not self._async:
             return
-        self._queue.put(None)
+        import queue as _q
+
+        try:
+            self._queue.put(None, timeout=2.0)
+        except _q.Full:
+            return
         self._worker.join(timeout=5)
 
     def on(self, topic: str, handler: HandlerFn) -> None:
