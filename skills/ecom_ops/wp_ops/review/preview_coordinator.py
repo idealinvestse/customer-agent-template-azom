@@ -1,11 +1,12 @@
-"""Live overlay preview orchestration, baseline reuse, and artifact resolution."""
+"""Live overlay preview orchestration, baseline reuse, shim injection, and artifact resolution."""
 
 from __future__ import annotations
 
 import inspect
 import json
+import re
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -13,13 +14,30 @@ from urllib.parse import urlparse
 from ecom_ops.rbac import Permission
 from ecom_ops.wp_ops.credentials import bind_credential, scrub_secrets
 from ecom_ops.wp_ops.file_paths import PathRejected, TransportError, resolve_file
+from ecom_ops.wp_ops.file_policy import normalize_css_for_check
+from ecom_ops.wp_ops.html_sanitize import _is_safe_url, sanitize_page_draft_html
 from ecom_ops.wp_ops.models import WpOpsResult
-from ecom_ops.wp_ops.review.preview.diff_overlay import apply_overlay
-from ecom_ops.wp_ops.review.preview.shell import compose_standalone_page
+from ecom_ops.wp_ops.pii import contains_real_pii
+from ecom_ops.wp_ops.review.preview.diff_overlay import (
+    SHIM_POSITIONS,
+    apply_overlay,
+    apply_preview_shim,
+    count_css_selector_matches,
+    evaluate_overlay_noop,
+    find_new_unpreviewed_files,
+    has_active_keyframes,
+)
+from ecom_ops.wp_ops.review.preview.shell import (
+    OverlayHunk,
+    OverlayResult,
+    _excerpt,
+    compose_standalone_page,
+)
 from ecom_ops.wp_ops.review.store import (
     _ARTIFACT_PNG,
     _BASELINE_REUSE_TTL_S,
     _PNG_MAGIC,
+    _SANDBOX_ONLY_FILES,
     _fail,
     _ok,
     _resolve_parent_theme,
@@ -31,8 +49,35 @@ from ecom_ops.wp_ops.review.workspace_io import (
     workspace_root,
     write_manifest,
 )
+from ecom_ops.wp_ops.store import atomic_write_text
 
 _FACADE_MODULE = "ecom_ops.wp_ops.review_plan"
+PREVIEW_OVERLAY_SHIM_FILE = "preview_overlay.json"
+SHIM_DISCLAIMER_SV = "HTML/CSS-förhandsvisning — PHP ej exekverad"
+_SHIM_ALLOWED_KEYS = frozenset({"selector", "position", "html", "css", "schema_version"})
+_SHIM_MAX_HTML_BYTES = 48 * 1024
+_SHIM_MAX_CSS_BYTES = 24 * 1024
+_SHIM_MAX_JSON_BYTES = 64 * 1024
+_SHIM_UNSAFE_CSS_RE = re.compile(
+    r"(?:<\?|<script\b|</|javascript\s*:|vbscript\s*:|data\s*:|"
+    r"expression\s*\(|image-set\s*\(|@import\b|behavior\s*:|-moz-binding\s*:)",
+    re.IGNORECASE,
+)
+_SHIM_CSS_URL_RE = re.compile(
+    r"""url\s*\(\s*(?:"([^"]*)"|'([^']*)'|([^)"'\s]+))\s*\)""",
+    re.IGNORECASE,
+)
+_SELF_CHECK_REL_RE = re.compile(
+    r"^wp_workspaces/([a-z][a-z0-9-]{0,62})/(wr-[a-f0-9]{12})/artifacts/"
+    r"((?:base|work|live|preview|change|focus|compare)-(?:desktop|mobile)\.png)$"
+)
+_SELF_CHECK_SHOT_ORDER = (
+    "compare-desktop.png",
+    "preview-desktop.png",
+    "focus-desktop.png",
+    "change-desktop.png",
+)
+_MAX_PNG_DIFF_BYTES = 16 * 1024 * 1024
 
 
 def _call_with_supported_kwargs(
@@ -85,6 +130,260 @@ def _load_product_edits(work_dir: Path) -> dict[str, Any] | None:
 
 def _load_page_draft(work_dir: Path) -> dict[str, Any] | None:
     return load_workspace_json(work_dir, "page_draft.json")
+
+
+def _load_preview_shim(root: Path) -> dict[str, Any] | None:
+    """Load sandbox-only ``preview_overlay.json`` from ``artifacts/`` (preferred) or ``work/``."""
+    art_shim = load_workspace_json(root / "artifacts", PREVIEW_OVERLAY_SHIM_FILE, max_bytes=_SHIM_MAX_JSON_BYTES)
+    if art_shim is not None:
+        return art_shim
+    return load_workspace_json(root / "work", PREVIEW_OVERLAY_SHIM_FILE, max_bytes=_SHIM_MAX_JSON_BYTES)
+
+
+def _validate_shim_css(raw_css: str, *, allowed_hosts: frozenset[str] = frozenset()) -> str:
+    """Validate sandbox shim CSS (rejects expression(), javascript:, @import, PHP, and external URLs)."""
+    text = str(raw_css or "")
+    if len(text.encode("utf-8")) > _SHIM_MAX_CSS_BYTES:
+        raise ReviewError("FileTooLarge", "preview_shim.css överskrider 24 KiB.")
+    if not text.strip():
+        return ""
+    normalized = normalize_css_for_check(text)
+    if _SHIM_UNSAFE_CSS_RE.search(text) or _SHIM_UNSAFE_CSS_RE.search(normalized):
+        raise ReviewError(
+            "InvalidToolArguments",
+            "preview_shim.css innehåller otillåten CSS (expression(), javascript:, @import, data:, eller skripttaggar).",
+        )
+    for candidate_src in (text, normalized):
+        for match in _SHIM_CSS_URL_RE.finditer(candidate_src):
+            url_val = (match.group(1) or match.group(2) or match.group(3) or "").strip()
+            if not _is_safe_url(url_val, allowed_hosts=allowed_hosts, is_image=True):
+                raise ReviewError(
+                    "InvalidToolArguments",
+                    "preview_shim.css får inte innehålla externa eller osäkra url(...)-referenser.",
+                )
+    return text
+
+
+def validate_preview_shim(
+    raw_shim: Any,
+    *,
+    allowed_hosts: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
+    """Validate, PII-check, and sanitize a sandbox-only ``preview_shim`` specification."""
+    from ecom_ops.integrations.wp_live_preview import validate_focus_options
+
+    if not isinstance(raw_shim, dict):
+        raise ReviewError("InvalidToolArguments", "preview_shim måste vara ett JSON-objekt (dict).")
+    unknown_keys = sorted(str(k) for k in raw_shim if k not in _SHIM_ALLOWED_KEYS)
+    if unknown_keys:
+        raise ReviewError(
+            "InvalidToolArguments",
+            f"Okända fält i preview_shim: {', '.join(unknown_keys)}.",
+        )
+    raw_selector = raw_shim.get("selector")
+    raw_position = raw_shim.get("position")
+    raw_html = raw_shim.get("html")
+    raw_css = raw_shim.get("css", "")
+    if not isinstance(raw_selector, str) or not raw_selector.strip():
+        raise ReviewError("InvalidToolArguments", "preview_shim.selector måste vara en icke-tom CSS-selektor.")
+    if not isinstance(raw_position, str) or raw_position.strip() not in SHIM_POSITIONS:
+        raise ReviewError(
+            "InvalidToolArguments",
+            "preview_shim.position måste vara en av replace_inner, prepend, append, before, after.",
+        )
+    if not isinstance(raw_html, str):
+        raise ReviewError("InvalidToolArguments", "preview_shim.html måste vara en textsträng.")
+    if raw_css is not None and not isinstance(raw_css, str):
+        raise ReviewError("InvalidToolArguments", "preview_shim.css måste vara en textsträng.")
+    if len(raw_html.encode("utf-8")) > _SHIM_MAX_HTML_BYTES:
+        raise ReviewError("FileTooLarge", "preview_shim.html överskrider 48 KiB.")
+
+    _sec, clean_selector, _txt, _full = validate_focus_options(focus_selector=raw_selector)
+    if not clean_selector:
+        raise ReviewError("InvalidToolArguments", "preview_shim.selector är ogiltig.")
+    clean_position = raw_position.strip()
+    css_str = "" if raw_css is None else raw_css
+
+    if any(contains_real_pii(val) for val in (clean_selector, raw_html, css_str)):
+        raise ReviewError(
+            "RealPiiRefused",
+            "preview_shim får aldrig innehålla riktiga kundmejl, telefonnummer eller personnummer/PII.",
+        )
+
+    sanitized_html = sanitize_page_draft_html(raw_html, allowed_hosts=allowed_hosts)
+    if contains_real_pii(sanitized_html):
+        raise ReviewError(
+            "RealPiiRefused",
+            "preview_shim får aldrig innehålla riktiga kundmejl, telefonnummer eller personnummer/PII.",
+        )
+    clean_css = _validate_shim_css(css_str, allowed_hosts=allowed_hosts)
+    if not sanitized_html.strip() and not clean_css.strip():
+        raise ReviewError(
+            "InvalidToolArguments",
+            "preview_shim saknar sanerad HTML eller CSS efter filtrering.",
+        )
+    return {
+        "schema_version": 1,
+        "selector": clean_selector,
+        "position": clean_position,
+        "html": sanitized_html,
+        "css": clean_css,
+    }
+
+
+def save_preview_shim(root: Path, shim_data: dict[str, Any]) -> Path:
+    """Persist sanitized ``preview_overlay.json`` inside ``artifacts/`` (never ``work/``)."""
+    art_dir = root / "artifacts"
+    if root.is_symlink() or art_dir.is_symlink():
+        raise ReviewError("PathRejected")
+    art_dir.mkdir(parents=True, exist_ok=True)
+    resolved_art = art_dir.resolve()
+    if resolved_art.parent != root.resolve():
+        raise ReviewError("PathRejected")
+    dest = art_dir / PREVIEW_OVERLAY_SHIM_FILE
+    if dest.is_symlink():
+        raise ReviewError("PathRejected")
+    encoded = json.dumps(shim_data, ensure_ascii=False, indent=2) + "\n"
+    if len(encoded.encode("utf-8")) > _SHIM_MAX_JSON_BYTES:
+        raise ReviewError("FileTooLarge", "preview_overlay.json överskrider 64 KiB.")
+    atomic_write_text(dest, encoded)
+    return dest
+
+
+def compute_pixel_diff_ratio(live_path: Path, preview_path: Path) -> float | None:
+    """Compute pure-Python stdlib RGB pixel diff ratio ``[0.0, 1.0]`` between two PNG files."""
+    for p in (live_path, preview_path):
+        if p.is_symlink() or not p.is_file():
+            return None
+        try:
+            if p.stat().st_size > _MAX_PNG_DIFF_BYTES:
+                return None
+        except OSError:
+            return None
+    try:
+        raw_live = live_path.read_bytes()
+        raw_prev = preview_path.read_bytes()
+    except OSError:
+        return None
+    if raw_live == raw_prev:
+        if raw_live[:8] != _PNG_MAGIC:
+            return None
+        return 0.0
+
+    from ecom_ops.integrations.wp.png_composite import _decode_png_rgb
+
+    dec_live = _decode_png_rgb(raw_live)
+    dec_prev = _decode_png_rgb(raw_prev)
+    if dec_live is None or dec_prev is None:
+        return None
+    w1, h1, rgb1 = dec_live
+    w2, h2, rgb2 = dec_prev
+    if w1 == w2 and h1 == h2 and rgb1 == rgb2:
+        return 0.0
+
+    max_w = max(w1, w2)
+    max_h = max(h1, h2)
+    min_w = min(w1, w2)
+    min_h = min(h1, h2)
+    total_pixels = max_w * max_h
+    if total_pixels <= 0:
+        return None
+
+    changed = total_pixels - (min_w * min_h)
+    row_bytes_cmp = min_w * 3
+    stride1 = w1 * 3
+    stride2 = w2 * 3
+    for y in range(min_h):
+        off1 = y * stride1
+        off2 = y * stride2
+        slice1 = rgb1[off1 : off1 + row_bytes_cmp]
+        slice2 = rgb2[off2 : off2 + row_bytes_cmp]
+        if slice1 == slice2:
+            continue
+        for idx in range(0, row_bytes_cmp, 3):
+            if (
+                abs(slice1[idx] - slice2[idx])
+                + abs(slice1[idx + 1] - slice2[idx + 1])
+                + abs(slice1[idx + 2] - slice2[idx + 2])
+                > 12
+            ):
+                changed += 1
+    return round(min(1.0, changed / float(total_pixels)), 6)
+
+
+def _evaluate_visual_health_ok(visual_health: dict[str, Any] | None) -> bool:
+    if not isinstance(visual_health, dict):
+        return True
+    if "ok" in visual_health:
+        return bool(visual_health.get("ok", True))
+    if isinstance(visual_health.get("warnings"), list):
+        return len(visual_health["warnings"]) == 0
+    return not any(
+        isinstance(val, dict) and bool(val.get("warnings")) for val in visual_health.values()
+    )
+
+
+def self_check_image_relpath(
+    site_id: str,
+    plan_id: str,
+    artifact_dir: Path,
+    ordered_shots: Sequence[str],
+) -> str | None:
+    """Return a clean workspace-relative allowlisted PNG path for vision self-check (never host abs path)."""
+    if not PLAN_ID.fullmatch(plan_id):
+        return None
+    available = set(ordered_shots)
+    chosen: str | None = None
+    for cand in _SELF_CHECK_SHOT_ORDER:
+        if cand in available:
+            chosen = cand
+            break
+    if chosen is None:
+        return None
+    raw_file = artifact_dir / chosen
+    if raw_file.is_symlink() or not raw_file.is_file():
+        return None
+    try:
+        resolved_dir = artifact_dir.resolve()
+        resolved = raw_file.resolve()
+        if resolved.parent != resolved_dir or resolved.is_symlink():
+            return None
+        with resolved.open("rb") as fh:
+            if fh.read(len(_PNG_MAGIC)) != _PNG_MAGIC:
+                return None
+    except OSError:
+        return None
+    return f"wp_workspaces/{site_id}/{plan_id}/artifacts/{chosen}"
+
+
+def resolve_self_check_image_path(rel_path: str | None, *, data_dir: Path) -> Path | None:
+    """Resolve a workspace-relative ``self_check_image_path`` strictly inside ``data_dir/wp_workspaces``."""
+    if not isinstance(rel_path, str):
+        return None
+    clean = rel_path.strip()
+    if not clean or "\\" in clean or ".." in clean or clean.startswith("/"):
+        return None
+    match = _SELF_CHECK_REL_RE.fullmatch(clean)
+    if match is None:
+        return None
+    site_id, plan_id, filename = match.group(1), match.group(2), match.group(3)
+    try:
+        art_dir = (workspace_root(data_dir, site_id, plan_id) / "artifacts").resolve()
+    except ReviewError:
+        return None
+    raw_file = art_dir / filename
+    if raw_file.is_symlink():
+        return None
+    resolved = raw_file.resolve()
+    if resolved.parent != art_dir or resolved.is_symlink() or not resolved.is_file():
+        return None
+    try:
+        with resolved.open("rb") as fh:
+            if fh.read(len(_PNG_MAGIC)) != _PNG_MAGIC:
+                return None
+    except OSError:
+        return None
+    return resolved
 
 
 def collect_extra_css_files(
@@ -336,6 +635,7 @@ def build_overlay_html(
     actor: str,
     path: str = "/",
     use_cache: bool = True,
+    preview_shim: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, WpOpsResult | None]:
     """Build in-memory overlay HTML for an editable or superseded workspace without writing prod."""
     denied = plans_obj._need(actor, Permission.WP_OPS_OPERATE, action="wp_review_live_preview")
@@ -367,6 +667,7 @@ def build_overlay_html(
         root = workspace_root(plans_obj.data_dir, site_id, plan_id)
         work_dir = root / "work"
         base_dir = root / "base"
+        origin_dir = root / "origin"
         product_edits = _load_product_edits(work_dir)
         page_draft = _load_page_draft(work_dir)
         raw_path_clean = "" if path is None else str(path).strip()
@@ -387,15 +688,19 @@ def build_overlay_html(
             extra_css = collect_extra_css_files(work_dir, base_dir, include_style_css=True)
             site_host = (urlparse(str(site.canonical_url or "")).hostname or "").lower()
             allowed_hosts = _allowed_site_hosts(site_host) | _STATIC_ASSET_HOSTS
+            page_css_text = str(page_draft.get("page_css") or "")
             overlay = compose_standalone_page(
                 str(fetched.get("html") or ""),
                 title=str(page_draft.get("title") or "Ny sida"),
                 body_html=str(page_draft.get("body_html") or ""),
-                page_css=str(page_draft.get("page_css") or ""),
+                page_css=page_css_text,
                 extra_css_files=extra_css,
                 allowed_hosts=allowed_hosts,
                 synthetic_banner="Förhandsvisning av ny sida i sandlåda med syntetisk exempeldata (inga ändringar på live)",
             )
+            standalone_css_texts = [body for _lbl, body in extra_css if body]
+            if page_css_text.strip():
+                standalone_css_texts.append(page_css_text)
             return (
                 {
                     "site": site,
@@ -403,10 +708,16 @@ def build_overlay_html(
                     "root": root,
                     "clean_path": shell_path,
                     "fetched": fetched,
+                    "live_html": str(fetched.get("html") or ""),
                     "overlay": overlay,
                     "mode": "standalone_page",
                     "page_draft": page_draft,
                     "shell_path": shell_path,
+                    "new_unpreviewed_files": [],
+                    "injected_css_texts": standalone_css_texts,
+                    "has_product_edits": False,
+                    "shim_applied": False,
+                    "shim_selector_missing": None,
                 },
                 None,
             )
@@ -428,9 +739,18 @@ def build_overlay_html(
     except ValueError:
         return None, _fail("HtmlTooLarge", "Sidan överskrider storleksgränsen.")
     except ReviewError as exc:
-        return None, _fail(exc.error_class, exc.error_class)
+        return None, _fail(exc.error_class, str(exc) or exc.error_class)
 
+    live_html = str(fetched.get("html") or "")
     changes = _collect_work_changes(plans_obj, site, plan, root)
+    existing_paths = {rel for rel, _b in iter_files(base_dir)} | {
+        rel for rel, _b in iter_files(origin_dir)
+    }
+    work_paths = [
+        rel for rel, _b in iter_files(work_dir) if rel not in _SANDBOX_ONLY_FILES
+    ]
+    new_unpreviewed_files = find_new_unpreviewed_files(work_paths, existing_paths)
+
     child_css: str | None = None
     css_work = work_dir / "style.css"
     css_base = base_dir / "style.css"
@@ -441,15 +761,16 @@ def build_overlay_html(
             if css_base.is_file() and not css_base.is_symlink()
             else ""
         )
-        if plan.get("theme_relationship") in {"no_child", "child"} and (
-            css_text != base_css_text or len(base_css_text) < 200
-        ):
+        rel_kind = plan.get("theme_relationship")
+        if rel_kind == "no_child" and (css_text != base_css_text or len(base_css_text) < 200):
+            child_css = css_text
+        elif rel_kind == "child" and css_text != base_css_text:
             child_css = css_text
 
     extra_css_files = collect_extra_css_files(work_dir, base_dir, include_style_css=False)
     try:
         overlay = apply_overlay(
-            str(fetched.get("html") or ""),
+            live_html,
             changes,
             child_css=child_css,
             extra_css_files=extra_css_files,
@@ -458,6 +779,51 @@ def build_overlay_html(
     except ValueError:
         return None, _fail("HtmlTooLarge", "Sidan överskrider storleksgränsen.")
 
+    injected_css_texts: list[str] = []
+    if child_css and overlay.injected_css_bytes > 0:
+        injected_css_texts.append(child_css)
+    for _lbl, css_body in extra_css_files:
+        if css_body:
+            injected_css_texts.append(css_body)
+
+    shim_applied = False
+    shim_selector_missing: str | None = None
+    raw_shim = preview_shim if preview_shim is not None else _load_preview_shim(root)
+    if raw_shim is not None:
+        site_host = (urlparse(str(site.canonical_url or "")).hostname or "").lower()
+        allowed_hosts = _allowed_site_hosts(site_host) | _STATIC_ASSET_HOSTS
+        try:
+            clean_shim = validate_preview_shim(raw_shim, allowed_hosts=allowed_hosts)
+            shimmed_html, matched, shim_css_bytes = apply_preview_shim(
+                overlay.html,
+                selector=clean_shim["selector"],
+                position=clean_shim["position"],
+                sanitized_html=clean_shim["html"],
+                shim_css=clean_shim["css"],
+            )
+        except ReviewError as exc:
+            return None, _fail(exc.error_class, str(exc) or exc.error_class)
+        except ValueError:
+            return None, _fail("HtmlTooLarge", "Sidan överskrider storleksgränsen.")
+        if matched:
+            shim_applied = True
+            shim_hunk = OverlayHunk(
+                PREVIEW_OVERLAY_SHIM_FILE,
+                "applied",
+                clean_shim["selector"][:160],
+                _excerpt([clean_shim["position"]]),
+            )
+            overlay = OverlayResult(
+                html=shimmed_html,
+                hunks=overlay.hunks + (shim_hunk,),
+                injected_css_bytes=overlay.injected_css_bytes + shim_css_bytes,
+                highlight_token=overlay.highlight_token,
+            )
+            if clean_shim["css"]:
+                injected_css_texts.append(clean_shim["css"])
+        else:
+            shim_selector_missing = clean_shim["selector"]
+
     return (
         {
             "site": site,
@@ -465,9 +831,15 @@ def build_overlay_html(
             "root": root,
             "clean_path": clean_path,
             "fetched": fetched,
+            "live_html": live_html,
             "overlay": overlay,
             "mode": "live_overlay",
             "page_draft": None,
+            "new_unpreviewed_files": new_unpreviewed_files,
+            "injected_css_texts": injected_css_texts,
+            "has_product_edits": bool(product_edits),
+            "shim_applied": shim_applied,
+            "shim_selector_missing": shim_selector_missing,
         },
         None,
     )
@@ -577,6 +949,7 @@ def live_preview(
     focus_text: str | None = None,
     full_page: bool = False,
     reuse_live_baseline: bool = True,
+    preview_shim: dict[str, Any] | None = None,
 ) -> WpOpsResult:
     """Render a read-only live HTML overlay preview for a workspace without writing prod."""
     from ecom_ops.bot.dashboard_links import sandbox_preview_url
@@ -596,13 +969,24 @@ def live_preview(
     except ReviewError as exc:
         return _fail(exc.error_class, exc.error_class)
 
-    built, err = plans_obj.build_overlay_html(
-        site_id,
-        plan_id,
-        actor=actor,
-        path=path,
-        use_cache=bool(reuse_live_baseline),
-    )
+    if preview_shim is not None:
+        built, err = build_overlay_html(
+            plans_obj,
+            site_id,
+            plan_id,
+            actor=actor,
+            path=path,
+            use_cache=bool(reuse_live_baseline),
+            preview_shim=preview_shim,
+        )
+    else:
+        built, err = plans_obj.build_overlay_html(
+            site_id,
+            plan_id,
+            actor=actor,
+            path=path,
+            use_cache=bool(reuse_live_baseline),
+        )
     if err is not None or built is None:
         return err if err is not None else _fail("LivePreviewFailed", "Förhandsvisningen misslyckades.")
 
@@ -611,8 +995,126 @@ def live_preview(
     root = built["root"]
     clean_path = built["clean_path"]
     fetched = built["fetched"]
+    live_html = str(built.get("live_html") if "live_html" in built else (fetched.get("html") or ""))
     overlay = built["overlay"]
     is_standalone = built.get("mode") == "standalone_page"
+    new_unpreviewed_files = list(built.get("new_unpreviewed_files") or [])
+    injected_css_texts = [str(c) for c in (built.get("injected_css_texts") or []) if isinstance(c, str) and c]
+    has_product_edits = bool(built.get("has_product_edits"))
+    shim_applied = bool(built.get("shim_applied"))
+    shim_selector_missing = built.get("shim_selector_missing")
+    forked_from = str(plan.get("forked_from") or "").strip() or None
+    variant_group = str(plan.get("variant_group") or "").strip() or None
+
+    secrets_list: list[str] = []
+    try:
+        bound_cred = bind_credential(site)
+        if bound_cred.present and bound_cred.value:
+            secrets_list.append(bound_cred.value)
+    except Exception:
+        pass
+
+    preview_route_path = f"/wp/{site_id}/reviews/{plan_id}/preview"
+    preview_public_url = sandbox_preview_url(site_id, plan_id)
+    hunk_excerpts = [
+        scrub_secrets(
+            {
+                "path": h.path,
+                "kind": h.kind,
+                "old_excerpt": h.old_excerpt[:160],
+                "new_excerpt": h.new_excerpt[:160],
+            },
+            secrets_list,
+        )
+        for h in overlay.hunks[:5]
+    ]
+    safe_token = scrub_secrets(overlay.highlight_token, secrets_list)
+
+    if not is_standalone:
+        noop_diag = evaluate_overlay_noop(
+            live_html,
+            overlay,
+            new_unpreviewed_files=new_unpreviewed_files,
+            has_product_edits=has_product_edits,
+            shim_applied=shim_applied,
+            shim_selector_missing=shim_selector_missing if isinstance(shim_selector_missing, str) else None,
+        )
+        if noop_diag["overlay_noop"]:
+            noop_counts = noop_diag["counts"]
+            noop_reason = noop_diag["preview_noop_reason"]
+            noop_hint = noop_diag["preview_hint"]
+            noop_unpreviewed = noop_diag["new_unpreviewed_files"]
+            plans_obj._audit(
+                actor,
+                plan,
+                "wp_review_live_preview",
+                True,
+                live_calls=True,
+                writes=False,
+                path=clean_path,
+                applied=noop_counts["applied"],
+                unmatched=noop_counts["unmatched"],
+                php_skipped=noop_counts["php_skipped"],
+                css_bytes=overlay.injected_css_bytes,
+                screenshots=0,
+                focus_matched=False,
+                full_page=clean_full_page,
+                preview_html_ready=False,
+                reused_baseline=False,
+                standalone_page=False,
+                overlay_noop=True,
+                preview_noop_reason=noop_reason,
+            )
+            return _ok(
+                "Ingen synlig ändring i statisk förhandsvisning — inga oförändrade skärmdumpar bifogas.",
+                plan_id=plan_id,
+                site_id=site_id,
+                risk=str(plan.get("risk") or "low"),
+                forked_from=forked_from,
+                base_plan_id=forked_from,
+                variant_group=variant_group,
+                path=clean_path,
+                preview_path=preview_route_path,
+                preview_url=preview_public_url,
+                preview_html_ready=False,
+                reused_live_baseline=False,
+                screenshots=[],
+                screenshot_paths=[],
+                focus_matched=False,
+                focus_target=None,
+                full_page=clean_full_page,
+                visual_health=None,
+                visual_health_ok=True,
+                needs_visual_fix=True,
+                preview_rendered_changes=False,
+                preview_noop_reason=noop_reason,
+                preview_hint=noop_hint,
+                preview_mode="overlay_noop",
+                preview_disclaimer=(
+                    SHIM_DISCLAIMER_SV
+                    if noop_reason == "php_not_executed_in_static_overlay"
+                    else None
+                ),
+                new_unpreviewed_files=noop_unpreviewed,
+                css_selector_match_counts={},
+                keyframes_active=False,
+                pixel_diff_ratio=None,
+                pixel_diff_advisory=bool(reuse_live_baseline),
+                self_check_image_path=None,
+                synthetic_data=False,
+                page_draft=None,
+                overlay={
+                    "counts": noop_counts,
+                    "injected_css_bytes": overlay.injected_css_bytes,
+                    "highlight_token": safe_token,
+                    "hunks": hunk_excerpts,
+                },
+                blocked_counts={},
+                preview_kind="live_overlay",
+                live_calls=True,
+                note=noop_hint,
+            )
+
     page_draft = (
         built.get("page_draft")
         if is_standalone and isinstance(built.get("page_draft"), dict)
@@ -651,7 +1153,7 @@ def live_preview(
     revisions_arg: list[tuple[str, str]] = (
         [("preview", overlay.html)]
         if (reused_baseline or is_standalone)
-        else [("live", str(fetched.get("html") or "")), ("preview", overlay.html)]
+        else [("live", live_html), ("preview", overlay.html)]
     )
     capture_optional: dict[str, Any] = {}
     if is_standalone:
@@ -704,10 +1206,10 @@ def live_preview(
             "change-mobile.png",
             "focus-desktop.png",
             "focus-mobile.png",
-            "live-desktop.png",
             "preview-desktop.png",
-            "live-mobile.png",
             "preview-mobile.png",
+            "live-desktop.png",
+            "live-mobile.png",
         )
     )
     available = set(list_artifact_pngs(artifact_dir))
@@ -716,13 +1218,6 @@ def live_preview(
         kind_name: sum(1 for h in overlay.hunks if h.kind == kind_name)
         for kind_name in ("applied", "unmatched", "php_skipped", "insert_unanchored")
     }
-    secrets_list: list[str] = []
-    try:
-        bound_cred = bind_credential(site)
-        if bound_cred.present and bound_cred.value:
-            secrets_list.append(bound_cred.value)
-    except Exception:
-        pass
 
     display_path = (
         f"/{draft_summary['slug'].strip('/')}/"
@@ -770,26 +1265,49 @@ def live_preview(
                     write_manifest(root, fresh)
                 plan = fresh
 
-    preview_route_path = f"/wp/{site_id}/reviews/{plan_id}/preview"
-    preview_public_url = sandbox_preview_url(site_id, plan_id)
-    hunk_excerpts = [
-        scrub_secrets(
-            {
-                "path": h.path,
-                "kind": h.kind,
-                "old_excerpt": h.old_excerpt[:160],
-                "new_excerpt": h.new_excerpt[:160],
-            },
-            secrets_list,
-        )
-        for h in overlay.hunks[:5]
-    ]
-    safe_token = scrub_secrets(overlay.highlight_token, secrets_list)
     safe_blocked = scrub_secrets(rendered.get("blocked_counts") or {}, secrets_list)
     safe_focus_target = scrub_secrets(rendered.get("focus_target"), secrets_list)
     raw_vh = rendered.get("visual_health")
     safe_visual_health = scrub_secrets(raw_vh, secrets_list) if isinstance(raw_vh, dict) else None
     focus_matched = bool(rendered.get("focus_matched"))
+
+    css_selector_match_counts = count_css_selector_matches(overlay.html, injected_css_texts)
+    keyframes_active = has_active_keyframes(injected_css_texts)
+    pixel_diff_ratio = (
+        compute_pixel_diff_ratio(artifact_dir / "live-desktop.png", artifact_dir / "preview-desktop.png")
+        if not is_standalone
+        else None
+    )
+    pixel_diff_advisory = bool(reuse_live_baseline)
+    visual_health_ok = _evaluate_visual_health_ok(safe_visual_health)
+    preview_rendered_changes = True
+    needs_visual_fix = (not preview_rendered_changes) or (not visual_health_ok)
+    self_check_rel = self_check_image_relpath(site_id, plan_id, artifact_dir, ordered_shots)
+    preview_mode = (
+        "standalone_page"
+        if is_standalone
+        else ("sandbox_html_css_shim" if shim_applied else "live_overlay")
+    )
+    preview_disclaimer = (
+        SHIM_DISCLAIMER_SV
+        if shim_applied
+        else (
+            SHIM_DISCLAIMER_SV
+            if (not is_standalone and (counts["php_skipped"] > 0 or bool(new_unpreviewed_files)))
+            else None
+        )
+    )
+    preview_hint: str | None = None
+    if not visual_health_ok:
+        preview_hint = (
+            "Visuell hälsokontroll rapporterade varningar (se visual_health). "
+            "Justera CSS/layout i arbetsytan och kör wp_preview_page igen."
+        )
+    elif css_selector_match_counts and all(v == 0 for v in css_selector_match_counts.values()):
+        preview_hint = (
+            "Alla injicerade CSS-selektorer matchade 0 element i sidans DOM. "
+            "Inspektera verkliga selektorer med wp_fetch_page_html eller wp_inspect_element."
+        )
 
     plans_obj._audit(
         actor,
@@ -809,14 +1327,25 @@ def live_preview(
         preview_html_ready=True,
         reused_baseline=reused_baseline,
         standalone_page=is_standalone,
+        preview_mode=preview_mode,
+        pixel_diff_ratio=pixel_diff_ratio,
+        keyframes_active=keyframes_active,
+        visual_health_ok=visual_health_ok,
     )
     return _ok(
         "Förhandsvisning av ny sida skapad i sandlådan."
         if is_standalone
-        else "Live-förhandsvisning skapad.",
+        else (
+            "HTML/CSS-förhandsvisning skapad i sandlådan (PHP ej exekverad)."
+            if shim_applied
+            else "Live-förhandsvisning skapad."
+        ),
         plan_id=plan_id,
         site_id=site_id,
         risk=str(plan.get("risk") or "low"),
+        forked_from=forked_from,
+        base_plan_id=forked_from,
+        variant_group=variant_group,
         path=display_path,
         preview_path=preview_route_path,
         preview_url=preview_public_url,
@@ -828,6 +1357,19 @@ def live_preview(
         focus_target=safe_focus_target,
         full_page=clean_full_page,
         visual_health=safe_visual_health,
+        visual_health_ok=visual_health_ok,
+        needs_visual_fix=needs_visual_fix,
+        preview_rendered_changes=preview_rendered_changes,
+        preview_noop_reason=None,
+        preview_hint=preview_hint,
+        preview_mode=preview_mode,
+        preview_disclaimer=preview_disclaimer,
+        new_unpreviewed_files=new_unpreviewed_files,
+        css_selector_match_counts=css_selector_match_counts,
+        keyframes_active=keyframes_active,
+        pixel_diff_ratio=pixel_diff_ratio,
+        pixel_diff_advisory=pixel_diff_advisory,
+        self_check_image_path=self_check_rel,
         synthetic_data=is_standalone,
         page_draft=draft_summary,
         overlay={
@@ -843,8 +1385,12 @@ def live_preview(
             "Sandlådeförhandsvisning av ny sida inbäddad i sajtens riktiga skal (header/footer/CSS) "
             "med syntetisk exempeldata — inga ändringar på staging eller live."
             if is_standalone
-            else "Förhandsvisning = live-HTML från sajten (GET, utan cookies) + statiska "
-            "mallfragment/CSS från arbetsytan. PHP-logik körs inte."
+            else (
+                f"{SHIM_DISCLAIMER_SV}. Sandlådeshim applicerad på live-HTML — inga ändringar på staging eller live."
+                if shim_applied
+                else "Förhandsvisning = live-HTML från sajten (GET, utan cookies) + statiska "
+                "mallfragment/CSS från arbetsytan. PHP-logik körs inte."
+            )
         ),
     )
 
@@ -928,19 +1474,27 @@ def artifact_file(
 
 
 __all__ = [
+    "PREVIEW_OVERLAY_SHIM_FILE",
+    "SHIM_DISCLAIMER_SV",
     "_call_with_supported_kwargs",
     "_load_page_draft",
+    "_load_preview_shim",
     "_load_product_edits",
     "artifact_file",
     "build_overlay_html",
     "build_variant_comparison",
     "collect_extra_css_files",
+    "compute_pixel_diff_ratio",
     "list_artifact_pngs",
     "live_preview",
     "load_workspace_json",
     "read_page_draft_meta",
     "read_preview_meta",
     "resolve_safe_preview_html_path",
+    "resolve_self_check_image_path",
     "reusable_live_baseline_dir",
     "safe_preview_html_path",
+    "save_preview_shim",
+    "self_check_image_relpath",
+    "validate_preview_shim",
 ]

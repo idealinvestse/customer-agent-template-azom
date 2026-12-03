@@ -166,8 +166,43 @@ def run_sandbox_catalog(
                 risk=risk,
             )
             return list(outcome["checks"])
-    except ReviewError:
-        return catalog_fn(kind, files, risk, artifact_dir=artifact_dir)
+    except ReviewError as exc:
+        err_code = str(exc.error_class or "SandboxError").strip() or "SandboxError"
+        err_detail = str(exc or err_code).strip()[:200]
+        fallback_rows = catalog_fn(kind, files, risk, artifact_dir=artifact_dir)
+        annotated: list[dict[str, Any]] = []
+        target_tagged = False
+        for row in fallback_rows:
+            item = dict(row) if isinstance(row, dict) else row
+            if (
+                isinstance(item, dict)
+                and item.get("job") == "browser_smoke"
+                and item.get("status") == "unavailable"
+            ):
+                item["reason"] = f"sandbox_error:{err_code}"
+                item["sandbox_error_code"] = err_code
+                item["sandbox_error_detail"] = err_detail
+                item["summary"] = (
+                    f"browser_smoke unavailable: {err_code} ({err_detail})"
+                    if err_detail and err_detail != err_code
+                    else f"browser_smoke unavailable: {err_code}"
+                )
+                target_tagged = True
+            annotated.append(item)
+        if not target_tagged:
+            for item in annotated:
+                if isinstance(item, dict) and item.get("status") == "unavailable":
+                    job_name = str(item.get("job") or "sandbox")
+                    item["reason"] = f"sandbox_error:{err_code}"
+                    item["sandbox_error_code"] = err_code
+                    item["sandbox_error_detail"] = err_detail
+                    item["summary"] = (
+                        f"{job_name} unavailable: {err_code} ({err_detail})"
+                        if err_detail and err_detail != err_code
+                        else f"{job_name} unavailable: {err_code}"
+                    )
+                    break
+        return annotated
     return catalog_fn(kind, files, risk, artifact_dir=artifact_dir)
 
 
@@ -178,6 +213,7 @@ def _maybe_run_theme_preview(
     kind: str,
     *,
     actor: str,
+    preview_path: str | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     if kind != "theme":
         return None, None
@@ -185,8 +221,9 @@ def _maybe_run_theme_preview(
 
     if not live_preview_enabled():
         return None, None
+    effective_path = str(preview_path or "").strip() or "/"
     try:
-        pv = plans_obj.live_preview(site_id, plan_id, actor=actor, path="/")
+        pv = plans_obj.live_preview(site_id, plan_id, actor=actor, path=effective_path)
         if pv.ok:
             return dict(pv.data or {}), None
         return None, str((pv.data or {}).get("error_class") or "LivePreviewFailed")
@@ -326,6 +363,14 @@ def execute_checks(
             run_id=run_id,
         )
 
+    sandbox_error_code: str | None = None
+    sandbox_error_detail: str | None = None
+    for row in results:
+        if isinstance(row, dict) and row.get("sandbox_error_code"):
+            sandbox_error_code = str(row.get("sandbox_error_code"))[:80]
+            sandbox_error_detail = str(row.get("sandbox_error_detail") or sandbox_error_code)[:200]
+            break
+
     browser_row = next(
         (r for r in results if isinstance(r, dict) and r.get("job") == "browser_smoke"),
         None,
@@ -341,11 +386,16 @@ def execute_checks(
         else []
     )
     preview_data, preview_error = _maybe_run_theme_preview(
-        plans_obj, site_id, plan_id, kind, actor=actor
+        plans_obj,
+        site_id,
+        plan_id,
+        kind,
+        actor=actor,
+        preview_path=str(plan.get("preview_path") or "").strip() or "/",
     )
 
     screenshots: list[str] = []
-    if preview_data:
+    if preview_data and preview_data.get("preview_rendered_changes") is not False:
         for name in preview_data.get("screenshots") or []:
             if isinstance(name, str) and name not in screenshots:
                 screenshots.append(name)
@@ -364,15 +414,36 @@ def execute_checks(
         "screenshot_paths": [str(artifact_dir / name) for name in screenshots],
         "sandbox_representative": rep_sandbox,
     }
+    if sandbox_error_code is not None:
+        out_extra["sandbox_error_code"] = sandbox_error_code
+        out_extra["sandbox_error_detail"] = sandbox_error_detail
+
+    preview_noop = preview_data is not None and preview_data.get("preview_rendered_changes") is False
     if preview_data is not None:
         out_extra["preview"] = preview_data
-        out_extra["preview_status"] = "ok"
-        out_extra["preview_note"] = (
-            "Live-overlay-förhandsvisning lyckades med riktiga skärmdumpar från livesajten "
-            "(lokal PHP-sandlåda är inte representativ för temat)."
-            if not rep_sandbox
-            else "Live-overlay-förhandsvisning lyckades."
+        out_extra["preview_rendered_changes"] = not preview_noop
+        out_extra["visual_health_ok"] = bool(preview_data.get("visual_health_ok", True))
+        out_extra["needs_visual_fix"] = bool(preview_data.get("needs_visual_fix", preview_noop))
+        out_extra["self_check_image_path"] = (
+            preview_data.get("self_check_image_path") if not preview_noop else None
         )
+        out_extra["new_unpreviewed_files"] = list(preview_data.get("new_unpreviewed_files") or [])
+        if preview_noop:
+            out_extra["preview_status"] = "noop"
+            out_extra["preview_noop_reason"] = preview_data.get("preview_noop_reason")
+            out_extra["preview_hint"] = preview_data.get("preview_hint")
+            out_extra["preview_note"] = str(
+                preview_data.get("preview_hint")
+                or "Ingen synlig ändring kunde renderas i statisk live-overlay."
+            )
+        else:
+            out_extra["preview_status"] = "ok"
+            out_extra["preview_note"] = (
+                "Live-overlay-förhandsvisning lyckades med riktiga skärmdumpar från livesajten "
+                "(lokal PHP-sandlåda är inte representativ för temat)."
+                if not rep_sandbox
+                else "Live-overlay-förhandsvisning lyckades."
+            )
     elif preview_error is not None:
         out_extra["preview_error"] = preview_error
         out_extra["preview_status"] = "failed"
@@ -382,10 +453,14 @@ def execute_checks(
         out_extra["preview_note"] = ""
 
     msg = (
-        "Kontrollerna är bokförda. Live-overlay-förhandsvisning skapades med riktiga skärmdumpar "
-        "från livesajten (lokal PHP-sandlåda är inte representativ för temat)."
-        if preview_data is not None and not rep_sandbox
-        else "Kontrollerna är bokförda."
+        "Kontrollerna är bokförda. Live-overlay-förhandsvisning gav inga synliga statiska ändringar."
+        if preview_noop
+        else (
+            "Kontrollerna är bokförda. Live-overlay-förhandsvisning skapades med riktiga skärmdumpar "
+            "från livesajten (lokal PHP-sandlåda är inte representativ för temat)."
+            if preview_data is not None and not rep_sandbox
+            else "Kontrollerna är bokförda."
+        )
     )
     return _ok(msg, **out_extra)
 

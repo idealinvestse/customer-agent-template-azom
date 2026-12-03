@@ -657,11 +657,11 @@ def test_live_preview_lock_reload_preserves_concurrent_attach_research(
                     "_O",
                     (),
                     {
-                        "html": "<html><body><main>Hej</main></body></html>",
+                        "html": "<html><body><style>main{color:#111;}</style><main>Hej</main></body></html>",
                         "highlight_token": "tok",
                         "hunks": [],
                         "notices": [],
-                        "injected_css_bytes": 0,
+                        "injected_css_bytes": 24,
                     },
                 )(),
                 "mode": "overlay",

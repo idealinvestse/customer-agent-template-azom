@@ -86,7 +86,7 @@ _NON_EDITABLE = _TERMINAL | frozenset(
 )
 _STAGE_OK = frozenset({"tests_passed", "review_requested", "approved_for_staging"})
 _UNREACHABLE = frozenset({"approved_for_production", "deployed", "verified"})
-_SANDBOX_ONLY_FILES = frozenset({"page_draft.json", "product_edits.json"})
+_SANDBOX_ONLY_FILES = frozenset({"page_draft.json", "product_edits.json", "preview_overlay.json"})
 _FORK_BLOCKED_STATUSES = frozenset(
     {
         "draft",
@@ -193,8 +193,12 @@ def _diff_ops(root: Path) -> list[tuple[str, str, bytes | None, bool]]:
 
 
 def _unified(root: Path) -> str:
-    base_files = dict(iter_files(root / "base"))
-    work_files = dict(iter_files(root / "work"))
+    base_files = {
+        rel: data for rel, data in iter_files(root / "base") if rel != "preview_overlay.json"
+    }
+    work_files = {
+        rel: data for rel, data in iter_files(root / "work") if rel != "preview_overlay.json"
+    }
     return unified_diff_text(base_files, work_files)
 
 
@@ -276,6 +280,10 @@ def public_plan(plan: dict[str, Any]) -> dict[str, Any]:
             item["availability"] = str(row.get("availability"))[:40]
         if row.get("reason"):
             item["reason"] = str(row.get("reason"))[:80]
+        if row.get("sandbox_error_code"):
+            item["sandbox_error_code"] = str(row.get("sandbox_error_code"))[:80]
+        if row.get("sandbox_error_detail"):
+            item["sandbox_error_detail"] = str(row.get("sandbox_error_detail"))[:200]
         if "declaration_is_not_proof" in row:
             item["declaration_is_not_proof"] = True
         if row.get("evidence_class"):
