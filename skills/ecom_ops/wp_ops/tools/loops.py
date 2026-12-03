@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import inspect
 import json
+import logging
 import os
 import re
 import secrets
@@ -138,6 +139,7 @@ if TYPE_CHECKING:
     from ecom_ops.wp_ops.agent_tools import WpAgentTools
 
 Completer = Callable[[list[dict[str, str]]], tuple[str, float]]
+logger = logging.getLogger(__name__)
 _CATALOG_DOM_PROMOTE_TOOLS: frozenset[str] = frozenset(
     {
         "wp_list_products",
@@ -679,8 +681,8 @@ class _PhaseCompleter:
                             "to_profile": "wp_code_deep",
                         }
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("on_phase_change callback failed: %s", type(exc).__name__)
         return self._complete_deep if self.in_deep_phase else self._complete
 
 
@@ -2067,6 +2069,8 @@ def run_bounded_file_tool_loop(
                 batch_meta: dict[str, Any] = {
                     "any_executed": False,
                     "max_web_elapsed": 0.0,
+                    "inflight_web_searches": 0,
+                    "inflight_web_fetches": 0,
                 }
                 rem_wall_batch = max(0.0, builder.budget.effective_max_wall_seconds - _sync_wall_elapsed())
                 item_timeouts: list[float | None] = [
@@ -2164,10 +2168,15 @@ def run_bounded_file_tool_loop(
                         wait_event.wait(timeout=wait_timeout)
                         with lock:
                             cached_out = loop_state.get_cached(t_key)
+                            if cached_out is None and r_key is not None:
+                                cached_out = loop_state.read_cache.get(r_key)
+                            if cached_out is None and w_key is not None:
+                                cached_out = loop_state.web_cache.get(w_key)
                             if cached_out is None and t_key is not None and t_key not in loop_state.inflight_events:
                                 leader_event = threading.Event()
                                 loop_state.inflight_events[t_key] = leader_event
 
+                    reserved_web_kind = ""
                     try:
                         if cached_out is None:
                             with lock:
@@ -2178,7 +2187,11 @@ def run_bounded_file_tool_loop(
                                         site_id=item_site,
                                     )
                                     return idx, out_c, json.dumps(out_c.data, separators=(",", ":")), 0.0, None, None, 0, False
-                                pre_web = builder.budget.check_web_pre_call(cname)
+                                pre_web = builder.budget.check_web_pre_call(
+                                    cname,
+                                    extra_web_searches=int(meta_ref["inflight_web_searches"]),
+                                    extra_web_fetches=int(meta_ref["inflight_web_fetches"]),
+                                )
                                 if pre_web is not None:
                                     err_t = str(pre_web.get("error_class") or "")
                                     trig = (
@@ -2187,7 +2200,11 @@ def run_bounded_file_tool_loop(
                                         else ("web_fetches" if err_t == "WebFetchBudgetExceeded" else "web_seconds")
                                     )
                                     if _try_extend_budget(trig):
-                                        pre_web = builder.budget.check_web_pre_call(cname)
+                                        pre_web = builder.budget.check_web_pre_call(
+                                            cname,
+                                            extra_web_searches=int(meta_ref["inflight_web_searches"]),
+                                            extra_web_fetches=int(meta_ref["inflight_web_fetches"]),
+                                        )
                                 if pre_web is not None:
                                     out_item = ToolOutput(pre_web, site_id=item_site)
                                     builder.budget.calls += 1
@@ -2222,6 +2239,12 @@ def run_bounded_file_tool_loop(
                                         step_retries.get(step_nums[idx], 0),
                                         False,
                                     )
+                                if cname in WEB_SEARCH_BUDGET_TOOLS:
+                                    meta_ref["inflight_web_searches"] = int(meta_ref["inflight_web_searches"]) + 1
+                                    reserved_web_kind = "search"
+                                elif cname in WEB_FETCH_BUDGET_TOOLS:
+                                    meta_ref["inflight_web_fetches"] = int(meta_ref["inflight_web_fetches"]) + 1
+                                    reserved_web_kind = "fetch"
 
                         is_cache_hit = cached_out is not None
                         is_web_cached = is_cache_hit and (
@@ -2346,6 +2369,12 @@ def run_bounded_file_tool_loop(
                                 counted_as_recovery=dec_i.counted_as_recovery,
                                 skip_read_charge=dec_i.is_continuation_chunk,
                             )
+                            if reserved_web_kind == "search":
+                                meta_ref["inflight_web_searches"] = max(0, int(meta_ref["inflight_web_searches"]) - 1)
+                                reserved_web_kind = ""
+                            elif reserved_web_kind == "fetch":
+                                meta_ref["inflight_web_fetches"] = max(0, int(meta_ref["inflight_web_fetches"]) - 1)
+                                reserved_web_kind = ""
                             s_num = step_nums[idx]
                             if is_rec_i:
                                 step_retries[s_num] = step_retries.get(s_num, 0) + 1
@@ -2369,10 +2398,16 @@ def run_bounded_file_tool_loop(
                             reads_snap = builder.budget.reads if cname in READ_BUDGET_TOOLS else None
                         return idx, out_item, encoded_item, elapsed_item, reads_snap, dec_i, retry_i, is_cache_hit
                     finally:
-                        if leader_event is not None and t_key is not None:
+                        if reserved_web_kind or (leader_event is not None and t_key is not None):
                             with lock:
-                                loop_state.inflight_events.pop(t_key, None)
-                            leader_event.set()
+                                if reserved_web_kind == "search":
+                                    meta_ref["inflight_web_searches"] = max(0, int(meta_ref["inflight_web_searches"]) - 1)
+                                elif reserved_web_kind == "fetch":
+                                    meta_ref["inflight_web_fetches"] = max(0, int(meta_ref["inflight_web_fetches"]) - 1)
+                                if leader_event is not None and t_key is not None:
+                                    loop_state.inflight_events.pop(t_key, None)
+                            if leader_event is not None:
+                                leader_event.set()
 
                 completed_file_items: dict[int, tuple[ToolOutput, str, float, int | None, CallDecision | None]] = {}
                 batch_t0 = _monotonic()

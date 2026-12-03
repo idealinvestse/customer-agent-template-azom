@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import threading
 from collections.abc import Callable, Mapping
@@ -35,6 +36,8 @@ from ecom_ops.wp_ops.tools.validation import error_payload
 
 if TYPE_CHECKING:
     from ecom_ops.agent_loop_controller import BudgetExtension, DynamicLoopController
+
+logger = logging.getLogger(__name__)
 
 TOOL_RESULT_BYTE_CAPS: dict[str, int] = {
     "web_search": WEB_SEARCH_MAX_RESULT_BYTES,
@@ -839,7 +842,13 @@ class LoopBudget:
             )
         return None
 
-    def check_web_pre_call(self, name: str) -> dict[str, Any] | None:
+    def check_web_pre_call(
+        self,
+        name: str,
+        *,
+        extra_web_searches: int = 0,
+        extra_web_fetches: int = 0,
+    ) -> dict[str, Any] | None:
         """Guard web search/fetch sub-budgets and remaining wall-time before executing."""
         is_web_search = name in WEB_SEARCH_BUDGET_TOOLS
         is_web_fetch = name in WEB_FETCH_BUDGET_TOOLS
@@ -865,7 +874,7 @@ class LoopBudget:
         if (
             is_web_search
             and max_web_searches is not None
-            and self.web_searches >= max_web_searches
+            and (self.web_searches + max(0, int(extra_web_searches))) >= max_web_searches
         ):
             err = error_payload("WebSearchBudgetExceeded")
             err["hint"] = (
@@ -877,7 +886,7 @@ class LoopBudget:
         if (
             is_web_fetch
             and max_web_fetches is not None
-            and self.web_fetches >= max_web_fetches
+            and (self.web_fetches + max(0, int(extra_web_fetches))) >= max_web_fetches
         ):
             err = error_payload("WebFetchBudgetExceeded")
             err["hint"] = (
@@ -969,8 +978,8 @@ class LoopBudget:
             if ext is not None and self.on_extension is not None:
                 try:
                     self.on_extension(ext)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("on_extension callback failed: %s", type(exc).__name__)
         if self.total_bytes + size > self.effective_max_total_bytes:
             output = ToolOutput(error_payload("ToolResultBudgetExceeded"), site_id=fallback_site_id)
             encoded = json.dumps(output.data, separators=(",", ":"))
@@ -1163,8 +1172,8 @@ class ReviewMetaTracker:
                         self.plan_variant_groups[raw_pid] = stored_vg
                         if not self.variant_group:
                             self.variant_group = stored_vg
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("variant_group lookup failed for %s: %s", raw_pid, type(exc).__name__)
 
     def _record_product_and_path(
         self,
@@ -1534,8 +1543,8 @@ class AttachmentTracker:
                     comp_path = review_plans_fn().build_variant_comparison(site_id, grouped_plans)
                     if comp_path is not None and comp_path.is_file():
                         merged.append(str(comp_path))
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("build_variant_comparison failed for %s: %s", site_id, type(exc).__name__)
         for shots in self.plan_attachments.values():
             primary = primary_attachment(shots)
             if primary and primary not in merged and len(merged) < MAX_MULTI_VARIANT_ATTACHMENTS:
