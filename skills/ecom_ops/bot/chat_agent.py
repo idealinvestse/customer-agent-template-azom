@@ -182,6 +182,17 @@ from ecom_ops.wp_ops.tools.validation import (
     parse_tool_calls as parse_tool_calls,
 )
 
+try:
+    from ecom_ops.bot.quick_replies import (
+        QUICK_REPLIES_GUIDE,
+        build_fallback_quick_replies,
+        extract_quick_replies,
+    )
+except ImportError:  # pragma: no cover - available once quick-replies-ux is merged
+    QUICK_REPLIES_GUIDE = ""
+    extract_quick_replies = None  # type: ignore[assignment]
+    build_fallback_quick_replies = None  # type: ignore[assignment]
+
 # Compatibility re-exports backed by wp_session & wp_turn (canonical registry).
 _ACTIVE_WP_REVIEW_TTL_SECONDS = wp_session.ACTIVE_WP_REVIEW_TTL_SECONDS
 _REVIEW_PLAN_ID_RE = wp_session.REVIEW_PLAN_ID_RE
@@ -613,6 +624,14 @@ class ChatResult:
     clarification: ClarificationProposal | None = None
     new_messages: list[dict[str, str]] = field(default_factory=list)
     last_research_id: str | None = None
+    quick_replies: Any = None
+    dialog_mode: str = "idle"
+    task_scratchpad: dict[str, Any] | None = None
+
+
+_FALLBACK_QUICK_REPLIES_STRIP_RE = re.compile(
+    r"(?is)<quick_replies\b[^>]*>.*?</quick_replies>"
+)
 
 
 def wants_escalate(text: str) -> bool:
@@ -3737,6 +3756,8 @@ def run_chat(
     clarification_context: str = "",
     clarification_history_label: str = "",
     image_paths: list[str] | tuple[str, ...] | None = None,
+    force_wp_continuation: bool = False,
+    quoted_reply_text: str | None = None,
 ) -> ChatResult:
     """Run one hybrid chat turn with tools, sticky context, optional LLM."""
     session = dict(session or {})
@@ -3755,6 +3776,18 @@ def run_chat(
     sticky_post_id = session.get("last_post_id") or None
     clarification_context_clean = (clarification_context or "").strip()
 
+    prepare_extra: dict[str, Any] = {}
+    for k, v in (
+        ("force_wp_continuation", bool(force_wp_continuation)),
+        ("quoted_reply_text", quoted_reply_text),
+        ("ops_intent_re", OPS_INTENT_RE),
+        ("capabilities_re", CAPABILITIES_RE),
+        ("recent_orders_re", RECENT_ORDERS_RE),
+        ("web_search_intent_re", WEB_SEARCH_INTENT_RE),
+        ("research_intent_re", RESEARCH_INTENT_RE),
+    ):
+        if _accepts_kwarg(prepare_wp_turn, k):
+            prepare_extra[k] = v
     wp_state = prepare_wp_turn(
         user_message=user_message,
         session=session,
@@ -3766,6 +3799,7 @@ def run_chat(
         extract_order_id=_extract_order_id,
         cases_intent_re=CASES_INTENT_RE,
         marketing_intent_re=MARKETING_INTENT_RE,
+        **prepare_extra,
     )
     wp_ops_context = wp_state.wp_ops_context
     has_wp_site_context = wp_state.has_wp_site_context
@@ -3961,6 +3995,11 @@ def run_chat(
     review_stage_plan_id: str | None = None
     last_research_id: str | None = None
     attachments: tuple[str, ...] = ()
+    task_scratchpad_out: dict[str, Any] | None = wp_state.task_scratchpad
+    wp_preview_rendered_changes: bool | None = None
+    wp_visual_health_ok: bool | None = None
+    quick_replies_out: Any = None
+    malformed_clarify = False
 
     def _base(**extra: Any) -> dict[str, Any]:
         return {
@@ -3989,6 +4028,9 @@ def run_chat(
             "attachments": attachments,
             "clarification": clarification_proposal,
             "last_research_id": last_research_id,
+            "quick_replies": quick_replies_out,
+            "dialog_mode": wp_state.dialog_mode,
+            "task_scratchpad": task_scratchpad_out,
             **extra,
         }
 
@@ -4199,6 +4241,12 @@ def run_chat(
         user_message=user_message,
         clarification_context=clarification_context_clean,
     )
+    if QUICK_REPLIES_GUIDE and not pre_clarify_pending:
+        tool_block = (
+            f"{tool_block}\n\n{QUICK_REPLIES_GUIDE}".strip()
+            if tool_block
+            else QUICK_REPLIES_GUIDE
+        )
 
     def _phase_kwargs() -> dict[str, Any]:
         if on_phase_change is not None and _accepts_kwarg(
@@ -4263,6 +4311,14 @@ def run_chat(
         )
         or (wp_state.is_new_page_request and wp_state.prompt_mode == "chat_wp_file")
         or wp_state.is_wp_continuation
+        or (
+            wp_state.active_review_followup
+            and wp_state.prompt_mode == "chat_wp_file"
+            and (
+                wp_state.route_decision is None
+                or bool(getattr(wp_state.route_decision, "needs_tools", True))
+            )
+        )
     )
 
     def _complete_stream(
@@ -4353,7 +4409,7 @@ def run_chat(
     if native_tools_active and has_active_tools:
         system_prompt = _strip_redundant_xml_tool_instructions(system_prompt)
     if prompt_mode == "chat_wp_file":
-        clipped_hist = _clip_history_for_profile(hist, max_turns=10, max_chars=6000, max_assistant_chars=1500)
+        clipped_hist = _clip_history_for_profile(hist, max_turns=14, max_chars=10000, max_assistant_chars=1500)
     else:
         clipped_hist = _clip_history_for_profile(hist, max_turns=16, max_chars=16000, max_assistant_chars=2000)
 
@@ -4597,6 +4653,8 @@ def run_chat(
                 not clarification_confirmed and clarify_round <= MAX_CLARIFY_ROUNDS
                 and pref.pending_action is None
             )
+        if _accepts_kwarg(dispatch_wp_tool_loop, "vision_capable"):
+            extra_wp_dispatch["vision_capable"] = wp_turn.route_supports_vision(router, route_id)
         wp_loop = dispatch_wp_tool_loop(
             content=content,
             messages=messages,
@@ -4630,6 +4688,11 @@ def run_chat(
             wp_res_id = getattr(wp_loop, "last_research_id", None)
             if wp_res_id:
                 last_research_id = str(wp_res_id).strip().lower()
+            wp_pad = getattr(wp_loop, "task_scratchpad", None)
+            if isinstance(wp_pad, dict):
+                task_scratchpad_out = wp_pad
+            wp_preview_rendered_changes = getattr(wp_loop, "preview_rendered_changes", None)
+            wp_visual_health_ok = getattr(wp_loop, "visual_health_ok", None)
         elif _parse_model_tool_call(content or "") is not None or has_tool_call_artifact(
             content or ""
         ):
@@ -4750,9 +4813,57 @@ def run_chat(
                 except Exception:
                     pass
         else:
+            malformed_clarify = True
             content = stripped_intro or (
                 "Kan du förtydliga vad du vill ändra innan jag går vidare?"
             )
+
+    # Extract trailing <quick_replies> and strip raw tags cleanly; suppress when any HITL/clarify/case button exists.
+    extracted_qr: Any = None
+    if callable(extract_quick_replies):
+        try:
+            content, extracted_qr = extract_quick_replies(content)
+        except Exception:
+            extracted_qr = None
+            content = _FALLBACK_QUICK_REPLIES_STRIP_RE.sub("", content or "").strip()
+    elif "<quick_replies" in (content or "").lower():
+        content = _FALLBACK_QUICK_REPLIES_STRIP_RE.sub("", content or "").strip()
+
+    has_special_buttons = bool(
+        offer_escalate
+        or file_stage_plan_id
+        or review_stage_plan_id
+        or pref.pending_action is not None
+        or clarification_proposal is not None
+        or case_id8
+        or suggest_ids
+    )
+    if has_special_buttons:
+        quick_replies_out = None
+    elif extracted_qr is not None:
+        quick_replies_out = extracted_qr
+    elif callable(build_fallback_quick_replies):
+        try:
+            actor_can_wp_operate = bool(resolve_actor(actor).has(Permission.WP_OPS_OPERATE))
+        except Exception:
+            actor_can_wp_operate = False
+        pending_for_qr = (
+            wp_ops_context.get("pending_wp_task")
+            if isinstance(wp_ops_context, dict)
+            else None
+        )
+        try:
+            quick_replies_out = build_fallback_quick_replies(
+                text=content,
+                actor_can_wp_operate=actor_can_wp_operate,
+                pending_wp_task=pending_for_qr if isinstance(pending_for_qr, dict) else None,
+                active_wp_review=active_wp_review_out,
+                preview_rendered_changes=wp_preview_rendered_changes,
+                visual_health_ok=wp_visual_health_ok,
+                malformed_clarify=malformed_clarify,
+            )
+        except Exception:
+            quick_replies_out = None
 
     soft_extra = False
     if (

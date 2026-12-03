@@ -157,6 +157,7 @@ class LoopProfileConfig:
     max_total_attempts: int = 16
     max_chunk_continuations_per_file: int = 4
     max_chunk_continuations_per_turn: int = 6
+    semantic_stall_threshold: int = 3
 
     @property
     def base_read_calls(self) -> int | None:
@@ -437,6 +438,10 @@ def _merge_profile(base: LoopProfileConfig, raw: Mapping[str, Any]) -> LoopProfi
             _opt_int(raw, "max_chunk_continuations_per_turn", base.max_chunk_continuations_per_turn)
             or base.max_chunk_continuations_per_turn
         ),
+        semantic_stall_threshold=(
+            _opt_int(raw, "semantic_stall_threshold", base.semantic_stall_threshold)
+            or base.semantic_stall_threshold
+        ),
     )
 
 
@@ -640,6 +645,34 @@ def _bump_float(
     return min(ceiling, current + delta)
 
 
+_SEMANTIC_SIGNAL_HINTS: dict[str, str] = {
+    "overlay_noop": (
+        "Strategiskifte (overlay_noop): Förhandsvisningen visade inga synliga ändringar "
+        "(t.ex. PHP körs inte i statisk overlay). Lägg visuell CSS/HTML i style.css eller "
+        "använd preview_shim i wp_preview_page och verifiera igen."
+    ),
+    "css_zero_matches": (
+        "Strategiskifte (css_zero_matches): Injekterade CSS-selektorer matchade 0 element "
+        "i sidans DOM. Kör wp_inspect_element för att hämta faktiska selektorer innan nästa patch."
+    ),
+    "visual_health_warning": (
+        "Strategiskifte (visual_health_warning): Förhandsvisningens visual_health flaggade "
+        "layout- eller kontrastfel. Justera CSS för desktop och mobil och kör wp_preview_page igen."
+    ),
+}
+
+
+def _semantic_hint_for(kind: str, detail: str = "") -> str:
+    base = _SEMANTIC_SIGNAL_HINTS.get(
+        kind,
+        f"Strategiskifte ({kind}): Upprepat semantiskt fel — ändra angreppssätt före nästa försök.",
+    )
+    clean_detail = " ".join(str(detail or "").split())[:120]
+    if clean_detail and clean_detail.lower() not in base.lower():
+        return f"{base} Detalj: {clean_detail}"
+    return base
+
+
 class DynamicLoopController:
     """Progress-driven dynamic budget, recovery, and anti-loop controller."""
 
@@ -806,6 +839,8 @@ class DynamicLoopController:
         self.chunked_read_continuations: dict[str, int] = {}
         self.total_chunk_continuations: int = 0
         self.attempted_mutations: set[tuple[str, str | None, str]] = set()
+        self.semantic_signals: dict[str, int] = {}
+        self.semantic_stall_history: list[str] = []
 
     # Convenience aliases for non_wp_read / fast_read callers
     @property
@@ -1345,6 +1380,46 @@ class DynamicLoopController:
         self.extension_events.append(ext)
         return ext
 
+    def record_semantic_signal(
+        self,
+        kind: str,
+        *,
+        detail: str = "",
+    ) -> CallDecision:
+        """Track semantic stalls (overlay_noop, css_zero_matches, visual_health_warning).
+
+        Returns targeted strategy-shift hints and trips a bounded ``stagnation``
+        breaker when the same semantic failure repeats ``semantic_stall_threshold``
+        times (default 3), preserving all existing hard ceilings.
+        """
+        norm_kind = str(kind or "").strip().lower() or "semantic_stall"
+        count = self.semantic_signals.get(norm_kind, 0) + 1
+        self.semantic_signals[norm_kind] = count
+        self.semantic_stall_history.append(norm_kind)
+        self.calls_since_last_progress += 1
+
+        threshold = max(2, int(self.profile.semantic_stall_threshold or 3))
+        hint = _semantic_hint_for(norm_kind, detail)
+        if count >= threshold and self.breaker_tripped is None:
+            clean_detail = " ".join(str(detail or "").split())[:80]
+            self.breaker_tripped = "stagnation"
+            self.breaker_detail = (
+                f"Upprepat semantiskt fel: {norm_kind} x{count}"
+                + (f" ({clean_detail})" if clean_detail else "")
+            )
+            return CallDecision(
+                allow_continue=False,
+                breaker_reason=self.breaker_tripped,
+                strategy_hint=hint,
+                counted_as_progress=False,
+            )
+        return CallDecision(
+            allow_continue=self.breaker_tripped is None,
+            breaker_reason=self.breaker_tripped,
+            strategy_hint=hint,
+            counted_as_progress=False,
+        )
+
     def snapshot_metrics(self) -> dict[str, Any]:
         """Return a zero-PII summary snapshot suitable for telemetry and ToolLoopResult."""
         return {
@@ -1358,6 +1433,7 @@ class DynamicLoopController:
             "breaker_tripped": self.breaker_tripped,
             "total_attempts": self.total_attempts,
             "unique_progress_count": len(self.unique_progress_keys),
+            "semantic_signals": dict(self.semantic_signals),
         }
 
 
