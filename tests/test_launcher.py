@@ -155,3 +155,31 @@ def test_launcher_autodetects_var_lib_azom_from_opt(monkeypatch):
     cfg_dir, data_dir = launcher._resolved_dirs(Path("/opt/azom-agent"))
     assert str(cfg_dir).replace("\\", "/") == "/opt/azom-agent/config"
     assert str(data_dir).replace("\\", "/") == "/var/lib/azom"
+
+
+def test_launcher_invalid_dashboard_port_and_init_env_json_purity(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("AZOM_USE_MOCK", "1")
+    monkeypatch.setenv("AZOM_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("AZOM_CONFIG_DIR", str(ROOT / "config"))
+    monkeypatch.setenv("DASHBOARD_PORT", "99999")
+
+    report = launcher.run_preflight(ROOT, mode="mock", check_ports=True)
+    dash_items = [c for c in report.checks if c.name == "Dashboard"]
+    assert len(dash_items) == 1
+    assert dash_items[0].status == "warn"
+    assert "ogiltig_port='99999'" in dash_items[0].detail
+
+    fake_root = tmp_path / "repo"
+    fake_root.mkdir()
+    (fake_root / ".env.example").write_text("AZOM_USE_MOCK=1\n", encoding="utf-8")
+    monkeypatch.setattr(launcher, "default_repo_root", lambda: fake_root)
+    monkeypatch.setenv("AZOM_CONFIG_DIR", str(ROOT / "config"))
+    monkeypatch.setenv("AZOM_DATA_DIR", str(tmp_path / "data2"))
+    monkeypatch.setenv("DASHBOARD_PORT", "8080")
+
+    rc = launcher.main(["--init-env", "--check", "--mode", "mock", "--no-port-check", "--json"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    parsed = json.loads(captured.out)
+    assert parsed["ready"] is True
+    assert ".env" in captured.err

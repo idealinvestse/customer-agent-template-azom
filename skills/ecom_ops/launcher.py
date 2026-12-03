@@ -159,7 +159,7 @@ def _port_in_use(host: str, port: int) -> bool:
     try:
         with socket.create_connection((probe_host, port), timeout=0.35):
             return True
-    except OSError:
+    except (OSError, OverflowError):
         return False
 
 
@@ -180,7 +180,8 @@ def _missing_packages(python_exe: str, packages: tuple[tuple[str, str], ...]) ->
         out = subprocess.check_output([python_exe, "-c", code, *mods], text=True, timeout=10)
         missing_mods = set(json.loads(out))
         return [pkg for mod, pkg in packages if mod in missing_mods]
-    except Exception:
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        # Fall back to current interpreter probe when target python cannot be invoked.
         return [pkg for mod, pkg in packages if importlib.util.find_spec(mod) is None]
 
 
@@ -405,12 +406,20 @@ def run_preflight(
     # 5. Dashboard
     host = (os.environ.get("DASHBOARD_HOST") or "127.0.0.1").strip()
     port_raw = (os.environ.get("DASHBOARD_PORT") or "8080").strip()
-    port = int(port_raw) if port_raw.isdigit() else 8080
+    port_valid = port_raw.isdigit() and 1 <= int(port_raw) <= 65535
+    port = int(port_raw) if port_valid else 8080
     secret_ok = _has_env("DASHBOARD_SECRET_KEY")
-    in_use = _port_in_use(host, port) if check_ports else False
-    dash_status = "fail" if (not is_mock and not secret_ok) else ("warn" if (not secret_ok or in_use) else "ok")
+    in_use = _port_in_use(host, port) if (check_ports and port_valid) else False
+    if not is_mock and not secret_ok:
+        dash_status = "fail"
+    elif not port_valid or not secret_ok or in_use:
+        dash_status = "warn"
+    else:
+        dash_status = "ok"
     dash_fix = ""
-    if not secret_ok:
+    if not port_valid:
+        dash_fix = f"Sätt giltig DASHBOARD_PORT (1-65535) i stället för {port_raw!r}."
+    elif not secret_ok:
         dash_fix = "Sätt DASHBOARD_SECRET_KEY i .env / miljövariabel."
     elif in_use:
         dash_fix = f"Port {port} svarar redan; byt DASHBOARD_PORT eller använd pågående dashboard."
@@ -421,6 +430,7 @@ def run_preflight(
             status=dash_status,
             detail=(
                 f"http://{host}:{port}, secret={'satt' if secret_ok else 'saknas'}"
+                + (f", ogiltig_port={port_raw!r}" if not port_valid else "")
                 + (", port upptagen" if in_use else "")
             ),
             fix=dash_fix,
@@ -553,7 +563,7 @@ def init_environment(root: Path | None = None) -> list[str]:
         try:
             os.chmod(env_file, 0o600)
         except OSError:
-            pass
+            pass  # Best-effort restrictive permissions on POSIX
         created.append(f"Kopierade {example.name} -> {env_file}")
     elif env_file.is_file():
         created.append(f".env finns redan: {env_file} (rördes inte)")
@@ -815,8 +825,9 @@ def main(argv: list[str] | None = None) -> int:
     root = default_repo_root()
 
     if args.init_env:
+        out_stream = sys.stderr if args.json else sys.stdout
         for msg in init_environment(root):
-            print(msg)
+            print(msg, file=out_stream)
 
     if args.smoke:
         return run_mock_smoke(root)

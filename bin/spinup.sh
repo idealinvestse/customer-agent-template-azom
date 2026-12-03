@@ -8,8 +8,12 @@ DOMAINS="no,se,dk"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --customer) CUSTOMER="$2"; shift 2 ;;
-    --domains) DOMAINS="$2"; shift 2 ;;
+    --customer)
+      [[ $# -ge 2 ]] || { echo "--customer requires a value" >&2; exit 2; }
+      CUSTOMER="$2"; shift 2 ;;
+    --domains)
+      [[ $# -ge 2 ]] || { echo "--domains requires a value" >&2; exit 2; }
+      DOMAINS="$2"; shift 2 ;;
     -h|--help)
       echo "Usage: $0 [--customer azom] [--domains no,se,dk]"
       exit 0

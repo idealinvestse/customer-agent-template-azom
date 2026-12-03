@@ -83,3 +83,39 @@ def test_cli_status(capsys):
     assert out["ok"] is True
     assert out["version"] == "3.0.0"
     assert "customer" in out
+
+
+def test_cli_validation_errors_and_redaction(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("AZOM_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("WP_BRIDGE_SECRET_AZOM_NO", "bridge-secret-token-value-1234567890")
+
+    assert main(["--mock", "kpis", "--days", "0"]) == 1
+    kpis_err = json.loads(capsys.readouterr().out)
+    assert kpis_err["ok"] is False
+    assert kpis_err["error_class"] == "ValueError"
+
+    assert main(["--mock", "healthcheck", "--timeout", "0", "--no-http"]) == 1
+    hc_err = json.loads(capsys.readouterr().out)
+    assert hc_err["ok"] is False
+    assert hc_err["error_class"] == "ValueError"
+
+    assert main(["--mock", "--actor", "oscar", "wp", "cache-flush", "--id", "mock-shop", "--scope", "post_ids", "--post-ids", "abc"]) == 1
+    cf_err = json.loads(capsys.readouterr().out)
+    assert cf_err["ok"] is False
+    assert cf_err["data"]["error_class"] == "InvalidInput"
+
+    assert main(["--mock", "--actor", "jonatan", "seo", "link-pack", "--site", "mock-shop", "--name", "Test", "--budget", "500"]) == 1
+    seo_err = json.loads(capsys.readouterr().out)
+    assert seo_err["ok"] is False
+    assert seo_err["error_class"] == "InvalidInput"
+
+    assert main(["--mock", "--actor", "jonatan", "cases", "shadow-report"]) == 1
+    rbac_err = json.loads(capsys.readouterr().out)
+    assert rbac_err["ok"] is False
+    assert rbac_err["error"] == "access_denied"
+
+    from ecom_ops.cli import _cli_error_result
+
+    assert _cli_error_result(RuntimeError("failed with bridge-secret-token-value-1234567890")) == 1
+    redacted_out = json.loads(capsys.readouterr().out)
+    assert "bridge-secret-token-value-1234567890" not in redacted_out["message"]

@@ -71,13 +71,13 @@ usage() {
 # ---------------------------------------------------------------------------
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --domain) DOMAIN="${2:-}"; shift 2 ;;
-    --proxy) PROXY_MODE="${2:-}"; shift 2 ;;
-    --repo) REPO_URL="${2:-}"; shift 2 ;;
-    --branch) REPO_BRANCH="${2:-}"; shift 2 ;;
-    --app-dir) APP_DIR="${2:-}"; shift 2 ;;
-    --user) APP_USER="${2:-}"; shift 2 ;;
-    --ssh-port) SSH_PORT="${2:-}"; shift 2 ;;
+    --domain) [[ $# -ge 2 ]] || die "--domain requires a value"; DOMAIN="${2:-}"; shift 2 ;;
+    --proxy) [[ $# -ge 2 ]] || die "--proxy requires a value"; PROXY_MODE="${2:-}"; shift 2 ;;
+    --repo) [[ $# -ge 2 ]] || die "--repo requires a value"; REPO_URL="${2:-}"; shift 2 ;;
+    --branch) [[ $# -ge 2 ]] || die "--branch requires a value"; REPO_BRANCH="${2:-}"; shift 2 ;;
+    --app-dir) [[ $# -ge 2 ]] || die "--app-dir requires a value"; APP_DIR="${2:-}"; shift 2 ;;
+    --user) [[ $# -ge 2 ]] || die "--user requires a value"; APP_USER="${2:-}"; shift 2 ;;
+    --ssh-port) [[ $# -ge 2 ]] || die "--ssh-port requires a value"; SSH_PORT="${2:-}"; shift 2 ;;
     --mock) USE_MOCK=1; shift ;;
     --no-docker) INSTALL_DOCKER=0; SKIP_DOCKER=1; shift ;;
     --no-ufw) SKIP_UFW=1; shift ;;
