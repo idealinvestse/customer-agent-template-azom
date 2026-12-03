@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
@@ -17,6 +18,7 @@ from ecom_ops.config import load_app_config
 from ecom_ops.security import redact_secrets
 
 logger = logging.getLogger(__name__)
+_lock = threading.Lock()
 
 
 class Severity(StrEnum):
@@ -71,9 +73,12 @@ def _default_store_path() -> Path:
 
 def _append_ticket(ticket: EscalationTicket, path: Path | None = None) -> Path:
     store = path or _default_store_path()
-    store.parent.mkdir(parents=True, exist_ok=True)
-    with store.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(ticket.to_dict(), ensure_ascii=False) + "\n")
+    with _lock:
+        if store.is_symlink():
+            raise OSError(f"Refusing symlinked escalation store: {store}")
+        store.parent.mkdir(parents=True, exist_ok=True)
+        with store.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(ticket.to_dict(), ensure_ascii=False) + "\n")
     return store
 
 
@@ -116,7 +121,7 @@ def telegram_notify_factory(chat_id: str | int, *, token_env: str = "TELEGRAM_BO
                 if resp.status >= 400:
                     logger.warning("Telegram notify HTTP %s", resp.status)
         except Exception as exc:
-            logger.warning("Telegram escalation notify failed: %s", exc)
+            logger.warning("Telegram escalation notify failed: %s", type(exc).__name__)
 
     return notify
 

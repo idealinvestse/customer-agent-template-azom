@@ -923,3 +923,130 @@ def test_blocked_wp_paths_unified_single_source():
     m = re.search(r"var BLOCKED_PATHS = (\[[^\n;]+\]);", html)
     assert m is not None
     assert json.loads(m.group(1)) == list(BLOCKED_WP_PATHS)
+
+
+def test_telemetry_cost_cache_invalidated_on_same_second_truncate_and_ignores_bad_rows(
+    tmp_path: Path,
+):
+    tel_path = tmp_path / "telemetry.jsonl"
+    tel = Telemetry(path=tel_path)
+    tel.record(action="llm", site="azom", cost_usd=1.25)
+    assert tel.sum_cost_usd() == pytest.approx(1.25)
+
+    # Append a malformed/NaN row and truncate back to empty within the same mtime second
+    tel_path.write_text(
+        '{"cost_usd": "bad"}\n{"cost_usd": NaN}\n{"cost_usd": 2.5}\n',
+        encoding="utf-8",
+    )
+    assert tel.sum_cost_usd() == pytest.approx(2.5)
+
+    tel_path.write_text("", encoding="utf-8")
+    assert tel.sum_cost_usd() == pytest.approx(0.0)
+
+
+def test_runtime_env_refuses_symlink_and_preserves_41_protected_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from ecom_ops.runtime_env import PROTECTED_OVERLAY_KEYS, apply_overlays
+
+    assert len(PROTECTED_OVERLAY_KEYS) == 41
+    outside = tmp_path / "outside.env"
+    outside.write_text("OPENROUTER_API_KEY=leaked-from-symlink\n", encoding="utf-8")
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    try:
+        os.symlink(outside, data_dir / "secrets.env")
+    except OSError:
+        pytest.skip("OS does not permit symlink creation without elevated privileges")
+
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    applied = apply_overlays(data_dir=data_dir)
+    assert applied == []
+    assert os.environ.get("OPENROUTER_API_KEY") is None
+
+
+def test_agent_loop_controller_unknown_dim_nan_time_and_concurrent_safety():
+    from ecom_ops.agent_loop_controller import DynamicLoopController
+
+    ctrl = DynamicLoopController("wp_file")
+    for idx in range(4):
+        ctrl.record_call(f"tool_{idx}", {"idx": idx}, ok=True, data={"ok": True})
+    assert ctrl.maybe_extend("unknown_dim") is None
+    assert ctrl.check_hard_ceilings(wall_elapsed_s=float("nan")) == "time_budget"
+
+    # Concurrent record_call / snapshot_metrics calls must not corrupt counters
+    conc = DynamicLoopController("wp_file", max_total_attempts=100)
+    errors: list[Exception] = []
+    barrier = threading.Barrier(4)
+
+    def _worker(wid: int) -> None:
+        try:
+            barrier.wait()
+            for step in range(5):
+                conc.record_call(f"tool_{wid}_{step}", {"wid": wid, "step": step}, ok=True, data={"ok": True})
+                conc.snapshot_metrics()
+        except Exception as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+    assert errors == []
+    assert conc.snapshot_metrics()["total_attempts"] == 20
+
+
+def test_llm_chat_completion_resets_last_result_and_rejects_empty_or_nan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from ecom_ops import llm
+    from ecom_ops.model_router.base import ModelResult
+
+    class _FlakyRouter:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def has_route_outside_openrouter_budget(self) -> bool:
+            return True
+
+        def complete(self, request: ModelRequest, *, telemetry: Any = None) -> ModelResult:
+            del request, telemetry
+            self.calls += 1
+            if self.calls == 1:
+                return ModelResult(content="first ok", provider="x", route_id="r1", model="m1")
+            raise ModelUnavailableError("down", code="unavailable")
+
+    router = _FlakyRouter()
+    monkeypatch.setattr(llm, "get_model_router", lambda: router)
+    content, _ = llm.chat_completion([{"role": "user", "content": "hi"}])
+    assert content == "first ok"
+    assert llm.get_last_result() is not None
+
+    with pytest.raises(ModelUnavailableError):
+        llm.chat_completion([{"role": "user", "content": "hi again"}])
+    assert llm.get_last_result() is None
+
+    assert llm._parse_classify_json('{"category": "product", "confidence": NaN}') is None
+
+    class _BlankRouter:
+        def has_route_outside_openrouter_budget(self) -> bool:
+            return True
+
+        def complete_profile(self, *args: Any, **kwargs: Any) -> ModelResult:
+            del args, kwargs
+            return ModelResult(content="   \n\t ", provider="x", route_id="r1", model="m1")
+
+    monkeypatch.setattr(llm, "get_model_router", lambda: _BlankRouter())
+    tel = Telemetry(path=tmp_path / "tel.jsonl")
+    assert (
+        llm.draft_support_with_llm(
+            customer_message="Hej",
+            category="other",
+            language="sv",
+            customer_name="Anna",
+            order_id=None,
+            telemetry=tel,
+        )
+        is None
+    )

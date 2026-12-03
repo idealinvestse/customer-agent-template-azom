@@ -10,6 +10,7 @@ Run via CLI: ``python -m ecom_ops trends --days 30``
 from __future__ import annotations
 
 import json
+import math
 import statistics
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
@@ -28,7 +29,7 @@ def _parse_ts(raw: str | None) -> datetime | None:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=UTC)
         return dt
-    except Exception:
+    except (ValueError, TypeError):
         return None
 
 
@@ -75,7 +76,9 @@ def quality_trends(
                     conf = meta.get("confidence")
                     if conf is not None:
                         try:
-                            daily_conf[day].append(float(conf))
+                            val = float(conf)
+                            if math.isfinite(val):
+                                daily_conf[day].append(val)
                         except (TypeError, ValueError):
                             pass
                 elif action in ("case_replied", "case_draft_saved"):
@@ -83,7 +86,9 @@ def quality_trends(
                     ed = meta.get("draft_edit_distance")
                     if ed is not None:
                         try:
-                            daily_edit[day].append(float(ed))
+                            val = float(ed)
+                            if math.isfinite(val):
+                                daily_edit[day].append(val)
                         except (TypeError, ValueError):
                             pass
 

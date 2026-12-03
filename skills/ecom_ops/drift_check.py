@@ -10,6 +10,7 @@ Run via CLI: ``python -m ecom_ops drift-check --days 7``
 from __future__ import annotations
 
 import json
+import math
 import statistics
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -32,7 +33,7 @@ def _parse_ts(raw: str | None) -> datetime | None:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=UTC)
         return dt
-    except Exception:
+    except (ValueError, TypeError):
         return None
 
 
@@ -82,7 +83,9 @@ def drift_check(
                     conf = meta.get("confidence")
                     if conf is not None:
                         try:
-                            confidences.append(float(conf))
+                            val = float(conf)
+                            if math.isfinite(val):
+                                confidences.append(val)
                         except (TypeError, ValueError):
                             pass
                 elif action == "llm_classify_error":

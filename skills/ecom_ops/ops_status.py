@@ -4,9 +4,15 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
+import threading
+import time
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+_WIN_RETRY_DELAYS = (0.02, 0.04, 0.06, 0.08)
 
 
 def _data_dir() -> Path:
@@ -28,6 +34,8 @@ def write_last_case_poll(
     extra: dict[str, Any] | None = None,
 ) -> Path:
     path = last_case_poll_path()
+    if path.is_symlink():
+        raise OSError(f"Refusing symlinked last_case_poll.json target: {path}")
     payload: dict[str, Any] = {
         "ok": bool(ok),
         "errors": int(errors),
@@ -37,13 +45,36 @@ def write_last_case_poll(
     }
     if extra:
         payload.update(extra)
-    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    encoded = json.dumps(payload, ensure_ascii=False)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.",
+        suffix=".tmp",
+        dir=str(path.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(encoded)
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, path)
+                break
+            except PermissionError:
+                if attempt >= 4:
+                    raise
+                time.sleep(_WIN_RETRY_DELAYS[min(attempt, len(_WIN_RETRY_DELAYS) - 1)])
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
     return path
 
 
 def read_last_case_poll() -> dict[str, Any] | None:
     path = last_case_poll_path()
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -72,7 +103,7 @@ def readiness_brief_actions(readiness: dict[str, Any]) -> list[str]:
 
 def poll_stale_threshold_sec() -> int:
     raw = os.environ.get("AZOM_POLL_STALE_SEC", "").strip()
-    if raw.isdigit():
+    if raw.isascii() and raw.isdigit():
         return max(60, int(raw))
     # Default: 15 minutes (timer is 5 min)
     return 900
@@ -103,11 +134,14 @@ def readiness_from_last_poll() -> dict[str, Any]:
         if ts.tzinfo is None:
             ts = ts.replace(tzinfo=UTC)
         age = max(0.0, (datetime.now(UTC) - ts).total_seconds())
-    except Exception:
+    except (ValueError, TypeError):
         age = None
 
     last_ok = bool(marker.get("ok", False))
-    errors = int(marker.get("errors") or 0)
+    try:
+        errors = int(marker.get("errors") or 0)
+    except (TypeError, ValueError):
+        errors = 0
     partial = bool(marker.get("partial")) or (last_ok and errors > 0)
     stale = age is None or age > threshold
     ready = last_ok and not stale and not partial

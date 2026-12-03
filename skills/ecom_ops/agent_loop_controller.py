@@ -9,13 +9,18 @@ non-WP read/web loops) can share one consistent budget, recovery, and anti-loop 
 from __future__ import annotations
 
 import json
+import logging
+import math
 import os
+import threading
 from collections import deque
 from collections.abc import Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
+
+_log = logging.getLogger(__name__)
 
 try:
     import yaml  # type: ignore[import-untyped]
@@ -362,7 +367,7 @@ def _opt_float(raw: Mapping[str, Any], key: str, default: float | None) -> float
         parsed = float(val)
     except (TypeError, ValueError):
         return default
-    return parsed if parsed >= 0.0 else default
+    return parsed if math.isfinite(parsed) and parsed >= 0.0 else default
 
 
 def _merge_profile(base: LoopProfileConfig, raw: Mapping[str, Any]) -> LoopProfileConfig:
@@ -464,7 +469,8 @@ def load_loop_profiles(config_path: str | Path | None = None) -> dict[str, LoopP
         return profiles
     try:
         loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except Exception:
+    except Exception as exc:
+        _log.warning("Failed to load loop profiles from %s: %s", path, type(exc).__name__)
         return profiles
     raw_profiles = loaded.get("profiles") if isinstance(loaded, dict) else None
     if not isinstance(raw_profiles, dict):
@@ -500,7 +506,8 @@ def load_tool_timeouts(config_path: str | Path | None = None) -> dict[str, float
         return timeouts
     try:
         loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except Exception:
+    except Exception as exc:
+        _log.warning("Failed to load tool timeouts from %s: %s", path, type(exc).__name__)
         return timeouts
     raw_timeouts = loaded.get("tool_timeouts_seconds") if isinstance(loaded, dict) else None
     if not isinstance(raw_timeouts, Mapping):
@@ -512,7 +519,7 @@ def load_tool_timeouts(config_path: str | Path | None = None) -> dict[str, float
             parsed = float(raw_val)
         except (TypeError, ValueError):
             continue
-        if parsed > 0.0:
+        if math.isfinite(parsed) and parsed > 0.0:
             timeouts[key.strip()] = parsed
     return timeouts
 
@@ -892,11 +899,13 @@ class DynamicLoopController:
         self.attempted_mutations: set[tuple[str, str | None, str]] = set()
         self.semantic_signals: dict[str, int] = {}
         self.semantic_stall_history: list[str] = []
+        self._lock = threading.RLock()
 
     @property
     def unverified_plans(self) -> set[str]:
         """Return workspace plan IDs that were mutated and not yet verified since their last mutation."""
-        return self.mutated_plans - self.verified_plans
+        with self._lock:
+            return set(self.mutated_plans - self.verified_plans)
 
     # Convenience aliases for non_wp_read / fast_read callers
     @property
@@ -913,15 +922,16 @@ class DynamicLoopController:
 
     def allow_mutation(self, tool: str, site: str | None, arguments: Mapping[str, Any]) -> bool:
         """Reserve a mutating tool call before dispatch so failed mutations are never silently replayed."""
-        args = dict(arguments)
-        target = args.pop("site_id", None) or site
-        if target is not None and not isinstance(target, str):
+        with self._lock:
+            args = dict(arguments)
+            target = args.pop("site_id", None) or site
+            if target is not None and not isinstance(target, str):
+                return True
+            key = (tool, target.strip().lower() if target else None, _canonical_args(args))
+            if key in self.attempted_mutations:
+                return False
+            self.attempted_mutations.add(key)
             return True
-        key = (tool, target.strip().lower() if target else None, _canonical_args(args))
-        if key in self.attempted_mutations:
-            return False
-        self.attempted_mutations.add(key)
-        return True
 
     def is_continuation_read(
         self,
@@ -931,17 +941,18 @@ class DynamicLoopController:
         site_id: str | None = None,
     ) -> bool:
         """Return True if ``(tool_name, arguments)`` is an eligible sequential chunk read of a truncated file."""
-        if not _is_continuation_offset(arguments):
-            return False
-        fkey = _file_identity_key(tool_name, arguments, site_id=site_id)
-        if fkey is None or fkey not in self.truncated_files:
-            return False
-        per_file = self.chunked_read_continuations.get(fkey, 0)
-        if per_file >= self.profile.max_chunk_continuations_per_file:
-            return False
-        if self.total_chunk_continuations >= self.profile.max_chunk_continuations_per_turn:
-            return False
-        return True
+        with self._lock:
+            if not _is_continuation_offset(arguments):
+                return False
+            fkey = _file_identity_key(tool_name, arguments, site_id=site_id)
+            if fkey is None or fkey not in self.truncated_files:
+                return False
+            per_file = self.chunked_read_continuations.get(fkey, 0)
+            if per_file >= self.profile.max_chunk_continuations_per_file:
+                return False
+            if self.total_chunk_continuations >= self.profile.max_chunk_continuations_per_turn:
+                return False
+            return True
 
     def check_hard_ceilings(
         self,
@@ -951,17 +962,20 @@ class DynamicLoopController:
         tool_elapsed_s: float = 0.0,
     ) -> str | None:
         """Unconditional hard-ceiling check; returns stop reason token or None."""
-        if self.breaker_tripped is not None:
-            return self.breaker_tripped
-        if self.total_attempts >= self.max_total_attempts:
-            return "hard_ceiling"
-        if calls >= self.hard_max_calls:
-            return "call_budget"
-        if self.hard_max_wall_seconds is not None and wall_elapsed_s > self.hard_max_wall_seconds:
-            return "time_budget"
-        if self.hard_max_tool_seconds is not None and tool_elapsed_s > self.hard_max_tool_seconds:
-            return "time_budget"
-        return None
+        with self._lock:
+            if self.breaker_tripped is not None:
+                return self.breaker_tripped
+            if self.total_attempts >= self.max_total_attempts:
+                return "hard_ceiling"
+            if calls >= self.hard_max_calls:
+                return "call_budget"
+            if math.isnan(wall_elapsed_s) or math.isnan(tool_elapsed_s):
+                return "time_budget"
+            if self.hard_max_wall_seconds is not None and wall_elapsed_s > self.hard_max_wall_seconds:
+                return "time_budget"
+            if self.hard_max_tool_seconds is not None and tool_elapsed_s > self.hard_max_tool_seconds:
+                return "time_budget"
+            return None
 
     def _advance_phase(self, target_phase: str) -> bool:
         if _PHASE_RANK.get(target_phase, -1) <= _PHASE_RANK.get(self.phase, -1):
@@ -1050,6 +1064,42 @@ class DynamicLoopController:
         is_cache_hit: bool = False,
     ) -> CallDecision:
         """Observe one completed tool invocation and return recovery/progress/breaker guidance."""
+        with self._lock:
+            return self._record_call_locked(
+                tool_name,
+                arguments,
+                ok=ok,
+                error_class=error_class,
+                is_empty=is_empty,
+                data=data,
+                site_id=site_id,
+                is_read_only=is_read_only,
+                is_mutating=is_mutating,
+                using_preview_bonus=using_preview_bonus,
+                wall_elapsed_s=wall_elapsed_s,
+                tool_elapsed_s=tool_elapsed_s,
+                record_attempt=record_attempt,
+                is_cache_hit=is_cache_hit,
+            )
+
+    def _record_call_locked(
+        self,
+        tool_name: str,
+        arguments: Mapping[str, Any] | None = None,
+        *,
+        ok: bool,
+        error_class: str | None = None,
+        is_empty: bool = False,
+        data: Mapping[str, Any] | None = None,
+        site_id: str | None = None,
+        is_read_only: bool | None = None,
+        is_mutating: bool = False,
+        using_preview_bonus: bool = False,
+        wall_elapsed_s: float = 0.0,
+        tool_elapsed_s: float = 0.0,
+        record_attempt: bool = True,
+        is_cache_hit: bool = False,
+    ) -> CallDecision:
         if record_attempt:
             self.total_attempts += 1
 
@@ -1322,6 +1372,22 @@ class DynamicLoopController:
         tool_elapsed_s: float = 0.0,
     ) -> BudgetExtension | None:
         """Grant one bounded, progress-earned budget extension if all safety & milestone gates pass."""
+        with self._lock:
+            return self._maybe_extend_locked(
+                trigger,
+                wall_elapsed_s=wall_elapsed_s,
+                tool_elapsed_s=tool_elapsed_s,
+            )
+
+    def _maybe_extend_locked(
+        self,
+        trigger: str,
+        *,
+        wall_elapsed_s: float = 0.0,
+        tool_elapsed_s: float = 0.0,
+    ) -> BudgetExtension | None:
+        if not math.isfinite(wall_elapsed_s) or not math.isfinite(tool_elapsed_s):
+            return None
         dim = _TRIGGER_TO_DIM.get(str(trigger or "").strip().lower(), str(trigger or "").strip().lower())
         if dim in self.override_locks:
             return None
@@ -1444,7 +1510,7 @@ class DynamicLoopController:
             "wall_seconds": (new_wall_s or 0.0) > (old_wall_s or 0.0),
             "total_bytes": (new_bytes or 0) > (old_bytes or 0),
         }
-        if not changed.get(dim, True):
+        if not changed.get(dim, False):
             return None
 
         self.effective_max_calls = new_calls
@@ -1502,49 +1568,51 @@ class DynamicLoopController:
         breaker when the same semantic failure repeats ``semantic_stall_threshold``
         times (default 3), preserving all existing hard ceilings.
         """
-        norm_kind = str(kind or "").strip().lower() or "semantic_stall"
-        count = self.semantic_signals.get(norm_kind, 0) + 1
-        self.semantic_signals[norm_kind] = count
-        self.semantic_stall_history.append(norm_kind)
-        self.calls_since_last_progress += 1
+        with self._lock:
+            norm_kind = str(kind or "").strip().lower() or "semantic_stall"
+            count = self.semantic_signals.get(norm_kind, 0) + 1
+            self.semantic_signals[norm_kind] = count
+            self.semantic_stall_history.append(norm_kind)
+            self.calls_since_last_progress += 1
 
-        threshold = max(2, int(self.profile.semantic_stall_threshold or 3))
-        hint = _semantic_hint_for(norm_kind, detail)
-        if count >= threshold and self.breaker_tripped is None:
-            clean_detail = " ".join(str(detail or "").split())[:80]
-            self.breaker_tripped = "stagnation"
-            self.breaker_detail = (
-                f"Upprepat semantiskt fel: {norm_kind} x{count}"
-                + (f" ({clean_detail})" if clean_detail else "")
-            )
+            threshold = max(2, int(self.profile.semantic_stall_threshold or 3))
+            hint = _semantic_hint_for(norm_kind, detail)
+            if count >= threshold and self.breaker_tripped is None:
+                clean_detail = " ".join(str(detail or "").split())[:80]
+                self.breaker_tripped = "stagnation"
+                self.breaker_detail = (
+                    f"Upprepat semantiskt fel: {norm_kind} x{count}"
+                    + (f" ({clean_detail})" if clean_detail else "")
+                )
+                return CallDecision(
+                    allow_continue=False,
+                    breaker_reason=self.breaker_tripped,
+                    strategy_hint=hint,
+                    counted_as_progress=False,
+                )
             return CallDecision(
-                allow_continue=False,
+                allow_continue=self.breaker_tripped is None,
                 breaker_reason=self.breaker_tripped,
                 strategy_hint=hint,
                 counted_as_progress=False,
             )
-        return CallDecision(
-            allow_continue=self.breaker_tripped is None,
-            breaker_reason=self.breaker_tripped,
-            strategy_hint=hint,
-            counted_as_progress=False,
-        )
 
     def snapshot_metrics(self) -> dict[str, Any]:
         """Return a zero-PII summary snapshot suitable for telemetry and ToolLoopResult."""
-        return {
-            "profile": self.profile_name,
-            "phase": self.phase,
-            "effective_max_calls": self.effective_max_calls,
-            "hard_max_calls": self.hard_max_calls,
-            "extensions_used": self.extensions_used,
-            "extension_reasons": [ev.reason for ev in self.extension_events],
-            "recovery_retries": self.recovery_retries_used,
-            "breaker_tripped": self.breaker_tripped,
-            "total_attempts": self.total_attempts,
-            "unique_progress_count": len(self.unique_progress_keys),
-            "semantic_signals": dict(self.semantic_signals),
-        }
+        with self._lock:
+            return {
+                "profile": self.profile_name,
+                "phase": self.phase,
+                "effective_max_calls": self.effective_max_calls,
+                "hard_max_calls": self.hard_max_calls,
+                "extensions_used": self.extensions_used,
+                "extension_reasons": [ev.reason for ev in self.extension_events],
+                "recovery_retries": self.recovery_retries_used,
+                "breaker_tripped": self.breaker_tripped,
+                "total_attempts": self.total_attempts,
+                "unique_progress_count": len(self.unique_progress_keys),
+                "semantic_signals": dict(self.semantic_signals),
+            }
 
 
 __all__ = [

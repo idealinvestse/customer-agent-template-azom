@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,7 +28,7 @@ def _config_dir() -> Path:
 
 def load_yaml(name: str) -> dict[str, Any]:
     path = _config_dir() / name
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         raise FileNotFoundError(f"Config not found: {path}")
     with path.open(encoding="utf-8") as fh:
         data = yaml.safe_load(fh) or {}
@@ -38,7 +39,7 @@ def load_yaml(name: str) -> dict[str, Any]:
 
 def load_json(name: str) -> dict[str, Any]:
     path = _config_dir() / name
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         raise FileNotFoundError(f"Config not found: {path}")
     with path.open(encoding="utf-8") as fh:
         data = json.load(fh)
@@ -92,6 +93,8 @@ def load_app_config() -> AppConfig:
         customer_meta = {}
 
     openrouter_cap = float(limits_raw.get("openrouter_cap", 100))
+    if not math.isfinite(openrouter_cap) or openrouter_cap < 0:
+        openrouter_cap = 100.0
     customer = SiteConfig(
         customer=validate_site(str(sites.get("customer", "azom"))),
         domains=[str(d) for d in sites.get("domains", [])],
@@ -105,7 +108,7 @@ def load_app_config() -> AppConfig:
         escalation_code_edit=str(escalation.get("code_edit", "oscar")),
     )
     warn_ratio = float(limits_raw.get("openrouter_warn_ratio", 0.8))
-    if warn_ratio <= 0 or warn_ratio > 1:
+    if not math.isfinite(warn_ratio) or warn_ratio <= 0 or warn_ratio > 1:
         warn_ratio = 0.8
     limits = LimitsConfig(
         openrouter_cap=openrouter_cap,

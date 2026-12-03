@@ -3,7 +3,9 @@
 import pytest
 
 from ecom_ops.security import (
+    SECRET_ENV_KEYS,
     SecurityError,
+    assert_no_path_traversal,
     is_critical_ssh_command,
     is_ssh_allowlisted,
     redact_secrets,
@@ -56,3 +58,65 @@ def test_redact_secrets():
     assert red["token"] == "***REDACTED***"
     assert red["nested"]["api_key"] == "***REDACTED***"
     assert red["nested"]["ok"] == 1
+
+
+def test_redact_secrets_google_gsc_and_dynamic_wp_woo_env_values(monkeypatch):
+    for key in (
+        "WORDPRESS_APP_PASSWORD",
+        "GOOGLE_ADS_DEVELOPER_TOKEN",
+        "GOOGLE_OAUTH_ACCESS_TOKEN",
+        "GOOGLE_OAUTH_REFRESH_TOKEN",
+        "GSC_OAUTH_CLIENT_SECRET",
+        "GSC_OAUTH_ACCESS_TOKEN",
+        "GSC_OAUTH_REFRESH_TOKEN",
+    ):
+        assert key in SECRET_ENV_KEYS
+
+    monkeypatch.setenv("GOOGLE_ADS_DEVELOPER_TOKEN", "dev_token_secret_xyz")
+    monkeypatch.setenv("GSC_OAUTH_ACCESS_TOKEN", "gsc_access_secret_123")
+    monkeypatch.setenv("GOOGLE_OAUTH_REFRESH_TOKEN", "google_refresh_secret_456")
+    monkeypatch.setenv("WP_SECRET_AZOM_NO", "azom:wp_app_pw_98765432")
+    monkeypatch.setenv("WP_BRIDGE_SECRET_AZOM_NO", "bridge_hmac_secret_abcdef")
+    monkeypatch.setenv("WOO_SECRET_AZOM_NO", "ck_1234567890abcdef:cs_fedcba0987654321")
+    monkeypatch.setenv("GSC_OAUTH_CLIENT_ID", "public-client-id-12345")
+
+    dict_red = redact_secrets(
+        (
+            {"GOOGLE_ADS_DEVELOPER_TOKEN": "raw-dev-val", "wp_bridge_secret_custom": "raw-bridge"},
+            {"GSC_OAUTH_CLIENT_ID": "public-client-id-12345"},
+        )
+    )
+    assert dict_red[0]["GOOGLE_ADS_DEVELOPER_TOKEN"] == "***REDACTED***"
+    assert dict_red[0]["wp_bridge_secret_custom"] == "***REDACTED***"
+    assert dict_red[1]["GSC_OAUTH_CLIENT_ID"] == "public-client-id-12345"
+
+    raw_msg = (
+        "upstream failed with dev_token_secret_xyz and gsc_access_secret_123 and "
+        "google_refresh_secret_456 plus wp_app_pw_98765432, bridge_hmac_secret_abcdef, "
+        "cs_fedcba0987654321; client=public-client-id-12345"
+    )
+    scrubbed = redact_secrets(raw_msg)
+    for secret in (
+        "dev_token_secret_xyz",
+        "gsc_access_secret_123",
+        "google_refresh_secret_456",
+        "wp_app_pw_98765432",
+        "bridge_hmac_secret_abcdef",
+        "cs_fedcba0987654321",
+    ):
+        assert secret not in scrubbed
+    assert "public-client-id-12345" in scrubbed
+
+
+def test_security_validators_reject_non_str_and_drive_relative_paths():
+    for fn, bad in (
+        (validate_order_status, None),
+        (validate_site, 123),
+        (validate_email, None),
+        (assert_no_path_traversal, None),
+        (assert_no_path_traversal, "C:relative.txt"),
+    ):
+        with pytest.raises(SecurityError):
+            fn(bad)
+    assert is_ssh_allowlisted(None) is False  # type: ignore[arg-type]
+    assert is_critical_ssh_command(None) is True  # type: ignore[arg-type]

@@ -53,6 +53,7 @@ SECRET_ENV_KEYS = (
     "WOO_CONSUMER_KEY",
     "WOO_CONSUMER_SECRET",
     "WP_APP_PASSWORD",
+    "WORDPRESS_APP_PASSWORD",
     "WOO_WEBHOOK_SECRET",
     "SSH_PRIVATE_KEY",
     "SSH_PASSWORD",
@@ -74,7 +75,13 @@ SECRET_ENV_KEYS = (
     "DASHBOARD_OSCAR_PASSWORD_HASH",
     "DASHBOARD_SECRET_KEY",
     "GOOGLE_OAUTH_CLIENT_SECRET",
+    "GOOGLE_OAUTH_ACCESS_TOKEN",
+    "GOOGLE_OAUTH_REFRESH_TOKEN",
+    "GOOGLE_ADS_DEVELOPER_TOKEN",
     "GA4_MEASUREMENT_API_SECRET",
+    "GSC_OAUTH_CLIENT_SECRET",
+    "GSC_OAUTH_ACCESS_TOKEN",
+    "GSC_OAUTH_REFRESH_TOKEN",
     "METRICS_SCRAPE_TOKEN",
     "PARALLEL_API_KEY",
     "EXA_API_KEY",
@@ -82,6 +89,15 @@ SECRET_ENV_KEYS = (
     "TAVILY_API_KEY",
     "SEARXNG_API_KEY",
     "XAI_API_KEY",
+)
+
+_SECRET_ENV_KEYS_UPPER = frozenset(k.upper() for k in SECRET_ENV_KEYS)
+SECRET_ENV_PREFIXES = (
+    "WP_SECRET_",
+    "WP_BRIDGE_SECRET_",
+    "WOO_SECRET_",
+    "WOO_CONSUMER_",
+    "WP_APP_PASSWORD_",
 )
 
 _ORDER_ID_RE = re.compile(r"^\d{1,12}$")
@@ -115,6 +131,8 @@ def validate_order_id(order_id: str | int) -> str:
 
 
 def validate_order_status(status: str) -> str:
+    if not isinstance(status, str):
+        raise SecurityError(f"Invalid order status: {status!r}")
     normalized = status.strip().lower()
     if normalized not in ALLOWED_ORDER_STATUSES:
         raise SecurityError(
@@ -124,6 +142,8 @@ def validate_order_status(status: str) -> str:
 
 
 def validate_site(site: str) -> str:
+    if not isinstance(site, str):
+        raise SecurityError(f"Invalid site id: {site!r}")
     s = site.strip().lower()
     if not _SITE_RE.match(s):
         raise SecurityError(f"Invalid site id: {site!r}")
@@ -131,6 +151,8 @@ def validate_site(site: str) -> str:
 
 
 def validate_email(email: str) -> str:
+    if not isinstance(email, str):
+        raise SecurityError(f"Invalid email: {email!r}")
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in email):
         raise SecurityError(f"Invalid email: {email!r}")
     e = email.strip()
@@ -174,14 +196,49 @@ _SAFE_TOKEN_COUNTER_KEYS = frozenset(
 )
 
 
+def is_secret_env_key(name: str) -> bool:
+    """Return True when ``name`` is an explicit or prefix-matched secret env var."""
+    upper = str(name or "").strip().upper()
+    if not upper:
+        return False
+    if upper in _SECRET_ENV_KEYS_UPPER or upper.startswith(SECRET_ENV_PREFIXES):
+        return True
+    if upper.startswith(("GSC_OAUTH_", "GOOGLE_OAUTH_")):
+        return "SECRET" in upper or "TOKEN" in upper
+    return False
+
+
+def collect_env_secret_values() -> list[str]:
+    """Collect active secret values (>= 8 chars) from process env for text scrubbing."""
+    values: list[str] = []
+    seen: set[str] = set()
+    for env_key, env_val in os.environ.items():
+        if not is_secret_env_key(env_key):
+            continue
+        raw = str(env_val or "").strip()
+        if not raw:
+            continue
+        if len(raw) >= 8 and raw not in seen:
+            seen.add(raw)
+            values.append(raw)
+        if ":" in raw:
+            for part in raw.split(":"):
+                p = part.strip()
+                if len(p) >= 8 and p not in seen:
+                    seen.add(p)
+                    values.append(p)
+    return values
+
+
 def redact_secrets(payload: Any) -> Any:
     """Recursively redact known secret keys from logs/telemetry.
 
-    Matches both substring patterns (SECRET/PASSWORD/TOKEN/API_KEY/PRIVATE_KEY)
-    and the explicit ``SECRET_ENV_KEYS`` allowlist (covers keys like
-    ``WOO_CONSUMER_KEY`` that lack the substring markers). Exact numeric LLM
-    usage counters (e.g. ``prompt_tokens``) are preserved so token telemetry is
-    observable without exposing credential tokens.
+    Matches both substring patterns (SECRET/PASSWORD/TOKEN/API_KEY/PRIVATE_KEY),
+    the explicit ``SECRET_ENV_KEYS`` allowlist (covers keys like
+    ``WOO_CONSUMER_KEY`` that lack the substring markers), and dynamic prefixes
+    (``WP_SECRET_*``, ``WP_BRIDGE_SECRET_*``, ``WOO_SECRET_*``). Exact numeric
+    LLM usage counters (e.g. ``prompt_tokens``) are preserved so token telemetry
+    is observable without exposing credential tokens.
     """
     if isinstance(payload, dict):
         out = {}
@@ -210,26 +267,33 @@ def redact_secrets(payload: Any) -> Any:
                 )
             ):
                 out[k] = "***REDACTED***"
-            elif key_str in SECRET_ENV_KEYS:
+            elif is_secret_env_key(key_upper):
                 out[k] = "***REDACTED***"
             else:
                 out[k] = redact_secrets(v)
         return out
     if isinstance(payload, list):
         return [redact_secrets(x) for x in payload]
+    if isinstance(payload, tuple):
+        return tuple(redact_secrets(x) for x in payload)
     if isinstance(payload, str):
         from ecom_ops.wp_ops.credentials import redact_secret_text
 
-        return redact_secret_text(payload)
+        env_secrets = collect_env_secret_values()
+        return redact_secret_text(payload, extra_secrets=env_secrets or None)
     return payload
 
 
 def is_ssh_allowlisted(command: str) -> bool:
+    if not isinstance(command, str):
+        return False
     cmd = " ".join(command.strip().split())
     return cmd in SSH_ALLOWLIST
 
 
 def is_critical_ssh_command(command: str) -> bool:
+    if not isinstance(command, str):
+        return True
     if is_ssh_allowlisted(command):
         return False
     for pattern in CRITICAL_SSH_PATTERNS:
@@ -240,14 +304,16 @@ def is_critical_ssh_command(command: str) -> bool:
 
 
 def assert_no_path_traversal(path: str) -> str:
+    if not isinstance(path, str):
+        raise SecurityError(f"Path traversal blocked: {path!r}")
     if "\x00" in path:
         raise SecurityError(f"Path traversal blocked: {path!r}")
     if ".." in path.replace("\\", "/").split("/"):
         raise SecurityError(f"Path traversal blocked: {path!r}")
     if path.startswith("~"):
         raise SecurityError(f"Absolute path not allowed: {path!r}")
-    if os.path.isabs(path):
-        # Absolute paths allowed only if under controlled workspace via env
+    if os.path.isabs(path) or os.path.splitdrive(path)[0]:
+        # Absolute / drive-qualified paths allowed only if under controlled workspace via env
         workspace = os.environ.get("AZOM_WORKSPACE", "")
         if workspace:
             real_ws = os.path.realpath(workspace)
