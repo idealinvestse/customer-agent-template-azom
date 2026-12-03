@@ -498,9 +498,26 @@ def triage_cases_keyboard(case_id8s: list[str]) -> dict[str, Any] | None:
     return actions_to_telegram_markup(actions) if actions else None
 
 
+def _clip_utf8_bytes(text: str, max_bytes: int) -> str:
+    """Clip ``text`` so its UTF-8 encoding does not exceed ``max_bytes``."""
+    raw = str(text or "")
+    if len(raw.encode("utf-8")) <= max_bytes:
+        return raw
+    out: list[str] = []
+    used = 0
+    for ch in raw:
+        b = len(ch.encode("utf-8"))
+        if used + b > max_bytes:
+            break
+        out.append(ch)
+        used += b
+    return "".join(out)
+
+
 def order_status_confirm_actions(order_id: str, status: str) -> ActionMarkup:
-    oid = str(order_id)[:12]
-    st = str(status)[:20]
+    oid = _clip_utf8_bytes(str(order_id)[:12], 16)
+    max_status_bytes = max(1, 64 - len(f"order:set:{oid}:".encode()))
+    st = _clip_utf8_bytes(str(status)[:20], max_status_bytes)
     return ActionMarkup(
         rows=[
             [
@@ -512,12 +529,13 @@ def order_status_confirm_actions(order_id: str, status: str) -> ActionMarkup:
 
 
 def order_status_confirm_keyboard(order_id: str, status: str) -> dict[str, Any]:
+    actions = order_status_confirm_actions(order_id, status)
     return (
-        actions_to_telegram_markup(order_status_confirm_actions(order_id, status))
+        actions_to_telegram_markup(actions)
         or inline_keyboard(
             [
                 [
-                    (f"Bekräfta {order_id[:12]}→{status[:20]}", f"order:set:{order_id[:12]}:{status[:20]}"),
+                    (actions.rows[0][0].label, actions.rows[0][0].payload or "order:cancel"),
                     ("Avbryt", "order:cancel"),
                 ]
             ]
@@ -526,7 +544,7 @@ def order_status_confirm_keyboard(order_id: str, status: str) -> dict[str, Any]:
 
 
 def product_desc_confirm_actions(product_id: str, *, publish: bool = False) -> ActionMarkup:
-    pid = str(product_id or "0")[:12]
+    pid = _clip_utf8_bytes(str(product_id or "0")[:12], 16)
     flag = "1" if publish else "0"
     return ActionMarkup(
         rows=[
@@ -539,14 +557,15 @@ def product_desc_confirm_actions(product_id: str, *, publish: bool = False) -> A
 
 
 def product_desc_confirm_keyboard(product_id: str, *, publish: bool = False) -> dict[str, Any]:
+    actions = product_desc_confirm_actions(product_id, publish=publish)
     return (
-        actions_to_telegram_markup(product_desc_confirm_actions(product_id, publish=publish))
+        actions_to_telegram_markup(actions)
         or inline_keyboard(
             [
                 [
                     (
                         f"Generera produkt {str(product_id or '0')[:12]}",
-                        f"product:desc:{str(product_id or '0')[:12]}:{1 if publish else 0}",
+                        actions.rows[0][0].payload or "product:cancel",
                     ),
                     ("Avbryt", "product:cancel"),
                 ]

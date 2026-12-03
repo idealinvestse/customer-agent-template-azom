@@ -925,3 +925,54 @@ def test_tampered_quick_reply_proposal_never_executes_slash_or_mutators(
     r = handler.handle_callback(42, f"qr:{prop['proposal_id']}:1")
     assert "ogiltigt" in r.text.lower() or "blockerades" in r.text.lower()
     assert called == []
+
+
+def test_safe_text_stream_preserves_closed_code_fence_before_quick_replies() -> None:
+    from ecom_ops.bot.chat_stream import _SafeTextStream
+
+    raw = (
+        "Här är CSS-förslaget:\n"
+        "```css\n"
+        ".btn { color: red; }\n"
+        "```\n"
+        '<quick_replies>[{"label":"Testa","reply":"Testa i sandlådan"}]</quick_replies>'
+    )
+    expected = "Här är CSS-förslaget:\n```css\n.btn { color: red; }\n```"
+    for step in (1, 5, 19):
+        emitted: list[str] = []
+        clears = {"n": 0}
+        stream = _SafeTextStream(
+            emitted.append,
+            lambda e=emitted: e.clear(),
+            lambda e=emitted, c=clears: (e.clear(), c.__setitem__("n", c["n"] + 1)),
+        )
+        for i in range(0, len(raw), step):
+            stream.push(raw[i : i + step])
+        stream.finish(raw)
+        assert "".join(emitted).rstrip() == expected
+        assert clears["n"] == 0
+
+
+def test_safe_text_stream_strips_unclosed_fence_wrapping_quick_replies() -> None:
+    from ecom_ops.bot.chat_stream import _SafeTextStream
+
+    raw = (
+        "Här är alternativen.\n"
+        "```\n"
+        '<quick_replies>[{"label":"Visa mer","reply":"Visa fler detaljer"}]</quick_replies>'
+    )
+    for step in (1, 4, 17):
+        emitted: list[str] = []
+        clears = {"n": 0}
+        stream = _SafeTextStream(
+            emitted.append,
+            lambda e=emitted: e.clear(),
+            lambda e=emitted, c=clears: (e.clear(), c.__setitem__("n", c["n"] + 1)),
+        )
+        for i in range(0, len(raw), step):
+            stream.push(raw[i : i + step])
+        stream.finish(raw)
+        joined = "".join(emitted)
+        assert "```" not in joined
+        assert joined.rstrip() == "Här är alternativen."
+        assert clears["n"] == 0

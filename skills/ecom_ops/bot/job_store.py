@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -20,6 +21,8 @@ from ecom_ops.bot.progress_events import sanitize_status_fragment
 from ecom_ops.bot.steer_router import decide_message_routing
 from ecom_ops.bot.telegram_oauth import is_ephemeral_oauth_message
 from ecom_ops.wp_ops.page_review_intent import is_page_review
+
+log = logging.getLogger(__name__)
 
 MAX_STEERS_PER_JOB = 3
 MAX_QUEUED_PER_CHAT = 12
@@ -120,6 +123,7 @@ def research_jobs_summary_for_peer(
     pid = str(peer_id or "").strip()
     if not ch or not pid:
         return []
+    rstore = None
     try:
         from ecom_ops.rbac import AccessDenied
         from ecom_ops.research.store import ResearchStore
@@ -131,8 +135,15 @@ def research_jobs_summary_for_peer(
         jobs = rstore.list_jobs(actor=actor, limit=50)
     except (AccessDenied, sqlite3.Error, OSError, ValueError):
         return []
-    except Exception:
+    except Exception as exc:
+        log.warning("Research jobs summary failed (%s)", type(exc).__name__)
         return []
+    finally:
+        if rstore is not None and callable(getattr(rstore, "close", None)):
+            try:
+                rstore.close()
+            except Exception as exc:
+                log.debug("ResearchStore close skipped (%s)", type(exc).__name__)
 
     chat_ref = f"chat:{ch}:{pid}"
     lim = max(1, min(int(limit), 50))
@@ -308,6 +319,10 @@ class TelegramJobStore:
             conn.execute("PRAGMA busy_timeout=10000")
             conn.execute("PRAGMA foreign_keys=ON")
             yield conn
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
         finally:
             conn.close()
 
@@ -1081,7 +1096,12 @@ class TelegramJobStore:
                                         actor=actor_name,
                                     )
                                     steer_ok = True
-                                except Exception:
+                                except Exception as exc:
+                                    log.warning(
+                                        "Research steer failed for %s (%s)",
+                                        decision.target_job_id,
+                                        type(exc).__name__,
+                                    )
                                     steer_ok = False
                             if steer_ok:
                                 self._begin(conn)
@@ -1550,28 +1570,35 @@ class TelegramJobStore:
                 (now + lease_seconds, now, self.owner),
             )
 
-    def recover_after_restart(self) -> dict[str, int]:
+    def _recover_jobs(
+        self,
+        *,
+        where_sql: str,
+        update_guard_sql: str = "",
+        event_type: str,
+        queued_msg: str,
+        recon_msg: str,
+    ) -> dict[str, int]:
         now = _now()
         counts = {"queued": 0, "reconciliation": 0}
         with self._connection() as conn:
             self._begin(conn)
             rows = conn.execute(
-                "SELECT job_id,kind,side_effect_started FROM bot_jobs "
-                "WHERE state='running' AND (lease_until IS NULL OR lease_until<?)",
+                f"SELECT job_id,kind,side_effect_started FROM bot_jobs WHERE {where_sql}",
                 (now,),
             ).fetchall()
             for row in rows:
                 if row["kind"] == "action" and row["side_effect_started"]:
                     state = "needs_reconciliation"
-                    event = "Åtgärden behöver stämmas av efter omstart"
+                    event = recon_msg
                     counts["reconciliation"] += 1
                 else:
                     state = "queued"
-                    event = "Jobbet återupptas efter omstart"
+                    event = queued_msg
                     counts["queued"] += 1
                 conn.execute(
                     "UPDATE bot_jobs SET state=?,lease_owner=NULL,lease_until=NULL,"
-                    "updated_at=? WHERE job_id=?",
+                    f"updated_at=? WHERE job_id=?{update_guard_sql}",
                     (state, now, row["job_id"]),
                 )
                 if state == "queued":
@@ -1579,47 +1606,29 @@ class TelegramJobStore:
                         "UPDATE bot_job_steers SET consumed_at=NULL WHERE job_id=?",
                         (row["job_id"],),
                     )
-                self._event(conn, row["job_id"], "recovered", event)
+                self._event(conn, row["job_id"], event_type, event)
             conn.commit()
         if counts["queued"] > 0:
             self.notify_work()
         return counts
 
+    def recover_after_restart(self) -> dict[str, int]:
+        return self._recover_jobs(
+            where_sql="state='running' AND (lease_until IS NULL OR lease_until<?)",
+            event_type="recovered",
+            queued_msg="Jobbet återupptas efter omstart",
+            recon_msg="Åtgärden behöver stämmas av efter omstart",
+        )
+
     def recover_expired_jobs(self) -> dict[str, int]:
         """Recover jobs whose worker lease expired without an orderly restart."""
-        now = _now()
-        counts = {"queued": 0, "reconciliation": 0}
-        with self._connection() as conn:
-            self._begin(conn)
-            rows = conn.execute(
-                "SELECT job_id,kind,side_effect_started FROM bot_jobs "
-                "WHERE state='running' AND lease_until<?",
-                (now,),
-            ).fetchall()
-            for row in rows:
-                if row["kind"] == "action" and row["side_effect_started"]:
-                    state = "needs_reconciliation"
-                    event = "Åtgärden behöver stämmas av efter att arbetslåset löpte ut"
-                    counts["reconciliation"] += 1
-                else:
-                    state = "queued"
-                    event = "Jobbet köas om efter att arbetslåset löpte ut"
-                    counts["queued"] += 1
-                conn.execute(
-                    "UPDATE bot_jobs SET state=?,lease_owner=NULL,lease_until=NULL,"
-                    "updated_at=? WHERE job_id=? AND state='running'",
-                    (state, now, row["job_id"]),
-                )
-                if state == "queued":
-                    conn.execute(
-                        "UPDATE bot_job_steers SET consumed_at=NULL WHERE job_id=?",
-                        (row["job_id"],),
-                    )
-                self._event(conn, row["job_id"], "lease_recovered", event)
-            conn.commit()
-        if counts["queued"] > 0:
-            self.notify_work()
-        return counts
+        return self._recover_jobs(
+            where_sql="state='running' AND lease_until<?",
+            update_guard_sql=" AND state='running'",
+            event_type="lease_recovered",
+            queued_msg="Jobbet köas om efter att arbetslåset löpte ut",
+            recon_msg="Åtgärden behöver stämmas av efter att arbetslåset löpte ut",
+        )
 
     def active_job(self, chat_id: str | int) -> dict[str, Any] | None:
         with self._connection() as conn:
@@ -2211,6 +2220,14 @@ class TelegramJobStore:
             if bound_actor and bound_actor != actor.strip().lower():
                 conn.commit()
                 return "wrong_actor", None
+            allowed_raw = payload_dict.get("allowed_actors")
+            if isinstance(allowed_raw, list) and allowed_raw:
+                allowed_set = {
+                    str(a).strip().lower() for a in allowed_raw if str(a or "").strip()
+                }
+                if allowed_set and actor.strip().lower() not in allowed_set:
+                    conn.commit()
+                    return "wrong_actor", None
             cur = conn.execute(
                 "UPDATE bot_proposals SET state='consumed', consumed_at=? "
                 "WHERE proposal_id=? AND state='open'",
@@ -2220,6 +2237,26 @@ class TelegramJobStore:
             if cur.rowcount != 1:
                 return "already_used", None
         return "ok", self._proposal(row)
+
+    def cancel_callback_proposal(
+        self,
+        chat_id: str | int,
+        callback_key: str,
+    ) -> int:
+        """Cancel open bound callback proposals matching ``(chat_id, callback_key)``."""
+        key = str(callback_key or "").strip()
+        if not key:
+            return 0
+        now = _now()
+        with self._connection() as conn:
+            self._begin(conn)
+            changed = conn.execute(
+                "UPDATE bot_proposals SET state='cancelled', consumed_at=? "
+                "WHERE chat_id=? AND callback_key=? AND state='open'",
+                (now, str(chat_id), key),
+            ).rowcount
+            conn.commit()
+        return int(changed or 0)
 
     def get_proposal(
         self, proposal_id: str, *, chat_id: str | int | None = None
@@ -2510,6 +2547,7 @@ class TelegramJobStore:
         now = _now()
         cutoff = now - max(60, retention_seconds)
         with self._connection() as conn:
+            self._begin(conn)
             conn.execute(
                 "DELETE FROM telegram_inbox WHERE created_at<? AND state!='control'",
                 (cutoff,),
@@ -2536,4 +2574,6 @@ class TelegramJobStore:
                 "OR job_id NOT IN (SELECT job_id FROM bot_jobs WHERE state='running')",
                 (now,),
             )
-            return int(cur.rowcount)
+            deleted = int(cur.rowcount)
+            conn.commit()
+            return deleted

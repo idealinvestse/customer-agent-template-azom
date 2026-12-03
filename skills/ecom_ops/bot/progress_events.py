@@ -11,11 +11,15 @@ Security invariants (SOUL.md / AGENTS.md):
 
 from __future__ import annotations
 
+import logging
 import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any
+
+log = logging.getLogger(__name__)
+
 
 _SECRET_KV_RE = re.compile(
     r"(?i)\b(token|access_token|refresh_token|id_token|api_key|apikey|secret|"
@@ -420,8 +424,8 @@ def emit_progress(
             text = " ".join(str(event or "").split())[:420]
             if text:
                 callback(text)
-    except Exception:
-        pass
+    except Exception as exc:
+        log.debug("Progress callback failed (%s)", type(exc).__name__)
 
 
 _MODEL_PHASE_LABELS = {

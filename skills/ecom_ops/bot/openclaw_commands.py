@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -19,6 +20,8 @@ from ecom_ops.bot.reply import BotReply
 from ecom_ops.bot.store import ConversationStore, clamp_messages
 from ecom_ops.rbac import Permission
 from ecom_ops.security import mask_email
+
+log = logging.getLogger(__name__)
 
 HandlerFn = Callable[["CommandContext"], str | BotReply]
 
@@ -592,8 +595,8 @@ def cmd_brief(ctx: CommandContext) -> str:
                     f"Stuck top: {top.id[:8]} · {top.status} · "
                     f"{top.category or '?'}"
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning("Daily brief CaseService.list_open failed (%s)", type(exc).__name__)
         kpis = support_kpis_last_days(days=7)
         age = ready.get("last_poll_age_sec")
         age_s = f"{int(age)}s" if isinstance(age, (int, float)) else "—"

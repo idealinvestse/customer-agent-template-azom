@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import logging
 import os
 import re
 import signal
@@ -61,6 +62,8 @@ from ecom_ops.bot.telegram_transport import (
     send_photo,
     telegram_api_post,
 )
+
+log = logging.getLogger(__name__)
 
 _INBOX_MEDIA_TTL_SECONDS = 24 * 3600
 _SAFE_CHAT_DIR_RE = re.compile(r"[^A-Za-z0-9_-]")
@@ -127,8 +130,8 @@ def _maybe_watch_xai_login(
                 if snap.get("status") in {"finished", "failed"}:
                     try:
                         _send_reply(token, chat_id, format_xai_login_reply(snap, started=False))
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _record_poller_error("telegram_xai_watch", exc, label="send_reply")
                     return
         finally:
             with _XAI_WATCH_LOCK:
@@ -346,8 +349,8 @@ def _ingest_inbound_media(
             try:
                 if not store.acknowledge_ephemeral_update(int(update_id)):
                     return [], True
-            except Exception:
-                pass
+            except Exception as exc:
+                _record_poller_error("telegram_media", exc, label="ack_ephemeral")
         try:
             _send_reply(token, chat_id, reply, reply_to_message_id=msg_id)
         except Exception as exc:
@@ -713,8 +716,8 @@ class _LiveTelegramTurn:
                     status_message_id=self.status_message_id,
                     answer_message_ids=self.answer_message_ids,
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("save_message_ids skipped for %s (%s)", self.job_id, type(exc).__name__)
 
     def _cancel_timers_locked(self) -> None:
         self.timer.cancel()
@@ -858,8 +861,8 @@ class _LiveTelegramTurn:
         self._last_event_at = now
         try:
             self.job_store.add_event(self.job_id, "progress", summary)
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("add_event skipped for %s (%s)", self.job_id, type(exc).__name__)
 
     @mark_event_consumer
     def on_progress(self, item: ProgressEvent | str) -> None:
@@ -1330,8 +1333,8 @@ def _deliver_job_result(token: str, store: TelegramJobStore, job: dict) -> bool:
                 summary = str(ev.get("summary") or "").strip()
                 if summary:
                     live.board.record(summary)
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("Loading job events skipped for %s (%s)", job_id, type(exc).__name__)
         job_state = str(job.get("state") or "completed")
         synced = live.finish(
             reply,
@@ -1346,8 +1349,8 @@ def _deliver_job_result(token: str, store: TelegramJobStore, job: dict) -> bool:
             if callable(record_attempt):
                 try:
                     _call_supported(record_attempt, job_id)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.warning("record_delivery_attempt failed for %s (%s)", job_id, type(exc).__name__)
         return synced
     finally:
         _release_delivery(job_id)
@@ -1551,8 +1554,12 @@ def _process_job(
                         if db_lock_acquired and callable(release_lock):
                             try:
                                 _invoke_resource_lock_fn(release_lock, lock_key, job_id)
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                log.warning(
+                                    "release_resource_lock failed for %s (%s)",
+                                    lock_key,
+                                    type(exc).__name__,
+                                )
             elif job.get("kind") == "page_review":
                 from ecom_ops.bot.page_review_job import run_page_review_job
 
@@ -1671,8 +1678,12 @@ def _process_job(
                     if callable(record_attempt):
                         try:
                             _call_supported(record_attempt, job_id)
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            log.warning(
+                                "record_delivery_attempt failed for %s (%s)",
+                                job_id,
+                                type(exc).__name__,
+                            )
         except Exception:
             # Result and Telegram message ids remain in SQLite for outbox retry.
             print(f"Telegram job {job_id[:8]} delivery deferred", file=sys.stderr)
@@ -1686,8 +1697,8 @@ def _process_job(
     if "oauth" in trigger_txt or "xai" in trigger_txt or "x.ai" in trigger_txt or "grok" in trigger_txt:
         try:
             _maybe_watch_xai_login(token, chat_id, stopped=stopped)
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("xAI login watcher skipped (%s)", type(exc).__name__)
 
 
 def _worker(token: str, handler: BotHandler, store: TelegramJobStore, stopped: threading.Event) -> None:
@@ -1785,8 +1796,8 @@ def _update_session_research_ids(
         try:
             update_atomic(chat_id, _mutate)
             return
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("update_atomic research_ids fallback (%s)", type(exc).__name__)
     append_atomic = getattr(conv_store, "append_turn_atomic", None)
     if callable(append_atomic):
         try:
@@ -1801,8 +1812,8 @@ def _update_session_research_ids(
                     "recent_research_ids": updated_recent[:5],
                 },
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning("Failed updating session research_ids (%s)", type(exc).__name__)
 
 
 def _format_research_terminal_reply(
@@ -1940,6 +1951,7 @@ def _sync_research_updates(
 ) -> dict[str, int]:
     """Mirror ``research_events`` onto Telegram LiveStatusBoard cards and deliver terminal briefs."""
     data_dir = _resolve_store_data_dir(store)
+    created_rstore = False
     if research_store is None:
         db_path = data_dir / "research_jobs.sqlite3"
         if not db_path.is_file():
@@ -1950,6 +1962,7 @@ def _sync_research_updates(
             path=db_path,
             artifacts_dir=data_dir / "research_artifacts",
         )
+        created_rstore = True
 
     limiter = rate_limiter if rate_limiter is not None else _DEFAULT_RATE_LIMITER
     board_map = boards if boards is not None else _RESEARCH_BOARDS
@@ -1957,76 +1970,112 @@ def _sync_research_updates(
     mirrored = 0
     delivered = 0
 
-    with _RESEARCH_SYNC_LOCK:
-        try:
-            jobs = _list_telegram_research_jobs(research_store)
-        except Exception as exc:
-            print(f"Research sync list error ({type(exc).__name__})", file=sys.stderr)
-            return {"mirrored": 0, "delivered": 0}
-
-        now = time.monotonic()
-        for job in jobs:
-            rid = str(job.research_id)
-            chat_id = str(job.peer_id)
-            status = str(job.status or "").lower()
-            raw_mid = job.status_message_id
-            status_mid = (
-                int(raw_mid)
-                if isinstance(raw_mid, str) and raw_mid.strip().isdigit()
-                else (raw_mid if isinstance(raw_mid, int) and not isinstance(raw_mid, bool) else None)
-            )
-
-            board = board_map.get(rid)
-            if board is None:
-                topic = job.spec.topic if job.spec is not None else ""
-                board = LiveStatusBoard(
-                    job_id=rid,
-                    task_id=rid,
-                    kind="research",
-                    title=sanitize_status_fragment(topic, max_len=72),
-                )
-                board_map[rid] = board
-
-            last_seq = seq_map.get(rid, 0)
+    try:
+        with _RESEARCH_SYNC_LOCK:
             try:
-                events = research_store.list_events(rid, since_seq=last_seq, limit=50)
-            except Exception:
-                events = []
+                jobs = _list_telegram_research_jobs(research_store)
+            except Exception as exc:
+                print(f"Research sync list error ({type(exc).__name__})", file=sys.stderr)
+                return {"mirrored": 0, "delivered": 0}
 
-            had_new_events = False
-            for ev in events:
-                ev_seq = int(ev.get("seq") or 0)
-                if ev_seq > last_seq:
-                    last_seq = ev_seq
-                board.record(progress_event_from_research_event(ev))
-                had_new_events = True
-            seq_map[rid] = last_seq
+            now = time.monotonic()
+            for job in jobs:
+                rid = str(job.research_id)
+                chat_id = str(job.peer_id)
+                status = str(job.status or "").lower()
+                raw_mid = job.status_message_id
+                status_mid = (
+                    int(raw_mid)
+                    if isinstance(raw_mid, str) and raw_mid.strip().isdigit()
+                    else (raw_mid if isinstance(raw_mid, int) and not isinstance(raw_mid, bool) else None)
+                )
 
-            if status in _RESEARCH_ACTIVE_STATUSES:
-                if status_mid is None:
-                    allowed, _wait = limiter.try_acquire_edit(chat_id)
-                    if allowed:
-                        try:
-                            res = call_telegram_api(
-                                _api,
-                                token,
-                                "sendMessage",
-                                chat_id=chat_id,
-                                text=board.render(),
-                                _http_timeout=4,
-                            )
-                            new_mid = _LiveTelegramTurn._message_id(res)
-                            if new_mid is not None:
-                                status_mid = new_mid
-                                research_store.update_progress(rid, status_message_id=str(new_mid))
+                board = board_map.get(rid)
+                if board is None:
+                    topic = job.spec.topic if job.spec is not None else ""
+                    board = LiveStatusBoard(
+                        job_id=rid,
+                        task_id=rid,
+                        kind="research",
+                        title=sanitize_status_fragment(topic, max_len=72),
+                    )
+                    board_map[rid] = board
+
+                last_seq = seq_map.get(rid, 0)
+                try:
+                    events = research_store.list_events(rid, since_seq=last_seq, limit=50)
+                except Exception:
+                    events = []
+
+                had_new_events = False
+                for ev in events:
+                    ev_seq = int(ev.get("seq") or 0)
+                    if ev_seq > last_seq:
+                        last_seq = ev_seq
+                    board.record(progress_event_from_research_event(ev))
+                    had_new_events = True
+                seq_map[rid] = last_seq
+
+                if status in _RESEARCH_ACTIVE_STATUSES:
+                    if status_mid is None:
+                        allowed, _wait = limiter.try_acquire_edit(chat_id)
+                        if allowed:
+                            try:
+                                res = call_telegram_api(
+                                    _api,
+                                    token,
+                                    "sendMessage",
+                                    chat_id=chat_id,
+                                    text=board.render(),
+                                    _http_timeout=4,
+                                )
+                                new_mid = _LiveTelegramTurn._message_id(res)
+                                if new_mid is not None:
+                                    status_mid = new_mid
+                                    research_store.update_progress(rid, status_message_id=str(new_mid))
+                                    mirrored += 1
+                            except TelegramApiError as exc:
+                                if exc.status_code == 429 and exc.retry_after:
+                                    limiter.record_retry_after(chat_id, exc.retry_after)
+                            except Exception as exc:
+                                log.debug("Research status send skipped for %s (%s)", rid, type(exc).__name__)
+                    elif had_new_events:
+                        allowed, _wait = limiter.try_acquire_edit(chat_id)
+                        if allowed:
+                            try:
+                                call_telegram_api(
+                                    _api,
+                                    token,
+                                    "editMessageText",
+                                    chat_id=chat_id,
+                                    message_id=status_mid,
+                                    text=board.render(),
+                                    _http_timeout=4,
+                                )
                                 mirrored += 1
-                        except TelegramApiError as exc:
-                            if exc.status_code == 429 and exc.retry_after:
-                                limiter.record_retry_after(chat_id, exc.retry_after)
-                        except Exception:
-                            pass
-                elif had_new_events:
-                    allowed, _wait = limiter.try_acquire_edit(chat_id)
+                            except TelegramApiError as exc:
+                                if exc.status_code == 429 and exc.retry_after:
+                                    limiter.record_retry_after(chat_id, exc.retry_after)
+                                elif is_missing_message_error(exc.status_code, exc.description):
+                                    status_mid = None
+                                    try:
+                                        research_store.update_progress(rid, status_message_id="")
+                                    except Exception as clr_exc:
+                                        log.debug("Clear status_message_id failed for %s (%s)", rid, type(clr_exc).__name__)
+                            except Exception as exc:
+                                log.debug("Research status edit skipped for %s (%s)", rid, type(exc).__name__)
+                    continue
+
+                if status not in _RESEARCH_TERMINAL_STATUSES:
+                    continue
+
+                if status_mid is not None and (had_new_events or not board.terminal_line):
+                    board.mark_finished(
+                        ok=status in {"completed", "partial"},
+                        cancelled=(status == "cancelled"),
+                        error_class=job.error_class,
+                    )
+                    allowed, _wait = limiter.try_acquire_edit(chat_id, force=True)
                     if allowed:
                         try:
                             call_telegram_api(
@@ -2038,7 +2087,6 @@ def _sync_research_updates(
                                 text=board.render(),
                                 _http_timeout=4,
                             )
-                            mirrored += 1
                         except TelegramApiError as exc:
                             if exc.status_code == 429 and exc.retry_after:
                                 limiter.record_retry_after(chat_id, exc.retry_after)
@@ -2046,92 +2094,64 @@ def _sync_research_updates(
                                 status_mid = None
                                 try:
                                     research_store.update_progress(rid, status_message_id="")
-                                except Exception:
-                                    pass
-                        except Exception:
-                            pass
-                continue
+                                except Exception as clr_exc:
+                                    log.debug("Clear status_message_id failed for %s (%s)", rid, type(clr_exc).__name__)
+                        except Exception as exc:
+                            log.debug("Research terminal status edit skipped for %s (%s)", rid, type(exc).__name__)
 
-            if status not in _RESEARCH_TERMINAL_STATUSES:
-                continue
+                if str(job.delivery_state or "pending") != "pending":
+                    board_map.pop(rid, None)
+                    seq_map.pop(rid, None)
+                    _RESEARCH_DELIVERY_BACKOFF.pop(rid, None)
+                    continue
 
-            if status_mid is not None and (had_new_events or not board.terminal_line):
-                board.mark_finished(
-                    ok=status in {"completed", "partial"},
-                    cancelled=(status == "cancelled"),
-                    error_class=job.error_class,
-                )
-                allowed, _wait = limiter.try_acquire_edit(chat_id, force=True)
-                if allowed:
+                attempts_done, next_at = _RESEARCH_DELIVERY_BACKOFF.get(rid, (0, 0.0))
+                if now < next_at:
+                    continue
+
+                brief_payload: dict[str, Any] | None = None
+                if status in {"completed", "partial"}:
                     try:
-                        call_telegram_api(
-                            _api,
-                            token,
-                            "editMessageText",
-                            chat_id=chat_id,
-                            message_id=status_mid,
-                            text=board.render(),
-                            _http_timeout=4,
-                        )
-                    except TelegramApiError as exc:
-                        if exc.status_code == 429 and exc.retry_after:
-                            limiter.record_retry_after(chat_id, exc.retry_after)
-                        elif is_missing_message_error(exc.status_code, exc.description):
-                            status_mid = None
-                            try:
-                                research_store.update_progress(rid, status_message_id="")
-                            except Exception:
-                                pass
+                        loaded = research_store.read_brief(rid)
+                        if isinstance(loaded, dict) and loaded.get("ok"):
+                            brief_payload = loaded
                     except Exception:
-                        pass
+                        brief_payload = None
 
-            if str(job.delivery_state or "pending") != "pending":
-                board_map.pop(rid, None)
-                seq_map.pop(rid, None)
-                _RESEARCH_DELIVERY_BACKOFF.pop(rid, None)
-                continue
-
-            attempts_done, next_at = _RESEARCH_DELIVERY_BACKOFF.get(rid, (0, 0.0))
-            if now < next_at:
-                continue
-
-            brief_payload: dict[str, Any] | None = None
-            if status in {"completed", "partial"}:
+                reply = _format_research_terminal_reply(job, brief_payload)
                 try:
-                    loaded = research_store.read_brief(rid)
-                    if isinstance(loaded, dict) and loaded.get("ok"):
-                        brief_payload = loaded
-                except Exception:
-                    brief_payload = None
-
-            reply = _format_research_terminal_reply(job, brief_payload)
-            try:
-                _send_reply(token, chat_id, reply, reply_to_message_id=status_mid)
-                research_store.update_progress(rid, delivery_state="delivered")
-                _update_session_research_ids(handler, chat_id, rid)
-                _RESEARCH_DELIVERY_BACKOFF.pop(rid, None)
-                board_map.pop(rid, None)
-                seq_map.pop(rid, None)
-                delivered += 1
-            except Exception as exc:
-                next_attempts = attempts_done + 1
-                if next_attempts >= 8:
-                    try:
-                        research_store.update_progress(rid, delivery_state="failed")
-                    except Exception:
-                        pass
+                    _send_reply(token, chat_id, reply, reply_to_message_id=status_mid)
+                    research_store.update_progress(rid, delivery_state="delivered")
+                    _update_session_research_ids(handler, chat_id, rid)
                     _RESEARCH_DELIVERY_BACKOFF.pop(rid, None)
                     board_map.pop(rid, None)
                     seq_map.pop(rid, None)
-                else:
-                    delay = min(4.0 * (2 ** (next_attempts - 1)), 300.0)
-                    _RESEARCH_DELIVERY_BACKOFF[rid] = (next_attempts, now + delay)
-                print(
-                    f"Research {rid} delivery deferred ({type(exc).__name__})",
-                    file=sys.stderr,
-                )
+                    delivered += 1
+                except Exception as exc:
+                    next_attempts = attempts_done + 1
+                    if next_attempts >= 8:
+                        try:
+                            research_store.update_progress(rid, delivery_state="failed")
+                        except Exception as upd_exc:
+                            log.warning("Failed marking research %s failed (%s)", rid, type(upd_exc).__name__)
+                        _RESEARCH_DELIVERY_BACKOFF.pop(rid, None)
+                        board_map.pop(rid, None)
+                        seq_map.pop(rid, None)
+                    else:
+                        delay = min(4.0 * (2 ** (next_attempts - 1)), 300.0)
+                        _RESEARCH_DELIVERY_BACKOFF[rid] = (next_attempts, now + delay)
+                    print(
+                        f"Research {rid} delivery deferred ({type(exc).__name__})",
+                        file=sys.stderr,
+                    )
 
-    return {"mirrored": mirrored, "delivered": delivered}
+        return {"mirrored": mirrored, "delivered": delivered}
+    finally:
+        if created_rstore and callable(getattr(research_store, "close", None)):
+            try:
+                research_store.close()
+            except Exception as exc:
+                log.debug("ResearchStore close skipped (%s)", type(exc).__name__)
 
 
 def _control_reply(
@@ -2435,13 +2455,13 @@ def _delivery_worker(
                         ),
                     )
                     store.mark_reconciliation_notified(item["job_id"])
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _record_poller_error("telegram_delivery", exc, label="reconciliation_notify")
             for job in store.undelivered_results(limit=5):
                 try:
                     _deliver_job_result(token, store, job)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _record_poller_error("telegram_delivery", exc, label="deliver_job_result")
             if handler is not None and research_db.is_file():
                 try:
                     if research_store is None:
@@ -2451,14 +2471,16 @@ def _delivery_worker(
                             path=research_db,
                             artifacts_dir=data_dir / "research_artifacts",
                         )
+                        if callable(getattr(research_store, "close", None)):
+                            stack.callback(research_store.close)
                         r_session_fn = getattr(research_store, "daemon_read_session", None)
                         if callable(r_session_fn):
                             stack.enter_context(r_session_fn())
                     _sync_research_updates(
                         token, handler, store, research_store=research_store
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _record_poller_error("telegram_delivery", exc, label="sync_research")
             stopped.wait(2)
 
 
@@ -2567,8 +2589,8 @@ def _run_poller_maintenance(
         store.purge()
         try:
             cleanup_old_inbox_media()
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("cleanup_old_inbox_media skipped (%s)", type(exc).__name__)
     return True
 
 
@@ -2887,8 +2909,8 @@ def main() -> int:
         if research_pool is not None:
             try:
                 research_pool.stop(timeout=2.0)
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("research_pool.stop skipped (%s)", type(exc).__name__)
         heartbeat.join(timeout=1.0)
         store.release_poller_lease()
     if lease_lost.is_set():

@@ -594,3 +594,113 @@ def test_continue_flow_forwards_callbacks_and_atomic_turn_preserves_pending(env_
     assert after.get("flow") == "pending_action"
     assert (after.get("slots") or {}).get("proposal_id") == "pr-aaaaaaaaaaaa"
     assert len(after.get("messages") or []) == 2
+
+
+def test_job_store_allowed_actors_and_cancel_callback_proposal(tmp_path):
+    store = TelegramJobStore(tmp_path / "jobs.sqlite3")
+    try:
+        store.bind_callback_proposal(
+            "100",
+            "wpreview:stg_ok:wr-123456789abc",
+            actor="",
+            target_id="wr-123456789abc",
+            payload={
+                "plan_id": "wr-123456789abc",
+                "site_id": "azom-no",
+                "work_sha256": "b" * 64,
+                "allowed_actors": ["jonatan", "oscar"],
+            },
+        )
+        store.bind_callback_proposal(
+            "100",
+            "wpreview:stg_no:wr-123456789abc",
+            actor="",
+            target_id="wr-123456789abc",
+            payload={
+                "plan_id": "wr-123456789abc",
+                "site_id": "azom-no",
+                "work_sha256": "b" * 64,
+                "allowed_actors": ["jonatan", "oscar"],
+            },
+        )
+
+        # Agent must NOT be able to consume an allowed_actors=['jonatan','oscar'] proposal
+        status_agent, prop_agent = store.consume_callback_proposal(
+            "100", "wpreview:stg_ok:wr-123456789abc", actor="agent"
+        )
+        assert status_agent == "wrong_actor"
+        assert prop_agent is None
+
+        # Jonatan can consume stg_ok, and cancelling sibling stg_no marks it cancelled
+        status_ok, prop_ok = store.consume_callback_proposal(
+            "100", "wpreview:stg_ok:wr-123456789abc", actor="jonatan"
+        )
+        assert status_ok == "ok"
+        assert prop_ok is not None
+        assert (
+            store.cancel_callback_proposal("100", "wpreview:stg_no:wr-123456789abc")
+            == 1
+        )
+        status_no, _ = store.consume_callback_proposal(
+            "100", "wpreview:stg_no:wr-123456789abc", actor="oscar"
+        )
+        assert status_no == "already_used"
+    finally:
+        store.close()
+
+
+def test_task_scratchpad_hard_1500_byte_budget_and_utf8_callback_limits():
+    import json
+
+    from ecom_ops.bot.dialog_state import (
+        TASK_SCRATCHPAD_MAX_BYTES,
+        build_task_scratchpad,
+    )
+    from ecom_ops.bot.reply import order_status_confirm_actions, product_desc_confirm_actions
+
+    pad = build_task_scratchpad(
+        plan_id="wr-123456789abc",
+        site_id="azom-no",
+        preview_path="/" + "åäö-" * 44,
+        focus_selector="." + "sektion-åäö-" * 10,
+        goal="Förbättra designen åäö " * 8,
+        theme_slug="storefront-child-theme-" + "x" * 50,
+        read_files=[f"themes/azom/inc/fil-{i}-åäö.php" for i in range(8)],
+        template="templates/single-product-åäö.php",
+        active_selectors=[f".hero-åäö-{i} > .cta-knapp" for i in range(6)],
+        modified_files=[f"themes/azom/assets/css/style-{i}-åäö.css" for i in range(8)],
+        preview_rendered_changes=False,
+        preview_noop_reason="ingen visuell ändring åäö " * 4,
+        visual_health_ok=False,
+        check_status="passed",
+        attempts_log=[
+            {"step": f"wp_step_{i}", "summary": "Försök med åäö " * 8, "outcome": "noop"}
+            for i in range(5)
+        ],
+    )
+    encoded_bytes = len(json.dumps(pad, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    assert encoded_bytes <= TASK_SCRATCHPAD_MAX_BYTES
+
+    ord_actions = order_status_confirm_actions("123456789012345", "åäö-pågående-status-lång")
+    prod_actions = product_desc_confirm_actions("987654321098765", publish=True)
+    for act in (ord_actions, prod_actions):
+        for row in act.rows:
+            for btn in row:
+                if btn.payload:
+                    assert len(btn.payload.encode("utf-8")) <= 64
+
+
+def test_telegram_conversation_store_wal_and_rollback(tmp_path):
+    from ecom_ops.bot.store import TelegramConversationStore
+
+    db_path = tmp_path / "conv.sqlite3"
+    cstore = TelegramConversationStore(db_path)
+    with cstore._connection() as conn:
+        mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+    assert str(mode).lower() == "wal"
+
+    cstore.set(42, {"session": {"last_market": "azom.se"}, "messages": []})
+    with pytest.raises(RuntimeError):
+        cstore.update_atomic(42, lambda _st: (_ for _ in ()).throw(RuntimeError("boom")))
+    preserved = cstore.get(42) or {}
+    assert (preserved.get("session") or {}).get("last_market") == "azom.se"

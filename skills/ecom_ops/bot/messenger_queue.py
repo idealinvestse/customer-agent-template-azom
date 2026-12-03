@@ -79,8 +79,8 @@ def _within_messenger_24h_window(
                     candidates.append(float(row[0]))
             finally:
                 conn.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning("Messenger 24h window DB check failed (%s)", type(exc).__name__)
 
     state_path = data_dir / "messenger_state.json"
     if state_path.is_file():
@@ -89,8 +89,8 @@ def _within_messenger_24h_window(
             st = conv.get(peer_id)
             if isinstance(st, dict) and st.get("updated_at") is not None:
                 candidates.append(float(st["updated_at"]))
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning("Messenger 24h window state check failed (%s)", type(exc).__name__)
 
     if not candidates:
         return False
@@ -154,6 +154,7 @@ def build_messenger_research_completion_reply(
     brief_payload: dict[str, Any] = {}
     if status in {"completed", "partial"}:
         rstore = store
+        created_rstore = False
         if rstore is None and (base / "research_jobs.sqlite3").is_file():
             from ecom_ops.research.store import ResearchStore
 
@@ -161,13 +162,21 @@ def build_messenger_research_completion_reply(
                 path=base / "research_jobs.sqlite3",
                 artifacts_dir=base / "research_artifacts",
             )
+            created_rstore = True
         if rstore is not None:
             try:
                 loaded = rstore.read_brief(rid)
                 if isinstance(loaded, dict) and loaded.get("ok"):
                     brief_payload = loaded
-            except Exception:
+            except Exception as exc:
+                log.warning("Messenger brief read failed for %s (%s)", rid, type(exc).__name__)
                 brief_payload = {}
+            finally:
+                if created_rstore and callable(getattr(rstore, "close", None)):
+                    try:
+                        rstore.close()
+                    except Exception as exc:
+                        log.debug("ResearchStore close skipped (%s)", type(exc).__name__)
 
     brief = brief_payload.get("brief") if isinstance(brief_payload.get("brief"), dict) else {}
     header = "🔎 Delvis research klar" if status == "partial" else "🔎 Research klar"
@@ -228,8 +237,8 @@ def _update_messenger_session_research_ids(
             return state
 
         conv.update_atomic(peer_id, _mutate)
-    except Exception:
-        pass
+    except Exception as exc:
+        log.warning("Messenger session research_id update failed (%s)", type(exc).__name__)
 
 
 def _delivery_result_succeeded(item: Any) -> bool:
@@ -264,6 +273,7 @@ def deliver_messenger_research_completion(
     base = Path(data_dir) if data_dir is not None else Path(os.environ.get("AZOM_DATA_DIR", ".azom-data"))
     rid = str(getattr(job, "research_id", "") or "")
     rstore = store
+    created_rstore = False
     if rstore is None and (base / "research_jobs.sqlite3").is_file():
         from ecom_ops.research.store import ResearchStore
 
@@ -271,35 +281,51 @@ def deliver_messenger_research_completion(
             path=base / "research_jobs.sqlite3",
             artifacts_dir=base / "research_artifacts",
         )
+        created_rstore = True
 
-    if not _within_messenger_24h_window(
-        peer_id,
-        data_dir=base,
-        job_created_at=getattr(job, "created_at", None),
-        now_ts=now_ts,
-    ):
-        if rstore is not None:
+    try:
+        if not _within_messenger_24h_window(
+            peer_id,
+            data_dir=base,
+            job_created_at=getattr(job, "created_at", None),
+            now_ts=now_ts,
+        ):
+            if rstore is not None:
+                try:
+                    rstore.update_progress(rid, delivery_state="expired_window")
+                except Exception as exc:
+                    log.warning(
+                        "Failed marking Messenger research %s expired_window (%s)",
+                        rid,
+                        type(exc).__name__,
+                    )
+            return None
+
+        reply = build_messenger_research_completion_reply(job, data_dir=base, store=rstore)
+        tok = (
+            page_token
+            if page_token is not None
+            else ((os.environ.get("MESSENGER_PAGE_ACCESS_TOKEN") or "").strip() or None)
+        )
+        is_dry = dry_run if dry_run is not None else (not tok)
+        results = send_bot_reply(peer_id, reply, page_token=tok, dry_run=is_dry)
+        _update_messenger_session_research_ids(peer_id, rid, data_dir=base)
+        if rstore is not None and results and all(_delivery_result_succeeded(r) for r in results):
             try:
-                rstore.update_progress(rid, delivery_state="expired_window")
-            except Exception:
-                pass
-        return None
-
-    reply = build_messenger_research_completion_reply(job, data_dir=base, store=rstore)
-    tok = (
-        page_token
-        if page_token is not None
-        else ((os.environ.get("MESSENGER_PAGE_ACCESS_TOKEN") or "").strip() or None)
-    )
-    is_dry = dry_run if dry_run is not None else (not tok)
-    results = send_bot_reply(peer_id, reply, page_token=tok, dry_run=is_dry)
-    _update_messenger_session_research_ids(peer_id, rid, data_dir=base)
-    if rstore is not None and results and all(_delivery_result_succeeded(r) for r in results):
-        try:
-            rstore.update_progress(rid, delivery_state="delivered")
-        except Exception:
-            pass
-    return results
+                rstore.update_progress(rid, delivery_state="delivered")
+            except Exception as exc:
+                log.warning(
+                    "Failed marking Messenger research %s delivered (%s)",
+                    rid,
+                    type(exc).__name__,
+                )
+        return results
+    finally:
+        if created_rstore and rstore is not None and callable(getattr(rstore, "close", None)):
+            try:
+                rstore.close()
+            except Exception as exc:
+                log.debug("ResearchStore close skipped (%s)", type(exc).__name__)
 
 
 def on_messenger_research_complete(
@@ -342,7 +368,6 @@ class MessengerJobQueue:
         conn = sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False)
         try:
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA busy_timeout=5000")
             yield conn
             if conn.in_transaction:
@@ -356,6 +381,7 @@ class MessengerJobQueue:
 
     def _init_db(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS messenger_jobs (
@@ -567,62 +593,66 @@ class MessengerJobQueue:
                 path=db_path,
                 artifacts_dir=base / "research_artifacts",
             )
-            marks = ",".join("?" for _ in _RESEARCH_TERMINAL_STATUSES)
-            with rstore._connection() as conn:
-                rows = conn.execute(
-                    f"SELECT * FROM research_jobs "
-                    f"WHERE channel='messenger' AND peer_id != '' "
-                    f"AND status IN ({marks}) AND delivery_state='pending' "
-                    f"ORDER BY updated_at ASC LIMIT 20",
-                    tuple(sorted(_RESEARCH_TERMINAL_STATUSES)),
-                ).fetchall()
-            now = time.monotonic()
-            for row in rows:
-                job = rstore._row_to_job(row)
-                if job is None:
-                    continue
-                rid = str(job.research_id)
-                attempts_done, next_at = self._delivery_backoff.get(rid, (0, 0.0))
-                if now < next_at:
-                    continue
-                try:
-                    results = deliver_messenger_research_completion(
-                        job,
-                        data_dir=base,
-                        page_token=self._page_token,
-                        dry_run=self._dry_run,
-                        store=rstore,
-                    )
-                except Exception:
-                    results = None
-                refreshed = rstore.get_job(rid)
-                new_state = str(getattr(refreshed, "delivery_state", "pending") or "pending")
-                if new_state != "pending":
-                    self._delivery_backoff.pop(rid, None)
-                    if new_state == "delivered":
-                        delivered += 1
-                elif results is not None:
-                    next_attempts = attempts_done + 1
-                    if next_attempts >= 8:
-                        try:
-                            rstore.update_progress(rid, delivery_state="failed")
-                        except Exception:
-                            pass
+            try:
+                marks = ",".join("?" for _ in _RESEARCH_TERMINAL_STATUSES)
+                with rstore._connection() as conn:
+                    rows = conn.execute(
+                        f"SELECT * FROM research_jobs "
+                        f"WHERE channel='messenger' AND peer_id != '' "
+                        f"AND status IN ({marks}) AND delivery_state='pending' "
+                        f"ORDER BY updated_at ASC LIMIT 20",
+                        tuple(sorted(_RESEARCH_TERMINAL_STATUSES)),
+                    ).fetchall()
+                now = time.monotonic()
+                for row in rows:
+                    job = rstore._row_to_job(row)
+                    if job is None:
+                        continue
+                    rid = str(job.research_id)
+                    attempts_done, next_at = self._delivery_backoff.get(rid, (0, 0.0))
+                    if now < next_at:
+                        continue
+                    try:
+                        deliver_messenger_research_completion(
+                            job,
+                            data_dir=base,
+                            page_token=self._page_token,
+                            dry_run=self._dry_run,
+                            store=rstore,
+                        )
+                    except Exception as exc:
+                        log.warning(
+                            "Messenger research delivery failed for %s (%s)",
+                            rid,
+                            type(exc).__name__,
+                        )
+                    refreshed = rstore.get_job(rid)
+                    new_state = str(getattr(refreshed, "delivery_state", "pending") or "pending")
+                    if new_state != "pending":
                         self._delivery_backoff.pop(rid, None)
+                        if new_state == "delivered":
+                            delivered += 1
                     else:
-                        delay = min(4.0 * (2 ** (next_attempts - 1)), 300.0)
-                        self._delivery_backoff[rid] = (next_attempts, now + delay)
-                else:
-                    next_attempts = attempts_done + 1
-                    if next_attempts >= 8:
-                        try:
-                            rstore.update_progress(rid, delivery_state="failed")
-                        except Exception:
-                            pass
-                        self._delivery_backoff.pop(rid, None)
-                    else:
-                        delay = min(4.0 * (2 ** (next_attempts - 1)), 300.0)
-                        self._delivery_backoff[rid] = (next_attempts, now + delay)
+                        next_attempts = attempts_done + 1
+                        if next_attempts >= 8:
+                            try:
+                                rstore.update_progress(rid, delivery_state="failed")
+                            except Exception as exc:
+                                log.warning(
+                                    "Failed marking Messenger research %s failed (%s)",
+                                    rid,
+                                    type(exc).__name__,
+                                )
+                            self._delivery_backoff.pop(rid, None)
+                        else:
+                            delay = min(4.0 * (2 ** (next_attempts - 1)), 300.0)
+                            self._delivery_backoff[rid] = (next_attempts, now + delay)
+            finally:
+                if callable(getattr(rstore, "close", None)):
+                    try:
+                        rstore.close()
+                    except Exception as exc:
+                        log.debug("ResearchStore close skipped (%s)", type(exc).__name__)
         return delivered
 
     def _maybe_sweep_research_deliveries(self, *, min_interval_s: float = 2.0) -> None:

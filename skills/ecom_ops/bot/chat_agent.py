@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import time
@@ -186,6 +187,8 @@ from ecom_ops.wp_ops.tools.validation import (
 from ecom_ops.wp_ops.tools.validation import (
     parse_tool_calls as parse_tool_calls,
 )
+
+log = logging.getLogger(__name__)
 
 # Compatibility re-exports backed by wp_session & wp_turn (canonical registry).
 _ACTIVE_WP_REVIEW_TTL_SECONDS = wp_session.ACTIVE_WP_REVIEW_TTL_SECONDS
@@ -1400,8 +1403,8 @@ def tool_ops_snapshot() -> str:
             cases = CaseService().list_open(limit=50)
             n_cases = len(cases)
             n_suggest = sum(1 for c in cases if getattr(c, "suggest_approve", False))
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning("tool_ops_snapshot CaseService.list_open failed (%s)", type(exc).__name__)
         n_esc = _count_open_escalations()
         ready = readiness_from_last_poll()
         cap_flag = " ⚠ near cap" if budget.get("near_cap") else ""
@@ -2246,6 +2249,13 @@ def _run_fast_read_loop(
             ),
         )
 
+    def _safe_clear() -> None:
+        if clear_stream:
+            try:
+                clear_stream()
+            except Exception as exc:
+                log.debug("clear_stream callback failed (%s)", type(exc).__name__)
+
     def _fallback_text(raw_content: str) -> str:
         return (
             _format_tools_human(tool_bits)
@@ -2580,11 +2590,7 @@ def _run_fast_read_loop(
                         return _fallback_text(content), cost, shown
                     if not batch_tool_msgs:
                         return _fallback_text(content), cost, shown
-                    if clear_stream:
-                        try:
-                            clear_stream()
-                        except Exception:
-                            pass
+                    _safe_clear()
                     messages.append({"role": "assistant", "content": (content or "")[:4000]})
                     messages.extend(batch_tool_msgs)
                     for hint in dict.fromkeys(batch_hints):
@@ -2714,11 +2720,7 @@ def _run_fast_read_loop(
                     )
                     return _fallback_text(content), cost, shown
                 if decision.counted_as_recovery:
-                    if clear_stream:
-                        try:
-                            clear_stream()
-                        except Exception:
-                            pass
+                    _safe_clear()
                     messages.append({"role": "assistant", "content": (content or "")[:4000]})
                     messages.append(
                         {
@@ -2789,11 +2791,7 @@ def _run_fast_read_loop(
                     detail=controller.breaker_detail,
                 )
                 return _fallback_text(content), cost, shown
-            if clear_stream:
-                try:
-                    clear_stream()
-                except Exception:
-                    pass
+            _safe_clear()
             messages.append({"role": "assistant", "content": (content or "")[:4000]})
             messages.append(_wrap_fast_read_tool_for_llm(name, body))
             if decision.strategy_hint:
@@ -3016,8 +3014,8 @@ def _run_non_wp_read_loop(
         if clear_stream:
             try:
                 clear_stream()
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("clear_stream callback failed (%s)", type(exc).__name__)
 
     def _poll_steers() -> list[str]:
         if not on_checkpoint:
@@ -3740,8 +3738,8 @@ def _native_tools_active_for_route(router: Any, route_id: str | None) -> bool:
         except TypeError:
             try:
                 return bool(helper(route_id))
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("native_tools_active_for_route helper failed (%s)", type(exc).__name__)
     if not native_tools_enabled():
         return False
     eff_route = (route_id or "").strip()
@@ -3757,8 +3755,8 @@ def _native_tools_active_for_route(router: Any, route_id: str | None) -> bool:
             route_obj = router._route(eff_route)
             caps = router._route_capabilities(route_obj)
             return bool(getattr(caps, "supports_tools", False))
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("Route capability lookup failed for %s (%s)", eff_route, type(exc).__name__)
     return eff_route in {"chatgpt_oauth", "openrouter", "openrouter_api_key", "xai_api_key"}
 
 
@@ -3853,8 +3851,8 @@ def run_chat(
         if clear_stream:
             try:
                 clear_stream()
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("clear_stream callback failed (%s)", type(exc).__name__)
 
     def _collect_checkpoint(*, announce: bool = True) -> list[str]:
         if not on_checkpoint:
@@ -4840,8 +4838,8 @@ def run_chat(
                             site_id=site_id,
                             operation_ids=(),
                         )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.debug("Clarify wp_ops_context seed skipped (%s)", type(exc).__name__)
         else:
             malformed_clarify = True
             content = stripped_intro or (
@@ -5001,14 +4999,6 @@ def run_chat(
     if usage_mode in {"cost", "full", "tokens", "on"}:
         reply = f"{reply}\n\n— usage ~${cost:.4f}"
 
-    if (
-        clarify_round <= MAX_CLARIFY_ROUNDS
-        and not clarification_confirmed
-        and pref.pending_action is None
-        and not file_stage_plan_id
-        and not review_stage_plan_id
-    ):
-        pass
     if (
         isinstance(wp_ops_context, dict)
         and "pre_clarify_snapshot" in wp_ops_context
