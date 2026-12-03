@@ -105,7 +105,24 @@ define('AZOM_BRIDGE_ALLOWED_IPS', '203.0.113.10'); // valfritt IP-filter
               <div class="font-mono text-xs text-mist-400">{{ site.id }}</div>
             </td>
             <td>
-              {{ ui.status_badge('warn' if site.environment == 'production' else 'info', 'Produktion' if site.environment == 'production' else ('Staging' if site.environment == 'staging' else site.environment)) }}
+              <div class="flex flex-wrap items-center gap-1.5">
+                {{ ui.status_badge('warn' if site.environment == 'production' else 'info', 'Produktion' if site.environment == 'production' else ('Staging' if site.environment == 'staging' else site.environment)) }}
+                {% if site.staging_site_id %}
+                <a
+                  class="az-badge az-badge-info hover:underline"
+                  href="{{ url_for('wp_site_detail', site_id=site.staging_site_id) }}"
+                  data-staging-pair="{{ site.staging_site_id }}"
+                >Staging-kopia: {{ site.staging_site_id }}</a>
+                {% elif site.production_site_id %}
+                <a
+                  class="az-badge az-badge-neutral hover:underline"
+                  href="{{ url_for('wp_site_detail', site_id=site.production_site_id) }}"
+                  data-production-pair="{{ site.production_site_id }}"
+                >Kopia av: {{ site.production_site_id }}</a>
+                {% elif site.environment == 'production' %}
+                <span class="az-badge az-badge-warn" data-staging-pair="missing">Ingen staging-kopia</span>
+                {% endif %}
+              </div>
             </td>
             <td class="text-xs text-mist-300 tabular-nums whitespace-nowrap">{{ fmt_dt(site.last_check) or site.last_check or 'ingen' }}</td>
             <td class="font-mono text-xs text-mist-200 whitespace-nowrap">WP {{ site.wordpress_version or 'okänd' }} · PHP {{ site.php_version or 'okänd' }}</td>

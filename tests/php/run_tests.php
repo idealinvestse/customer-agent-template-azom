@@ -185,6 +185,9 @@ $GLOBALS['__wp_last_headers'] = [];
 $GLOBALS['__wp_paused_plugins'] = [];
 $GLOBALS['__wp_revisions'] = [];
 $GLOBALS['__wp_upgrader_outcome'] = true;
+$GLOBALS['__wp_environment_type'] = 'production';
+$GLOBALS['__wp_wc_gateways'] = [];
+$GLOBALS['__wp_queried_object_id'] = 0;
 
 // ---------------------------------------------------------------------------
 // Minimal WordPress / WooCommerce / ZipArchive Stubs
@@ -560,6 +563,7 @@ class Azom_Test_Wpdb {
     public array $nonces = [];
     public array $extra_tables = [];
     public array $custom_rows = [];
+    public int $active_webhooks_count = 0;
 
     public function get_charset_collate(): string {
         return 'DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci';
@@ -643,6 +647,9 @@ class Azom_Test_Wpdb {
             return in_array($tbl, $this->extra_tables, true) ? $tbl : null;
         }
         if (stripos($sql, 'COUNT(*)') !== false) {
+            if (stripos($sql, 'wc_webhooks') !== false && stripos($sql, "status = 'active'") !== false) {
+                return $this->active_webhooks_count;
+            }
             if (stripos($sql, 'option_name LIKE') !== false) {
                 return 0;
             }
@@ -893,6 +900,10 @@ function wp_upload_dir(): array {
 }
 
 function get_option(string $key, $default = false) {
+    $pre = apply_filters('pre_option_' . $key, false, $key, $default);
+    if ($pre !== false) {
+        return $pre;
+    }
     return array_key_exists($key, $GLOBALS['__wp_options']) ? $GLOBALS['__wp_options'][$key] : $default;
 }
 
@@ -1154,6 +1165,89 @@ function get_permalink($post = 0): string {
     return home_url('/' . $slug . '/');
 }
 
+function get_preview_post_link($post = 0): string {
+    $p = $post instanceof WP_Post ? $post : get_post((int) $post);
+    if (!$p) {
+        return '';
+    }
+    return add_query_arg(['page_id' => $p->ID, 'preview' => 'true'], home_url('/'));
+}
+
+function get_page_by_path(string $page_path, string $output = OBJECT, $post_type = 'page') {
+    unset($output);
+    $clean = trim(str_replace('\\', '/', $page_path), '/');
+    if ($clean === '') {
+        return null;
+    }
+    $parts = array_values(array_filter(explode('/', $clean), static function (string $s): bool {
+        return $s !== '';
+    }));
+    $types = is_array($post_type) ? $post_type : [(string) $post_type];
+    $parent_id = 0;
+    $found = null;
+    foreach ($parts as $seg) {
+        $matched = null;
+        foreach ($GLOBALS['__wp_posts'] as $p) {
+            if (
+                $p instanceof WP_Post
+                && in_array($p->post_type, $types, true)
+                && $p->post_status !== 'trash'
+                && $p->post_name === $seg
+                && (int) $p->post_parent === $parent_id
+            ) {
+                $matched = $p;
+                break;
+            }
+        }
+        if ($matched === null) {
+            return null;
+        }
+        $found = $matched;
+        $parent_id = (int) $matched->ID;
+    }
+    return $found;
+}
+
+function is_singular($post_types = ''): bool {
+    $qid = (int) ($GLOBALS['__wp_queried_object_id'] ?? 0);
+    if ($qid <= 0) {
+        return false;
+    }
+    $p = get_post($qid);
+    if (!$p) {
+        return false;
+    }
+    if ($post_types === '' || $post_types === []) {
+        return true;
+    }
+    $types = is_array($post_types) ? $post_types : [(string) $post_types];
+    return in_array($p->post_type, $types, true);
+}
+
+function get_queried_object_id(): int {
+    return (int) ($GLOBALS['__wp_queried_object_id'] ?? 0);
+}
+
+function wp_get_environment_type(): string {
+    return (string) ($GLOBALS['__wp_environment_type'] ?? 'production');
+}
+
+function __return_false(): bool {
+    return false;
+}
+
+function WC(): object {
+    return new class {
+        public function payment_gateways(): object {
+            return new class {
+                public function payment_gateways(): array {
+                    return $GLOBALS['__wp_wc_gateways'];
+                }
+            };
+        }
+    };
+}
+
 function wp_insert_post(array $postarr, bool $wp_error = false) {
     unset($wp_error);
     $clean = wp_unslash($postarr);
@@ -1166,6 +1260,7 @@ function wp_insert_post(array $postarr, bool $wp_error = false) {
         'post_name'        => (string) ($clean['post_name'] ?? ''),
         'post_content'     => (string) ($clean['post_content'] ?? ''),
         'post_excerpt'     => (string) ($clean['post_excerpt'] ?? ''),
+        'post_parent'      => (int) ($clean['post_parent'] ?? 0),
         'post_mime_type'   => (string) ($clean['post_mime_type'] ?? ''),
     ]);
     $GLOBALS['__wp_posts'][$id] = $post;
@@ -1185,7 +1280,19 @@ function wp_update_post(array $postarr, bool $wp_error = false) {
             $post->$k = (string) $clean[$k];
         }
     }
+    if (array_key_exists('post_parent', $clean)) {
+        $post->post_parent = (int) $clean['post_parent'];
+    }
     return $id;
+}
+
+function wp_trash_post(int $post_id = 0) {
+    $post = get_post($post_id);
+    if (!$post) {
+        return false;
+    }
+    $post->post_status = 'trash';
+    return $post;
 }
 
 function wp_set_object_terms(int $object_id, $terms, string $taxonomy) {
@@ -1403,9 +1510,8 @@ function wp_paused_plugins(): object {
 }
 
 function wp_remote_get(string $url, array $args = []) {
-    unset($args);
     if (is_callable($GLOBALS['__wp_http_mock'])) {
-        return ($GLOBALS['__wp_http_mock'])($url);
+        return ($GLOBALS['__wp_http_mock'])($url, $args);
     }
     if (strpos($url, 'wp-json/wp/v2/users') !== false) {
         return ['response' => ['code' => 401], 'body' => '{"code":"rest_forbidden"}'];
@@ -1564,10 +1670,14 @@ function run_test(string $name, callable $fn): void {
 // 1. Plugin registration + Azom_Ops_Bridge_Auth tests
 // ---------------------------------------------------------------------------
 
-run_test('plugin_registers_44_authenticated_routes', static function (): void {
+run_test('plugin_registers_47_authenticated_routes', static function (): void {
     $GLOBALS['__wp_rest_routes'] = [];
     do_action('rest_api_init');
-    assert_same(44, count($GLOBALS['__wp_rest_routes']), 'expected 44 registered REST route entries');
+    assert_same(47, count($GLOBALS['__wp_rest_routes']), 'expected 47 registered REST route entries');
+    $routes = array_column($GLOBALS['__wp_rest_routes'], 'route');
+    assert_true(in_array('/azom-ops/v1/staging/safety', $routes, true), '/staging/safety registered');
+    assert_true(in_array('/azom-ops/v1/files/manifest', $routes, true), '/files/manifest registered');
+    assert_true(in_array('/azom-ops/v1/pages/upsert', $routes, true), '/pages/upsert registered');
     foreach ($GLOBALS['__wp_rest_routes'] as $entry) {
         assert_same(
             [Azom_Ops_Bridge_Auth::class, 'verify_request'],
@@ -1711,12 +1821,18 @@ run_test('health_capabilities_etag_304_and_translations_404', static function ()
     assert_same(200, $health_resp->get_status(), '/health status');
     $hdata = $health_resp->get_data();
     assert_same(2, $hdata['schema_version'], 'schema_version 2');
-    assert_same('2.1.0', $hdata['bridge_version'], 'bridge_version 2.1.0');
+    assert_same('2.2.0', $hdata['bridge_version'], 'bridge_version 2.2.0');
+    assert_same('production', $hdata['wp_environment_type'], 'wp_environment_type present');
+    assert_same('', $hdata['bridge_env'], 'bridge_env empty by default');
+    assert_same('mock.local', $hdata['home_host'], 'home_host parsed');
     assert_same(false, $hdata['vault_in_uploads'], 'vault outside uploads');
     assert_true(array_key_exists('zip_archive_available', $hdata), 'zip_archive_available present');
     assert_same(class_exists('ZipArchive'), $hdata['zip_archive_available'], 'zip_archive_available matches ZipArchive');
     assert_same(rest_url('azom-ops/v1/'), $hdata['rest_url'], 'rest_url matches azom-ops/v1/');
     assert_true(in_array('async_jobs', $hdata['capabilities'], true), 'async_jobs capability');
+    assert_true(in_array('staging_safety', $hdata['capabilities'], true), 'staging_safety capability');
+    assert_true(in_array('files_manifest', $hdata['capabilities'], true), 'files_manifest capability');
+    assert_true(in_array('pages_upsert', $hdata['capabilities'], true), 'pages_upsert capability');
 
     $direct_health = Azom_Ops_Bridge_Health::build_health_payload();
     assert_same(class_exists('ZipArchive'), $direct_health['zip_archive_available'], 'build_health_payload zip_archive_available');
@@ -2364,7 +2480,587 @@ run_test('v2_1_0_upgrades_auth_vault_seo_diagnostics_translations_and_locks', st
 });
 
 // ---------------------------------------------------------------------------
-// 8. uninstall.php cleanup test
+// 8. Bridge v2.2.0 Staging Safety, Files Manifest, Pages Upsert & MU-plugin
+// ---------------------------------------------------------------------------
+
+run_test('v2_2_0_staging_safety_endpoint', static function (): void {
+    $GLOBALS['__wp_environment_type'] = 'production';
+    update_option('blog_public', '1');
+    unset($GLOBALS['wp_filter']['pre_wp_mail']);
+    delete_option('woocommerce-ppcp-settings');
+    $GLOBALS['wpdb']->extra_tables = ['wp_wc_webhooks'];
+    $GLOBALS['wpdb']->active_webhooks_count = 2;
+    $GLOBALS['__wp_wc_gateways'] = [
+        'stripe'               => (object) ['id' => 'stripe', 'enabled' => 'yes', 'testmode' => 'no'],
+        'vipps'                => (object) ['id' => 'vipps', 'enabled' => 'yes', 'settings' => ['developermode' => 'no']],
+        'dibs_easy'            => (object) ['id' => 'dibs_easy', 'enabled' => 'yes', 'settings' => ['testmode' => 'no']],
+        'ppcp-gateway'         => (object) ['id' => 'ppcp-gateway', 'enabled' => 'yes'],
+        'woocommerce_payments' => (object) ['id' => 'woocommerce_payments', 'enabled' => 'yes'],
+        'cod'                  => (object) ['id' => 'cod', 'enabled' => 'yes'],
+    ];
+
+    try {
+        $unsafe_resp = Azom_Ops_Bridge_Staging::handle_staging_safety(
+            new WP_REST_Request('GET', '/azom-ops/v1/staging/safety')
+        );
+        assert_same(200, $unsafe_resp->get_status(), 'staging/safety 200');
+        $ud = $unsafe_resp->get_data();
+        assert_same(true, $ud['ok'], 'staging/safety ok');
+        assert_same('production', $ud['wp_environment_type'], 'production env reported');
+        assert_same(false, $ud['is_staging'], 'is_staging false on prod');
+        assert_same(false, $ud['noindex_ok'], 'noindex_ok false when blog_public=1');
+        assert_same(false, $ud['mail_sink_active'], 'mail_sink_active false');
+        assert_same(false, $ud['payment_gateways_safe']['safe'], 'live gateways flagged');
+        assert_same(
+            ['dibs_easy', 'ppcp-gateway', 'stripe', 'vipps', 'woocommerce_payments'],
+            $ud['payment_gateways_safe']['unsafe_gateways'],
+            'all 5 live gateways sorted'
+        );
+        assert_same(false, $ud['webhooks_paused'], 'active webhooks flagged');
+        assert_same(2, $ud['active_webhooks_count'], 'active_webhooks_count=2');
+        assert_same(false, $ud['staging_guard_active'], 'staging_guard_active false before MU-plugin');
+        assert_same('mock.local', $ud['home_host'], 'home_host parsed');
+        assert_same(false, $ud['safe_for_staging_deploy'], 'safe_for_staging_deploy false');
+        assert_same([
+            'not_staging_environment',
+            'search_engines_not_blocked',
+            'outbound_mail_not_sunk',
+            'live_payment_gateways_active',
+            'active_woo_webhooks',
+        ], $ud['blocking_reasons'], 'all 5 blocking reasons reported');
+
+        // Regression (#40 #10c): generic pre_wp_mail filter (e.g. WP Mail SMTP / FluentSMTP)
+        // MUST NOT mark mail_sink_active=true when AZOM_STAGING_MAIL_SINK is not defined!
+        $GLOBALS['__wp_environment_type'] = 'staging';
+        update_option('blog_public', '0');
+        add_filter('pre_wp_mail', static function (): bool {
+            return true;
+        });
+        $GLOBALS['wpdb']->active_webhooks_count = 0;
+
+        $vipps_gw = new class {
+            public string $id = 'vipps';
+            public string $enabled = 'yes';
+            public function get_option(string $k, $default = '') {
+                return $k === 'developermode' ? 'yes' : $default;
+            }
+        };
+        $svea_gw = new class {
+            public string $id = 'svea_checkout';
+            public string $enabled = 'yes';
+            public array $settings = ['testmode_no' => 'yes'];
+        };
+        update_option('woocommerce-ppcp-settings', ['sandbox_on' => true]);
+
+        $GLOBALS['__wp_wc_gateways'] = [
+            'stripe'               => (object) ['id' => 'stripe', 'enabled' => 'yes', 'testmode' => 'yes'],
+            'paypal'               => (object) ['id' => 'paypal', 'enabled' => 'yes', 'settings' => ['sandbox' => 'yes']],
+            'ppcp-gateway'         => (object) ['id' => 'ppcp-gateway', 'enabled' => 'yes'],
+            'vipps'                => $vipps_gw,
+            'svea_checkout'        => $svea_gw,
+            'dibs_easy'            => (object) ['id' => 'dibs_easy', 'enabled' => 'yes', 'settings' => ['testmode' => 'yes']],
+            'woocommerce_payments' => (object) ['id' => 'woocommerce_payments', 'enabled' => 'no'],
+            'klarna_payments'      => (object) ['id' => 'klarna_payments', 'enabled' => 'no'],
+            'cod'                  => (object) ['id' => 'cod', 'enabled' => 'yes'],
+        ];
+        update_option('azom_staging_synced_at', '2026-12-01T02:00:00Z');
+        update_option('azom_staging_source_host', 'azom.no');
+        update_option('azom_staging_sync_version', '1.0');
+
+        $smtp_only_resp = Azom_Ops_Bridge_Staging::handle_staging_safety(
+            new WP_REST_Request('GET', '/azom-ops/v1/staging/safety')
+        );
+        assert_same(200, $smtp_only_resp->get_status(), 'staging/safety 200');
+        $sd = $smtp_only_resp->get_data();
+        assert_same(true, $sd['is_staging'], 'is_staging true');
+        assert_same(true, $sd['noindex_ok'], 'noindex_ok true');
+        assert_same(false, $sd['mail_sink_active'], 'generic pre_wp_mail filter does NOT satisfy mail_sink_active');
+        assert_same(true, $sd['payment_gateways_safe']['safe'], 'testmode/sandbox/developermode/sandbox_on/testmode_no gateways safe');
+        assert_same([], $sd['payment_gateways_safe']['unsafe_gateways'], 'no unsafe gateways');
+        assert_same(true, $sd['webhooks_paused'], 'webhooks_paused true');
+        assert_same('2026-12-01T02:00:00Z', $sd['sync_metadata']['synced_at'], 'synced_at reported');
+        assert_same('azom.no', $sd['sync_metadata']['source_host'], 'source_host reported');
+        assert_same('1.0', $sd['sync_metadata']['sync_version'], 'sync_version reported');
+        assert_same(false, $sd['safe_for_staging_deploy'], 'safe_for_staging_deploy false without AZOM_STAGING_MAIL_SINK');
+        assert_same(['outbound_mail_not_sunk'], $sd['blocking_reasons'], 'outbound_mail_not_sunk blocks deploy');
+    } finally {
+        $GLOBALS['__wp_environment_type'] = 'production';
+        update_option('blog_public', '1');
+        unset($GLOBALS['wp_filter']['pre_wp_mail']);
+        delete_option('woocommerce-ppcp-settings');
+        $GLOBALS['__wp_wc_gateways'] = [];
+        $GLOBALS['wpdb']->active_webhooks_count = 0;
+        $GLOBALS['wpdb']->extra_tables = [];
+    }
+});
+
+run_test('v2_2_0_files_manifest_endpoint', static function (): void {
+    $theme_dir = WP_CONTENT_DIR . '/themes/mock-theme';
+    wp_mkdir_p($theme_dir . '/cache');
+    wp_mkdir_p($theme_dir . '/vendor');
+    wp_mkdir_p($theme_dir . '/inc/nested');
+    file_put_contents($theme_dir . '/cache/compiled.php', "<?php // cached\n");
+    file_put_contents($theme_dir . '/vendor/lib.php', "<?php // vendor\n");
+    file_put_contents($theme_dir . '/inc/nested/helper.php', "<?php return 42;\n");
+    file_put_contents($theme_dir . '/.env', "SECRET=1\n");
+
+    $resp = Azom_Ops_Bridge_Staging::handle_files_manifest(
+        make_json_request('GET', '/azom-ops/v1/files/manifest', [], ['kind' => 'theme', 'slug' => 'mock-theme'])
+    );
+    assert_same(200, $resp->get_status(), 'files/manifest 200');
+    $data = $resp->get_data();
+    assert_same(true, $data['ok'], 'manifest ok');
+    assert_same('theme', $data['kind'], 'manifest kind');
+    assert_same('mock-theme', $data['slug'], 'manifest slug');
+    assert_same(false, $data['truncated'], 'manifest not truncated');
+    assert_same(count($data['files']), $data['count'], 'count matches files map');
+    assert_same(
+        hash_file('sha256', $theme_dir . '/style.css'),
+        $data['files']['style.css'] ?? '',
+        'style.css sha256 matches'
+    );
+    assert_same(
+        hash_file('sha256', $theme_dir . '/inc/nested/helper.php'),
+        $data['files']['inc/nested/helper.php'] ?? '',
+        'nested text file included'
+    );
+    assert_true(!isset($data['files']['cache/compiled.php']), 'cache/ directory excluded');
+    assert_true(!isset($data['files']['vendor/lib.php']), 'vendor/ directory excluded');
+    assert_true(!isset($data['files']['.env']), '.env excluded');
+
+    // Single-file MU-plugin manifest.
+    $mu_resp = Azom_Ops_Bridge_Staging::handle_files_manifest(
+        make_json_request('GET', '/azom-ops/v1/files/manifest', [], ['kind' => 'mu_plugin', 'slug' => '00-loader.php'])
+    );
+    assert_same(200, $mu_resp->get_status(), 'mu_plugin manifest 200');
+    assert_same(1, $mu_resp->get_data()['count'], 'single mu_plugin file counted');
+    assert_true(isset($mu_resp->get_data()['files']['00-loader.php']), '00-loader.php hashed');
+
+    // Invalid kind & traversal slug rejected.
+    $bad_kind = Azom_Ops_Bridge_Staging::handle_files_manifest(
+        make_json_request('GET', '/azom-ops/v1/files/manifest', [], ['kind' => 'core', 'slug' => 'mock-theme'])
+    );
+    assert_same(400, $bad_kind->get_status(), 'invalid kind 400');
+
+    $bad_slug = Azom_Ops_Bridge_Staging::handle_files_manifest(
+        make_json_request('GET', '/azom-ops/v1/files/manifest', [], ['kind' => 'theme', 'slug' => '../evil'])
+    );
+    assert_same(400, $bad_slug->get_status(), 'traversal slug 400');
+});
+
+run_test('v2_2_0_pages_upsert_vault_drift_prod_guard_and_wp_head_css', static function (): void {
+    $GLOBALS['__wp_environment_type'] = 'production';
+
+    // 1. Prod publish without allow_prod_publish -> 403 prod_publish_requires_explicit_flag.
+    $blocked = Azom_Ops_Bridge_Staging::handle_pages_upsert(make_json_request('POST', '/azom-ops/v1/pages/upsert', [
+        'slug'    => 'campaign-landing',
+        'title'   => 'Campaign Landing',
+        'content' => '<p>Hello</p>',
+        'status'  => 'publish',
+    ]));
+    assert_same(403, $blocked->get_status(), 'prod publish blocked 403');
+    assert_same('prod_publish_requires_explicit_flag', $blocked->get_data()['error_code'], 'prod_publish_requires_explicit_flag');
+
+    // 1b. CSS injection rejected with 400 invalid_page_css.
+    foreach ([
+        '@import url("https://evil.example/a.css");',
+        'body { background: url(javascript:alert(1)); }',
+        'body { width: expression(alert(1)); }',
+        'body { background: url("data:image/svg+xml,<svg/>"); }',
+        '.hero{color:#fff}</style><script>alert(1)</script>',
+        '<script>alert(1)</script>',
+    ] as $bad_css_payload) {
+        $css_rej = Azom_Ops_Bridge_Staging::handle_pages_upsert(make_json_request('POST', '/azom-ops/v1/pages/upsert', [
+            'slug'     => 'campaign-landing',
+            'title'    => 'Campaign Landing',
+            'content'  => '<p>Hello</p>',
+            'status'   => 'draft',
+            'page_css' => $bad_css_payload,
+        ]));
+        assert_same(400, $css_rej->get_status(), 'unsafe page_css rejected 400: ' . $bad_css_payload);
+        assert_same('invalid_page_css', $css_rej->get_data()['error_code'], 'invalid_page_css error_code');
+    }
+
+    // 2. Dry run on new page does not create post and returns created=true + before snapshot.
+    $empty_sha = hash('sha256', '');
+    $dry = Azom_Ops_Bridge_Staging::handle_pages_upsert(make_json_request('POST', '/azom-ops/v1/pages/upsert', [
+        'slug'    => 'campaign-landing',
+        'title'   => 'Campaign Landing',
+        'content' => '<p>Draft body</p>',
+        'status'  => 'draft',
+        'dry_run' => true,
+    ]));
+    assert_same(200, $dry->get_status(), 'dry_run 200');
+    assert_same(true, $dry->get_data()['dry_run'], 'dry_run true');
+    assert_same('create', $dry->get_data()['action'], 'dry_run action create');
+    assert_same(true, $dry->get_data()['created'], 'dry_run created true');
+    assert_same(false, $dry->get_data()['before']['existed'] ?? null, 'dry_run before.existed false');
+    assert_same($empty_sha, $dry->get_data()['before_sha256'], 'dry_run empty before_sha256');
+    assert_same(true, $dry->get_data()['would_write'], 'would_write true');
+    assert_same(null, get_page_by_path('campaign-landing'), 'dry_run did not create page');
+
+    // 3. Create draft page with safe CSS and page_template.
+    $safe_css = '.hero { color: #fff; padding: 24px; }';
+    $created = Azom_Ops_Bridge_Staging::handle_pages_upsert(make_json_request('POST', '/azom-ops/v1/pages/upsert', [
+        'change_id'              => 'page-upsert-001',
+        'slug'                   => 'campaign-landing',
+        'title'                  => 'Campaign Landing',
+        'content'                => '<p>Draft body</p>',
+        'status'                 => 'draft',
+        'page_css'               => $safe_css,
+        'page_template'          => 'templates/landing.php',
+        'expected_before_sha256' => $empty_sha,
+    ]));
+    assert_same(200, $created->get_status(), 'page create 200');
+    $cd = $created->get_data();
+    assert_same(true, $cd['ok'], 'create ok');
+    assert_same('page-upsert-001', $cd['change_id'], 'change_id echoed');
+    assert_same('create', $cd['action'], 'action create');
+    assert_same(true, $cd['created'], 'created bool true');
+    assert_same(false, $cd['before']['existed'], 'before.existed false on create');
+    assert_true((int) $cd['page_id'] > 0, 'page_id assigned');
+    assert_same('campaign-landing', $cd['slug'], 'slug saved');
+    assert_same('draft', $cd['status'], 'status draft');
+    assert_contains('campaign-landing', (string) $cd['url'], 'url populated');
+    assert_contains('preview=true', (string) $cd['preview_url'], 'preview_url populated');
+    assert_same($empty_sha, $cd['before_sha256'], 'before_sha256 matches empty');
+    assert_same(
+        hash('sha256', "Campaign Landing\n<p>Draft body</p>\ndraft\n{$safe_css}\ntemplates/landing.php"),
+        $cd['after_sha256'],
+        'after_sha256 includes page_css and page_template'
+    );
+
+    $pid = (int) $cd['page_id'];
+    assert_true(is_file(Azom_Ops_Bridge_Snapshots::snapshot_dir() . '/snap-page-upsert-001.json'), 'vault snapshot persisted');
+    assert_same('templates/landing.php', get_post_meta($pid, '_wp_page_template', true), 'page_template saved');
+    assert_same($safe_css, get_post_meta($pid, '_azom_page_css', true), 'page_css saved');
+
+    // Verify wp_head hook outputs sanitized CSS and still defensively strips raw DB </style>/<script>.
+    update_post_meta($pid, '_azom_page_css', '.hero{color:#fff}</style><script>alert(1)</script>');
+    $GLOBALS['__wp_queried_object_id'] = $pid;
+    ob_start();
+    do_action('wp_head');
+    $head_out = (string) ob_get_clean();
+    $GLOBALS['__wp_queried_object_id'] = 0;
+    assert_contains('id="azom-page-css-' . $pid . '"', $head_out, 'wp_head emitted page css style tag');
+    assert_contains('.hero{color:#fff}', $head_out, 'css rule preserved');
+    assert_true(stripos($head_out, '<script') === false, 'script tag stripped from page css');
+    assert_same(1, substr_count(strtolower($head_out), '</style'), 'embedded </style safely escaped');
+    // Restore clean meta so subsequent expected_before_sha256 checks match.
+    update_post_meta($pid, '_azom_page_css', $safe_css);
+
+    // 4. Drift detection -> 409 page_drift_detected.
+    $drift = Azom_Ops_Bridge_Staging::handle_pages_upsert(make_json_request('POST', '/azom-ops/v1/pages/upsert', [
+        'slug'                   => 'campaign-landing',
+        'title'                  => 'Campaign Updated',
+        'content'                => '<p>New body</p>',
+        'status'                 => 'draft',
+        'expected_before_sha256' => str_repeat('0', 64),
+    ]));
+    assert_same(409, $drift->get_status(), 'drift returns 409');
+    assert_same('page_drift_detected', $drift->get_data()['error_code'], 'page_drift_detected error code');
+
+    // 5. Update + publish allowed on staging without allow_prod_publish, returns created=false & full before snapshot,
+    //    and clearing page_css/page_template with "" deletes post meta.
+    $GLOBALS['__wp_environment_type'] = 'staging';
+    $updated = Azom_Ops_Bridge_Staging::handle_pages_upsert(make_json_request('POST', '/azom-ops/v1/pages/upsert', [
+        'change_id'              => 'page-upsert-002',
+        'slug'                   => 'campaign-landing',
+        'title'                  => 'Campaign Published',
+        'content'                => '<p>Live body</p>',
+        'status'                 => 'publish',
+        'page_css'               => '',
+        'page_template'          => '',
+        'expected_before_sha256' => $cd['after_sha256'],
+    ]));
+    assert_same(200, $updated->get_status(), 'staging publish update 200');
+    $ud = $updated->get_data();
+    assert_same('update', $ud['action'], 'action update');
+    assert_same(false, $ud['created'], 'created bool false on update');
+    assert_same(true, $ud['before']['existed'], 'before.existed true on update');
+    assert_same('Campaign Landing', $ud['before']['title'], 'before.title captured');
+    assert_same('<p>Draft body</p>', $ud['before']['content'], 'before.content captured');
+    assert_same('draft', $ud['before']['status'], 'before.status captured');
+    assert_same($safe_css, $ud['before']['page_css'], 'before.page_css captured');
+    assert_same('templates/landing.php', $ud['before']['page_template'], 'before.page_template captured');
+    assert_same($pid, $ud['page_id'], 'same page_id updated');
+    assert_same('publish', $ud['status'], 'status publish');
+    assert_same('', get_post_meta($pid, '_azom_page_css', true), 'empty page_css cleared meta');
+    assert_same('', get_post_meta($pid, '_wp_page_template', true), 'empty page_template cleared meta');
+    assert_same(
+        hash('sha256', "Campaign Published\n<p>Live body</p>\npublish\n\n"),
+        $ud['after_sha256'],
+        'after_sha256 reflects cleared css and template'
+    );
+
+    // 6. Publish on production succeeds when allow_prod_publish=true.
+    $GLOBALS['__wp_environment_type'] = 'production';
+    $prod_pub = Azom_Ops_Bridge_Staging::handle_pages_upsert(make_json_request('POST', '/azom-ops/v1/pages/upsert', [
+        'change_id'              => 'page-upsert-003',
+        'page_id'                => $pid,
+        'title'                  => 'Campaign Prod Published',
+        'content'                => '<p>Prod body</p>',
+        'status'                 => 'publish',
+        'allow_prod_publish'     => true,
+        'expected_before_sha256' => $ud['after_sha256'],
+    ]));
+    assert_same(200, $prod_pub->get_status(), 'prod publish allowed with explicit flag');
+    assert_same('publish', $prod_pub->get_data()['status'], 'prod publish status');
+
+    // 7. Empty slug + page_id=0 derives slug from title via sanitize_title().
+    $derived = Azom_Ops_Bridge_Staging::handle_pages_upsert(make_json_request('POST', '/azom-ops/v1/pages/upsert', [
+        'change_id' => 'page-derived-001',
+        'slug'      => '',
+        'title'     => 'Winter Campaign 2026',
+        'content'   => '<p>Derived slug</p>',
+        'status'    => 'draft',
+    ]));
+    assert_same(200, $derived->get_status(), 'empty slug derived from title 200');
+    assert_same('winter-campaign-2026', $derived->get_data()['slug'], 'slug derived via sanitize_title');
+    assert_same(true, $derived->get_data()['created'], 'derived page created');
+
+    // 8. Nested slug with missing parent -> 400 invalid_slug; with existing parent -> sets post_parent.
+    $nested_missing = Azom_Ops_Bridge_Staging::handle_pages_upsert(make_json_request('POST', '/azom-ops/v1/pages/upsert', [
+        'change_id' => 'page-nested-bad',
+        'slug'      => 'nonexistent-parent/child-guide',
+        'title'     => 'Child Guide',
+        'content'   => '<p>Child</p>',
+        'status'    => 'draft',
+    ]));
+    assert_same(400, $nested_missing->get_status(), 'nested slug without parent rejected 400');
+    assert_same('invalid_slug', $nested_missing->get_data()['error_code'], 'invalid_slug for missing parent');
+
+    $nested_ok = Azom_Ops_Bridge_Staging::handle_pages_upsert(make_json_request('POST', '/azom-ops/v1/pages/upsert', [
+        'change_id' => 'page-nested-ok',
+        'slug'      => 'campaign-landing/sub-offer',
+        'title'     => 'Sub Offer',
+        'content'   => '<p>Child content</p>',
+        'status'    => 'draft',
+    ]));
+    assert_same(200, $nested_ok->get_status(), 'nested slug with existing parent 200');
+    $child_id = (int) $nested_ok->get_data()['page_id'];
+    $child_post = get_post($child_id);
+    assert_true($child_post instanceof WP_Post, 'child page created');
+    assert_same($pid, $child_post->post_parent, 'child page linked to parent post_parent');
+    assert_same('sub-offer', $child_post->post_name, 'child post_name set to leaf slug');
+});
+
+run_test('v2_2_0_rollback_page_snapshots_create_and_update', static function (): void {
+    $GLOBALS['__wp_environment_type'] = 'staging';
+
+    // 1. Create a brand new page via pages/upsert, then roll back -> page trashed.
+    $cr = Azom_Ops_Bridge_Staging::handle_pages_upsert(make_json_request('POST', '/azom-ops/v1/pages/upsert', [
+        'change_id'     => 'page-rb-create-01',
+        'slug'          => 'rollback-created-page',
+        'title'         => 'Created Page',
+        'content'       => '<p>Brand new</p>',
+        'status'        => 'publish',
+        'page_css'      => '.new-page{margin:0}',
+        'page_template' => 'templates/promo.php',
+    ]));
+    assert_same(200, $cr->get_status(), 'create page for rollback 200');
+    $created_pid = (int) $cr->get_data()['page_id'];
+
+    $rb_create = Azom_Ops_Bridge_Snapshots::handle_rollback(make_json_request('POST', '/azom-ops/v1/rollback', [
+        'change_id' => 'page-rb-create-01',
+    ]));
+    assert_same(200, $rb_create->get_status(), 'rollback created page returns 200 (not 500 snapshot_corrupt)');
+    $rbc_data = $rb_create->get_data();
+    assert_same(true, $rbc_data['ok'], 'rollback created ok');
+    assert_same('page', $rbc_data['kind'], 'rollback kind page');
+    assert_same($created_pid, $rbc_data['page_id'], 'rollback page_id matches');
+    assert_same(true, $rbc_data['restored'], 'rollback restored true');
+    assert_same('trash', get_post($created_pid)->post_status, 'newly created page trashed on rollback');
+
+    // 2. Seed an existing page with CSS + template, update it via pages/upsert, then roll back -> full prior state restored!
+    $orig_pid = wp_insert_post([
+        'post_type'    => 'page',
+        'post_name'    => 'rollback-existing-page',
+        'post_title'   => 'Original Title',
+        'post_content' => '<p>Original content</p>',
+        'post_status'  => 'publish',
+    ], true);
+    update_post_meta($orig_pid, '_azom_page_css', '.orig{color:#000}');
+    update_post_meta($orig_pid, '_wp_page_template', 'templates/orig.php');
+
+    $upd = Azom_Ops_Bridge_Staging::handle_pages_upsert(make_json_request('POST', '/azom-ops/v1/pages/upsert', [
+        'change_id'     => 'page-rb-update-01',
+        'slug'          => 'rollback-existing-page',
+        'title'         => 'Mutated Title',
+        'content'       => '<p>Mutated content</p>',
+        'status'        => 'draft',
+        'page_css'      => '.mutated{color:red}',
+        'page_template' => 'templates/mutated.php',
+    ]));
+    assert_same(200, $upd->get_status(), 'update existing page 200');
+    assert_same('Mutated Title', get_post($orig_pid)->post_title, 'title mutated');
+
+    $rb_upd = Azom_Ops_Bridge_Snapshots::handle_rollback(make_json_request('POST', '/azom-ops/v1/rollback', [
+        'change_id'    => 'page-rb-update-01',
+        'probe_health' => true,
+    ]));
+    assert_same(200, $rb_upd->get_status(), 'rollback updated page returns 200');
+    $rbu_data = $rb_upd->get_data();
+    assert_same(true, $rbu_data['ok'], 'rollback updated ok');
+    assert_same('page', $rbu_data['kind'], 'rollback updated kind page');
+    assert_same($orig_pid, $rbu_data['page_id'], 'rollback updated page_id');
+    assert_same(true, $rbu_data['restored'], 'rollback updated restored true');
+    $restored_post = get_post($orig_pid);
+    assert_same('Original Title', $restored_post->post_title, 'post_title restored');
+    assert_same('<p>Original content</p>', $restored_post->post_content, 'post_content restored');
+    assert_same('publish', $restored_post->post_status, 'post_status restored');
+    assert_same('rollback-existing-page', $restored_post->post_name, 'post_name restored');
+    assert_same('.orig{color:#000}', get_post_meta($orig_pid, '_azom_page_css', true), '_azom_page_css restored');
+    assert_same('templates/orig.php', get_post_meta($orig_pid, '_wp_page_template', true), '_wp_page_template restored');
+});
+
+run_test('v2_2_0_staging_guard_mu_plugin_failsafe_and_hooks', static function () use ($repo_root): void {
+    $guard_file = $repo_root . '/wordpress-plugin/azom-staging-guard/azom-staging-guard.php';
+    assert_true(is_file($guard_file), 'azom-staging-guard.php exists');
+
+    // 1. Fail-safe on production: requiring file does NOT define constants or register hooks.
+    $GLOBALS['__wp_environment_type'] = 'production';
+    unset($GLOBALS['wp_filter']['pre_wp_mail'], $GLOBALS['wp_filter']['pre_option_blog_public']);
+    require $guard_file;
+    assert_same(false, defined('AZOM_STAGING_GUARD_ACTIVE'), 'guard stays inactive on production');
+    assert_same(false, defined('AZOM_STAGING_MAIL_SINK'), 'mail sink stays inactive on production');
+    assert_same(false, has_filter('pre_wp_mail'), 'pre_wp_mail not hooked on production');
+
+    // 2. Activate on staging environment.
+    $GLOBALS['__wp_environment_type'] = 'staging';
+    update_option('blog_public', '1');
+    require $guard_file;
+    assert_true(defined('AZOM_STAGING_GUARD_ACTIVE') && AZOM_STAGING_GUARD_ACTIVE === true, 'AZOM_STAGING_GUARD_ACTIVE defined');
+    assert_true(defined('AZOM_STAGING_MAIL_SINK') && AZOM_STAGING_MAIL_SINK === true, 'AZOM_STAGING_MAIL_SINK defined');
+
+    // Mail sink returns true and logs zero recipient PII.
+    delete_option('azom_staging_mail_sink_log');
+    $mail_res = apply_filters('pre_wp_mail', null, [
+        'to'      => 'customer.pii@example.no',
+        'subject' => 'Order #9999',
+        'message' => 'Sensitive order details',
+    ]);
+    assert_same(true, $mail_res, 'pre_wp_mail sinks mail with true');
+    $sink_log = get_option('azom_staging_mail_sink_log', []);
+    assert_true(is_array($sink_log) && count($sink_log) === 1, 'mail sink logged 1 entry');
+    assert_same(11, $sink_log[0]['subject_len'] ?? -1, 'subject_len recorded');
+    $sink_json = (string) json_encode($sink_log);
+    assert_true(strpos($sink_json, 'customer.pii@example.no') === false, 'zero recipient PII in mail sink log');
+    assert_true(strpos($sink_json, 'Order #9999') === false, 'subject text not stored in mail sink log');
+
+    // WooCommerce mail callback replaced with no-op.
+    $wc_cb = apply_filters('woocommerce_mail_callback', 'wp_mail');
+    assert_true(is_callable($wc_cb) && $wc_cb() === true, 'woocommerce_mail_callback neutralized');
+
+    // WooCommerce webhook delivery blocked.
+    assert_same(false, apply_filters('woocommerce_webhook_should_deliver', true), 'webhooks blocked');
+
+    // Payment gateway stripping: removes live gateways (incl. dibs_easy, ppcp-gateway, woocommerce_payments),
+    // keeps testmode/sandbox/developermode/sandbox_on/testmode_no and non-live gateways.
+    delete_option('woocommerce-ppcp-settings');
+    $vipps_dev = new class {
+        public string $id = 'vipps';
+        public string $enabled = 'yes';
+        public function get_option(string $k, $default = '') {
+            return $k === 'developermode' ? 'yes' : $default;
+        }
+    };
+    $gws = apply_filters('woocommerce_available_payment_gateways', [
+        'stripe'               => (object) ['id' => 'stripe', 'enabled' => 'yes', 'testmode' => 'no'],
+        'vipps'                => $vipps_dev,
+        'kco'                  => (object) ['id' => 'kco', 'enabled' => 'yes', 'settings' => ['testmode' => 'yes']],
+        'paypal'               => (object) ['id' => 'paypal', 'enabled' => 'yes', 'sandbox' => 'yes'],
+        'ppcp-gateway'         => (object) ['id' => 'ppcp-gateway', 'enabled' => 'yes'],
+        'dibs_easy'            => (object) ['id' => 'dibs_easy', 'enabled' => 'yes', 'testmode' => 'no'],
+        'nets_easy'            => (object) ['id' => 'nets_easy', 'enabled' => 'yes', 'testmode' => 'no'],
+        'svea_checkout'        => (object) ['id' => 'svea_checkout', 'enabled' => 'yes', 'settings' => ['testmode_no' => 'yes']],
+        'klarna_payments'      => (object) ['id' => 'klarna_payments', 'enabled' => 'yes'],
+        'woocommerce_payments' => (object) ['id' => 'woocommerce_payments', 'enabled' => 'yes'],
+        'cod'                  => (object) ['id' => 'cod', 'enabled' => 'yes'],
+    ]);
+    assert_true(!isset($gws['stripe']), 'live stripe stripped');
+    assert_true(isset($gws['vipps']), 'developermode vipps kept');
+    assert_true(!isset($gws['ppcp-gateway']), 'live ppcp-gateway stripped');
+    assert_true(!isset($gws['dibs_easy']), 'live dibs_easy stripped');
+    assert_true(!isset($gws['nets_easy']), 'live nets_easy stripped');
+    assert_true(isset($gws['svea_checkout']), 'testmode_no svea_checkout kept');
+    assert_true(!isset($gws['klarna_payments']), 'live klarna_payments stripped');
+    assert_true(!isset($gws['woocommerce_payments']), 'live woocommerce_payments stripped');
+    assert_true(isset($gws['kco']), 'testmode kco kept');
+    assert_true(isset($gws['paypal']), 'sandbox paypal kept');
+    assert_true(isset($gws['cod']), 'cod kept');
+
+    // ppcp-gateway kept when woocommerce-ppcp-settings sandbox_on=true.
+    update_option('woocommerce-ppcp-settings', ['sandbox_on' => true]);
+    $gws_ppcp = apply_filters('woocommerce_available_payment_gateways', [
+        'ppcp-gateway' => (object) ['id' => 'ppcp-gateway', 'enabled' => 'yes'],
+    ]);
+    assert_true(isset($gws_ppcp['ppcp-gateway']), 'sandbox_on ppcp-gateway kept');
+    delete_option('woocommerce-ppcp-settings');
+
+    // blog_public forced to '0', robots.txt disallows all, X-Robots-Tag header added.
+    assert_same('0', get_option('blog_public', '1'), 'pre_option_blog_public forces 0');
+    assert_same("User-agent: *\nDisallow: /\n", apply_filters('robots_txt', 'User-agent: *', true), 'robots_txt disallows all');
+    $hdrs = apply_filters('wp_headers', []);
+    assert_same('noindex, nofollow, noarchive', $hdrs['X-Robots-Tag'] ?? '', 'X-Robots-Tag header set');
+
+    // Admin bar badge added.
+    $bar = new class {
+        public array $nodes = [];
+        public function add_node(array $node): void {
+            $this->nodes[$node['id']] = $node;
+        }
+    };
+    do_action('admin_bar_menu', $bar);
+    assert_true(isset($bar->nodes['azom-staging-badge']), 'admin bar staging badge registered');
+    assert_contains('STAGING-KOPIA — Ej produktion', (string) $bar->nodes['azom-staging-badge']['title'], 'staging badge text');
+
+    // Bridge /staging/safety recognizes active staging guard even if webhooks table has active rows.
+    $GLOBALS['wpdb']->extra_tables = ['wp_wc_webhooks'];
+    $GLOBALS['wpdb']->active_webhooks_count = 3;
+    $GLOBALS['__wp_wc_gateways'] = [];
+    $safety = Azom_Ops_Bridge_Staging::handle_staging_safety(new WP_REST_Request('GET', '/azom-ops/v1/staging/safety'));
+    $sd = $safety->get_data();
+    assert_same(true, $sd['staging_guard_active'], 'staging_guard_active detected');
+    assert_same(true, $sd['mail_sink_active'], 'mail_sink_active detected');
+    assert_same(true, $sd['noindex_ok'], 'noindex_ok detected via pre_option_blog_public');
+    assert_same(true, $sd['webhooks_paused'], 'webhooks_paused true because staging guard blocks delivery');
+    assert_same(true, $sd['safe_for_staging_deploy'], 'safe_for_staging_deploy true');
+    $GLOBALS['wpdb']->active_webhooks_count = 0;
+    $GLOBALS['wpdb']->extra_tables = [];
+});
+
+run_test('v2_2_0_ops_probe_canary_paths_base_url_override', static function (): void {
+    $seen = [];
+    $GLOBALS['__wp_http_mock'] = static function (string $url, array $args = []) use (&$seen): array {
+        $seen[] = ['url' => $url, 'headers' => $args['headers'] ?? []];
+        return ['response' => ['code' => 200], 'body' => '<html><body>OK</body></html>'];
+    };
+
+    try {
+        // Without AZOM_BRIDGE_PROBE_BASE_URL -> falls back to home_url().
+        $res_default = Azom_Ops_Bridge_Ops::probe_canary_paths(['/']);
+        assert_same(true, $res_default['ok'], 'default canary probe ok');
+        assert_same(1, count($seen), '1 default probe request');
+        assert_true(strpos($seen[0]['url'], 'https://mock.local/?azom_probe=') === 0, 'default probe uses home_url()');
+
+        // With AZOM_BRIDGE_PROBE_BASE_URL -> targets loopback upstream and sends Host from home_url().
+        $seen = [];
+        define('AZOM_BRIDGE_PROBE_BASE_URL', 'http://127.0.0.1:8088');
+        $res_custom = Azom_Ops_Bridge_Ops::probe_canary_paths(['/', '/shop/']);
+        assert_same(true, $res_custom['ok'], 'custom probe base url ok');
+        assert_same(2, count($seen), '2 custom probe requests');
+        assert_true(strpos($seen[0]['url'], 'http://127.0.0.1:8088/?azom_probe=') === 0, 'root path probed on custom base');
+        assert_true(strpos($seen[1]['url'], 'http://127.0.0.1:8088/shop/?azom_probe=') === 0, '/shop/ probed on custom base');
+        assert_same('mock.local', $seen[0]['headers']['Host'] ?? '', 'Host header derived from home_url()');
+        assert_same('mock.local', $seen[1]['headers']['Host'] ?? '', 'Host header set on every probed path');
+    } finally {
+        $GLOBALS['__wp_http_mock'] = null;
+    }
+});
+
+// ---------------------------------------------------------------------------
+// 9. uninstall.php cleanup test
 // ---------------------------------------------------------------------------
 
 run_test('uninstall_cleans_all_options_transients_cron_and_nonce_table', static function () use ($plugin_src_dir): void {

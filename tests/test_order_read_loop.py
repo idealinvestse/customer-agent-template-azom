@@ -156,7 +156,7 @@ def test_model_death_keeps_the_first_order(monkeypatch):
 def test_status_line_keeps_the_step_sentence():
     from ecom_ops.bot.__main__ import _LiveTelegramTurn
 
-    turn = _LiveTelegramTurn("token", 1)
+    turn = _LiveTelegramTurn("token", 1, heartbeat_interval=0)
     turn._refresh_status = lambda force=False: None
     message = "Hämtar order 1001 (1/5) från Woo. " + ("steg " * 40)
     turn.on_progress(message)

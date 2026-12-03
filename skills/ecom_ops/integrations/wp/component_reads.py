@@ -10,6 +10,7 @@ import sys
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from ecom_ops.integrations.woocommerce import WooCommerceClient
     from ecom_ops.integrations.wordpress import WordPressClient
     from ecom_ops.wp_ops.models import Site
 
@@ -52,6 +53,9 @@ def wp_client_for_site(
                 )
     if not fallback_to_env:
         return None
+    # Staging sites must never inherit production WP_USERNAME_* / WP_APP_PASSWORD_* creds.
+    if site is not None and str(getattr(site, "environment", "") or "").lower() == "staging":
+        return None
     if site is not None and site.canonical_url:
         from urllib.parse import urlparse
 
@@ -60,6 +64,21 @@ def wp_client_for_site(
         if tail in {"no", "se", "dk", "fi"}:
             return wp_client_from_env(base_url=str(site.canonical_url), use_mock=False, domain=tail)
     return wp_client_from_env(use_mock=False)
+
+
+def woo_client_for_site(
+    site: Site | None,
+    *,
+    use_mock: bool | None = None,
+    fallback_to_env: bool = True,
+) -> WooCommerceClient | None:
+    """Bind a per-site ``WooCommerceClient`` via ``WOO_SECRET_<SITE_ID_UPPER>``.
+
+    Staging sites never fall back to production ``WOO_CONSUMER_KEY_*`` variables.
+    """
+    from ecom_ops.integrations.woocommerce import woo_client_for_site as _woo_for_site
+
+    return _woo_for_site(site, use_mock=use_mock, fallback_to_env=fallback_to_env)
 
 
 _client_for_site = wp_client_for_site
@@ -99,5 +118,6 @@ __all__ = [
     "_public_row",
     "load_plugin_rows",
     "load_theme_rows",
+    "woo_client_for_site",
     "wp_client_for_site",
 ]

@@ -48,7 +48,8 @@ Product story for humans (Swedish): [`FUNKTIONER.md`](FUNKTIONER.md). GitHub lan
 | [`WOO_WORDPRESS.md`](WOO_WORDPRESS.md) | Developers | Woo/WP V2.1 capabilities |
 | [`WORDPRESS_OPS.md`](WORDPRESS_OPS.md) | Developers | WordPress site ops, Phase 1–2 mock, typed file edit, SSH settings |
 | [`WP_LIVE_BRIDGE_ARCHITECTURE.md`](WP_LIVE_BRIDGE_ARCHITECTURE.md) | Developers / Oscar | Live REST audit fixes, `azom-ops-bridge` companion plugin, `*-wp-deployer` SFTP, Change Vault & rollback |
-| [`runbooks/wp-ops-bridge-and-deploy.md`](runbooks/wp-ops-bridge-and-deploy.md) | Oscar / ops | Setup `azom-ops-bridge.zip`, deploy-SFTP och återställning i `/wp/<site_id>/changes` (SV) |
+| [`runbooks/wp-ops-bridge-and-deploy.md`](runbooks/wp-ops-bridge-and-deploy.md) | Oscar / ops | Setup `azom-ops-bridge.zip` (v2.2.0), deploy-SFTP och återställning i `/wp/<site_id>/changes` (SV) |
+| [`runbooks/wp-ops-staging-mirror.md`](runbooks/wp-ops-staging-mirror.md) | Oscar / Jonatan | Staging-kopia (`staging.azom.no`), `bin/wp-staging-sync.sh`, säkerhetsspärrar & 4-stegs promotion-flöde (SV) |
 | [`WP_SKILL_GUARDRAILS.md`](WP_SKILL_GUARDRAILS.md) | Coding agents | Shared budgets, HITL gates, URL/zero-PII rules for WordPress skill cards |
 | [`TOOLCHAIN_REVIEW_FRAMEWORK.md`](TOOLCHAIN_REVIEW_FRAMEWORK.md) | Coding agents / reviewers | Kanoniskt granskningsramverk (`P1`–`P8`, skala `1–5`, `P0`–`P3`, anti-patterns, Release Gates & Review Card) (SV) |
 | [`TOOLCHAIN_AUDIT_REPORT.md`](TOOLCHAIN_AUDIT_REPORT.md) | Coding agents / Oscar / Jonatan | Fullständig granskningsrapport för toolchains (`A`–`D`), 81 `TOOL_REGISTRY`-verktyg, 17 chattverktyg, 16 skills, 22 playbooks & åtgärdsplan (SV) |
@@ -86,7 +87,7 @@ Each major surface has one **primary** living doc:
 | Telegram | [`TELEGRAM_OPENCLAW.md`](TELEGRAM_OPENCLAW.md) |
 | Messenger | [`MESSENGER_OPENCLAW.md`](MESSENGER_OPENCLAW.md) |
 | Woo / WordPress content API | [`WOO_WORDPRESS.md`](WOO_WORDPRESS.md) |
-| WordPress site operations | [`WORDPRESS_OPS.md`](WORDPRESS_OPS.md) |
+| WordPress site operations | [`WORDPRESS_OPS.md`](WORDPRESS_OPS.md) · [`WP_LIVE_BRIDGE_ARCHITECTURE.md`](WP_LIVE_BRIDGE_ARCHITECTURE.md) · [`runbooks/wp-ops-staging-mirror.md`](runbooks/wp-ops-staging-mirror.md) |
 | Install / deploy | [`AUTO_INSTALL.md`](AUTO_INSTALL.md) · [`DEPLOY_UBUNTU24_HETZNER.md`](DEPLOY_UBUNTU24_HETZNER.md) |
 | Docker overlays | [`DOCKER_CONFIG_OVERLAY.md`](DOCKER_CONFIG_OVERLAY.md) |
 | Secrets / Gmail OAuth | [`V2_OAUTH_GMAIL.md`](V2_OAUTH_GMAIL.md) + `.env.example` |

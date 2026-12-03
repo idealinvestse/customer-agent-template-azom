@@ -6,8 +6,56 @@ from typing import Any
 
 from ecom_ops.wp_ops.change_ledger import BATCH_ID_RE, valid_batch_id
 from ecom_ops.wp_ops.tools.registry import count_outcome, register_tool, status_outcome
-from ecom_ops.wp_ops.tools.types import SITE_ID_RE, ToolContext, ToolOutput
+from ecom_ops.wp_ops.tools.types import INTEL_SLUG_RE, SITE_ID_RE, ToolContext, ToolOutput
 from ecom_ops.wp_ops.tools.validation import error_payload, safe_failure, short_text
+
+_PARITY_COMPONENT_KINDS = frozenset({"theme", "plugin", "mu_plugin"})
+
+
+def _staging_status_outcome(data: dict[str, Any], _reads: int | None) -> str:
+    if data.get("paired") is False:
+        return "ingen staging-kopia kopplad"
+    stg_id = short_text(data.get("staging_site_id"), 32)
+    safety = data.get("staging_safety")
+    if isinstance(safety, dict):
+        if safety.get("safe_for_staging_deploy") is True:
+            return f"staging-kopia klar ({stg_id})" if stg_id else "staging-kopia klar"
+        if safety.get("safe_for_staging_deploy") is False:
+            return f"staging-kopia blockerad ({stg_id})" if stg_id else "staging-kopia blockerad"
+    return f"staging-status läst ({stg_id})" if stg_id else "staging-status läst"
+
+
+def _compact_staging_plan(
+    tools: Any, site_obj: Any, row: dict[str, Any], fallback_site_id: str
+) -> dict[str, Any]:
+    plan_id = short_text(row.get("plan_id"), 32)
+    plan_site_id = short_text(row.get("site_id"), 64) or fallback_site_id
+    deploy = row.get("staging_deploy") if isinstance(row.get("staging_deploy"), dict) else {}
+    approval = row.get("staging_approval") if isinstance(row.get("staging_approval"), dict) else {}
+    out: dict[str, Any] = {
+        "plan_id": plan_id,
+        "site_id": plan_site_id,
+        "status": short_text(row.get("status"), 32),
+        "summary": tools._scrub_bounded(site_obj, row.get("summary") or "", max_len=140),
+        "work_sha256": short_text(row.get("work_sha256"), 64),
+        "staging_site_id": short_text(deploy.get("staging_site_id") or approval.get("staging_site_id"), 64),
+        "preview_url": tools._scrub_bounded(
+            site_obj,
+            deploy.get("staging_page_url") or deploy.get("preview_url") or "",
+            max_len=160,
+        ),
+        "staging_change_id": short_text(
+            deploy.get("change_id") or approval.get("staging_change_id"), 32
+        ),
+        "deployed_at": short_text(deploy.get("deployed_at"), 40),
+        "dashboard_path": f"/wp/{plan_site_id}/reviews/{plan_id}" if plan_id else f"/wp/{plan_site_id}",
+    }
+    if approval:
+        out["approved_by"] = short_text(approval.get("approved_by"), 32)
+        out["approved_at"] = short_text(approval.get("approved_at"), 40)
+        if approval.get("note"):
+            out["note"] = tools._scrub_bounded(site_obj, approval.get("note") or "", max_len=120)
+    return out
 
 
 def _bridge_translations_outcome(data: dict[str, Any], _reads: int | None) -> str:
@@ -320,8 +368,217 @@ def handle_change_history(
     )
 
 
+@register_tool(
+    name="wp_staging_status",
+    group="file",
+    label="Läs staging-kopia, säkerhetsskydd, paritet och kö",
+    short_label="Staging-status",
+    schema={
+        "type": "object",
+        "properties": {
+            "site_id": {
+                "type": "string",
+                "pattern": SITE_ID_RE.pattern,
+                "description": "Registrerat sajt-ID (t.ex. 'azom-no' eller 'mock-shop').",
+            },
+            "component_kind": {
+                "type": "string",
+                "enum": ["theme", "plugin", "mu_plugin"],
+                "description": "Valfri komponenttyp för filparitetskontroll mellan produktion och staging.",
+            },
+            "component_slug": {
+                "type": "string",
+                "pattern": INTEL_SLUG_RE.pattern,
+                "description": "Valfri komponentslug för filparitetskontroll (kräver component_kind).",
+            },
+        },
+        "additionalProperties": False,
+    },
+    outcome=_staging_status_outcome,
+    in_wp_schemas=True,
+    in_file_schemas=True,
+    in_extra_file_tools=True,
+    deep_phase=False,
+    capability_group="drift_analysis",
+    untrusted_output=True,
+    parallel_safe=True,
+    read_only=True,
+)
+def handle_staging_status(
+    tools: Any, ctx: ToolContext, arguments: dict[str, Any]
+) -> ToolOutput:
+    site_id = str(ctx.site_id)
+    raw_kind = arguments.get("component_kind")
+    raw_slug = arguments.get("component_slug")
+    clean_kind = ""
+    clean_slug = ""
+    if raw_kind is not None:
+        if not isinstance(raw_kind, str):
+            return ToolOutput(error_payload("InvalidToolArguments"), site_id=site_id)
+        clean_kind = raw_kind.strip().lower()
+        if clean_kind and clean_kind not in _PARITY_COMPONENT_KINDS:
+            return ToolOutput(error_payload("InvalidToolArguments"), site_id=site_id)
+    if raw_slug is not None:
+        if not isinstance(raw_slug, str):
+            return ToolOutput(error_payload("InvalidToolArguments"), site_id=site_id)
+        clean_slug = raw_slug.strip()
+        if clean_slug and not INTEL_SLUG_RE.fullmatch(clean_slug):
+            return ToolOutput(error_payload("InvalidToolArguments"), site_id=site_id)
+    if bool(clean_kind) != bool(clean_slug):
+        payload = dict(error_payload("InvalidToolArguments"))
+        payload["hint"] = (
+            "Ange både component_kind och component_slug vid paritetskontroll, eller utelämna båda."
+        )
+        return ToolOutput(payload, site_id=site_id)
+
+    res = tools.service.staging_status(
+        site_id,
+        actor=ctx.actor,
+        component_kind=clean_kind,
+        component_slug=clean_slug,
+    )
+    if not res.ok:
+        return ToolOutput(safe_failure(res), site_id=site_id)
+
+    raw = dict(res.data or {})
+    site_obj = tools._site_model(site_id)
+    stg_id = short_text(raw.get("staging_site_id"), 64)
+    stg_obj = tools._site_model(stg_id) if stg_id else site_obj
+
+    safety_view: dict[str, Any] | None = None
+    raw_safety = raw.get("staging_safety")
+    if isinstance(raw_safety, dict):
+        gw = raw_safety.get("payment_gateways_safe")
+        gw_view: dict[str, Any] | None = None
+        if isinstance(gw, dict):
+            unsafe = [
+                short_text(item, 48)
+                for item in (gw.get("unsafe_gateways") or [])[:20]
+                if isinstance(item, str) and item.strip()
+            ]
+            gw_view = {"safe": bool(gw.get("safe")), "unsafe_gateways": unsafe}
+        sync_raw = raw_safety.get("sync_metadata")
+        sync_view: dict[str, Any] | None = None
+        if isinstance(sync_raw, dict):
+            sync_view = {
+                "synced_at": short_text(sync_raw.get("synced_at"), 40),
+                "source_host": tools._scrub_bounded(stg_obj, sync_raw.get("source_host") or "", max_len=120),
+                "sync_version": short_text(sync_raw.get("sync_version"), 24),
+            }
+        reasons = [
+            short_text(item, 64)
+            for item in (raw_safety.get("blocking_reasons") or [])[:15]
+            if isinstance(item, str) and item.strip()
+        ]
+        raw_bp = raw_safety.get("blog_public")
+        if isinstance(raw_bp, bool):
+            blog_public_val: int | None = int(raw_bp)
+        elif isinstance(raw_bp, int):
+            blog_public_val = raw_bp
+        elif isinstance(raw_bp, str) and raw_bp.strip() in {"0", "1"}:
+            blog_public_val = int(raw_bp.strip())
+        else:
+            blog_public_val = None
+        safety_view = {
+            "ok": bool(raw_safety.get("ok")),
+            "safe_for_staging_deploy": bool(raw_safety.get("safe_for_staging_deploy")),
+            "wp_environment_type": short_text(raw_safety.get("wp_environment_type"), 32),
+            "bridge_env": short_text(raw_safety.get("bridge_env"), 32),
+            "is_staging": bool(raw_safety.get("is_staging")),
+            "blog_public": blog_public_val,
+            "noindex_ok": bool(raw_safety.get("noindex_ok")),
+            "mail_sink_active": bool(raw_safety.get("mail_sink_active")),
+            "payment_gateways_safe": gw_view,
+            "webhooks_paused": bool(raw_safety.get("webhooks_paused")),
+            "active_webhooks_count": int(raw_safety.get("active_webhooks_count") or 0)
+            if isinstance(raw_safety.get("active_webhooks_count"), int)
+            else 0,
+            "staging_guard_active": bool(raw_safety.get("staging_guard_active")),
+            "sync_metadata": sync_view,
+            "home_host": tools._scrub_bounded(stg_obj, raw_safety.get("home_host") or "", max_len=120),
+            "blocking_reasons": reasons,
+        }
+        if raw_safety.get("error"):
+            safety_view["error"] = tools._scrub_bounded(stg_obj, raw_safety.get("error") or "", max_len=160)
+
+    parity_view: dict[str, Any] | None = None
+    raw_parity = raw.get("parity")
+    if isinstance(raw_parity, dict):
+        parity_view = {
+            "kind": short_text(raw_parity.get("kind"), 24),
+            "slug": short_text(raw_parity.get("slug"), 80),
+            "in_sync": raw_parity.get("in_sync") if isinstance(raw_parity.get("in_sync"), bool) else None,
+            "prod_count": int(raw_parity.get("prod_count") or 0)
+            if isinstance(raw_parity.get("prod_count"), int)
+            else 0,
+            "staging_count": int(raw_parity.get("staging_count") or 0)
+            if isinstance(raw_parity.get("staging_count"), int)
+            else 0,
+            "only_in_production": [
+                tools._scrub_bounded(site_obj, str(p), max_len=120)
+                for p in (raw_parity.get("only_in_production") or [])[:20]
+            ],
+            "only_in_staging": [
+                tools._scrub_bounded(stg_obj, str(p), max_len=120)
+                for p in (raw_parity.get("only_in_staging") or [])[:20]
+            ],
+            "changed_files": [
+                tools._scrub_bounded(site_obj, str(p), max_len=120)
+                for p in (raw_parity.get("changed_files") or [])[:20]
+            ],
+            "truncated": bool(raw_parity.get("truncated")),
+        }
+        if raw_parity.get("error"):
+            parity_view["error"] = tools._scrub_bounded(site_obj, raw_parity.get("error") or "", max_len=160)
+
+    pending_review = [
+        _compact_staging_plan(tools, site_obj, row, site_id)
+        for row in (raw.get("pending_staging_review") or [])[:10]
+        if isinstance(row, dict)
+    ]
+    ready_promote = [
+        _compact_staging_plan(tools, site_obj, row, site_id)
+        for row in (raw.get("ready_for_promotion") or [])[:10]
+        if isinstance(row, dict)
+    ]
+    raw_gates = raw.get("gates") if isinstance(raw.get("gates"), dict) else {}
+    gates_view = {
+        "mock_mode": bool(raw_gates.get("mock_mode")),
+        "staging_first_required": bool(raw_gates.get("staging_first_required")),
+        "staging_deploy_enabled": bool(raw_gates.get("staging_deploy_enabled")),
+        "staging_safety_required": bool(raw_gates.get("staging_safety_required")),
+        "live_deploy_enabled": bool(raw_gates.get("live_deploy_enabled")),
+        "allow_prod_page_publish": bool(raw_gates.get("allow_prod_page_publish")),
+        "deploy_kill_active": bool(raw_gates.get("deploy_kill_active")),
+    }
+
+    return ToolOutput(
+        {
+            "ok": True,
+            "status": "ok",
+            "site_id": site_id,
+            "environment": short_text(raw.get("environment"), 24),
+            "paired": bool(raw.get("paired")),
+            "production_site_id": short_text(raw.get("production_site_id"), 64),
+            "production_url": tools._scrub_bounded(site_obj, raw.get("production_url") or "", max_len=160),
+            "staging_site_id": stg_id,
+            "staging_url": tools._scrub_bounded(stg_obj, raw.get("staging_url") or "", max_len=160),
+            "staging_safety": safety_view,
+            "safety_error": short_text(raw.get("safety_error"), 64),
+            "parity": parity_view,
+            "pending_staging_review": pending_review,
+            "ready_for_promotion": ready_promote,
+            "gates": gates_view,
+            "dashboard_path": f"/wp/{site_id}",
+            "live_calls": bool(raw.get("live_calls")),
+        },
+        site_id=site_id,
+    )
+
+
 __all__ = [
     "handle_bridge_health",
     "handle_change_history",
     "handle_list_translations",
+    "handle_staging_status",
 ]

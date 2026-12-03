@@ -90,7 +90,7 @@ Auth source of truth: `config/rbac.yaml` + `skills/ecom_ops/rbac.py`.
 | **OAuth Google marketing** | `oauth/google_marketing` | Oscar-only start → `oauth/google_marketing.json` |
 | **Telegram / Messenger** | `bot/*` | OpenClaw slash + hybrid free-text + `/marketing` read; Telegram also surfaces progress and streamed answer drafts |
 | **Woo / WP** | `integrations/woocommerce.py`, `wordpress.py` | Content and store API — [`WOO_WORDPRESS.md`](WOO_WORDPRESS.md) |
-| **WordPress site ops** | `wp_ops/` | Mock health/backups, a separate theme/plugin file turn (windowed read, tree, literal search, named diff, web sub-budget + `wp_workspace_attach_research`), a separate homepage source review (four site-bound reads; fixed `php -l` runs when PHP exists, while browser/runtime remain unavailable), local-tree staging only after a plan-id button, production deploy still `BackupNotVerified`, key-only read-only SFTP with no remote shell, and immutable non-executable update/restore previews — [`WORDPRESS_OPS.md`](WORDPRESS_OPS.md) |
+| **WordPress site ops** | `wp_ops/` | Mock health/backups, 1:1 paired staging mirror (`azom-no ↔ azom-no-staging`, `mock-shop ↔ mock-staging`), mandatory 4-stage promotion (`StagingPromotionService`: Sandbox → Staging Mirror → Human Review by Jonatan/Oscar → Promote to Prod by Oscar) with Companion Bridge **v2.2.0** (`azom-staging-guard` MU-plugin, 47 routes, 12 PHP files), read-only `wp_staging_status` (`TOOL_REGISTRY=80`, ZERO deploy/promote tools), separate theme/plugin file turn + homepage source review, Change Vault rollback, key-only read-only SFTP with no remote shell, and immutable non-executable update/restore previews — [`WORDPRESS_OPS.md`](WORDPRESS_OPS.md) · [`WP_LIVE_BRIDGE_ARCHITECTURE.md`](WP_LIVE_BRIDGE_ARCHITECTURE.md) |
 | **Web search & research** | `integrations/search/`, `research/*` | Fail-closed mock-first search (`parallel`, `exa`, `brave`, `tavily`, opt-in `searxng`, `mock`), `OutboundQueryFirewall`, DNS-pinned `_http_guard.py`, async `ResearchWorkerPool` (`res-*`), `<clarify>` scoping — [`WEB_SEARCH_RESEARCH.md`](WEB_SEARCH_RESEARCH.md) |
 | **Webshop Intelligence** | `shop_intel/` | Fail-closed mock-first 7-domain store learning (`si-*`), security & drift audit (`sif-*`/`sid-*`), zero-PII nonce-framed `SHOP_INTEL_CONTEXT` injection — [`SHOP_INTEL.md`](SHOP_INTEL.md) |
 | **smoke / readiness** | `smoke.py`, `ops_status.py` | Opt-in live smoke; `/health` poll age |
@@ -148,7 +148,12 @@ Messenger webhook: `GET|POST /webhooks/messenger` (HMAC + verify token; not Basi
 | `/shop-intel`, `/shop-intel/runs/<run_id>`, `/shop-intel/export` | `WP_OPS_READ` / `READ` | Webshop Intelligence dossier explorer, run detail (`si-*`), MD/JSON export |
 | `POST /shop-intel/run` | `WP_OPS_READ` + (`RESEARCH_RUN` \| `WP_OPS_OPERATE` \| `WP_OPS_ADMIN`) | Trigger Shop Intel learning pass (`full` \| `quick` \| `security`) |
 | `POST /shop-intel/schedule` | Oscar (`WP_OPS_ADMIN` \| `RESEARCH_ADMIN`) | Configure recurring per-site Shop Intel schedule |
-| `/wp`, `/wp/<id>` | `WP_OPS_READ` | WordPress site status. Unknown and mock-verified backups are not green |
+| `/wp`, `/wp/<id>` | `WP_OPS_READ` | WordPress site status, Prod ↔ Staging pairing badges, Staging-kopia & Promoveringskö card. Unknown and mock-verified backups are not green |
+| `POST /wp/<id>/staging/check` | `WP_OPS_READ` | Run `staging_status` safety/sync/queue check against paired staging mirror and cache in `wp_staging_safety.json` |
+| `POST /wp/<id>/reviews/<plan_id>/deploy-staging` | Oscar (`WP_OPS_ADMIN` + `CODE_EDIT`) | Stage 2: hash-pinned deploy (`base_sha256` + `work_sha256`) to paired staging mirror (`AZOM_WP_STAGING_DEPLOY_ENABLED=1` in live) |
+| `POST /wp/<id>/reviews/<plan_id>/staging-approve` | Jonatan or Oscar (`WP_OPS_READ`, `actor != "agent"`) | Stage 3: hash-pinned (`work_sha256`) human staging sign-off (7-day TTL) |
+| `POST /wp/<id>/reviews/<plan_id>/staging-reject` | Jonatan or Oscar (`WP_OPS_READ`; `rollback=1` Oscar `WP_OPS_ADMIN` + `CODE_EDIT`) | Stage 3 reject: return plan to `tests_passed` sandbox iteration, optional staging Change Vault rollback |
+| `POST /wp/<id>/reviews/<plan_id>/promote-prod` | Oscar (`WP_OPS_ADMIN` + `CODE_EDIT`) | Stage 4: promote `staging_approved` snapshot to paired production (`AZOM_WP_LIVE_DEPLOY_ENABLED=1` in live) |
 | `GET /wp/<id>/ssh` | `WP_OPS_READ` | Site root and SSH login. The private key is not shown. A viewer does not see the identity path |
 | `POST /wp/<id>/ssh` | `WP_OPS_ADMIN` | Save root, host, user, port, key, and a public host key. Does not open SSH |
 | `POST /wp/<id>/check` | operate / admin | Mock read-only check |
@@ -203,7 +208,7 @@ python -m ecom_ops --mock [--null-send] cases poll|list|show|reply|draft|regener
 python -m ecom_ops --actor oscar cases shadow-report [--days 7]
 python -m ecom_ops --actor oscar cases retention-purge [--dry-run]
 python -m ecom_ops --mock marketing digest|health|suggests|…
-python -m ecom_ops --mock wp sites|status|show|check|backup|backups|restore-drill|files|file-propose|file-apply|changes|change-show|rollback|rollback-batch|bridge-health|cache-flush|plugins-inventory|...
+python -m ecom_ops --mock wp sites|status|show|check|backup|backups|restore-drill|files|file-propose|file-apply|staging-status|staging-deploy|staging-approve|staging-reject|promote|changes|change-show|rollback|rollback-batch|bridge-health|cache-flush|plugins-inventory|...
 python -m ecom_ops --mock seo audit|fix-propose|fix-apply|batch-propose|batch-apply|gsc|parity|deep-crawl|diff|digest|strategy|campaign|vendors|autopilot|link-pack|link-pack-status|link-verify|...
 python -m ecom_ops --mock shop-intel status|run|query|security|diff|context|export|schedule-run|schedule-set ...
 python -m ecom_ops --mock search|fetch-url|research ...
@@ -226,7 +231,7 @@ Oscar connection probes are dashboard-only (`/oscar/secrets/test`), not CLI.
 | `config/limits.yaml` | OpenRouter cap |
 | `config/cases_ai.yaml` | suggest-approve + auto-send rails |
 | `config/marketing.yaml` | Ads/GA4 allowlists, mutate defaults, kill env names |
-| `config/wp_sites.yaml` | Live Azom production target; mock mode uses `config/wp_sites.mock.yaml`. Secret refs only |
+| `config/wp_sites.yaml` | Paired live targets `azom-no ↔ azom-no-staging` (`https://staging.azom.no`); mock mode uses `config/wp_sites.mock.yaml` (`mock-shop ↔ mock-staging`). Secret refs only |
 | `config/research.yaml` | Web search & Deep Research defaults, providers, budgets, egress, cache, 6 profiles |
 | `config/shop_intel.yaml` | Webshop Intelligence defaults, 7 domains, sample caps, retention, `SHOP_INTEL_CONTEXT` budgets |
 | `config/integrations.yaml` | mail presets; Google flags are **non-gating reserved** |
@@ -239,7 +244,8 @@ Oscar connection probes are dashboard-only (`/oscar/secrets/test`), not CLI.
 | `AZOM_USE_MOCK` | Mock all integrations |
 | `AZOM_CONFIG_DIR` / `AZOM_DATA_DIR` | Paths |
 | `WOO_*`, `WP_*`, `MAIL_*`, `GRAPH_*`, `SSH_*` | Integrations. `WP_USERNAME` / `WP_APP_PASSWORD` are the content client, not per-site ops |
-| `WP_SECRET_*` | One application-password variable per registered WordPress site |
+| `WP_SECRET_*` / `WOO_SECRET_<SITE_ID_UPPER>` | Isolated per-site WP Application Password and WooCommerce REST credentials (e.g. `WP_SECRET_AZOM_NO_STAGING`, `WOO_SECRET_AZOM_NO_STAGING`; staging never falls back to prod creds) |
+| `AZOM_WP_STAGING_DEPLOY_ENABLED` / `AZOM_WP_STAGING_FIRST_REQUIRED` / `AZOM_WP_STAGING_SAFETY_REQUIRED` / `AZOM_WP_ALLOW_PROD_PAGE_PUBLISH` | Process-env `PROTECTED_OVERLAY_KEYS` for 4-stage staging mirror promotion (defaults: `0`, `1`, `1`, `0`) |
 | `AZOM_MODEL_ROUTE_ORDER` | Model route order (default chatgpt, Grok Build, xAI key, OpenRouter) |
 | `OPENAI_SIWC_*` / `OPENAI_MODEL` | ChatGPT OAuth (Azom-owned refresh). Endpoints are env, not hardcoded |
 | `AZOM_XAI_GROK_BUILD` / `XAI_GROK_BIN` / `XAI_MODEL` | Delegated Grok Build route (opt-in) |
@@ -340,7 +346,7 @@ Authoritative detail: [`CURRENT_STATE.md`](CURRENT_STATE.md). Per-surface code a
 | FU9 auto-send wire | **Not wired** — see [`CASES.md`](CASES.md) |
 | V3.0.0 production maturity + template profile | Shipped (code) — soak/NO-DK/mutate still human-gated |
 | Model router (ChatGPT OAuth, optional xAI, OpenRouter fallback) | Shipped — live SIWC connect is Oscar's step — [`MODEL_ROUTER.md`](MODEL_ROUTER.md) |
-| WordPress site ops + theme/plugin toolbox | Shipped in repo — production write and restore stay refused — [`WORDPRESS_OPS.md`](WORDPRESS_OPS.md) |
+| WordPress site ops + Staging Mirror 4-stage promotion | Shipped in repo (Bridge v2.2.0, `azom-staging-guard`, `StagingPromotionService`, `bin/wp-staging-sync.sh`) — live `staging.azom.no` provisioning & `.env` enable remain Oscar ops gate; full-site DB restore stays refused — [`WORDPRESS_OPS.md`](WORDPRESS_OPS.md) |
 | Dashboard (Tailwind, Alpine CSP, cases, marketing, `/wp`, Oscar models) | Shipped |
 | Webshop Intelligence (`shop_intel`) | Shipped — mock-first 7-domain learning + drift/security; live gated by `AZOM_SHOP_INTEL_LIVE_ENABLED` — [`SHOP_INTEL.md`](SHOP_INTEL.md) |
 | Telegram jobs + Messenger queue | Shipped in repo — production acceptance remains human |
@@ -357,6 +363,7 @@ Authoritative detail: [`CURRENT_STATE.md`](CURRENT_STATE.md). Per-surface code a
 | Mail (SV) | [`MAIL_PROVIDERS.md`](MAIL_PROVIDERS.md) |
 | Marketing Google (EN) | [`MARKETING_GOOGLE.md`](MARKETING_GOOGLE.md) |
 | Woo/WP (EN) | [`WOO_WORDPRESS.md`](WOO_WORDPRESS.md) |
+| WordPress site ops & Staging Mirror (EN/SV) | [`WORDPRESS_OPS.md`](WORDPRESS_OPS.md) · [`WP_LIVE_BRIDGE_ARCHITECTURE.md`](WP_LIVE_BRIDGE_ARCHITECTURE.md) · [`runbooks/wp-ops-staging-mirror.md`](runbooks/wp-ops-staging-mirror.md) |
 | Web search & research (EN) | [`WEB_SEARCH_RESEARCH.md`](WEB_SEARCH_RESEARCH.md) |
 | Webshop Intelligence (EN) | [`SHOP_INTEL.md`](SHOP_INTEL.md) |
 | CLI (EN) | [`CLI_REFERENCE.md`](CLI_REFERENCE.md) |

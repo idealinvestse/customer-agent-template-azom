@@ -16,11 +16,13 @@ final class Azom_Ops_Bridge_Health {
             'custom_styles',
             'dual_secret_rotation',
             'etag_conditional',
+            'files_manifest',
             'files_search',
             'files_tree',
             'log_summary',
             'maintenance_woo_block',
             'options_allowlist',
+            'pages_upsert',
             'performance_diagnostics',
             'plugin_lifecycle',
             'security_audit',
@@ -29,6 +31,7 @@ final class Azom_Ops_Bridge_Health {
             'seo_redirects',
             'shop_intel_bundle',
             'snapshots',
+            'staging_safety',
             'theme_architecture',
             'translations',
             'vault_gc',
@@ -43,6 +46,7 @@ final class Azom_Ops_Bridge_Health {
             'max_apply_total_bytes'   => 1048576,
             'max_file_bytes'          => 65536,
             'max_snapshot_read_bytes' => 1048576,
+            'max_manifest_files'      => 500,
             'max_tree_entries'        => 500,
             'max_tree_depth'          => 4,
             'max_search_matches'      => 100,
@@ -117,12 +121,22 @@ final class Azom_Ops_Bridge_Health {
             && method_exists(Azom_Ops_Bridge_Snapshots::class, 'is_vault_outside_webroot')
         ) ? (bool) Azom_Ops_Bridge_Snapshots::is_vault_outside_webroot() : false;
 
+        $home_url_str = (string) home_url();
+        $home_host = strtolower((string) (wp_parse_url($home_url_str, PHP_URL_HOST) ?: ''));
+        $wp_environment_type = function_exists('wp_get_environment_type')
+            ? (string) wp_get_environment_type()
+            : 'production';
+        $bridge_env = defined('AZOM_BRIDGE_ENV') ? (string) AZOM_BRIDGE_ENV : '';
+
         return [
             'ok'                   => true,
             'bridge_version'       => AZOM_OPS_BRIDGE_VERSION,
             'schema_version'       => self::SCHEMA_VERSION,
             'capabilities'         => self::capabilities_list(),
             'limits'               => self::limits_map(),
+            'wp_environment_type'  => $wp_environment_type,
+            'bridge_env'           => $bridge_env,
+            'home_host'            => $home_host,
             'wordpress_version'    => (string) ($wp_version ?? ''),
             'php_version'          => PHP_VERSION,
             'woocommerce_version'  => $woo_version,
@@ -150,7 +164,7 @@ final class Azom_Ops_Bridge_Health {
             'zip_archive_available' => class_exists('ZipArchive'),
             'memory_limit'          => (string) ini_get('memory_limit'),
             'site_url'              => (string) site_url(),
-            'home_url'              => (string) home_url(),
+            'home_url'              => $home_url_str,
             'rest_url'              => function_exists('rest_url') ? (string) rest_url('azom-ops/v1/') : '',
         ];
     }

@@ -135,7 +135,7 @@ WP_TOOL_PATTERNS: tuple[str, ...] = (
     r"wp_(?:open_review_workspace|list_workspaces|workspace_\w+|theme_overview|plugin_overview|"
     r"plugin_inventory|mu_plugins_and_dropins|plugin_diagnostics|"
     r"plan_plugin_updates|plan_plugin_autoupdate|plan_plugin_recovery|"
-    r"bridge_health|list_translations|change_history|"
+    r"bridge_health|staging_status|list_translations|change_history|"
     r"code_index|template_hierarchy|component_intel|playbook|propose_\w+|read_theme_plugin_file|"
     r"list_products|get_product|list_pages|get_page|build_sample_data|fetch_page_html|preview_page|inspect_element)",
     r"wc_template_overrides_audit",
@@ -201,7 +201,8 @@ WP_OPS_INTENT_RE = re.compile(
     r"functions\.php|style\.css|temafil(?:er)?|pluginfil(?:er)?|arbetsyta(?:n)?|hook(?:s|ar)?|"
     r"mu-plugin(?:s)?|mu_plugin(?:s)?|drop-in(?:s)?|object-cache\.php|advanced-cache\.php|"
     r"autouppdater\w*|auto-?update\w*|pluginuppdatering\w*|karant[äa]n\w*|quarantine|"
-    r"wsod|laddningsordning|plu-[a-f0-9]{4,12}|wp_plugin_\w+|wp_bridge_\w+)\b",
+    r"wsod|laddningsordning|plu-[a-f0-9]{4,12}|wp_plugin_\w+|wp_bridge_\w+|"
+    r"staging(?:-?kopia\w*|-?status)?|wp_staging_status|promover\w*|filparitet)\b",
     re.I,
 )
 
@@ -235,7 +236,7 @@ WP_WORKSPACE_INTENT_RE = _compile_word_union(
         r"wr-[a-f0-9]{4,12}",
         r"fe-[a-f0-9]{4,12}",
         r"wp_(?:open_review_workspace|list_workspaces|workspace_\w+|"
-        r"bridge_health|list_translations|change_history|"
+        r"bridge_health|staging_status|list_translations|change_history|"
         r"theme_overview|plugin_overview|code_index|template_hierarchy|"
         r"read_theme_plugin_file|list_products|get_product|list_pages|get_page|"
         r"build_sample_data|fetch_page_html|preview_page|inspect_element)",

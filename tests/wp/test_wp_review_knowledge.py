@@ -470,7 +470,7 @@ def test_theme_json_operations_v3_and_rejections() -> None:
 
 
 def test_playbooks_topics_selection_and_formatting() -> None:
-    assert len(PLAYBOOK_TOPICS) == 22
+    assert len(PLAYBOOK_TOPICS) == 23
     for topic in PLAYBOOK_TOPICS:
         pb = get_playbook(topic)
         assert pb["ok"] is True
@@ -548,6 +548,10 @@ def test_playbooks_topics_selection_and_formatting() -> None:
     assert (
         select_playbooks("Kör GSC quick-wins, nordisk paritet och wp_seo_drift_digest")[0]["topic"]
         == "seo_technical_and_onpage"
+    )
+    assert (
+        select_playbooks("Skicka ändringen till staging-kopia och promovera till produktion med wp_staging_status")[0]["topic"]
+        == "staging_mirror_and_promotion"
     )
     assert select_playbooks("Hur många öppna ärenden har vi i supporten?") == []
     assert select_playbooks("Kolla order 1001") == []

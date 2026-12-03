@@ -154,9 +154,56 @@ def _validate_wp_plan_id(plan_id: str) -> str:
     pid = str(plan_id or "").strip().lower()
     if _WP_PLAN_TOKEN_RE.fullmatch(pid) is None:
         raise ValueError(f"Invalid plan_id: {plan_id!r}")
-    if len(f"wpreview:push_draft:{pid}".encode()) > 64:
-        raise ValueError(f"plan_id exceeds callback limit: {plan_id!r}")
+    for prefix in ("wpreview:push_draft:", "wpreview:stg_push:", "wpreview:stg_ok:", "wpreview:stg_no:"):
+        if len(f"{prefix}{pid}".encode()) > 64:
+            raise ValueError(f"plan_id exceeds callback limit: {plan_id!r}")
     return pid
+
+
+def wp_staging_push_actions(
+    plan_id: str,
+    *,
+    review_url: str | None = None,
+) -> ActionMarkup:
+    """Build Messenger/Telegram-safe actions (<=3 buttons, <=20 chars) for staging deploy."""
+    pid = _validate_wp_plan_id(plan_id)
+    rows: list[list[ActionButton]] = [
+        [
+            ActionButton(label="Skicka till staging", payload=f"wpreview:stg_push:{pid}"),
+            ActionButton(label="Avbryt", payload=f"wpreview:no:{pid}"),
+        ]
+    ]
+    if review_url:
+        rows.append([ActionButton(label="Öppna granskning", url=review_url)])
+    return ActionMarkup(rows=rows)
+
+
+def wp_staging_review_actions(
+    plan_id: str,
+    *,
+    review_url: str | None = None,
+    staging_url: str | None = None,
+) -> ActionMarkup:
+    """Build Messenger/Telegram-safe actions (<=3 buttons, <=20 chars) for staging sign-off."""
+    pid = _validate_wp_plan_id(plan_id)
+    rows: list[list[ActionButton]] = [
+        [
+            ActionButton(label="Godkänn staging", payload=f"wpreview:stg_ok:{pid}"),
+            ActionButton(label="Begär ändring", payload=f"wpreview:stg_no:{pid}"),
+        ]
+    ]
+    if review_url:
+        rows.append([ActionButton(label="Öppna granskning", url=review_url)])
+    elif staging_url and staging_url.startswith("https://"):
+        rows.append([ActionButton(label="Testa på staging", url=staging_url)])
+    return ActionMarkup(rows=rows)
+
+
+def wp_staging_promote_actions(review_url: str | None) -> ActionMarkup | None:
+    """Build Dashboard handoff URL button for Oscar production promotion (never 1-tap prod push)."""
+    if not review_url:
+        return None
+    return ActionMarkup(rows=[[ActionButton(label="Promovera Dashboard", url=review_url)]])
 
 
 def wp_push_draft_actions(plan_id: str) -> ActionMarkup:
@@ -181,8 +228,11 @@ def wp_review_actions(
     review_url: str | None = None,
     include_stage: bool = True,
     include_push_draft: bool = False,
+    include_staging_push: bool = False,
 ) -> ActionMarkup:
     """Build channel-neutral WP review actions (staging, optional draft push, dashboard URL)."""
+    if include_staging_push:
+        return wp_staging_push_actions(plan_id, review_url=review_url)
     pid = _validate_wp_plan_id(plan_id)
     rows: list[list[ActionButton]] = []
     if include_stage:

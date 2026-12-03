@@ -20,6 +20,7 @@ PLAYBOOK_TOPICS: tuple[str, ...] = (
     "bulk_refactor",
     "static_and_sandbox_qa",
     "staging_and_hitl",
+    "staging_mirror_and_promotion",
     "component_intel_and_audit",
     "new_page_and_sample_data",
     "live_overlay_ui_iteration",
@@ -280,6 +281,36 @@ PLAYBOOKS: dict[str, dict[str, Any]] = {
             "Påstå aldrig att staging eller produktion har uppdaterats innan serverns knapp/POST returnerat utfört resultat.",
         ],
     },
+    "staging_mirror_and_promotion": {
+        "topic": "staging_mirror_and_promotion",
+        "title": "Staging-kopia och 4-stegs promoveringsflöde till produktion",
+        "summary": (
+            "Alla ändringar i wr-*-sandlåda (kodfiler, sidutkast och produktändringar) måste först "
+            "skickas till den kopplade staging-kopian (t.ex. staging.azom.no) för bred mänsklig "
+            "testning och hash-bunden sign-off innan Oscar promoverar till produktion (azom.no)."
+        ),
+        "steps": [
+            "Steg 1 (Sandlåda): Bygg och verifiera ändringen i en isolerad wr-*-arbetsyta med wp_open_review_workspace, wp_workspace_page_draft / wp_workspace_product_edit / kodpatchar, wp_preview_page, wp_workspace_static_checks och wp_workspace_run_checks.",
+            "Steg 2 (Staging-kopia): Inspektera kopplad staging-kopia, paritet och säkerhetsskydd (noindex, mailsänka, betalsandlåda, pausade webhooks) med wp_staging_status. Oscar skickar verifierad hash till staging-kopian via HITL-knapp, Dashboard (/wp/<site_id>/reviews/<plan_id>) eller CLI (wp staging-deploy).",
+            "Steg 3 (Mänsklig kontroll på staging): Jonatan eller Oscar testar ändringen skarpt på staging-kopian (staging.azom.no) och loggar hash-bunden sign-off för exakt work_sha256 via Dashboard, Bot-knappen 'Godkänn staging' eller CLI (wp staging-approve). Agenten kan aldrig själv godkänna staging.",
+            "Steg 4 (Promovera till produktion): Först efter godkänd staging-sign-off kan Oscar promovera exakt verifierad work_sha256 till produktion (azom.no) via Dashboard eller CLI (wp promote) med Change Vault-snapshot och kanariekontroll med automatisk återställning.",
+        ],
+        "tools": [
+            "wp_staging_status",
+            "wp_open_review_workspace",
+            "wp_workspace_status",
+            "wp_workspace_diff",
+            "wp_preview_page",
+            "wp_workspace_static_checks",
+            "wp_workspace_run_checks",
+            "wp_change_history",
+        ],
+        "anti_patterns": [
+            "Påstå aldrig att en sandlådeändring (fil, sidutkast eller produktändring) kan pushas rakt till live produktion utan staging-kopia och mänsklig sign-off.",
+            "Skicka aldrig till en staging-kopia som misslyckats med säkerhetskontrollen i wp_staging_status (saknat noindex, aktiv livemail, live-betalgateways eller aktiva webhooks).",
+            "Försök aldrig låta agenten själv godkänna staging eller köra deploy/promovering som LLM-verktyg — all exekvering sker strikt via serverns HITL-knappar, Dashboard eller CLI.",
+        ],
+    },
     "component_intel_and_audit": {
         "topic": "component_intel_and_audit",
         "title": "Komponentöversikt och valfri extern intel",
@@ -317,7 +348,8 @@ PLAYBOOKS: dict[str, dict[str, Any]] = {
             "Hämta befintliga guider och syntetisk order-/produktdata via wp_list_pages och wp_build_sample_data (noll kund-PII).",
             "Öppna en wr-*-arbetsyta med wp_open_review_workspace(site_id=..., kind='theme', summary=...) (lämna slug tom för aktivt tema — använd aldrig kind='page' och lägg inte sidsluggen i slug) och spara sidutkastet via wp_workspace_page_draft med riktiga produktkort (<img src=\"...\">, namn, antal, pris) från line_items i wp_build_sample_data när image_url finns.",
             "Rendera fristående förhandsvisning genom att anropa wp_preview_page(plan_id=...) och utelämna path (eller använd publik shell_path som '/').",
-            "Presentera skärmbilder och interaktiv sandbox-länk innan några temafiler föreslås för staging.",
+            "Kör wp_workspace_run_checks(site_id=..., plan_id=...) efter förhandsvisningen så att status blir tests_passed och knappen 'Skicka till staging' låses upp.",
+            "Presentera skärmbilder och interaktiv sandbox-länk innan planen skickas till staging-kopian för mänsklig granskning.",
         ],
         "tools": [
             "web_search",
@@ -327,6 +359,7 @@ PLAYBOOKS: dict[str, dict[str, Any]] = {
             "wp_open_review_workspace",
             "wp_workspace_page_draft",
             "wp_preview_page",
+            "wp_workspace_run_checks",
         ],
         "anti_patterns": [
             "Lägg aldrig in riktiga kundmejl, telefonnummer eller personnummer i page_draft.json — använd alltid syntetiska adresser (test@example.invalid).",
@@ -746,6 +779,12 @@ _TOPIC_RULES: dict[str, tuple[tuple[re.Pattern[str], int], ...]] = {
         (re.compile(r"wp_shop_intel_security_audit|\bsid-[a-f0-9]{4,12}\b|\bsif-[a-f0-9]{4,12}\b", re.I), 5),
         (re.compile(r"\b(?:s[äa]kerhets(?:analys|po[äa]ng|l[äa]ge)|security\s+(?:posture|findings?|score)|drift\s*(?:alert|check|rapport|varning\w*)|security_posture)\b", re.I), 5),
         (re.compile(r"\b(?:policyhash|prisavvikelse|inactive\s+plugins?|inaktiva\s+plugins?)\b", re.I), 3),
+    ),
+    "staging_mirror_and_promotion": (
+        (re.compile(r"wp_staging_status|staging-deploy|staging-approve|staging-reject|staging\.azom\.no", re.I), 5),
+        (re.compile(r"\b(?:staging-?kopia\w*|staging\s+mirror|4-?stegs(?:fl[öo]de|pipeline)?)\b", re.I), 5),
+        (re.compile(r"\b(?:promover\w*|promote\s+to\s+prod(?:uction)?|wp\s+promote)\b", re.I), 5),
+        (re.compile(r"\b(?:godk[äa]nn\s+staging|staging[\s_-]?sign[\s_-]?off|skicka\s+till\s+staging|filparitet|staging[\s_-]?s[äa]kerhet)\b", re.I), 4),
     ),
 }
 

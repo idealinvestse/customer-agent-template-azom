@@ -80,6 +80,169 @@
   ) }}
 
   {% if site %}
+  {% set sm = staging_mirror | default(none) %}
+  <!-- Staging-kopia & Promoveringskö -->
+  <section class="az-card space-y-4" data-staging-mirror-panel="true">
+    <div class="flex flex-wrap items-start justify-between gap-3">
+      <div>
+        <div class="flex flex-wrap items-center gap-2">
+          <h2 class="font-display text-base font-semibold text-mist-100">Staging-kopia &amp; Promoveringskö</h2>
+          {% if sm and sm.paired %}
+            {{ ui.status_badge('ok', 'Kopplad') }}
+          {% else %}
+            {{ ui.status_badge('warn', 'Ej kopplad') }}
+          {% endif %}
+          {% if sm and sm.staging_safety %}
+            {% if sm.staging_safety.safe_for_staging_deploy %}
+              {{ ui.status_badge('ok', 'Staging säker') }}
+            {% else %}
+              {{ ui.status_badge('error', 'Staging spärrad') }}
+            {% endif %}
+          {% endif %}
+        </div>
+        <p class="az-muted mt-0.5 text-xs">
+          4-stegsflöde: Sandbox (<code class="az-code font-mono">wr-*</code>) → Staging-kopia → Mänskligt godkännande (Jonatan/Oscar) → Produktion (Oscar).
+        </p>
+      </div>
+      {% if can_read_wp | default(true) %}
+      <form method="post" action="{{ url_for('wp_site_staging_check', site_id=site.id) }}">
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
+        <button class="az-btn-secondary az-btn-sm" type="submit" data-staging-check-btn="true" data-busy-label="Kontrollerar...">Kontrollera staging-säkerhet</button>
+      </form>
+      {% endif %}
+    </div>
+
+    {% if sm %}
+    <div class="grid gap-3 sm:grid-cols-2 text-xs">
+      <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3 space-y-1">
+        <div class="font-semibold uppercase tracking-wider text-mist-400">Produktionssajt</div>
+        {% if sm.production_site_id %}
+        <div>
+          <a class="font-mono text-steel-300 hover:underline" href="{{ url_for('wp_site_detail', site_id=sm.production_site_id) }}">{{ sm.production_site_id }}</a>
+        </div>
+        {% if sm.production_url %}
+        <div class="font-mono text-mist-300 break-all">{{ sm.production_url }}</div>
+        {% endif %}
+        {% else %}
+        <div class="az-muted">Ingen kopplad produktionssajt</div>
+        {% endif %}
+      </div>
+      <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3 space-y-1">
+        <div class="font-semibold uppercase tracking-wider text-mist-400">Staging-kopia</div>
+        {% if sm.staging_site_id %}
+        <div>
+          <a class="font-mono text-steel-300 hover:underline" href="{{ url_for('wp_site_detail', site_id=sm.staging_site_id) }}">{{ sm.staging_site_id }}</a>
+        </div>
+        {% if sm.staging_url %}
+        <div class="font-mono text-mist-300 break-all">{{ sm.staging_url }}</div>
+        {% endif %}
+        {% else %}
+        <div class="text-warn">Ingen staging-kopia konfigurerad (<code class="az-code font-mono">staging_site_id</code> saknas).</div>
+        {% endif %}
+      </div>
+    </div>
+
+    <!-- Säkerhetskontroller för staging-kopian -->
+    <div class="space-y-2" data-staging-safety-badges="true">
+      <div class="text-xs font-semibold uppercase tracking-wider text-mist-400">Staging-säkerhet</div>
+      {% if sm.staging_safety %}
+      {% set ss = sm.staging_safety %}
+      <div class="flex flex-wrap items-center gap-1.5 text-xs">
+        {{ ui.status_badge('ok' if ss.wp_environment_type in ['staging', 'development', 'local'] else 'error', 'WP_ENVIRONMENT_TYPE: ' ~ ss.wp_environment_type) }}
+        {{ ui.status_badge('ok' if ss.noindex_ok else 'error', 'noindex: ' ~ ('aktiv' if ss.noindex_ok else 'EJ aktiv')) }}
+        {{ ui.status_badge('ok' if ss.mail_sink_active else 'error', 'mail_sink: ' ~ ('aktiv' if ss.mail_sink_active else 'EJ aktiv')) }}
+        {{ ui.status_badge('ok' if ss.gateways_safe else 'error', 'payment_gateways: ' ~ ('säkra' if ss.gateways_safe else ('osäkra: ' ~ (ss.unsafe_gateways | join(', '))))) }}
+        {{ ui.status_badge('ok' if ss.webhooks_paused else 'error', 'webhooks_paused: ' ~ ('pausade' if ss.webhooks_paused else ('aktiva (' ~ ss.active_webhooks_count ~ ')'))) }}
+        {{ ui.status_badge('info', 'Senaste synk: ' ~ (ss.synced_at_fmt or ss.synced_at or 'okänd')) }}
+      </div>
+      {% if ss.blocking_reasons %}
+      <div class="az-callout az-callout-warn text-xs" role="alert" data-staging-blocking-reasons="true">
+        <span class="mt-0.5 shrink-0">{{ icon('alert-triangle', 'sm') }}</span>
+        <div class="min-w-0">
+          <strong>Blockerande orsaker:</strong> <span class="font-mono">{{ ss.blocking_reasons | join(', ') }}</span>
+        </div>
+      </div>
+      {% endif %}
+      {% elif sm.safety_error %}
+      <div class="flex flex-wrap items-center gap-1.5 text-xs">
+        {{ ui.status_badge('error', 'Säkerhetsfel: ' ~ sm.safety_error) }}
+      </div>
+      {% else %}
+      <p class="az-muted text-xs">Staging-säkerhet inte kontrollerad ännu. Klicka <em>Kontrollera staging-säkerhet</em> ovan.</p>
+      {% endif %}
+    </div>
+
+    <!-- Aktiva process-gates -->
+    {% if sm.gates %}
+    <div class="space-y-1.5 border-t border-ink-700/80 pt-3" data-staging-gates="true">
+      <div class="text-xs font-semibold uppercase tracking-wider text-mist-400">Aktiva säkerhetsgrindar</div>
+      <div class="flex flex-wrap items-center gap-1.5 text-xs">
+        {{ ui.status_badge('ok' if sm.gates.staging_first_required else 'warn', 'AZOM_WP_STAGING_FIRST_REQUIRED: ' ~ ('PÅ' if sm.gates.staging_first_required else 'AV')) }}
+        {{ ui.status_badge('ok' if (sm.gates.staging_deploy_enabled or sm.gates.mock_mode) else 'neutral', 'AZOM_WP_STAGING_DEPLOY_ENABLED: ' ~ ('PÅ' if sm.gates.staging_deploy_enabled else ('Mock' if sm.gates.mock_mode else 'AV'))) }}
+        {{ ui.status_badge('info' if sm.gates.live_deploy_enabled else 'neutral', 'AZOM_WP_LIVE_DEPLOY_ENABLED: ' ~ ('PÅ' if sm.gates.live_deploy_enabled else 'AV')) }}
+        {% if sm.gates.deploy_kill_active %}
+        {{ ui.status_badge('error', 'AZOM_WP_DEPLOY_KILL: AKTIV') }}
+        {% endif %}
+      </div>
+    </div>
+    {% endif %}
+
+    <!-- Promoveringsköer -->
+    <div class="grid gap-4 lg:grid-cols-2 border-t border-ink-700/80 pt-3">
+      <div class="space-y-2" data-pending-staging-review="true">
+        <div class="flex items-center justify-between gap-2">
+          <h3 class="text-xs font-semibold uppercase tracking-wider text-mist-300">Väntar på mänsklig granskning på staging</h3>
+          <span class="font-mono text-xs text-mist-400 tabular-nums">{{ sm.pending_staging_review | length }}</span>
+        </div>
+        {% if sm.pending_staging_review %}
+        <ul class="space-y-2 text-xs">
+          {% for item in sm.pending_staging_review %}
+          <li class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-ink-700/70 bg-ink-950/60 px-3 py-2">
+            <div class="min-w-0">
+              <a class="font-mono font-medium text-steel-300 hover:underline" href="{{ url_for('wp_review', site_id=item.site_id, plan_id=item.plan_id) }}">{{ item.plan_id }}</a>
+              <span class="text-mist-400">· {{ item.kind }} / {{ item.slug }}</span>
+              {% if item.summary %}<div class="text-mist-200 truncate">{{ item.summary }}</div>{% endif %}
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              {% if item.preview_url %}
+              <a class="az-btn-secondary az-btn-sm" href="{{ item.preview_url }}" target="_blank" rel="noopener noreferrer">Staging-URL</a>
+              {% endif %}
+              <a class="az-btn-primary az-btn-sm" href="{{ url_for('wp_review', site_id=item.site_id, plan_id=item.plan_id) }}">Granska</a>
+            </div>
+          </li>
+          {% endfor %}
+        </ul>
+        {% else %}
+        <p class="az-muted text-xs">Inga planer väntar på staging-test.</p>
+        {% endif %}
+      </div>
+
+      <div class="space-y-2" data-ready-for-promotion="true">
+        <div class="flex items-center justify-between gap-2">
+          <h3 class="text-xs font-semibold uppercase tracking-wider text-oscar-300">Redo för promovering till produktion</h3>
+          <span class="font-mono text-xs text-mist-400 tabular-nums">{{ sm.ready_for_promotion | length }}</span>
+        </div>
+        {% if sm.ready_for_promotion %}
+        <ul class="space-y-2 text-xs">
+          {% for item in sm.ready_for_promotion %}
+          <li class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-ok/30 bg-ink-950/60 px-3 py-2">
+            <div class="min-w-0">
+              <a class="font-mono font-medium text-steel-300 hover:underline" href="{{ url_for('wp_review', site_id=item.site_id, plan_id=item.plan_id) }}">{{ item.plan_id }}</a>
+              <span class="text-mist-400">· {{ item.kind }} / {{ item.slug }}</span>
+              {% if item.approved_by %}<div class="text-teal-400">Godkänd av {{ item.approved_by }}{% if item.approved_at_fmt %} · {{ item.approved_at_fmt }}{% endif %}</div>{% endif %}
+            </div>
+            <a class="az-btn-oscar az-btn-sm shrink-0" href="{{ url_for('wp_review', site_id=item.site_id, plan_id=item.plan_id) }}">Öppna &amp; Promovera</a>
+          </li>
+          {% endfor %}
+        </ul>
+        {% else %}
+        <p class="az-muted text-xs">Inga staging-godkända planer redo för produktion.</p>
+        {% endif %}
+      </div>
+    </div>
+    {% endif %}
+  </section>
+
   <!-- Azom Ops Bridge v2.0.0 Ops & Diagnostik -->
   <section class="az-card space-y-4" data-bridge-ops-card="true">
     <div class="flex flex-wrap items-center justify-between gap-2">
@@ -253,8 +416,8 @@
             <td class="whitespace-nowrap">
               <div class="flex flex-wrap items-center gap-1.5">
                 {% set st_low = (item.status or '') | lower %}
-                {% set st_tone = 'ok' if st_low in ['tests_passed', 'staged', 'deployed', 'applied', 'passed'] else ('error' if st_low in ['failed', 'rejected', 'expired', 'blocked'] else ('warn' if st_low in ['pending', 'production_review'] else 'info')) %}
-                {% set st_labels = {'open': 'Öppen', 'draft': 'Utkast', 'tests_passed': 'Kontroller ok', 'staged': 'På staging', 'deployed': 'Deployad', 'applied': 'Tillämpad', 'failed': 'Misslyckad', 'rejected': 'Avvisad', 'expired': 'Utgången', 'production_review': 'Prod-granskning'} %}
+                {% set st_tone = 'ok' if st_low in ['tests_passed', 'staged', 'staging_approved', 'deployed', 'applied', 'passed'] else ('error' if st_low in ['failed', 'rejected', 'expired', 'blocked'] else ('warn' if st_low in ['pending', 'production_review', 'staging_deployed'] else 'info')) %}
+                {% set st_labels = {'open': 'Öppen', 'draft': 'Utkast', 'tests_passed': 'Kontroller ok', 'staged': 'På staging', 'staging_deployed': 'Väntar på staging-test', 'staging_approved': 'Staging godkänd', 'deployed': 'Deployad', 'applied': 'Tillämpad', 'failed': 'Misslyckad', 'rejected': 'Avvisad', 'expired': 'Utgången', 'production_review': 'Prod-granskning'} %}
                 {{ ui.status_badge(st_tone, st_labels.get(st_low, item.status or '—')) }}
                 {% set risk_low = (item.risk or 'low') | lower %}
                 {% set risk_labels = {'low': 'låg', 'medium': 'medel', 'high': 'hög', 'critical': 'kritisk'} %}

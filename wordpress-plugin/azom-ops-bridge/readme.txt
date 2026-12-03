@@ -4,14 +4,20 @@ Tags: operations, woocommerce, health, seo, diagnostics, rollback
 Requires at least: 6.4
 Tested up to: 6.7
 Requires PHP: 8.1
-Stable tag: 2.1.0
+Stable tag: 2.2.0
 License: GPLv2 or later
 
-Authenticated health, capabilities, diagnostics, file discovery, multilingual, cache, snapshot, plugin lifecycle, SEO/batch/redirect, async job, and rollback bridge for AzomOps-Agent.
+Authenticated health, capabilities, diagnostics, file discovery, multilingual, cache, snapshot, plugin lifecycle, SEO/batch/redirect, staging safety, page upsert, async job, and rollback bridge for AzomOps-Agent.
 
 == Description ==
 
 Azom Ops Bridge (`azom-ops/v1`, `schema_version: 2`) provides a fail-closed HMAC-SHA256 authenticated control plane for WordPress and WooCommerce sites managed by AzomOps-Agent.
+
+Key features in 2.2.0:
+* Environment & host identity fields in `GET /health` (`wp_environment_type`, `bridge_env`, `home_host`) and new capabilities `staging_safety`, `files_manifest`, and `pages_upsert`.
+* Zero-PII `GET /staging/safety` endpoint checking staging environment flags, `blog_public=0` noindex, outbound mail sink, live WooCommerce payment gateways, active webhooks, `azom-staging-guard` presence, and sync metadata.
+* Fast `GET /files/manifest` SHA-256 text-file manifest endpoint (up to 500 files, skipping `vendor`, `node_modules`, `.git`, `cache`, `uploads`, and symlinks) for prod-vs-staging parity checks.
+* Vault-backed `POST /pages/upsert` endpoint with drift detection (`expected_before_sha256`), `dry_run`, fail-closed non-staging publish guard (`allow_prod_publish`), `_azom_page_css` (`wp_head` sanitized output), and `_wp_page_template` support.
 
 Key features in 2.1.0:
 * Request-scoped intra-dispatch auth memoization (prevents WordPress core `rest_send_allow_header()` replay false-positives) and persistent non-autoloaded option mirror for IP rate-limiting across Redis cache flushes.

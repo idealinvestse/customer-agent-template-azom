@@ -130,20 +130,60 @@ final class Azom_Ops_Bridge_Ops {
         return false;
     }
 
+    public static function resolve_probe_base_url(): string {
+        if (defined('AZOM_BRIDGE_PROBE_BASE_URL') && is_string(AZOM_BRIDGE_PROBE_BASE_URL)) {
+            $custom = rtrim(trim(AZOM_BRIDGE_PROBE_BASE_URL), '/');
+            if ($custom !== '') {
+                $parsed = wp_parse_url($custom);
+                $scheme = isset($parsed['scheme']) ? strtolower((string) $parsed['scheme']) : '';
+                $host   = isset($parsed['host']) ? strtolower((string) $parsed['host']) : '';
+                if (in_array($scheme, ['http', 'https'], true) && $host !== '') {
+                    return $custom;
+                }
+            }
+        }
+        return '';
+    }
+
     public static function probe_canary_paths(array $paths, ?array $probe_headers = null): array {
         $targets = empty($paths) ? ['/'] : array_slice($paths, 0, self::MAX_CANARY_PATHS);
         $headers = $probe_headers !== null ? $probe_headers : self::build_probe_headers();
+        $probe_base = self::resolve_probe_base_url();
         $results = [];
         $all_ok = true;
         $overall_status = 200;
 
+        $home_host_header = '';
+        if ($probe_base !== '') {
+            $home_parsed = wp_parse_url((string) home_url('/'));
+            $home_host = isset($home_parsed['host']) ? (string) $home_parsed['host'] : '';
+            $home_port = isset($home_parsed['port']) ? (int) $home_parsed['port'] : 0;
+            if ($home_host !== '') {
+                $home_host_header = $home_port > 0 ? ($home_host . ':' . $home_port) : $home_host;
+            }
+        }
+
         foreach ($targets as $path) {
-            $probe_url = add_query_arg('azom_probe', (string) time(), home_url((string) $path));
+            $full_home_url = (string) home_url((string) $path);
+            $request_headers = $headers;
+            if ($probe_base !== '') {
+                $home_path = (string) (wp_parse_url($full_home_url, PHP_URL_PATH) ?: (string) $path);
+                if ($home_path === '' || $home_path[0] !== '/') {
+                    $home_path = '/' . ltrim($home_path, '/');
+                }
+                $probe_target = $probe_base . $home_path;
+                if ($home_host_header !== '' && !isset($request_headers['Host']) && !isset($request_headers['host'])) {
+                    $request_headers['Host'] = $home_host_header;
+                }
+            } else {
+                $probe_target = $full_home_url;
+            }
+            $probe_url = add_query_arg('azom_probe', (string) time(), $probe_target);
             $probe = wp_remote_get($probe_url, [
                 'timeout'     => 8,
                 'sslverify'   => false,
                 'redirection' => 2,
-                'headers'     => $headers,
+                'headers'     => $request_headers,
             ]);
             if (is_wp_error($probe)) {
                 $results[] = [

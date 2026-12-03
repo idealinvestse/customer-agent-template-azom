@@ -290,13 +290,13 @@ def test_catalog_list_products_returns_hints_on_overlong_and_empty_multiword_sea
 
 
 def test_export_openai_tools_and_registry_counts_preserved() -> None:
-    assert len(WP_TOOL_SCHEMAS) == 16
-    assert len(TOOL_REGISTRY) == 79
-    assert len(PARALLEL_SAFE_TOOLS) == 47
-    assert len(READ_ONLY_TOOLS) == 47
+    assert len(WP_TOOL_SCHEMAS) == 17
+    assert len(TOOL_REGISTRY) == 80
+    assert len(PARALLEL_SAFE_TOOLS) == 48
+    assert len(READ_ONLY_TOOLS) == 48
 
     all_exported = export_openai_tools()
-    assert len(all_exported) == 79
+    assert len(all_exported) == 80
     removed_fe = {
         "wp_apply_staging",
         "wp_request_production",
@@ -313,7 +313,7 @@ def test_export_openai_tools_and_registry_counts_preserved() -> None:
         assert isinstance(entry["parameters"], dict) and entry["parameters"].get("type") == "object"
 
     ro_exported = export_openai_tools(read_only_only=True)
-    assert len(ro_exported) == 47
+    assert len(ro_exported) == 48
     assert {e["name"] for e in ro_exported} == set(READ_ONLY_TOOLS)
 
     subset = export_openai_tools(

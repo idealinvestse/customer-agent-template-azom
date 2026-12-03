@@ -635,3 +635,91 @@ def test_bot_records_poller_errors_and_triggers_periodic_gc(
 
     # C1 cross-surface parity: wpreview:push_draft:wr-... matches Telegram action callback pattern
     assert bot_main._ACTION_CALLBACK.fullmatch("wpreview:push_draft:wr-abcdef012345") is not None
+
+
+def test_ops_gc_and_runtime_health_respect_staging_ttl_and_never_expire_deployed_plans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression (#43 #1, #2): deployed/verified/rolled_back never expire; staging plans honor 168h TTL."""
+    from ecom_ops.wp_ops.review.store import effective_expires_at
+
+    monkeypatch.setenv("AZOM_USE_MOCK", "1")
+    monkeypatch.setenv("AZOM_DATA_DIR", str(tmp_path))
+
+    now_dt = datetime.now(UTC)
+    base_t = now_dt - timedelta(hours=48)
+
+    # 1. Deployed plan whose raw expires_at is 36h in the past -> must NEVER expire or lose workspace
+    deployed_plan = {
+        "plan_id": "wr-111111111111",
+        "site_id": "mock-shop",
+        "environment": "production",
+        "kind": "theme",
+        "slug": "azom-child",
+        "status": "deployed",
+        "created_at": base_t.isoformat(),
+        "expires_at": (base_t + timedelta(hours=12)).isoformat(),
+    }
+    assert effective_expires_at(deployed_plan) is None
+    assert effective_expires_at({**deployed_plan, "status": "verified"}) is None
+    assert effective_expires_at({**deployed_plan, "status": "rolled_back"}) is None
+
+    # 2. staging_approved plan at +48h whose raw expires_at was +12h -> 168h staging TTL protects it
+    staging_plan = {
+        "plan_id": "wr-222222222222",
+        "site_id": "mock-shop",
+        "environment": "production",
+        "kind": "theme",
+        "slug": "azom-child",
+        "status": "staging_approved",
+        "created_at": base_t.isoformat(),
+        "expires_at": (base_t + timedelta(hours=12)).isoformat(),
+        "staging_deploy": {"deployed_at": (base_t + timedelta(hours=2)).isoformat()},
+        "staging_approval": {"approved_at": (base_t + timedelta(hours=3)).isoformat()},
+    }
+    eff_stg = effective_expires_at(staging_plan)
+    assert eff_stg is not None and eff_stg > now_dt
+
+    # 3. Genuinely expired validated plan past grace window -> should be expired & cleaned
+    expired_plan = {
+        "plan_id": "wr-333333333333",
+        "site_id": "mock-shop",
+        "environment": "production",
+        "kind": "theme",
+        "slug": "azom-child",
+        "status": "validated",
+        "created_at": (base_t - timedelta(days=5)).isoformat(),
+        "expires_at": (base_t - timedelta(days=4)).isoformat(),
+    }
+
+    (tmp_path / "wp_review_plans.json").write_text(
+        json.dumps({"plans": [deployed_plan, staging_plan, expired_plan]}),
+        encoding="utf-8",
+    )
+    for pid in ("wr-111111111111", "wr-222222222222", "wr-333333333333"):
+        for sub in ("base", "work", "artifacts"):
+            d = tmp_path / "wp_workspaces" / "mock-shop" / pid / sub
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "style.css").write_text("/* css */", encoding="utf-8")
+
+    # runtime_health counts only the genuinely expired plan (not deployed, not active staging_approved)
+    snap = collect_runtime_snapshot(data_dir=tmp_path)
+    assert snap["disk_usage"]["expired_plans_count"] == 1
+
+    # ops_gc dry-run and real run must only expire/clean wr-333333333333
+    dry = run_ops_gc(data_dir=tmp_path, dry_run=True, artifact_grace_hours=24)
+    assert dry["expired_plans"] == 1
+    assert dry["removed_workspace_dirs"] == 1
+
+    real = run_ops_gc(data_dir=tmp_path, dry_run=False, artifact_grace_hours=24)
+    assert real["expired_plans"] == 1
+    assert real["removed_workspace_dirs"] == 1
+
+    saved = json.loads((tmp_path / "wp_review_plans.json").read_text(encoding="utf-8"))["plans"]
+    by_id = {p["plan_id"]: p for p in saved}
+    assert by_id["wr-111111111111"]["status"] == "deployed"
+    assert by_id["wr-222222222222"]["status"] == "staging_approved"
+    assert by_id["wr-333333333333"]["status"] == "expired"
+    assert (tmp_path / "wp_workspaces" / "mock-shop" / "wr-111111111111" / "work").is_dir()
+    assert (tmp_path / "wp_workspaces" / "mock-shop" / "wr-222222222222" / "work").is_dir()
+    assert not (tmp_path / "wp_workspaces" / "mock-shop" / "wr-333333333333" / "work").exists()

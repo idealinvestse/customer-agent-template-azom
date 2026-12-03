@@ -28,6 +28,7 @@ _REQUIRED_FILES = (
     "includes/class-seo.php",
     "includes/class-diagnostics.php",
     "includes/class-jobs.php",
+    "includes/class-staging.php",
     "uninstall.php",
     "readme.txt",
 )

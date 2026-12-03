@@ -35,7 +35,9 @@ from ecom_ops.wp_ops.review.store import (
     _FORK_BLOCKED_STATUSES,
     _MAX_RESEARCH_IDS,
     _NON_EDITABLE,
+    _NON_EXPIRING_STATUSES,
     _PREVIEW_TTL,
+    _PROTECTED_STAGING_OR_LIVE_STATUSES,
     _TERMINAL,
     _TTL,
     PlanStore,
@@ -43,10 +45,10 @@ from ecom_ops.wp_ops.review.store import (
     _fail,
     _generation,
     _ok,
-    _parse_time,
     _prepared,
     _resolve_parent_theme,
     _unified,
+    effective_expires_at,
     normalize_research_ids,
     public_plan,
     same_target,
@@ -162,6 +164,10 @@ class ReviewPlans:
             "preview_path": preview_path,
             "focus_selector": focus_selector,
             "research_ids": normalize_research_ids(research_ids),
+            "staging_deploy": None,
+            "staging_approval": None,
+            "staging_history": [],
+            "production_promotion": None,
         }
         if page_draft is not None:
             record["page_draft"] = dict(page_draft)
@@ -431,17 +437,54 @@ class ReviewPlans:
         site_id = str(plan.get("site_id") or "")
         plan_id = str(plan.get("plan_id") or "")
         root = workspace_root(self.data_dir, site_id, plan_id)
-        plan["work_sha256"] = tree_hash(root / "work")
+        prev_work_sha = str(plan.get("work_sha256") or "")
+        prev_status = str(plan.get("status") or "")
+        prev_sd = plan.get("staging_deploy") if isinstance(plan.get("staging_deploy"), dict) else None
+        prev_sa = plan.get("staging_approval") if isinstance(plan.get("staging_approval"), dict) else None
+        new_work_sha = tree_hash(root / "work")
+        plan["work_sha256"] = new_work_sha
         plan["base_sha256"] = tree_hash(root / "base")
         plan["risk"] = tree_risk(
             str(plan.get("slug") or ""),
             iter_files(root / "work"),
             str(plan.get("summary") or ""),
         )
-        plan["check_generation"] = _generation(plan) + 1
-        plan["checks"] = []
-        plan["check_run"] = {}
-        if plan.get("status") in {
+        staging_work_sha = str(
+            (prev_sa or {}).get("work_sha256")
+            or (prev_sd or {}).get("work_sha256")
+            or prev_work_sha
+        )
+        had_staging = bool(
+            prev_sd is not None
+            or prev_sa is not None
+            or prev_status in {"staging_deployed", "staging_approved"}
+        )
+        if had_staging and new_work_sha == staging_work_sha:
+            # No-op refresh on a staging-deployed / staging-approved plan: preserve checks & check_run
+            # so promote_to_production() is not deadlocked by EvidenceMissing.
+            pass
+        else:
+            plan["check_generation"] = _generation(plan) + 1
+            plan["checks"] = []
+            plan["check_run"] = {}
+        if had_staging and new_work_sha != staging_work_sha:
+            history = list(plan.get("staging_history") or [])
+            history.append(
+                {
+                    "invalidated_at": self._now().isoformat(),
+                    "reason": "work_sha256_changed",
+                    "previous_status": prev_status,
+                    "previous_work_sha256": staging_work_sha,
+                    "new_work_sha256": new_work_sha,
+                    "staging_deploy": prev_sd,
+                    "staging_approval": prev_sa,
+                }
+            )
+            plan["staging_history"] = history[-20:]
+            plan["staging_deploy"] = None
+            plan["staging_approval"] = None
+            plan["status"] = "checks_incomplete"
+        elif plan.get("status") in {
             "tests_passed",
             "tests_failed",
             "checks_incomplete",
@@ -1193,6 +1236,16 @@ class ReviewPlans:
     ) -> tuple[bool, str]:
         """Return ``(ready, swedish_reason)`` indicating whether ``plan`` may be staged."""
         status = str(plan.get("status") or "")
+        if status == "deployed":
+            return False, "redan promoverad till produktion"
+        if status == "verified":
+            return False, "verifierad i produktion"
+        if status == "rolled_back":
+            return False, "återställd"
+        if status == "staging_approved":
+            return False, "godkänd på staging (redo för produktion)"
+        if status == "staging_deployed":
+            return False, "deployad på staging (väntar på granskning)"
         if status == "staged":
             return False, "redan i staging"
         if status in _TERMINAL:
@@ -1202,7 +1255,17 @@ class ReviewPlans:
         if plan.get("risk") == "high":
             return False, "hög risk blockerad"
         if plan.get("environment") != "staging":
-            return False, "endast staging kan stageas"
+            has_paired_staging = False
+            site_id = str(plan.get("site_id") or "")
+            if site_id:
+                try:
+                    from ecom_ops.wp_ops.registry import paired_staging_site
+
+                    has_paired_staging = paired_staging_site(self._sites(), site_id) is not None
+                except Exception:
+                    has_paired_staging = False
+            if not has_paired_staging:
+                return False, "endast staging kan stageas"
         if status != "tests_passed":
             return False, f"kontroller ej godkända ({status})"
         evidence = self._require_current_evidence(plan)
@@ -1599,12 +1662,14 @@ class ReviewPlans:
             plan = self._row(site_id, plan_id)
             if plan is None:
                 return _fail("UnknownPlan", "Okänd plan.")
+            if str(plan.get("status") or "") in _NON_EXPIRING_STATUSES:
+                return _fail("PlanNotEditable", "Planen kan inte förlängas.")
             if plan.get("status") == "expired" or self._past(plan):
                 self._mark_expired(plan)
                 return _fail("Expired", "Planen har gått ut.")
             if plan.get("extended"):
                 return _fail("ExtendUsed", "Planen är redan förlängd en gång.")
-            current = _parse_time(str(plan.get("expires_at") or ""))
+            current = effective_expires_at(plan)
             if current is None:
                 return _fail("Expired", "Planen har gått ut.")
             plan["expires_at"] = (current + _TTL).isoformat()
@@ -1616,7 +1681,7 @@ class ReviewPlans:
     def expire_due(self, *, actor: str = "agent") -> int:
         count = 0
         for plan in self._load():
-            if plan.get("status") == "expired" or not self._past(plan):
+            if plan.get("status") in ({"expired"} | _NON_EXPIRING_STATUSES) or not self._past(plan):
                 continue
             self._mark_expired(plan)
             self._audit(actor, plan, "wp_review_expire", True)
@@ -1633,7 +1698,8 @@ class ReviewPlans:
             sandbox["container"] = "stopped"
             sandbox["port"] = None
             plan["sandbox"] = sandbox
-            plan["status"] = "sandbox_expired"
+            if str(plan.get("status") or "") not in _PROTECTED_STAGING_OR_LIVE_STATUSES:
+                plan["status"] = "sandbox_expired"
             self._replace(plan)
             self._audit(actor, plan, "wp_review_restart", True, outcome="stopped")
             count += 1

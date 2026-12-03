@@ -1,0 +1,96 @@
+# Azom Ops — Caddy reverse proxy template for staging.azom.no
+#
+# Automatic Let's Encrypt TLS + mandatory staging protections:
+#   - X-Robots-Tag: noindex, nofollow, noarchive on all responses
+#   - Hard deny on /wp-content/azom-ops-vault/* and /wp-config.php
+#   - HTTP Basic Auth for human reviewers (Oscar / Jonatan)
+#   - Explicit IP allowlist bypass of Basic Auth on /wp-json/azom-ops/v1/*,
+#     /wp-json/wp/v2/*, and /wp-json/wc/v3/* for the Azom agent VPS IP
+#     (<AZOM_AGENT_IP>/32), preventing Authorization: Basic header collisions
+#     with WP Application Passwords and WooCommerce REST keys while keeping
+#     Bridge HMAC + AZOM_BRIDGE_ALLOWED_IPS enforced in WordPress
+#   - Loopback exemption (127.0.0.1, ::1) so Bridge loopback canary probes
+#     (wp_remote_get) do not receive HTTP 401 (or define AZOM_BRIDGE_PROBE_BASE_URL
+#     in wp-config.php to probe the upstream directly on http://127.0.0.1:8088)
+#   - Strips proxy Basic Auth Authorization header on human traffic before
+#     forwarding to WordPress so Gutenberg / WP Admin / Woo REST do not 401
+#   - Optional read-only /wp-content/uploads/* fallback to https://azom.no
+#
+# Generate bcrypt hash with: caddy hash-password --plaintext '<strong-password>'
+# Replace <AZOM_AGENT_IP> with the Azom agent VPS static IPv4 (e.g. 95.217.216.3).
+
+staging.azom.no {
+	encode zstd gzip
+
+	# Never allow search engine indexing of staging
+	header {
+		X-Robots-Tag "noindex, nofollow, noarchive"
+		X-Azom-Environment "staging"
+	}
+
+	# Hard-block Change Vault snapshots and wp-config.php from web access
+	@blocked_vault path /wp-content/azom-ops-vault /wp-content/azom-ops-vault/*
+	handle @blocked_vault {
+		respond "Not Found" 404
+	}
+
+	@blocked_config path /wp-config.php /wp-config-sample.php /readme.html /license.txt
+	handle @blocked_config {
+		respond "Forbidden" 403
+	}
+
+	# Bypass proxy Basic Auth ONLY for Azom agent VPS IP on Bridge, WP REST v2, & Woo REST v3
+	@azom_agent_api {
+		path /wp-json/azom-ops/v1/* /wp-json/wp/v2/* /wp-json/wc/v3/*
+		remote_ip <AZOM_AGENT_IP>/32
+	}
+	handle @azom_agent_api {
+		reverse_proxy 127.0.0.1:8088 {
+			header_up X-Real-IP {remote_host}
+			header_up Host {host}
+		}
+	}
+
+	# Allow local loopback canary probes (127.0.0.1 / ::1) without Basic Auth
+	# so azom-ops-bridge post-apply canary checks do not fail with HTTP 401.
+	@loopback_probe {
+		remote_ip 127.0.0.1 ::1
+	}
+	handle @loopback_probe {
+		reverse_proxy 127.0.0.1:8088 {
+			header_up X-Real-IP {remote_host}
+			header_up Host {host}
+			header_up -Authorization
+		}
+	}
+
+	# Optional read-only proxy for /wp-content/uploads/* when using --skip-uploads.
+	# Uncomment the handle block below to proxy missing uploads from https://azom.no:
+	# @uploads_readonly {
+	# 	path /wp-content/uploads/*
+	# 	method GET HEAD
+	# }
+	# handle @uploads_readonly {
+	# 	basic_auth {
+	# 		reviewer $2a$14$REPLACE_WITH_CADDY_HASH_PASSWORD
+	# 	}
+	# 	reverse_proxy https://azom.no {
+	# 		header_up Host azom.no
+	# 		header_up -Authorization
+	# 		header_up -Cookie
+	# 	}
+	# }
+
+	# All human reviewer traffic requires HTTP Basic Auth; strip proxy Authorization
+	# before forwarding so WP Admin / Gutenberg / Woo REST do not return HTTP 401.
+	handle {
+		basic_auth {
+			reviewer $2a$14$REPLACE_WITH_CADDY_HASH_PASSWORD
+		}
+		reverse_proxy 127.0.0.1:8088 {
+			header_up X-Real-IP {remote_host}
+			header_up Host {host}
+			header_up -Authorization
+		}
+	}
+}

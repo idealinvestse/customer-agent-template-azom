@@ -589,6 +589,70 @@ def build_parser() -> argparse.ArgumentParser:
     p_wp_deploy_live.add_argument(
         "--transport", default="auto", choices=("auto", "bridge", "sftp_deploy")
     )
+    p_wp_staging_status = wp_sub.add_parser(
+        "staging-status",
+        help="Inspect paired staging mirror safety, optional component parity, and staging queues",
+    )
+    p_wp_staging_status.add_argument("--id", default=None, dest="wp_site_id")
+    p_wp_staging_status.add_argument(
+        "--kind", default="", choices=("", "theme", "plugin", "mu_plugin")
+    )
+    p_wp_staging_status.add_argument("--slug", default="")
+    p_wp_staging_deploy = wp_sub.add_parser(
+        "staging-deploy",
+        help="Deploy a verified wr-* workspace to the paired staging mirror (Oscar HITL)",
+    )
+    p_wp_staging_deploy.add_argument("--id", default=None, dest="wp_site_id")
+    p_wp_staging_deploy.add_argument("--plan", required=True, dest="plan_id")
+    p_wp_staging_deploy.add_argument("--base-sha256", required=True, dest="base_sha256")
+    p_wp_staging_deploy.add_argument("--work-sha256", required=True, dest="work_sha256")
+    p_wp_staging_deploy.add_argument(
+        "--transport", default="auto", choices=("auto", "bridge", "sftp_deploy")
+    )
+    p_wp_staging_deploy.add_argument(
+        "--page-status",
+        default="publish",
+        choices=("publish", "draft"),
+        dest="page_status",
+    )
+    p_wp_staging_approve = wp_sub.add_parser(
+        "staging-approve",
+        help="Record human sign-off (Jonatan or Oscar) after verifying a wr-* build on staging",
+    )
+    p_wp_staging_approve.add_argument("--id", default=None, dest="wp_site_id")
+    p_wp_staging_approve.add_argument("--plan", required=True, dest="plan_id")
+    p_wp_staging_approve.add_argument("--work-sha256", required=True, dest="work_sha256")
+    p_wp_staging_approve.add_argument("--note", default="")
+    p_wp_staging_reject = wp_sub.add_parser(
+        "staging-reject",
+        help="Reject a staging wr-* build and return it to sandbox iteration (optional Oscar rollback)",
+    )
+    p_wp_staging_reject.add_argument("--id", default=None, dest="wp_site_id")
+    p_wp_staging_reject.add_argument("--plan", required=True, dest="plan_id")
+    p_wp_staging_reject.add_argument("--work-sha256", required=True, dest="work_sha256")
+    p_wp_staging_reject.add_argument("--note", default="")
+    p_wp_staging_reject.add_argument(
+        "--rollback",
+        action="store_true",
+        help="Also roll back the staging mirror Change Vault snapshot (requires Oscar WP_OPS_ADMIN)",
+    )
+    p_wp_promote = wp_sub.add_parser(
+        "promote",
+        help="Promote a staging-approved wr-* build to paired production (Oscar HITL)",
+    )
+    p_wp_promote.add_argument("--id", default=None, dest="wp_site_id")
+    p_wp_promote.add_argument("--plan", required=True, dest="plan_id")
+    p_wp_promote.add_argument("--base-sha256", required=True, dest="base_sha256")
+    p_wp_promote.add_argument("--work-sha256", required=True, dest="work_sha256")
+    p_wp_promote.add_argument(
+        "--transport", default="auto", choices=("auto", "bridge", "sftp_deploy")
+    )
+    p_wp_promote.add_argument(
+        "--publish-page",
+        action="store_true",
+        dest="publish_page",
+        help="Publish page_draft in production (requires AZOM_WP_ALLOW_PROD_PAGE_PUBLISH=1; default draft)",
+    )
     p_wp_plugins_inv = wp_sub.add_parser(
         "plugins-inventory",
         help="Read full plugin inventory, pending updates, MU-plugins, and drop-ins",
@@ -1920,6 +1984,78 @@ def _run_cli_command(
                     base_sha256=args.base_sha256,
                     work_sha256=args.work_sha256,
                     transport_mode=args.transport,
+                )
+            )
+        if cmd == "staging-status":
+            if not args.wp_site_id:
+                parser.error("--id is required")
+                return 2
+            if bool(args.kind) != bool(args.slug):
+                parser.error("--kind and --slug must be provided together")
+                return 2
+            return _print(
+                wp.staging_status(
+                    args.wp_site_id,
+                    actor=args.actor,
+                    component_kind=args.kind or "",
+                    component_slug=args.slug or "",
+                )
+            )
+        if cmd == "staging-deploy":
+            if not args.wp_site_id:
+                parser.error("--id is required")
+                return 2
+            return _print(
+                wp.deploy_to_staging(
+                    args.wp_site_id,
+                    args.plan_id,
+                    base_sha256=args.base_sha256,
+                    work_sha256=args.work_sha256,
+                    actor=args.actor,
+                    transport_mode=args.transport,
+                    page_status=args.page_status,
+                )
+            )
+        if cmd == "staging-approve":
+            if not args.wp_site_id:
+                parser.error("--id is required")
+                return 2
+            return _print(
+                wp.approve_staging_review(
+                    args.wp_site_id,
+                    args.plan_id,
+                    work_sha256=args.work_sha256,
+                    actor=args.actor,
+                    note=args.note or "",
+                )
+            )
+        if cmd == "staging-reject":
+            if not args.wp_site_id:
+                parser.error("--id is required")
+                return 2
+            return _print(
+                wp.reject_staging_review(
+                    args.wp_site_id,
+                    args.plan_id,
+                    work_sha256=args.work_sha256,
+                    actor=args.actor,
+                    note=args.note or "",
+                    rollback=bool(args.rollback),
+                )
+            )
+        if cmd == "promote":
+            if not args.wp_site_id:
+                parser.error("--id is required")
+                return 2
+            return _print(
+                wp.promote_to_production(
+                    args.wp_site_id,
+                    args.plan_id,
+                    base_sha256=args.base_sha256,
+                    work_sha256=args.work_sha256,
+                    actor=args.actor,
+                    transport_mode=args.transport,
+                    publish_page=bool(args.publish_page),
                 )
             )
         if cmd == "plugins-inventory":

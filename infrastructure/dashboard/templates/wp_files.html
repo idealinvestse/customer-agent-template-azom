@@ -41,6 +41,18 @@
   ], label='Webbplatsflikar') }}
   {% endif %}
 
+  {% if site and is_production_site and staging_first_required %}
+  <div class="az-callout az-callout-warn" role="status" data-staging-first-notice="true">
+    <span class="mt-0.5 shrink-0">{{ icon('alert-triangle', 'sm') }}</span>
+    <div class="flex flex-wrap items-center justify-between gap-3 min-w-0 flex-1">
+      <div class="min-w-0">
+        <strong>Staging-först aktiv på produktion:</strong> Direkt skrivning via legacy-filplaner (<code class="az-code font-mono">fe-*</code>) på produktionssajter är spärrad. Använd granskningsarbetsytor (<code class="az-code font-mono">wr-*</code>) för att först deploya till staging-kopian, testa manuellt och sedan promovera till produktion.
+      </div>
+      <a class="az-btn-secondary az-btn-sm shrink-0" href="{{ url_for('wp_site_detail', site_id=site.id) }}">Öppna arbetsytor (wr-*)</a>
+    </div>
+  </div>
+  {% endif %}
+
   {% if error %}
     {{ ui.flash_banner('error', error, dismissible=False) }}
   {% endif %}
@@ -182,12 +194,16 @@
             class="az-btn-oscar"
             type="submit"
             data-file-action="apply"
+            {% if is_production_site and staging_first_required %}disabled aria-disabled="true"{% endif %}
             data-confirm="Vill du skriva den föreslagna ändringen till {{ relative_path }}?"
             data-confirm-title="Bekräfta filskrivning"
             data-confirm-ok="Skriv filen"
             data-busy-label="Skriver..."
           >Skriv filen</button>
         </form>
+        {% if is_production_site and staging_first_required %}
+        <p class="text-xs text-warn">Direkt tillämpning av <code class="az-code font-mono">fe-*</code> på produktion är spärrad av staging-först-policyn. Använd en <code class="az-code font-mono">wr-*</code>-arbetsyta istället.</p>
+        {% endif %}
       </div>
       {% endif %}
 

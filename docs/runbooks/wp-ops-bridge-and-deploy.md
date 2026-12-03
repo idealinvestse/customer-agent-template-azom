@@ -2,7 +2,7 @@
 
 **Syfte:** Steg-för-steg-guide för Oscar att aktivera WordPress-tillägget `azom-ops-bridge`, valfritt härdat deploy-SFTP-konto (`*-wp-deployer`) och per-ändring-återställning i webbpanelen (`/wp/<site_id>/changes`).  
 **Målgrupp:** Oscar (full admin) och driftsansvarig.  
-**Läs detta först:** [`WP_LIVE_BRIDGE_ARCHITECTURE.md`](../WP_LIVE_BRIDGE_ARCHITECTURE.md) och [`wordpress-plugin/azom-ops-bridge/README.md`](../../wordpress-plugin/azom-ops-bridge/README.md).
+**Läs detta först:** [`WP_LIVE_BRIDGE_ARCHITECTURE.md`](../WP_LIVE_BRIDGE_ARCHITECTURE.md), [`wp-ops-staging-mirror.md`](wp-ops-staging-mirror.md) och [`wordpress-plugin/azom-ops-bridge/README.md`](../../wordpress-plugin/azom-ops-bridge/README.md).
 
 ## Översikt
 
@@ -22,13 +22,13 @@ python bin/build-wp-bridge-plugin.py --check
 Du kan bygga `azom-ops-bridge.zip` lokalt med `python bin/build-wp-bridge-plugin.py --out azom-ops-bridge.zip` eller ladda ner paketet direkt som **Oscar** via webbpanelen:
 
 - **`/wp`** → kortet *Azom Ops Bridge (WordPress-plugin)* → **Ladda ner azom-ops-bridge.zip** (global endpoint `/wp/bridge/download-zip`)
-- **Versionsmärkt nedladdning:** `/wp/bridge/download-zip?versioned=1` (laddar ner `azom-ops-bridge-2.1.0.zip`; gäller även `/wp/<site_id>/bridge/download-zip?versioned=1`)
+- **Versionsmärkt nedladdning:** `/wp/bridge/download-zip?versioned=1` (laddar ner `azom-ops-bridge-2.2.0.zip`; gäller även `/wp/<site_id>/bridge/download-zip?versioned=1`)
 - **Sajtspecifika sidor:** knapp **Ladda ner azom-ops-bridge.zip** på `/wp/<site_id>`, `/wp/<site_id>/plugins` och `/wp/<site_id>/changes` (samt i varningsbanner vid versionsdrift)
 - **Paketmetadata (JSON, läsbehörighet för Jonatan & Oscar):** `GET /wp/bridge/package-info` (visar version, storlek, SHA-256 och PHP/WP-krav utan hemligheter)
 
 ## 2. Installera eller uppgradera `azom-ops-bridge` på WordPress-sidan
 
-1. Öppna *wp-admin → Tillägg → Lägg till nytt → Ladda upp tillägg*, välj den nedladdade `azom-ops-bridge.zip` (`2.1.0`, `schema_version: 2`, med inbäddad `manifest.json`) och klicka **Installera nu**.
+1. Öppna *wp-admin → Tillägg → Lägg till nytt → Ladda upp tillägg*, välj den nedladdade `azom-ops-bridge.zip` (`2.2.0`, `schema_version: 2`, 47 endpoints över 12 PHP-filer med inbäddad `manifest.json`) och klicka **Installera nu**.
    - **Vid uppgradering:** WordPress frågar om du vill ersätta befintligt tillägg — klicka **Ersätt nuvarande med uppladdad**.
    - Klicka **Aktivera tillägg** (vid avaktivering rensar pluginet automatiskt sitt egna underhållsläge `azom_ops_maintenance_until`, lås och schemalagda jobb utan att röra WordPress `.maintenance`).
 2. Generera en 64-teckens hemlighet på Azom-värden (`python -c "import secrets; print(secrets.token_hex(32))"`).
@@ -71,9 +71,9 @@ python -m ecom_ops --actor oscar wp bridge-health --id azom-no
 # förväntat resultat: "ok": true med wordpress_version, woocommerce_version, php_version, multilingual
 ```
 
-> **Obs:** Pluginet (`2.0.0`, `schema_version: 2`) skapar databas-tabellen `<prefix>azom_ops_nonces` för HMAC replay-skydd, en rensad granskningslogg i `azom_ops_bridge_audit_log` (max 100 rader utan PII/hemligheter), IP-baserad rate limit (429 vid misslyckade HMAC-försök), lagrar snapshots/plugin-backuper i `wp-content/azom-ops-vault/` utanför `uploads/` (`POST /maintenance/gc` för städning), och använder optionen `azom_ops_maintenance_until` (blockerar även WooCommerce Store API / REST / `wc-ajax=checkout` med 503 under aktivt underhållsläge). Vid avinstallation via wp-admin rensar `uninstall.php` tabellen och alla plugin-optioner (`azom_ops_*`). `AZOM_WP_DEPLOY_KILL=1` stoppar nu även `bridge-cache-flush` och `bridge-maintenance` utöver deploy och rollback.
+> **Obs:** Pluginet (`2.2.0`, `schema_version: 2`, 47 endpoints) skapar databas-tabellen `<prefix>azom_ops_nonces` för HMAC replay-skydd, en rensad granskningslogg i `azom_ops_bridge_audit_log` (max 100 rader utan PII/hemligheter), IP-baserad rate limit (429 vid misslyckade HMAC-försök), lagrar snapshots/plugin-backuper i `AZOM_OPS_VAULT_DIR` / utanför webroot (fallback `wp-content/azom-ops-vault/`, `POST /maintenance/gc` för städning), och använder optionen `azom_ops_maintenance_until` (blockerar även WooCommerce Store API / REST / `wc-ajax=checkout` med 503 under aktivt underhållsläge). Vid avinstallation via wp-admin rensar `uninstall.php` tabellen och alla plugin-optioner (`azom_ops_*`). `AZOM_WP_DEPLOY_KILL=1` stoppar nu även `bridge-cache-flush` och `bridge-maintenance` utöver deploy och rollback.
 >
-> **Nya v2.0.0-ytor:** `GET /capabilities`, `POST /health/canary`, filutforskning och FSE (`GET /files/tree`, `POST /files/search`, `GET /theme/architecture`, `GET/POST /theme/custom-styles`), tillåtelselistade inställningar (`GET /options`, `POST /options/apply`), noll-PII diagnostik (`/woo/config`, `/woo/diagnostics`, `/diagnostics/performance`, `/diagnostics/log-summary`, `/cron/status`, `/security/audit`, `/shop-intel/bundle`), batch-SEO & omdirigeringar (`/seo/meta/batch`, `/seo/media/batch`, `/seo/redirects`, `/seo/diagnostics`) samt asynkrona jobb (`/jobs`, `/jobs/<job_id>`).
+> **v2.2.0-ytor (inkl. staging-kopia):** `GET /capabilities`, `GET /staging/safety`, `GET /files/manifest` (upp till 500 textfiler), `POST /pages/upsert`, `home_host`/`wp_environment_type`/`bridge_env`-pinnad `/health`, `POST /health/canary`, filutforskning och FSE (`GET /files/tree`, `POST /files/search`, `GET /theme/architecture`, `GET/POST /theme/custom-styles`), tillåtelselistade inställningar (`GET /options`, `POST /options/apply`), noll-PII diagnostik (`/woo/config`, `/woo/diagnostics`, `/diagnostics/performance`, `/diagnostics/log-summary`, `/cron/status`, `/security/audit`, `/shop-intel/bundle`), batch-SEO & omdirigeringar (`/seo/meta/batch`, `/seo/media/batch`, `/seo/redirects`, `/seo/diagnostics`) samt asynkrona jobb (`/jobs`, `/jobs/<job_id>`). För staging-kopian (`staging.azom.no`), installera även MU-pluginet `wordpress-plugin/azom-staging-guard/azom-staging-guard.php` enligt [`wp-ops-staging-mirror.md`](wp-ops-staging-mirror.md).
 
 ## 4. Valfritt: Härdat `*-wp-deployer` SFTP-konto (WSOD-skydd)
 
@@ -99,16 +99,26 @@ Match User *-wp-deployer
 AZOM_WP_DEPLOY_SSH=1
 ```
 
-## 5. Slå på live-deploy och återställning (Oscar)
+## 5. Slå på staging-first deploy, promotion och återställning (Oscar)
 
-Båda spärrarna är avstängda som standard (`0`):
+Alla live-flaggor är avstängda som standard (`0`), medan staging-skydden är påslagna som standard (`1`):
 
 ```dotenv
+AZOM_WP_STAGING_DEPLOY_ENABLED=1
+AZOM_WP_STAGING_FIRST_REQUIRED=1
+AZOM_WP_STAGING_SAFETY_REQUIRED=1
+AZOM_WP_ALLOW_PROD_PAGE_PUBLISH=0
 AZOM_WP_LIVE_DEPLOY_ENABLED=1
 AZOM_WP_RESTORE_ENABLED=1
 ```
 
-- Öppna en verifierad plan under `/wp/<site_id>/reviews/<plan_id>` och använd **Deploya till live** (kräver låst `base_sha256` + `work_sha256` samt passerade kontroller).
+> **Obligatoriskt 4-stegsflöde för produktion (`AZOM_WP_STAGING_FIRST_REQUIRED=1`):** Direkt produktionsdeploy via `/deploy-live`, `/push-draft` eller `fe-*` vägras fail-closed (`StagingApprovalRequired`) tills ändringen har verifierats på den parade staging-kopian (`staging.azom.no`) och godkänts av Jonatan eller Oscar. Fullständig setup av `staging.azom.no` och `bin/wp-staging-sync.sh` finns i [`wp-ops-staging-mirror.md`](wp-ops-staging-mirror.md).
+
+- Öppna en verifierad `wr-*`-plan under `/wp/<site_id>/reviews/<plan_id>` och följ 4-stegsflödet:
+  1. **Steg 1 (`tests_passed`):** Kör och verifiera lokala sandlådekontroller.
+  2. **Steg 2 (`staging_deployed` — Oscar):** Klicka **Deploya till staging** (`POST /wp/<site_id>/reviews/<plan_id>/deploy-staging` eller `wp staging-deploy`) med låst `base_sha256` + `work_sha256`.
+  3. **Steg 3 (`staging_approved` — Jonatan eller Oscar, aldrig agent):** Kontrollera ändringen live på `https://staging.azom.no` och klicka **Godkänn staging** (`POST .../staging-approve` eller `wp staging-approve`; vid fel klicka **Begär ändring** / `wp staging-reject`, Oscar kan lägga till `--rollback`). Varje ändring av `work_sha256` ogiltigförklarar godkännandet automatiskt.
+  4. **Steg 4 (`deployed` — endast Oscar):** Klicka **Promovera till produktion** (`POST .../promote-prod` eller `wp promote`) med låst `base_sha256` + `work_sha256` → tar färsk prod-snapshot i Change Vault + canary + automatisk rollback vid fel.
 - Öppna `/wp/<site_id>/changes` för att se alla Woo/WP/fil-ändringar, klicka på en post → **Verifiera snapshot** → **Torrkör återställning** → **Återställ ändring**.
 - Återställning via CLI kräver också exakt hash:
 

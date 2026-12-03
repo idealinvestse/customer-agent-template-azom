@@ -40,16 +40,18 @@ from ecom_ops.wp_ops.tools.registry import (
 
 
 def test_registry_completeness_and_derived_sets() -> None:
-    assert len(TOOL_REGISTRY) == 79
-    assert len(WP_TOOL_SCHEMAS) == 16
-    assert len(WP_TOOL_NAMES) == 16
+    assert len(TOOL_REGISTRY) == 80
+    assert len(WP_TOOL_SCHEMAS) == 17
+    assert len(WP_TOOL_NAMES) == 17
     assert FILE_TOOL_NAMES == LEGACY_FILE_TOOL_NAMES
     assert len(FILE_TOOL_NAMES) == 16
-    assert len(EXTRA_FILE_TOOLS) == 56
-    assert len(ALL_FILE_TOOLS) == 72
-    assert len(FILE_TOOL_SCHEMAS) == 72
+    assert len(EXTRA_FILE_TOOLS) == 57
+    assert len(ALL_FILE_TOOLS) == 73
+    assert len(FILE_TOOL_SCHEMAS) == 73
     assert WP_TOOL_NAMES | ALL_FILE_TOOLS == frozenset(TOOL_REGISTRY)
     assert ALL_FILE_TOOLS == frozenset(FILE_TOOL_SCHEMAS)
+    assert "wp_staging_status" in WP_TOOL_NAMES
+    assert "wp_staging_status" in ALL_FILE_TOOLS
     assert "wp_read_theme_plugin_file" not in WP_TOOL_NAMES
     assert "wp_read_theme_plugin_file" in FILE_TOOL_SCHEMAS
     assert "wp_shop_intel_run" not in WP_TOOL_NAMES
@@ -58,8 +60,10 @@ def test_registry_completeness_and_derived_sets() -> None:
     assert len(TOOL_CAPABILITIES["fe_plan"]) == 3
     assert len(WORKSPACE_TOOLS) == 18
     assert len(WORKSPACE_MUTATING_TOOLS) == 10
-    assert len(READ_ONLY_TOOLS) == 47
-    assert len(PARALLEL_SAFE_TOOLS) == 47
+    assert len(READ_ONLY_TOOLS) == 48
+    assert len(PARALLEL_SAFE_TOOLS) == 48
+    assert "wp_staging_status" in READ_ONLY_TOOLS
+    assert "wp_staging_status" in PARALLEL_SAFE_TOOLS
     assert PARALLEL_SAFE_TOOLS & WORKSPACE_MUTATING_TOOLS == set()
     assert READ_ONLY_TOOLS & WORKSPACE_MUTATING_TOOLS == set()
     assert "wp_seo_audit" not in PARALLEL_SAFE_TOOLS
@@ -105,10 +109,10 @@ def test_registry_completeness_and_derived_sets() -> None:
         *new_plugin_tools,
         *seo_tools,
     }.issubset(UNTRUSTED_OUTPUT_TOOLS)
-    assert {"wp_plugin_inventory", "wp_mu_plugins_and_dropins", "wp_seo_audit"}.issubset(
+    assert {"wp_plugin_inventory", "wp_mu_plugins_and_dropins", "wp_seo_audit", "wp_staging_status"}.issubset(
         _BRIDGE_READ_TOOLS
     )
-    assert len(_BRIDGE_READ_TOOLS) == 6
+    assert len(_BRIDGE_READ_TOOLS) == 7
     assert "wp_plugin_diagnostics" in READ_BUDGET_TOOLS
     assert {
         "wp_plugin_diagnostics",
@@ -146,11 +150,11 @@ def test_registry_completeness_and_derived_sets() -> None:
         "wp_shop_intel_security_audit",
     }
 
-    # Capability groups cover all 79 tools without duplicates
+    # Capability groups cover all 80 tools without duplicates
     cap_union: list[str] = []
     for tools_in_group in TOOL_CAPABILITIES.values():
         cap_union.extend(tools_in_group)
-    assert len(cap_union) == len(set(cap_union)) == 79
+    assert len(cap_union) == len(set(cap_union)) == 80
 
     # Upgraded schemas: mu_plugin kind + 7 scaffold templates
     for tool_name in (
@@ -203,6 +207,13 @@ def test_registry_outcome_formatters_cover_all_tools() -> None:
     assert safe_tool_outcome("wp_workspace_bulk_replace", {"ok": True, "dry_run": True}) == "torrkörning klar"
     assert safe_tool_outcome("wp_workspace_run_checks", {"ok": True, "status": "tests_passed", "staging_ready": True}) == (
         "kontroller: tests_passed · staging klar"
+    )
+    assert (
+        safe_tool_outcome(
+            "wp_staging_status",
+            {"ok": True, "paired": True, "staging_site_id": "mock-staging", "staging_safety": {"safe_for_staging_deploy": True}},
+        )
+        == "staging-kopia klar (mock-staging)"
     )
     assert (
         safe_tool_outcome(

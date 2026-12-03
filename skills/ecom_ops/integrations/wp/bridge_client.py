@@ -62,7 +62,7 @@ _SEO_ALLOWED_META_FIELDS = frozenset(
     }
 )
 _SEO_ALLOWED_MEDIA_FIELDS = frozenset({"alt_text", "title", "caption", "description"})
-_BRIDGE_VERSION = "2.1.0"
+_BRIDGE_VERSION = "2.2.0"
 _BRIDGE_SCHEMA_VERSION = 2
 _BRIDGE_CAPABILITIES: tuple[str, ...] = (
     "async_jobs",
@@ -72,11 +72,13 @@ _BRIDGE_CAPABILITIES: tuple[str, ...] = (
     "custom_styles",
     "dual_secret_rotation",
     "etag_conditional",
+    "files_manifest",
     "files_search",
     "files_tree",
     "log_summary",
     "maintenance_woo_block",
     "options_allowlist",
+    "pages_upsert",
     "performance_diagnostics",
     "plugin_lifecycle",
     "security_audit",
@@ -85,6 +87,7 @@ _BRIDGE_CAPABILITIES: tuple[str, ...] = (
     "seo_redirects",
     "shop_intel_bundle",
     "snapshots",
+    "staging_safety",
     "theme_architecture",
     "translations",
     "vault_gc",
@@ -97,6 +100,7 @@ _BRIDGE_LIMITS: dict[str, int] = {
     "max_file_bytes": 65536,
     "max_snapshot_read_bytes": 1048576,
     "max_tree_entries": 500,
+    "max_manifest_files": 500,
     "max_tree_depth": 4,
     "max_search_matches": 100,
     "max_canary_paths": 6,
@@ -169,6 +173,10 @@ class BridgeError(SecurityError):
             if details is not None
             else (dict(bridge_response) if isinstance(bridge_response, dict) else {})
         )
+
+
+class BridgeHostMismatch(BridgeError):
+    """Raised when live Bridge ``home_host`` does not match the registered site host."""
 
 
 def _canonical_seo_sha256(snapshot: dict[str, Any]) -> str:
@@ -320,6 +328,12 @@ class InMemoryWpBridgeTransport:
     def __init__(self, site_id: str = "mock-shop", base_url: str = "https://mock.local") -> None:
         self.site_id = site_id
         self.base_url = base_url.rstrip("/")
+        self.is_staging = (
+            "staging" in str(site_id or "").lower() or "staging" in str(base_url or "").lower()
+        )
+        self.staging_safety_override: dict[str, Any] | None = None
+        self.pages_store: dict[int, dict[str, Any]] = {}
+        self._next_page_id = 500
         self.maintenance_active = False
         self.maintenance_until = 0
         self.cache_flushes = 0
@@ -873,6 +887,62 @@ class InMemoryWpBridgeTransport:
             "memory_limit": "512M",
             "site_url": self.base_url,
             "home_url": self.base_url,
+            "home_host": (urlsplit(self.base_url).hostname or "").lower(),
+            "wp_environment_type": "staging" if self.is_staging else "production",
+            "bridge_env": "staging" if self.is_staging else "production",
+        }
+
+    def _mock_staging_safety_payload(self) -> dict[str, Any]:
+        host = (urlsplit(self.base_url).hostname or "").lower()
+        if self.staging_safety_override is not None:
+            base = dict(self.staging_safety_override)
+            base.setdefault("ok", True)
+            base.setdefault("home_host", host)
+            return base
+        if self.is_staging:
+            return {
+                "ok": True,
+                "wp_environment_type": "staging",
+                "bridge_env": "staging",
+                "is_staging": True,
+                "blog_public": 0,
+                "noindex_ok": True,
+                "mail_sink_active": True,
+                "payment_gateways_safe": {"safe": True, "unsafe_gateways": []},
+                "webhooks_paused": True,
+                "active_webhooks_count": 0,
+                "staging_guard_active": True,
+                "sync_metadata": {
+                    "synced_at": "2026-12-03T08:00:00Z",
+                    "source_host": "mock-shop.example.test",
+                    "sync_version": "1",
+                },
+                "home_host": host,
+                "safe_for_staging_deploy": True,
+                "blocking_reasons": [],
+            }
+        return {
+            "ok": True,
+            "wp_environment_type": "production",
+            "bridge_env": "production",
+            "is_staging": False,
+            "blog_public": 1,
+            "noindex_ok": False,
+            "mail_sink_active": False,
+            "payment_gateways_safe": {"safe": False, "unsafe_gateways": ["kco", "vipps"]},
+            "webhooks_paused": False,
+            "active_webhooks_count": 2,
+            "staging_guard_active": False,
+            "sync_metadata": {"synced_at": "", "source_host": "", "sync_version": ""},
+            "home_host": host,
+            "safe_for_staging_deploy": False,
+            "blocking_reasons": [
+                "not_staging_environment",
+                "search_engines_not_blocked",
+                "outbound_mail_not_sunk",
+                "live_payment_gateways_active",
+                "active_woo_webhooks",
+            ],
         }
 
     def _validate_mu_or_component_path(self, comp_kind: str, slug: str, rel: str) -> str:
@@ -2868,6 +2938,167 @@ class InMemoryWpBridgeTransport:
                 raise _bridge_error(404, "Job not found or expired", error_code="job_not_found")
             return {"ok": True, "job": {k: v for k, v in job.items() if k != "params"}}
 
+        if verb == "GET" and route == "/azom-ops/v1/staging/safety":
+            return self._mock_staging_safety_payload()
+
+        if verb == "GET" and route == "/azom-ops/v1/files/manifest":
+            q = params or {}
+            comp_kind = str(q.get("kind") or "").strip().lower()
+            slug = str(q.get("slug") or "").strip()
+            if comp_kind not in {"theme", "plugin", "mu_plugin"}:
+                raise _bridge_error(400, "Invalid component kind", error_code="invalid_kind")
+            if comp_kind != "mu_plugin" and (not slug or ".." in slug or slug.lower() in {"woocommerce", _BRIDGE_SLUG}):
+                raise _bridge_error(400, "Blocked or invalid slug", error_code="blocked_slug")
+            prefix = (
+                f"{comp_kind}/{slug}/"
+                if (slug and slug not in {"_root", "mu-plugins"})
+                else f"{comp_kind}/"
+            )
+            manifest_files: dict[str, str] = {}
+            for full_key, raw_bytes in sorted(self.files.items()):
+                if full_key.startswith(prefix):
+                    rel = full_key[len(prefix) :]
+                    if rel and len(manifest_files) < 500:
+                        manifest_files[rel] = hashlib.sha256(raw_bytes).hexdigest()
+            return {
+                "ok": True,
+                "kind": comp_kind,
+                "slug": slug,
+                "root_exists": True,
+                "count": len(manifest_files),
+                "truncated": False,
+                "files": manifest_files,
+            }
+
+        if verb == "POST" and route == "/azom-ops/v1/pages/upsert":
+            body = payload or {}
+            title = str(body.get("title") or "").strip()[:200]
+            content = str(body.get("content") or "")
+            raw_slug = str(body.get("slug") or "").strip().lower()
+            slug = re.sub(r"[^a-z0-9-]+", "-", raw_slug).strip("-")[:80]
+            has_page_css = "page_css" in body and body.get("page_css") is not None
+            has_page_template = "page_template" in body and body.get("page_template") is not None
+            status = str(body.get("status") or "draft").strip().lower()
+            if status not in {"draft", "publish", "private"}:
+                raise _bridge_error(400, f"Invalid page status: {status}", error_code="invalid_status")
+            if not title or not content.strip():
+                raise _bridge_error(400, "Page title and content are required.", error_code="invalid_page_payload")
+            allow_prod_publish = bool(body.get("allow_prod_publish", False))
+            if status == "publish" and (not self.is_staging) and (not allow_prod_publish):
+                raise _bridge_error(
+                    403,
+                    "Publishing pages directly on production requires allow_prod_publish=true.",
+                    error_code="prod_publish_requires_explicit_flag",
+                )
+            req_page_id = body.get("page_id")
+            existing: dict[str, Any] | None = None
+            if req_page_id is not None and int(req_page_id) > 0:
+                existing = self.pages_store.get(int(req_page_id))
+            if existing is None and slug:
+                for row in self.pages_store.values():
+                    if row.get("slug") == slug:
+                        existing = row
+                        break
+            if existing is not None:
+                before_snapshot: dict[str, Any] | None = {
+                    "page_id": int(existing["page_id"]),
+                    "slug": str(existing.get("slug") or ""),
+                    "title": str(existing.get("title") or ""),
+                    "content": str(existing.get("content") or ""),
+                    "status": str(existing.get("status") or "draft"),
+                    "page_css": str(existing.get("page_css") or ""),
+                    "page_template": str(existing.get("page_template") or ""),
+                }
+                before_str = (
+                    f"{before_snapshot['title']}\n{before_snapshot['content']}\n"
+                    f"{before_snapshot['status']}\n{before_snapshot['page_css']}\n"
+                    f"{before_snapshot['page_template']}"
+                )
+                before_sha = hashlib.sha256(before_str.encode("utf-8")).hexdigest()
+            else:
+                before_snapshot = None
+                before_sha = hashlib.sha256(b"").hexdigest()
+            expected_before = str(body.get("expected_before_sha256") or "").strip()
+            if expected_before and expected_before != before_sha:
+                raise _bridge_error(
+                    409,
+                    "Page drift detected before upsert.",
+                    error_code="page_drift_detected",
+                )
+            if has_page_css:
+                new_css = str(body.get("page_css") or "").strip()
+            elif existing is not None:
+                new_css = str(existing.get("page_css") or "")
+            else:
+                new_css = ""
+            if has_page_template:
+                raw_tpl = str(body.get("page_template") or "").strip()
+                new_tpl = "" if raw_tpl == "default" else raw_tpl
+            elif existing is not None:
+                new_tpl = str(existing.get("page_template") or "")
+            else:
+                new_tpl = ""
+            after_str = f"{title}\n{content}\n{status}\n{new_css}\n{new_tpl}"
+            after_sha = hashlib.sha256(after_str.encode("utf-8")).hexdigest()
+            dry_run = bool(body.get("dry_run", False))
+            created = existing is None
+            action = "create" if created else "update"
+            change_id_val = str(body.get("change_id") or "")
+            pid = int(existing["page_id"]) if existing is not None else self._next_page_id
+            if not slug and created:
+                slug = re.sub(r"[^a-z0-9-]+", "-", title.lower()).strip("-")[:80]
+            final_slug = slug or (existing["slug"] if existing is not None else f"page-{pid}")
+            page_url = f"{self.base_url}/{final_slug}/"
+            preview_url = f"{self.base_url}/?page_id={pid}&preview=true"
+            edit_url = f"{self.base_url}/wp-admin/post.php?post={pid}&action=edit"
+            if dry_run:
+                return {
+                    "ok": True,
+                    "dry_run": True,
+                    "change_id": change_id_val,
+                    "action": action,
+                    "created": created,
+                    "before": before_snapshot,
+                    "page_id": pid,
+                    "slug": final_slug,
+                    "status": status,
+                    "before_sha256": before_sha,
+                    "would_write": True,
+                }
+            if created:
+                self._next_page_id += 1
+            self.pages_store[pid] = {
+                "page_id": pid,
+                "slug": final_slug,
+                "title": title,
+                "content": content,
+                "status": status,
+                "page_css": new_css,
+                "page_template": new_tpl,
+                "url": page_url,
+                "edit_url": edit_url,
+            }
+            canary_results, canary_ok, _http_st = self._probe_canary_paths(["/"])
+            return {
+                "ok": True,
+                "dry_run": False,
+                "change_id": change_id_val,
+                "action": action,
+                "created": created,
+                "before": before_snapshot,
+                "page_id": pid,
+                "slug": final_slug,
+                "title": title,
+                "status": status,
+                "url": page_url,
+                "preview_url": preview_url,
+                "edit_url": edit_url,
+                "before_sha256": before_sha,
+                "after_sha256": after_sha,
+                "canary_ok": canary_ok,
+                "canary_results": canary_results,
+            }
+
         raise SecurityError(f"Unhandled mock bridge route: {verb} {route}")
 
 
@@ -2985,13 +3216,61 @@ class PinnedBridgeHttpTransport:
 class WpBridgeClient:
     """High-level client for ``azom-ops-bridge`` WordPress plugin endpoints."""
 
-    def __init__(self, *, site_id: str, transport: BridgeTransport) -> None:
+    def __init__(
+        self,
+        *,
+        site_id: str,
+        transport: BridgeTransport,
+        expected_host: str = "",
+    ) -> None:
         self.site_id = site_id
         self.transport = transport
+        explicit_host = str(expected_host or "").strip()
+        self._strict_host_pin = bool(explicit_host)
+        derived_host = explicit_host
+        if not derived_host:
+            base_url = str(getattr(transport, "base_url", "") or "").strip()
+            if base_url:
+                derived_host = (urlsplit(base_url).hostname or "").strip()
+        self.expected_host = derived_host.lower().rstrip(".")
 
     @property
     def is_live(self) -> bool:
         return not getattr(self.transport, "is_mock", True)
+
+    def _verify_live_host(
+        self, response: dict[str, Any], *, require_host: bool = False
+    ) -> None:
+        """Fail closed if a live Bridge omits (when required/pinned) or mismatches ``home_host``."""
+        if not self.is_live or not self.expected_host or not isinstance(response, dict):
+            return
+        reported = str(response.get("home_host") or "").strip().lower().rstrip(".")
+        if not reported:
+            if require_host or self._strict_host_pin:
+                raise BridgeHostMismatch(
+                    f"Bridge response missing home_host for {self.site_id}: expected {self.expected_host!r}",
+                    status=409,
+                    error_code="BridgeHostMismatch",
+                    bridge_response=response,
+                    details={
+                        "expected_host": self.expected_host,
+                        "reported_home_host": "",
+                        "site_id": self.site_id,
+                    },
+                )
+            return
+        if reported != self.expected_host:
+            raise BridgeHostMismatch(
+                f"Bridge home_host mismatch for {self.site_id}: expected {self.expected_host!r}, got {reported!r}",
+                status=409,
+                error_code="BridgeHostMismatch",
+                bridge_response=response,
+                details={
+                    "expected_host": self.expected_host,
+                    "reported_home_host": reported,
+                    "site_id": self.site_id,
+                },
+            )
 
     def _call(
         self,
@@ -3015,8 +3294,63 @@ class WpBridgeClient:
         except TypeError:
             return self.transport.call(method, route, params=params, payload=payload)
 
-    def health(self) -> dict[str, Any]:
-        return self._call("GET", "/azom-ops/v1/health")
+    def health(self, *, require_host: bool = False) -> dict[str, Any]:
+        res = self._call("GET", "/azom-ops/v1/health")
+        self._verify_live_host(res, require_host=require_host)
+        return res
+
+    def staging_safety(self) -> dict[str, Any]:
+        """Return staging mirror safety checks (noindex, mail sink, gateways, webhooks, guard)."""
+        res = self._call("GET", "/azom-ops/v1/staging/safety")
+        self._verify_live_host(res, require_host=True)
+        return res
+
+    def files_manifest(self, *, kind: str, slug: str) -> dict[str, Any]:
+        """Return relative file SHA-256 manifest for a theme, plugin, or mu-plugin."""
+        return self._call(
+            "GET",
+            "/azom-ops/v1/files/manifest",
+            params={"kind": str(kind), "slug": str(slug)},
+            timeout=30.0,
+        )
+
+    def pages_upsert(
+        self,
+        *,
+        slug: str,
+        title: str,
+        content: str,
+        page_css: str | None = None,
+        status: str = "draft",
+        page_id: int | None = None,
+        page_template: str | None = None,
+        expected_before_sha256: str = "",
+        allow_prod_publish: bool = False,
+        dry_run: bool = False,
+        change_id: str = "",
+    ) -> dict[str, Any]:
+        """Create or update a WordPress page via Bridge with optimistic drift checks."""
+        payload: dict[str, Any] = {
+            "slug": str(slug or ""),
+            "title": str(title or ""),
+            "content": str(content or ""),
+            "status": str(status or "draft"),
+        }
+        if page_css is not None:
+            payload["page_css"] = str(page_css)
+        if page_id is not None:
+            payload["page_id"] = int(page_id)
+        if page_template is not None:
+            payload["page_template"] = str(page_template)
+        if expected_before_sha256:
+            payload["expected_before_sha256"] = str(expected_before_sha256).strip()
+        if allow_prod_publish:
+            payload["allow_prod_publish"] = True
+        if dry_run:
+            payload["dry_run"] = True
+        if change_id:
+            payload["change_id"] = str(change_id)
+        return self._call("POST", "/azom-ops/v1/pages/upsert", payload=payload, timeout=30.0)
 
     def capabilities(self) -> dict[str, Any]:
         return self._call("GET", "/azom-ops/v1/capabilities")
@@ -3553,10 +3887,12 @@ class WpBridgeClient:
 def bridge_client_for_site(site: Site, *, force_mock: bool | None = None) -> WpBridgeClient | None:
     """Return a ``WpBridgeClient`` for ``site`` (mock when mock mode, else only if enabled+secret valid)."""
     use_mock = is_mock_mode() if force_mock is None else bool(force_mock)
+    expected_host = (urlsplit(str(site.canonical_url or "")).hostname or "").strip().lower()
     if use_mock:
         return WpBridgeClient(
             site_id=site.id,
             transport=InMemoryWpBridgeTransport(site_id=site.id, base_url=site.canonical_url),
+            expected_host=expected_host,
         )
     if not bridge_enabled():
         return None
@@ -3566,11 +3902,13 @@ def bridge_client_for_site(site: Site, *, force_mock: bool | None = None) -> WpB
     return WpBridgeClient(
         site_id=site.id,
         transport=PinnedBridgeHttpTransport(base_url=site.canonical_url, secret=secret),
+        expected_host=expected_host,
     )
 
 
 __all__ = [
     "BridgeError",
+    "BridgeHostMismatch",
     "BridgeTransport",
     "InMemoryWpBridgeTransport",
     "PinnedBridgeHttpTransport",

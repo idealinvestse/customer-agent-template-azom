@@ -53,10 +53,10 @@ def test_packager_includes_class_seo_and_passes_static_audit() -> None:
         names = set(zf.namelist())
         assert "azom-ops-bridge/includes/class-seo.php" in names
         main_src = zf.read("azom-ops-bridge/azom-ops-bridge.php").decode("utf-8")
-        assert "Version:     2.1.0" in main_src
-        assert "AZOM_OPS_BRIDGE_VERSION', '2.1.0'" in main_src
+        assert "Version:     2.2.0" in main_src
+        assert "AZOM_OPS_BRIDGE_VERSION', '2.2.0'" in main_src
         readme_src = zf.read("azom-ops-bridge/readme.txt").decode("utf-8")
-        assert "Stable tag: 2.1.0" in readme_src
+        assert "Stable tag: 2.2.0" in readme_src
 
 
 def test_php_plugin_v120_seo_routes_and_security_invariants() -> None:

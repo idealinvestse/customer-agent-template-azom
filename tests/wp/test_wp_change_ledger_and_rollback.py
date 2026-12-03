@@ -681,3 +681,199 @@ def test_change_ledger_batch_id_migration_and_transactional_batch_rollback(
         "mock-staging", batch_id, actor="oscar", confirm_batch_id=batch_id, bridge_client=bc
     )
     assert again["ok"] is False and again["error_class"] == "AlreadyRolledBack"
+
+
+def test_page_draft_and_staging_page_full_snapshot_rollback_and_mock_bridge_file_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regressions (#40 #6, #14c): full page snapshot restore, ok-check, drift, and mock bridge file rollback."""
+    from ecom_ops.integrations.wp.bridge_client import InMemoryWpBridgeTransport, WpBridgeClient
+
+    monkeypatch.setenv("AZOM_USE_MOCK", "1")
+    monkeypatch.setenv("AZOM_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("AZOM_AUDIT_PATH", str(tmp_path / "audit.jsonl"))
+    monkeypatch.setenv("WP_SECRET_MOCK_SHOP", "shop-user:shop-pass")
+    monkeypatch.setenv("WP_SECRET_MOCK_STAGING", "stg-user:stg-pass")
+    monkeypatch.delenv("AZOM_WP_DEPLOY_KILL", raising=False)
+
+    ledger = ChangeLedger(data_dir=tmp_path)
+    tr_stg = InMemoryWpBridgeTransport(
+        site_id="mock-staging",
+        base_url="https://mock-staging.example.test",
+    )
+    bc_stg = WpBridgeClient(site_id="mock-staging", transport=tr_stg)
+
+    # Seed an existing published page with custom CSS and template on staging
+    created = bc_stg.pages_upsert(
+        slug="kampanj",
+        title="Original Title",
+        content="<p>Original Body</p>",
+        page_css=".hero { color: red; }",
+        status="publish",
+        page_template="template-landing.php",
+        change_id="seed-1",
+    )
+    pid = int(created["page_id"])
+    assert created["created"] is True
+    assert created["before"] is None
+
+    # Now update it via Bridge -> response includes created=False and full before snapshot
+    updated = bc_stg.pages_upsert(
+        slug="kampanj",
+        title="New Title",
+        content="<p>New Body</p>",
+        page_css=".hero { color: blue; }",
+        status="publish",
+        page_id=pid,
+        page_template="",
+        change_id="upd-1",
+    )
+    assert updated["created"] is False
+    assert updated["before"]["title"] == "Original Title"
+    assert updated["before"]["content"] == "<p>Original Body</p>"
+    assert updated["before"]["page_css"] == ".hero { color: red; }"
+    assert updated["before"]["page_template"] == "template-landing.php"
+    assert tr_stg.pages_store[pid]["page_template"] == ""
+
+    # Record staging_page_deploy with full before snapshot and roll it back via Bridge
+    chg_stg = ledger.record_change(
+        site_id="mock-staging",
+        environment="staging",
+        category="staging_page_deploy",
+        transport="bridge",
+        actor="oscar",
+        summary="Updated staging page",
+        target_ref=f"staging_page_deploy:{pid}",
+        before_data={"exists": True, "id": pid, **updated["before"]},
+        after_data={
+            "id": pid,
+            "slug": "kampanj",
+            "title": "New Title",
+            "content": "<p>New Body</p>",
+            "status": "publish",
+            "page_css": ".hero { color: blue; }",
+            "page_template": "",
+        },
+        metadata={"item_id": str(pid), "slug": "kampanj"},
+    )
+    svc = ChangeRollbackService(data_dir=tmp_path)
+
+    # Drift detection detects external title change on staging_page_deploy
+    tr_stg.pages_store[pid]["title"] = "Externally Edited"
+    prev_drift = svc.preview_rollback("mock-staging", chg_stg["change_id"], actor="oscar", bridge_client=bc_stg)
+    assert prev_drift["ok"] is True
+    assert prev_drift["drift_detected"] is True
+    assert prev_drift["can_rollback"] is True
+
+    # Failing Bridge rollback response (ok=False) must fail execute_rollback instead of silent success
+    class _FailingBridge:
+        is_live = False
+
+        def pages_upsert(self, **_kw: object) -> dict[str, object]:
+            return {"ok": False, "error": "bridge_write_denied"}
+
+    fail_rb = svc.execute_rollback(
+        "mock-staging",
+        chg_stg["change_id"],
+        actor="oscar",
+        expected_before_sha256=chg_stg["before_sha256"],
+        bridge_client=_FailingBridge(),
+    )
+    assert fail_rb.ok is False
+
+    # Real Bridge rollback restores exact original title, content, status, CSS, and template (never <p></p>)
+    ok_rb = svc.execute_rollback(
+        "mock-staging",
+        chg_stg["change_id"],
+        actor="oscar",
+        expected_before_sha256=chg_stg["before_sha256"],
+        bridge_client=bc_stg,
+    )
+    assert ok_rb.ok is True, ok_rb
+    restored = tr_stg.pages_store[pid]
+    assert restored["title"] == "Original Title"
+    assert restored["content"] == "<p>Original Body</p>"
+    assert restored["status"] == "publish"
+    assert restored["page_css"] == ".hero { color: red; }"
+    assert restored["page_template"] == "template-landing.php"
+
+    # Promoted page_draft update (exists=True) and newly created publish (exists=False, status=publish) ARE rollbackable
+    tr_prod = InMemoryWpBridgeTransport(
+        site_id="mock-shop",
+        base_url="https://mock-shop.example.test",
+    )
+    bc_prod = WpBridgeClient(site_id="mock-shop", transport=tr_prod)
+    p_pub = bc_prod.pages_upsert(
+        slug="ny-sida",
+        title="Published Promo",
+        content="<p>Promo</p>",
+        status="publish",
+        allow_prod_publish=True,
+        change_id="prod-pub-1",
+    )
+    pub_pid = int(p_pub["page_id"])
+    chg_prod_pub = ledger.record_change(
+        site_id="mock-shop",
+        environment="production",
+        category="page_draft",
+        transport="bridge",
+        actor="oscar",
+        summary="Promoted published page",
+        target_ref=f"page_draft:{pub_pid}",
+        before_data={"exists": False, "id": pub_pid},
+        after_data={"id": pub_pid, "slug": "ny-sida", "title": "Published Promo", "content": "<p>Promo</p>", "status": "publish"},
+        metadata={"item_id": str(pub_pid), "slug": "ny-sida"},
+    )
+    prev_pub = svc.preview_rollback("mock-shop", chg_prod_pub["change_id"], actor="oscar", bridge_client=bc_prod)
+    assert prev_pub["can_rollback"] is True
+    rb_pub = svc.execute_rollback(
+        "mock-shop",
+        chg_prod_pub["change_id"],
+        actor="oscar",
+        expected_before_sha256=chg_prod_pub["before_sha256"],
+        bridge_client=bc_prod,
+    )
+    assert rb_pub.ok is True, rb_pub
+    assert tr_prod.pages_store[pub_pid]["status"] == "draft"
+
+    # Mock file rollback with record["transport"] == "bridge" and bridge_client=None resolves mock Bridge (not LocalTree)
+    file_chg = ledger.record_change(
+        site_id="mock-staging",
+        environment="staging",
+        category="staging_deploy",
+        transport="bridge",
+        actor="oscar",
+        summary="Bridge file deploy",
+        target_ref="wr-aaaaaaaaaaaa:theme/azom-child",
+        file_entries=[{"path": "style.css", "op": "updated"}],
+        before_files={"style.css": b"/* old */"},
+        after_files={"style.css": b"/* new */"},
+        metadata={"kind": "theme", "slug": "azom-child"},
+    )
+    file_rb = svc.execute_rollback(
+        "mock-staging",
+        file_chg["change_id"],
+        actor="oscar",
+        expected_before_sha256=file_chg["before_sha256"],
+        bridge_client=None,
+    )
+    assert file_rb.ok is True, file_rb
+    assert file_rb.data["transport"] == "bridge"
+
+    # Live-mode drift note for staging_product_deploy when woo_client is None
+    prod_chg = ledger.record_change(
+        site_id="mock-staging",
+        environment="staging",
+        category="staging_product_deploy",
+        transport="woo_rest",
+        actor="oscar",
+        summary="Product edit",
+        target_ref="product:501",
+        before_data={"id": "501", "name": "Old"},
+        after_data={"id": "501", "name": "New"},
+        metadata={"product_id": "501"},
+    )
+    monkeypatch.setenv("AZOM_USE_MOCK", "0")
+    monkeypatch.setenv("AZOM_WP_RESTORE_ENABLED", "1")
+    live_prev = svc.preview_rollback("mock-staging", prod_chg["change_id"], actor="oscar")
+    assert "hoppades över" in live_prev["drift_note"]

@@ -15,7 +15,15 @@ from ecom_ops.bot.chat_agent import _provenance
 from ecom_ops.bot.dashboard_links import changes_url, review_plan_url
 from ecom_ops.bot.progress_events import ProgressCallback, ProgressEvent, emit_progress
 from ecom_ops.bot.recovery import FOOTER_UNKNOWN_CALLBACK, with_recovery
-from ecom_ops.bot.reply import ActionMarkup, BotReply, bot_reply, wp_review_actions
+from ecom_ops.bot.reply import (
+    ActionMarkup,
+    BotReply,
+    bot_reply,
+    wp_review_actions,
+    wp_staging_promote_actions,
+    wp_staging_push_actions,
+    wp_staging_review_actions,
+)
 from ecom_ops.bot.wp_session import (
     FILE_PLAN_ID_RE,
     REVIEW_PLAN_ID_RE,
@@ -23,6 +31,214 @@ from ecom_ops.bot.wp_session import (
 )
 from ecom_ops.rbac import Permission, require_permission, resolve_actor
 from ecom_ops.wp_ops.agent_tools import WpAgentTools, context_for_storage
+from ecom_ops.wp_ops.credentials import redact_secret_text
+
+_STAGING_REVIEW_TTL_SECONDS = 7 * 24 * 3600
+_STAGING_PUSH_TTL_SECONDS = 12 * 3600
+
+
+def paired_staging_site_id_for(site_id: str) -> str:
+    """Return paired ``staging_site_id`` when ``site_id`` is a production site with a mirror."""
+    clean_site = str(site_id or "").strip()
+    if not clean_site:
+        return ""
+    try:
+        from ecom_ops.wp_ops.registry import load_sites, paired_staging_site, site_by_id
+
+        sites = load_sites()
+        site = site_by_id(sites, clean_site)
+        if site is None or site.environment != "production":
+            return ""
+        paired = paired_staging_site(sites, site.id)
+        return paired.id if paired is not None else ""
+    except Exception:
+        return ""
+
+
+def bind_staging_callback_proposals(
+    handler: Any,
+    chat_id: str | int,
+    *,
+    plan: dict[str, Any],
+    actor: str,
+    callbacks: tuple[str, ...],
+    allow_human_reviewers: bool = False,
+    ttl_seconds: int = _STAGING_PUSH_TTL_SECONDS,
+) -> None:
+    """Bind durable hash-pinned staging callbacks in ``bot_proposals`` (+ session fallback)."""
+    plan_id = str(plan.get("plan_id") or "").strip().lower()
+    site_id = str(plan.get("site_id") or "").strip()
+    base_sha = str(plan.get("base_sha256") or "").strip()
+    work_sha = str(plan.get("work_sha256") or "").strip()
+    if not (REVIEW_PLAN_ID_RE.fullmatch(plan_id) and site_id and work_sha):
+        return
+    proposal_store = getattr(handler, "proposal_store", None)
+    if proposal_store is not None and hasattr(proposal_store, "bind_callback_proposal"):
+        bound_actor = "" if allow_human_reviewers else str(actor)
+        payload: dict[str, Any] = {
+            "plan_id": plan_id,
+            "site_id": site_id,
+            "base_sha256": base_sha,
+            "work_sha256": work_sha,
+            "pinned_by": str(actor),
+        }
+        if allow_human_reviewers:
+            payload["allowed_actors"] = ["jonatan", "oscar"]
+        else:
+            payload["actor"] = str(actor)
+        for cb_key in callbacks:
+            proposal_store.bind_callback_proposal(
+                chat_id,
+                cb_key,
+                actor=bound_actor,
+                target_id=plan_id,
+                payload=dict(payload),
+                ttl_seconds=ttl_seconds,
+            )
+    if allow_human_reviewers:
+        store = getattr(handler, "store", None)
+        if store is not None and hasattr(handler, "_update_session_atomic"):
+            prev = store.get(chat_id) or {}
+            session = dict(prev.get("session") or {})
+            review_pins = dict(session.get("wp_staging_review_hashes") or {})
+            review_pins[plan_id] = {
+                "site_id": site_id,
+                "base_sha256": base_sha,
+                "work_sha256": work_sha,
+                "pinned_by": str(actor),
+                "allow_human_reviewers": True,
+            }
+            handler._update_session_atomic(
+                chat_id,
+                session_updates={"wp_staging_review_hashes": review_pins},
+            )
+
+
+def _clear_staging_review_hash(handler: Any, chat_id: str | int, plan_id: str) -> None:
+    store = getattr(handler, "store", None)
+    if store is None or not hasattr(handler, "_update_session_atomic"):
+        return
+    prev = store.get(chat_id) or {}
+    session = dict(prev.get("session") or {})
+    pins = session.get("wp_staging_review_hashes")
+    if not isinstance(pins, dict) or plan_id not in pins:
+        return
+    updated = {k: v for k, v in pins.items() if k != plan_id}
+    if updated:
+        handler._update_session_atomic(
+            chat_id, session_updates={"wp_staging_review_hashes": updated}
+        )
+    else:
+        handler._update_session_atomic(
+            chat_id, pop_session_keys=("wp_staging_review_hashes",)
+        )
+
+
+def _cancel_sibling_staging_proposal(
+    handler: Any,
+    chat_id: str | int,
+    sibling_key: str,
+    *,
+    actor: str,
+) -> None:
+    """Invalidate an open sibling ``stg_ok``/``stg_no`` callback proposal after decision."""
+    proposal_store = getattr(handler, "proposal_store", None)
+    if proposal_store is None:
+        return
+    cancel_cb = getattr(proposal_store, "cancel_callback_proposal", None)
+    if callable(cancel_cb):
+        try:
+            cancel_cb(chat_id, sibling_key)
+            return
+        except Exception:
+            pass
+    consume_cb = getattr(proposal_store, "consume_callback_proposal", None)
+    if callable(consume_cb):
+        try:
+            consume_cb(chat_id, sibling_key, actor=actor)
+        except Exception:
+            pass
+
+
+def _resolve_staging_callback_hashes(
+    handler: Any,
+    chat_id: str | int,
+    session: dict[str, Any],
+    raw: str,
+    *,
+    actor: str,
+    site_id: str,
+    plan_id: str,
+    allow_human_reviewers: bool,
+) -> tuple[tuple[str, str] | None, BotReply | None]:
+    """Consume a bound staging callback proposal (fail-closed when ``proposal_store`` exists)."""
+    proposal_store = getattr(handler, "proposal_store", None)
+    if proposal_store is not None and hasattr(proposal_store, "consume_callback_proposal"):
+        status, bound = proposal_store.consume_callback_proposal(chat_id, raw, actor=actor)
+        if status == "ok" and isinstance(bound, dict):
+            payload = dict(bound.get("payload") or {})
+            p_site = str(payload.get("site_id") or "")
+            p_plan = str(payload.get("plan_id") or "")
+            p_base = str(payload.get("base_sha256") or "")
+            p_work = str(payload.get("work_sha256") or "")
+            if (
+                p_site == site_id
+                and p_plan in {"", plan_id}
+                and p_work
+                and (allow_human_reviewers or bool(p_base))
+            ):
+                return (p_base, p_work), None
+            return None, BotReply(
+                text=f"Åtgärden avbröts (MissingApprovalHash). Låst hash för {plan_id} matchar inte planen."
+            )
+        if status == "already_used":
+            return None, BotReply(
+                text=f"Knappen är redan använd eller förbrukad. Kör /wp plan {plan_id} för aktuell status."
+            )
+        if status == "expired":
+            return None, BotReply(
+                text=f"Bekräftelsen har gått ut. Kör /wp plan {plan_id} för att skapa en ny bekräftelse."
+            )
+        if status == "wrong_actor":
+            return None, BotReply(
+                text="Knappen tillhör en annan användare. Ingen ändring utfördes."
+            )
+        return None, BotReply(
+            text=(
+                f"Åtgärden avbröts (MissingApprovalHash). Låst bekräftelse för {plan_id} "
+                f"saknas eller har löpt ut — kör /wp plan {plan_id} eller godkänn via dashboarden."
+            )
+        )
+
+    if allow_human_reviewers:
+        rev_pins = session.get("wp_staging_review_hashes")
+        cached = rev_pins.get(plan_id) if isinstance(rev_pins, dict) else None
+        if (
+            isinstance(cached, dict)
+            and cached.get("site_id") == site_id
+            and str(cached.get("work_sha256") or "").strip()
+        ):
+            return (
+                str(cached.get("base_sha256") or ""),
+                str(cached.get("work_sha256") or ""),
+            ), None
+
+    pinned = resolve_pinned_hashes(
+        session,
+        proposal_store,
+        chat_id,
+        actor=actor,
+        site_id=site_id,
+        plan_id=plan_id,
+    )
+    if pinned is not None:
+        return pinned, None
+    return None, BotReply(
+        text=(
+            f"Åtgärden avbröts (MissingApprovalHash). Låst godkännandehash för {plan_id} "
+            f"saknas eller har gått ut — kör /wp plan {plan_id} eller godkänn via dashboarden."
+        )
+    )
 
 
 def wpreview_stage_actions(
@@ -31,6 +247,7 @@ def wpreview_stage_actions(
     review_url: str | None = None,
     include_stage: bool = True,
     include_push_draft: bool = False,
+    include_staging_push: bool = False,
 ) -> ActionMarkup:
     """Build channel-neutral WP review actions via ``reply.wp_review_actions``."""
     return wp_review_actions(
@@ -38,6 +255,7 @@ def wpreview_stage_actions(
         review_url=review_url,
         include_stage=include_stage,
         include_push_draft=include_push_draft,
+        include_staging_push=include_staging_push,
     )
 
 
@@ -253,9 +471,232 @@ def _handle_wpreview_push_draft(
 
     error = str(push_data.get("error_class") or "OperationUnavailable")
     tracker.fail(f"skapades inte ({error})", f"WP-sidutkast: misslyckades ({error}).")
+    safe_push_msg = redact_secret_text(push_msg)
+    if error == "StagingApprovalRequired":
+        msg = (
+            f"WP-utkast skapades inte ({error}). Produktionsändringar måste först skickas "
+            f"till staging-kopian och godkännas där innan promovering till produktion. "
+            f"Kör /wp plan {plan_id} för att skicka till staging."
+        )
+        if safe_push_msg and safe_push_msg != error:
+            msg = f"{msg}\n{safe_push_msg}"
+        return BotReply(text=msg)
     msg = f"WP-utkast skapades inte ({error}). Ingen sida skapades i WordPress."
-    if push_msg and push_msg != error:
-        msg = f"{msg}\n{push_msg}"
+    if safe_push_msg and safe_push_msg != error:
+        msg = f"{msg}\n{safe_push_msg}"
+    return BotReply(text=msg)
+
+
+def _handle_wpreview_stg_push(
+    handler: Any,
+    chat_id: str | int,
+    site_id: str,
+    plan_id: str,
+    *,
+    actor: str,
+    base_sha: str,
+    work_sha: str,
+    on_progress: ProgressCallback | None,
+) -> BotReply:
+    from ecom_ops.wp_ops.service import WpOpsService
+
+    tracker = _ProgressTracker(
+        on_progress,
+        step_id=f"wpreview_stg_push:{plan_id}",
+        tool="wpreview_stg_push",
+        label="Staging-kopia deploy",
+        detail="Deployar verifierad sandlåda till kopplad staging-kopia",
+        legacy_start="Skickar ändringar till staging-kopian...",
+    )
+    try:
+        res = WpOpsService().deploy_to_staging(
+            site_id,
+            plan_id,
+            base_sha256=base_sha,
+            work_sha256=work_sha,
+            actor=actor,
+        )
+    except Exception:
+        tracker.fail("misslyckades", "Staging-kopia deploy: misslyckades.")
+        raise
+
+    data = dict(getattr(res, "data", None) or {})
+    if res.ok and data.get("executed") is True:
+        staging_site_id = str(data.get("staging_site_id") or "")
+        staging_change_id = str(data.get("change_id") or "")
+        staging_page_url = str(data.get("staging_page_url") or "")
+        preview_url = staging_page_url or str(data.get("preview_url") or "")
+        staging_deploy = dict(data.get("staging_deploy") or {})
+        artifact_kinds = list(staging_deploy.get("artifact_kinds") or [])
+        tracker.complete("deployad till staging", "Staging-kopia deploy: klar.")
+
+        bind_staging_callback_proposals(
+            handler,
+            chat_id,
+            plan={
+                "plan_id": plan_id,
+                "site_id": site_id,
+                "base_sha256": base_sha,
+                "work_sha256": work_sha,
+            },
+            actor=actor,
+            callbacks=(f"wpreview:stg_ok:{plan_id}", f"wpreview:stg_no:{plan_id}"),
+            allow_human_reviewers=True,
+            ttl_seconds=_STAGING_REVIEW_TTL_SECONDS,
+        )
+
+        lines = [
+            f"Deployad till staging-kopian ({staging_site_id or site_id}) för {plan_id}. Produktionen är oförändrad."
+        ]
+        if preview_url:
+            lines.append(f"Förhandsvisning på staging: {preview_url}")
+        if staging_change_id:
+            lines.append(f"Change Vault-ID (staging): {staging_change_id}")
+        if artifact_kinds:
+            lines.append(f"Artifakter: {', '.join(str(k) for k in artifact_kinds)}")
+        lines.append(
+            "Granska på staging och klicka 'Godkänn staging' (Jonatan eller Oscar) eller 'Begär ändring'."
+        )
+        review_url = review_plan_url(site_id, plan_id)
+        return bot_reply(
+            "\n".join(lines),
+            actions=wp_staging_review_actions(
+                plan_id,
+                review_url=review_url,
+                staging_url=preview_url,
+            ),
+        )
+
+    error = str(data.get("error_class") or "OperationUnavailable")
+    tracker.fail(f"skickades inte ({error})", f"Staging-kopia deploy: misslyckades ({error}).")
+    reasons = [redact_secret_text(str(r)) for r in list(data.get("blocking_reasons") or [])]
+    msg = f"Staging-deploy misslyckades ({error}). Ingen ändring deployades."
+    if reasons:
+        msg = f"{msg}\nBlockerande orsaker: {', '.join(reasons)}"
+    detail = redact_secret_text(str(getattr(res, "message", "") or "").strip())
+    if detail and detail != error:
+        msg = f"{msg}\n{detail}"
+    return BotReply(text=msg)
+
+
+def _handle_wpreview_stg_ok(
+    handler: Any,
+    chat_id: str | int,
+    site_id: str,
+    plan_id: str,
+    *,
+    actor: str,
+    work_sha: str,
+    on_progress: ProgressCallback | None,
+) -> BotReply:
+    from ecom_ops.wp_ops.service import WpOpsService
+
+    tracker = _ProgressTracker(
+        on_progress,
+        step_id=f"wpreview_stg_ok:{plan_id}",
+        tool="wpreview_stg_ok",
+        label="Staging-godkännande",
+        detail="Registrerar mänskligt godkännande av staging-bygge",
+        legacy_start="Registrerar staging-godkännande...",
+    )
+    try:
+        res = WpOpsService().approve_staging_review(
+            site_id,
+            plan_id,
+            work_sha256=work_sha,
+            actor=actor,
+        )
+    except Exception:
+        tracker.fail("misslyckades", "Staging-godkännande: misslyckades.")
+        raise
+
+    data = dict(getattr(res, "data", None) or {})
+    if res.ok:
+        tracker.complete("staging godkänd", "Staging-godkännande: registrerat.")
+        _cancel_sibling_staging_proposal(
+            handler, chat_id, f"wpreview:stg_no:{plan_id}", actor=actor
+        )
+        _clear_staging_review_hash(handler, chat_id, plan_id)
+        if hasattr(handler, "_clear_review_tracking"):
+            store = getattr(handler, "store", None)
+            prev = (store.get(chat_id) or {}) if store is not None else {}
+            session = dict(prev.get("session") or {})
+            handler._clear_review_tracking(chat_id, session, plan_id)
+        review_url = review_plan_url(site_id, plan_id)
+        lines = [
+            f"Staging-granskning godkänd av {actor} för {plan_id} (revision {work_sha[:12]}).",
+            "Planen är nu redo för Oscars promovering till produktion via Dashboard eller CLI (wp promote).",
+        ]
+        if review_url:
+            lines.append(f"Promovera i Dashboard: {review_url} (kräver inloggning)")
+        else:
+            lines.append(f"Dashboard: /wp/{site_id}/reviews/{plan_id} (kräver inloggning)")
+        lines.append("Produktion deployas aldrig direkt med ett klick i chatten.")
+        return bot_reply(
+            "\n".join(lines),
+            actions=wp_staging_promote_actions(review_url),
+        )
+
+    error = str(data.get("error_class") or "OperationUnavailable")
+    tracker.fail(f"misslyckades ({error})", f"Staging-godkännande: misslyckades ({error}).")
+    detail = redact_secret_text(str(getattr(res, "message", "") or "").strip())
+    msg = f"Staging-godkännande registrerades inte ({error})."
+    if detail and detail != error:
+        msg = f"{msg}\n{detail}"
+    return BotReply(text=msg)
+
+
+def _handle_wpreview_stg_no(
+    handler: Any,
+    chat_id: str | int,
+    site_id: str,
+    plan_id: str,
+    *,
+    actor: str,
+    work_sha: str,
+    on_progress: ProgressCallback | None,
+) -> BotReply:
+    from ecom_ops.wp_ops.service import WpOpsService
+
+    tracker = _ProgressTracker(
+        on_progress,
+        step_id=f"wpreview_stg_no:{plan_id}",
+        tool="wpreview_stg_no",
+        label="Begär ändring på staging",
+        detail="Återför staging-bygge till sandlådeiteration",
+        legacy_start="Avvisar staging-bygge och återför till sandlådan...",
+    )
+    try:
+        res = WpOpsService().reject_staging_review(
+            site_id,
+            plan_id,
+            work_sha256=work_sha,
+            actor=actor,
+        )
+    except Exception:
+        tracker.fail("misslyckades", "Begär ändring på staging: misslyckades.")
+        raise
+
+    data = dict(getattr(res, "data", None) or {})
+    if res.ok:
+        tracker.complete("återförd till sandlåda", "Begär ändring på staging: klart.")
+        _cancel_sibling_staging_proposal(
+            handler, chat_id, f"wpreview:stg_ok:{plan_id}", actor=actor
+        )
+        _clear_staging_review_hash(handler, chat_id, plan_id)
+        return BotReply(
+            text=(
+                f"Staging-bygge för {plan_id} avvisades av {actor} och återfördes till sandlådan "
+                "(tests_passed). Beskriv önskade justeringar i chatten så tar vi fram en ny version."
+            )
+        )
+
+    error = str(data.get("error_class") or "OperationUnavailable")
+    tracker.fail(f"misslyckades ({error})", f"Begär ändring på staging: misslyckades ({error}).")
+    detail = redact_secret_text(str(getattr(res, "message", "") or "").strip())
+    msg = f"Kunde inte avvisa staging-bygge ({error})."
+    if detail and detail != error:
+        msg = f"{msg}\n{detail}"
     return BotReply(text=msg)
 
 
@@ -267,7 +708,7 @@ def handle_wpreview_callback(
     *,
     on_progress: ProgressCallback | None = None,
 ) -> BotReply:
-    """Handle ``wpreview:no:*``, ``wpreview:stage:*``, and ``wpreview:push_draft:*`` callbacks."""
+    """Handle ``wpreview:{no,stage,push_draft,stg_push,stg_ok,stg_no}:*`` callbacks."""
     if raw == "wpreview:no" or raw.startswith("wpreview:no:"):
         plan_id = raw.split(":", 2)[2] if raw.startswith("wpreview:no:") else ""
         if plan_id:
@@ -276,6 +717,7 @@ def handle_wpreview_callback(
             prev = handler.store.get(chat_id) or {}
             session = dict(prev.get("session") or {})
             handler._clear_review_tracking(chat_id, session, plan_id)
+            _clear_staging_review_hash(handler, chat_id, plan_id)
             return BotReply(
                 text=f"Avbrutet ({plan_id}). Ingen ändring skrevs till staging eller produktion."
             )
@@ -285,21 +727,58 @@ def handle_wpreview_callback(
         return BotReply(text="Avbrutet. Ingen ändring skrevs till staging eller produktion.")
 
     is_push_draft = raw.startswith("wpreview:push_draft:")
+    is_stg_push = raw.startswith("wpreview:stg_push:")
+    is_stg_ok = raw.startswith("wpreview:stg_ok:")
+    is_stg_no = raw.startswith("wpreview:stg_no:")
     plan_id = raw.split(":", 2)[2]
     if not REVIEW_PLAN_ID_RE.fullmatch(plan_id):
         return BotReply(text=with_recovery("Okänd knapp.", footer=FOOTER_UNKNOWN_CALLBACK))
     blocked = handler._mutations_blocked_reply()
     if blocked:
         return blocked
-    try:
-        actor_obj = resolve_actor(actor)
-        require_permission(actor_obj, Permission.WP_OPS_ADMIN)
-        require_permission(actor_obj, Permission.CODE_EDIT)
-    except Exception:
-        action_name = "Skicka WP-utkast" if is_push_draft else "Staging av granskningsplan"
-        return BotReply(
-            text=f"{action_name} kräver Oscar (WP_OPS_ADMIN och CODE_EDIT). Ingen ändring utfördes."
-        )
+
+    if is_stg_ok or is_stg_no:
+        clean_actor = str(actor or "").strip().lower()
+        if not clean_actor or clean_actor == "agent":
+            return BotReply(
+                text=(
+                    "Agenten eller tom användare kan inte godkänna eller avvisa staging-granskning "
+                    "(AgentCannotSelfApproveStaging) — Jonatan eller Oscar måste granska manuellt."
+                )
+            )
+        try:
+            actor_obj = resolve_actor(clean_actor)
+            if (
+                str(getattr(actor_obj, "name", "") or "").strip().lower() == "agent"
+                or str(getattr(actor_obj, "role", "") or "").strip().lower() == "operator"
+            ):
+                return BotReply(
+                    text=(
+                        "Agenten kan inte godkänna eller avvisa sin egen staging-granskning "
+                        "(AgentCannotSelfApproveStaging) — Jonatan eller Oscar måste granska manuellt."
+                    )
+                )
+            require_permission(actor_obj, Permission.WP_OPS_READ)
+            actor = actor_obj.name
+        except Exception:
+            return BotReply(
+                text="Staging-granskning kräver mänsklig behörighet (WP_OPS_READ, Jonatan eller Oscar)."
+            )
+    else:
+        try:
+            actor_obj = resolve_actor(actor)
+            require_permission(actor_obj, Permission.WP_OPS_ADMIN)
+            require_permission(actor_obj, Permission.CODE_EDIT)
+        except Exception:
+            if is_push_draft:
+                action_name = "Skicka WP-utkast"
+            elif is_stg_push:
+                action_name = "Deploy till staging-kopia"
+            else:
+                action_name = "Staging av granskningsplan"
+            return BotReply(
+                text=f"{action_name} kräver Oscar (WP_OPS_ADMIN och CODE_EDIT). Ingen ändring utfördes."
+            )
 
     from ecom_ops.wp_ops.review_plan import ReviewPlans
 
@@ -312,6 +791,54 @@ def handle_wpreview_callback(
     site_id = str(plan.get("site_id") or "")
     prev = handler.store.get(chat_id) or {}
     session = dict(prev.get("session") or {})
+
+    if is_stg_push or is_stg_ok or is_stg_no:
+        resolved, err_reply = _resolve_staging_callback_hashes(
+            handler,
+            chat_id,
+            session,
+            raw,
+            actor=actor,
+            site_id=site_id,
+            plan_id=plan_id,
+            allow_human_reviewers=(is_stg_ok or is_stg_no),
+        )
+        if err_reply is not None or resolved is None:
+            return err_reply or BotReply(
+                text=f"Åtgärden avbröts (MissingApprovalHash) för {plan_id}."
+            )
+        base_sha, work_sha = resolved
+        if is_stg_push:
+            return _handle_wpreview_stg_push(
+                handler,
+                chat_id,
+                site_id,
+                plan_id,
+                actor=actor,
+                base_sha=base_sha,
+                work_sha=work_sha,
+                on_progress=on_progress,
+            )
+        if is_stg_ok:
+            return _handle_wpreview_stg_ok(
+                handler,
+                chat_id,
+                site_id,
+                plan_id,
+                actor=actor,
+                work_sha=work_sha,
+                on_progress=on_progress,
+            )
+        return _handle_wpreview_stg_no(
+            handler,
+            chat_id,
+            site_id,
+            plan_id,
+            actor=actor,
+            work_sha=work_sha,
+            on_progress=on_progress,
+        )
+
     pinned = resolve_pinned_hashes(
         session,
         handler.proposal_store,
@@ -388,7 +915,7 @@ def handle_wpreview_callback(
 
     error = str((staged.data or {}).get("error_class") or "OperationUnavailable")
     tracker.fail(f"skrevs inte ({error})", f"Staging-granskningsplan: misslyckades ({error}).")
-    detail = str(staged.message or "").strip()
+    detail = redact_secret_text(str(staged.message or "").strip())
     msg = f"Staging skrevs inte ({error}). Ingen ändring utfördes."
     if detail and detail != error:
         msg = f"{msg}\n{detail}"
@@ -482,14 +1009,72 @@ def handle_wp_plan_command(
     artifacts = plans.list_artifacts(site_id, plan_id, actor=actor) if can_stage else []
     url = review_plan_url(site_id, plan_id)
 
+    plan_status = str(view.get("status") or raw_plan.get("status") or "")
+    stage_labels = {
+        "tests_passed": "Steg 1/4: Sandbox klar",
+        "staged": "Steg 1/4: Lokal staging klar",
+        "staging_deployed": "Steg 2/4: Deployad på staging (väntar på mänsklig granskning)",
+        "staging_approved": "Steg 3/4: Godkänd på staging (redo för Dashboard/CLI-promovering)",
+        "deployed": "Steg 4/4: Promoverad till produktion",
+    }
+    pipeline_label = stage_labels.get(plan_status, f"Status: {plan_status}")
+
     lines = [
         f"Granskningsplan {plan_id}",
         f"Sajt: {site_id} ({view.get('environment')}) · {view.get('kind')}: {view.get('slug')}",
-        f"Status: {view.get('status')} · Risk: {view.get('risk')} · Staging: {ready_label}",
+        f"Status: {plan_status} · Risk: {view.get('risk')} · Staging: {ready_label}",
+        f"Flöde: {pipeline_label}",
     ]
     summary = str(view.get("summary") or "").strip()
     if summary:
         lines.append(f"Sammanfattning: {summary[:200]}")
+
+    staging_deploy = view.get("staging_deploy") or raw_plan.get("staging_deploy")
+    stg_preview_url = ""
+    if isinstance(staging_deploy, dict):
+        stg_site = str(staging_deploy.get("staging_site_id") or "")
+        stg_preview_url = str(
+            staging_deploy.get("staging_page_url")
+            or staging_deploy.get("preview_url")
+            or ""
+        )
+        stg_cid = str(staging_deploy.get("change_id") or "")
+        stg_by = str(staging_deploy.get("deployed_by") or "")
+        stg_canary = "OK" if staging_deploy.get("canary_ok") is True else "FEL"
+        lines.append(
+            f"Staging-bygge: {stg_site or '-'} · kanarie: {stg_canary}"
+            + (f" · change: {stg_cid}" if stg_cid else "")
+            + (f" · av {stg_by}" if stg_by else "")
+        )
+        if stg_preview_url:
+            lines.append(f"Förhandsvisning på staging: {stg_preview_url}")
+
+    staging_approval = view.get("staging_approval") or raw_plan.get("staging_approval")
+    if isinstance(staging_approval, dict):
+        app_by = str(staging_approval.get("approved_by") or "")
+        app_at = str(staging_approval.get("approved_at") or "")
+        app_sha = str(staging_approval.get("work_sha256") or "")[:12]
+        app_note = str(staging_approval.get("note") or "").strip()
+        approval_line = f"Staging godkänd av: {app_by or '-'}"
+        if app_sha:
+            approval_line += f" (rev {app_sha})"
+        if app_at:
+            approval_line += f" · {app_at}"
+        lines.append(approval_line)
+        if app_note:
+            lines.append(f"Granskningsnotering: {app_note[:200]}")
+
+    prod_promo = view.get("production_promotion") or raw_plan.get("production_promotion")
+    if isinstance(prod_promo, dict):
+        p_by = str(prod_promo.get("promoted_by") or "")
+        p_cid = str(prod_promo.get("change_id") or "")
+        p_url = str(prod_promo.get("prod_page_url") or "")
+        promo_line = f"Produktion: promoverad av {p_by or '-'}"
+        if p_cid:
+            promo_line += f" · change: {p_cid}"
+        lines.append(promo_line)
+        if p_url:
+            lines.append(f"Produktionssida: {p_url}")
 
     if changed_files:
         lines.append(f"Ändrade filer ({len(changed_files)}):")
@@ -519,18 +1104,93 @@ def handle_wp_plan_command(
         lines.append(f"Granskningssida: /wp/{site_id}/reviews/{plan_id} (kräver inloggning)")
     lines.append("Produktion deployas aldrig från chatten.")
 
+    # Stage 2 -> Stage 3: Waiting for human staging sign-off (Jonatan or Oscar)
+    if plan_status == "staging_deployed":
+        clean_actor = str(actor or "").strip().lower()
+        is_human = (
+            bool(clean_actor)
+            and clean_actor != "agent"
+            and str(getattr(actor_obj, "name", "") or "").strip().lower() != "agent"
+            and str(getattr(actor_obj, "role", "") or "").strip().lower() != "operator"
+        )
+        if is_human and actor_obj.has(Permission.WP_OPS_READ):
+            bind_staging_callback_proposals(
+                handler,
+                chat_id,
+                plan=raw_plan,
+                actor=actor,
+                callbacks=(f"wpreview:stg_ok:{plan_id}", f"wpreview:stg_no:{plan_id}"),
+                allow_human_reviewers=True,
+                ttl_seconds=_STAGING_REVIEW_TTL_SECONDS,
+            )
+            return bot_reply(
+                "\n".join(lines),
+                actions=wp_staging_review_actions(
+                    plan_id,
+                    review_url=url,
+                    staging_url=stg_preview_url,
+                ),
+            )
+        lines.append("Mänsklig staging-granskning kräver Jonatan eller Oscar.")
+        return BotReply(text="\n".join(lines))
+
+    # Stage 3 -> Stage 4: Approved on staging, handoff to Dashboard/CLI for prod promotion
+    if plan_status == "staging_approved":
+        lines.append("Redo för Oscars promovering till produktion via Dashboard eller CLI (wp promote).")
+        return bot_reply("\n".join(lines), actions=wp_staging_promote_actions(url))
+
     is_prod_site = str(view.get("environment") or "").lower() == "production"
+    paired_staging_id = paired_staging_site_id_for(site_id) if is_prod_site else ""
     has_page_draft = isinstance(raw_plan.get("page_draft"), dict)
+    has_product_edits = isinstance(raw_plan.get("product_edits"), dict) or any(
+        isinstance(item, dict) and str(item.get("path") or "") == "product_edits.json"
+        for item in changed_files
+    )
+    has_deployable = bool(changed_files or has_page_draft or has_product_edits)
+    evidence_ok = plans._require_current_evidence(raw_plan) is None
+
+    # Production site with paired staging mirror: NEVER render direct-to-prod wpreview:push_draft!
+    if is_prod_site and paired_staging_id:
+        staging_push_ready = bool(
+            plan_status in {"tests_passed", "staged"}
+            and has_deployable
+            and raw_plan.get("risk") != "high"
+            and not raw_plan.get("superseded_by")
+            and evidence_ok
+        )
+        if can_stage and staging_push_ready:
+            prev = handler.store.get(chat_id) or {}
+            session = dict(prev.get("session") or {})
+            handler._pin_review_hashes(chat_id, session, actor=actor, plan=raw_plan)
+            handler._persist_review_hashes(chat_id, session)
+            bind_staging_callback_proposals(
+                handler,
+                chat_id,
+                plan=raw_plan,
+                actor=actor,
+                callbacks=(f"wpreview:stg_push:{plan_id}",),
+                allow_human_reviewers=False,
+                ttl_seconds=_STAGING_PUSH_TTL_SECONDS,
+            )
+            return bot_reply(
+                "\n".join(lines),
+                actions=wp_staging_push_actions(plan_id, review_url=url),
+            )
+        if staging_push_ready and not can_stage:
+            lines.append("Staging kräver Oscar (WP_OPS_ADMIN + CODE_EDIT).")
+        return BotReply(text="\n".join(lines))
+
     already_pushed = isinstance(raw_plan.get("draft_page"), dict) and bool(
         raw_plan["draft_page"].get("id")
     )
     draft_ready = bool(
         has_page_draft
         and not already_pushed
-        and raw_plan.get("status") == "tests_passed"
+        and not is_prod_site
+        and plan_status == "tests_passed"
         and raw_plan.get("risk") != "high"
         and not raw_plan.get("superseded_by")
-        and plans._require_current_evidence(raw_plan) is None
+        and evidence_ok
     )
     stage_ready = bool(ready and not is_prod_site)
     if can_stage and (stage_ready or draft_ready):
@@ -838,6 +1498,106 @@ def handle_wp_mu_plugins_command(
     return BotReply(text="\n".join(lines))
 
 
+def handle_wp_staging_command(
+    handler: Any, chat_id: str | int, actor: str, parts: list[str]
+) -> BotReply:
+    from ecom_ops.wp_ops import WpOpsService
+
+    site_id = _active_wp_site_id(handler, chat_id, parts[1] if len(parts) == 2 else None)
+    if not site_id:
+        return BotReply(
+            text="Ange sajt med /wp staging <site-id> eller välj aktiv sajt med /wp use <site-id>."
+        )
+    svc = WpOpsService()
+    res = svc.staging_status(site_id, actor=actor)
+    if not res.ok:
+        err = str((res.data or {}).get("error_class") or "StagingStatusError")
+        if err == "AccessDenied":
+            return BotReply(text="Du saknar rättighet att läsa staging-status.")
+        if err == "UnknownSite":
+            return BotReply(text=f"Okänd WordPress-sajt: {site_id}.")
+        return BotReply(text=f"Kunde inte läsa staging-status för {site_id} ({err}): {res.message}")
+
+    data = dict(res.data or {})
+    mode = "LIVE" if data.get("live_calls") else "MOCK"
+    paired = bool(data.get("paired"))
+    prod_id = str(data.get("production_site_id") or "")
+    prod_url = str(data.get("production_url") or "")
+    stg_id = str(data.get("staging_site_id") or "")
+    stg_url = str(data.get("staging_url") or "")
+    safety = data.get("staging_safety") if isinstance(data.get("staging_safety"), dict) else {}
+    safety_err = str(data.get("safety_error") or "")
+    pending_review = [
+        p for p in (data.get("pending_staging_review") or []) if isinstance(p, dict)
+    ]
+    ready_promote = [
+        p for p in (data.get("ready_for_promotion") or []) if isinstance(p, dict)
+    ]
+
+    lines = [f"Staging-kopia — {site_id} ({mode})"]
+    if paired:
+        lines.append(f"Produktion: {prod_id} ({prod_url or '-'})")
+        lines.append(f"Staging-kopia: {stg_id} ({stg_url or '-'})")
+    else:
+        lines.append(
+            f"Ingen kopplad staging-kopia konfigurerad för {site_id} (saknar staging_site_id)."
+        )
+        if stg_id:
+            lines.append(f"Staging-sajt: {stg_id} ({stg_url or '-'})")
+
+    if safety:
+        safe_flag = safety.get("safe_for_staging_deploy") is True
+        reasons = [str(r) for r in (safety.get("blocking_reasons") or []) if r]
+        if safe_flag:
+            lines.append("Säkerhet: OK (redo för staging-deploy)")
+        else:
+            reason_str = ", ".join(reasons) if reasons else (safety_err or "ej verifierad")
+            lines.append(f"Säkerhet: BLOCKERAD ({reason_str})")
+        sync_meta = (
+            safety.get("sync_metadata") if isinstance(safety.get("sync_metadata"), dict) else {}
+        )
+        synced_at = str(sync_meta.get("synced_at") or safety.get("synced_at") or "").strip()
+        lines.append(f"Synkad: {synced_at or 'okänd'}")
+    elif paired:
+        lines.append(f"Säkerhet: ej kontrollerad ({safety_err or 'Bridge ej tillgänglig'})")
+
+    if pending_review:
+        lines.append(f"Väntar på mänsklig granskning på staging ({len(pending_review)}):")
+        for item in pending_review[:8]:
+            pid = str(item.get("plan_id") or "")
+            target = f"{item.get('kind')}:{item.get('slug')}"
+            sd = item.get("staging_deploy") if isinstance(item.get("staging_deploy"), dict) else {}
+            purl = str(sd.get("staging_page_url") or sd.get("preview_url") or "")
+            suffix = f" · {purl}" if purl else ""
+            lines.append(f"- {pid} | {target}{suffix}")
+        if len(pending_review) > 8:
+            lines.append(f"- ... och {len(pending_review) - 8} fler")
+    else:
+        lines.append("Väntar på mänsklig granskning på staging: inga.")
+
+    if ready_promote:
+        lines.append(
+            f"Godkända på staging — redo för Dashboard/CLI-promovering ({len(ready_promote)}):"
+        )
+        for item in ready_promote[:8]:
+            pid = str(item.get("plan_id") or "")
+            target = f"{item.get('kind')}:{item.get('slug')}"
+            sa = (
+                item.get("staging_approval")
+                if isinstance(item.get("staging_approval"), dict)
+                else {}
+            )
+            approved_by = str(sa.get("approved_by") or "-")
+            lines.append(f"- {pid} | {target} | godkänd av {approved_by}")
+        if len(ready_promote) > 8:
+            lines.append(f"- ... och {len(ready_promote) - 8} fler")
+    else:
+        lines.append("Godkända för promovering till produktion: inga.")
+
+    lines.append("Detaljer och granskning: /wp plan <plan-id>")
+    return BotReply(text="\n".join(lines))
+
+
 def handle_wp_context_command(
     handler: Any,
     chat_id: str | int,
@@ -854,21 +1614,29 @@ def handle_wp_context_command(
     if action == "clear" and len(parts) == 1:
         handler._update_session_atomic(
             chat_id,
-            pop_session_keys=("wp_ops_context", "wp_review_hashes", "active_wp_review"),
+            pop_session_keys=(
+                "wp_ops_context",
+                "wp_review_hashes",
+                "wp_staging_review_hashes",
+                "active_wp_review",
+            ),
         )
         return BotReply(text="WordPress-sajtkontexten är rensad.")
     if action == "help" and len(parts) == 1:
         return BotReply(
             text=(
-                "/wp sites · /wp use <site-id> · /wp plugins [site-id] · "
-                "/wp mu-plugins [site-id] · /wp plans [site-id] · /wp plan <plan-id> · "
-                "/wp changes [site-id] · /wp rollback <change-id> · /wp bridge [site-id] · /wp clear"
+                "/wp sites · /wp use <site-id> · /wp staging [site-id] · "
+                "/wp plugins [site-id] · /wp mu-plugins [site-id] · /wp plans [site-id] · "
+                "/wp plan <plan-id> · /wp changes [site-id] · /wp rollback <change-id> · "
+                "/wp bridge [site-id] · /wp clear"
             )
         )
     try:
         actor = handler._resolve_actor(chat_id)
     except (TelegramActorDenied, ChannelActorDenied):
         return handler._deny_actor()
+    if action == "staging" and len(parts) in {1, 2}:
+        return handle_wp_staging_command(handler, chat_id, actor, parts)
     if action == "plugins" and len(parts) in {1, 2}:
         return handle_wp_plugins_command(handler, chat_id, actor, parts)
     if action == "mu-plugins" and len(parts) in {1, 2}:
@@ -972,7 +1740,8 @@ def handle_wp_context_command(
 
     return BotReply(
         text=(
-            "Använd /wp sites, /wp use <site-id>, /wp plugins [site-id], /wp mu-plugins [site-id], "
+            "Använd /wp sites, /wp use <site-id>, /wp staging [site-id], "
+            "/wp plugins [site-id], /wp mu-plugins [site-id], "
             "/wp plans [site-id], /wp plan <plan-id>, "
             "/wp changes [site-id], /wp rollback <change-id>, /wp bridge [site-id] eller /wp clear."
         )
@@ -980,6 +1749,7 @@ def handle_wp_context_command(
 
 
 __all__ = [
+    "bind_staging_callback_proposals",
     "format_changed_files",
     "format_check_rows",
     "handle_wp_bridge_command",
@@ -990,8 +1760,10 @@ __all__ = [
     "handle_wp_plans_command",
     "handle_wp_plugins_command",
     "handle_wp_rollback_command",
+    "handle_wp_staging_command",
     "handle_wpfile_callback",
     "handle_wpreview_callback",
+    "paired_staging_site_id_for",
     "review_plan_ready",
     "wpreview_stage_actions",
 ]

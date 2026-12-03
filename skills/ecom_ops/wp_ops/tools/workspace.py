@@ -1579,6 +1579,22 @@ def handle_workspace_run_checks(tools: Any, ctx: ToolContext, arguments: dict[st
     )
     risk = plan_row.get("risk") if isinstance(plan_row, dict) else cdata.get("risk")
     status_val = cdata.get("status")
+    paired_staging_id = ""
+    paired_staging_url = ""
+    if site_obj is not None:
+        if env == "production" and site_obj.staging_site_id:
+            stg_model = tools._site_model(site_obj.staging_site_id)
+            if stg_model is not None and stg_model.environment == "staging":
+                paired_staging_id = stg_model.id
+                paired_staging_url = tools._scrub_bounded(
+                    stg_model, stg_model.canonical_url or "", max_len=160
+                )
+        elif env == "staging":
+            paired_staging_id = site_obj.id
+            paired_staging_url = tools._scrub_bounded(
+                site_obj, site_obj.canonical_url or "", max_len=160
+            )
+    has_paired_staging = bool(env == "production" and paired_staging_id)
     is_standalone_page_draft = isinstance(plan_row, dict) and isinstance(
         plan_row.get("page_draft"), dict
     )
@@ -1589,7 +1605,7 @@ def handle_workspace_run_checks(tools: Any, ctx: ToolContext, arguments: dict[st
         and REVIEW_PLAN_RE.fullmatch(resolved_plan_id) is not None
         and (plan_row is None or plan_row.get("status") == "tests_passed")
     )
-    publishable = checks_ready and env == "staging"
+    publishable = checks_ready and (env == "staging" or has_paired_staging)
     review_stage_id = (
         resolved_plan_id
         if (publishable or (checks_ready and is_standalone_page_draft))
@@ -1631,6 +1647,8 @@ def handle_workspace_run_checks(tools: Any, ctx: ToolContext, arguments: dict[st
         "preview_url": preview_url_val,
         "preview_html_ready": preview_html_ready,
         "staging_ready": publishable,
+        "staging_site_id": paired_staging_id,
+        "staging_url": paired_staging_url,
         "review_path": f"/wp/{site_id}/reviews/{plan_id}",
         "login_required": True,
         "executed": False,

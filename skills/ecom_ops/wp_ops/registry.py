@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -53,6 +54,7 @@ def load_sites(
             raise ValueError(f"duplicate secret_ref: {site.secret_ref}")
         seen.add(site.id)
         refs.add(site.secret_ref)
+    _validate_site_pairings(sites)
     if not apply_overlay:
         return sites
     from ecom_ops.wp_ops.ssh_settings import apply_ssh_overlay
@@ -60,10 +62,94 @@ def load_sites(
     return apply_ssh_overlay(sites, data_dir)
 
 
-def site_by_id(sites: tuple[Site, ...], site_id: str) -> Site | None:
+def _validate_site_pairings(sites: Sequence[Site]) -> None:
+    """Validate 1:1 symmetric production <-> staging mirror pairings."""
+    by_id = {site.id: site for site in sites}
+    claimed_staging: dict[str, str] = {}
+    claimed_prod: dict[str, str] = {}
+    for site in sites:
+        if site.staging_site_id:
+            if site.environment != "production":
+                raise ValueError(f"{site.id}: staging_site_id is only allowed on production sites")
+            target = by_id.get(site.staging_site_id)
+            if target is None:
+                raise ValueError(
+                    f"{site.id}: staging_site_id references unknown site {site.staging_site_id!r}"
+                )
+            if target.environment != "staging":
+                raise ValueError(
+                    f"{site.id}: staging_site_id {site.staging_site_id!r} must have environment 'staging'"
+                )
+            prev = claimed_staging.get(target.id)
+            if prev is not None and prev != site.id:
+                raise ValueError(
+                    f"staging site {target.id!r} is paired with multiple production sites ({prev!r}, {site.id!r})"
+                )
+            claimed_staging[target.id] = site.id
+            if target.production_site_id and target.production_site_id != site.id:
+                raise ValueError(
+                    f"{site.id}: asymmetric pairing with {target.id!r} "
+                    f"(staging points to {target.production_site_id!r})"
+                )
+        if site.production_site_id:
+            if site.environment != "staging":
+                raise ValueError(f"{site.id}: production_site_id is only allowed on staging sites")
+            target = by_id.get(site.production_site_id)
+            if target is None:
+                raise ValueError(
+                    f"{site.id}: production_site_id references unknown site {site.production_site_id!r}"
+                )
+            if target.environment != "production":
+                raise ValueError(
+                    f"{site.id}: production_site_id {site.production_site_id!r} must have environment 'production'"
+                )
+            prev_prod = claimed_prod.get(target.id)
+            if prev_prod is not None and prev_prod != site.id:
+                raise ValueError(
+                    f"production site {target.id!r} is paired with multiple staging sites ({prev_prod!r}, {site.id!r})"
+                )
+            claimed_prod[target.id] = site.id
+            if target.staging_site_id and target.staging_site_id != site.id:
+                raise ValueError(
+                    f"{site.id}: asymmetric pairing with {target.id!r} "
+                    f"(production points to {target.staging_site_id!r})"
+                )
+
+
+def site_by_id(sites: Sequence[Site], site_id: str) -> Site | None:
     for site in sites:
         if site.id == site_id:
             return site
+    return None
+
+
+def paired_staging_site(sites: Sequence[Site], prod_site_id: str) -> Site | None:
+    """Return the paired staging mirror ``Site`` for a production site id, or ``None``."""
+    prod = site_by_id(sites, prod_site_id)
+    if prod is None or prod.environment != "production":
+        return None
+    if prod.staging_site_id:
+        stg = site_by_id(sites, prod.staging_site_id)
+        if stg is not None and stg.environment == "staging":
+            return stg
+    for candidate in sites:
+        if candidate.environment == "staging" and candidate.production_site_id == prod.id:
+            return candidate
+    return None
+
+
+def paired_production_site(sites: Sequence[Site], staging_site_id: str) -> Site | None:
+    """Return the paired production ``Site`` for a staging mirror site id, or ``None``."""
+    stg = site_by_id(sites, staging_site_id)
+    if stg is None or stg.environment != "staging":
+        return None
+    if stg.production_site_id:
+        prod = site_by_id(sites, stg.production_site_id)
+        if prod is not None and prod.environment == "production":
+            return prod
+    for candidate in sites:
+        if candidate.environment == "production" and candidate.staging_site_id == stg.id:
+            return candidate
     return None
 
 

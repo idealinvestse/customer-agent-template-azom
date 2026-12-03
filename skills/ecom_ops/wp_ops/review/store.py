@@ -36,6 +36,7 @@ from ecom_ops.wp_ops.review.workspace_io import (
 from ecom_ops.wp_ops.store import atomic_write_text
 
 _TTL = timedelta(hours=12)
+_STAGING_TTL = timedelta(hours=168)
 _PREVIEW_TTL = timedelta(hours=2)
 _STORE = threading.RLock()
 _PLAN_LOCKS: dict[str, threading.Lock] = {}
@@ -78,9 +79,17 @@ _PUBLIC = (
     "page_draft",
     "draft_page",
     "research_ids",
+    "staging_deploy",
+    "staging_approval",
+    "staging_history",
+    "production_promotion",
 )
 _VARIANT_GROUP_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _TERMINAL = frozenset({"rejected", "denied", "expired", "fork_not_approved", "not_resumable"})
+_NON_EXPIRING_STATUSES = frozenset({"deployed", "verified", "rolled_back"})
+_PROTECTED_STAGING_OR_LIVE_STATUSES = frozenset(
+    {"staging_deployed", "staging_approved", "deployed", "verified"}
+)
 _NON_EDITABLE = _TERMINAL | frozenset(
     {"staged", "rolled_back", "production_review", "approved_for_production", "deployed", "verified"}
 )
@@ -260,6 +269,11 @@ def public_plan(plan: dict[str, Any]) -> dict[str, Any]:
     """Project one review plan into its canonical secret-free public dictionary."""
     clean = {key: plan.get(key) for key in _PUBLIC}
     clean["research_ids"] = normalize_research_ids(plan.get("research_ids"))
+    raw_history = plan.get("staging_history")
+    clean["staging_history"] = [dict(row) for row in raw_history if isinstance(row, dict)][-20:] if isinstance(raw_history, list) else []
+    for stage_key in ("staging_deploy", "staging_approval", "production_promotion"):
+        val = plan.get(stage_key)
+        clean[stage_key] = dict(val) if isinstance(val, dict) else None
     checks = []
     for row in plan.get("checks") or []:
         if not isinstance(row, dict):
@@ -362,6 +376,83 @@ def same_target(older: dict[str, Any], plan: dict[str, Any]) -> bool:
     )
 
 
+def check_staging_approval(
+    plan: dict[str, Any],
+    *,
+    expected_staging_site_id: str,
+    work_sha256: str,
+) -> tuple[str, str] | None:
+    """Verify strict staging-first human approval invariants before a production write.
+
+    Returns ``(error_class, message)`` on failure or ``None`` when valid.
+    """
+    stg_id = str(expected_staging_site_id or "").strip()
+    if not stg_id:
+        return (
+            "StagingMirrorNotConfigured",
+            "Produktionssajten saknar kopplad staging-kopia (staging_site_id).",
+        )
+    if str(plan.get("status") or "") != "staging_approved":
+        return (
+            "StagingApprovalRequired",
+            "Ändringen måste först deployas till staging-kopian och godkännas av människa innan produktion.",
+        )
+    sd = plan.get("staging_deploy")
+    sa = plan.get("staging_approval")
+    if not isinstance(sd, dict) or not isinstance(sa, dict):
+        return (
+            "StagingApprovalRequired",
+            "Planen saknar verifierad staging-deploy eller mänskligt staging-godkännande.",
+        )
+    plan_work = str(plan.get("work_sha256") or "")
+    sd_change_id = str(sd.get("change_id") or "").strip()
+    approved_by = str(sa.get("approved_by") or "").strip().lower()
+    if (
+        str(sd.get("staging_site_id") or "") != stg_id
+        or str(sa.get("staging_site_id") or "") != stg_id
+        or str(sd.get("work_sha256") or "") != work_sha256
+        or str(sa.get("work_sha256") or "") != work_sha256
+        or plan_work != work_sha256
+        or sd.get("canary_ok") is not True
+        or not sd_change_id
+        or str(sa.get("staging_change_id") or "") != sd_change_id
+        or not approved_by
+        or approved_by == "agent"
+    ):
+        return (
+            "StagingApprovalRequired",
+            "Staging-godkännandet matchar inte aktuell revision, kopplad staging-sajt eller mänsklig granskare.",
+        )
+    return None
+
+
+def effective_expires_at(plan: dict[str, Any]) -> datetime | None:
+    """Return the effective expiration timestamp for ``plan``, or ``None`` if non-expiring.
+
+    - Promoted/terminal-live plans (``deployed``, ``verified``, ``rolled_back``) never expire.
+    - Active staging plans (``staging_deployed``, ``staging_approved``) extend to at least
+      ``anchor + _STAGING_TTL`` (168h).
+    - All other plans use their raw ``expires_at`` timestamp.
+    """
+    status = str(plan.get("status") or "")
+    if status in _NON_EXPIRING_STATUSES:
+        return None
+    expires = _parse_time(str(plan.get("expires_at") or ""))
+    if status in {"staging_deployed", "staging_approved"}:
+        sa = plan.get("staging_approval") if isinstance(plan.get("staging_approval"), dict) else {}
+        sd = plan.get("staging_deploy") if isinstance(plan.get("staging_deploy"), dict) else {}
+        anchor = (
+            _parse_time(str(sa.get("approved_at") or ""))
+            or _parse_time(str(sd.get("deployed_at") or ""))
+            or _parse_time(str(plan.get("created_at") or ""))
+        )
+        if anchor is not None:
+            staging_deadline = anchor + _STAGING_TTL
+            if expires is None or staging_deadline > expires:
+                expires = staging_deadline
+    return expires
+
+
 class PlanStore:
     """Thread-safe and process-safe persistence for ``wp_review_plans.json``."""
 
@@ -383,8 +474,14 @@ class PlanStore:
             return current.replace(tzinfo=UTC)
         return current
 
+    @staticmethod
+    def effective_expires_at(plan: dict[str, Any]) -> datetime | None:
+        return effective_expires_at(plan)
+
     def is_past(self, plan: dict[str, Any]) -> bool:
-        expires = _parse_time(str(plan.get("expires_at") or ""))
+        if str(plan.get("status") or "") in _NON_EXPIRING_STATUSES:
+            return False
+        expires = self.effective_expires_at(plan)
         if expires is None:
             return True
         return self.now() >= expires
@@ -461,7 +558,9 @@ class PlanStore:
         with _STORE, locker():
             plans = self.load()
             for older in plans:
-                if not same_target(older, plan) or older.get("status") in _TERMINAL:
+                if not same_target(older, plan) or older.get("status") in (
+                    _TERMINAL | _PROTECTED_STAGING_OR_LIVE_STATUSES
+                ):
                     continue
                 if variant_group and str(older.get("variant_group") or "") == variant_group:
                     continue
@@ -501,7 +600,15 @@ class PlanStore:
         for plan in self.load():
             if plan.get("plan_id") == plan_id and plan.get("site_id") == site_id:
                 status = str(plan.get("status") or "")
-                if status not in {"expired", "not_resumable", "rejected", "fork_not_approved"}:
+                if status not in {
+                    "expired",
+                    "not_resumable",
+                    "rejected",
+                    "fork_not_approved",
+                    "deployed",
+                    "verified",
+                    "rolled_back",
+                }:
                     try:
                         root = workspace_root(self.data_dir, site_id, plan_id)
                     except ReviewError:
@@ -536,7 +643,7 @@ class PlanStore:
         plan = self.find_row(site_id, plan_id, replace_fn=replace_fn)
         if plan is None:
             return None
-        if plan.get("status") != "expired" and self.is_past(plan):
+        if plan.get("status") not in ({"expired"} | _NON_EXPIRING_STATUSES) and self.is_past(plan):
             self.mark_expired(plan, replace_fn=replace_fn)
         return plan
 
@@ -608,12 +715,15 @@ __all__ = [
     "_LockBoth",
     "_MAX_RESEARCH_IDS",
     "_NON_EDITABLE",
+    "_NON_EXPIRING_STATUSES",
     "_PLAN_GUARD",
     "_PLAN_LOCKS",
     "_PNG_MAGIC",
     "_PREVIEW_TTL",
+    "_PROTECTED_STAGING_OR_LIVE_STATUSES",
     "_PUBLIC",
     "_SANDBOX_ONLY_FILES",
+    "_STAGING_TTL",
     "_STAGE_OK",
     "_STORE",
     "_TEMPLATE_HEADER",
@@ -633,6 +743,8 @@ __all__ = [
     "_sha",
     "_text_files",
     "_unified",
+    "check_staging_approval",
+    "effective_expires_at",
     "normalize_research_ids",
     "public_plan",
     "same_target",

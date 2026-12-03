@@ -277,6 +277,11 @@ python -m ecom_ops --mock --actor oscar wp cache-flush --id mock-staging
 python -m ecom_ops --mock --actor oscar wp bridge-maintenance --id mock-staging --enabled 1|0|on|off [--duration 300]
 python -m ecom_ops --mock --actor jonatan wp bridge-translations --id mock-staging [--post-id 123]
 python -m ecom_ops --mock --actor oscar wp deploy-live --id mock-staging --plan wr-aaaaaaaaaaaa --base-sha256 <64-hex> --work-sha256 <64-hex> [--transport auto|bridge|sftp_deploy]
+python -m ecom_ops --mock --actor jonatan wp staging-status --id mock-shop [--kind theme|plugin|mu_plugin] [--slug <slug>]
+python -m ecom_ops --mock --actor oscar wp staging-deploy --id mock-shop --plan wr-aaaaaaaaaaaa --base-sha256 <64-hex> --work-sha256 <64-hex> [--transport auto|bridge|sftp_deploy] [--page-status publish|draft]
+python -m ecom_ops --mock --actor jonatan wp staging-approve --id mock-shop --plan wr-aaaaaaaaaaaa --work-sha256 <64-hex> [--note "..."]
+python -m ecom_ops --mock --actor jonatan wp staging-reject --id mock-shop --plan wr-aaaaaaaaaaaa --work-sha256 <64-hex> [--note "..."] [--rollback]
+python -m ecom_ops --mock --actor oscar wp promote --id mock-shop --plan wr-aaaaaaaaaaaa --base-sha256 <64-hex> --work-sha256 <64-hex> [--transport auto|bridge|sftp_deploy] [--publish-page]
 python -m ecom_ops --mock --actor jonatan wp plugins-inventory --id mock-staging [--wporg]
 python -m ecom_ops --mock --actor jonatan wp plugins-mu --id mock-staging
 python -m ecom_ops --mock --actor jonatan wp plugins-plans --id mock-staging [--table | --format json|table]
@@ -292,7 +297,9 @@ python -m ecom_ops --mock --actor oscar wp plugins-recovery --id mock-staging --
 python -m ecom_ops --mock --actor oscar wp plugins-recovery --id mock-staging --execute --plan plr-aaaaaaaaaaaa --expected-sha256 <64-hex>
 ```
 
-Telegram's WordPress conversation uses the same registered site ids. Use `/wp sites` to list sites visible under `WP_OPS_READ`, `/wp use <site-id>` to set the current conversation site, and `/wp clear` to clear it. Natural-language requests can use the named site-status, backup-status, security-findings, open-operations, and plan-preview tools. Each turn is limited to 3 WordPress tool calls, 30 seconds of tool execution, 4 KB per result, and 10 KB combined. Plan previews are stored with a digest for 12 hours but remain non-executable and cannot be approved while the update and restore adapters are unavailable.
+Telegram and Messenger WordPress conversations use the same registered site ids. Use `/wp sites` to list sites visible under `WP_OPS_READ`, `/wp use <site-id>` to set the current conversation site, `/wp staging [site-id]` to inspect paired staging safety and promotion queues, `/wp plans [site-id]` / `/wp plan <wr-id>` to view 4-stage pipeline status, and `/wp clear` to clear context. Hash-pinned staging callbacks are `wpreview:stg_push:<wr-*>` (Oscar `WP_OPS_ADMIN` + `CODE_EDIT`), `wpreview:stg_ok:<wr-*>` (Jonatan or Oscar, `WP_OPS_READ`), and `wpreview:stg_no:<wr-*>` (Jonatan or Oscar, `WP_OPS_READ`); there is zero 1-tap production promotion callback in chat. Natural-language requests can use the named site-status, backup-status, security-findings, open-operations, `wp_staging_status`, and plan-preview tools. Each drift turn is limited to 3 WordPress tool calls, 30 seconds of tool execution, 4 KB per result, and 10 KB combined. Plan previews are stored with a digest for 12 hours but remain non-executable and cannot be approved while the update and restore adapters are unavailable.
+
+**4-Stage Staging-First Promotion:** When `AZOM_WP_STAGING_FIRST_REQUIRED=1` (default), `wp deploy-live` against a production site and legacy `fe-*` `wp file-apply` against production fail closed (`StagingApprovalRequired`). Use `wp staging-status` → `wp staging-deploy` (Oscar `WP_OPS_ADMIN` + `CODE_EDIT`, live requires `AZOM_WP_STAGING_DEPLOY_ENABLED=1`) → `wp staging-approve` / `wp staging-reject` (Jonatan or Oscar `WP_OPS_READ`, never `agent`; `--rollback` requires Oscar `WP_OPS_ADMIN`) → `wp promote` (Oscar `WP_OPS_ADMIN` + `CODE_EDIT`, live requires `AZOM_WP_LIVE_DEPLOY_ENABLED=1`; `--publish-page` also requires `AZOM_WP_ALLOW_PROD_PAGE_PUBLISH=1`). Any edit to `work_sha256` automatically invalidates prior staging approval. See [`WORDPRESS_OPS.md`](WORDPRESS_OPS.md) and [`runbooks/wp-ops-staging-mirror.md`](runbooks/wp-ops-staging-mirror.md).
 
 Staging checks, staging backups, and staging drills need `WP_OPS_OPERATE`. Production checks and production mock backups need `WP_OPS_ADMIN`. `wp restore` is not a command. A verified manifest stays `green: false` with `encryption: unconfigured` and `offsite: false`.
 
@@ -412,12 +419,18 @@ python -m ecom_ops --mock --actor oscar shop-intel schedule-set [--site mock-sho
 | `AZOM_SHOP_INTEL_LIVE_ENABLED=1` | Live Webshop Intelligence collection gate (process env only; requires `AZOM_USE_MOCK=0`) |
 | `AZOM_SHOP_INTEL_KILL=1` | Emergency kill-switch forcing all Shop Intel learning and scheduled runs off (process env only) |
 | `AZOM_SHOP_INTEL_INJECT=0` | Disable `SHOP_INTEL_CONTEXT` prompt injection while preserving stored dossiers (default `1`) |
+| `AZOM_WP_STAGING_DEPLOY_ENABLED=1` | Live Stage 2 `wp staging-deploy` gate (process env only; default `0`; requires `AZOM_USE_MOCK=0`) |
+| `AZOM_WP_STAGING_FIRST_REQUIRED=1` | Require Stage 3 human staging approval before any production promotion/deploy/page push/`fe-*` prod apply (process env only; default `1`) |
+| `AZOM_WP_STAGING_SAFETY_REQUIRED=1` | Require passing `GET /azom-ops/v1/staging/safety` + `home_host` pin before staging deploys (process env only; default `1`) |
+| `AZOM_WP_ALLOW_PROD_PAGE_PUBLISH=1` | Allow `--publish-page` on `wp promote` for `page_draft.json` (process env only; default `0`, otherwise `draft`) |
+| `WOO_SECRET_<SITE_ID_UPPER>` | Per-site WooCommerce REST key (`ck_...:cs_...`) for staging/site isolation (never falls back to prod creds) |
 
 ## Related
 
 - Product tour (Swedish): [`FUNKTIONER.md`](FUNKTIONER.md)
 - Cases ops (Swedish): [`CASES.md`](CASES.md)
 - Mail setup (Swedish): [`MAIL_PROVIDERS.md`](MAIL_PROVIDERS.md)
+- WordPress site ops & Staging Mirror: [`WORDPRESS_OPS.md`](WORDPRESS_OPS.md) · [`runbooks/wp-ops-staging-mirror.md`](runbooks/wp-ops-staging-mirror.md)
 - Marketing Google: [`MARKETING_GOOGLE.md`](MARKETING_GOOGLE.md)
 - Web search & research: [`WEB_SEARCH_RESEARCH.md`](WEB_SEARCH_RESEARCH.md)
 - Webshop Intelligence: [`SHOP_INTEL.md`](SHOP_INTEL.md)

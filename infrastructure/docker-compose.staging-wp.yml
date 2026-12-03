@@ -1,0 +1,121 @@
+# Azom Ops — Optional self-hosted WordPress staging mirror stack (staging.azom.no)
+#
+# WARNING: Do NOT run WordPress + MariaDB on the 4 GB Hetzner CX22/CPX21 agent VPS.
+# Prefer host-managed staging on the same hosting stack as azom.no, or run this
+# compose stack on a dedicated staging host (e.g. Hetzner CPX31: 4 vCPU, 8 GB RAM)
+# behind infrastructure/nginx/staging.azom.no.conf or Caddyfile.staging.example.
+#
+# Usage:
+#   docker compose -f infrastructure/docker-compose.staging-wp.yml up -d
+#   docker compose -f infrastructure/docker-compose.staging-wp.yml --profile cli run --rm wpcli option get blog_public
+#
+# Required env vars (set in a dedicated non-committed staging .env file):
+#   STAGING_DB_PASSWORD
+#   STAGING_DB_ROOT_PASSWORD
+#   AZOM_BRIDGE_SECRET_STAGING   (64-hex, distinct from production!)
+#   AZOM_BRIDGE_ALLOWED_IPS      (e.g. <AZOM_AGENT_IP>/32)
+
+services:
+  staging-db:
+    image: mariadb:11
+    restart: unless-stopped
+    environment:
+      MARIADB_DATABASE: ${STAGING_DB_NAME:-azom_staging}
+      MARIADB_USER: ${STAGING_DB_USER:-azom_staging}
+      MARIADB_PASSWORD: ${STAGING_DB_PASSWORD:?Set STAGING_DB_PASSWORD}
+      MARIADB_ROOT_PASSWORD: ${STAGING_DB_ROOT_PASSWORD:?Set STAGING_DB_ROOT_PASSWORD}
+    volumes:
+      - staging-db-data:/var/lib/mysql
+    networks:
+      - staging-net
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  staging-wp:
+    image: wordpress:6.7-php8.3-apache
+    restart: unless-stopped
+    depends_on:
+      staging-db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${STAGING_WP_PORT:-8088}:80"
+    # Enable Apache mod_remoteip so $_SERVER['REMOTE_ADDR'] reflects the real client IP
+    # forwarded by Nginx/Caddy (required for AZOM_BRIDGE_ALLOWED_IPS), and ensure
+    # /var/azom-ops-vault is writable by www-data (33:33) before starting Apache.
+    command:
+      - sh
+      - -c
+      - |
+        a2enmod remoteip >/dev/null 2>&1 || true
+        printf 'RemoteIPHeader X-Forwarded-For\nRemoteIPTrustedProxy 127.0.0.1 ::1 172.16.0.0/12 10.0.0.0/8 192.168.0.0/16\n' > /etc/apache2/conf-available/azom-remoteip.conf
+        a2enconf azom-remoteip >/dev/null 2>&1 || true
+        mkdir -p /var/azom-ops-vault && chown -R 33:33 /var/azom-ops-vault && chmod 0750 /var/azom-ops-vault
+        exec docker-entrypoint.sh apache2-foreground
+    environment:
+      WORDPRESS_DB_HOST: staging-db:3306
+      WORDPRESS_DB_NAME: ${STAGING_DB_NAME:-azom_staging}
+      WORDPRESS_DB_USER: ${STAGING_DB_USER:-azom_staging}
+      WORDPRESS_DB_PASSWORD: ${STAGING_DB_PASSWORD:?Set STAGING_DB_PASSWORD}
+      WORDPRESS_TABLE_PREFIX: ${STAGING_TABLE_PREFIX:-wp_}
+      AZOM_BRIDGE_SECRET_STAGING: ${AZOM_BRIDGE_SECRET_STAGING:-}
+      AZOM_BRIDGE_ALLOWED_IPS: ${AZOM_BRIDGE_ALLOWED_IPS:-}
+      AZOM_BRIDGE_PROBE_BASE_URL: ${AZOM_BRIDGE_PROBE_BASE_URL:-http://127.0.0.1}
+      WORDPRESS_CONFIG_EXTRA: |
+        define('WP_ENVIRONMENT_TYPE', 'staging');
+        define('AZOM_BRIDGE_ENV', 'staging');
+        define('AZOM_OPS_VAULT_DIR', '/var/azom-ops-vault');
+        define('WP_DEBUG', false);
+        define('WP_DEBUG_DISPLAY', false);
+        if (getenv('AZOM_BRIDGE_PROBE_BASE_URL')) {
+            define('AZOM_BRIDGE_PROBE_BASE_URL', getenv('AZOM_BRIDGE_PROBE_BASE_URL'));
+        }
+        if (getenv('AZOM_BRIDGE_SECRET_STAGING')) {
+            define('AZOM_BRIDGE_SECRET', getenv('AZOM_BRIDGE_SECRET_STAGING'));
+        }
+        if (getenv('AZOM_BRIDGE_ALLOWED_IPS')) {
+            define('AZOM_BRIDGE_ALLOWED_IPS', getenv('AZOM_BRIDGE_ALLOWED_IPS'));
+        }
+    volumes:
+      - staging-wp-html:/var/www/html
+      - staging-ops-vault:/var/azom-ops-vault
+      # Mount guard and bridge read-only directly from this repo.
+      # NOTE: If running bin/wp-staging-sync.sh against this container's wp-content,
+      # leave BRIDGE_PLUGIN_SRC empty (or switch these mounts to writable / omit them
+      # if you manage plugins via rsync instead of repo bind mounts).
+      - ../wordpress-plugin/azom-staging-guard/azom-staging-guard.php:/var/www/html/wp-content/mu-plugins/azom-staging-guard.php:ro
+      - ../wordpress-plugin/azom-ops-bridge:/var/www/html/wp-content/plugins/azom-ops-bridge:ro
+    networks:
+      - staging-net
+
+  wpcli:
+    image: wordpress:cli-php8.3
+    profiles: ["cli"]
+    depends_on:
+      staging-db:
+        condition: service_healthy
+    user: "33:33"
+    environment:
+      WORDPRESS_DB_HOST: staging-db:3306
+      WORDPRESS_DB_NAME: ${STAGING_DB_NAME:-azom_staging}
+      WORDPRESS_DB_USER: ${STAGING_DB_USER:-azom_staging}
+      WORDPRESS_DB_PASSWORD: ${STAGING_DB_PASSWORD:?Set STAGING_DB_PASSWORD}
+    volumes:
+      - staging-wp-html:/var/www/html
+      - staging-ops-vault:/var/azom-ops-vault
+      - ../wordpress-plugin/azom-staging-guard/azom-staging-guard.php:/var/www/html/wp-content/mu-plugins/azom-staging-guard.php:ro
+      - ../wordpress-plugin/azom-ops-bridge:/var/www/html/wp-content/plugins/azom-ops-bridge:ro
+    working_dir: /var/www/html
+    networks:
+      - staging-net
+
+volumes:
+  staging-db-data:
+  staging-wp-html:
+  staging-ops-vault:
+
+networks:
+  staging-net:
+    driver: bridge

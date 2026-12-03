@@ -10,6 +10,7 @@ from ecom_ops.integrations.wp.component_reads import (
     _public_row,
     load_plugin_rows,
     load_theme_rows,
+    woo_client_for_site,
     wp_client_for_site,
 )
 
@@ -18,5 +19,6 @@ __all__ = [
     "_public_row",
     "load_plugin_rows",
     "load_theme_rows",
+    "woo_client_for_site",
     "wp_client_for_site",
 ]
