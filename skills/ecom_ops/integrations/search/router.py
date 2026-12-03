@@ -194,6 +194,32 @@ class SearchRouter:
             return False
         return True
 
+    @staticmethod
+    def _record_policy_blocked(
+        tel: Telemetry,
+        request: SearchRequest,
+        *,
+        q_hash: str,
+        exc: SearchPolicyError,
+        route_id: str | None = None,
+    ) -> None:
+        meta: dict[str, Any] = {
+            "profile_id": request.profile_id,
+            "query_hash": q_hash,
+            "error_class": "SearchPolicyError",
+            "error_code": _policy_code(exc),
+        }
+        if route_id is not None:
+            meta["route_id"] = route_id
+        tel.record(
+            action="web_search_policy_blocked",
+            site=request.site,
+            cost_usd=0.0,
+            case_id=request.case_id,
+            actor=request.actor,
+            meta=meta,
+        )
+
     def _prepare_request(
         self,
         request: SearchRequest,
@@ -308,19 +334,7 @@ class SearchRouter:
         try:
             clean_request, denylist, allowlist = self._prepare_request(request, cfg)
         except SearchPolicyError as exc:
-            tel.record(
-                action="web_search_policy_blocked",
-                site=request.site,
-                cost_usd=0.0,
-                case_id=request.case_id,
-                actor=request.actor,
-                meta={
-                    "profile_id": request.profile_id,
-                    "query_hash": q_hash,
-                    "error_class": "SearchPolicyError",
-                    "error_code": _policy_code(exc),
-                },
-            )
+            self._record_policy_blocked(tel, request, q_hash=q_hash, exc=exc)
             raise
 
         # Mock mode executes mock fixture route exclusively (zero sockets)
@@ -572,7 +586,11 @@ class SearchRouter:
                     code=budget_reason,
                 )
 
-        clean_request, denylist, allowlist = self._prepare_request(request, cfg)
+        try:
+            clean_request, denylist, allowlist = self._prepare_request(request, cfg)
+        except SearchPolicyError as exc:
+            self._record_policy_blocked(tel, request, q_hash=q_hash, exc=exc)
+            raise
 
         if mock_mode:
             raw_res = self._routes["mock"].search(clean_request)

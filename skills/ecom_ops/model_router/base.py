@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
+import math
 import os
 import re
 from collections.abc import Callable, Iterable, Iterator
@@ -13,6 +15,7 @@ from typing import Any, Protocol
 
 from ecom_ops.telemetry import Telemetry
 
+_logger = logging.getLogger(__name__)
 MAX_MULTIMODAL_IMAGE_BYTES = 5_242_880
 
 
@@ -47,7 +50,11 @@ def encode_image_data_url(
     if not raw_path or "\x00" in raw_path:
         raise ValueError("Invalid image path")
     path = Path(raw_path)
-    if path.is_symlink() or not path.is_file():
+    try:
+        is_invalid_file = path.is_symlink() or not path.is_file()
+    except OSError as exc:
+        raise ValueError("Unable to access image file") from exc
+    if is_invalid_file:
         raise ValueError("Image file does not exist or is not a regular file")
     try:
         size = path.stat().st_size
@@ -483,6 +490,20 @@ class ModelRequest:
     untrusted_data_isolation: bool = False
 
 
+def parse_retry_after(headers: Any) -> float | None:
+    """Parse a numeric ``Retry-After`` header in seconds, or return None."""
+    if not headers:
+        return None
+    raw = headers.get("Retry-After") or headers.get("retry-after")
+    if raw is None:
+        return None
+    try:
+        val = float(str(raw).strip())
+        return val if math.isfinite(val) and val >= 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
 def emit_phase(request: ModelRequest, info: dict[str, Any]) -> None:
     """Safely notify ``request.on_phase_change`` without ever breaking model execution."""
     callback = request.on_phase_change
@@ -490,8 +511,8 @@ def emit_phase(request: ModelRequest, info: dict[str, Any]) -> None:
         return
     try:
         callback(dict(info))
-    except Exception:
-        pass
+    except Exception as exc:
+        _logger.debug("on_phase_change callback failed: %s", type(exc).__name__)
 
 
 @dataclass(frozen=True)

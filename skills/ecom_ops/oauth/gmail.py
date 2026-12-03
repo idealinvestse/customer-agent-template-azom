@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hmac
 import json
+import math
 import os
 import secrets
 import time
@@ -14,6 +16,8 @@ from urllib.parse import urlencode
 
 import requests
 
+from ecom_ops.integrations._http_transport import _redact_error_text
+from ecom_ops.model_router.store import atomic_write_text
 from ecom_ops.security import SecurityError, get_env
 
 GMAIL_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -69,10 +73,17 @@ class GmailTokenBundle:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> GmailTokenBundle:
+        raw_exp = data.get("expires_at")
+        try:
+            expires_at = float(raw_exp) if raw_exp is not None and raw_exp != "" else None
+            if expires_at is not None and not math.isfinite(expires_at):
+                expires_at = None
+        except (TypeError, ValueError):
+            expires_at = None
         return cls(
             access_token=str(data.get("access_token") or ""),
             refresh_token=str(data.get("refresh_token") or ""),
-            expires_at=float(data["expires_at"]) if data.get("expires_at") else None,
+            expires_at=expires_at,
             token_type=str(data.get("token_type") or "Bearer"),
             scope=str(data.get("scope") or ""),
             email=str(data["email"]) if data.get("email") else None,
@@ -107,31 +118,20 @@ class GmailOAuthStore:
         return bundle
 
     def save_tokens(self, bundle: GmailTokenBundle) -> None:
-        self.oauth_dir.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(bundle.to_dict(), indent=2)
-        self.token_path.write_text(payload, encoding="utf-8")
-        try:
-            os.chmod(self.token_path, 0o600)
-        except OSError:
-            pass
+        atomic_write_text(self.token_path, payload, mode=0o600)
 
     def clear_tokens(self) -> None:
-        if self.token_path.is_file():
-            self.token_path.unlink()
+        self.token_path.unlink(missing_ok=True)
 
     def create_state(self) -> str:
         state = secrets.token_urlsafe(32)
-        self.oauth_dir.mkdir(parents=True, exist_ok=True)
         payload = {
             "state": state,
             "created_at": time.time(),
             "expires_at": time.time() + 600,
         }
-        self.state_path.write_text(json.dumps(payload), encoding="utf-8")
-        try:
-            os.chmod(self.state_path, 0o600)
-        except OSError:
-            pass
+        atomic_write_text(self.state_path, json.dumps(payload), mode=0o600)
         return state
 
     def validate_state(self, state: str) -> bool:
@@ -141,15 +141,40 @@ class GmailOAuthStore:
             data = json.loads(self.state_path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
             return False
-        if data.get("state") != state:
+        if not isinstance(data, dict):
             return False
-        if time.time() > float(data.get("expires_at", 0)):
+        expected = str(data.get("state") or "")
+        if not expected or not hmac.compare_digest(expected, str(state)):
             return False
-        return True
+        try:
+            expires_at = float(data.get("expires_at") or 0)
+        except (TypeError, ValueError):
+            return False
+        return math.isfinite(expires_at) and time.time() <= expires_at
 
     def clear_state(self) -> None:
-        if self.state_path.is_file():
-            self.state_path.unlink()
+        self.state_path.unlink(missing_ok=True)
+
+    def consume_state(self, state: str) -> bool:
+        """Validate CSRF state and delete on success (or matching expired state)."""
+        if not self.validate_state(state):
+            if state and self.state_path.is_file():
+                try:
+                    data = json.loads(self.state_path.read_text(encoding="utf-8"))
+                except (json.JSONDecodeError, OSError):
+                    return False
+                if isinstance(data, dict):
+                    expected = str(data.get("state") or "")
+                    try:
+                        exp = float(data.get("expires_at") or 0)
+                        expired = not math.isfinite(exp) or time.time() > exp
+                    except (TypeError, ValueError):
+                        expired = False
+                    if expected and hmac.compare_digest(expected, str(state)) and expired:
+                        self.clear_state()
+            return False
+        self.clear_state()
+        return True
 
     def build_authorize_url(self, *, state: str) -> str:
         client_id = get_env("MAIL_OAUTH_CLIENT_ID")
@@ -184,26 +209,51 @@ class GmailOAuthStore:
         if not client_id or not client_secret:
             raise SecurityError("MAIL_OAUTH_CLIENT_ID and MAIL_OAUTH_CLIENT_SECRET required")
 
-        resp = requests.post(
-            GMAIL_TOKEN_URL,
-            data={
-                "code": code,
-                "client_id": client_id,
-                "client_secret": client_secret,
-                "redirect_uri": gmail_redirect_uri(),
-                "grant_type": "authorization_code",
-            },
-            timeout=30,
+        try:
+            resp = requests.post(
+                GMAIL_TOKEN_URL,
+                data={
+                    "code": code,
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "redirect_uri": gmail_redirect_uri(),
+                    "grant_type": "authorization_code",
+                },
+                timeout=30,
+            )
+        except requests.RequestException as exc:
+            raise SecurityError(
+                _redact_error_text(f"Gmail token exchange transport error: {exc}")
+            ) from exc
+        try:
+            if resp.status_code >= 400:
+                raise SecurityError(f"Gmail token exchange failed: {resp.status_code}")
+            try:
+                data = resp.json()
+            except ValueError as exc:
+                raise SecurityError("Gmail token response was not valid JSON") from exc
+        finally:
+            close = getattr(resp, "close", None)
+            if callable(close):
+                close()
+        if not isinstance(data, dict):
+            raise SecurityError("Gmail token response had unexpected shape")
+        access = str(data.get("access_token") or "").strip()
+        existing = self.load_tokens()
+        refresh = str(data.get("refresh_token") or "").strip() or (
+            existing.refresh_token if existing else ""
         )
-        if resp.status_code >= 400:
-            raise SecurityError(f"Gmail token exchange failed: {resp.status_code}")
-        data = resp.json()
-        access = str(data.get("access_token") or "")
-        refresh = str(data.get("refresh_token") or "")
         if not access:
             raise SecurityError("Gmail token response missing access_token")
-        expires_in = data.get("expires_in")
-        expires_at = time.time() + float(expires_in) if expires_in else None
+        raw_exp_in = data.get("expires_in")
+        expires_at: float | None = None
+        if raw_exp_in is not None and raw_exp_in != "":
+            try:
+                exp_val = float(raw_exp_in)
+                if math.isfinite(exp_val) and exp_val > 0:
+                    expires_at = time.time() + exp_val
+            except (TypeError, ValueError):
+                expires_at = None
         bundle = GmailTokenBundle(
             access_token=access,
             refresh_token=refresh,

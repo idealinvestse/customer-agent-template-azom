@@ -797,6 +797,8 @@ class WooCommerceClient:
             auth=self._auth(),
             timeout=self.timeout,
         )
+        if not isinstance(data, dict):
+            raise SecurityError("WooCommerce API returned unexpected order payload")
         return self._to_order(data)
 
     def list_orders(
@@ -845,7 +847,8 @@ class WooCommerceClient:
     ) -> Iterator[WooOrder]:
         """Paginate through all orders (bounded by ``max_pages``)."""
         clamped_per_page = max(1, min(int(per_page), 100))
-        for page in range(1, max_pages + 1):
+        pages = max(1, int(max_pages))
+        for page in range(1, pages + 1):
             batch = self.list_orders(
                 per_page=clamped_per_page,
                 page=page,
@@ -1034,12 +1037,15 @@ class WooCommerceClient:
 
     def get_product(self, product_id: str | int) -> dict[str, Any]:
         pid = validate_order_id(product_id)  # same digit rules
-        return self.transport.request(
+        data = self.transport.request(
             "GET",
             self._url(f"/wp-json/wc/v3/products/{pid}"),
             auth=self._auth(),
             timeout=self.timeout,
         )
+        if not isinstance(data, dict):
+            raise SecurityError("WooCommerce API returned unexpected product payload")
+        return data
 
     def list_products(
         self,
@@ -1078,7 +1084,8 @@ class WooCommerceClient:
     ) -> Iterator[dict[str, Any]]:
         """Paginate through all products (bounded by ``max_pages``)."""
         clamped_per_page = max(1, min(int(per_page), 100))
-        for page in range(1, max_pages + 1):
+        pages = max(1, int(max_pages))
+        for page in range(1, pages + 1):
             batch = self.list_products(
                 per_page=clamped_per_page, page=page, search=search, status=status
             )
@@ -1148,8 +1155,11 @@ class WooCommerceClient:
                 raise SecurityError("Invalid product price")
             payload["regular_price"] = price
         if "stock_quantity" in payload:
+            raw_qty = payload["stock_quantity"]
+            if isinstance(raw_qty, bool):
+                raise SecurityError("Invalid stock quantity")
             try:
-                qty = int(payload["stock_quantity"])
+                qty = int(raw_qty)
             except (TypeError, ValueError) as exc:
                 raise SecurityError("Invalid stock quantity") from exc
             if qty < 0 or qty > 999999:

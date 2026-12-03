@@ -12,9 +12,9 @@ from __future__ import annotations
 
 import hmac
 import json
+import math
 import os
 import secrets
-import tempfile
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -25,6 +25,7 @@ from urllib.parse import urlencode
 
 from ecom_ops.integrations._http_guard import pinned_https_request
 from ecom_ops.integrations._http_transport import _redact_error_text
+from ecom_ops.model_router.store import atomic_write_text
 from ecom_ops.runtime_env import env_flag
 from ecom_ops.security import SecurityError
 
@@ -87,27 +88,7 @@ def gsc_oauth_configured() -> bool:
 
 
 def _atomic_write_0600(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-    try:
-        try:
-            os.chmod(tmp_name, 0o600)
-        except OSError:
-            pass
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-        os.replace(tmp_name, path)
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    atomic_write_text(path, text, mode=0o600)
 
 
 @dataclass(frozen=True)
@@ -136,6 +117,8 @@ class GscTokenBundle:
         raw_exp = data.get("expires_at")
         try:
             expires_at = float(raw_exp) if raw_exp is not None and raw_exp != "" else None
+            if expires_at is not None and not math.isfinite(expires_at):
+                expires_at = None
         except (TypeError, ValueError):
             expires_at = None
         return cls(
@@ -193,8 +176,7 @@ class GscOAuthStore:
         return bool(bundle and (bundle.refresh_token or bundle.access_token))
 
     def clear(self) -> None:
-        if self.token_path.is_file():
-            self.token_path.unlink()
+        self.token_path.unlink(missing_ok=True)
         self.clear_state()
 
     def create_state(self) -> str:
@@ -224,11 +206,10 @@ class GscOAuthStore:
             expires_at = float(data.get("expires_at") or 0)
         except (TypeError, ValueError):
             return False
-        return time.time() <= expires_at
+        return math.isfinite(expires_at) and time.time() <= expires_at
 
     def clear_state(self) -> None:
-        if self.state_path.is_file():
-            self.state_path.unlink()
+        self.state_path.unlink(missing_ok=True)
 
     def consume_state(self, state: str) -> bool:
         """Validate CSRF state and consume on success (or matching expired state)."""
@@ -241,7 +222,8 @@ class GscOAuthStore:
                 if isinstance(data, dict):
                     expected = str(data.get("state") or "")
                     try:
-                        expired = time.time() > float(data.get("expires_at") or 0)
+                        exp = float(data.get("expires_at") or 0)
+                        expired = not math.isfinite(exp) or time.time() > exp
                     except (TypeError, ValueError):
                         expired = False
                     if expected and hmac.compare_digest(expected, str(state)) and expired:
@@ -348,7 +330,7 @@ def exchange_gsc_code(
         raise SecurityError(f"GSC token exchange failed (HTTP {status}).")
     try:
         data = json.loads(raw.decode("utf-8")) if raw else {}
-    except Exception as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
         raise SecurityError("GSC token response was not valid JSON.") from exc
     if not isinstance(data, dict):
         raise SecurityError("GSC token response had unexpected shape.")
@@ -363,6 +345,8 @@ def exchange_gsc_code(
     )
     try:
         expires_in = float(data.get("expires_in") or 3600)
+        if not math.isfinite(expires_in) or expires_in <= 0:
+            expires_in = 3600.0
     except (TypeError, ValueError):
         expires_in = 3600.0
     bundle = GscTokenBundle(
@@ -432,7 +416,7 @@ def refresh_gsc_access_token(
         raise SecurityError(f"GSC token refresh failed (HTTP {status}).")
     try:
         data = json.loads(raw.decode("utf-8")) if raw else {}
-    except Exception as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
         raise SecurityError("GSC refresh response was not valid JSON.") from exc
     if not isinstance(data, dict):
         raise SecurityError("GSC refresh response had unexpected shape.")
@@ -442,6 +426,8 @@ def refresh_gsc_access_token(
         raise SecurityError("GSC refresh response missing access_token")
     try:
         expires_in = float(data.get("expires_in") or 3600)
+        if not math.isfinite(expires_in) or expires_in <= 0:
+            expires_in = 3600.0
     except (TypeError, ValueError):
         expires_in = 3600.0
     bundle = GscTokenBundle(
@@ -496,7 +482,7 @@ def list_gsc_properties(
         raise SecurityError(f"GSC sites lookup failed (HTTP {status}).")
     try:
         data = json.loads(raw.decode("utf-8")) if raw else {}
-    except Exception as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
         raise SecurityError("GSC sites response was not valid JSON.") from exc
     if not isinstance(data, dict):
         return []

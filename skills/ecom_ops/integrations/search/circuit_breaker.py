@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import threading
 import time
 from pathlib import Path
@@ -23,6 +24,7 @@ from ecom_ops.integrations.search.errors import (
 )
 from ecom_ops.model_router.store import atomic_write_text, data_dir, file_lock
 
+_logger = logging.getLogger(__name__)
 _BACKOFF_STEPS_S = (30, 60, 180, 300)
 _READ_CACHE_TTL_S = 2.0
 _HALF_OPEN_PROBE_WINDOW_S = 20.0
@@ -100,7 +102,11 @@ def _read_raw(*, use_cache: bool = True) -> dict[str, Any]:
             and (now - _cache_loaded_at) < _READ_CACHE_TTL_S
         ):
             return copy.deepcopy(_cache_data)
-    if not path.is_file():
+    try:
+        has_file = path.is_file()
+    except OSError:
+        has_file = False
+    if not has_file:
         data: dict[str, Any] = {"entries": {}}
     else:
         try:
@@ -137,10 +143,13 @@ def _mutate(fn: Any) -> Any:
     try:
         with file_lock(_lock_path(), timeout=2.0, label="search_router_health"):
             data = _read_raw(use_cache=False)
+            before = copy.deepcopy(data)
             result = fn(data)
-            _write_raw(data)
+            if data != before:
+                _write_raw(data)
             return result
     except TimeoutError:
+        _logger.warning("Timed out acquiring search_router_health lock")
         return None
 
 
@@ -208,7 +217,7 @@ def allow_attempt(
 def record_success(route_id: str, *, auth_epoch: int | None = None) -> None:
     del auth_epoch
     rk = _route_key(route_id)
-    data = _read_raw(use_cache=True)
+    data = _read_raw(use_cache=False)
     entries = data.get("entries") or {}
     if rk not in entries:
         return

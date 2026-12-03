@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -196,15 +197,25 @@ def file_lock(lock_path: Path, *, timeout: float = 15.0, label: str = "file") ->
         fh.close()
 
 
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def _validate_session_part(value: str, label: str) -> str:
+    clean = str(value or "").strip()
+    if not clean or ".." in clean or not _SAFE_ID_RE.fullmatch(clean):
+        raise ValueError(f"Invalid model session {label}")
+    return clean
+
+
 class ModelSessionStore:
     """Atomic JSON session persistence with an advisory cross-process lock."""
 
     def __init__(self, provider: str, account_id: str = "default") -> None:
-        self.provider = provider
-        self.account_id = account_id
+        self.provider = _validate_session_part(provider, "provider")
+        self.account_id = _validate_session_part(account_id, "account_id")
         base = model_oauth_dir()
-        self.session_path = base / f"{provider}_{account_id}.json"
-        self.lock_path = base / f"{provider}_{account_id}.lock"
+        self.session_path = base / f"{self.provider}_{self.account_id}.json"
+        self.lock_path = base / f"{self.provider}_{self.account_id}.lock"
 
     @contextmanager
     def lock(self, *, timeout: float = 15.0) -> Iterator[None]:
@@ -213,9 +224,9 @@ class ModelSessionStore:
             yield
 
     def load(self) -> ModelSession | None:
-        if not self.session_path.is_file():
-            return None
         try:
+            if not self.session_path.is_file():
+                return None
             raw = json.loads(_read_text_with_retry(self.session_path))
         except (OSError, json.JSONDecodeError):
             return None
@@ -224,6 +235,13 @@ class ModelSessionStore:
         scopes = raw.get("scopes") or []
         if not isinstance(scopes, list):
             scopes = []
+        try:
+            expires_at = float(raw.get("expires_at") or 0.0)
+            earliest_refresh_at = float(raw.get("earliest_refresh_at") or 0.0)
+            generation = int(raw.get("generation") or 0)
+            updated_at = float(raw.get("updated_at") or time.time())
+        except (TypeError, ValueError):
+            return None
         return ModelSession(
             provider=str(raw.get("provider") or self.provider),
             account_id=str(raw.get("account_id") or self.account_id),
@@ -236,13 +254,13 @@ class ModelSessionStore:
             code_verifier=str(raw.get("code_verifier") or ""),
             oauth_state=str(raw.get("oauth_state") or ""),
             nonce=str(raw.get("nonce") or ""),
-            expires_at=float(raw.get("expires_at") or 0.0),
-            earliest_refresh_at=float(raw.get("earliest_refresh_at") or 0.0),
-            generation=int(raw.get("generation") or 0),
+            expires_at=expires_at,
+            earliest_refresh_at=earliest_refresh_at,
+            generation=generation,
             status=str(raw.get("status") or "connected"),
             needs_reauth=bool(raw.get("needs_reauth") or False),
             scopes=[str(item) for item in scopes],
-            updated_at=float(raw.get("updated_at") or time.time()),
+            updated_at=updated_at,
         )
 
     def save(self, session: ModelSession) -> None:
@@ -299,8 +317,7 @@ class ModelSessionStore:
                     pass
 
     def clear(self) -> None:
-        if self.session_path.is_file():
-            self.session_path.unlink()
+        self.session_path.unlink(missing_ok=True)
 
     def is_access_token_fresh(self, session: ModelSession, skew: int = 120) -> bool:
         return bool(session.access_token) and time.time() < (session.expires_at - skew)

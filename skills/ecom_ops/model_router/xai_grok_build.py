@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import codecs
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -32,6 +33,7 @@ from ecom_ops.model_router.errors import (
 )
 from ecom_ops.telemetry import Telemetry, default_telemetry
 
+_logger = logging.getLogger(__name__)
 DEFAULT_XAI_MODEL = "grok-4"
 _FAST_TOOL_MODEL = "grok-4.3"
 _FAST_TOOL_FALLBACK = "grok-4.7-build-fast"
@@ -147,24 +149,24 @@ def _event_files(work: Path) -> list[Path]:
     found: list[Path] = []
     seen_files: set[Path] = set()
     for base in _sessions_dirs():
-        if not base.is_dir():
-            continue
         try:
+            if not base.is_dir():
+                continue
             children = list(base.iterdir())
         except OSError:
             continue
         for child in children:
-            if not child.is_dir() or name not in child.name:
-                continue
-            candidates = [child / "events.jsonl"]
             try:
+                if not child.is_dir() or name not in child.name:
+                    continue
+                candidates = [child / "events.jsonl"]
                 candidates.extend(sub / "events.jsonl" for sub in child.iterdir() if sub.is_dir())
+                for path in candidates:
+                    if path.is_file() and path not in seen_files:
+                        seen_files.add(path)
+                        found.append(path)
             except OSError:
                 continue
-            for path in candidates:
-                if path.is_file() and path not in seen_files:
-                    seen_files.add(path)
-                    found.append(path)
     return found
 
 
@@ -257,15 +259,15 @@ def spawn_grok(
                 chunks.append(text)
                 try:
                     on_text_delta(text)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _logger.debug("on_text_delta callback failed: %s", type(exc).__name__)
         tail = decoder.decode(b"", final=True)
         if tail:
             chunks.append(tail)
             try:
                 on_text_delta(tail)
-            except Exception:
-                pass
+            except Exception as exc:
+                _logger.debug("on_text_delta tail callback failed: %s", type(exc).__name__)
         holder[key] = "".join(chunks)
 
     threads = [
@@ -292,17 +294,21 @@ def _read_output(proc: Any) -> tuple[str, str]:
 def _stop_process(proc: Any) -> None:
     if isinstance(proc, subprocess.Popen):
         if os.name == "nt":
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                proc.kill()
         else:
             proc.kill()
         try:
             proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
+        except (subprocess.TimeoutExpired, OSError):
             proc.kill()
         return
     proc.kill()

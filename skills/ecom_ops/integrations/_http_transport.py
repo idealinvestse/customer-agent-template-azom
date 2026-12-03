@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import random
 import re
@@ -101,6 +102,9 @@ class RequestsTransport:
         timeout: float = 30,
     ) -> Any:
         verb = str(method or "GET").strip().upper()
+        eff_timeout = self.default_timeout if timeout is None else float(timeout)
+        if not math.isfinite(eff_timeout) or eff_timeout <= 0:
+            raise ValueError("HTTP request timeout must be positive and finite")
         idempotent = verb in _IDEMPOTENT_VERBS
         last_exc: Exception | None = None
         resp: Any = None
@@ -112,7 +116,7 @@ class RequestsTransport:
                     auth=auth,
                     json=json,
                     params=params,
-                    timeout=timeout or self.default_timeout,
+                    timeout=eff_timeout,
                     allow_redirects=False,
                 )
             except requests.RequestException as exc:
@@ -134,6 +138,9 @@ class RequestsTransport:
                 if attempt >= self.max_retries:
                     break
                 retry_after = self._retry_after(resp)
+                close = getattr(resp, "close", None)
+                if callable(close):
+                    close()
                 wait = (
                     retry_after
                     if retry_after is not None
@@ -142,25 +149,35 @@ class RequestsTransport:
                 time.sleep(wait)
                 continue
 
-            if resp.status_code >= 300:
-                msg = _redact_error_text(f"{self.service_name} API error {resp.status_code}: {resp.text[:300]}")
-                raise SecurityError(msg)
-            if resp.status_code == 204 or not resp.content:
-                return {}
             try:
-                return resp.json()
-            except ValueError as exc:
-                msg = _redact_error_text(f"{self.service_name} API returned non-JSON body: {resp.text[:200]}")
-                raise SecurityError(msg) from exc
+                if resp.status_code >= 300:
+                    msg = _redact_error_text(f"{self.service_name} API error {resp.status_code}: {resp.text[:300]}")
+                    raise SecurityError(msg)
+                if resp.status_code == 204 or not resp.content:
+                    return {}
+                try:
+                    return resp.json()
+                except ValueError as exc:
+                    msg = _redact_error_text(f"{self.service_name} API returned non-JSON body: {resp.text[:200]}")
+                    raise SecurityError(msg) from exc
+            finally:
+                close = getattr(resp, "close", None)
+                if callable(close):
+                    close()
 
         if last_exc is not None:
             raise SecurityError(_redact_error_text(f"{self.service_name} transport error: {last_exc}"))
-        raise SecurityError(
-            _redact_error_text(
-                f"{self.service_name} API error {resp.status_code} after {self.max_retries} retries: "
-                f"{resp.text[:300]}"
+        try:
+            raise SecurityError(
+                _redact_error_text(
+                    f"{self.service_name} API error {resp.status_code} after {self.max_retries} retries: "
+                    f"{resp.text[:300]}"
+                )
             )
-        )
+        finally:
+            close = getattr(resp, "close", None)
+            if callable(close):
+                close()
 
     def _retry_after(self, resp: requests.Response) -> float | None:
         """Return seconds to wait from Retry-After / RateLimit-Retry-After.
@@ -173,7 +190,9 @@ class RequestsTransport:
             if not val:
                 continue
             try:
-                return min(self.max_retry_after, max(0.0, float(val)))
+                sec = float(val)
+                if math.isfinite(sec):
+                    return min(self.max_retry_after, max(0.0, sec))
             except ValueError:
                 pass
             try:
@@ -183,7 +202,8 @@ class RequestsTransport:
                         dt = dt.replace(tzinfo=UTC)
                     now = datetime.now(UTC)
                     wait = (dt - now).total_seconds()
-                    return min(self.max_retry_after, max(0.0, wait))
+                    if math.isfinite(wait):
+                        return min(self.max_retry_after, max(0.0, wait))
             except (TypeError, ValueError):
                 pass
         return None

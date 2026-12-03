@@ -313,3 +313,21 @@ def test_non_json_response_raises():
     transport = RequestsTransport(session=session, max_retries=0, backoff_base=0.01)
     with pytest.raises(SecurityError, match="non-JSON"):
         transport.request("GET", "https://example.com/api")
+
+
+def test_woo_rejects_bool_stock_quantity_and_unexpected_order_shape():
+    from ecom_ops.integrations.woocommerce import InMemoryWooTransport, WooCommerceClient
+
+    client = WooCommerceClient(base_url="https://mock.local", transport=InMemoryWooTransport())
+    with pytest.raises(SecurityError, match="Invalid stock quantity"):
+        client.update_product("501", {"stock_quantity": True})
+
+    class _BadShapeTransport:
+        requires_auth = False
+
+        def request(self, *_a, **_kw):
+            return ["not", "a", "dict"]
+
+    bad_client = WooCommerceClient(base_url="https://mock.local", transport=_BadShapeTransport())
+    with pytest.raises(SecurityError, match="unexpected order payload"):
+        bad_client.get_order("1001")

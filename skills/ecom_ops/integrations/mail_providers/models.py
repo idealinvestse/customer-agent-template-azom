@@ -174,13 +174,13 @@ def parse_email_message(parsed: email.message.Message, *, uid: str) -> MailMessa
             if ctype == "text/plain" and not body:
                 try:
                     body = part.get_content()
-                except Exception:
+                except (KeyError, LookupError, ValueError, TypeError):
                     payload = part.get_payload(decode=True)
                     body = payload.decode("utf-8", errors="replace") if payload else ""
             elif ctype == "text/html" and html_body is None:
                 try:
                     html_body = part.get_content()
-                except Exception:
+                except (KeyError, LookupError, ValueError, TypeError):
                     payload = part.get_payload(decode=True)
                     html_body = (
                         payload.decode("utf-8", errors="replace") if payload else None
@@ -188,7 +188,7 @@ def parse_email_message(parsed: email.message.Message, *, uid: str) -> MailMessa
     else:
         try:
             content = parsed.get_content()
-        except Exception:
+        except (KeyError, LookupError, ValueError, TypeError):
             payload = parsed.get_payload(decode=True)
             content = payload.decode("utf-8", errors="replace") if payload else ""
         if parsed.get_content_type() == "text/html":

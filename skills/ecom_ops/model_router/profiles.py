@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import math
 import os
 import re
 from dataclasses import dataclass, field, replace
@@ -13,6 +15,7 @@ import yaml
 from ecom_ops.model_router.base import ModelRequest
 from ecom_ops.model_router.store import atomic_write_text, data_dir
 
+_logger = logging.getLogger(__name__)
 _VALID_ROUTE_IDS = frozenset({"chatgpt_oauth", "xai_grok_build", "xai_api_key", "openrouter"})
 _VALID_EFFORTS = frozenset({"", "none", "minimal", "low", "medium", "high", "xhigh"})
 _VALID_PROMPT_REFS = frozenset(
@@ -387,6 +390,28 @@ def _parse_mount(raw: dict[str, Any], idx: int) -> MountSlot | None:
     )
 
 
+def _safe_int(val: Any, default: int, *, lo: int, hi: int) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        parsed = int(val)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, parsed))
+
+
+def _safe_float(val: Any, default: float, *, lo: float, hi: float) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(parsed):
+        return default
+    return max(lo, min(hi, parsed))
+
+
 def _parse_profile(pid: str, base_raw: dict[str, Any], ovr_raw: dict[str, Any] | None) -> ModelProfile:
     merged = dict(base_raw)
     has_override = isinstance(ovr_raw, dict) and bool(ovr_raw)
@@ -414,8 +439,8 @@ def _parse_profile(pid: str, base_raw: dict[str, Any], ovr_raw: dict[str, Any] |
     if effort_clean == "":
         effort_clean = None
     generation = ProfileGeneration(
-        max_output_tokens=max(32, min(8192, int(gen_raw.get("max_output_tokens") or 400))),
-        temperature=max(0.0, min(1.5, float(gen_raw.get("temperature") if gen_raw.get("temperature") is not None else 0.3))),
+        max_output_tokens=_safe_int(gen_raw.get("max_output_tokens"), 400, lo=32, hi=8192),
+        temperature=_safe_float(gen_raw.get("temperature"), 0.3, lo=0.0, hi=1.5),
         reasoning_effort=effort_clean if effort_clean in _VALID_EFFORTS else None,
         stream=bool(gen_raw.get("stream", False)),
         response_format=dict(rf) if isinstance(rf, dict) else None,
@@ -423,17 +448,17 @@ def _parse_profile(pid: str, base_raw: dict[str, Any], ovr_raw: dict[str, Any] |
 
     to_raw = merged.get("timeouts") if isinstance(merged.get("timeouts"), dict) else {}
     timeouts = ProfileTimeouts(
-        idle_s=max(3, min(300, int(to_raw.get("idle_s") or 30))),
-        hard_s=max(5, min(600, int(to_raw.get("hard_s") or 90))),
-        phase_budget_s=max(5, min(600, int(to_raw.get("phase_budget_s") or 110))),
+        idle_s=_safe_int(to_raw.get("idle_s"), 30, lo=3, hi=300),
+        hard_s=_safe_int(to_raw.get("hard_s"), 90, lo=5, hi=600),
+        phase_budget_s=_safe_int(to_raw.get("phase_budget_s"), 110, lo=5, hi=600),
     )
 
     cb_raw = merged.get("context_budget") if isinstance(merged.get("context_budget"), dict) else {}
     context_budget = ProfileContextBudget(
-        max_history_turns=max(0, min(60, int(cb_raw.get("max_history_turns") if cb_raw.get("max_history_turns") is not None else 16))),
-        max_history_chars=max(0, min(120000, int(cb_raw.get("max_history_chars") if cb_raw.get("max_history_chars") is not None else 16000))),
-        max_assistant_history_chars=max(200, min(32000, int(cb_raw.get("max_assistant_history_chars") or 2000))),
-        max_total_input_chars=max(1000, min(200000, int(cb_raw.get("max_total_input_chars") or 24000))),
+        max_history_turns=_safe_int(cb_raw.get("max_history_turns"), 16, lo=0, hi=60),
+        max_history_chars=_safe_int(cb_raw.get("max_history_chars"), 16000, lo=0, hi=120000),
+        max_assistant_history_chars=_safe_int(cb_raw.get("max_assistant_history_chars"), 2000, lo=200, hi=32000),
+        max_total_input_chars=_safe_int(cb_raw.get("max_total_input_chars"), 24000, lo=1000, hi=200000),
     )
 
     fb_raw = merged.get("fallback_policy") if isinstance(merged.get("fallback_policy"), dict) else {}
@@ -469,12 +494,13 @@ def _parse_profile(pid: str, base_raw: dict[str, Any], ovr_raw: dict[str, Any] |
 
 
 def _read_yaml_dict(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
     try:
+        if not path.is_file():
+            return {}
         loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
         return loaded if isinstance(loaded, dict) else {}
-    except Exception:
+    except (OSError, yaml.YAMLError) as exc:
+        _logger.warning("Failed reading model profiles YAML %s: %s", path.name, type(exc).__name__)
         return {}
 
 

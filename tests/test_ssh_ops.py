@@ -60,3 +60,27 @@ def test_jonatan_can_read_ssh():
         )
         result = svc.run("hostname", actor="jonatan")
         assert result.ok
+
+
+def test_subprocess_ssh_runner_handles_missing_binary_oserror(monkeypatch, tmp_path):
+    from ecom_ops.integrations.ssh import SubprocessSSHRunner
+
+    key = tmp_path / "id_ed25519"
+    key.write_text("dummy", encoding="utf-8")
+    kh = tmp_path / "known_hosts"
+    kh.write_text("example.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey\n", encoding="utf-8")
+
+    monkeypatch.setenv("AZOM_USE_MOCK", "0")
+    monkeypatch.setenv("AZOM_SSH_READ_ENABLED", "1")
+    monkeypatch.setenv("SSH_USER", "azom-ssh-reader")
+    monkeypatch.setenv("SSH_PORT", "22")
+    monkeypatch.setenv("SSH_IDENTITY_FILE", str(key))
+    monkeypatch.setenv("SSH_KNOWN_HOSTS", str(kh))
+
+    def _missing(*_a, **_kw):
+        raise FileNotFoundError("ssh not installed")
+
+    monkeypatch.setattr("ecom_ops.integrations.ssh.subprocess.run", _missing)
+    res = SubprocessSSHRunner().run("example.org", "uptime")
+    assert res.exit_code == 127
+    assert "ssh execution failed" in res.stderr

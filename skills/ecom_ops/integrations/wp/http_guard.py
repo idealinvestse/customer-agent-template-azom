@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import re
 import sys
 import threading
@@ -19,6 +20,7 @@ from ecom_ops.wp_ops.credentials import bind_credential
 from ecom_ops.wp_ops.models import Site
 from ecom_ops.wp_ops.review_workspace import ReviewError
 
+_logger = logging.getLogger(__name__)
 _PREVIEW_PATH_RE = re.compile(r"^/[A-Za-z0-9/_\-.%]{0,200}$")
 
 BLOCKED_WP_PATHS: tuple[str, ...] = (
@@ -506,8 +508,8 @@ def fetch_site_rest_json(
             if bound.present and ":" in bound.value:
                 token = base64.b64encode(bound.value.encode("utf-8")).decode("ascii")
                 headers["Authorization"] = f"Basic {token}"
-        except Exception:
-            pass
+        except Exception as exc:
+            _logger.debug("Optional WP Basic auth credential bind skipped: %s", type(exc).__name__)
 
     allowed_hosts = allowed_site_hosts(site_host)
     handlers: list[Any] = [
