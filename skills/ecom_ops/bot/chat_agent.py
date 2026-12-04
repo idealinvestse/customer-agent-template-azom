@@ -551,6 +551,12 @@ def _report_wp_tool_status(
 ) -> None:
     report_wp_tool_status(callback, name, status, provenance=_provenance())
 
+_TOOL_NOT_RUN_TEXT = (
+    "Jag kunde inte köra det verktygsanropet i den här snabbläsningen, och inget har ändrats. "
+    "Skriv uppgiften lite mer konkret (till exempel vilken sida, produkt eller kategori), "
+    "eller lägg till ordet sandlåda om du vill att jag förbereder ett förslag."
+)
+
 FALLBACK_NO_KEY = (
     "LLM är inte kopplad just nu (ingen modellroute är konfigurerad), men jag kan "
     "fortfarande hämta order, ärenden och status — fråga fritt, eller /help."
@@ -2262,7 +2268,7 @@ def _run_fast_read_loop(
             if tool_bits
             else (
                 _strip_control_tags(raw_content or "").strip()
-                or "Det anropet kördes inte. Säg vad du vill se. Ändringar väntar på bekräftelse."
+                or _TOOL_NOT_RUN_TEXT
             )
         )
 
@@ -2351,11 +2357,8 @@ def _run_fast_read_loop(
                         return clean_content, cost, shown
                     if tool_bits:
                         return _format_tools_human(tool_bits), cost, shown
-                    return (
-                        "Det anropet kördes inte. Säg vad du vill se. "
-                        "Ändringar väntar på bekräftelse."
-                    ), cost, shown
-                if not (content or "").strip() and tool_bits:
+                    log.warning("fast_read_loop: tool-call artifact without runnable call (no_parsed_calls)")
+                    return _TOOL_NOT_RUN_TEXT, cost, shown
                     return _format_tools_human(tool_bits), cost, shown
                 return content, cost, shown
 
@@ -2610,10 +2613,8 @@ def _run_fast_read_loop(
                         return fulfilled[0], cost, shown
                 if tool_bits:
                     return _format_tools_human(tool_bits), cost, shown
-                return (
-                    "Det anropet kördes inte. Säg vad du vill se. "
-                    "Ändringar väntar på bekräftelse."
-                ), cost, shown
+                log.warning("fast_read_loop: tool %s not allowed in fast read loop", name[:64])
+                return _TOOL_NOT_RUN_TEXT, cost, shown
             if calls >= controller.effective_max_calls:
                 ext = controller.maybe_extend(
                     "calls", wall_elapsed_s=time.monotonic() - started_at
@@ -3089,11 +3090,8 @@ def _run_non_wp_read_loop(
                             shown,
                             started_research_id,
                         )
-                    return (
-                        "Det anropet kördes inte. Säg vad du vill se eller söka, "
-                        "till exempel webbsökning, senaste ordrar, en produkt eller en sida. "
-                        "Ändringar väntar på bekräftelse."
-                    ), total_cost, shown, started_research_id
+                    log.warning("non_wp_read_loop: tool-call artifact without runnable call")
+                    return _TOOL_NOT_RUN_TEXT, total_cost, shown, started_research_id
                 return loop_content, total_cost, shown, started_research_id
 
             if (
@@ -3410,11 +3408,8 @@ def _run_non_wp_read_loop(
                     )
                     if fulfilled_once and fulfilled_once[0]:
                         return fulfilled_once[0], total_cost, fulfilled_once[1], started_research_id
-                    return (
-                        "Det anropet kördes inte. Säg vad du vill se eller ändra, "
-                        "till exempel senaste ordrar, en produkt, en sida eller ett inlägg. "
-                        "Ändringar väntar på bekräftelse."
-                    ), total_cost, shown, started_research_id
+                    log.warning("non_wp_read_loop: tool %s not allowed", tool_name[:64])
+                    return _TOOL_NOT_RUN_TEXT, total_cost, shown, started_research_id
                 return _synthesize_final(
                     "Endast läs- och research-verktyg är tillåtna i denna vända. "
                     f"Sammanfatta hämtade resultat på svenska enligt SOUL.md {no_more_tools_hint}"

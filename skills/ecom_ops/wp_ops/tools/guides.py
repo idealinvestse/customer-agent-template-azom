@@ -72,7 +72,7 @@ _GUIDE_SEC_2_RO = (
     "- wp_template_hierarchy(context, slug?, post_type?, taxonomy?, theme_slug?) / wc_template_overrides_audit / wp_component_intel(kind, slug, installed_version?)\n"
     "- wp_fetch_page_html(path?, selector?, include_styles?) — live-HTML (ej /wp/.../preview, /checkout)\n"
     "- wp_inspect_element(path?, selector?|selectors?: <=8, text?, viewports?, plan_id?: wr-*) — DOM/CSS/health\n"
-    "- wp_list_products(search?, limit?) / wp_get_product(product_id?, slug?, path?) — image_url, pris, upsells\n"
+    "- wp_list_products(search?, limit?, category?, page?) / wp_get_product(product_id?, slug?, path?) — image_url, pris, upsells\n"
     "- wp_list_pages(search?, post_type?, per_page?) / wp_get_page(page_id?, slug?, post_type?) / wp_build_sample_data(scenario?) — noll-PII\n"
 )
 _GUIDE_SEC_2 = (
@@ -82,7 +82,7 @@ _GUIDE_SEC_2 = (
     "- wp_template_hierarchy(context, slug?, post_type?, taxonomy?, theme_slug?) / wc_template_overrides_audit / wp_component_intel(kind, slug, installed_version?)\n"
     "- wp_fetch_page_html(path?, selector?, include_styles?) — live-HTML (ej /wp/.../preview, /checkout)\n"
     "- wp_inspect_element(path?, selector?|selectors?: <=8, text?, viewports?, plan_id?: wr-*) — DOM/CSS/health\n"
-    "- wp_list_products(search?, limit?) / wp_get_product(product_id?, slug?, path?) — image_url, pris, upsells\n"
+    "- wp_list_products(search?, limit?, category?, page?) / wp_get_product(product_id?, slug?, path?) — image_url, pris, upsells\n"
     "- wp_list_pages(search?, post_type?, per_page?) / wp_get_page(page_id?, slug?, post_type?) / wp_build_sample_data(scenario?) — noll-PII\n"
     "- wp_preview_page(path?, plan_id?: wr-*, focus_section?, focus_selector?, focus_text?, full_page?, mode?: full|quick, viewports?) — PNG, visual_health, preview_url.\n"
     "Ny sida: wp_build_sample_data → wp_open_review_workspace → wp_workspace_page_draft → wp_preview_page → wp_workspace_run_checks.\n"

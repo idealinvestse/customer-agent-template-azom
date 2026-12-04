@@ -65,6 +65,10 @@ from ecom_ops.bot.telegram_transport import (
 
 log = logging.getLogger(__name__)
 
+# Safe to repeat after a network timeout (no duplicate user-visible message).
+# sendMessage is deliberately excluded: a timed-out send may already have been delivered.
+_IDEMPOTENT_TELEGRAM_METHODS = frozenset({"editMessageText", "sendChatAction", "answerCallbackQuery"})
+
 _INBOX_MEDIA_TTL_SECONDS = 24 * 3600
 _SAFE_CHAT_DIR_RE = re.compile(r"[^A-Za-z0-9_-]")
 
@@ -677,6 +681,24 @@ class _LiveTelegramTurn:
                 return {"ok": False, "missing_message": True}
             return {}
         except Exception as exc:
+            if method in _IDEMPOTENT_TELEGRAM_METHODS and isinstance(exc, (TimeoutError, OSError)):
+                try:
+                    time.sleep(0.5)
+                    retry_result = call_telegram_api(
+                        _api,
+                        self.token,
+                        method,
+                        _http_timeout=10,
+                        **params,
+                    )
+                    if isinstance(retry_result, dict) and retry_result.get("ok"):
+                        return retry_result
+                    return {}
+                except Exception as retry_exc:
+                    _record_poller_error(
+                        "telegram_live_turn", retry_exc, label=f"safe_api:{method}:retry"
+                    )
+                    return {}
             _record_poller_error("telegram_live_turn", exc, label=f"safe_api:{method}")
             return {}
 

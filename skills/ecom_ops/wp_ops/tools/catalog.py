@@ -551,7 +551,7 @@ def _long_search_empty_hint(search: str, all_tokens: list[str]) -> str | None:
     if search and (len(all_tokens) >= 3 or len(search) > 30):
         return (
             "Inga produkter matchade den långa sökningen. "
-            "Prova kortare 1–3 nyckelord i search eller filtrera per category."
+            "Prova kortare 1–3 nyckelord i search, eller använd argumentet category (slug, t.ex. 'volvo')."
         )
     return None
 
@@ -567,6 +567,8 @@ def _long_search_empty_hint(search: str, all_tokens: list[str]) -> str | None:
             "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
             "search": {"type": "string", "description": "Kort söksträng med 1–3 nyckelord (max 80 tecken)."},
             "limit": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Max antal produkter att returnera (1–30, standard 15)."},
+            "category": {"type": "string", "description": "Valfri produktkategori (slug eller namn, t.ex. 'volvo') för att lista alla produkter i en kategori."},
+            "page": {"type": "integer", "minimum": 1, "maximum": 50, "description": "Sidnummer för paginering (standard 1). Använd med category för att gå igenom hela kategorin."},
         },
         "additionalProperties": False,
     },
@@ -587,13 +589,13 @@ def handle_list_products(tools: Any, ctx: ToolContext, arguments: dict[str, Any]
     raw_search = arguments.get("search", "")
     if raw_search is not None and not isinstance(raw_search, str):
         err = error_payload("InvalidToolArguments")
-        err["hint"] = "search måste vara en kort textsträng (1–3 nyckelord, max 80 tecken) eller category-filtrering."
+        err["hint"] = "search måste vara en kort textsträng (1–3 nyckelord, max 80 tecken). Använd argumentet category för kategorilistning."
         return ToolOutput(err, site_id)
     if isinstance(raw_search, str) and len(raw_search) > 80:
         err = error_payload("InvalidToolArguments")
         err["hint"] = (
             "search är längre än 80 tecken. Använd en kortare sökning med 1–3 nyckelord "
-            "(t.ex. 'toyota corolla') eller filtrera per category."
+            "(t.ex. 'toyota corolla') eller använd argumentet category (slug)."
         )
         return ToolOutput(err, site_id)
     search = (raw_search or "").strip()
@@ -602,14 +604,62 @@ def handle_list_products(tools: Any, ctx: ToolContext, arguments: dict[str, Any]
     if type(raw_limit) is not int or raw_limit < 1 or raw_limit > 30:
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
     limit = raw_limit
+
+    raw_category = arguments.get("category", "")
+    if raw_category is not None and (not isinstance(raw_category, (str, int)) or isinstance(raw_category, bool)):
+        return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+    category = str(raw_category or "").strip().strip("/")
+    if len(category) > 80 or "\x00" in category:
+        return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+    raw_page = arguments.get("page", 1)
+    if type(raw_page) is not int or raw_page < 1 or raw_page > 50:
+        return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+    page = raw_page
+
+    def _resolve_category(client: Any) -> tuple[int | None, bool]:
+        """Return (category_id, unresolved) for ``category``."""
+        if not category:
+            return None, False
+        if category.isdigit():
+            return int(category), False
+        try:
+            cid = client.find_category_id(category)
+        except Exception as exc:
+            logger.debug("Woo category lookup failed for %s: %s", site_id, type(exc).__name__)
+            cid = None
+        return cid, cid is None
+
+    def _extra_list_kwargs(cat_id: int | None) -> dict[str, Any]:
+        """Only pass page/category when used, keeping simple client stubs compatible."""
+        extra: dict[str, Any] = {}
+        if page > 1:
+            extra["page"] = page
+        if cat_id is not None:
+            extra["category"] = cat_id
+        return extra
+
+    def _paged(payload: dict[str, Any], items: list[Any]) -> dict[str, Any]:
+        payload["page"] = page
+        payload["has_more"] = len(items) >= limit
+        if category:
+            payload["category"] = category
+            if payload["has_more"]:
+                payload["next_page"] = page + 1
+        return payload
     fallback_query, distinctive_tokens, all_tokens = _distinctive_search_plan(search)
     retry_limit = max(limit, 20)
 
     if not _rest_reads_allowed():
         client = tools._mock_woo_client()
-        rows = client.list_products(per_page=limit, search=search or None)
+        cat_id, cat_unresolved = _resolve_category(client)
+        if cat_unresolved:
+            rows = []
+        else:
+            rows = client.list_products(
+                per_page=limit, search=search or None, **_extra_list_kwargs(cat_id)
+            )
         used_fallback = False
-        if (not isinstance(rows, list) or not rows) and fallback_query:
+        if (not isinstance(rows, list) or not rows) and fallback_query and not category:
             used_fallback = True
             rows = client.list_products(per_page=retry_limit, search=fallback_query)
             if isinstance(rows, list) and rows:
@@ -624,6 +674,9 @@ def handle_list_products(tools: Any, ctx: ToolContext, arguments: dict[str, Any]
             "products": items,
             "live_calls": False,
         }
+        _paged(payload, items)
+        if cat_unresolved:
+            payload["hint"] = f"Kategorin '{category}' hittades inte. Prova ett annat slug/namn eller sök med search."
         if used_fallback and fallback_query:
             payload["search_fallback_query"] = fallback_query
         if not items:
@@ -633,11 +686,19 @@ def handle_list_products(tools: Any, ctx: ToolContext, arguments: dict[str, Any]
         return ToolOutput(payload, site_id=site_id)
 
     woo = tools._try_woo_client_read(site_obj)
+    cat_unresolved_live = False
     if woo is not None:
         try:
-            rows = woo.list_products(per_page=limit, search=search or None)
+            cat_id, cat_unresolved_live = _resolve_category(woo)
+            rows = (
+                []
+                if cat_unresolved_live
+                else woo.list_products(
+                    per_page=limit, search=search or None, **_extra_list_kwargs(cat_id)
+                )
+            )
             used_fallback = False
-            if (not isinstance(rows, list) or not rows) and fallback_query:
+            if (not isinstance(rows, list) or not rows) and fallback_query and not category:
                 used_fallback = True
                 rows = woo.list_products(per_page=retry_limit, search=fallback_query)
                 if isinstance(rows, list) and rows:
@@ -657,9 +718,26 @@ def handle_list_products(tools: Any, ctx: ToolContext, arguments: dict[str, Any]
                     "products": items,
                     "live_calls": True,
                 }
+                _paged(payload, items)
                 if used_fallback and fallback_query:
                     payload["search_fallback_query"] = fallback_query
                 return ToolOutput(payload, site_id=site_id)
+            if category and page > 1:
+                return ToolOutput(
+                    _paged(
+                        {
+                            "ok": True,
+                            "status": "listed",
+                            "site_id": site_id,
+                            "source": "woo_rest",
+                            "count": 0,
+                            "products": [],
+                            "live_calls": True,
+                        },
+                        [],
+                    ),
+                    site_id=site_id,
+                )
         except Exception as exc:
             logger.debug("Woo REST catalog list fallback triggered for %s: %s", site_id, exc)
 
@@ -667,14 +745,21 @@ def handle_list_products(tools: Any, ctx: ToolContext, arguments: dict[str, Any]
         ("wc_store_api", "/wp-json/wc/store/v1/products", False),
         ("wp_rest", "/wp-json/wp/v2/product", True),
     ):
+        base_params: dict[str, Any] = {"per_page": limit, "search": search or None}
+        if page > 1:
+            base_params["page"] = page
+        if category and source_name == "wc_store_api":
+            base_params["category"] = category
+        elif category:
+            continue
         rows = tools._safe_site_get_json(
             site_obj,
             endpoint,
-            params={"per_page": limit, "search": search or None},
+            params=base_params,
             use_wp_auth=use_auth,
         )
         used_fallback = False
-        if (not isinstance(rows, list) or not rows) and fallback_query:
+        if (not isinstance(rows, list) or not rows) and fallback_query and not category:
             used_fallback = True
             rows = tools._safe_site_get_json(
                 site_obj,
@@ -699,9 +784,28 @@ def handle_list_products(tools: Any, ctx: ToolContext, arguments: dict[str, Any]
                 "products": items,
                 "live_calls": True,
             }
+            _paged(payload, items)
             if used_fallback and fallback_query:
                 payload["search_fallback_query"] = fallback_query
             return ToolOutput(payload, site_id=site_id)
+
+    if category:
+        empty_payload: dict[str, Any] = {
+            "ok": True,
+            "status": "listed",
+            "site_id": site_id,
+            "source": "unavailable",
+            "count": 0,
+            "products": [],
+            "live_calls": True,
+        }
+        _paged(empty_payload, [])
+        if cat_unresolved_live:
+            empty_payload["hint"] = (
+                f"Kategorin '{category}' hittades inte. Prova category-slug från webbadressen "
+                "(/product-category/<slug>/) eller sök med search."
+            )
+        return ToolOutput(empty_payload, site_id=site_id)
 
     collected: dict[str, dict[str, Any]] = {}
     for candidate_path in ("/butikk/", "/shop/", "/", "/product-sitemap.xml"):

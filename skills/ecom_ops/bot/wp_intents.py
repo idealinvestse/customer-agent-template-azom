@@ -180,9 +180,15 @@ WP_CODE_INTENT_EXTRA: tuple[str, ...] = (
     r"(?:plugin(?:et|er|s)?|till[äa]gg(?:et|en)?)",
     r"(?:plugin|till[äa]gg)(?:et|s)?\s+(?:f[öo]r|med|som|kod|konflikt)",
     r"block(?:en|et|s)?",
+    r"(?:g[åa]\s+igenom|granska|kontrollera|korrekturl[äa]s\w*)\s+(?:alla|samtliga)\s+(?:\w+\s+){0,3}?"
+    r"produkt(?:er|sidor|texter)\w*",
+    r"felstavning\w*",
 )
 
 WP_FALLTHROUGH_EXTRA: tuple[str, ...] = (
+    r"(?:g[åa]\s+igenom|granska|kontrollera|korrekturl[äa]s\w*)\s+(?:alla|samtliga)\s+(?:\w+\s+){0,3}?"
+    r"produkt(?:er|sidor|texter)\w*",
+    r"felstavning\w*",
     r"(?:redigera|ändra|andra)\s+(?:en\s+|den\s+)?produkt(?:en|er|sid(?:a|an))?",
     r"(?:uppdatera|updatera)\s+(?:alla\s+|ett\s+|det\s+|mina\s+|v[åa]ra\s+)?"
     r"(?:plugin(?:et|er|s)?|till[äa]gg(?:et|en)?)",

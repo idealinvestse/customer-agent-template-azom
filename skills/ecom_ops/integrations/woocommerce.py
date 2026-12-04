@@ -635,6 +635,17 @@ class InMemoryWooTransport:
                         for r in rows
                         if str(r.get("slug") or "").strip().lower() == slug_q
                     ]
+                cat_q = str(params.get("category") or "").strip()
+                if cat_q:
+                    rows = [
+                        r
+                        for r in rows
+                        if any(
+                            str(c.get("id")) == cat_q
+                            for c in (r.get("categories") or [])
+                            if isinstance(c, dict)
+                        )
+                    ]
                 search = str(params.get("search") or "").lower()
                 if search:
                     rows = [
@@ -1055,6 +1066,7 @@ class WooCommerceClient:
         search: str | None = None,
         status: str = "publish",
         slug: str | None = None,
+        category: int | str | None = None,
     ) -> list[dict[str, Any]]:
         params: dict[str, Any] = {
             "per_page": max(1, min(int(per_page), 100)),
@@ -1065,6 +1077,8 @@ class WooCommerceClient:
             params["search"] = search
         if slug:
             params["slug"] = slug
+        if category not in (None, ""):
+            params["category"] = str(category)
         data = self.transport.request(
             "GET",
             self._url("/wp-json/wc/v3/products"),
@@ -1073,6 +1087,27 @@ class WooCommerceClient:
             timeout=self.timeout,
         )
         return data if isinstance(data, list) else []
+
+    def find_category_id(self, slug_or_name: str) -> int | None:
+        """Resolve a product category slug/name to its WooCommerce id (read-only)."""
+        needle = str(slug_or_name or "").strip().strip("/").lower()
+        if not needle:
+            return None
+        data = self.transport.request(
+            "GET",
+            self._url("/wp-json/wc/v3/products/categories"),
+            auth=self._auth(),
+            params={"search": needle, "per_page": 100},
+            timeout=self.timeout,
+        )
+        rows = [r for r in data if isinstance(r, dict)] if isinstance(data, list) else []
+        for row in rows:
+            if str(row.get("slug") or "").lower() == needle:
+                return int(row["id"]) if str(row.get("id") or "").isdigit() else None
+        for row in rows:
+            if str(row.get("name") or "").strip().lower() == needle:
+                return int(row["id"]) if str(row.get("id") or "").isdigit() else None
+        return None
 
     def list_all_products(
         self,
