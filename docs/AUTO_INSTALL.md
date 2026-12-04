@@ -110,15 +110,20 @@ sudo nano /opt/azom-agent/.env
 # Kontrollera systemstatus och hälsa
 sudo /opt/azom-agent/bin/systemcheck.sh --domain dashboard.azom.no
 sudo /opt/azom-agent/bin/healthcheck.sh --check-public
+sudo -u azom /opt/azom-agent/.venv/bin/python -m ecom_ops ops status
+sudo -u azom /opt/azom-agent/.venv/bin/python -m ecom_ops --actor oscar ops gc --dry-run
 
 # Om du la till Telegram-token i efterhand
 sudo systemctl enable --now azom-bot
 
-# Lokal och publik health
+# Lokal och publik health (plus Oscar-only /ops/runtime i dashboard)
 curl -fsS http://127.0.0.1:8080/health
 curl -fsS https://dashboard.azom.no/health
 # expect: {"ok": true, ...}
 ```
+
+> [!NOTE]
+> Systemd-installationen lagrar data i `/var/lib/azom` och loggar i `/var/log/azom`. Docker Compose (`azom-agent:3.0`) använder i stället `/app/.azom-data` — se [`DOCKER_CONFIG_OVERLAY.md`](DOCKER_CONFIG_OVERLAY.md).
 
 ## Gör / Gör inte
 

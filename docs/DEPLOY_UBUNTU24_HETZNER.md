@@ -6,6 +6,16 @@
 
 **I korthet:** Piloten körs på en Hetzner VPS med Ubuntu 26.04/24.04 (`dashboard.azom.no`, `95.217.216.3`). Installationsskriptet sätter upp venv, systemd, Caddy HTTPS och UFW på några minuter. Live-soak och FU9 auto-send kräver separata manuella godkännanden av Oscar och Jonatan.
 
+## Ordlista
+
+| Term | Betydelse |
+|------|-----------|
+| **CX22 / CPX21** | Rekommenderad Hetzner Cloud-VPS (2 vCPU, 4 GB RAM, 40 GB NVMe) för single-tenant pilot. |
+| **Reverse proxy** | Caddy (default) eller Nginx framför Flask/Waitress (`127.0.0.1:8080`) för TLS och `/metrics`-blockering (`403`). |
+| **`TRUSTED_PROXY_COUNT=1`** | Gör att `ProxyFix` litar på `X-Forwarded-*` från lokal reverse proxy. |
+| **Systemd vs Docker** | Systemd använder `/opt/azom-agent`, `/var/lib/azom`, `/var/log/azom`; Docker (`azom-agent:3.0`) använder `/app/.azom-data`. |
+| **Fail-closed** | I live-läge (`AZOM_USE_MOCK=0`) nekas Messenger/Telegram utan allowlist och actor-map. |
+
 ## Rekommenderad VPS-storlek
 
 | Scenario | Hetzner typ | Spec | ~pris/mån | När |
@@ -105,11 +115,11 @@ docker compose -f infrastructure/docker-compose.prod.yml up -d --build
 | Path | Innehåll |
 |------|----------|
 | `/opt/azom-agent` | Kod + `.venv` + `.env` (systemd) |
-| `/var/lib/azom` | `AZOM_DATA_DIR` för systemd: `cases.db`, `telegram_jobs.sqlite3`, `messenger_jobs.sqlite3`, `messenger_proposals.sqlite3`, `research_jobs.sqlite3`, `wp_change_ledger.sqlite3`, `seo_studio.sqlite3`, `shop_intel.sqlite3`, `oauth/`, `backups/` |
+| `/var/lib/azom` | `AZOM_DATA_DIR` för systemd: `cases.db`, `telegram_jobs.sqlite3`, `messenger_jobs.sqlite3`, `messenger_proposals.sqlite3`, `research_jobs.sqlite3`, `web_search_cache.sqlite3`, `wp_change_ledger.sqlite3`, `seo_studio.sqlite3`, `shop_intel.sqlite3`, `oauth/`, `backups/` |
 | `/app/.azom-data` | `AZOM_DATA_DIR` inuti Docker-containern (compose-volym) |
 | `/var/log/azom` | Loggar (systemd) |
-| `/etc/systemd/system/azom-*.{service,timer}` | 12 installerade enheter och timers |
-| `/etc/caddy/Caddyfile` | Caddy HTTPS reverse proxy-konfiguration |
+| `/etc/systemd/system/azom-*.{service,timer}` | 12 installerade enheter och timers (`7` `.service`, `5` `.timer`) |
+| `/etc/caddy/Caddyfile` | Caddy HTTPS reverse proxy-konfiguration (staging-mall `infrastructure/caddy/Caddyfile.staging.example` & `infrastructure/nginx/staging.azom.no.conf` ej provisionerade förrän Oscars ops-gate) |
 
 Basic Auth: användarnamn är alltid `jonatan` / `oscar`; lösen via `DASHBOARD_PASSWORD*` / `DASHBOARD_OSCAR_PASSWORD*`.
 
@@ -136,9 +146,11 @@ Basic Auth: användarnamn är alltid `jonatan` / `oscar`; lösen via `DASHBOARD_
 sudo /opt/azom-agent/bin/systemcheck.sh --domain dashboard.azom.no --expected-ip 95.217.216.3 --check-network
 sudo /opt/azom-agent/bin/healthcheck.sh --check-public
 
-# Status & timers
+# Status, timers & runtime-hälsa (Oscar: /ops/runtime i dashboard)
 systemctl status azom-dashboard caddy fail2ban
 systemctl list-timers 'azom-*' --no-pager
+sudo -u azom /opt/azom-agent/.venv/bin/python -m ecom_ops ops status
+sudo -u azom /opt/azom-agent/.venv/bin/python -m ecom_ops --actor oscar ops gc --dry-run
 
 # Logs
 journalctl -u azom-dashboard -f

@@ -2,14 +2,24 @@
 
 **Purpose:** Architecture, safety rails, and operator guide for Azom's integrated WordPress/WooCommerce SEO Studio (technical audits, on-page & media SEO, internal linking/cannibalization, Nordic strategies/campaigns, and anti-spam link-package order briefs).  
 **Audience:** Coding agents, developers, and internal operators (Jonatan & Oscar).  
-**Read this first:** [`CURRENT_STATE.md`](CURRENT_STATE.md), [`WORDPRESS_OPS.md`](WORDPRESS_OPS.md), [`WP_LIVE_BRIDGE_ARCHITECTURE.md`](WP_LIVE_BRIDGE_ARCHITECTURE.md), [`WP_SKILL_GUARDRAILS.md`](WP_SKILL_GUARDRAILS.md).
+**Read this first:** [`CURRENT_STATE.md`](CURRENT_STATE.md), [`SYSTEM_OVERVIEW.md`](SYSTEM_OVERVIEW.md), [`WORDPRESS_OPS.md`](WORDPRESS_OPS.md), [`WP_LIVE_BRIDGE_ARCHITECTURE.md`](WP_LIVE_BRIDGE_ARCHITECTURE.md), [`WP_SKILL_GUARDRAILS.md`](WP_SKILL_GUARDRAILS.md).
+
+## Glossary
+
+| Term | Meaning |
+|------|---------|
+| **SEO Audit (`seoa-*`)** | Technical, on-page, media, link-graph, cannibalization, GSC, Nordic parity, or deep-crawl audit stored in `seo_studio.sqlite3`. |
+| **SEO Fix / Batch (`seom-*` / `seob-*`)** | SHA-256-pinned preview plan for single metadata/alt updates (`seom-*`) or grouped audit batches (`seob-*`) applied by Oscar (`WP_OPS_ADMIN`) with Change Vault snapshots. |
+| **SEO Strategy / Campaign (`seos-*` / `seoc-*`)** | Localized SE/NO/DK keyword, pillar/cluster, and campaign blueprint optionally grounded in `seo_content_radar` research (`res-*`). |
+| **Link Package (`länkpaket`, `seol-*`)** | Anti-spam, anchor-mix-verified supplier order brief (`md`/`json`/`csv`) matched against vetted Nordic white-hat SEO shops; never places external purchases automatically. |
+| **Change Vault (`seo_meta` / `media_alt`)** | SQLite WAL ledger + pre/post snapshots (`wp_change_ledger.sqlite3`) supporting single `chg-*` and `batch_id` rollback. |
 
 ## Översikt (Overview)
 
 SEO Studio ger Azom ett komplett, mock-first och HITL-skyddat arbetsflöde för organisk tillväxt på `azom.se`, `azom.no` och `azom.dk`:
 
 1. **Teknisk SEO-audit (`seoa-*`), Deep Crawl, Nordisk Paritet & Audit-diff:** HTML `<head>`, titel, metabeskrivning, meta robots, canonical, Open Graph/Twitter, JSON-LD (`Product`, `Offer`, `BreadcrumbList`, `Organization`, `FAQPage`), `robots.txt`, XML-sitemap, begränsad multi-page deep crawl (`scope="deep_crawl"`), `blog_public`, permalänkar, SE/NO/DK `hreflang`-reciprocitet & nordisk paritetsmatris (`/seo/parity`), samt audit-diff trend (`score_delta`, nya och lösta fynd).
-2. **On-Page, Bild-SEO (`seom-*`) & Batchplaner (`seob-*`):** Detekterar aktivt SEO-plugin (`yoast`, `rankmath`, `aioseo`, `seopress`, `none`) via `azom-ops-bridge` v1.2.0 (`includes/class-seo.php`), granskar produkter, sidor, inlägg och mediabibliotekets alt-texter/filnamn/dimensioner och skapar SHA-256-låsta enskilda planer (`seom-*`) eller grupperade batchplaner (`seob-*`, `media_alt`/`seo_meta`/`all`) med SERP-förhandsvisning, full Change Vault-snapshot och enskild eller batchvis `batch_id`-återställning.
+2. **On-Page, Bild-SEO (`seom-*`) & Batchplaner (`seob-*`):** Detekterar aktivt SEO-plugin (`yoast`, `rankmath`, `aioseo`, `seopress`, `none`) via `azom-ops-bridge` v2.2.0 (`includes/class-seo.php`), granskar produkter, sidor, inlägg och mediabibliotekets alt-texter/filnamn/dimensioner och skapar SHA-256-låsta enskilda planer (`seom-*`) eller grupperade batchplaner (`seob-*`, `media_alt`/`seo_meta`/`all`) med SERP-förhandsvisning, full Change Vault-snapshot och enskild eller batchvis `batch_id`-återställning.
 3. **Internlänkar, kannibalisering & valfri read-only GSC:** Bygger en intern länkgraf, hittar föräldralösa sidor (orphans), svaga ankartexter och URL:er som konkurrerar om samma fokusfras/slug. Med opt-in `AZOM_GSC_ENABLED=1` (isolerad `webmasters.readonly` OAuth-scope, `AZOM_GSC_KILL` av) hämtas även read-only Google Search Console quick-wins (strike-distance pos 4–15, låg CTR, sökordskannibalisering).
 4. **Nordiska SEO-strategier (`seos-*`), kampanjer (`seoc-*`), autonom SEO-pipeline & veckovis SEO+plugin-driftdigest (`/seo/digest`):** Kombinerar sajt-audit, WooCommerce-katalog, valfri read-only GSC, GA4 landningssidor, Google Ads söktermer och PII-fri `seo_content_radar`-webbresearch (`research_bridge.py` / `res-*`), samt komplett autonom pipeline (`run_seo_autopilot` / `wp_seo_autopilot` / `/seo autopilot` / `POST /seo/autopilot`: audit → SERP-research → strategi → kampanj → valda nordiska SEO-butiker → beställningsklart `seol-*`-utkast) och samlad veckovis SEO + plugin-driftöversikt (`ecom_ops.seo.digest.build_seo_plugin_drift_digest` / `wp_seo_drift_digest`) kopplad till WooCommerce funnel-kanarier (`/`, `/shop/`, `/cart/`, `/checkout/`).
 5. **Kvalitetssäkrade nordiska SEO-butiker (`vendors.py`, `/seo/vendors`), länkpaket-beställare (`länkpaket`, `seol-*`), verifiering & kumulativ ankartextmix:** Utvärderar verifierade nordiska white-hat-plattformar (`bazoom`, `whitepress`, `linkhouse`, `prnews`, `getfluence`, `seeders`) med `seo_vendor_vetting`-research, 0–100-rubrik, 7 hårda anti-PBN-avslag, SEK-golv (`SE/DK >= 1 200 SEK/länk`, `NO >= 1 800 SEK/länk` — rekommenderar färre länkar hellre än billiga PBN:er) och nordiska märkningsregler (`Annons`/`Annonse`/`Annonce`). Genererar och låter redigera utkast för leverantörsklara beställningsunderlag (export som Markdown, JSON och CSV) med per-paket- och sajtövergripande kumulativa anti-spam-guardrails, leveransregistrering (`record_link_delivery`), read-only länkverifiering (`verify_link_package`) och strikt HITL-godkännande av Oscar. Systemet gör **aldrig** automatiska eller tysta externa inköp.
@@ -18,13 +28,13 @@ SEO Studio ger Azom ett komplett, mock-first och HITL-skyddat arbetsflöde för 
 
 | Lager | Modul / Fil | Ansvar |
 |-------|-------------|--------|
-| Companion Bridge (PHP v1.2.0) | `wordpress-plugin/azom-ops-bridge/includes/class-seo.php`, `class-plugins.php` | HMAC-autentiserade `/azom-ops/v1/seo/{overview,entities,meta,media}` med meta-allowlist, `expected_before_sha256`, cache-flush + WooCommerce funnel-kanarier (`/`, `/shop/`, `/cart/`, `/checkout/`) vid pluginuppdatering |
+| Companion Bridge (PHP v2.2.0) | `wordpress-plugin/azom-ops-bridge/includes/class-seo.php`, `class-plugins.php`, `class-staging.php` | HMAC-autentiserade `/azom-ops/v1/seo/{overview,entities,meta,meta/batch,media,media/batch,redirects,diagnostics}` med meta-allowlist, `expected_before_sha256`, cache-flush + WooCommerce funnel-kanarier (`/`, `/shop/`, `/cart/`, `/checkout/`) vid pluginuppdatering |
 | Python Bridge, GSC & WP/Woo-klienter | `skills/ecom_ops/integrations/wp/bridge_client.py`, `integrations/gsc.py`, `wordpress.py`, `woocommerce.py` | `seo_overview`, `seo_entities`, `seo_update_meta`, `seo_media_inventory`, `seo_update_media`, read-only `GoogleSearchConsoleClient` (`webmasters.readonly`), `canary_paths`/`canary_results` |
-| SEO Studio kärnmotor, vendors, research-brygga & digest | `skills/ecom_ops/seo/{models,policy,technical,content_audit,planner,store,vendors,research_bridge,service,digest}.py` | `SeoStudioService` (audits, `seom-*`, `seob-*` batch, GSC quick-wins, nordisk paritet, deep crawl, audit diff, kvalitetssäkrade SEO-butiker `vet_link_vendors`/`select_link_package_vendor`, autonom SEO-pipeline `run_seo_autopilot`, utkastredigering/leverans/verifiering/kumulativ mix), `build_seo_plugin_drift_digest`, SQLite WAL `AZOM_DATA_DIR/seo_studio.sqlite3` (`0o600`) |
+| SEO Studio kärnmotor, vendors, research-brygga & digest | `skills/ecom_ops/seo/{models,constants,policy,technical,html_audit,crawl_audit,content_audit,planner,store,vendors,research_bridge,service,service_audits,service_campaigns,service_proposals,digest}.py` | `SeoStudioService` (audits, `seom-*`, `seob-*` batch, GSC quick-wins, nordisk paritet, deep crawl, audit diff, kvalitetssäkrade SEO-butiker `vet_link_vendors`/`select_link_package_vendor`, autonom SEO-pipeline `run_seo_autopilot`, utkastredigering/leverans/verifiering/kumulativ mix), `build_seo_plugin_drift_digest`, SQLite WAL `AZOM_DATA_DIR/seo_studio.sqlite3` (`0o600`) |
 | Change Vault & Rollback | `skills/ecom_ops/wp_ops/{change_ledger,rollback_service}.py` | `category="seo_meta"` och `category="media_alt"` snapshots med `batch_id` + driftkontroll + enskild och batchvis återställning |
-| WP Agent Tools & Playbooks | `skills/ecom_ops/wp_ops/tools/seo.py`, `playbooks.py` | 8 `wp_seo_*`-verktyg (`capability_group="seo"`, `TOOL_REGISTRY=77`, inkl. `wp_seo_autopilot` & `wp_seo_link_package(mode="vendors")`), 4 SEO-playbooks (`PLAYBOOK_TOPICS=20`) |
+| WP Agent Tools & Playbooks | `skills/ecom_ops/wp_ops/tools/seo.py`, `playbooks.py` | **11** `wp_seo_*`-verktyg (`capability_group="seo"`, del av `TOOL_REGISTRY=80`, inkl. `wp_seo_list_vendors`, `wp_seo_verify_link_package`, `wp_seo_anchor_mix`, `wp_seo_autopilot`), 4 SEO-playbooks (`PLAYBOOK_TOPICS=23`) |
 | Bot & Slash-kommandon | `skills/ecom_ops/bot/seo_handlers.py`, `handlers.py`, `chat_agent.py`, `wp_turn.py`, `dashboard_links.py` | `/seo ...` (inkl. `batch|gsc|parity|diff|digest|verify|vendors|autopilot`), URL-navigeringskort (Telegram + Messenger), `SEO_INTENT_RE`, kollisionsskydd |
-| Dashboard `/seo` | `infrastructure/dashboard/seo_routes.py`, `templates/seo/*.html` | Dedikerad toppnavigering under Tillväxt (`/seo`, `/seo/vendors`, `/seo/parity`, `/seo/digest`, `/seo/strategies`, `/seo/campaigns`, `/seo/link-packages`), `POST /seo/autopilot`, `POST /seo/link-packages/<id>/vendor`, filter, SERP-förhandsvisning, Change Vault-länkar, strikt CSP & CSRF |
+| Dashboard `/seo` | `infrastructure/dashboard/seo/{__init__,common,audit_routes,proposal_routes,campaign_routes}.py` (+ `seo_routes.py` fasad), `templates/seo/*.html` | Dedikerad toppnavigering under Tillväxt (**23** routes: `/seo`, `/seo/vendors`, `/seo/parity`, `/seo/digest`, `/seo/strategies`, `/seo/campaigns`, `/seo/link-packages`), `POST /seo/autopilot`, `POST /seo/link-packages/<id>/vendor`, filter, SERP-förhandsvisning, Change Vault-länkar, strikt CSP & CSRF |
 | CLI | `skills/ecom_ops/cli.py` | `python -m ecom_ops seo ...` |
 
 ## Fail-Closed Env-gates & Kill-switches
@@ -78,24 +88,30 @@ Alla live-flaggor är skyddade i `PROTECTED_OVERLAY_KEYS` (`skills/ecom_ops/runt
 - `/seo strategy <ämne>` · `/seo campaign <namn>` · `/seo links <mål> [budget] [antal]`
 - `/seo plans [site-id]` · `/seo plan <id>` — SHA-256-förhandsvisning + kanalneutrala läs-/navigeringskort (`Öppna i SEO Studio`, `Öppna SEO-butiker`, `Öppna länkpaket`, `Granska i Change Vault`, `Öppna /wp/<site>/plugins` för Telegram + Messenger — utför aldrig skrivningar)
 
-### WP Agent-verktyg (`capability_group="seo"`, 8 verktyg i `TOOL_REGISTRY=77`)
+### WP Agent-verktyg (`capability_group="seo"`, **11** verktyg i `TOOL_REGISTRY=80`)
 
-- `wp_seo_audit` (även i driftloopen via `_BRIDGE_READ_TOOLS`; stödjer `scope`: `site`, `technical`, `page`, `product`, `media`, `links`, `cannibalization`, `gsc`, `parity`, `deep_crawl` + `include_diff=True`)
+- `wp_seo_audit` (även i driftloopen via `WP_TOOL_NAMES`; stödjer `scope`: `site`, `technical`, `page`, `product`, `media`, `links`, `cannibalization`, `gsc`, `parity`, `deep_crawl` + `include_diff=True`)
 - `wp_seo_plan_meta` (förhandsvisningsplan `seom-*`, körs aldrig i chatt)
 - `wp_seo_batch_plan` (förhandsvisningsbatch `seob-*` från audit, staging: `WP_OPS_OPERATE` / prod: `WP_OPS_ADMIN`, körs aldrig i chatt)
 - `wp_seo_drift_digest` (read-only veckovis SEO + plugin-driftdigest, `WP_OPS_READ`)
 - `wp_seo_strategy` (`seos-*`) · `wp_seo_campaign` (`seoc-*`)
+- `wp_seo_list_vendors` (read-only utvärdering av nordiska SEO-butiker, `parallel_safe=True`)
+- `wp_seo_verify_link_package` (read-only verifiering av `seol-*`, `parallel_safe=True`)
+- `wp_seo_anchor_mix` (read-only kontroll av sajtövergripande kumulativ ankartextmix, `parallel_safe=True`)
 - `wp_seo_link_package` (`mode="create"|"verify"|"cumulative"|"vendors"` → `seol-*`, kvalitetssäkrade nordiska SEO-butiker, verifiering & kumulativ ankartextmix, köper aldrig externt)
 - `wp_seo_autopilot` (`WP_OPS_READ` + `MARKETING_SUGGEST`/`MARKETING_MUTATE`, deep phase → audit + SERP-research + `seos-*` + `seoc-*` + valda SEO-butiker + `seol-*`-utkast, alltid `executed=False`, `external_order_placed=False`, `approval_required=True`)
 
 Tillhörande 4 playbooks via `wp_playbook(topic=...)`: `seo_technical_and_onpage`, `seo_product_and_media`, `seo_strategy_and_campaigns`, `seo_link_packages`. Skillkort: [`skills/wordpress-seo/SKILL.md`](../skills/wordpress-seo/SKILL.md).
 
-### CLI-exempel (mock)
+### CLI-exempel (mock — 19 subkommandon i `seo`)
 
 ```bash
 python -m ecom_ops --mock --actor jonatan seo audit --site mock-shop
 python -m ecom_ops --mock --actor jonatan seo audit --site mock-shop --scope media
 python -m ecom_ops --mock --actor jonatan seo audit --site mock-shop --scope cannibalization
+python -m ecom_ops --mock --actor jonatan seo audits --site mock-shop
+python -m ecom_ops --mock --actor jonatan seo diagnostics --site mock-shop
+python -m ecom_ops --mock --actor jonatan seo redirects --site mock-shop
 python -m ecom_ops --mock --actor jonatan seo gsc --site mock-shop
 python -m ecom_ops --mock --actor jonatan seo parity --site mock-shop
 python -m ecom_ops --mock --actor jonatan seo deep-crawl --site mock-shop --max-pages 5

@@ -4,6 +4,13 @@
 **Audience:** Oscar.  
 **Read this first:** [`memory-hygiene.md`](memory-hygiene.md).
 
+## Ordlista
+
+| Term | Betydelse |
+|------|-----------|
+| **Förslagslista** | Väntande arkiverings- eller underhållsförslag som kräver ett uttryckligt mänskligt ja innan något rörs. |
+| **Arkiv** | Flytta eller märk som arkiverad enligt [`memory-hygiene.md`](memory-hygiene.md); radera inte automatiskt. |
+
 Inga minnen, databaser eller workspace-filer har raderats av uppgraderingen.
 
 ## Beslut 2026-11-22

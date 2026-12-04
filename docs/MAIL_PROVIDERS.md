@@ -48,7 +48,7 @@ Krävs:
 Antingen:
 
 1. **App-lösenord** — `MAIL_PASSWORD` (+ användare/from), SMTP/IMAP-defaults om host saknas, **eller**
-2. **OAuth2 / XOAUTH2** — `MAIL_OAUTH_*` och/eller dashboard browser consent → tokens i `AZOM_DATA_DIR/oauth/gmail.json`.
+2. **OAuth2 / XOAUTH2** — `MAIL_OAUTH_*` och/eller dashboard browser consent → tokens i `AZOM_DATA_DIR/oauth/gmail.json` (`/var/lib/azom/oauth/gmail.json` i systemd; `/app/.azom-data/oauth/gmail.json` i Docker).
 
 Dashboard: `/oauth/gmail/start` (se [`V2_OAUTH_GMAIL.md`](V2_OAUTH_GMAIL.md)).  
 Refresh-token persisteras vid förnyelse; utgångna tokens är härdade i v2.3.

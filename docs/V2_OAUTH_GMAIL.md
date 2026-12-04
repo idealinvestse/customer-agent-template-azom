@@ -46,8 +46,8 @@ När `AZOM_USE_MOCK=1` sparar `/oauth/gmail/start` mock-tokens utan att anropa G
 
 1. Registrera redirect URI i Google Cloud Console (OAuth 2.0 Web client).
 2. Sätt `MAIL_OAUTH_REDIRECT_URI` till publika HTTPS-callback.
-3. Dashboard lyssnar på `127.0.0.1:8080`; proxya `/oauth/gmail/*` till Flask.
-4. Systemd-data: tokens landar under `/var/lib/azom/oauth/`.
+3. Dashboard lyssnar på `127.0.0.1:8080`; proxya `/oauth/gmail/*` till Flask (`TRUSTED_PROXY_COUNT=1`).
+4. Data på disk: tokens landar under `/var/lib/azom/oauth/gmail.json` i systemd och `/app/.azom-data/oauth/gmail.json` i Docker Compose.
 
 ## Säkerhet
 

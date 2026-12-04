@@ -6,20 +6,33 @@
 
 **I korthet:** Spårbarhet ingår. Kundmejl har retention, Oscar kan exportera och radera, och tokens ligger i datakatalogen med snäv behörighet. En färdig DPIA är fortfarande Oscars, inte något en kodändring får bocka av.
 
-**Senast uppdaterad:** 2026-08-15 · **Ansvarig:** Oscar (full_admin)  
+**Senast uppdaterad:** 2026-12-03 · **Ansvarig:** Oscar (full_admin)  
 **Obs:** Full DPIA vid pilotstart är fortfarande ett mänskligt ägarskap — markera inte som klar i kod-PRs.
+
+## Ordlista
+
+| Term | Betydelse |
+|------|-----------|
+| **Behandlingsregister (Art 30)** | Förteckning över personuppgiftsbehandlingar, laglig grund, lagringstid och lagringsplats. |
+| **DPIA** | Data Protection Impact Assessment (konsekvensbedömning). Slutförs av Oscar före live-skarpdrift, aldrig av en kod-PR. |
+| **Fail-closed** | I drift (`AZOM_USE_MOCK=0`) nekar tom allowlist eller actor-map all åtkomst. |
+| **Zero-PII** | Teknisk spärr (`OutboundQueryFirewall`, `shop_intel`-insamlare) som blockerar namn, e-post, telefon, adress och order-id innan data lämnar värden. |
+| **Systemd vs Docker-sökväg** | I systemd-drift lagras data i `/var/lib/azom`; i Docker-drift (`docker-compose.prod.yml`) ligger datavolymen i `/app/.azom-data`. |
 
 ## Behandlingsregister (Art 30)
 
 | Behandling | Syfte | Rättslig grund | Lagringstid | Plats |
 |------------|-------|----------------|-------------|-------|
-| Kundmail (inbound) | Support-ärendehantering | Legitimt intresse (Art 6(1)(f)) | 90 dagar efter close **eller** replied | `/var/lib/azom/cases.db` (Hetzner EU) |
+| Kundmail (inbound) | Support-ärendehantering | Legitimt intresse (Art 6(1)(f)) | 90 dagar efter close **eller** replied | `/var/lib/azom/cases.db` (Hetzner EU; `/app/.azom-data/` i Docker) |
 | Kundmail-utkast (LLM) | Draft-generering | Legitimt intresse | 90 dagar efter close **eller** replied | Som ovan |
 | Order-data (Woo API) | Order-sanning i svar | Legitimt intresse | Ephemeral (ej lagrat) | Woo-host (kundens infra) |
-| Telemetry (användning) | Budget/KPI-mätning | Legitimt intresse | 90 dagar raw, 12 mån aggr | `/var/lib/azom/telemetry.jsonl` |
-| Audit-log | Spårbarhet | Legitimt intresse | 12 mån | `/var/lib/azom/audit.jsonl` |
+| Telemetry (användning) | Budget/KPI-mätning | Legitimt intresse | 90 dagar raw, 12 mån aggr (roteras/gzippas av `ops gc`) | `/var/lib/azom/telemetry.jsonl` |
+| Audit-log | Spårbarhet | Legitimt intresse | 12 mån (roteras/gzippas av `ops gc`) | `/var/lib/azom/audit.jsonl` |
+| Telegram/Messenger-jobb | Kö, livestatus & förslag | Legitimt intresse | 7 dagar för avslutade jobb/inboxrader; `ops gc` rensar gammal media | `/var/lib/azom/telegram_jobs.sqlite3`, `messenger_jobs.sqlite3` |
+| SEO Studio (`seo_studio.sqlite3`) | Granskningar, Change Vault-batchar, strategier & länkpaket | Legitimt intresse | Lokal metadata utan kund-PII | `/var/lib/azom/seo_studio.sqlite3` |
+| Webshop Intelligence (`shop_intel`) | Zero-PII butiksarkitektur & säkerhetsdrift (`si-*`/`sid-*`/`sif-*`) | Legitimt intresse | 0 kund-PII; gamla körningar gallras av `ops gc` (`prune_shop_intel_runs`) | `/var/lib/azom/shop_intel.sqlite3` + `shop_intel_artifacts/` |
 | OAuth-tokens (Gmail) | Mail-anslutning | Samtycke (användare) | Tills revoke | `/var/lib/azom/oauth/gmail.json` |
-| OAuth-tokens (Google marketing) | Ads/GA4-läsningar | Samtycke (Oscar) | Tills revoke | `/var/lib/azom/oauth/google_marketing.json` |
+| OAuth-tokens (Google marketing / GSC) | Ads/GA4/GSC read-only-läsningar | Samtycke (Oscar) | Tills revoke | `/var/lib/azom/oauth/google_marketing.json` (och isolerad GSC-token) |
 | OAuth-tokens (ChatGPT) | Modellutkast via användarens ChatGPT-plan | Samtycke (Oscar som kontoägare) | Tills disconnect | `/var/lib/azom/model_oauth/` (0600, **undantagen vanlig backup**) |
 | xAI API-nyckel | Modellfallback | Berättigat intresse | I `.env`, inte i SQLite | Processmiljö |
 | OpenRouter API-nyckel | Modellfallback | Berättigat intresse | I `.env`, inte i SQLite | Processmiljö |
@@ -77,7 +90,8 @@
 - **Planmetadata:** `wp_review_plans.json` kan innehålla site-id, miljö, komponenttyp/slug, sammanfattning/kommentarer, status, kontrollresultat, hashar och tidsstämplar. Den ingår i agent-state-tarballen. Planens angivna giltighetstid är 12 timmar, men metadata tas inte automatiskt bort av den tiden.
 - **Workspace:** `wp_workspaces/<site-id>/<plan-id>/` innehåller kopierad källkod, arbetskopia, diff, manifest och kontrollartefakter. Backupscriptet exkluderar hela katalogen. Live SFTP-kopiering är read-only och avstängd tills dess separata serverkrav är uppfyllda.
 - **Backup/restore:** Efter återställning kan planmetadata finnas kvar utan workspace. Vid nästa åtkomst markeras en sådan plan `not_resumable`; den kan visas men kontroller, preview och staging kan inte återupptas från den. Vanlig backup är inte en verifierad eller extern WordPress-backup.
-- **Retention:** Planmetadata kan ligga kvar tills Azoms ordinarie datarensning eller backupretention tar bort den. Workspace-rensning efter TTL sker genom planens expiration-flöde; TTL ensam är inte en garanti om körd rensning.
+- **Retention:** Planmetadata kan ligga kvar tills Azoms ordinarie datarensning eller backupretention tar bort den. Utgångna `wr-*`-arbetsytor (efter grace-period), `pv-*`, gammal media och utgångna förslag rensas av `ops gc`.
+- **Staging-skydd & anonymisering:** När Oscar provisionerar en live staging-kopia via `bin/wp-staging-sync.sh --execute --anonymize-customers` avidentifieras kunddata, och MU-pluginet `azom-staging-guard` v1.0.0 stoppar utgående `wp_mail`, neutraliserar WooCommerce-mejl/webhooks, döljer betalväxlar och sätter `noindex`.
 
 ## Rättigheter för registrerade (Art 15–22)
 
@@ -112,7 +126,7 @@ Kundmail behandlas baserat på legitimt intresse (Art 6(1)(f)) — Azom har legi
 - **Kryptering i transit:** TLS för alla API-anrop (Woo, OpenRouter, Telegram, Gmail)
 - **Kryptering i vila:** OAuth-tokens chmod 600; secrets.env chmod 600; DB på krypterad disk (Hetzner)
 - **Åtkomstkontroll:** RBAC (Jonatan viewer, Oscar full_admin), Basic Auth + rate-limit
-- **Audit-log:** Alla skriv-åtgärder loggas med actor (`/var/lib/azom/audit.jsonl`)
+- **Audit-log:** Alla skriv-åtgärder loggas med actor (`/var/lib/azom/audit.jsonl` i systemd, `/app/.azom-data/audit.jsonl` i Docker)
 - **Secret redaction:** `redact_secrets()` + explicit `SECRET_ENV_KEYS`-lista
 - **Retention:** 90 dagar för cases + telemetry; 12 mån för audit-log
 

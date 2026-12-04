@@ -4,7 +4,16 @@
 **Audience:** Developers and coding agents.  
 **Read this first:** [`DEVELOPER_GUIDE.md`](DEVELOPER_GUIDE.md), [`CURRENT_STATE.md`](CURRENT_STATE.md).
 
-**What you get:** Every operator command in one place: cases, mail, marketing, WordPress site ops, KPIs, and the launcher. Flags below are the ones `skills/ecom_ops/cli.py` actually accepts. The product tour is [`FUNKTIONER.md`](FUNKTIONER.md).
+**What you get:** Every operator command in one place: cases, mail, marketing, WordPress site ops (`38` `wp` subcommands), SEO Studio (`23` `seo` subcommands), Webshop Intelligence (`9` `shop-intel` subcommands), web search/research, KPIs, and the launcher. Flags below are the ones `skills/ecom_ops/cli.py` actually accepts. The product tour is [`FUNKTIONER.md`](FUNKTIONER.md).
+
+## Glossary
+
+| Term | Meaning |
+|------|---------|
+| **Mock mode** | `--mock` or `AZOM_USE_MOCK=1` — local mock integrations, no external network calls. |
+| **Null-send** | `--null-send` or `AZOM_NULL_SEND=1` — refuses customer mail and logs FU9 shadow decisions. |
+| **RBAC actor** | `--actor jonatan|oscar|agent` (mapped in `config/rbac.yaml`); controls read, operate, suggest, and admin permissions. |
+| **SHA-256 HITL pin** | Explicit `--expected-sha256` / `--base-sha256` / `--work-sha256` hash confirmation required before applying or promoting approved changes. |
 
 ## Entry points
 
@@ -118,10 +127,10 @@ Runtime health snapshot and disk housekeeping (`skills/ecom_ops/runtime_health.p
 python -m ecom_ops ops status [--json]
 # expect: poller lease status, Telegram/Messenger queue counts, circuit breakers, ChatGPT OAuth TTL (no tokens), disk usage, and recent sanitized errors
 
-python -m ecom_ops ops gc --dry-run [--grace-hours 24] [--json]
+python -m ecom_ops ops gc --dry-run [--grace-hours 24] [--pv-max-age-hours 24] [--inbox-max-age-hours 24] [--proposal-max-age-hours 24] [--rotate-max-mb 10.0] [--json]
 # expect: dry-run counts for expired wr-* workspaces, untracked pv-* dirs, old inbox media, expired proposals, and log rotation; mutates nothing
 
-python -m ecom_ops --actor oscar ops gc [--grace-hours 24] [--json]
+python -m ecom_ops --actor oscar ops gc [--grace-hours 24] [--pv-max-age-hours 24] [--inbox-max-age-hours 24] [--proposal-max-age-hours 24] [--rotate-max-mb 10.0] [--json]
 # Oscar ADMIN: executes housekeeping (cleans expired wr-* dirs past grace period, untracked pv-*, old telegram/messenger inbox media, expired bot_proposals/wp_review_pins, expired/LRU web_search_cache.sqlite3 rows, expired non-pinned research_artifacts/res-*, and gzip-rotates telemetry.jsonl / audit.jsonl)
 ```
 
@@ -247,7 +256,7 @@ python -m ecom_ops --mock --actor jonatan marketing suggests deny --id <uuid>
 python -m ecom_ops --mock --actor jonatan marketing suggests approve --id <uuid>
 # approve requires kill-switch unset + ads_mutate_enabled (negatives: Jonatan; else Oscar)
 python -m ecom_ops --mock --actor jonatan marketing mp-queue --name purchase --payload-json '{}'
-python -m ecom_ops --mock --actor jonatan marketing merchant-queue --offer-id SKU-1 --title "…"
+python -m ecom_ops --mock --actor jonatan marketing merchant-queue --offer-id SKU-1 [--title "…"] [--op upsert|delete]
 python -m ecom_ops --mock marketing research --topic "Google Ads Consent Mode v2 SE" [--depth quick|standard|deep] [--wait]
 ```
 
@@ -273,7 +282,11 @@ python -m ecom_ops --mock --actor jonatan wp change-show --id mock-staging --cha
 python -m ecom_ops --mock --actor oscar wp rollback --id mock-staging --change chg-aaaaaaaaaaaa [--execute --expected-sha256 <64-hex>]
 python -m ecom_ops --mock --actor oscar wp rollback-batch --id mock-staging --batch seob-aaaaaaaaaaaa [--execute [--confirm-batch-id seob-aaaaaaaaaaaa]]
 python -m ecom_ops --mock --actor jonatan wp bridge-health --id mock-staging
-python -m ecom_ops --mock --actor oscar wp cache-flush --id mock-staging
+python -m ecom_ops --mock --actor jonatan wp bridge-capabilities --id mock-staging
+python -m ecom_ops --mock --actor jonatan wp bridge-revisions --id mock-staging [--post-id 123]
+python -m ecom_ops --mock --actor jonatan wp bridge-diag --id mock-staging [--kind woo-config|woo-diag|perf|cron|logs|security|seo] [--checksums]
+python -m ecom_ops --mock --actor jonatan wp bridge-jobs --id mock-staging [--job-id <job_id>]
+python -m ecom_ops --mock --actor oscar wp cache-flush --id mock-staging [--scope all|urls|post_ids] [--urls "..."] [--post-ids "..."]
 python -m ecom_ops --mock --actor oscar wp bridge-maintenance --id mock-staging --enabled 1|0|on|off [--duration 300]
 python -m ecom_ops --mock --actor jonatan wp bridge-translations --id mock-staging [--post-id 123]
 python -m ecom_ops --mock --actor oscar wp deploy-live --id mock-staging --plan wr-aaaaaaaaaaaa --base-sha256 <64-hex> --work-sha256 <64-hex> [--transport auto|bridge|sftp_deploy]
@@ -297,7 +310,7 @@ python -m ecom_ops --mock --actor oscar wp plugins-recovery --id mock-staging --
 python -m ecom_ops --mock --actor oscar wp plugins-recovery --id mock-staging --execute --plan plr-aaaaaaaaaaaa --expected-sha256 <64-hex>
 ```
 
-Telegram and Messenger WordPress conversations use the same registered site ids. Use `/wp sites` to list sites visible under `WP_OPS_READ`, `/wp use <site-id>` to set the current conversation site, `/wp staging [site-id]` to inspect paired staging safety and promotion queues, `/wp plans [site-id]` / `/wp plan <wr-id>` to view 4-stage pipeline status, and `/wp clear` to clear context. Hash-pinned staging callbacks are `wpreview:stg_push:<wr-*>` (Oscar `WP_OPS_ADMIN` + `CODE_EDIT`), `wpreview:stg_ok:<wr-*>` (Jonatan or Oscar, `WP_OPS_READ`), and `wpreview:stg_no:<wr-*>` (Jonatan or Oscar, `WP_OPS_READ`); there is zero 1-tap production promotion callback in chat. Natural-language requests can use the named site-status, backup-status, security-findings, open-operations, `wp_staging_status`, and plan-preview tools. Each drift turn is limited to 3 WordPress tool calls, 30 seconds of tool execution, 4 KB per result, and 10 KB combined. Plan previews are stored with a digest for 12 hours but remain non-executable and cannot be approved while the update and restore adapters are unavailable.
+Telegram and Messenger WordPress conversations use the same registered site ids. Use `/wp sites` to list sites visible under `WP_OPS_READ`, `/wp use <site-id>` to set the current conversation site, `/wp staging [site-id]` to inspect paired staging safety and promotion queues, `/wp plans [site-id]` / `/wp plan <wr-id>` to view 4-stage pipeline status, and `/wp clear` to clear context. Hash-pinned staging callbacks are `wpreview:stg_push:<wr-*>` (Oscar `WP_OPS_ADMIN` + `CODE_EDIT`), `wpreview:stg_ok:<wr-*>` (Jonatan or Oscar, `WP_OPS_READ`), and `wpreview:stg_no:<wr-*>` (Jonatan or Oscar, `WP_OPS_READ`); there is zero 1-tap production promotion callback in chat. Natural-language requests can use the named site-status, backup-status, security-findings, open-operations, `wp_staging_status`, and plan-preview tools. Each drift turn has a soft base of 3 WordPress tool calls, 30 seconds of tool execution, 4 KB per result, and 10 KB combined (`DynamicLoopController` may extend up to 6 calls / 45s / 20 KB on verified progress). Plan previews are stored with a digest for 12 hours but remain non-executable and cannot be approved while the update and restore adapters are unavailable.
 
 **4-Stage Staging-First Promotion:** When `AZOM_WP_STAGING_FIRST_REQUIRED=1` (default), `wp deploy-live` against a production site and legacy `fe-*` `wp file-apply` against production fail closed (`StagingApprovalRequired`). Use `wp staging-status` → `wp staging-deploy` (Oscar `WP_OPS_ADMIN` + `CODE_EDIT`, live requires `AZOM_WP_STAGING_DEPLOY_ENABLED=1`) → `wp staging-approve` / `wp staging-reject` (Jonatan or Oscar `WP_OPS_READ`, never `agent`; `--rollback` requires Oscar `WP_OPS_ADMIN`) → `wp promote` (Oscar `WP_OPS_ADMIN` + `CODE_EDIT`, live requires `AZOM_WP_LIVE_DEPLOY_ENABLED=1`; `--publish-page` also requires `AZOM_WP_ALLOW_PROD_PAGE_PUBLISH=1`). Any edit to `work_sha256` automatically invalidates prior staging approval. See [`WORDPRESS_OPS.md`](WORDPRESS_OPS.md) and [`runbooks/wp-ops-staging-mirror.md`](runbooks/wp-ops-staging-mirror.md).
 
@@ -356,6 +369,8 @@ python -m ecom_ops --mock --actor jonatan seo fixes [--site mock-shop] [--status
 python -m ecom_ops --mock --actor jonatan seo batches [--site mock-shop] [--limit 20] [--table | --format json|table]
 python -m ecom_ops --mock --actor jonatan seo batch-propose --site mock-shop --audit seoa-aaaaaaaaaaaa [--scope all|media_alt|seo_meta] [--limit 20]
 python -m ecom_ops --mock --actor oscar seo batch-apply --site mock-shop --batch seob-aaaaaaaaaaaa --expected-sha256 <64-hex>
+python -m ecom_ops --mock --actor jonatan seo diagnostics --site mock-shop
+python -m ecom_ops --mock --actor jonatan seo redirects --site mock-shop
 python -m ecom_ops --mock --actor jonatan seo gsc [--site mock-shop] [--days 28] [--table | --format json|table]
 python -m ecom_ops --mock --actor jonatan seo parity [--site mock-shop] [--table | --format json|table]
 python -m ecom_ops --mock --actor jonatan seo diff [--site mock-shop] [--latest seoa-...] [--previous seoa-...]
@@ -423,6 +438,12 @@ python -m ecom_ops --mock --actor oscar shop-intel schedule-set [--site mock-sho
 | `AZOM_WP_STAGING_FIRST_REQUIRED=1` | Require Stage 3 human staging approval before any production promotion/deploy/page push/`fe-*` prod apply (process env only; default `1`) |
 | `AZOM_WP_STAGING_SAFETY_REQUIRED=1` | Require passing `GET /azom-ops/v1/staging/safety` + `home_host` pin before staging deploys (process env only; default `1`) |
 | `AZOM_WP_ALLOW_PROD_PAGE_PUBLISH=1` | Allow `--publish-page` on `wp promote` for `page_draft.json` (process env only; default `0`, otherwise `draft`) |
+| `AZOM_WP_BRIDGE_ENABLED=1` | Live `azom-ops-bridge` REST client gate (process env only; requires `AZOM_USE_MOCK=0`) |
+| `AZOM_WP_FILES_SSH=1` / `AZOM_WP_DEPLOY_SSH=1` | Read-only SFTP file reads / Oscar-gated deploy SFTP transport (process env only; default off) |
+| `AZOM_WP_LIVE_DEPLOY_ENABLED=1` / `AZOM_WP_DEPLOY_KILL=1` | Live Stage 4 prod deploy gate / emergency deploy kill-switch (process env only) |
+| `AZOM_WP_SANDBOX=1` / `AZOM_WP_LIVE_PREVIEW=1` | Opt-in loopback local WordPress sandbox / read-only live page HTML+CSS preview (process env only; default `0`) |
+| `AZOM_WP_PLUGIN_UPDATES_ENABLED=1` / `AZOM_WP_AUTOUPDATE_WRITE_ENABLED=1` / `AZOM_WP_RESTORE_ENABLED=1` / `AZOM_WP_PLUGIN_MUTATE_KILL=1` | Live plugin update, auto-update policy write, Bridge rollback, and emergency plugin-mutate kill-switch (process env only; default off) |
+| `AZOM_WPORG_INTEL=1` / `AZOM_NATIVE_TOOLS=1` | Opt-in WordPress.org plugin/theme metadata reads / native structured tool-calling payloads (default off) |
 | `WOO_SECRET_<SITE_ID_UPPER>` | Per-site WooCommerce REST key (`ck_...:cs_...`) for staging/site isolation (never falls back to prod creds) |
 
 ## Related
@@ -431,6 +452,7 @@ python -m ecom_ops --mock --actor oscar shop-intel schedule-set [--site mock-sho
 - Cases ops (Swedish): [`CASES.md`](CASES.md)
 - Mail setup (Swedish): [`MAIL_PROVIDERS.md`](MAIL_PROVIDERS.md)
 - WordPress site ops & Staging Mirror: [`WORDPRESS_OPS.md`](WORDPRESS_OPS.md) · [`runbooks/wp-ops-staging-mirror.md`](runbooks/wp-ops-staging-mirror.md)
+- SEO Studio (SE / NO / DK): [`SEO_STUDIO.md`](SEO_STUDIO.md)
 - Marketing Google: [`MARKETING_GOOGLE.md`](MARKETING_GOOGLE.md)
 - Web search & research: [`WEB_SEARCH_RESEARCH.md`](WEB_SEARCH_RESEARCH.md)
 - Webshop Intelligence: [`SHOP_INTEL.md`](SHOP_INTEL.md)

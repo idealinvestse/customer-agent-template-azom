@@ -6,6 +6,16 @@
 
 **What you get:** One ledger for Ads, GA4, and Woo revenue. Jonatan reads it and approves suggestions. Live reads are shipped. Changing a campaign, sending Measurement Protocol hits, or writing Merchant data stays off until Oscar enables that path. Woo revenue is the commerce number. Ads ROAS and GA revenue stay labeled as their own views.
 
+## Glossary
+
+| Term | Meaning |
+|------|---------|
+| **Commerce truth** | WooCommerce order revenue — never conflated with Ads-reported ROAS or modeled GA revenue. |
+| **Suggest queue (`marketing_suggests.jsonl`)** | Proposed negatives/bid/budget recommendations built from waste/pacing reports; requires explicit human approve/deny. |
+| **MER (Marketing Efficiency Ratio)** | Total Woo revenue divided by total Ads spend for the matching date window. |
+| **GAQL** | Google Ads Query Language used for live read-only Ads REST searches (`AZOM_USE_MOCK=0`). |
+| **Fail-closed allowlists** | Empty `AZOM_GA4_PROPERTY_IDS` or `AZOM_GADS_CUSTOMER_IDS` in live mode denies live reads. |
+
 ## Truth hierarchy (hard)
 
 1. **Woo order revenue** = commerce truth.  
@@ -18,14 +28,14 @@ Never invent metrics. Always cite source + date range. Do not collapse Ads+GA+Wo
 
 | Surface | What |
 |---------|------|
-| CLI | `python -m ecom_ops marketing …` (digest, health, waste, pacing, consistency, suggests, mutate, mp, mer) |
-| Dashboard | `/marketing` (Jonatan read); Oscar secrets + OAuth + probes |
-| Bot | Read-only marketing snapshot; mutate only via explicit approve |
-| Probes | `ga4`, `google_ads`, `merchant` on Oscar secrets page |
+| CLI | `python -m ecom_ops marketing …` (`digest`, `health`, `waste`, `pacing`, `consistency`, `mer`, `snapshot`, `suggests` [`build`/`list`/`deny`/`approve`], `mp-queue`, `merchant-queue`, `research`) |
+| Dashboard | `/marketing` (`GET`, `POST /marketing/suggests/build`, `/deny`, `/approve`); Oscar `/oscar/google` (GA4/GSC config + probes) & `/oauth/google/start` |
+| Bot | Read-only `/marketing` snapshot; mutate only via explicit approve |
+| Probes | `ga4`, `google_ads`, `merchant` on Oscar secrets/Google pages |
 
 ## Auth and allowlists
 
-- OAuth tokens: `$AZOM_DATA_DIR/oauth/google_marketing.json`
+- OAuth tokens: `$AZOM_DATA_DIR/oauth/google_marketing.json` (`/var/lib/azom/oauth/` in systemd; `/app/.azom-data/oauth/` in Docker)
 - Env: `GOOGLE_OAUTH_CLIENT_ID/SECRET`, `GOOGLE_ADS_DEVELOPER_TOKEN`, optional `GOOGLE_ADS_LOGIN_CUSTOMER_ID`
 - Fail-closed in live (`AZOM_USE_MOCK=0`): empty `AZOM_GA4_PROPERTY_IDS` or `AZOM_GADS_CUSTOMER_IDS` → deny
 - Mock: `AZOM_USE_MOCK=1` uses in-memory fixtures (no network)
@@ -79,5 +89,7 @@ python -m ecom_ops --mock marketing suggests list
 
 ## Related
 
-- Skill card: [`skills/ecom-ops/SKILL.md`](../skills/ecom-ops/SKILL.md)  
-- Config: [`config/marketing.yaml`](../config/marketing.yaml)  
+- Architecture: [`SYSTEM_OVERVIEW.md`](SYSTEM_OVERVIEW.md)
+- Web research (`marketing research`): [`WEB_SEARCH_RESEARCH.md`](WEB_SEARCH_RESEARCH.md)
+- Skill card: [`skills/ecom-ops/SKILL.md`](../skills/ecom-ops/SKILL.md)
+- Config: [`config/marketing.yaml`](../config/marketing.yaml)

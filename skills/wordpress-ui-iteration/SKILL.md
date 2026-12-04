@@ -12,7 +12,7 @@ version: "3.0.0"
 
 **Purpose:** Guide visual and iterative WordPress/WooCommerce UI edits inside isolated `wr-*` workspaces so changes are grounded in real rendered DOM/CSS, build cleanly on top of prior sandbox revisions, support multiple coexisting variants, and pass visual health verification without weakening HITL or RBAC gates.  
 **Audience:** Coding agents and the OpenClaw chat agent (`Messenger` and `Telegram`) operating on registered sites.  
-**Read this first:** `AGENTS.md`, `SOUL.md`, `docs/WP_SKILL_GUARDRAILS.md`, `skills/ecom-ops/SKILL.md`, `skills/web-research/SKILL.md`, `skills/change-verification/SKILL.md`, `skills/wordpress-page-builder/SKILL.md`, `skills/wordpress-theme-dev/SKILL.md`, `docs/WORDPRESS_OPS.md`.
+**Read this first:** `AGENTS.md`, `SOUL.md`, `docs/SYSTEM_OVERVIEW.md`, `docs/WP_SKILL_GUARDRAILS.md`, `skills/ecom-ops/SKILL.md`, `skills/web-research/SKILL.md`, `skills/change-verification/SKILL.md`, `skills/wordpress-page-builder/SKILL.md`, `skills/wordpress-theme-dev/SKILL.md`, `docs/WORDPRESS_OPS.md`.
 
 > **Net-new pages & templates:** If the user asks to design or build a brand-new page or WooCommerce template (for example a thank-you / `order-received` page, landing page, campaign page, or guide page) rather than tweaking an existing public page, follow `skills/wordpress-page-builder/SKILL.md` (`wp_list_pages`, `wp_build_sample_data`, `wp_workspace_page_draft`, and standalone live-shell `wp_preview_page`).
 
@@ -61,5 +61,5 @@ version: "3.0.0"
 See `docs/WP_SKILL_GUARDRAILS.md` for full shared budgets, untrusted-bytes rules, and approval boundaries.
 
 - Clarification (`clarify:*`), `wp_inspect_element`, `wp_workspace_fork`, and `wp_preview_page` are strictly non-mutating and never write live files or approve staging.
-- Staging a multi-file `wr-*` workspace still requires `wp_workspace_static_checks`, passing `wp_workspace_run_checks`, and the explicit server button `wpreview:stage:wr-...` (Oscar `WP_OPS_ADMIN` + `CODE_EDIT`, matching snapshot hashes, non-high risk). Single-file plans still use `wpfile:stage:fe-...` (`WP_OPS_OPERATE` on local mock tree).
-- Production deploy stays closed (`BackupNotVerified` / `RestoreNotInMvp`).
+- Staging a multi-file `wr-*` workspace still requires `wp_workspace_static_checks`, passing `wp_workspace_run_checks`, and the explicit server button (`wpreview:stage:wr-...` on staging targets, or `wpreview:stg_push:wr-...` on paired production sites, requiring Oscar `WP_OPS_ADMIN` + `CODE_EDIT`, matching snapshot hashes, non-high risk). Single-file plans still use `wpfile:stage:fe-...` (`WP_OPS_OPERATE` on local mock tree).
+- Direct sandbox-to-production bypasses stay closed (`StagingApprovalRequired` / `BackupNotVerified` / `RestoreNotInMvp`); production changes must follow the 4-stage Staging Mirror & Promotion Pipeline (`wpreview:stg_push:wr-...` → human `wpreview:stg_ok:wr-...` → Oscar `wp promote` with Change Vault snapshot + canary auto-rollback).

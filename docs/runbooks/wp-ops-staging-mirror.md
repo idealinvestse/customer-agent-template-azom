@@ -2,9 +2,9 @@
 
 **Syfte:** Komplett steg-för-steg-guide för att sätta upp en isolerad staging-kopia av `azom.no` (`staging.azom.no`), synka produktionsdata säkert, skydda staging med proxy- och WooCommerce-spärrar samt köra det obligatoriska arbetsflödet *Sandbox → Staging → Mänsklig kontroll & godkännande → Promovera till produktion*.  
 **Målgrupp:** Oscar (`full_admin`, drift/provisionering/promotion) och Jonatan (`viewer`, granskning och staging-godkännande).  
-**Läs detta först:** [`CURRENT_STATE.md`](../CURRENT_STATE.md), [`WORDPRESS_OPS.md`](../WORDPRESS_OPS.md), [`WP_LIVE_BRIDGE_ARCHITECTURE.md`](../WP_LIVE_BRIDGE_ARCHITECTURE.md) och [`wp-ops-bridge-and-deploy.md`](wp-ops-bridge-and-deploy.md).
+**Läs först:** [`CURRENT_STATE.md`](../CURRENT_STATE.md), [`WORDPRESS_OPS.md`](../WORDPRESS_OPS.md), [`WP_LIVE_BRIDGE_ARCHITECTURE.md`](../WP_LIVE_BRIDGE_ARCHITECTURE.md) och [`wp-ops-bridge-and-deploy.md`](wp-ops-bridge-and-deploy.md).
 
-> **Driftstatus:** Koden, synkskriptet (`bin/wp-staging-sync.sh`), proxy-mallarna och säkerhetsspärrarna är levererade i repot. Själva provisioneringen av värdmiljön `staging.azom.no`, DNS/TLS och aktivering av live-flaggor i `/opt/azom-agent/.env` är en **mänsklig driftgate som ägs av Oscar**.
+> **Läs detta först:** Koden, synkskriptet (`bin/wp-staging-sync.sh`), proxy-mallarna och säkerhetsspärrarna är levererade i repot. Själva provisioneringen av värdmiljön `staging.azom.no`, DNS/TLS och aktivering av live-flaggor i `/opt/azom-agent/.env` är en **mänsklig driftgate som ägs av Oscar**.
 
 ## Ordlista
 
@@ -14,7 +14,7 @@
 - **`WP_ENVIRONMENT_TYPE`:** WordPress inbyggda miljökonstant i `wp-config.php`; måste vara `'staging'` på `staging.azom.no`.
 - **Change Vault (`wp_change_ledger.sqlite3`):** Spårbar ändringslogg med SHA-256-hashade före-/efter-snapshots för återställning (`rollback`) per ändring eller batch.
 - **Hash-låst godkännande:** Godkännande som binds till exakt `base_sha256` och `work_sha256` — om någon fil ändras efter staging-testning ogiltigförklaras godkännandet automatiskt.
-- **`AZOM_DATA_DIR`:** Datakatalog för Azom-agentens tillstånd — `/var/lib/azom` under systemd (Ubuntu/Hetzner) respektive `/app/.azom-data` under Docker Compose.
+- **`AZOM_DATA_DIR`:** Datakatalog för Azom-agentens tillstånd — `/var/lib/azom` under systemd (kod i `/opt/azom-agent`, loggar i `/var/log/azom`) respektive `/app/.azom-data` under Docker Compose.
 
 ## Gör / Gör inte (säkerhetsregler)
 
@@ -82,9 +82,9 @@ Starta valfri Docker-stack på den dedikerade staging-värden (binder enbart på
 
 ```bash
 # cwd: repo root på dedikerad staging-värd
-# env: separat icke-committad staging-.env med STAGING_DB_PASSWORD, STAGING_DB_ROOT_PASSWORD, AZOM_BRIDGE_SECRET_STAGING, AZOM_BRIDGE_ALLOWED_IPS
+# env: separat icke-committad staging-.env med STAGING_DB_PASSWORD, STAGING_DB_ROOT_PASSWORD, AZOM_BRIDGE_SECRET_STAGING, AZOM_BRIDGE_ALLOWED_IPS (ej Azom prod agent)
 docker compose -f infrastructure/docker-compose.staging-wp.yml up -d
-# förväntat resultat: staging-db (healthy) och staging-wp lyssnar på 127.0.0.1:8088
+# expect: staging-db (healthy) och staging-wp lyssnar på 127.0.0.1:8088
 ```
 
 ---
@@ -111,14 +111,15 @@ Generera en unik 64-teckens hemlighet på agent-värden:
 
 ```bash
 # cwd: /opt/azom-agent (prod) eller repo root (dev)
+# env: ingen (lokal slumpgenerator)
 python3 -c "import secrets; print(secrets.token_hex(32))"
-# förväntat resultat: 64 gemena hex-tecken (spara aldrig i git)
+# expect: 64 gemena hex-tecken (spara aldrig i git)
 ```
 
 ### 3.2 Skapa separata WP- och WooCommerce-nycklar på `staging.azom.no`
 
 1. **WP Application Password:** Skapa ett nytt applikationslösenord i `https://staging.azom.no/wp-admin/authorize-application.php` (efter första synken, eftersom synken raderar produktionens kopierade `_application_passwords`). Format: `användarnamn:applikationslösenord`.
-2. **WooCommerce REST-nyckel (valfritt om produktändringar ska testas):** Skapa en separat REST-nyckel i staging wp-admin (`WooCommerce → Inställningar → Avancerat → REST API`). Format: `ck_...:cs_...`.
+2. **WooCommerce REST-nyckel (valfritt om produktändringar ska testas):** Skapa en separat REST-nyckel i staging wp-admin (`WooCommerce → Inställningar → Avancerat → REST API`). Format: `<staging-ck>:<staging-cs>`.
 
 ### 3.3 Konfigurera `/opt/azom-agent/.env` (systemd)
 
@@ -170,21 +171,23 @@ STAGING_DB_NAME=azom_staging_db
 ### Steg 1: Torrkör synken (obligatoriskt först)
 
 ```bash
-# cwd: repo root eller /opt/azom-agent
+# cwd: repo root (dev) eller /opt/azom-agent (prod)
+# env: konfiguration laddas via --config /etc/azom/staging-sync.env (dry-run gör inga ändringar)
 bash bin/wp-staging-sync.sh --config /etc/azom/staging-sync.env --dry-run
-# förväntat resultat: alla pre-flight-kontroller passerar och steg 1-5 skrivs ut med [DRY-RUN] utan ändringar
+# expect: alla pre-flight-kontroller passerar och steg 1-5 skrivs ut med [DRY-RUN] utan ändringar
 ```
 
 ### Steg 2: Kör synk och säkerhetshärdning
 
 ```bash
-# cwd: repo root eller /opt/azom-agent
+# cwd: repo root (dev) eller /opt/azom-agent (prod)
+# env: konfiguration laddas via --config /etc/azom/staging-sync.env (körs på staging-värden)
 # Standard (inkl. GDPR-anonymisering av kunddata/ordrar på staging):
 bash bin/wp-staging-sync.sh --config /etc/azom/staging-sync.env --execute --anonymize-customers
 
 # Valfritt om wp-content/uploads proxas skrivskyddat från azom.no för att spara disk:
 bash bin/wp-staging-sync.sh --config /etc/azom/staging-sync.env --execute --anonymize-customers --skip-uploads
-# förväntat resultat: "Staging sync and safety hardening complete (https://staging.azom.no, synced_at=...)"
+# expect: "Staging sync and safety hardening complete (https://staging.azom.no, synced_at=...)"
 ```
 
 ### Vad skriptet gör automatiskt vid `--execute`
@@ -223,8 +226,9 @@ Verifiera efter aktivering att en publik klient utan Basic Auth får `401 Unauth
 
 ```bash
 # cwd: valfri host utanför <AZOM_AGENT_IP>
+# env: ingen (publik HTTP-probe)
 curl -sI https://staging.azom.no/ | grep -iE 'HTTP/|x-robots-tag|www-authenticate'
-# förväntat resultat: HTTP/2 401, X-Robots-Tag: noindex, nofollow, noarchive, WWW-Authenticate: Basic
+# expect: HTTP/2 401, X-Robots-Tag: noindex, nofollow, noarchive, WWW-Authenticate: Basic
 ```
 
 ---
@@ -237,10 +241,10 @@ curl -sI https://staging.azom.no/ | grep -iE 'HTTP/|x-robots-tag|www-authenticat
 # cwd: /opt/azom-agent (prod) eller repo root (dev)
 # env: AZOM_USE_MOCK=1 (lokal test) eller AZOM_USE_MOCK=0 (live)
 python -m ecom_ops --mock --actor jonatan wp staging-status --id mock-shop
-# förväntat resultat: JSON med länkad staging-sajt, staging_safety.safe_for_staging_deploy: true, blog_public: 0, webhooks pausade och synced_at
+# expect: JSON med länkad staging-sajt, staging_safety.safe_for_staging_deploy: true, blog_public: 0, webhooks pausade och synced_at
 ```
 
-I webbpanelen visas samma status under **`/wp/<site_id>`** och på granskningsvyn **`/wp/<site_id>/reviews/<plan_id>`**. I Telegram/Messenger används motsvarande `/wp`-kommandon.
+I webbpanelen visas samma status under **`/wp/<site_id>`** (`POST /wp/<site_id>/staging/check`) och på granskningsvyn **`/wp/<site_id>/reviews/<plan_id>`**. I Telegram/Messenger används `/wp staging [site-id]`.
 
 ### Steg 2: Deploya verifierad sandbox-plan (`wr-*`) till `staging.azom.no`
 
@@ -250,7 +254,7 @@ När en ändring i sandboxen passerat lokala kontroller (`status: tests_passed`)
 # cwd: /opt/azom-agent (prod) eller repo root (dev)
 # env: AZOM_USE_MOCK=1 (mock) eller AZOM_USE_MOCK=0 + AZOM_WP_BRIDGE_ENABLED=1 + AZOM_WP_STAGING_DEPLOY_ENABLED=1
 python -m ecom_ops --mock --actor oscar wp staging-deploy --id mock-shop --plan wr-xxxxxxxxxxxx --base-sha256 <64-hex> --work-sha256 <64-hex>
-# förväntat resultat: ändringen appliceras på kopplad staging-sajt med canary-kontroll, Change Vault-post och preview-länk
+# expect: ändringen appliceras på kopplad staging-sajt med canary-kontroll, Change Vault-post och preview-länk
 ```
 
 ### Steg 3: Mänsklig testning på `staging.azom.no`
@@ -264,8 +268,9 @@ Jonatan och/eller Oscar öppnar `https://staging.azom.no` (med Basic Auth) och k
 
 ```bash
 # cwd: /opt/azom-agent (prod) eller repo root (dev)
+# env: AZOM_USE_MOCK=1 (mock) eller AZOM_USE_MOCK=0 (live)
 python -m ecom_ops --mock --actor jonatan wp staging-approve --id mock-shop --plan wr-xxxxxxxxxxxx --work-sha256 <64-hex> --note "Verifierad i mobil och desktop"
-# förväntat resultat: planens status uppdateras med hash-låst staging_approval (knutet till aktuell work_sha256)
+# expect: planens status uppdateras med hash-låst staging_approval (knutet till aktuell work_sha256)
 ```
 
 > **Obs:** Om någon ändrar en fil i `wr-*` efter godkännandet ogiltigförklaras `staging_approval` automatiskt och stegen 2–4 måste köras om.
@@ -274,13 +279,13 @@ python -m ecom_ops --mock --actor jonatan wp staging-approve --id mock-shop --pl
 
 ```bash
 # cwd: /opt/azom-agent (prod) eller repo root (dev)
-# env: AZOM_USE_MOCK=0 + AZOM_WP_BRIDGE_ENABLED=1 + AZOM_WP_LIVE_DEPLOY_ENABLED=1 + AZOM_WP_STAGING_FIRST_REQUIRED=1
+# env: AZOM_USE_MOCK=1 (mock) eller AZOM_USE_MOCK=0 + AZOM_WP_BRIDGE_ENABLED=1 + AZOM_WP_LIVE_DEPLOY_ENABLED=1 + AZOM_WP_STAGING_FIRST_REQUIRED=1
 python -m ecom_ops --mock --actor oscar wp promote --id mock-shop --plan wr-xxxxxxxxxxxx --base-sha256 <64-hex> --work-sha256 <64-hex>
-# förväntat resultat: färsk prod-snapshot i Change Vault (länkad till staging_change_id), atomisk apply + canary-kontroll
+# expect: färsk prod-snapshot i Change Vault (länkad till staging_change_id), atomisk apply + canary-kontroll
 ```
 
 - I webbpanelen finns samma flöde som separata, hash-låsta knappar på **`/wp/<site_id>/reviews/<plan_id>`** (Jonatan ser granskning och **Godkänn staging**; Oscar ser dessutom **Deploya till staging** och **Promovera till produktion**).
-- I Telegram/Messenger används motsvarande callback-knappar med hash-låsning (ingen fritext-promotion tillåts).
+- I Telegram/Messenger används motsvarande callback-knappar med hash-låsning (`wpreview:stg_push:<wr-*>`, `wpreview:stg_ok:<wr-*>`, `wpreview:stg_no:<wr-*>`; ingen fritext-promotion tillåts).
 
 ### Steg 6: Återställning (rollback) och nödstopp vid fel
 
@@ -288,10 +293,11 @@ Om något går fel efter staging-deploy eller produktionspromotion:
 
 1. **Återställ specifik ändring via Change Vault** (kräver Oscar + exakt snapshot-hash; `AZOM_WP_RESTORE_ENABLED=1` i live):
 
-```bash
-# cwd: /opt/azom-agent (prod) eller repo root (dev)
-python -m ecom_ops --mock --actor oscar wp rollback --id mock-shop --change chg-xxxxxxxxxxxx --execute --expected-sha256 <64-hex>
-# förväntat resultat: föregående filer återställs atomiskt och canary-kontroll passerar
-```
+   ```bash
+   # cwd: /opt/azom-agent (prod) eller repo root (dev)
+   # env: AZOM_USE_MOCK=1 (mock) eller AZOM_USE_MOCK=0 + AZOM_WP_BRIDGE_ENABLED=1 + AZOM_WP_RESTORE_ENABLED=1
+   python -m ecom_ops --mock --actor oscar wp rollback --id mock-shop --change chg-xxxxxxxxxxxx --execute --expected-sha256 <64-hex>
+   # expect: föregående filer återställs atomiskt och canary-kontroll passerar
+   ```
 
 2. **Nödstopp (Kill-Switch):** Sätt `AZOM_WP_DEPLOY_KILL=1` i `/opt/azom-agent/.env` och starta om tjänsterna (`sudo systemctl restart azom-dashboard azom-bot`). Alla staging-/live-deploys, promotioner och bridge-skrivningar stoppas omedelbart fail-closed.

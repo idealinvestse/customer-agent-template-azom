@@ -13,9 +13,9 @@ version: "3.0.0"
 
 **Purpose:** Guide surgical edits and multi-file theme refactors using the registered WordPress file/workspace toolchain without touching parent themes, WooCommerce core, or production directly.  
 **Audience:** Coding agents and the OpenClaw chat agent operating on registered sites.  
-**Read this first:** `AGENTS.md`, `SOUL.md`, `docs/WP_SKILL_GUARDRAILS.md`, `skills/ecom-ops/SKILL.md`, `skills/web-research/SKILL.md`, `skills/change-verification/SKILL.md`, `skills/wordpress-ui-iteration/SKILL.md`, `skills/wordpress-page-builder/SKILL.md`, `skills/wordpress-review/SKILL.md`, `docs/WORDPRESS_OPS.md`.
+**Read this first:** `AGENTS.md`, `SOUL.md`, `docs/SYSTEM_OVERVIEW.md`, `docs/WP_SKILL_GUARDRAILS.md`, `skills/ecom-ops/SKILL.md`, `skills/web-research/SKILL.md`, `skills/change-verification/SKILL.md`, `skills/wordpress-ui-iteration/SKILL.md`, `skills/wordpress-page-builder/SKILL.md`, `skills/wordpress-review/SKILL.md`, `docs/WORDPRESS_OPS.md`.
 
-**What you get:** Child themes, `theme.json`, WooCommerce template overrides, and multi-file refactors inside an isolated workspace. Staging is a button on the local mock tree. Production stays closed.
+**What you get:** Child themes, `theme.json`, WooCommerce template overrides, and multi-file refactors inside an isolated workspace. Direct production push stays closed; production changes go through the 4-stage Staging Mirror & Promotion Pipeline (`wp_playbook(topic="staging_mirror_and_promotion")`).
 
 ## File-loop caps and safety boundaries
 

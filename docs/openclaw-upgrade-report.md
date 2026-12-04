@@ -4,6 +4,14 @@
 **Audience:** Oscar och den som äger Windows-klienten.  
 **Read this first:** [`CURRENT_STATE.md`](CURRENT_STATE.md). Vid konflikt vinner den filen.
 
+## Ordlista
+
+| Term | Betydelse |
+|------|-----------|
+| **Punktrapport** | Ögonblicksbild från ett visst datum (`2026-11-22`); ändrar inte Azoms produktionsstatus eller öppna driftgrindar. |
+| **OpenClaw Gateway** | Lokal/fjärrstyrd OpenClaw-klientprocess på Windows-arbetsstationen (`127.0.0.1:18789`), skild från Azoms serverdrift. |
+| **SecretRef** | Strukturerad miljövariabelreferens (`keyRef`) som ersätter klartexthemligheter i OpenClaw-konfigurationen. |
+
 Inga tokens, API-nycklar eller OAuth-värden finns i den här rapporten. Azom är inte driftsatt. Dokumentationsgrenen `docs/openclaw-local-upgrade` är pushad till origin och är inte mergad till `main`.
 
 Avsnitt 1–21 är historiken. Aktuellt läge står i avsnitt 22 och 23.

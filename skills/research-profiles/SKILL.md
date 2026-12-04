@@ -11,7 +11,8 @@ version: "3.0.0"
 # Research Profiles & Multi-Tool Combinations
 
 **Purpose:** Give AzomOps-Agent, operators (Jonatan/Oscar), and developers ready-made research skills that automatically combine the right search providers, extraction paths, query templates, freshness windows, and deliverable formats for each goal and ambition level.  
-**Related:** [`skills/web-research/SKILL.md`](../web-research/SKILL.md) · [`docs/WEB_SEARCH_RESEARCH.md`](../../docs/WEB_SEARCH_RESEARCH.md) · [`config/research.yaml`](../../config/research.yaml)
+**Audience:** Coding agents, prompt maintainers, operators (Jonatan/Oscar), and the OpenClaw chat agent.  
+**Read this first:** [`skills/web-research/SKILL.md`](../web-research/SKILL.md) · [`docs/WEB_SEARCH_RESEARCH.md`](../../docs/WEB_SEARCH_RESEARCH.md) · [`docs/SYSTEM_OVERVIEW.md`](../../docs/SYSTEM_OVERVIEW.md) · [`config/research.yaml`](../../config/research.yaml).
 
 ## How tool combinations work
 

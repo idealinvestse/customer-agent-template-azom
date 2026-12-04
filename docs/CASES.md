@@ -43,7 +43,7 @@ Aktiv kö för draft/regenerate/reply: `open` och `escalated` (inte `replied` / 
 2. **Ingest** — mailbox-meddelanden → nytt case eller tråd (In-Reply-To / References / from+subject)
 3. **Mark read** — best-effort efter lyckad ingest
 4. **Classify** — keyword abuse-gate + confidence (hybrid); kategorier t.ex. `order_status`, `shipping`, `return`, `billing`, `abuse`
-5. **Draft** — support-service + OpenRouter när nyckel/budget tillåter; **order context** från Woo när `order_id` finns
+5. **Draft** — support-service + `ModelRouter` (profil `cases_draft`, inkl. `SHOP_INTEL_CONTEXT` när tillgängligt och OpenRouter som fallback inom budget) + **order context** från Woo när `order_id` finns
 6. **Suggest-approve** — ren eligibility (`suggest.py`) → flagga `suggest_approve` + confidence-kolumner
 7. **Human approve** — dashboard, Messenger/Telegram, eller CLI `cases reply` → skicka med trådheaders
 8. **Close** — valfritt utan skick
@@ -187,7 +187,7 @@ Inom **1 minut** vid dåligt auto-send:
 ```bash
 # cwd: repo eller /opt/azom-agent
 # mock: AZOM_USE_MOCK=1 eller --mock
-python -m ecom_ops --mock cases poll --limit 20
+python -m ecom_ops --mock cases poll --limit 20 [--skip-if-unconfigured]
 python -m ecom_ops --mock --null-send cases poll --limit 20        # shadow trail; ingen kundmail
 python -m ecom_ops --mock cases list --status open,escalated
 python -m ecom_ops --mock cases show --id <uuid>
@@ -195,6 +195,7 @@ python -m ecom_ops --mock cases draft --id <uuid> --body "..."
 python -m ecom_ops --mock cases regenerate --id <uuid>             # skickar aldrig
 python -m ecom_ops --mock cases reply --id <uuid> [--body "..."]   # approve+send
 python -m ecom_ops --mock cases close --id <uuid> [--reason "..."]
+python -m ecom_ops --mock cases research --id <uuid> [--query "..."] --depth quick --wait
 python -m ecom_ops --actor oscar cases shadow-report --days 7      # Oscar ADMIN
 python -m ecom_ops --actor oscar cases retention-purge --dry-run   # Oscar ADMIN
 ./bin/cases-poll.sh

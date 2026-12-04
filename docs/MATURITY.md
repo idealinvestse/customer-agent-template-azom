@@ -61,7 +61,7 @@ When this file and [`CURRENT_STATE.md`](CURRENT_STATE.md) disagree, **`CURRENT_S
 | Remote | Even with `origin/feat/v3-production-maturity` at assessment time (0 ahead, 0 behind) |
 | Method | Living docs plus config plus module layout. No production host was contacted. |
 
-Size snapshot (non-blank Python lines, `__pycache__` excluded):
+Size snapshot at the 2026-11-21 assessment (non-blank Python lines, `__pycache__` excluded; for current v3.0.0 module, tool, and route counts see [`CURRENT_STATE.md`](CURRENT_STATE.md) and [`SYSTEM_OVERVIEW.md`](SYSTEM_OVERVIEW.md)):
 
 | Tree | Files | Lines |
 |------|-------|-------|
@@ -69,7 +69,7 @@ Size snapshot (non-blank Python lines, `__pycache__` excluded):
 | `infrastructure/dashboard/` (Python) | 13 | about 2 300 |
 | `tests/` | 62 Python files, 61 named `test_*.py` | about 8 000 |
 
-Largest modules: `skills/ecom_ops/cases/store.py`, `skills/ecom_ops/integrations/woocommerce.py`, `skills/ecom_ops/actions/support.py`, `skills/ecom_ops/bot/chat_agent.py`. CI (`.github/workflows/ci.yml`) runs ruff, shellcheck, pytest with coverage fail-under 70, `tests/test_spinup.sh`, and mock `smoke --live`.
+Largest modules at that snapshot: `skills/ecom_ops/cases/store.py`, `skills/ecom_ops/integrations/woocommerce.py`, `skills/ecom_ops/actions/support.py`, `skills/ecom_ops/bot/chat_agent.py`. CI (`.github/workflows/ci.yml`) runs ruff, shellcheck, pytest with coverage fail-under 70, `tests/test_spinup.sh`, and mock `smoke --live`. Post-snapshot v3.0.0 additions (`model_router` with `9` profiles, `research` with `13` profiles, `seo` Studio, `shop_intel`, `azom-ops-bridge` v2.2.0 + `azom-staging-guard`, and the 4-stage `StagingPromotionService`) remain governed by the same code-vs-ops rule: shipped code is tracked in [`CURRENT_STATE.md`](CURRENT_STATE.md), while live ops gates stay open until executed by Oscar/Jonatan.
 
 ## Stage
 
@@ -104,8 +104,8 @@ The repository had no newer commit than `0449ccc` on 2026-11-21. That matches th
 | Marketing reads (Ads + GA4) | 4 | 2 | Mock digest, suggest queue, pacing, waste, Woo vs GA vs Ads. Live GA4 `runReport` and Ads GAQL when allowlists are set and mock is off. |
 | Marketing writes | 2 | 1 | HITL queue in mock. Live Ads mutate, Measurement Protocol, and Merchant writes raise `NotImplementedError`. Flags in `config/marketing.yaml` are false. |
 | RBAC and safety rails | 4 | 3 | Jonatan `viewer`, Oscar `full_admin`, agent `operator`. Guards are code (`skills/ecom_ops/rbac.py`), not only prose. Ops score is 3 because the rails are the default even before soak; the host setup is still unproven. |
-| Observability and ops tools | 4 | 2 | `status`, `smoke`, `soak-preflight` (always leaves soak incomplete), KPIs, calibration report, WAL backup, retention purge, six runbooks under `docs/runbooks/`. |
-| Install and runtime packaging | 4 | 2 | `bin/install.sh`, `bin/install-ubuntu26.sh`, systemd timers (poll, backup, daily brief, retention), Docker tag `azom-agent:3.0` with `2.0` kept for rollback. |
+| Observability and ops tools | 4 | 2 | `status`, `smoke`, `soak-preflight` (always leaves soak incomplete), KPIs, calibration report, WAL backup, retention purge, `ops gc` / `ops status`, operational runbooks under `docs/runbooks/` (`17` runbooks + index in current v3.0.0 tree). |
+| Install and runtime packaging | 4 | 2 | `bin/install.sh`, `bin/install-ubuntu26.sh`, systemd timers (`azom-cases-poll`, `azom-backup`, `azom-daily-brief`, `azom-retention-purge`, `azom-shop-intel`; data `/var/lib/azom`), Docker tag `azom-agent:3.0` (`2.0` kept for rollback; data `/app/.azom-data`). |
 | Living documentation | 5 | — | [`CURRENT_STATE.md`](CURRENT_STATE.md) is the status contract. Operator docs are Swedish. Agent docs are English. Non-goals are named. |
 | FAQ / knowledge base | 0 | — | Parked. No FAQ package is part of this tree. |
 | Multi-tenant SaaS | 0 | — | Parked. |

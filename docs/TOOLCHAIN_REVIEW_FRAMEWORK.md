@@ -2,15 +2,15 @@
 
 **Purpose:** Kanonisk metodik, poängskala, prioriteringsmodell, anti-pattern-katalog, release gates och granskningsmall för att utvärdera AzomOps-Agents verktygskedjor (toolchains), enskilda verktyg och skills/playbooks på ett enhetligt och repeterbart sätt.  
 **Audience:** Granskningsagenter, kodningsagenter och utvecklare som designar, reviderar eller godkänner verktyg, loopar, prompts och `SKILL.md`-filer.  
-**Read this first:** [`CURRENT_STATE.md`](CURRENT_STATE.md), [`DOC_STYLE.md`](DOC_STYLE.md), [`WP_SKILL_GUARDRAILS.md`](WP_SKILL_GUARDRAILS.md), [`../AGENTS.md`](../AGENTS.md).
+**Read this first:** [`CURRENT_STATE.md`](CURRENT_STATE.md), [`SYSTEM_OVERVIEW.md`](SYSTEM_OVERVIEW.md), [`DOC_STYLE.md`](DOC_STYLE.md), [`WP_SKILL_GUARDRAILS.md`](WP_SKILL_GUARDRAILS.md), [`../AGENTS.md`](../AGENTS.md).
 
 ## Glossary
 
 | Term | Betydelse |
 |------|-----------|
 | **Toolchain (verktygskedja)** | Kombinationen av routing/intent-val, systeminstruktioner (`WP_TOOL_GUIDE` / `WP_DRIFT_TOOL_GUIDE`), en begränsad exekveringsloop (t.ex. `run_bounded_wp_tool_loop`, `run_bounded_file_tool_loop`, `run_bounded_page_review_loop`, `_run_fast_read_loop`, `_run_non_wp_read_loop`) samt dess budgetar, parallellism och svarsformatering. |
-| **Verktyg (tool)** | En registrerad kapabilitet i `TOOL_REGISTRY` (`ToolSpec` i `skills/ecom_ops/wp_ops/tools/registry.py`) eller en motsvarande funktionsdeklaration i en chattloop, bestående av JSON-schema, validering, handler, `outcome`-formaterare och flaggor (`parallel_safe`, `untrusted_output`, `mutates_workspace`). |
-| **Skill / Playbook** | Vägledande instruktionslager för agenten: `skills/*/SKILL.md`, `skills/ecom_ops/wp_ops/playbooks.py` (`PLAYBOOKS`), `docs/WP_SKILL_GUARDRAILS.md`, `config/prompts.yaml` samt `skills/ecom_ops/wp_ops/tools/guides.py`. |
+| **Verktyg (tool)** | En registrerad kapabilitet i `TOOL_REGISTRY` (`ToolSpec` i `skills/ecom_ops/wp_ops/tools/registry.py`; v3.0.0 baslinje: **80** registrerade verktyg) eller en motsvarande funktionsdeklaration i en chattloop, bestående av JSON-schema, validering, handler, `outcome`-formaterare och flaggor (`parallel_safe`, `untrusted_output`, `mutates_workspace`). |
+| **Skill / Playbook** | Vägledande instruktionslager för agenten: **16** `skills/*/SKILL.md`, **23** `PLAYBOOK_TOPICS` i `skills/ecom_ops/wp_ops/playbooks.py` (`PLAYBOOKS`), `docs/WP_SKILL_GUARDRAILS.md`, `config/prompts.yaml` samt `skills/ecom_ops/wp_ops/tools/guides.py`. |
 | **Fail-closed** | Säkerhetsprincip där avsaknad konfiguration, okänd sajt, otillräcklig RBAC-roll eller inaktiv live-grind alltid nekar/avbryter i stället för att falla tillbaka till en tillåtande eller simulerad körning. |
 | **HITL (Human-in-the-Loop)** | Explicit mänsklig bekräftelse via serverbundna godkännandevägar (t.ex. `wpfile:stage:fe-...`, `wpreview:stage:wr-...`, `wpreview:push_draft:wr-...` eller dashboard/CLI med SHA-256-digest), aldrig via fritext som `"ja"` eller `"godkänn"`. |
 | **Nonce-framing / Taint** | Skyddsmekanism som kapslar in `untrusted_output` (källkod, HTML, webbsökning, externa svar) i engångsavgränsare (`<<<UNTRUSTED_...>>>`) så att inbäddad text inte tolkas som instruktioner. |

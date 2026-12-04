@@ -22,12 +22,12 @@ This repository ships as the **Azom** pilot (package 3.0.0). Fork it, then walk 
 ## Checklist (all required)
 
 1. Copy the repo. Keep `AZOM_USE_MOCK=1` until the admin-equivalent signs live.
-2. Edit [`config/profile.yaml`](../config/profile.yaml): `customer`, `brand`, `markets`, `languages`, `actors.viewer` / `actors.admin` / `actors.operator`, `order_status_url_template`.
+2. Edit [`config/profile.yaml`](../config/profile.yaml): `customer`, `brand`, `markets`, `languages`, `domains`, `default_site_id`, `default_currency`, `actors.viewer` / `actors.admin` / `actors.operator`, `order_status_url_template`, plus niche/sample fields (`product_path_prefixes`, `domain_topics`, `niche_terms`, `sample_order_prefix`, `sample_cities`).
 3. Edit [`config/rbac.yaml`](../config/rbac.yaml) so `roles` keys **include** those three actor names. Dashboard Basic Auth usernames come from profile; CLI `--actor` comes from RBAC. Both must match.
-4. Edit [`config/sites.yaml`](../config/sites.yaml) domains + customer. LLM spend cap is **`config/limits.yaml` `openrouter_cap`** only (`budget_cap_llm` is a display alias).
+4. Edit [`config/sites.yaml`](../config/sites.yaml) domains + customer, and [`config/wp_sites.yaml`](../config/wp_sites.yaml) for 1:1 production↔staging WordPress pairing (`staging_site_id` / `production_site_id`, `WP_SECRET_<SITE>`, `WOO_SECRET_<SITE_ID_UPPER>`). LLM spend cap is **`config/limits.yaml` `openrouter_cap`** only (`budget_cap_llm` is a display alias); Web Search / Deep Research uses its own isolated `monthly_external_usd_cap` in [`config/research.yaml`](../config/research.yaml).
 5. Edit [`config/mailboxes.yaml`](../config/mailboxes.yaml). Leave extra markets `enabled: false` until credentials exist.
-6. Adapt [`SOUL.md`](../SOUL.md) and [`config/prompts.yaml`](../config/prompts.yaml) (chat voice, classify, customer drafts, and product copy). Preserve the fixed runtime policy, server-side RBAC, and HITL rules.
-7. Point Woo/mail/OAuth env at the new shop. Never commit `.env` or tokens.
+6. Adapt [`SOUL.md`](../SOUL.md) and [`config/prompts.yaml`](../config/prompts.yaml) (`7` prompts: `classify`, `draft`, `chat`, `product_desc`, `wp_coder`, `research_planner`, `research_synthesizer`). Preserve the fixed runtime policy, server-side RBAC, `PROTECTED_OVERLAY_KEYS`, and HITL rules.
+7. Point Woo/mail/OAuth env at the new shop (and keep systemd `/var/lib/azom` vs Docker `/app/.azom-data` `AZOM_DATA_DIR` paths distinct). Never commit `.env` or tokens.
 8. Update systemd `--actor` on retention-purge / shadow-report if the admin name is not `oscar`.
 9. Env names stay Azom-shaped (`DASHBOARD_OSCAR_PASSWORD*`) even if the admin actor is renamed — map the person, not the env key.
 

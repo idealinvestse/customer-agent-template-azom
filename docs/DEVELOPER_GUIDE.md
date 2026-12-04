@@ -19,9 +19,10 @@
 
 | Path | Role |
 |------|------|
-| `skills/ecom_ops/` | Importable `ecom_ops` package (actions, cases, bot, integrations, llm, cli) |
-| `skills/ecom-ops/SKILL.md` | Skill card for Moss / agent hosts |
-| `infrastructure/dashboard/` | Flask dashboard + webhooks + Oscar probes + compiled `static/` assets (`templates/` uses `_ui.html` / `_icons.html` / `error.html`) |
+| `skills/ecom_ops/` | Importable `ecom_ops` package (`actions`, `cases`, `bot`, `integrations`, `model_router`, `wp_ops`, `seo`, `shop_intel`, `research`, `marketing`, `cli`) |
+| `skills/*/SKILL.md` | **16** skill cards loaded progressively by `skills/ecom_ops/skill_loader.py` (primary: `skills/ecom-ops/SKILL.md`) |
+| `wordpress-plugin/` | Companion Bridge `azom-ops-bridge` **v2.2.0** (`schema_version: 2`, 43 route paths / 47 handlers, 12 PHP files) + `azom-staging-guard` **v1.0.0** MU-plugin |
+| `infrastructure/dashboard/` | Flask dashboard (**166** routes) + webhooks + Oscar probes + compiled `static/` assets (`templates/` uses `_ui.html` / `_icons.html` / `error.html`) |
 | `infrastructure/dashboard/frontend/` | Build-time-only Tailwind CSS v4 + `@alpinejs/csp` + Fontsource pipeline (not used at runtime) |
 | `infrastructure/systemd/` | Unit files for Ubuntu install |
 | `infrastructure/docker-compose.prod.yml` | Production Docker compose |
@@ -145,6 +146,10 @@ bash tests/test_spinup.sh
 | Suggest / auto-send rails | `skills/ecom_ops/cases/suggest.py`, `auto_send.py`, `config/cases_ai.yaml` |
 | Model router / ChatGPT OAuth | `skills/ecom_ops/model_router/`, facade `skills/ecom_ops/llm.py` — [`MODEL_ROUTER.md`](MODEL_ROUTER.md) |
 | Web search & Deep Research | `skills/ecom_ops/integrations/search/`, `skills/ecom_ops/research/`, `config/research.yaml` — [`WEB_SEARCH_RESEARCH.md`](WEB_SEARCH_RESEARCH.md) |
+| WordPress site ops & staging mirror | `skills/ecom_ops/wp_ops/`, `config/wp_sites.yaml`, `wordpress-plugin/` — [`WORDPRESS_OPS.md`](WORDPRESS_OPS.md) · [`WP_LIVE_BRIDGE_ARCHITECTURE.md`](WP_LIVE_BRIDGE_ARCHITECTURE.md) |
+| SEO Studio (SE / NO / DK) | `skills/ecom_ops/seo/`, `skills/ecom_ops/integrations/gsc.py` — [`SEO_STUDIO.md`](SEO_STUDIO.md) |
+| Webshop Intelligence (`shop_intel`) | `skills/ecom_ops/shop_intel/`, `config/shop_intel.yaml` — [`SHOP_INTEL.md`](SHOP_INTEL.md) |
+| Runtime housekeeping & health | `skills/ecom_ops/ops_gc.py`, `skills/ecom_ops/runtime_health.py` |
 | Marketing Ads+GA4 | `skills/ecom_ops/actions/marketing.py`, `skills/ecom_ops/marketing/`, `config/marketing.yaml` — [`MARKETING_GOOGLE.md`](MARKETING_GOOGLE.md) |
 | Telegram / Messenger brain | `skills/ecom_ops/bot/` |
 | Woo / WP clients | `skills/ecom_ops/integrations/woocommerce.py`, `wordpress.py`, `webhooks.py` |
@@ -157,6 +162,8 @@ bash tests/test_spinup.sh
 ## Production target (context only)
 
 - Ubuntu 26 primary / 24.04 supported on Hetzner CX22/CPX21.
+- Systemd production paths: code `/opt/azom-agent`, data `/var/lib/azom` (`AZOM_DATA_DIR`), logs `/var/log/azom`, env `/opt/azom-agent/.env`.
+- Docker compose production path: data volume `/app/.azom-data`, image tag `azom-agent:3.0`.
 - Dashboard binds **127.0.0.1:8080** behind a TLS reverse proxy.
 - Install docs: [`AUTO_INSTALL.md`](AUTO_INSTALL.md), [`DEPLOY_UBUNTU24_HETZNER.md`](DEPLOY_UBUNTU24_HETZNER.md), [`DOCKER_CONFIG_OVERLAY.md`](DOCKER_CONFIG_OVERLAY.md).
 - Ops day-to-day: [`PILOT_OPS.md`](PILOT_OPS.md) (Swedish).
@@ -178,6 +185,7 @@ Escalate to **Oscar** (ticket / human) when you hit: critical security issues, r
 
 - CLI: [`CLI_REFERENCE.md`](CLI_REFERENCE.md)
 - Architecture: [`SYSTEM_OVERVIEW.md`](SYSTEM_OVERVIEW.md)
-- Woo/WP: [`WOO_WORDPRESS.md`](WOO_WORDPRESS.md)
+- Woo/WP content & site ops: [`WOO_WORDPRESS.md`](WOO_WORDPRESS.md) · [`WORDPRESS_OPS.md`](WORDPRESS_OPS.md) · [`WP_LIVE_BRIDGE_ARCHITECTURE.md`](WP_LIVE_BRIDGE_ARCHITECTURE.md)
+- SEO Studio & Shop Intel: [`SEO_STUDIO.md`](SEO_STUDIO.md) · [`SHOP_INTEL.md`](SHOP_INTEL.md)
 - Cases safety: [`CASES.md`](CASES.md)
-- Web search & research: [`WEB_SEARCH_RESEARCH.md`](WEB_SEARCH_RESEARCH.md)
+- Model router & Web search/research: [`MODEL_ROUTER.md`](MODEL_ROUTER.md) · [`WEB_SEARCH_RESEARCH.md`](WEB_SEARCH_RESEARCH.md)

@@ -7,9 +7,9 @@ En kundagent för **en** WooCommerce-butik. Den läser order, mejl, annonser och
 | För dig som… | Börja här |
 |--------------|-----------|
 | Vill förstå vad systemet gör | [`docs/FUNKTIONER.md`](docs/FUNKTIONER.md) |
+| Vill se systemkarta, diagram och modulberoenden | [`docs/SYSTEM_OVERVIEW.md`](docs/SYSTEM_OVERVIEW.md) |
 | Kör piloten (svenska) | [`docs/PILOT_OPS.md`](docs/PILOT_OPS.md) · [`docs/CASES.md`](docs/CASES.md) |
-| Bygger eller ändrar kod | [`AGENTS.md`](AGENTS.md) · [`docs/CURRENT_STATE.md`](docs/CURRENT_STATE.md) |
-| Vill se kartan | [`docs/SYSTEM_OVERVIEW.md`](docs/SYSTEM_OVERVIEW.md) |
+| Bygger eller ändrar kod | [`AGENTS.md`](AGENTS.md) · [`docs/CURRENT_STATE.md`](docs/CURRENT_STATE.md) · [`docs/DEVELOPER_GUIDE.md`](docs/DEVELOPER_GUIDE.md) |
 
 Hur dokumenten skrivs: [`docs/DOC_STYLE.md`](docs/DOC_STYLE.md) · fullständigt index: [`docs/README.md`](docs/README.md)
 
@@ -40,7 +40,9 @@ Dashboard ──kö, marknad, webb, research, Oscar──► samma spärrar, ful
 | **Google Ads + GA4** | Digest, svinn, pacing och förslag, med Woo som intäktssanning. Live-läsning finns. | Ändring av kampanj, Measurement Protocol och Merchant-skriv är avstängda. |
 | **Woo / WordPress-innehåll** | Order, spårning, sidor, inlägg och inställningar, per marknad `se` / `no` / `dk`. | Innehållsskriv väntar på bekräftelse. |
 | **WordPress-drift** | Sajtkarta med 1:1 staging-par (`azom-no ↔ azom-no-staging`), granskning, isolerad arbetsyta (`wr-*`), 4-stegs staging-first promotion (`Sandbox → Staging → Mänskligt godkännande → Produktion`) och Change Vault-återställning. | `AZOM_WP_STAGING_FIRST_REQUIRED=1` stoppar direktskrivning till produktion. Jonatan/Oscar godkänner staging; endast Oscar promoverar. Live `staging.azom.no` provisioneras av Oscar. |
-| **Modellrouter** | Ett anropssätt: ChatGPT-OAuth, valfri Grok Build, valfri xAI-nyckel, OpenRouter sist. | En misslyckad route räknas som misslyckad. OpenRouter-taket är 100 USD. |
+| **SEO Studio** | WordPress/WooCommerce SEO-granskningar (SE/NO/DK), 11 `wp_seo_*`-verktyg, batch-fixar med Change Vault-rollback (`seob-*`), GSC-läsning, nordisk parity och godkända länkpaket (`seol-*`). | Live-skrivningar kräver `AZOM_SEO_WRITE_ENABLED=1` + Oscars hash-pinade `WP_OPS_ADMIN`-godkännande. Länkpaket köper aldrig länkar externt. |
+| **Webshop Intelligence (`shop_intel`)** | Schemalagd och manuell zero-PII-inlärning över 7 butiksdomäner (`si-*`/`sid-*`/`sif-*`), säkerhetspoäng (0–100) och arkitekturdossiéer. | Strikt read-only och noll kund-PII. Live-insamling kräver `AZOM_SHOP_INTEL_LIVE_ENABLED=1` i processmiljön; schema ändras bara av Oscar. |
+| **Modellrouter** | Ett anropssätt: ChatGPT-OAuth, valfri Grok Build, valfri xAI-nyckel, OpenRouter sist (9 profiler, 7 promptar). | En misslyckad route räknas som misslyckad. OpenRouter-taket är 100 USD. |
 | **Webbsök och research** | Sök och asynkron djupresearch mot publika källor, med källmärkning. | Av mot nätet tills Oscar slår på process-flaggorna. PII stoppas före anropet. Egen kostnadstak, skilt från OpenRouter. |
 | **SSH-hälsa** | Fast lista av läskommandon. | Av i drift tills pinnad värd, egen nyckel och ett icke-root-konto är satta. |
 | **Mognad** | `status`, `soak-preflight`, KPI, kalibreringsrapport och skuggspår under null-send. | Ingen av dem får markera live-soak som klar. |
@@ -95,7 +97,7 @@ Install: [`docs/AUTO_INSTALL.md`](docs/AUTO_INSTALL.md) · storlek och nät: [`d
 docker compose -f infrastructure/docker-compose.prod.yml up -d --build
 ```
 
-Systemd lägger kod i `/opt/azom-agent`, data i `/var/lib/azom` och loggar i `/var/log/azom`. Dashboard och bot:
+Systemd lägger kod i `/opt/azom-agent`, data i `/var/lib/azom` och loggar i `/var/log/azom` (med timers bl.a. för `azom-cases-poll.timer` och `azom-shop-intel.timer` samt driftstädning `ops gc`). Dashboard och bot:
 
 ```bash
 ./bin/start-dashboard.sh    # 127.0.0.1:8080
@@ -114,12 +116,15 @@ Basic Auth: `jonatan` / `DASHBOARD_PASSWORD` och `oscar` / `DASHBOARD_OSCAR_PASS
 | `/cases` | Ärenden, ★-filter, utkast, godkänn, stäng |
 | `/interact` | Utkast-sandlåda |
 | `/marketing` | Ads + GA4, förslag som en människa tar |
+| `/seo` | SEO Studio: granskningar, Change Vault-batchar, leverantörer, parity & digest |
+| `/shop-intel` | Webshop Intelligence: 7-domänsinlärning, säkerhetsläge, drift-diff & schema |
 | `/research` | Webbsök och asynkrona research-jobb (`res-*`) |
-| `/wp` | Webbplatser, granskning, lokal staging |
+| `/wp` | Webbplatser, granskning, lokal staging, plugins & Change Vault |
 | `/settings` | Icke-hemlig konfiguration |
 | `/data/telemetry` · `/data/audit` | Förbrukning och spår |
 | `/oscar` | Hemligheter, prober, eskaleringar, modelltest |
 | `/oscar/behavior` | Versionerade promptar |
+| `/ops/runtime` | Driftstatus, köer, kretsbrytare och `ops gc` (Oscar-only) |
 | `/oauth/gmail/start` | Gmail |
 | `/oauth/google/start` | Marknads-Google (Oscar) |
 | `/oauth/openai/start` | ChatGPT-session (Oscar) |
@@ -141,8 +146,8 @@ bash tests/test_spinup.sh
 | Doc | Innehåll |
 |-----|----------|
 | [`docs/FUNKTIONER.md`](docs/FUNKTIONER.md) | Alla funktioner, hur de hänger ihop (SV) |
-| [`docs/CURRENT_STATE.md`](docs/CURRENT_STATE.md) | Version, vad som är levererat, vad som är spärrat (EN) |
-| [`docs/SYSTEM_OVERVIEW.md`](docs/SYSTEM_OVERVIEW.md) | Arkitektur (EN) |
+| [`docs/CURRENT_STATE.md`](docs/CURRENT_STATE.md) | Version, verifierade antal, vad som är levererat, vad som är spärrat (EN) |
+| [`docs/SYSTEM_OVERVIEW.md`](docs/SYSTEM_OVERVIEW.md) | Arkitekturatlas, Mermaid-diagram och modulberoenden (EN) |
 | [`docs/PILOT_OPS.md`](docs/PILOT_OPS.md) | Daglig drift och live-soak (SV) |
 | [`docs/CASES.md`](docs/CASES.md) | Ärenden och FU9 (SV) |
 | [`docs/MAIL_PROVIDERS.md`](docs/MAIL_PROVIDERS.md) | Mejl (SV) |
@@ -150,12 +155,15 @@ bash tests/test_spinup.sh
 | [`docs/TELEGRAM_OPENCLAW.md`](docs/TELEGRAM_OPENCLAW.md) | Telegram (SV) |
 | [`docs/MARKETING_GOOGLE.md`](docs/MARKETING_GOOGLE.md) | Ads + GA4 (EN) |
 | [`docs/WOO_WORDPRESS.md`](docs/WOO_WORDPRESS.md) | Butiks- och innehålls-API (EN) |
-| [`docs/WORDPRESS_OPS.md`](docs/WORDPRESS_OPS.md) | Webbdrift, granskning, tema, plugin och SEO Studio (EN) |
+| [`docs/WORDPRESS_OPS.md`](docs/WORDPRESS_OPS.md) | Webbdrift, granskning, tema, plugin och 4-stegs staging promotion (EN) |
 | [`docs/WP_LIVE_BRIDGE_ARCHITECTURE.md`](docs/WP_LIVE_BRIDGE_ARCHITECTURE.md) | Live REST fixes, `azom-ops-bridge` v2.2.0, `azom-staging-guard`, deploy SFTP & Change Vault rollback (EN) |
 | [`docs/runbooks/wp-ops-staging-mirror.md`](docs/runbooks/wp-ops-staging-mirror.md) | Driftmanual för `staging.azom.no`, `bin/wp-staging-sync.sh` och 4-stegs promotion-flöde (SV) |
 | [`docs/SEO_STUDIO.md`](docs/SEO_STUDIO.md) | SEO Studio SE/NO/DK, strategi/kampanj, autonoma länkpaket & Change Vault (EN) |
+| [`docs/SHOP_INTEL.md`](docs/SHOP_INTEL.md) | Webshop Intelligence (`shop_intel`): 7-domänsinlärning, säkerhetsläge & schema (EN) |
 | [`docs/MODEL_ROUTER.md`](docs/MODEL_ROUTER.md) | Modeller (EN) |
 | [`docs/WEB_SEARCH_RESEARCH.md`](docs/WEB_SEARCH_RESEARCH.md) | Webbsök och djupresearch (EN) |
+| [`docs/CLI_REFERENCE.md`](docs/CLI_REFERENCE.md) · [`docs/DEVELOPER_GUIDE.md`](docs/DEVELOPER_GUIDE.md) | CLI-referens och utvecklarguide (EN) |
+| [`docs/MATURITY.md`](docs/MATURITY.md) · [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md) | Mognadsbedömning (EN) och GDPR/DPIA (SV) |
 | [`docs/TEMPLATE_GUIDE.md`](docs/TEMPLATE_GUIDE.md) | Forka till en ny butik (EN) |
 | [`docs/runbooks/`](docs/runbooks/) | När något stannar (SV) |
 | [`SOUL.md`](SOUL.md) | Rösten och de hårda reglerna |

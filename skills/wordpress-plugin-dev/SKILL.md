@@ -14,7 +14,7 @@ version: "3.0.0"
 
 **Purpose:** Guide custom site plugin development (`azom-site-<site_id>` and allowlisted `azom-*` plugins), MU-plugin development (`kind="mu_plugin"` in `wp-content/mu-plugins/`), safe hook-based third-party extensions, and read-only plugin compatibility checks inside isolated `wr-*` workspaces.  
 **Audience:** Coding agents and the OpenClaw chat agent operating on registered sites.  
-**Read this first:** `AGENTS.md`, `SOUL.md`, `docs/WP_SKILL_GUARDRAILS.md`, `skills/wordpress-plugin-ops/SKILL.md`, `skills/ecom-ops/SKILL.md`, `skills/web-research/SKILL.md`, `skills/change-verification/SKILL.md`, `skills/wordpress-review/SKILL.md`, `docs/WORDPRESS_OPS.md`.
+**Read this first:** `AGENTS.md`, `SOUL.md`, `docs/SYSTEM_OVERVIEW.md`, `docs/WP_SKILL_GUARDRAILS.md`, `skills/wordpress-plugin-ops/SKILL.md`, `skills/ecom-ops/SKILL.md`, `skills/web-research/SKILL.md`, `skills/change-verification/SKILL.md`, `skills/wordpress-review/SKILL.md`, `docs/WORDPRESS_OPS.md`.
 
 > For live plugin updates (`plu-*`), auto-update policies (`pau-*`), emergency recovery/WSOD quarantine (`plr-*`), and drop-in inspection, see `skills/wordpress-plugin-ops/SKILL.md`.
 
@@ -63,7 +63,7 @@ See `docs/WP_SKILL_GUARDRAILS.md` for full shared loop budgets, untrusted-bytes 
 5. **Static QA, sandbox checks, and staging gate:**
    - Run `wp_workspace_static_checks` (fast security, syntax, MU-plugin hazard checks, Woo HPOS/guard checks, and JSON lint) after every edit batch.
    - Run `wp_workspace_run_checks` (server check catalog and sandbox smoke when `AZOM_WP_SANDBOX=1`, plus `page_review` if UI-facing). Report `unavailable` or `not_run` jobs honestly.
-   - **Staging & deploy gate:** Multi-file `wr-*` workspaces stage only via the explicit server button `wpreview:stage:wr-...` (single-file `fe-*` plans use `wpfile:stage:fe-...`). High-risk paths or terms (cart, checkout, payment, gateway, shipping, stock, order) block staging and escalate to Oscar. Live deploys (including `mu_plugin_deploy` via `DeployOrchestrator`) require Oscar's explicit HITL approval and Change Vault snapshot verification.
+   - **Staging & deploy gate:** Multi-file `wr-*` workspaces stage via the explicit server button (`wpreview:stage:wr-...` on staging targets, or the mandatory 4-stage Staging Mirror & Promotion Pipeline `wp_playbook(topic="staging_mirror_and_promotion")` on paired production sites: `wp_staging_status` check → Oscar `wpreview:stg_push:wr-...` / `wp staging-deploy` → human `wpreview:stg_ok:wr-...` / `wp staging-approve` → Oscar `wp promote`; single-file `fe-*` plans use `wpfile:stage:fe-...`). High-risk paths or terms (cart, checkout, payment, gateway, shipping, stock, order) block staging and escalate to Oscar. Live deploys (including `mu_plugin_deploy` via `DeployOrchestrator` / `StagingPromotionService`) require Oscar's explicit HITL approval and Change Vault snapshot verification.
 
 ## Do / Do not
 

@@ -13,7 +13,7 @@ version: "3.0.0"
 
 **Purpose:** Guide high-precision technical SEO, on-page product/page/media optimization, internal-link and cannibalization audits, Nordic SEO strategies/campaigns, and supplier-ready link-package briefs (`länkpaket`) on registered Azom sites.  
 **Audience:** Coding agents and the OpenClaw chat agent (`Messenger` and `Telegram`) operating on registered Azom WordPress/WooCommerce sites.  
-**Read this first:** `AGENTS.md`, `SOUL.md`, `docs/WP_SKILL_GUARDRAILS.md`, `docs/SEO_STUDIO.md`, `docs/WORDPRESS_OPS.md`, `docs/WP_LIVE_BRIDGE_ARCHITECTURE.md`, `skills/web-research/SKILL.md`.
+**Read this first:** `AGENTS.md`, `SOUL.md`, `docs/SYSTEM_OVERVIEW.md`, `docs/WP_SKILL_GUARDRAILS.md`, `docs/SEO_STUDIO.md`, `docs/WORDPRESS_OPS.md`, `docs/WP_LIVE_BRIDGE_ARCHITECTURE.md`, `skills/web-research/SKILL.md`.
 
 ## Loop caps, fail-closed env gates, and hard boundaries
 
@@ -25,7 +25,7 @@ See `docs/WP_SKILL_GUARDRAILS.md` for shared loop budgets, untrusted-bytes handl
   - `AZOM_SEO_WRITE_ENABLED=1` — required to apply Oscar-approved `seom-*` / `seob-*` SEO meta & media alt fixes on live sites.
   - `AZOM_SEO_KILL=1` and `AZOM_WP_DEPLOY_KILL=1` — emergency kill-switches immediately halting all SEO writes and SEO rollbacks.
   - `AZOM_GSC_ENABLED=1` (with `AZOM_GSC_KILL` unset) — optional read-only Google Search Console (`webmasters.readonly`, isolated OAuth token — never reuses Gmail or Google Marketing tokens) for strike-distance, low-CTR, and cannibalization quick-wins.
-  - `AZOM_WP_BRIDGE_ENABLED=1` — HMAC-authenticated `azom-ops-bridge` v1.2.0 `/azom-ops/v1/seo/*` reads/writes.
+  - `AZOM_WP_BRIDGE_ENABLED=1` — HMAC-authenticated `azom-ops-bridge` v2.2.0 `/azom-ops/v1/seo/*` reads/writes.
   - `AZOM_WP_RESTORE_ENABLED=1` — live Change Vault rollback (single `chg-*` or batch `batch_id`) for `seo_meta` and `media_alt` snapshots.
 - **No chat execution & no silent link purchases:**
   - `wp_seo_plan_meta` (`seom-*`) and `wp_seo_batch_plan` (`seob-*`) ALWAYS return `executed: false` and `approval_required: true`. Free-text `"ja"` or `"godkänn"` never writes to WordPress/WooCommerce. Execution requires Oscar (`WP_OPS_ADMIN`) with pinned SHA-256 in `/seo` or CLI.
@@ -49,7 +49,7 @@ See `docs/WP_SKILL_GUARDRAILS.md` for shared loop budgets, untrusted-bytes handl
 
 1. Call `wp_playbook(topic="seo_product_and_media")` when needed.
 2. Ground every recommendation in real entity data via `wp_seo_audit(scope="product"|"page"|"media")`, `wp_get_product`, and `wp_get_page`.
-3. Respect the active SEO plugin detected by `azom-ops-bridge` v1.2.0 (`yoast`, `rankmath`, `aioseo`, `seopress`, or `none`):
+3. Respect the active SEO plugin detected by `azom-ops-bridge` v2.2.0 (`yoast`, `rankmath`, `aioseo`, `seopress`, or `none`):
    - Never overwrite a product's storefront title or WP post title when the user asked to optimize the SEO title/meta description.
    - Keep SEO titles ~50–60 characters, meta descriptions ~135–155 characters, natural focus keyphrases, clean lowercase slugs, and structured `H2`/`H3` + FAQ copy grounded strictly in verified product facts.
 4. Audit image & media SEO (`scope="media"`):

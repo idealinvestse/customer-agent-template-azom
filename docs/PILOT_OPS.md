@@ -34,12 +34,14 @@
 | Telegram | Backup | [`TELEGRAM_OPENCLAW.md`](TELEGRAM_OPENCLAW.md) |
 | Dashboard `/cases` | Full power | denna fil + [`CASES.md`](CASES.md) |
 | Dashboard `/marketing` | Ads+GA4 ledger / HITL | [`MARKETING_GOOGLE.md`](MARKETING_GOOGLE.md) |
+| Dashboard `/seo` | SEO Studio (audit, parity, länkpaket, Change Vault) | [`SEO_STUDIO.md`](SEO_STUDIO.md) |
+| Dashboard `/shop-intel` | Webshop Intelligence (butiksinlärning, säkerhet, drift) | [`SHOP_INTEL.md`](SHOP_INTEL.md) |
 | Dashboard `/research` | Webbsök och asynkron Deep Research (`res-*`) | [`WEB_SEARCH_RESEARCH.md`](WEB_SEARCH_RESEARCH.md) |
-| Dashboard `/wp` | Webbplatser, granskning, lokal staging | [`WORDPRESS_OPS.md`](WORDPRESS_OPS.md) |
+| Dashboard `/wp` | Webbplatser, granskning, lokal staging & 4-stegs-promovering | [`WORDPRESS_OPS.md`](WORDPRESS_OPS.md) |
 | Dashboard `/onboarding` | Checklist, Gmail connect | — |
 | Dashboard `/settings` | Jonatan non-secret | — |
-| Dashboard `/oscar` | Secrets, probes, eskaleringar | — |
-| CLI | Poll, status, kpis, shadow-report | [`CLI_REFERENCE.md`](CLI_REFERENCE.md) |
+| Dashboard `/oscar` · `/ops/runtime` | Admin: secrets, probes, modeller, GC & runtime-hälsa | — |
+| CLI | Poll, status, kpis, shadow-report, `ops gc` | [`CLI_REFERENCE.md`](CLI_REFERENCE.md) |
 
 ### Dashboard — snabbkarta
 
@@ -51,12 +53,16 @@
 | `/cases` | Kö, filter `suggest=1`, draft, approve, close, skugg-badges |
 | `/cases/<id>` | Orderpanel, spara draft, regenerate, approve-confirm |
 | `/marketing` | Ads+GA4 digest + suggest HITL |
+| `/seo` | SEO Studio (`/seo`, `/seo/vendors`, `/seo/parity`, `/seo/digest`) |
+| `/shop-intel` | Webshop Intelligence (`/shop-intel`, schema Oscar-only) |
 | `/research` | Snabbsök, asynkrona research-jobb (`res-*`), status, styrning och export |
-| `/wp` | Webbplatser, granskning, lokal staging. Produktionsskriv är av |
+| `/wp` | Webbplatser, granskning, plugins, staging-mirror & 4-stegs-promovering |
 | `/interact` | Utkast-sandlåda. Skickar inte |
 | `/data/telemetry`, `/data/audit` | Förbrukning och spår |
 | `/oscar` | Admin: secrets, probes, modeller, resolve escalations |
+| `/oscar/google` | Google Marketing (GA4) & Search Console (GSC) config/probes (Oscar) |
 | `/oscar/behavior` | Versionerade promptar |
+| `/ops/runtime` | Runtime-hälsa & `POST /ops/runtime/gc` diskstädning (Oscar; även `/oscar/runtime`) |
 | `/oauth/gmail/start` | Gmail browser OAuth |
 | `/oauth/google/start` | Marketing Google OAuth (Oscar) |
 | `/oauth/openai/start` | ChatGPT-session (Oscar) |
@@ -68,19 +74,20 @@ Mock-lösen `jonatan`/`oscar` gäller **bara** när `AZOM_USE_MOCK=1`.
 **Gör:** Bulk close med RBAC/CSRF när det är avsiktligt.  
 **Gör inte:** Förvänta dig bulk approve/send — det finns inte med flit.
 
-## Prod-tjänster (systemd)
+## Prod-tjänster (systemd — 12 unitfiler: 7 `.service`, 5 `.timer`)
 
 | Unit | Syfte |
 |------|--------|
-| `azom-dashboard.service` | Flask 127.0.0.1:8080 (Messenger- + Woo-webhook) |
+| `azom-dashboard.service` | Flask/Waitress 127.0.0.1:8080 (Messenger- + Woo-webhook + OAuth) |
 | `azom-bot.service` | Telegram long-poll (ingen Messenger-unit) |
 | `azom-cases-poll.timer` | Cases poll var 5:e minut |
 | `azom-daily-brief.timer` | Daglig brief |
-| `azom-backup.timer` | Backup av data |
+| `azom-backup.timer` | Online-backup av data |
 | `azom-retention-purge.timer` | GDPR retention |
+| `azom-shop-intel.timer` | Daglig Webshop Intelligence (`bin/shop-intel.sh` → `shop-intel schedule-run`) |
 
-Sökvägar: kod `/opt/azom-agent`, data `/var/lib/azom`, loggar `/var/log/azom`, env `/opt/azom-agent/.env`.  
-Basic Auth-användarnamn kommer från `config/profile.yaml` (Azom-default `jonatan` / `oscar`; lösen via env) — se [`SYSTEM_OVERVIEW.md`](SYSTEM_OVERVIEW.md). `/metrics` kräver `METRICS_SCRAPE_TOKEN` (nginx nekar `/metrics` mot internet).
+Sökvägar i systemd: kod `/opt/azom-agent`, data `/var/lib/azom` (`AZOM_DATA_DIR`), loggar `/var/log/azom`, env `/opt/azom-agent/.env`. (Docker Compose använder i stället imagen `azom-agent:3.0` med `/app/.azom-data` — se [`DOCKER_CONFIG_OVERLAY.md`](DOCKER_CONFIG_OVERLAY.md).)  
+Basic Auth-användarnamn kommer från `config/profile.yaml` (Azom-default `jonatan` / `oscar`; lösen via env) — se [`SYSTEM_OVERVIEW.md`](SYSTEM_OVERVIEW.md). `/metrics` kräver `METRICS_SCRAPE_TOKEN` (Caddy/Nginx blockerar `/metrics` externt med 403).
 
 ## Daglig hälsokoll
 
@@ -88,15 +95,17 @@ Basic Auth-användarnamn kommer från `config/profile.yaml` (Azom-default `jonat
 # cwd: /opt/azom-agent (prod) — AZOM_USE_MOCK=0
 source .venv/bin/activate
 python -m ecom_ops status
+python -m ecom_ops ops status
+python -m ecom_ops --actor oscar ops gc --dry-run
 curl -sS http://127.0.0.1:8080/health | head
 python -m ecom_ops cases list --status open,escalated
 python -m ecom_ops kpis --days 7
 bash bin/daily-brief-azom.sh
-# expect: status/health utan kritiska fel; partial poll → eskalering / last_case_poll.errors
+# expect: status/ops status utan kritiska fel; partial poll → eskalering / last_case_poll.errors
 ```
 
-Messenger: `/help` `/cases` `/brief` `/marketing` `/search` `/research`  
-Telegram backup: samma kommandon. Live-egress för webbsökning kräver `AZOM_USE_MOCK=0` och `AZOM_WEB_SEARCH_ENABLED=1` / `AZOM_RESEARCH_ENABLED=1` i processmiljön (avstängt som standard; se [`WEB_SEARCH_RESEARCH.md`](WEB_SEARCH_RESEARCH.md)).
+Messenger: `/help` `/cases` `/brief` `/marketing` `/seo` `/shop-intel` `/wp` `/search` `/research`  
+Telegram backup: samma kommandon (+ Oscar-only `/ops`). Live-egress för webbsökning kräver `AZOM_USE_MOCK=0` och `AZOM_WEB_SEARCH_ENABLED=1` / `AZOM_RESEARCH_ENABLED=1` i processmiljön (avstängt som standard; se [`WEB_SEARCH_RESEARCH.md`](WEB_SEARCH_RESEARCH.md)).
 
 Dashboard visar en **null-send**-banner/badge när `AZOM_NULL_SEND=1` (kundmail skickas inte).
 
@@ -140,7 +149,7 @@ python -m ecom_ops soak-preflight
 [ ] Meta webhook: messages + messaging_postbacks → /webhooks/messenger
 [ ] AZOM_AUTO_SEND_KILL=1 valfritt bälte; cases_ai auto_send_enabled: false
 [ ] Mailbox / Gmail OAuth OK
-[ ] systemd: azom-dashboard (+ bot om Telegram), cases-poll/backup/retention timers active
+[ ] systemd: azom-dashboard (+ bot om Telegram), cases-poll/daily-brief/backup/retention/shop-intel timers active
 [ ] Backupväg känd för cases.db + secrets.env (+ oauth/gmail.json)
 ```
 

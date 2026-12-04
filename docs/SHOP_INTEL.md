@@ -53,7 +53,7 @@ All external transport calls stay in existing client layers (`WooCommerceClient`
 
 ```text
 config/
-├── prompts.yaml                             # Versioned chat (1.7) & wp_coder (1.6) prompts
+├── prompts.yaml                             # Versioned chat (1.9) & wp_coder (1.8) prompts
 └── shop_intel.yaml                          # Fail-closed defaults, sample caps, retention, budgets, domain toggles
 
 skills/ecom_ops/
@@ -63,8 +63,8 @@ skills/ecom_ops/
 ├── ops_gc.py                                # prune_shop_intel_runs() baseline-preserving retention pruning
 ├── runtime_env.py                           # PROTECTED_OVERLAY_KEYS incl. AZOM_SHOP_INTEL_LIVE_ENABLED, AZOM_SHOP_INTEL_KILL
 ├── wp_ops/
-│   ├── playbooks.py                         # 2 Shop Intel playbooks (PLAYBOOK_TOPICS=22)
-│   └── tools/shop_intel.py                  # 4 wp_shop_intel_* tools (TOOL_REGISTRY=81, capability_group="shop_intel")
+│   ├── playbooks.py                         # 2 Shop Intel playbooks (PLAYBOOK_TOPICS=23)
+│   └── tools/shop_intel.py                  # 4 wp_shop_intel_* tools (TOOL_REGISTRY=80, capability_group="shop_intel")
 └── shop_intel/
     ├── __init__.py                          # Package exports & get_shop_intel_service()
     ├── models.py                            # Regexes, VALID_DOMAINS, VALID_MODES, VALID_PURPOSES, SHOP_INTEL_INTENT_RE
@@ -199,13 +199,13 @@ Blueprint `shop_intel_bp` (`infrastructure/dashboard/shop_intel_routes.py`) expo
 
 ### WP agent tools (`wp_shop_intel_*`), playbooks, and prompt adaptation
 
-- **4 WP tools** (`skills/ecom_ops/wp_ops/tools/shop_intel.py`, `capability_group="shop_intel"`, `TOOL_REGISTRY=81`, all `untrusted_output=True`):
+- **4 WP tools** (`skills/ecom_ops/wp_ops/tools/shop_intel.py`, `capability_group="shop_intel"`, part of `TOOL_REGISTRY=80`, all `untrusted_output=True`):
   - `wp_shop_intel_run` (`site_id`, `mode`, `domains`) — requires `WP_OPS_READ` + (`RESEARCH_RUN` / `WP_OPS_OPERATE` / `WP_OPS_ADMIN`)
   - `wp_shop_intel_status` (`site_id`) — requires `WP_OPS_READ` / `READ`
   - `wp_shop_intel_query` (`site_id`, `domain`, `query`, `purpose`, `max_chars`) — requires `WP_OPS_READ` / `READ`
   - `wp_shop_intel_security_audit` (`site_id`, `severity`, `limit`) — requires `WP_OPS_READ` / `READ`
-- **2 playbooks** (`skills/ecom_ops/wp_ops/playbooks.py`, `PLAYBOOK_TOPICS=22`): `shop_intel_learning`, `shop_intel_security_drift`.
-- **No-op-when-absent prompt injection:** `wp_turn.py`, `chat_agent.py`, `cases/drafting.py`, `actions/support.py`, and `actions/product_desc.py` call `build_tailored_context()` (returning `None` unless a snapshot exists and `AZOM_SHOP_INTEL_INJECT!=0`), guided by `config/prompts.yaml` (`chat` v1.7, `wp_coder` v1.6).
+- **2 playbooks** (`skills/ecom_ops/wp_ops/playbooks.py`, `PLAYBOOK_TOPICS=23`): `shop_intel_learning`, `shop_intel_security_drift`.
+- **No-op-when-absent prompt injection:** `wp_turn.py`, `chat_agent.py`, `cases/drafting.py`, `actions/support.py`, and `actions/product_desc.py` call `build_tailored_context()` (returning `None` unless a snapshot exists and `AZOM_SHOP_INTEL_INJECT!=0`), guided by `config/prompts.yaml` (`chat` v1.9, `wp_coder` v1.8).
 - **Retention GC (`ops_gc.py`):** `prune_shop_intel_runs()` preserves each site's latest baseline run and prunes older runs past `max_runs_per_site` / `retention_days` (reported under `purged_shop_intel_runs`).
 
 ### Systemd scheduling (`bin/shop-intel.sh`)

@@ -1,228 +1,294 @@
-# Funktioner — så fungerar AzomOps
+# Funktioner — så fungerar AzomOps (v3.0.0)
 
-**Purpose:** Berätta vad paket 3.0.0 gör, hur delarna sitter ihop, och var gränsen går. Det här är produktguiden. Procedurer och spärrar ligger i de länkade driftfilerna.  
-**Audience:** Oscar, Jonatan, och den som öppnar repot på GitHub. Coding agents ska fortfarande börja i [`CURRENT_STATE.md`](CURRENT_STATE.md).  
+**Purpose:** Berätta vad paket **3.0.0** gör, hur delarna sitter ihop i vardagen och var de mänskliga spärrarna går. Det här är produktguiden på svenska. Tekniska detaljer finns i [`SYSTEM_OVERVIEW.md`](SYSTEM_OVERVIEW.md), och driftprocedurer ligger i [`PILOT_OPS.md`](PILOT_OPS.md) samt [`runbooks/README.md`](runbooks/README.md).  
+**Audience:** Oscar, Jonatan och alla som öppnar repot på GitHub. Coding agents ska fortfarande börja i [`CURRENT_STATE.md`](CURRENT_STATE.md).  
 **Read this first:** [`../README.md`](../README.md), sedan [`CURRENT_STATE.md`](CURRENT_STATE.md) om något här och koden verkar olika.
+
+---
 
 ## Ordlista
 
 | Term | Betydelse |
 |------|-----------|
-| **En kund** | En installation, en butik. Ingen gemensam kontrollpanel för flera kunder. |
-| **HITL** | Human-in-the-loop. Kundmejl, kampanjändring och filskriv väntar på ett explicit godkännande. |
-| **★ / suggest-approve** | Systemet flaggar att ett ärende ser säkert ut. Flaggan skickar inget. |
-| **Fail-closed** | I drift (`AZOM_USE_MOCK=0`) nekar tom Messenger- eller Telegram-lista alla. En satt karta nekar den som inte finns med. |
-| **Mock** | `AZOM_USE_MOCK=1` eller `--mock`. Lokalt arbete utan riktiga anrop. |
+| **En kund (Single-tenant)** | En installation, en butik (`azom`). Ingen gemensam SaaS-kontrollpanel för flera kunder. |
+| **HITL** | Human-in-the-loop. Kundmejl, kampanjändring, SEO-skrivning och fildeploy väntar alltid på ett explicit godkännande. |
+| **★ / suggest-approve** | Systemet flaggar att ett ärende ser säkert ut (`order_status`, `shipping`). Flaggan skickar inget. |
+| **Fail-closed** | I drift (`AZOM_USE_MOCK=0`) nekar tom Messenger- eller Telegram-lista alla. Saknade nycklar eller osäkrad staging stoppar körning. |
+| **Mock** | `AZOM_USE_MOCK=1` eller `--mock`. Lokalt arbete mot syntetisk data utan riktiga nätanrop. |
 | **Null-send** | `AZOM_NULL_SEND=1` eller `--null-send`. Kundmejl vägras, och poll skriver vad auto-send *skulle* ha gjort. |
-| **FU9** | Att koppla auto-send till poll. Rälsen finns. Kopplingen finns inte. |
+| **Shadow Live Ledger** | Skugglogg i `cases.db` under null-send som Oscar granskar via `cases shadow-report`. |
+| **FU9** | Att koppla auto-send till poll. Rälsen finns i `auto_send.py`, men kopplingen är **inte** inkopplad. |
+| **Change Vault** | Hash-låst före/efter-snapshot i `azom-ops-bridge` och `wp_change_ledger.sqlite3` som möjliggör enskild rollback och batch-rollback (`seob-*`). |
+| **4-stegs staging-kopia** | Obligatorisk kedja (`StagingPromotionService`): `Sandlåda -> Staging-kopia -> Mänsklig kontroll -> Produktion`. |
+| **SEO Studio** | Verktygslåda och dashboard (`/seo`) för teknisk SEO, SE/NO/DK-paritet, GSC-läsning, batch-fixar och nordiska white-hat-länkpaket (`seol-*`). |
+| **Webshop Intelligence (`shop_intel`)** | Automatisk, PII-fri inlärning av butikens 7 domäner, säkerhetspoäng och avvikelsekontroll (`/shop-intel`). |
+| **Deep Research** | Asynkrona webbsökningsjobb (`res-*`) bakom PII-brandvägg (`OutboundQueryFirewall`) med eget tak på 25 USD. |
+| **`PROTECTED_OVERLAY_KEYS`** | **41** skyddade env-nycklar som aldrig kan skrivas över från dashboardens inställningsfiler. |
 
-## Löftet
+---
 
-Azom ska ta bort halva supporttiden utan att agenten hittar på orderfakta eller skickar mejl själv. Koden för kön, utkasten, chatten, butiken, webben och annonserna är levererad. Målet på tre månader kräver en baslinje och en live-soak som bara Oscar och Jonatan kan bocka av.
+## Löftet och helhetsbilden
+
+AzomOps ska ta bort ungefär halva supporttiden utan att agenten hittar på orderfakta eller skickar mejl på egen hand. Koden för ärendekön, utkasten, chatten, butiken, SEO Studio, butiksintelligens (`shop_intel`), webbsök, staging-säkrad WordPress-utveckling och annonserna är levererad i paket **3.0.0**. Tremånadersmålet kräver däremot baslinje och en live-soak som bara Oscar och Jonatan kan bocka av.
 
 Agenten pratar svenska med kunden och med er. Orderns sanning kommer från WooCommerce, inte från modellens minne. Det står i [`../SOUL.md`](../SOUL.md).
 
-## En arbetsdag
+```mermaid
+flowchart LR
+    In["Mejl, Messenger, Telegram, Timers"] --> Brain["AzomOps 3.0.0 (Bot, Dashboard, CLI)"]
+    Brain --> Read["Direkt läsning: WooCommerce, WordPress, GA4/Ads, GSC, Shop Intel, Webbsök"]
+    Brain --> Draft["Utkast och förslag: Cases DB, SEO-batch, wr-arbetsyta, res-rapport"]
+    Draft --> Gate{"Mänsklig HITL-grind"}
+    Gate -->|"Jonatan eller Oscar godkänner"| Act["Skrivning: Skicka trådat svar, Deploya till staging, Promovera till prod"]
+    Gate -->|"Avslås eller Null-send"| Stop["Ingen utgående ändring (Skugglogg / Rollback)"]
+```
 
-1. Timern `azom-cases-poll.timer` hämtar inkorgen var femte minut.
-2. Nytt mejl blir ett ärende, eller hamnar i en befintlig tråd.
-3. Klass och utkast skrivs. Kända order- och fraktärenden kan få ★.
-4. Jonatan ser kön i Messenger, Telegram eller dashboarden, rättar utkastet och trycker godkänn.
-5. Svaret går med trådhuvuden (`In-Reply-To` / `References`).
-6. Samma chatt kan slå upp en order, läsa en sida eller granska ett tema. Varje skrivning får en egen knapp.
-7. Oscar ser eskaleringar, hemligheter, modellstatus och webbplatser på `/oscar` och `/wp`.
+---
 
-## Ärenden
+## En arbetsdag i AzomOps 3.0.0
 
-Supportmejlet slutar som en rad i `cases.db` med status `open`, `escalated`, `sending`, `replied` eller `closed`.
+1. Timern `azom-cases-poll.timer` hämtar inkorgen var femte minut (och `azom-shop-intel.timer` kontrollerar dagligen butikens inställningar, tema och säkerhet utan PII).
+2. Nytt kundmejl blir ett ärende i `cases.db` eller hamnar i en befintlig tråd.
+3. Ärendet klassas och får ett orderberikat utkast (med stöd av `SHOP_INTEL_CONTEXT`). Kända order- och fraktärenden kan få ★.
+4. Jonatan ser kön i Messenger, Telegram eller dashboarden, finjusterar utkastet vid behov och trycker godkänn.
+5. Svaret skickas med korrekta trådhuvuden (`In-Reply-To` / `References`).
+6. I samma chatt kan ni slå upp ordrar, söka på webben (`res-*`), köra SEO- och butiksanalyser (`/seo`, `/shop-intel`) eller arbeta med teman/plugins i isolerade `wr-*`-sandlådor. Varje skarp skrivning väntar på knapp.
+7. Oscar övervakar eskaleringar, hemligheter, modellhälsa, köer/disk (`/ops/runtime` eller `/ops`), SEO-batchar och produktionspromotion på `/oscar` och `/wp`.
 
-Poll hämtar, trådar, klassar och skriver utkast. Utkastet kan fyllas med order från Woo. `order_status` och `shipping` kan få ★ när förtroendet räcker och ett order-id finns. Retur, betalning och missbruk får rikare utkast och **aldrig** ★.
+---
 
-Godkännande finns på fyra ställen som alla kräver en explicit handling: dashboard, CLI `cases reply`, Messenger-knapp och Telegram-knapp. Fritexten “godkänn” visar en bekräftelse och skickar inte.
+## Ärenden (Cases 2.0, Path B & Shadow Live Ledger)
 
-`cases draft` och `cases regenerate` skriver om utkastet och rör inte inkorgen. `cases close` stänger utan svar. Bulk-stäng finns. Bulk-godkänn finns inte.
+Supportmejlet landar i `cases.db` (SQLite WAL) med status `open`, `escalated`, `sending`, `replied` eller `closed`.
 
-Null-send är av som standard. När den är på vägras kundmejl, och Oscar kan läsa skuggspåret med `cases shadow-report`. Det är ett sätt att se hur auto-send skulle betett sig, inte ett sätt att slå på det.
+- **Poll och utkast:** `cases poll` hämtar, trådar, klassar och skriver utkast. Utkastet berikas med order från WooCommerce och PII-fri butikskontext (`shop_intel`). `order_status` och `shipping` kan få ★ när förtroendet räcker och ett `order_id` finns. Retur, betalning och missbruk (Path B2) får rikare utkast och **aldrig** ★.
+- **Godkännande:** Finns på fyra ställen som alla kräver en explicit handling: dashboard (`/cases`), CLI (`cases reply`), Messenger-knapp och Telegram-knapp. Fritexten ”godkänn” visar bara en bekräftelse och skickar aldrig mejl.
+- **Hjälpkommandon:** `cases draft` och `cases regenerate` skriver om utkastet utan att röra inkorgen. `cases close` och `POST /cases/bulk-close` stänger utan svar. Bulk-godkänn finns inte.
+- **Null-send & Shadow Live Ledger:** Är av som standard (`AZOM_NULL_SEND=0`). När den slås på vägras alla utgående kundmejl, och `cases poll` sparar i stället vad FU9 *skulle* ha gjort så att Oscar kan granska med `cases shadow-report`.
 
 Djupet: [`CASES.md`](CASES.md).
+
+---
 
 ## Order, produkttext och support
 
 | Kommando | Vad det gör |
 |----------|-------------|
-| `order-status` | Sätter WooCommerce-status på ett validerat order-id. |
-| `product-desc` | Skriver produkttext. Mall är standard. Modellen är valfri. Språk: `sv`, `no`, `dk`. |
-| `support` | Klassar ett meddelande och skriver ett svarsutkast, med mall om modellen inte svarar. |
+| `order-status` | Validerar och sätter WooCommerce-status på ett order-id. |
+| `product-desc` | Skriver produkttext på `sv`, `no` eller `dk` med mall som standard, valfri LLM-modell, `SHOP_INTEL_CONTEXT` och valfri `--research`-brief. |
+| `support` | Klassar ett meddelande och skriver ett svarsutkast (med mallfallback om modellen inte svarar). |
 
-De tre är kärnan från V1 och sitter kvar i 3.0. I chatten blir samma förmågor verktyg: läsningen sker direkt, skrivningen väntar på knapp. Ett “ja” i fri text är inte ett godkännande.
+I chatten blir samma förmågor verktyg: läsning sker direkt via 4 snabbläsningsverktyg (`lookup_order`, `list_recent_orders`, `list_posts`, `show_post`), medan skrivning väntar på en knapp bunden i `bot_proposals`.
+
+---
 
 ## Mejl
 
-En connector räcker för att poll och svar ska fungera:
+En aktiv koppling räcker för att poll och svar ska fungera:
 
 | Provider | Så ansluter du |
 |----------|----------------|
 | `gmail` | App-lösenord, eller webbläsar-OAuth på `/oauth/gmail/start` |
-| `outlook` | SMTP + IMAP. Ingen OAuth-guide i dashboarden. |
+| `outlook` | SMTP + IMAP (ingen webbläsar-OAuth i dashboarden) |
 | `exchange_graph` | Microsoft Graph med client credentials |
 | `generic_imap` / `generic_pop3` | Egen värd via env |
 
-Varje brevlåda kan ha ett eget `env_prefix`, så SE-inkorgen inte delar lösen med en annan. NO och DK ligger av tills Oscar både har uppgifter och säger ja.
-
-Oscar kan prova anslutningen live. I drift (`AZOM_USE_MOCK=0`) är en misslyckad probe stängd: den låtsas inte att inkorgen lever.
+Varje brevlåda i `config/mailboxes.yaml` kan ha ett eget `env_prefix`. SE-supporten är pilotvägen; **NO och DK förblir avstängda** (`enabled: false`) tills Oscar både har uppgifter och skriftligen godkänner aktivering. I drift (`AZOM_USE_MOCK=0`) är en misslyckad probe stängd och `/ready` returnerar `503` om mejlen är okonfigurerad.
 
 Djupet: [`MAIL_PROVIDERS.md`](MAIL_PROVIDERS.md) · Gmail: [`V2_OAUTH_GMAIL.md`](V2_OAUTH_GMAIL.md).
 
-## Dashboard
+---
 
-Dashboarden är systemets fulla vy. Jonatan sköter kön. Oscar sköter hemligheter, modeller och eskaleringar. Gränssnittet byggs med Tailwind vid byggtid. I drift behövs ingen Node. Inga externa CDN-skript. Content-Security-Policy släpper bara samma origin.
+## Dashboard (166 routes utan Node i drift)
+
+Dashboarden är systemets fulla kontrollpanel. Gränssnittet byggs vid byggtid med Tailwind CSS v4, `@alpinejs/csp` och lokalt hostade typsnitt (`Sora`, `Source Sans 3`, `JetBrains Mono`) — ingen Node-process eller externa CDN-skript används i drift, och strikt Content-Security-Policy tillåter bara samma origin.
 
 | Du vill… | Gå till |
 |----------|---------|
-| Se kö och badges | `/` |
+| Se kö, status och badges | `/` |
 | Komma igång och koppla Gmail | `/onboarding` |
-| Godkänna eller stänga | `/cases` |
-| Prova ett utkast utan att skicka | `/interact` |
-| Läsa Ads och GA4 | `/marketing` |
-| Se webbplatser och granskningar | `/wp` |
-| Ändra icke-hemlig config | `/settings` |
-| Se förbrukning och spår | `/data/telemetry`, `/data/audit` |
-| Probes, hemligheter, modeller | `/oscar` |
-| Ändra promptar | `/oscar/behavior` |
+| Hantera ärenden (godkänna, redigera, stänga) | `/cases` |
+| Testa ett svarsutkast utan att skicka | `/interact` |
+| Läsa Ads, GA4 och bygga förslag | `/marketing` |
+| Köra SEO-audits, paritet, batchar och länkpaket | `/seo`, `/seo/digest`, `/seo/parity`, `/seo/vendors` |
+| Utforska butikskunskap och säkerhetsdrift | `/shop-intel` |
+| Köra webbsök och asynkron Deep Research | `/research` |
+| Se webbplatser, 4-stegs staging-kö, plugins & Change Vault | `/wp`, `/wp/<site_id>` |
+| Ändra icke-hemlig konfiguration | `/settings` |
+| Se förbrukning, audit-logg och eskaleringar | `/data/telemetry`, `/data/audit`, `/data/escalations` |
+| Se köer, poller-lease, OAuth-TTL och rensa disk (Oscar) | `/ops/runtime` |
+| Köra probes, hemligheter, modeller, flaggor & GDPR (Oscar) | `/oscar` |
+| Ändra versionerade promptar (Oscar) | `/oscar/behavior` |
 
-`/metrics` kräver Bearer-token och ska inte exponeras mot internet. `/health` och `/ready` berättar om processen lever och om mejlpoll är färskt.
+`/metrics` kräver Bearer-token (`METRICS_SCRAPE_TOKEN`). `/health`, `/live` och `/ready` rapporterar processtatus och poll-ålder.
 
 Drift: [`PILOT_OPS.md`](PILOT_OPS.md).
 
+---
+
 ## Messenger och Telegram
 
-Båda använder samma `BotHandler` och samma röst.
+Båda kanalerna kör samma `BotHandler` (`skills/ecom_ops/bot/handlers.py`) och samma svenska röst:
 
-**Messenger** är vardagsytan. Meta anropar `POST /webhooks/messenger` på dashboarden. Det finns ingen egen Messenger-tjänst. Händelsen läggs i `messenger_jobs.sqlite3`, webhooken svarar HTTP 200 direkt, och en arbetare skriver “skriver…” och delar långa svar. Omstart tar upp jobb som låg mitt i ett anrop.
+- **Messenger** är vardagsytan. Meta anropar `POST /webhooks/messenger` direkt på dashboarden (ingen separat systemd-tjänst). Händelsen läggs i `messenger_jobs.sqlite3` med `mid`-deduplicering, webhooken svarar HTTP 200 direkt och en arbetare visar `typing_on` samt delar upp svar över 1950 tecken. Omstart återupptar avbrutna jobb.
+- **Telegram** (`azom-bot.service`) är backup och kraftfull arbetsyta. Inkorgen i `telegram_jobs.sqlite3` låter upp till 3 läsjobb köra parallellt per chatt medan godkända skrivningar serialiseras via `bot_resource_locks`. `LiveStatusBoard` uppdaterar ett statuskort på plats med steg, `⚡ Parallellt`, `↻N`-omförsök, tidsåtgång och modellfas. Du kan svara på ett statuskort för att styra det jobbet (`steer_router.py`), eller använda `/status`, `/jobs`, `/steer`, `/task`, `/stop` och `/cancel` under körning.
+- **Smart styrning & förtydligande:**
+  - `dialog_state.py` använder tvåstegsruttning (deterministiska domänspår i Steg 0, 45 minuters aktiv `wr-*`-sticky i Steg 1A och valfri prenumerationsbaserad Steg 1B) samt ett PII-fritt `TaskScratchpad` (`<= 1500 B`).
+  - `change_clarifier.py` fångar upp otydliga ändringsönskemål (t.ex. hänvisning till skärmdumpar) via `<clarify>` i högst 3 rundor (`cl-*`) innan en arbetsytas ändringsloop startar.
+  - `quick_replies.py` kan lägga till 1–2 säkra `qr:*`-snabbvalsknappar när inget HITL-godkännande eller `<clarify>` är aktivt — aldrig för att godkänna mejl, stagea eller deploya.
+  - `DynamicLoopController` styr verktygsbudget, framstegsbelöningar och skydd mot loopar/stagnation.
 
-**Telegram** är backup, med mer synlig arbetsyta. Inkorgen är `telegram_jobs.sqlite3`. Upp till tre läsjobb kan gå samtidigt per chatt. Godkända skrivningar köas och krockar inte med varandra. `LiveStatusBoard` redigerar ett statusmeddelande med steg, tid och modellfas. Du kan svara på det kortet för att styra just det jobbet. `/status`, `/jobs` och `/cancel` fungerar medan arbete pågår.
-
-Slash-kommandon täcker hjälp, status, ärenden, order, hälsa, brief, marknadsföring och vald WordPress-sajt. Fritext väljer läsverktyg. Kundmejl kräver `/cases approve` eller godkänn-knappen.
-
-I drift är tom tillåten-lista eller tom aktörskarta ett nej till alla. Det är avsiktligt.
+I drift är tom tillåten-lista eller tom aktörskarta (`TELEGRAM_*` / `MESSENGER_*`) alltid fail-closed (nekar alla).
 
 Djupet: [`MESSENGER_OPENCLAW.md`](MESSENGER_OPENCLAW.md) · [`TELEGRAM_OPENCLAW.md`](TELEGRAM_OPENCLAW.md).
 
-## Marknadsföring
+---
 
-Google Ads och GA4 läses in i samma liggare som Woo-intäkten. Tre siffror får inte bli en “sann ROAS”:
+## Marknadsföring (Google Ads + GA4)
 
-1. Woo-order är handelns sanning.
-2. Ads-ROAS är Ads egen attribuering.
-3. GA-intäkt kan vara modellerad och påverkad av samtycke.
+Google Ads och GA4 läses in i samma liggare som WooCommerce-intäkten, men tre siffror slås aldrig ihop till en falsk ”sann ROAS”:
 
-Jonatan kan läsa och bygga förslag, till exempel sökordssvinn och pacing. Oscar äger OAuth, utvecklartoken och varje ändring. Live-läsning (GA4 `runReport`, Ads GAQL) är levererad. Ändring av kampanj, Measurement Protocol och Merchant-skriv är inte inkopplade. Kill-switchar finns och ska förbli på tills Oscar skriver något annat.
+1. **WooCommerce-ordrar** är handelns sanning.
+2. **Ads-ROAS** är Google Ads egen attribuering.
+3. **GA4-intäkt** kan vara modellerad och påverkad av samtycke.
+
+Jonatan kan läsa rapporter (`MARKETING_READ`) och bygga/avslå förslag (`MARKETING_SUGGEST`) kring slöseri och pacing. Oscar äger OAuth, utvecklartoken och godkännande (`MARKETING_MUTATE`). Live-läsning (GA4 `runReport` och Ads GAQL) är levererad; kampanjändringar, Measurement Protocol och Merchant-skriv förblir avstängda bakom kill-switchar (`AZOM_ADS_MUTATE_KILL`, `AZOM_GA_MUTATE_KILL`, `AZOM_MP_KILL`).
 
 Djupet: [`MARKETING_GOOGLE.md`](MARKETING_GOOGLE.md).
 
-## Butik och innehåll
+---
 
-WooCommerce-klienten talar REST mot `/wp-json/wc/v3/`: order, produkter, spårningsnummer, paginering och webhooks med HMAC. WordPress-klienten talar `/wp-json/wp/v2/`: sidor, inlägg, media, användare och inställningar, med Application Password.
+## SEO Studio (SE / NO / DK)
 
-`domain=se|no|dk` väljer rätt bas-URL. Det är innehålls-API:t. Det installerar inte teman och det är inte driftgranskningen nedan.
+SEO Studio (`/seo`, CLI `seo ...`, bot `/seo ...` och 11 `wp_seo_*`-verktyg) kopplar ihop WordPress/WooCommerce med teknisk audit, innehållsanalys och nordiska länkkampanjer:
 
-Inkommande Woo-händelser landar på `POST /webhooks/woo`.
+- **Audits & Paritet:** Kör tekniska, on-page-, media-alt-, enhets- och marknadsparitetsgranskningar (SE/NO/DK) via `azom-ops-bridge` v2.2.0 (`/azom-ops/v1/seo/*` och WooCommerce-trattens kanarivägar `/`, `/shop/`, `/cart/`, `/checkout/`), med valfri skrivskyddad Google Search Console-läsning (`AZOM_GSC_ENABLED=1`).
+- **Säkra ändringar via Change Vault:** Enstaka SEO-fixar och batchar (`seob-*`) skapas med SHA-256-hashar och kräver Oscars `WP_OPS_ADMIN`-godkännande samt `AZOM_SEO_WRITE_ENABLED=1` i drift. Alla ändringar loggas i Change Vault med stöd för både enskild rollback och full batch-rollback.
+- **Autopilot & Nordiska länkpaket (`seol-*`):** `wp_seo_autopilot` kombinerar PII-fri research (`seo_content_radar` / `seo_vendor_vetting`) med en konkret kampanjplan. Länkpaket matchas mot granskade nordiska white-hat-leverantörer (7 anti-PBN-regler, naturliga ankarmix-spärrar, MD/JSON/CSV-underlag), kräver Oscars `MARKETING_MUTATE`-godkännande och genomför aldrig automatiska köp.
+
+Djupet: [`SEO_STUDIO.md`](SEO_STUDIO.md).
+
+---
+
+## Webshop Intelligence (`shop_intel`)
+
+`shop_intel` lär känna butiken automatiskt utan LLM-kostnad (`cost_usd=0.0`) och helt utan kund-PII:
+
+- **7 domäner:** `platform_rules`, `catalog_pricing`, `theme_architecture`, `brand_voice_copy`, `policies_legal`, `plugins_ecosystem` och `security_posture`.
+- **Säkerhet & drift:** Räknar fram `security_score` (`0–100`) och sparar avvikelser (`sid-*`) samt fynd (`sif-*`) i `shop_intel.sqlite3` plus läsbara sammanfattningar i `shop_intel_artifacts/<site_id>/latest.{json,md}`.
+- **Kontextinjektion:** Skräddarsydda, budgetbegränsade `SHOP_INTEL_CONTEXT`-block injiceras automatiskt i supportutkast, produktbeskrivningar, chatt och WP-kodning (kan stängas av med `AZOM_SHOP_INTEL_INJECT=0`).
+- **Styrning:** Daglig körning via `azom-shop-intel.timer` / `bin/shop-intel.sh`. Live-insamling kräver `AZOM_USE_MOCK=0` + `AZOM_SHOP_INTEL_LIVE_ENABLED=1` (och att `AZOM_SHOP_INTEL_KILL` inte är aktiv).
+
+Djupet: [`SHOP_INTEL.md`](SHOP_INTEL.md).
+
+---
+
+## Butik och innehåll (WooCommerce & WordPress REST)
+
+- **WooCommerce-klienten** (`/wp-json/wc/v3/`) hanterar ordrar, produkter, spårningsnummer, paginering och HMAC-verifierade webhooks (`POST /webhooks/woo`).
+- **WordPress-klienten** (`/wp-json/wp/v2/`) läser och skriver inlägg, sidor, media, användare och inställningar via Application Password med `domain=se|no|dk`.
+
+Detta är innehålls- och butiks-API:t — det gör inga filändringar, installerar inte plugins och är separat från `wp_ops`-driftlagret nedan.
 
 Djupet: [`WOO_WORDPRESS.md`](WOO_WORDPRESS.md).
 
-## Webbplats, granskning och kod
+---
 
-Driftlagret är en egen yta, `wp_ops`, med sajtregistret i `config/wp_sites.yaml` (där `azom-no` är 1:1-parat med `azom-no-staging` på `https://staging.azom.no` via `staging_site_id` / `production_site_id`). Mock använder `config/wp_sites.mock.yaml` (`mock-shop ↔ mock-staging`). Hemligheter är namn på env-variabler (`WP_SECRET_*`, `WP_BRIDGE_SECRET_*`, `WOO_SECRET_*`), aldrig värden i git, och staging delar aldrig inloggning med produktion.
+## Webbplats, kodning och 4-stegs staging-pipeline (`wp_ops`)
 
-Det du kan be om i chatten:
+Driftlagret `wp_ops` använder sajtregistret i `config/wp_sites.yaml`, där produktionssajten `azom-no` är 1:1-parad med `azom-no-staging` (`https://staging.azom.no`), och `config/wp_sites.mock.yaml` parar `mock-shop` med `mock-staging`. Staging och produktion delar aldrig hemligheter (`WP_SECRET_*`, `WP_BRIDGE_SECRET_*`, `WOO_SECRET_*`).
 
-| Begäran | Vad som händer |
-|---------|----------------|
-| Status, staging-säkerhet (`/wp staging`), backup, öppna åtgärder | Högst 3 anrop och 30 sekunder, bundet till vald sajt. Inkluderar skrivskyddat `wp_staging_status` (inga deploy-verktyg i chatten). |
-| “Granska startsidans källkod”, eller en namngiven sida | Fyra steg: sida och mallhierarki, redaktörens innehåll, tema/plugin-källa, förhandsvisning. Inga orderverktyg. |
-| Tema-, plugin- eller sidarbete | Egen tur: 16 anrop, 10 läsningar, 5 sökningar, 60 sekunder, 28 KiB per svar och 80 KiB totalt. Ändringar skapas i en isolerad `wr-*`-arbetsyta och skrivs inte direkt till produktion. |
+### Vad du kan göra i chatten
 
-Arbetsytan kan köra rena Python-kontroller offline, `php -l` när PHP finns, och en lokal sandlåda på `127.0.0.1` när `AZOM_WP_SANDBOX=1`. Standard är av. En grön check hittas inte på. Saknad körning står som `unavailable`.
+Sammanlagt finns **80** registrerade verktyg (`TOOL_REGISTRY`, varav **73** i `ALL_FILE_TOOLS`, **17** i `WP_TOOL_NAMES`, **48** parallellsäkra läsverktyg och **0** deploy-/promoveringsverktyg), **23** `PLAYBOOK_TOPICS` och **16** `skills/*/SKILL.md`-kort:
 
-**Obligatoriskt 4-stegsflöde via staging-kopia (`StagingPromotionService`):** Alla produktionsändringar (kodfiler, nya sidutkast `page_draft.json` och produktändringar `product_edits.json`) följer kedjan:
-1. **Sandlåda (`tests_passed`):** Ändring tas fram och verifieras lokalt i `wr-*`.
-2. **Staging-kopia (`staging_deployed` — endast Oscar):** Oscar skickar hash-låst build (`base_sha256` + `work_sha256`) till den parade staging-kopian (`staging.azom.no`) via Dashboard, CLI (`wp staging-deploy`) eller botknappen **Skicka till staging** (`wpreview:stg_push:<wr-*>`). Companion Bridge **v2.2.0** (`azom-ops-bridge`, 47 endpoints) och MU-pluginet `azom-staging-guard` kontrollerar först att staging är säkrad (`WP_ENVIRONMENT_TYPE='staging'`, `noindex`, avstängd utgående mejl, avväpnade betalgateways och pausade webhooks).
-3. **Mänsklig kontroll & godkännande (`staging_approved` — Jonatan eller Oscar, aldrig agent):** Jonatan eller Oscar testar ändringen i webbläsaren på `staging.azom.no` och klickar **Godkänn staging** (`wpreview:stg_ok:<wr-*>`, Dashboard eller `wp staging-approve`) eller **Begär ändring** (`wpreview:stg_no:<wr-*>`, Dashboard eller `wp staging-reject`). Godkännandet gäller i 7 dagar och ogiltigförklaras automatiskt om en enda fil (`work_sha256`) ändras.
-4. **Promovera till produktion (`deployed` — endast Oscar):** Oscar promoverar den exakt godkända hashen i Dashboard (`/wp/<site_id>/reviews/<plan_id>/promote-prod`) eller CLI (`wp promote`) med färsk Change Vault-snapshot och canary-kontroll med automatisk återställning vid fel (aldrig 1-klicks prod-knapp i chatten).
+| Begäran i chatten | Vad som händer |
+|-------------------|----------------|
+| Status, staging-säkerhet (`/wp staging`), plugin-inventering, Change Vault-historik | Bundet till vald sajt (`wp_drift`, 3–6 anrop). Inkluderar skrivskyddade `wp_staging_status`. |
+| ”Granska startsidans källkod” eller ”granska sidan `<slug|id>` källkod” | 4-stegs sidgranskning (`PAGE_REVIEW_TOOLS`): mallhierarki, redaktörsinnehåll, tema/plugin-källa och förhandsvisning — inga orderverktyg. |
+| Tema-, plugin-, UI- eller sidarbete | Isolerad `wr-*`-arbetsyta (`wp_file`, bas 16 / tak 32 anrop, 28 KiB/svar, 80 KiB–200 KiB totalt). Kan föreslå kod, `page_draft.json` och `product_edits.json` samt köra lokal PHP-lint, ren Python-analys, sandlåda (`AZOM_WP_SANDBOX=1` på `127.0.0.1`), live read-only-förhandsvisning (`AZOM_WP_LIVE_PREVIEW=1`) och multimodal självkontroll (upp till 2 rundor). |
 
-Direkt produktionsskrivning (t.ex. `DeployOrchestrator`, `push_page_draft` eller äldre `fe-*`) vägras fail-closed när `AZOM_WP_STAGING_FIRST_REQUIRED=1` (standard). Provisionering av live-värden `staging.azom.no`, isolerade hemligheter, första körningen av `bin/wp-staging-sync.sh --execute` och aktivering av live-flaggor i `.env` är Oscars driftsteg och markeras inte som klart i koden.
+### Obligatoriskt 4-stegsflöde till produktion (`StagingPromotionService`)
 
-Live filläsning är SFTP, bara nyckel, pinnad värd, tak på storlek, och av tills `AZOM_WP_FILES_SSH=1` och ett låst `*-wp-reader`-konto finns. Den öppnar inget skal.
+Alla produktionsändringar (kodfiler, nya sidutkast `page_draft.json` och produktändringar `product_edits.json`) tvingas genom fyra steg:
 
-Hälsokoll och backupmanifest i fas 1–2 är mock. Ett verifierat manifest är inte en kopia av sajten och ska inte visas som grönt. Fullständig databasåterställning returnerar `RestoreNotInMvp`.
+1. **Sandlåda (`tests_passed`):** Ändringen tas fram och passerar statiska/lint/sandlådekontroller i `wr-*`.
+2. **Staging-kopia (`staging_deployed` — endast Oscar):** Oscar skickar en hash-låst build (`base_sha256` + `work_sha256`) till den parade staging-sajten via Dashboard, CLI (`wp staging-deploy`) eller botknappen **Skicka till staging** (`wpreview:stg_push:<wr-*>`). Companion Bridge **v2.2.0** (`azom-ops-bridge`, 47 hanterare) och MU-pluginet `azom-staging-guard` säkerställer att staging är skyddad (`WP_ENVIRONMENT_TYPE='staging'`, `noindex`, avstängd utgående mejl, avväpnade betalgateways och pausade webhooks).
+3. **Mänsklig kontroll & godkännande (`staging_approved` — Jonatan eller Oscar, aldrig agent):** Jonatan eller Oscar testar på `staging.azom.no` i webbläsaren och väljer **Godkänn staging** (`wpreview:stg_ok:<wr-*>`, Dashboard eller `wp staging-approve`) eller **Begär ändring** (`wpreview:stg_no:<wr-*>`, Dashboard eller `wp staging-reject`). Godkännandet gäller i **7 dagar** och ogiltigförklaras automatiskt om en enda fil (`work_sha256`) ändras.
+4. **Promovera till produktion (`deployed` — endast Oscar):** Oscar promoverar exakt godkänd hash via Dashboard (`/wp/<site_id>/reviews/<plan_id>/promote-prod`) eller CLI (`wp promote`) med ny Change Vault-snapshot och automatisk canary-rollback vid fel.
 
-Djupet: [`WORDPRESS_OPS.md`](WORDPRESS_OPS.md) · arkitektur [`WP_LIVE_BRIDGE_ARCHITECTURE.md`](WP_LIVE_BRIDGE_ARCHITECTURE.md) · driftmanualer [`runbooks/wp-ops-staging-mirror.md`](runbooks/wp-ops-staging-mirror.md), [`runbooks/wp-ops-bridge-and-deploy.md`](runbooks/wp-ops-bridge-and-deploy.md), [`runbooks/wp-ops-backup.md`](runbooks/wp-ops-backup.md) och [`runbooks/wp-ops-files.md`](runbooks/wp-ops-files.md).
+Direkta produktionsskrivningar (inklusive äldre `fe-*` och direkt `push_page_draft`) vägras fail-closed (`AZOM_WP_STAGING_FIRST_REQUIRED=1`). Live SFTP-läsning (`AZOM_WP_FILES_SSH=1`) är nyckelbaserad, värdpinnad, läsbegränsad och öppnar inget skal. Fullständig DB-återställning vägras alltid (`RestoreNotInMvp`). Live-provisionering av `staging.azom.no` och `bin/wp-staging-sync.sh --execute` är en öppen Oscar-grind.
 
-## Webbsök och research
+Djupet: [`WORDPRESS_OPS.md`](WORDPRESS_OPS.md) · [`WP_LIVE_BRIDGE_ARCHITECTURE.md`](WP_LIVE_BRIDGE_ARCHITECTURE.md) · [`runbooks/wp-ops-staging-mirror.md`](runbooks/wp-ops-staging-mirror.md) · [`runbooks/wp-ops-plugin-lifecycle.md`](runbooks/wp-ops-plugin-lifecycle.md).
 
-Chatten och CLI kan söka på webben och starta ett research-jobb (`res-` plus 12 hextecken). Resultatet är källmärkt. Det är inte en orderfaktum och inte ett kundmejl.
+---
 
-I mock används fasta offline-svar. Mot nätet krävs `AZOM_USE_MOCK=0` och att Oscar satt `AZOM_WEB_SEARCH_ENABLED`, `AZOM_WEB_FETCH_ENABLED` och `AZOM_RESEARCH_ENABLED` i processmiljön. En brandvägg stoppar personuppgifter, hemligheter och interna värdar innan något lämnar huset. Kostnaden räknas mot ett eget tak på 25 USD, inte mot OpenRouter-taket på 100 USD.
+## Webbsök och Deep Research
 
-Jonatan och agenten får söka och köra research. Oscar administrerar. Dashboarden är `/research`.
+Chatten, SEO Autopilot, produktbeskrivningar och CLI kan söka på webben (`search`, `fetch-url`) och köra asynkrona research-jobb (`res-*`) över **13** profiler (`config/research.yaml`).
+
+- **Brandvägg & SSRF-skydd:** `OutboundQueryFirewall` stoppar kund-PII, hemligheter, interna ID:n (`wr-*`, `pr-*`, m.fl.) och interna värdar innan anrop lämnar maskinen. `_http_guard.py` pinnar DNS-IP och blockerar privata/metadata-nät. Alla hämtade texter märks med engångs-nonce (`<<<UNTRUSTED_WEB_DATA nonce=...>>>`) och blir aldrig kund- eller orderfakta.
+- **Lägen & budget:** Mockläget svarar offline. Mot nätet krävs `AZOM_USE_MOCK=0` samt processvariablerna `AZOM_WEB_SEARCH_ENABLED=1`, `AZOM_WEB_FETCH_ENABLED=1` och `AZOM_RESEARCH_ENABLED=1`. Kostnaden räknas mot ett eget tak på **25 USD** och påverkar inte OpenRouter-taket på 100 USD.
 
 Djupet: [`WEB_SEARCH_RESEARCH.md`](WEB_SEARCH_RESEARCH.md).
 
-## Modeller
+---
 
-All text som modellen skriver går genom `ecom_ops.llm`. Ordningen är:
+## Modeller och driftshälsa (`ModelRouter`, `ops_gc`, `runtime_health`)
 
-1. ChatGPT via OAuth som Azom själv roterar (Oscar kopplar på `/oauth/openai/start`).
-2. xAI Grok Build, om den är påslagen. Azom läser inte dess `auth.json`.
-3. xAI API-nyckel, om den finns. Kostnaden räknas inte mot OpenRouter-taket.
-4. OpenRouter, med tak **100 USD** i `config/limits.yaml`.
+All LLM-genererad text går genom `ecom_ops.llm` och `ModelRouter` i denna ordning:
 
-Sju profiler styr klassning, ärendeutkast, produkttext, chat, verktygsval och djup WordPress-kod. Oscar kan testa en route utan fallback, nollställa brytaren och spara versionerade promptar på `/oscar/behavior`.
+1. **ChatGPT OAuth (`chatgpt_oauth`)** — sessionen roteras av Azom (Oscar kopplar på `/oauth/openai/start`).
+2. **xAI Grok Build (`xai_grok_build`)** — valfri delegerad väg (Azom läser aldrig dess `auth.json`).
+3. **xAI API-nyckel (`xai_api_key`)** — valfri direktnyckel (räknas inte mot OpenRouter-taket).
+4. **OpenRouter (`openrouter`)** — reservväg med tak **100 USD** i `config/limits.yaml`.
 
-När taket är slut och ingen annan route finns kvar hoppar phrasing över. Order, ärenden, status och sidläsning fungerar ändå via verktyg.
+**9** uppgiftsprofiler (`config/model_profiles.yaml`) och **7** versionerade promptar (`config/prompts.yaml`) styr allt från klassning till djup WP-kod och research-syntes, med valfria strukturerade verktygsanrop (`AZOM_NATIVE_TOOLS=1`, av som standard) och processdelad kretsbrytare (`model_router_health.json`). En trasig route loggas alltid ärligt och döljs inte av mallfallback.
 
-En route som fallerar loggas som fallerad. Mallen tar vid där det är tänkt. Felet döljs inte som en lyckad fallback.
+Driftshälsan sköts av `ops_gc` (städning av utgångna `wr-*`/`pv-*`/förslag/gamla loggar och `shop_intel`-körningar) och `runtime_health` (sanerad 200-raders fellogg `runtime_errors.jsonl`, köstatus, poller-lease, OAuth-TTL och diskanvändning) via `/ops/runtime`, Telegram `/ops` och CLI `ops status` / `ops gc`.
 
-Djupet: [`MODEL_ROUTER.md`](MODEL_ROUTER.md) · Oscars steg: [`runbooks/model-oauth.md`](runbooks/model-oauth.md).
+Djupet: [`MODEL_ROUTER.md`](MODEL_ROUTER.md) · [`runbooks/model-oauth.md`](runbooks/model-oauth.md).
 
-## Hälsa, mätning och install
+---
 
-| Verktyg | Vad du ser |
-|---------|------------|
-| `python -m ecom_ops status` | Mock, profiler, vägar. |
-| `python -m ecom_ops.launcher --check` | Python, config, `.env`, OAuth, modeller, portar, allowlists. |
-| `soak-preflight` | Checklista inför live. Sätter alltid `soak_complete` till false. |
-| `kpis` | Ärenden och kostnad, med baslinje när ni lagt in en. |
-| `classify-eval` | Hur klassningen står sig mot fixturer. |
-| `cases calibration-report` | Oscar. Rödad jämförelse, inte ett beslut att sänka trösklar. |
-| `bin/mock-soak-azom.sh` | Mjuk genomkörning i mock. Ersätter inte live-soak. |
+## Hälsa, mätning och installation
 
-Installation på tom Ubuntu-VPS: [`AUTO_INSTALL.md`](AUTO_INSTALL.md). Storlek och nät: [`DEPLOY_UBUNTU24_HETZNER.md`](DEPLOY_UBUNTU24_HETZNER.md). Docker-volymen är `/app/.azom-data`, inte systemd-sökvägen `/var/lib/azom`.
+| Verktyg | Vad du ser / gör |
+|---------|------------------|
+| `python -m ecom_ops status` | Mockläge, modeller, sökvägar |
+| `python -m ecom_ops.launcher --check` | Python, config, `.env`, OAuth, modeller, portar, allowlists |
+| `python -m ecom_ops ops status` | Poller-lease, botköer, kretsbrytare, OAuth-TTL, disk |
+| `python -m ecom_ops soak-preflight` | Checklista inför live (sätter alltid `soak_complete: false`) |
+| `python -m ecom_ops kpis` | Ärenden och kostnad (med `--baseline` när ni lagt in en) |
+| `python -m ecom_ops classify-eval` | Hur klassningen står sig mot fixturer |
+| `python -m ecom_ops --actor oscar cases calibration-report` | Maskerad kalibreringsjämförelse (aldrig automatisk tröskelsänkning) |
+| `bash bin/mock-soak-azom.sh` | Mjuk genomkörning i mock (ersätter **inte** A1 live-soak) |
 
-`./bin/launch.sh` eller `.\bin\launch.ps1` startar förkontroll och kan lyfta dashboard och bot.
+Installation på Ubuntu 26.x / 24.04 LTS: [`AUTO_INSTALL.md`](AUTO_INSTALL.md) och [`DEPLOY_UBUNTU24_HETZNER.md`](DEPLOY_UBUNTU24_HETZNER.md). Systemd lagrar data i `/var/lib/azom`, medan Docker Compose (`azom-agent:3.0`) använder `/app/.azom-data` ([`DOCKER_CONFIG_OVERLAY.md`](DOCKER_CONFIG_OVERLAY.md)).
 
-## Vem gör vad
+---
 
-| | Jonatan | Oscar | Agenten |
-|--|---------|-------|---------|
-| Roll | `viewer` | `full_admin` | `operator` |
-| Ärenden | Godkänner och stänger | Ser eskaleringar | Pollar och skriver utkast |
-| Marknad | Läser och föreslår | Får ändra, när det en dag kopplas | Läser |
-| Webb | Läser, testar & godkänner staging (`staging-approve`) | Admin: staging-deploy, produktionspromotion (`promote`) & Change Vault rollback. Full DB-återställning vägrar ändå | Hälsokoll, sandlåda och mock-backup på staging (aldrig självgodkännande eller prod-promotion) |
-| Research | Söker och kör jobb | Administrerar | Söker och kör jobb |
-| Hemligheter | Ser att de finns | Skriver och provar | Nej |
+## Vem gör vad (RBAC)
 
-## Medvetet avstängt
+| Område | Jonatan (`viewer`) | Oscar (`full_admin`) | Agent (`operator`) |
+|--------|--------------------|----------------------|--------------------|
+| **Ärenden & mejl** | Läser, redigerar utkast, godkänner (`CASE_REPLY`) och stänger | Ser eskaleringar, kör `shadow-report`, `calibration-report` & `retention-purge` | Pollar inkorg, klassar, skriver utkast (skickar **aldrig** kundmejl utan knapp) |
+| **Marknad (Ads/GA4)** | Läser och skapar/avslår förslag (`MARKETING_SUGGEST`) | Äger OAuth & `MARKETING_MUTATE` (mutering fortfarande avstängd) | Läser |
+| **SEO Studio** | Läser audits/paritet, föreslår fixar, skapar/exporterar `seol-*` | Applicerar Change Vault-batchar (`WP_OPS_ADMIN`), rollback & godkänner länkpaket (`MARKETING_MUTATE`) | Läser och föreslår |
+| **`shop_intel`** | Läser dossiers & kör manuella pass | Schemalägger daglig inlärning & styr live-flaggor | Kör schemalagd läsning |
+| **Webb (`wp_ops`)** | Läser, granskar & signerar staging (`staging-approve` / `staging-reject`) | Admin: `staging-deploy`, produktionspromotion (`promote`), plugin-mutering & Change Vault rollback (DB-restore vägras) | Sandlåda, hälsokoll & mock-backup (kan **aldrig** godkänna staging eller promovera till prod) |
+| **Research & drift** | Söker på webben & startar `res-*`-jobb | Administrerar nycklar, brytare, `/ops/runtime`, `/oscar/behavior` & hemligheter | Söker & kör `res-*`-jobb bakom brandvägg |
 
-- Auto-send i poll, och tyst mejl från “godkänn” i chatten.
-- Live-soak, baslinje och sänkta ★-trösklar utan Oscars och Jonatans prov.
-- NO/DK-brevlådor.
-- Ads-mutate, Measurement Protocol, Merchant-skriv.
-- Direkt produktionsdeploy utan föregående staging-godkännande (`AZOM_WP_STAGING_FIRST_REQUIRED=1`), samt fullständig databasåterställning (`RestoreNotInMvp`). Live-provisionering av `staging.azom.no` väntar på Oscar.
-- Hanterad hosting, autonom uppdatering, malware-städning.
-- Multi-tenant SaaS och en FAQ-bas.
-- IMAP IDLE. Poll sker på timer.
-- Outlooks webbläsar-OAuth. Env och probe räcker där.
-- Direkt xAI-OAuth ägd av appen. Den vägen finns inte.
+---
 
-När något stannar: [`runbooks/`](runbooks/). När ni forkar till en annan butik: [`TEMPLATE_GUIDE.md`](TEMPLATE_GUIDE.md). När koden och den här texten skiljer sig: [`CURRENT_STATE.md`](CURRENT_STATE.md) vinner.
+## Medvetet avstängt & öppna mänskliga grindar
+
+- **A1 live-soak, baslinje och kalibrering:** Inte genomfört ännu — bara Oscar och Jonatan kan bocka av detta ([`PILOT_OPS.md`](PILOT_OPS.md)).
+- **FU9 auto-send i poll:** Inte inkopplat; `auto_send_enabled: false` + `AZOM_AUTO_SEND_KILL`. Fritexten ”godkänn” i chatten skickar aldrig kundmejl.
+- **NO/DK-brevlådor:** Ligger `enabled: false` i `config/mailboxes.yaml` tills Oscar ger uppgifter och skriftligt ja.
+- **Live `staging.azom.no`-provisionering:** Staging-pipelinen, `azom-ops-bridge` v2.2.0, `azom-staging-guard` och `bin/wp-staging-sync.sh` är klara i repot, men live-host, isolerade `*_AZOM_NO_STAGING`-hemligheter, `--execute`-synk och `.env`-flaggor är en öppen Oscar-grind ([`runbooks/wp-ops-staging-mirror.md`](runbooks/wp-ops-staging-mirror.md)).
+- **Ads-mutate, Measurement Protocol & Merchant-skriv:** Avstängt och vägrat.
+- **Direkt produktionsdeploy utan staging & full DB-restore:** Blockeras fail-closed (`AZOM_WP_STAGING_FIRST_REQUIRED=1`, `RestoreNotInMvp`).
+- **Övrigt utanför scope:** Hanterad WP-hosting, autonom uppdatering utan policy/godkännande, malware-städning, multi-tenant SaaS, FAQ/KB, IMAP IDLE, Outlooks webbläsar-OAuth och app-ägd direkt xAI-OAuth.
+
+När något stannar: [`runbooks/README.md`](runbooks/README.md). När ni forkar till en annan butik: [`TEMPLATE_GUIDE.md`](TEMPLATE_GUIDE.md). När koden och den här texten skiljer sig: [`CURRENT_STATE.md`](CURRENT_STATE.md) vinner.

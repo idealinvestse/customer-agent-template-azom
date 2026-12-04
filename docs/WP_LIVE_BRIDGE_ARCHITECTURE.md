@@ -2,7 +2,7 @@
 
 **Purpose:** Architecture record for Azom's live WooCommerce/WordPress interaction, per-change backup & rollback vault (`ChangeLedger` / `SnapshotStore`), the `azom-ops-bridge` WordPress companion plugin, and the optional dedicated `*-wp-deployer` SFTP channel.  
 **Audience:** Coding agents, Oscar (admin), and platform developers.  
-**Read this first:** [`CURRENT_STATE.md`](CURRENT_STATE.md), [`WORDPRESS_OPS.md`](WORDPRESS_OPS.md), [`WOO_WORDPRESS.md`](WOO_WORDPRESS.md).
+**Read this first:** [`CURRENT_STATE.md`](CURRENT_STATE.md), [`SYSTEM_OVERVIEW.md`](SYSTEM_OVERVIEW.md), [`WORDPRESS_OPS.md`](WORDPRESS_OPS.md), [`WOO_WORDPRESS.md`](WOO_WORDPRESS.md).
 
 ## Glossary
 
@@ -67,14 +67,14 @@ All live capabilities default to **OFF** and are listed in `PROTECTED_OVERLAY_KE
 | `AZOM_WP_DEPLOY_KILL` | Emergency kill-switch halting all bridge/deploy/rollback actions | unset (`0`) |
 | `AZOM_WP_PLUGIN_MUTATE_KILL` | Emergency kill-switch halting plugin updates, auto-update writes, and quarantine/unquarantine | unset (`0`) |
 
-## 5. Plugin Lifecycle, Auto-Update Policies, WSOD Quarantine & MU-Plugins (`azom-ops-bridge` v1.1.0)
+## 5. Plugin Lifecycle, Auto-Update Policies, WSOD Quarantine & MU-Plugins (introduced `azom-ops-bridge` v1.1.0, extended in v2.2.0)
 
 - **Plugin REST routes (`includes/class-plugins.php`):** HMAC + DB-nonce verified `GET /plugins/inventory`, `POST /plugins/update` (pre-update `pbackup-<change_id>-<slug>.zip` + `Plugin_Upgrader` + OPcache/cache flush + loopback 5xx auto-revert), `POST /plugins/rollback`, `POST /plugins/autoupdate`, `POST /plugins/toggle`, and `GET /plugins/diagnostics` (paused plugins, secret/path-scrubbed `debug.log` tail <= 16 KiB, `$wp_filter` hook map, available backups). `class-snapshots.php` additionally supports `kind="mu_plugin"` scoped strictly inside `WPMU_PLUGIN_DIR` with symlink checks; `wp-content/` drop-ins remain read-only.
 - **Immutable SHA-256 HITL plans (12h TTL):** `plu-<12hex>` (plugin updates with canary ordering & critical-plugin gating), `pau-<12hex>` (auto-update policies & drift reconciliation), and `plr-<12hex>` (Bridge rollback, toggle, or out-of-band `*-wp-deployer` SFTP quarantine/unquarantine). Every execution writes verified Change Vault rows (`plugin_update`, `plugin_autoupdate`, `plugin_quarantine`, `plugin_rollback`, `mu_plugin_deploy`). `azom-ops-bridge` is strictly self-protected across PHP, Python service, SFTP quarantine, CLI, and Dashboard (`/wp/<site_id>/plugins`).
 
 ## 6. Bridge v2.2.0 Control Plane (`schema_version: 2`, 47 Routes, 12 PHP Files) & Staging Mirror
 
-- **Protocol, packaging & dual-secret rotation:** `GET /health` and `GET /capabilities` expose `schema_version: 2`, `capabilities` (adding `staging_safety`, `files_manifest`, `pages_upsert`), `limits` (adding `max_manifest_files: 500`), `wp_environment_type`, `bridge_env`, `home_host`, `vault_in_uploads`, `vault_outside_webroot`, and `opcache_restricted`. Live client calls verify `home_host == urlparse(site.canonical_url).hostname` and fail closed with `BridgeHostMismatch` on mismatch. `bin/build-wp-bridge-plugin.py` packages all **12** PHP files (`file_count: 14` with `readme.txt` + deterministic `manifest.json`, excluding `azom-staging-guard`), exports `expected_bridge_version() == "2.2.0"`, and runs `php -l` when `php` is available. Optional `AZOM_BRIDGE_SECRET_PREVIOUS` (>= 32 chars) enables zero-downtime secret rotation, surfaced via the `X-Azom-Key-Slot` (`primary` | `secondary`) response header and the `Tools -> Azom Ops Bridge` wp-admin audit table. Intra-request auth memoization prevents WP core `rest_send_allow_header()` replay false-positives, and non-autoloaded option mirroring keeps IP rate-limit counters intact across Redis cache flushes.
+- **Protocol, packaging & dual-secret rotation:** `GET /health` and `GET /capabilities` expose `schema_version: 2`, `capabilities` (adding `staging_safety`, `files_manifest`, `pages_upsert`), `limits` (adding `max_manifest_files: 500`), `wp_environment_type`, `bridge_env`, `home_host`, `vault_in_uploads`, `vault_outside_webroot`, and `opcache_restricted`. Live client calls verify `home_host == urlparse(site.canonical_url).hostname` and fail closed with `BridgeHostMismatch` on mismatch. `bin/build-wp-bridge-plugin.py` packages all **12** PHP files (`43` REST route paths / `47` method handlers; `file_count: 14` with `README.md`, `readme.txt`, and deterministic `manifest.json`, excluding `azom-staging-guard`), exports `expected_bridge_version() == "2.2.0"`, and runs `php -l` when `php` is available. Optional `AZOM_BRIDGE_SECRET_PREVIOUS` (>= 32 chars) enables zero-downtime secret rotation, surfaced via the `X-Azom-Key-Slot` (`primary` | `secondary`) response header and the `Tools -> Azom Ops Bridge` wp-admin audit table. Intra-request auth memoization prevents WP core `rest_send_allow_header()` replay false-positives, and non-autoloaded option mirroring keeps IP rate-limit counters intact across Redis cache flushes.
 - **Staging safety, file manifests & page upsert (`includes/class-staging.php`) + `azom-staging-guard` MU-plugin:**
   - `GET /azom-ops/v1/staging/safety` verifies `wp_environment_type`, `bridge_env`, `is_staging`, `blog_public`, `noindex_ok`, `mail_sink_active`, `payment_gateways_safe` (`safe`, `unsafe_gateways`), `webhooks_paused`, `active_webhooks_count`, `staging_guard_active`, `sync_metadata` (`synced_at`, `source_host`, `sync_version`), `home_host`, `safe_for_staging_deploy`, and `blocking_reasons`.
   - `GET /azom-ops/v1/files/manifest?kind=<theme|plugin|mu_plugin>&slug=<slug>` returns SHA-256 maps for up to 500 text files (`vendor`, `node_modules`, `.git`, `cache`, `uploads`, symlinks, and sensitive files excluded) for staging-vs-production parity inspection.
@@ -88,6 +88,7 @@ All live capabilities default to **OFF** and are listed in `PROTECTED_OVERLAY_KE
 
 ## Related
 
+- System topology & component atlas: [`SYSTEM_OVERVIEW.md`](SYSTEM_OVERVIEW.md)
 - Staging mirror setup, sync script & 4-stage promotion runbook (Swedish): [`runbooks/wp-ops-staging-mirror.md`](runbooks/wp-ops-staging-mirror.md)
 - Operator setup & emergency runbook (Swedish): [`runbooks/wp-ops-bridge-and-deploy.md`](runbooks/wp-ops-bridge-and-deploy.md)
 - Plugin lifecycle, auto-updates, WSOD quarantine & MU-plugins runbook (Swedish): [`runbooks/wp-ops-plugin-lifecycle.md`](runbooks/wp-ops-plugin-lifecycle.md)

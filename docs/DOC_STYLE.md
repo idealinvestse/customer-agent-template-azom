@@ -4,6 +4,14 @@
 **Audience:** Authors of documentation and coding agents that edit docs.  
 **Read this first:** [`CURRENT_STATE.md`](CURRENT_STATE.md) (what is true now), then the doc you are changing.
 
+## Glossary
+
+| Term | Meaning |
+|------|---------|
+| **Living doc** | Maintained Markdown contract under root, `docs/`, `docs/runbooks/`, `skills/*/SKILL.md`, or `wordpress-plugin/azom-ops-bridge/README.md`. |
+| **Human gate** | An operational milestone owned by Oscar or Jonatan (A1 live soak, FU9 auto-send wire, NO/DK enablement, live `staging.azom.no` provisioning) that agents must never mark complete. |
+| **Fail-closed** | Live mode (`AZOM_USE_MOCK=0`) denies access when allowlists, actor maps, or required opt-in process flags are unset. |
+
 ## Language split (mandatory)
 
 | Kind of doc | Language | Examples |
@@ -18,9 +26,9 @@ Keep technical identifiers in English exactly as in code: env names, CLI flags, 
 
 Every living markdown file under `docs/` (and root `AGENTS.md` / `SOUL.md` / skill card) must open with:
 
-1. **Purpose** — one short paragraph: what this file is for.
-2. **Audience** — who should read it (operator, Oscar, coding agent, developer).
-3. **Read this first** — links to prerequisite living docs only (never to deleted history).
+1. **Purpose** (or **`Syfte`** in Swedish runbooks) — one short paragraph: what this file is for.
+2. **Audience** (or **`Målgrupp`** in Swedish runbooks) — who should read it (operator, Oscar, coding agent, developer).
+3. **Read this first** (or **`Läs först`** / **`Läs detta först`** in Swedish runbooks) — links to prerequisite living docs only (never to deleted history).
 
 Add a **Glossary** when the doc introduces domain terms (suggest-approve, fail-closed, Path B, `AZOM_DATA_DIR`, …). Define each term the first time a weak model might misread it.
 

@@ -36,16 +36,16 @@ Azom skiljer **read-only config** (YAML i image/host-mount) från **skrivbar run
 2. `AZOM_DATA_DIR/runtime.env` + `secrets.env` — allowlisted integration secrets only
 
 Laddas via `ecom_ops.runtime_env.bootstrap_runtime()` (CLI, poll, bot, dashboard).  
-**Aldrig** från overlay: `AZOM_USE_MOCK`, allowlists, actor maps, kill-switches, `DASHBOARD_SECRET_KEY`.
+**Aldrig** från overlay (`PROTECTED_OVERLAY_KEYS`, 41 nycklar): `AZOM_USE_MOCK`, `AZOM_NULL_SEND`, allowlists, actor maps, kill-switches, `DASHBOARD_SECRET_KEY`, samt live-egress/staging-flaggor (`AZOM_WEB_SEARCH_ENABLED`, `AZOM_SHOP_INTEL_LIVE_ENABLED`, `AZOM_WP_STAGING_DEPLOY_ENABLED`, m.fl.) ignoreras i `runtime.env`/`secrets.env` och måste komma från `.env` eller processmiljön.
 
 ## Settings UI vs Docker
 
 - **Secrets** → alltid `AZOM_DATA_DIR/secrets.env` (fungerar med `config:ro`).
 - **Non-secret YAML** → skrivs under `AZOM_CONFIG_DIR`. Med `:ro`-mount: redigera YAML på host eller gör bind writable på single-tenant VPS.
 
-## CDN-assets
+## Frontend-assets (self-hosted)
 
-Dashboard-templates laddar Tailwind + Alpine från CDN. Containrar behöver egress vid första paint om assets inte vendoras (air-gapped).
+Dashboard-templates använder lokalt bundlade/self-hostade assets under `infrastructure/dashboard/static/` (Tailwind CSS v4, `@alpinejs/csp` `js/alpine-csp.min.js` och self-hostade WOFF2-typsnitt via `infrastructure/dashboard/frontend/sync-assets.mjs`) — inga externa CDN-anrop krävs vid runtime.
 
 ## Health / smoke
 

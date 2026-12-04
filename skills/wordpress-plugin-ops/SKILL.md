@@ -12,7 +12,7 @@ version: "3.0.0"
 
 **Purpose:** Guide safe plugin updates (all, selective, single, or policy-filtered), auto-update governance, rapid broken-plugin/WSOD recovery, and MU-plugin/drop-in operations on registered Azom sites.  
 **Audience:** Coding agents and the OpenClaw chat agent (`Messenger` and `Telegram`) operating on registered sites.  
-**Read this first:** `AGENTS.md`, `SOUL.md`, `docs/WP_SKILL_GUARDRAILS.md`, `skills/wordpress-plugin-dev/SKILL.md`, `skills/change-verification/SKILL.md`, `docs/WORDPRESS_OPS.md`, `docs/WP_LIVE_BRIDGE_ARCHITECTURE.md`, `docs/runbooks/wp-ops-plugin-lifecycle.md`.
+**Read this first:** `AGENTS.md`, `SOUL.md`, `docs/SYSTEM_OVERVIEW.md`, `docs/WP_SKILL_GUARDRAILS.md`, `skills/wordpress-plugin-dev/SKILL.md`, `skills/change-verification/SKILL.md`, `docs/WORDPRESS_OPS.md`, `docs/WP_LIVE_BRIDGE_ARCHITECTURE.md`, `docs/runbooks/wp-ops-plugin-lifecycle.md`.
 
 ## Loop caps, fail-closed env gates, and hard boundaries
 
@@ -42,7 +42,7 @@ See `docs/WP_SKILL_GUARDRAILS.md` for full shared loop budgets, untrusted-bytes 
 4. Build a SHA-256-pinned preview plan with `wp_plan_plugin_updates`:
    - `selection_mode`: `"single"`, `"selected"`, `"all"`, or `"policy"`.
    - `policy`: `"security_only"`, `"patch_only"`, `"minor_safe"`, or `"non_critical_only"`.
-   - `canary=True` orders non-critical plugins first and critical plugins last (stop-on-fail with pre-update ZIP backup, OPcache/cache flush, loopback probe, and automatic 5xx revert). For WooCommerce, critical payment/checkout, or theme-touching plugin updates, `azom-ops-bridge` v1.2.0 also probes WooCommerce funnel canary paths (`/`, `/shop/`, `/cart/`, `/checkout/`) and surfaces `canary_results` (`path`, `status`, `ok`, `fatal_detected`) before marking the update healthy.
+   - `canary=True` orders non-critical plugins first and critical plugins last (stop-on-fail with pre-update ZIP backup, OPcache/cache flush, loopback probe, and automatic 5xx revert). For WooCommerce, critical payment/checkout, or theme-touching plugin updates, `azom-ops-bridge` v2.2.0 also probes WooCommerce funnel canary paths (`/`, `/shop/`, `/cart/`, `/checkout/`) and surfaces `canary_results` (`path`, `status`, `ok`, `fatal_detected`) before marking the update healthy.
    - Keep `include_critical=False` unless Oscar explicitly requests a critical plugin update (`WP_OPS_ADMIN`).
 5. Present `plan_id` (`plu-...`), `plan_sha256`, batches, skipped/critical items, funnel canary expectations, warnings, and `/wp/<site_id>/plugins` to Oscar for explicit HITL execution (and use `wp_seo_drift_digest` / `/seo/digest` for weekly SEO + plugin drift monitoring, plus Change Vault `batch_id` rollback when reverting grouped changes). Never claim an update ran.
 

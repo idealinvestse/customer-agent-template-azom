@@ -2,7 +2,19 @@
 
 **Purpose:** Single shared reference for loop budgets, untrusted-data handling, component boundaries, URL/zero-PII guards, and HITL/RBAC gates across all WordPress operations skill cards.  
 **Audience:** Coding agents and the OpenClaw chat agent (`Messenger` and `Telegram`) operating on registered WordPress sites.  
-**Read this first:** [`CURRENT_STATE.md`](CURRENT_STATE.md), [`WORDPRESS_OPS.md`](WORDPRESS_OPS.md), [`../AGENTS.md`](../AGENTS.md), [`../SOUL.md`](../SOUL.md).
+**Read this first:** [`CURRENT_STATE.md`](CURRENT_STATE.md), [`SYSTEM_OVERVIEW.md`](SYSTEM_OVERVIEW.md), [`WORDPRESS_OPS.md`](WORDPRESS_OPS.md), [`../AGENTS.md`](../AGENTS.md), [`../SOUL.md`](../SOUL.md).
+
+## Glossary
+
+| Term | Meaning |
+|------|---------|
+| **`DynamicLoopController`** | Shared progress-based budget governor (`skills/ecom_ops/agent_loop_controller.py`, `config/loop_controller.yaml`) enforcing soft base caps, hard ceilings, and `anti_loop` / `stagnation` circuit breakers. |
+| **`TOOL_REGISTRY`** | Canonical WordPress/file tool catalog (`skills/ecom_ops/wp_ops/tools/registry.py`) with **80** registered tools (`73` in `ALL_FILE_TOOLS`, `17` in `WP_TOOL_NAMES`, `10` shared, `48` `READ_ONLY_TOOLS` / `PARALLEL_SAFE_TOOLS`, `0` deploy/promote tools). |
+| **`wr-*` workspace** | Isolated multi-file review workspace under `AZOM_DATA_DIR/wp_workspaces/` (`wr-<12hex>`) holding `base/` + `work/` trees, check runs (`cr-*`), and optional `page_draft.json` / `product_edits.json`. |
+| **Legacy `fe-*` plan** | Legacy single-file diff proposal (`fe-<12hex>`) stored with payload separation; mock-staging only via `wpfile:stage:fe-...` (direct production apply refused). |
+| **`untrusted_output`** | Flag on `45` `ToolSpec` entries whose payloads (files, HTML, web extracts, store intel) are wrapped in nonce-framed delimiters so embedded text is never treated as instructions. |
+| **`PROTECTED_OVERLAY_KEYS`** | Process-env-only security flags (`41` keys in `skills/ecom_ops/runtime_env.py`) ignored in dashboard `runtime.env`/`secrets.env` overlays. |
+| **4-stage Staging Mirror Pipeline** | Mandatory production promotion flow (`Sandbox tests_passed` → `Staging Mirror staging_deployed` → `Human Sign-Off staging_approved` → `Oscar Promote to Prod deployed`). |
 
 ## Loop budgets and read limits
 

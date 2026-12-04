@@ -2,7 +2,7 @@
 
 **Purpose:** Describe the shipped WooCommerce and WordPress client capabilities so agents do not re-discover gaps from old reviews.  
 **Audience:** Developers and coding agents.  
-**Read this first:** [`CURRENT_STATE.md`](CURRENT_STATE.md), [`SYSTEM_OVERVIEW.md`](SYSTEM_OVERVIEW.md).
+**Read this first:** [`CURRENT_STATE.md`](CURRENT_STATE.md), [`SYSTEM_OVERVIEW.md`](SYSTEM_OVERVIEW.md), [`WORDPRESS_OPS.md`](WORDPRESS_OPS.md), [`WP_LIVE_BRIDGE_ARCHITECTURE.md`](WP_LIVE_BRIDGE_ARCHITECTURE.md).
 
 **What you get:** The shop's own APIs as the source of truth: WooCommerce orders and shipment tracking, WordPress pages and posts, per market `se` / `no` / `dk`. Site review and theme edits are a separate surface in [`WORDPRESS_OPS.md`](WORDPRESS_OPS.md). This client does not install themes or restore a site.
 
@@ -37,6 +37,8 @@ WOO_CONSUMER_SECRET=...
 # Optional per-domain URLs and credentials:
 # WOO_BASE_URL_SE= WOO_BASE_URL_NO= WOO_BASE_URL_DK=
 # WOO_CONSUMER_KEY_SE= WOO_CONSUMER_SECRET_SE= ... (_NO, _DK, _FI)
+# Isolated per-site Woo secret for staging mirrors (never falls back to prod):
+# WOO_SECRET_AZOM_NO_STAGING=ck_...:cs_...
 
 WP_USERNAME=...
 WP_APP_PASSWORD=...
@@ -64,7 +66,7 @@ Mock: `InMemoryWooTransport` when `AZOM_USE_MOCK=1`.
 ### V2.1 extensions (implemented)
 
 1. **Shipment trackings** — `list_shipment_trackings` / `add_shipment_tracking` / `delete_shipment_tracking` on `/wc/v3/orders/{id}/shipment-trackings`. Order context prefers this; meta-key heuristic remains as fallback.
-2. **Multi-site per call** — `client_from_env(domain="no|se|dk")` uses `woo_base_url_for_domain`. `resolve_order_context` / panel / `id_from_email` accept `domain=`.
+2. **Multi-site & staging isolation** — `client_from_env(domain="no|se|dk")` uses `woo_base_url_for_domain`; `woo_client_for_site()` resolves isolated `WOO_SECRET_<SITE_ID_UPPER>` (`ck_...:cs_...`) for paired staging sites (`azom-no-staging`, `mock-staging`) without falling back to production credentials. `resolve_order_context` / panel / `id_from_email` accept `domain=`.
 3. **Transport** — `requests.Session` reuse; retry/backoff on 429/5xx; honor `Retry-After` and `RateLimit-Retry-After`; configurable timeout.
 4. **Pagination** — `list_all_orders` / `list_all_products` iterators with bounded `max_pages`.
 5. **More endpoints** — order notes, refunds, customers, coupons, reports, product variations, webhooks CRUD.
@@ -111,7 +113,7 @@ Oscar probe: `probe_wordpress`.
 - Edit a product, page, post, site title, tagline, or plugin from Telegram without the confirm button. The chat stores the change in the session and waits for Ja.
 - Turn a plugin on or off as Jonatan or the operator. Plugin on/off needs `WP_OPS_ADMIN` (Oscar).
 - Install, update, delete, or switch a theme or plugin from Telegram. Those wait until a real backup exists.
-- Turn on `AZOM_WP_FILES_SSH` to change a product, page, or post. Those edits go through WooCommerce and WordPress REST. Theme and plugin files stay on the separate wp-ops path. A named diff is review data. Staging mock writes use the plan-id button. Production deploy and file restore are not done.
+- Turn on `AZOM_WP_FILES_SSH` to change a product, page, or post. Those edits go through WooCommerce and WordPress REST. Theme, plugin, MU-plugin, and `page_draft` / `product_edits` sandbox workspaces stay on the separate `wp_ops` path (`StagingPromotionService` 4-stage Staging Mirror → human sign-off → Oscar `wp promote`; live `staging.azom.no` provisioning remains an Oscar ops gate in [`runbooks/wp-ops-staging-mirror.md`](runbooks/wp-ops-staging-mirror.md)). Legacy `fe-*` direct production deploy (`BackupNotVerified`) and `WpOpsService.restore` (`RestoreNotInMvp`) remain refused.
 
 ## Tests (evidence)
 

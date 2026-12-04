@@ -16,9 +16,10 @@
 | **Postback** | Knapptryck (t.ex. Godkänn & skicka) som går via webhook — explicit path. |
 | **Dry-run outbound** | Utan page token loggas payload; i live blockeras mutationer. |
 
-**Kod:** samma `BotHandler` som Telegram under `skills/ecom_ops/bot/` + dashboard webhook-route.  
-**Webhook:** `GET|POST /webhooks/messenger` på dashboard-hosten (`azom-dashboard.service`).  
-**Ingen** egen `azom-messenger.service` — till skillnad från Telegram (`azom-bot.service`).
+- **Kod:** samma `BotHandler` som Telegram under `skills/ecom_ops/bot/` + dashboard webhook-route.  
+- **Webhook:** `GET|POST /webhooks/messenger` på dashboard-hosten (`azom-dashboard.service`).  
+- **Ingen** egen `azom-messenger.service` — till skillnad från Telegram (`azom-bot.service`).
+- **Delad dialog- & loopmotor (`dialog_state.py`, `DynamicLoopController`):** Messenger använder samma tvåstegs-dialogrouter (Stage 0 deterministiska domänavhopp, Stage 1A 45-minuters `ACTIVE_WP_STICKY_TTL_SECONDS`, valfri Stage 1B `AZOM_SEMANTIC_ROUTER_ENABLED`), samma noll-PII `TaskScratchpad` (`<= 1500 B`, 5 poster inramat i `<<<UNTRUSTED_TASK_SCRATCHPAD>>>`, flyktiga nycklar exkluderade från `approval_snapshot()`), och samma `DynamicLoopController` (`config/loop_controller.yaml`) som Telegram. (Telegram-specifika `LiveStatusBoard`-kortredigeringar körs däremot bara i Telegram; Messenger levererar färdiga chunks via `MessengerJobQueue`.)
 
 ---
 
@@ -122,13 +123,13 @@ Vid oklara ändringsförfrågningar, layoutönskemål eller beskrivningar av mar
 - **Knappar och Quick Replies:** För 1–3 standardåtgärder använder Messenger postback-knappar (max 3 per meddelande, och `clarify:go:`/`clarify:pick:` rankas före `clarify:other:`/`clarify:cancel:`). För `<clarify>` och menyer med fler än 3 alternativ skickas upp till **13 Quick Replies** så samtliga val (inklusive `"✍️ Skriv egen förklaring"` och `"✖️ Avbryt"`) är klickbara direkt, och alternativen visas även numrerade i texten för `1`–`4` eller fritextsvar.
 - **Strikt HITL-separation:** `clarify:*` låser enbart tolkning och vägval. Själva ändringen kräver alltid efterföljande explicit godkännande (`proposal:yes:pr-...`, `action:yes`, `wpfile:stage:fe-...`, `wpreview:stage:wr-...`, Oscar-only `wpreview:push_draft:wr-...` för WP-utkast, **Godkänn & skicka** / `/cases approve`) och serverns RBAC-kontroll samt hållbar bindning i `messenger_proposals.sqlite3`.
 
-Slash/flows speglar Telegram-katalogen: `/help` `/cases` `/order` `/brief` `/status` `/marketing` `/search` `/research` …
-`/marketing` är **read-only** snapshot — Ads-mutates endast via dashboard/CLI approve.
+Slash/flows speglar Telegram-katalogen: `/help` `/cases` `/order` `/brief` `/status` `/jobs` `/cancel` `/marketing` `/seo` `/shop-intel` (alias `/store-learn`) `/wp` (inkl. `/wp staging [site-id]`) `/search` `/research` `/ops` (Oscar-only) `/oauth` (Oscar-only) …
+`/marketing` är **read-only** snapshot — Ads-mutates vägras i live och kräver dashboard/CLI approve.
 `/search` och `/research` använder samma fail-closed `ResearchService` och `OutboundQueryFirewall` som Telegram (`AZOM_USE_MOCK=1` kör offline-fixturer; live-egress kräver `AZOM_USE_MOCK=0` + processmiljöns `AZOM_WEB_SEARCH_ENABLED=1` / `AZOM_RESEARCH_ENABLED=1`). Breda `/research`-frågor använder samma `<clarify>`-dialog med upp till 13 Quick Replies (`research_design`, `research_market`, `research_tech`, `research_general`), och färdiga `res-<12hex>`-briefs kan även öppnas i `/research/<res_id>` på dashboarden ([`WEB_SEARCH_RESEARCH.md`](WEB_SEARCH_RESEARCH.md)).
-WordPress-drift använder namngivna verktyg för en vald sajt; servern kontrollerar aktör och behörighet vid varje anrop. En tur begränsas till 3 anrop / 30 sekunder och sajtminnet gäller 12 timmar för samma aktör, kanal och konversation. Update- och restoreplaner är låsta förhandsgranskningar utan exekveringsväg. Livehälsokontroller, skanning, versionsupptäckt, uppdatering och produktions-restore är inte implementerade.
+WordPress-drift använder namngivna verktyg för en vald sajt; servern kontrollerar aktör och behörighet vid varje anrop. Driftloopen (`wp_drift`) begränsas av `DynamicLoopController` (`3` → `6` anrop, `30s` → `45s` verktygstid / `90s` → `120s` väggklocka), medan fil-/arbetsyteloopen (`wp_file`) har `16` → `32` anrop (`80` verktyg i `TOOL_REGISTRY`) och sajtminnet gäller 12 timmar för samma aktör, kanal och konversation. För sajter med kopplad staging-spegel (`azom-no ↔ azom-no-staging`, `mock-shop ↔ mock-staging`) används `/wp staging [site-id]` och `wpreview:stg_push:wr-...` / `wpreview:stg_ok:wr-...` / `wpreview:stg_no:wr-...` (4-stegs `StagingPromotionService`), medan produktions-promote sker i Dashboard/CLI av Oscar (`WP_OPS_ADMIN` + `CODE_EDIT`) och produktions-restore (`RestoreNotInMvp`) samt autonoma uppdateringar förblir spärrade.
 
-Se [`TELEGRAM_OPENCLAW.md`](TELEGRAM_OPENCLAW.md) för full kommando-tabell och free-text prefetch.  
-Marketing: [`MARKETING_GOOGLE.md`](MARKETING_GOOGLE.md).
+Se [`TELEGRAM_OPENCLAW.md`](TELEGRAM_OPENCLAW.md) för full kommando-tabell, `dialog_state`, `TaskScratchpad` och free-text prefetch.  
+Marketing: [`MARKETING_GOOGLE.md`](MARKETING_GOOGLE.md) · WordPress: [`WORDPRESS_OPS.md`](WORDPRESS_OPS.md).
 
 ---
 
