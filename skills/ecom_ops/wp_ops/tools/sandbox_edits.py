@@ -187,6 +187,17 @@ def handle_workspace_product_edit(
     if read_err is not None:
         return tools._file_result(read_err, site_id)
 
+    existing_path = existing_data.get("product_path") if file_exists and isinstance(existing_data, dict) else None
+    if existing_path and existing_path != clean_product_path:
+        err = error_payload("InvalidToolArguments")
+        err["hint"] = (
+            f"Arbetsytan {plan_id} innehåller redan ändringar för {existing_path}. "
+            "Skriv inte över den med en annan produkt: öppna en ny arbetsyta per produkt "
+            "med wp_open_review_workspace(variant_group=...) eller wp_workspace_fork."
+        )
+        err["recovery_tool"] = "wp_open_review_workspace"
+        return ToolOutput(err, site_id)
+
     if file_exists and existing_data.get("product_path") == clean_product_path:
         merged: dict[str, Any] = dict(existing_data)
         merged["schema_version"] = 1

@@ -149,7 +149,19 @@ def format_chat_completions_messages(
 
 
 def native_tools_enabled() -> bool:
-    """Return True when opt-in native structured tool calling (``AZOM_NATIVE_TOOLS=1``) is enabled."""
+    """Return True when native structured tool calling is enabled.
+
+    Honors the Oscar dashboard override in ``feature_flags.json`` (live, mtime-cached)
+    before falling back to process env ``AZOM_NATIVE_TOOLS``.
+    """
+    try:
+        from ecom_ops.feature_flags import read_feature_flag_override
+
+        override = read_feature_flag_override("AZOM_NATIVE_TOOLS")
+    except Exception:
+        override = None
+    if override is not None:
+        return bool(override)
     return os.environ.get("AZOM_NATIVE_TOOLS", "0").strip().lower() in {
         "1",
         "true",

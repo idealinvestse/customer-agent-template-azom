@@ -35,6 +35,9 @@ def review_risk(relative: str, text: str) -> str:
         )
     if risk_for(relative, text) == "high":
         return "high"
+    if clean == "product_edits.json":
+        # Marketing copy such as "Gratis frakt" must not trigger order-risk words.
+        return "low"
     parts = [part.lower() for part in clean.split("/")]
     if any(part in _ORDER_PARTS for part in parts):
         return "high"
