@@ -7,6 +7,7 @@ import email
 import email.policy
 import imaplib
 import logging
+import os
 import smtplib
 import ssl
 from email.message import EmailMessage
@@ -26,6 +27,28 @@ from ecom_ops.integrations.mail_providers.models import (
 from ecom_ops.security import SecurityError
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_MAIL_TIMEOUT_SECONDS = 30.0
+
+
+def mail_timeout_seconds() -> float:
+    """Socket timeout for SMTP/IMAP (``AZOM_MAIL_TIMEOUT_SECONDS``, default 30 s)."""
+    raw = os.environ.get("AZOM_MAIL_TIMEOUT_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_MAIL_TIMEOUT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_MAIL_TIMEOUT_SECONDS
+    if value <= 0 or value != value:
+        return DEFAULT_MAIL_TIMEOUT_SECONDS
+    return min(value, 300.0)
+
+
+class MailUnavailableError(SecurityError):
+    """Mail server did not answer in time (error class ``unavailable``)."""
+
+    error_class = "unavailable"
 
 
 class SmtpImapTransport:
@@ -141,10 +164,11 @@ class SmtpImapTransport:
         context = ssl.create_default_context()
         if cfg.smtp_use_ssl:
             server: smtplib.SMTP = smtplib.SMTP_SSL(
-                cfg.smtp_host, cfg.smtp_port, context=context, timeout=30
+                cfg.smtp_host, cfg.smtp_port, context=context, timeout=mail_timeout_seconds()
             )
         else:
-            server = smtplib.SMTP(cfg.smtp_host, cfg.smtp_port, timeout=30)
+            server = smtplib.SMTP(cfg.smtp_host, cfg.smtp_port, timeout=mail_timeout_seconds()
+            )
 
         try:
             if not cfg.smtp_use_ssl and cfg.smtp_use_tls:
@@ -181,10 +205,21 @@ class SmtpImapTransport:
         cfg = self.config
         if not cfg.imap_host:
             raise SecurityError("imap_host is required for IMAP fetch")
-        if cfg.imap_use_ssl:
-            conn: imaplib.IMAP4 = imaplib.IMAP4_SSL(cfg.imap_host, cfg.imap_port)
-        else:
-            conn = imaplib.IMAP4(cfg.imap_host, cfg.imap_port)
+        timeout = mail_timeout_seconds()
+        try:
+            if cfg.imap_use_ssl:
+                conn: imaplib.IMAP4 = imaplib.IMAP4_SSL(
+                    cfg.imap_host, cfg.imap_port, timeout=timeout
+                )
+            else:
+                conn = imaplib.IMAP4(cfg.imap_host, cfg.imap_port, timeout=timeout)
+        except (TimeoutError, OSError) as exc:
+            if isinstance(exc, TimeoutError):
+                logger.warning("IMAP connect timeout (%s)", type(exc).__name__)
+                raise MailUnavailableError(
+                    "Postservern (IMAP) svarade inte i tid. Försök igen senare."
+                ) from exc
+            raise
         try:
             if cfg.use_oauth2:
                 token = self._ensure_oauth_token()
@@ -193,6 +228,15 @@ class SmtpImapTransport:
                 if not cfg.username or not cfg.password:
                     raise SecurityError("IMAP username and password are required")
                 conn.login(cfg.username, cfg.password)
+        except TimeoutError as exc:
+            logger.warning("IMAP timeout during login (%s)", type(exc).__name__)
+            try:
+                conn.logout()
+            except (imaplib.IMAP4.error, OSError):
+                pass
+            raise MailUnavailableError(
+                "Postservern (IMAP) svarade inte i tid. Försök igen senare."
+            ) from exc
         except Exception:
             try:
                 conn.logout()
