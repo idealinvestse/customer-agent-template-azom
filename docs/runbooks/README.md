@@ -1,6 +1,6 @@
 # AzomOps Driftmanualer (Runbooks)
 
-**Syfte:** Samlad ingång till alla 17 operativa drift- och incidentmanualer (symptom → diagnos → åtgärd → verifiering) för AzomOps-Agent v3.0.0.  
+**Syfte:** Samlad ingång till alla 18 operativa drift- och incidentmanualer (symptom → diagnos → åtgärd → verifiering) för AzomOps-Agent v3.0.0.  
 **Målgrupp:** Oscar (`full_admin`, drift/eskalering), Jonatan (`viewer`, begränsade granskningssteg) och kod-/driftagenter.  
 **Läs först:** [`PILOT_OPS.md`](../PILOT_OPS.md), [`CURRENT_STATE.md`](../CURRENT_STATE.md) och [`DOC_STYLE.md`](../DOC_STYLE.md).
 
@@ -32,7 +32,7 @@ I webbpanelen (Oscar): öppna **`/ops/runtime`** (även tillgänglig som `/oscar
 
 ---
 
-## Alla 17 operativa runbooks per incidentdomän
+## Alla 18 operativa runbooks per incidentdomän
 
 ### 1. Mail & Ärenden
 
@@ -75,6 +75,7 @@ I webbpanelen (Oscar): öppna **`/ops/runtime`** (även tillgänglig som `/oscar
 | Runbook | Snabbtrigger (symptom) | Allvarlighetsgrad | Ägare |
 |---------|------------------------|-------------------|-------|
 | [ubuntu26-hetzner-deploy.md](ubuntu26-hetzner-deploy.md) | Nyinstallation/verifiering på Ubuntu 26.04 + Hetzner + Caddy HTTPS (`bin/install-ubuntu26.sh`, 12 systemd-enheter) | **P2–P3** | Oscar / ops |
+| [deploy-rollback.md](deploy-rollback.md) | Släpp ny release (`bin/deploy.sh`, dry-run först), automatisk/manuell rollback och restore av Azom-data (`bin/restore-azom-data.sh`) | **P2 Hög** | Oscar |
 
 ---
 

@@ -52,7 +52,7 @@
 | Companion Bridge (`azom-ops-bridge`) | **v2.2.0** (`schema_version: 2`, **43** REST route paths / **47** method handlers, **12** PHP files, `14` plugin files) + `azom-staging-guard` **v1.0.0** | `wordpress-plugin/azom-ops-bridge/`, `wordpress-plugin/azom-staging-guard/` |
 | `PROTECTED_OVERLAY_KEYS` | **41** process-env protected keys | `skills/ecom_ops/runtime_env.py` |
 | Dashboard Flask routes | **166** total routes | `infrastructure/dashboard/` |
-| `bin/` / `systemd/` | **21** `bin/` scripts · **12** systemd units (`7` `.service`, `5` `.timer`) | `bin/`, `infrastructure/systemd/` |
+| `bin/` / `systemd/` | **23** `bin/` scripts · **12** systemd units (`7` `.service`, `5` `.timer`) | `bin/`, `infrastructure/systemd/` |
 
 ## Shipped (code on main)
 

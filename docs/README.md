@@ -1,6 +1,6 @@
 # Documentation index
 
-**Purpose:** Canonical entry points, full living-doc inventory (72 files), and coverage map for AzomOps-Agent v3.0.0.  
+**Purpose:** Canonical entry points, full living-doc inventory (73 files), and coverage map for AzomOps-Agent v3.0.0.  
 **Audience:** Everyone (operators, Oscar, Jonatan, developers, coding agents).  
 **Read this first:** [`CURRENT_STATE.md`](CURRENT_STATE.md) for what is true now; [`DOC_STYLE.md`](DOC_STYLE.md) before editing docs; [`SYSTEM_OVERVIEW.md`](SYSTEM_OVERVIEW.md) for the full architecture atlas.
 
@@ -37,7 +37,7 @@ Product story for humans (Swedish): [`FUNKTIONER.md`](FUNKTIONER.md). GitHub lan
 | [`openclaw-md-inventory.md`](openclaw-md-inventory.md) | Agents | Markdown inventory for the local OpenClaw upgrade |
 | [`openclaw-upgrade-report.md`](openclaw-upgrade-report.md) | Oscar | Point-in-time local OpenClaw upgrade report |
 
-### Runbooks (`docs/runbooks/`, Swedish — 17 operational runbooks + index)
+### Runbooks (`docs/runbooks/`, Swedish — 18 operational runbooks + index)
 
 | Runbook | Audience | Incident / Procedure |
 |---------|----------|----------------------|
@@ -59,6 +59,7 @@ Product story for humans (Swedish): [`FUNKTIONER.md`](FUNKTIONER.md). GitHub lan
 | [`runbooks/wp-ops-bridge-and-deploy.md`](runbooks/wp-ops-bridge-and-deploy.md) | Oscar / Ops | `azom-ops-bridge` v2.2.0 setup, deploy SFTP & Change Vault rollback |
 | [`runbooks/wp-ops-plugin-lifecycle.md`](runbooks/wp-ops-plugin-lifecycle.md) | Oscar / Ops | Plugin updates, auto-update policies, WSOD quarantine & MU-plugins |
 | [`runbooks/wp-ops-staging-mirror.md`](runbooks/wp-ops-staging-mirror.md) | Oscar / Jonatan | Staging mirror (`staging.azom.no`), `bin/wp-staging-sync.sh` & 4-stage promotion |
+| [`runbooks/deploy-rollback.md`](runbooks/deploy-rollback.md) | Oscar | `bin/deploy.sh` dry-run-first release, rollback & `bin/restore-azom-data.sh` |
 
 ## Agents, architecture & developers (English unless noted)
 
