@@ -11,8 +11,10 @@ WooCommerce REST). Staging mirrors use isolated credentials and safety verificat
 from __future__ import annotations
 
 import contextlib
+import functools
 import re
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
@@ -41,6 +43,7 @@ from ecom_ops.wp_ops.config import data_dir_path, is_mock_mode
 from ecom_ops.wp_ops.deploy_orchestrator import DeployOrchestrator, live_deploy_enabled
 from ecom_ops.wp_ops.file_policy import is_safe_pure_css_file
 from ecom_ops.wp_ops.html_sanitize import sanitize_page_draft_html
+from ecom_ops.wp_ops.locks import LockTimeout
 from ecom_ops.wp_ops.models import Site, WpOpsResult, fail_result, ok_result
 from ecom_ops.wp_ops.pii import contains_real_pii
 from ecom_ops.wp_ops.registry import (
@@ -64,6 +67,7 @@ from ecom_ops.wp_ops.review.workspace_io import ReviewError, workspace_root, wri
 
 _PRICE_NUM_RE = re.compile(r"\d+(?:[.,]\d{1,2})?")
 _ALLOWED_PAGE_STATUSES = frozenset({"draft", "publish", "private"})
+_PROMOTION_LOCK_TIMEOUT_S = 120.0
 _PARTIAL_BLOCKED = "blocked"
 _PARTIAL_RESOLVED = "resolved"
 _EXEC_LOCKS: dict[str, threading.Lock] = {}
@@ -84,15 +88,30 @@ def _hold_promotion_locks(*keys: str) -> Iterator[None]:
     """Acquire outer promotion execution locks in deterministic order (never nests inside PlanStore locks)."""
     ordered = sorted({k for k in keys if k})
     acquired: list[threading.Lock] = []
+    deadline = time.monotonic() + _PROMOTION_LOCK_TIMEOUT_S
     try:
         for key in ordered:
             lock = _exec_lock(key)
-            lock.acquire()
+            if not lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+                raise LockTimeout()
             acquired.append(lock)
         yield
     finally:
         for lock in reversed(acquired):
             lock.release()
+
+
+def _lock_timeout_guard(fn: Callable[..., WpOpsResult]) -> Callable[..., WpOpsResult]:
+    """Turn a busy-lock ``LockTimeout`` into a classified (``unavailable``) failed result."""
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> WpOpsResult:
+        try:
+            return fn(*args, **kwargs)
+        except LockTimeout as exc:
+            return fail_result("LockTimeout", exc.message, executed=False, error_kind=exc.error_class)
+
+    return wrapper
 
 
 def _attach_partial_state(
@@ -1077,6 +1096,7 @@ class StagingPromotionService:
             live_calls=live_calls,
         )
 
+    @_lock_timeout_guard
     def deploy_to_staging(
         self,
         site_id: str,
@@ -1485,6 +1505,7 @@ class StagingPromotionService:
             live_calls=live_calls,
         )
 
+    @_lock_timeout_guard
     def approve_staging_review(
         self,
         site_id: str,
@@ -1587,6 +1608,7 @@ class StagingPromotionService:
             live_calls=False,
         )
 
+    @_lock_timeout_guard
     def reject_staging_review(
         self,
         site_id: str,
@@ -1781,6 +1803,7 @@ class StagingPromotionService:
             live_calls=any(bool(r.get("live_calls")) for r in rollback_results),
         )
 
+    @_lock_timeout_guard
     def promote_to_production(
         self,
         site_id: str,
