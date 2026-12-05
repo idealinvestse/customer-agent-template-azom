@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from ecom_ops import clock as wall_clock
 from ecom_ops.research.sanitizer import frame_untrusted_web_data
 from ecom_ops.shop_intel.config import (
     load_shop_intel_config,
@@ -245,7 +246,7 @@ def build_tailored_context(
     age_hours: float | None = None
     is_stale = False
     if observed_dt is not None:
-        age_hours = max(0.0, (datetime.now(UTC) - observed_dt).total_seconds() / 3600.0)
+        age_hours = max(0.0, (wall_clock.now() - observed_dt).total_seconds() / 3600.0)
         is_stale = age_hours > ttl_hours
 
     dossier = run.get("dossier") if isinstance(run.get("dossier"), dict) else {}

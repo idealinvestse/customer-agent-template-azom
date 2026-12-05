@@ -9,9 +9,10 @@ from __future__ import annotations
 import re
 import secrets
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
+
+from ecom_ops import clock as wall_clock
 
 RESEARCH_ID_RE = re.compile(r"^res-[0-9a-f]{12}$")
 
@@ -132,7 +133,7 @@ class EvaluatedSource:
     source_type: SourceType = SourceType.UNKNOWN
     trust_tier: str = "standard"
     published_at: str | None = None
-    accessed_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
+    accessed_at: str = field(default_factory=lambda: wall_clock.now_iso())
     provider: str = ""
     provenance: str = "mock_fixture"
     relevance_score: float = 0.0
@@ -285,7 +286,7 @@ class ResearchBrief:
     citations: list[Citation] = field(default_factory=list)
     markdown: str = ""
     provenance: str = "mock_fixture"
-    created_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
+    created_at: str = field(default_factory=lambda: wall_clock.now_iso())
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -329,8 +330,8 @@ class ResearchJob:
     estimated_search_usd: float = 0.0
     error_class: str | None = None
     error_message: str | None = None
-    created_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
-    updated_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
+    created_at: str = field(default_factory=lambda: wall_clock.now_iso())
+    updated_at: str = field(default_factory=lambda: wall_clock.now_iso())
     completed_at: str | None = None
 
     def to_dict(self) -> dict[str, Any]:

@@ -19,11 +19,11 @@ import sqlite3
 import threading
 import time
 import uuid
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from ecom_ops import clock as wall_clock
 from ecom_ops.security import redact_secrets
 from ecom_ops.wp_ops.config import data_dir_path, is_mock_mode
 from ecom_ops.wp_ops.credentials import redact_secret_text
@@ -407,7 +407,7 @@ class ChangeLedger:
                 before=before_data or {},
                 after=after_data or {},
             )
-        created_at = datetime.now(UTC).isoformat()
+        created_at = wall_clock.now_iso()
         clean_summary = redact_secret_text(" ".join(str(summary or "").split())[:240])
         clean_meta = redact_secrets(metadata or {})
         meta_json = json.dumps(clean_meta, ensure_ascii=False, sort_keys=True)

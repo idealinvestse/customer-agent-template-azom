@@ -12,9 +12,10 @@ import re
 import time
 import uuid
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any, Protocol
 
+from ecom_ops import clock as wall_clock
 from ecom_ops.rbac import Permission
 from ecom_ops.wp_ops.credentials import bind_credential, scrub_secrets
 from ecom_ops.wp_ops.models import Site, WpOpsResult, ensure_utc, parse_iso_utc
@@ -110,7 +111,7 @@ class BackupService:
         self.store = store
         self.policy = policy
         self.provider = provider or MockBackup()
-        self.clock = clock or (lambda: datetime.now(UTC))
+        self.clock = clock or (lambda: wall_clock.now())
 
     def _now(self) -> datetime:
         return ensure_utc(self.clock())

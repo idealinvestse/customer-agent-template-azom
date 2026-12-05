@@ -6,9 +6,10 @@ import hashlib
 import json
 import re
 from collections.abc import Set as AbstractSet
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 
+from ecom_ops import clock as wall_clock
 from ecom_ops.wp_ops.models import WpOpsResult, ensure_utc
 from ecom_ops.wp_ops.tools.types import OPERATION_ID_RE, WP_TOOL_MAX_CALLS
 
@@ -269,7 +270,7 @@ def is_expired(value: Any, *, age_seconds: int | None = None) -> bool:
     except ValueError:
         return True
     expires = ensure_utc(expires)
-    now = datetime.now(UTC)
+    now = wall_clock.now()
     if age_seconds is not None:
         return (now - expires).total_seconds() > age_seconds
     return expires <= now

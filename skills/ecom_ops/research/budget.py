@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import json
 import threading
-from datetime import UTC, datetime
 from typing import Any
 
+from ecom_ops import clock as wall_clock
 from ecom_ops.research.config import ResearchConfig, load_research_config
 from ecom_ops.telemetry import Telemetry, default_telemetry
 
@@ -62,7 +62,7 @@ def research_budget_status(
     """Return daily query/fetch usage and monthly external USD spend vs caps."""
     cfg = config or load_research_config()
     tel = telemetry or default_telemetry
-    now = datetime.now(UTC)
+    now = wall_clock.now()
     day_start = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).isoformat()
 

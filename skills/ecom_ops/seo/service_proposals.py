@@ -8,6 +8,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+from ecom_ops import clock as wall_clock
 from ecom_ops.audit import log_action
 from ecom_ops.rbac import AccessDenied
 from ecom_ops.seo.constants import VALID_FIX_TYPES, VALID_TARGET_TYPES
@@ -735,7 +736,7 @@ class SeoProposalsMixin:
             proposed=proposed,
         )
         ttl_hours = _svc_attr("FIX_PLAN_TTL_HOURS", FIX_PLAN_TTL_HOURS)
-        now_dt = datetime.now(UTC)
+        now_dt = wall_clock.now()
         expires_dt = now_dt + timedelta(hours=ttl_hours)
 
         clean_summary = (
@@ -895,7 +896,7 @@ class SeoProposalsMixin:
                 return _err("InvalidPlan", "SEO-fixplanen har ogiltigt utgångsdatum (expires_at).")
             if exp_dt.tzinfo is None or exp_dt.utcoffset() is None:
                 return _err("InvalidPlan", "SEO-fixplanens utgångsdatum saknar tidszon (UTC krävs).")
-            if datetime.now(UTC) > exp_dt.astimezone(UTC):
+            if wall_clock.now() > exp_dt.astimezone(UTC):
                 expired_plan = {**plan, "status": "expired"}
                 self.store.compare_and_swap_fix_plan(
                     plan_id, expected_status="pending", new_plan=expired_plan
@@ -1426,7 +1427,7 @@ class SeoProposalsMixin:
             )
 
         ttl_hours = _svc_attr("FIX_PLAN_TTL_HOURS", FIX_PLAN_TTL_HOURS)
-        now_dt = datetime.now(UTC)
+        now_dt = wall_clock.now()
         expires_dt = now_dt + timedelta(hours=ttl_hours)
         batch_id = _svc_attr("new_seo_id", new_seo_id)("seob")
         manifest_sha = _svc_attr("canonical_sha256", canonical_sha256)(
@@ -1583,7 +1584,7 @@ class SeoProposalsMixin:
                 return _err("InvalidBatch", "SEO-batchen har ogiltigt utgångsdatum.", batch_obj=batch)
             if exp_dt.tzinfo is None or exp_dt.utcoffset() is None:
                 return _err("InvalidBatch", "SEO-batchens utgångsdatum saknar UTC-tidszon.", batch_obj=batch)
-            if datetime.now(UTC) > exp_dt.astimezone(UTC):
+            if wall_clock.now() > exp_dt.astimezone(UTC):
                 expired = {**batch, "status": "expired"}
                 self.store.compare_and_swap_fix_batch(
                     batch_id, expected_status="pending", new_batch=expired

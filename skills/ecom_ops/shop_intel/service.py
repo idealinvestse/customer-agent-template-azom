@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from ecom_ops import clock as wall_clock
 from ecom_ops.audit import log_action
 from ecom_ops.rbac import AccessDenied, Actor, Permission, resolve_actor
 from ecom_ops.shop_intel.analyzer import analyze_shop_signals, render_dossier_markdown
@@ -110,7 +111,7 @@ class ShopIntelService:
         self._wp_client_factory = wp_client_factory
         self._bridge_client_factory = bridge_client_factory
         self._files_factory = files_factory
-        self._clock = clock or (lambda: datetime.now(UTC))
+        self._clock = clock or (lambda: wall_clock.now())
 
     def _resolve_site(self, site_id: str | None) -> Site:
         sid = str(site_id or "").strip().lower()

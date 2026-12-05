@@ -6,9 +6,9 @@ import hashlib
 import json
 import uuid
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
 from typing import Any
 
+from ecom_ops import clock as wall_clock
 from ecom_ops.profile import load_profile
 from ecom_ops.seo.constants import (
     ALLOWED_LINK_TRANSITIONS,
@@ -119,7 +119,7 @@ GSC_NOT_CONNECTED_NOTE = (
 
 
 def utc_now_iso() -> str:
-    return datetime.now(UTC).isoformat()
+    return wall_clock.now_iso()
 
 
 def new_seo_id(prefix: str) -> str:

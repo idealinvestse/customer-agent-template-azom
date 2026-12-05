@@ -16,6 +16,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from ecom_ops import clock as wall_clock
 from ecom_ops.audit import log_action
 from ecom_ops.rbac import AccessDenied, Permission, require_permission, resolve_actor
 from ecom_ops.runtime_env import env_flag as env_flag
@@ -170,7 +171,7 @@ class PluginOpsService(PluginDiagnosticsMixin, PluginPlansMixin, PluginExecMixin
     ) -> None:
         self.data_dir = data_dir_path(data_dir)
         self.registry_path = registry_path
-        self.clock = clock or (lambda: datetime.now(UTC))
+        self.clock = clock or (lambda: wall_clock.now())
         self.bridge_factory = bridge_factory
         self.deploy_transport_factory = deploy_transport_factory
         self.files_factory = files_factory

@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from ecom_ops import clock as wall_clock
 from ecom_ops.profile import load_profile
 from ecom_ops.research.models import (
     Citation,
@@ -754,7 +755,7 @@ def evaluate_search_hits(
     provenance: str = "live",
 ) -> tuple[list[EvaluatedSource], EvidenceStatus, list[ConflictNote]]:
     """Sanitize, deduplicate, score (with RRF corroboration), and evaluate search hits."""
-    now = datetime.now(UTC)
+    now = wall_clock.now()
     now_iso = now.isoformat()
     deduped: dict[str, dict[str, Any]] = {}
     provider_ranks: dict[str, int] = {}

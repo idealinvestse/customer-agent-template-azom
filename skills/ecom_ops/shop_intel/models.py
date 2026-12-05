@@ -7,8 +7,9 @@ import json
 import re
 import uuid
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
 from typing import Any
+
+from ecom_ops import clock as wall_clock
 
 SHOP_INTEL_RUN_ID_RE = re.compile(r"^si-[a-f0-9]{12}$")
 SHOP_INTEL_DIFF_ID_RE = re.compile(r"^sid-[a-f0-9]{12}$")
@@ -64,7 +65,7 @@ SHOP_INTEL_INTENT_RE = re.compile(
 
 
 def utc_now_iso() -> str:
-    return datetime.now(UTC).isoformat()
+    return wall_clock.now_iso()
 
 
 def new_run_id() -> str:
