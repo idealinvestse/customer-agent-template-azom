@@ -6,6 +6,7 @@ Nothing here writes to a live site, starts a shell, or creates a container.
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import hashlib
 import json
@@ -514,10 +515,8 @@ def _research_dir(ws_root: Path, *, create: bool = False) -> Path | None:
         if not create:
             return None
         raw.mkdir(parents=True, exist_ok=True)
-        try:
+        with contextlib.suppress(OSError):
             os.chmod(raw, 0o700)
-        except OSError:
-            pass
     if not raw.is_dir():
         raise ReviewError("PathRejected")
     resolved_dir = raw.resolve()

@@ -37,10 +37,8 @@ def hold_site(site_id: str) -> Iterator[None]:
 def _chmod_quiet(path: Path, mode: int | None) -> None:
     if mode is None:
         return
-    try:
+    with contextlib.suppress(OSError):
         os.chmod(path, mode)
-    except OSError:
-        pass
 
 
 def _acquire_posix_lock(fd: int, *, timeout_s: float, raise_on_timeout: bool) -> bool:
@@ -120,7 +118,5 @@ def advisory_file_lock(
                     fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
             except OSError:
                 pass
-        try:
+        with contextlib.suppress(OSError):
             fh.close()
-        except OSError:
-            pass

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import threading
@@ -34,10 +35,8 @@ def atomic_write_text(
     try:
         tmp.write_text(text, encoding=encoding)
         if mode is not None:
-            try:
+            with contextlib.suppress(OSError):
                 os.chmod(tmp, mode)
-            except OSError:
-                pass
         for attempt in range(5):
             try:
                 os.replace(tmp, target)
@@ -48,10 +47,8 @@ def atomic_write_text(
                 time.sleep(_REPLACE_RETRY_DELAYS[min(attempt, len(_REPLACE_RETRY_DELAYS) - 1)])
     finally:
         if tmp.exists():
-            try:
+            with contextlib.suppress(OSError):
                 tmp.unlink()
-            except OSError:
-                pass
 
 
 def empty_state() -> dict[str, Any]:

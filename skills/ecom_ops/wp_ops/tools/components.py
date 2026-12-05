@@ -806,7 +806,7 @@ def build_file_outline(
     if any(lower.endswith(ext) for ext in _OUTLINE_CSS_EXTS):
         for match in _CSS_OUTLINE_RULE_RE.finditer(content):
             raw_sel = " ".join(match.group(1).split()).strip()
-            if not raw_sel or raw_sel.startswith("/*") or raw_sel.startswith("*"):
+            if not raw_sel or raw_sel.startswith(("/*", "*")):
                 continue
             line_no = content.count("\n", 0, match.start()) + 1
             kind = "at_rule" if raw_sel.startswith("@") else "css_selector"

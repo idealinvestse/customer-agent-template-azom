@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import re
@@ -1024,10 +1025,8 @@ class FileLoopState:
         if key is None or output.data.get("ok") is not True:
             return
         if len(self.turn_cache) >= 256 and key not in self.turn_cache:
-            try:
+            with contextlib.suppress(StopIteration):
                 self.turn_cache.pop(next(iter(self.turn_cache)), None)
-            except StopIteration:
-                pass
         self.turn_cache[key] = output
 
     def invalidate_plan(self, plan_id: str) -> int:

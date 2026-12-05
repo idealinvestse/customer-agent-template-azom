@@ -481,7 +481,9 @@ def test_full_4_stage_code_promotion_flow_and_direct_prod_bypass_refused(
     )
 
     # 0. Direct production deploy via DeployOrchestrator MUST BE REFUSED (StagingApprovalRequired)
-    orch = DeployOrchestrator(data_dir=tmp_path, registry_path=MOCK_REGISTRY)
+    orch = DeployOrchestrator(
+        data_dir=tmp_path, registry_path=MOCK_REGISTRY, clock=lambda: now_box[0]
+    )
     direct = orch.deploy_workspace(
         "mock-shop",
         plan_id,

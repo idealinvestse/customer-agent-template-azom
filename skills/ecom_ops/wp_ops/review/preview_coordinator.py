@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import inspect
 import json
@@ -1429,10 +1430,8 @@ def live_preview(
         if not clean_selector and isinstance(page_draft.get("focus_selector"), str):
             raw_ds = page_draft["focus_selector"].strip()
             if raw_ds:
-                try:
+                with contextlib.suppress(ReviewError):
                     _, clean_selector, _, _ = validate_focus_options(focus_selector=raw_ds)
-                except ReviewError:
-                    pass
 
     artifact_dir = root / "artifacts"
     reused_baseline = _prepare_artifact_dir_and_baseline(

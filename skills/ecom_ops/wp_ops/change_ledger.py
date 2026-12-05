@@ -87,10 +87,8 @@ def _atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o600) -> None:
                 view = view[written:]
         finally:
             os.close(fd)
-        try:
+        with contextlib.suppress(OSError):
             os.chmod(tmp, mode)
-        except OSError:
-            pass
         for attempt in range(5):
             try:
                 tmp.replace(path)
@@ -99,15 +97,11 @@ def _atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o600) -> None:
                 if attempt == 4:
                     raise
                 time.sleep(0.02 * (attempt + 1))
-        try:
+        with contextlib.suppress(OSError):
             os.chmod(path, mode)
-        except OSError:
-            pass
     except Exception:
-        try:
+        with contextlib.suppress(OSError):
             tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
         raise
 
 
@@ -368,10 +362,8 @@ class ChangeLedger:
                     "CREATE INDEX IF NOT EXISTS idx_changes_batch_id "
                     "ON wp_changes (batch_id, created_at DESC)"
                 )
-            try:
+            with contextlib.suppress(OSError):
                 os.chmod(self.db_path, 0o600)
-            except OSError:
-                pass
 
     def record_change(
         self,

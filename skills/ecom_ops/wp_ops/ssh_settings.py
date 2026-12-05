@@ -10,6 +10,7 @@ open a connection and does not change ``AZOM_WP_FILES_SSH``.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
@@ -615,17 +616,13 @@ def _clear_private(path: Path) -> None:
 
 
 def _chmod_mode(path: Path, mode: int) -> None:
-    try:
+    with contextlib.suppress(OSError):
         os.chmod(path, mode)
-    except OSError:
-        pass
 
 
 def _unlink_quiet(path: Path) -> None:
-    try:
+    with contextlib.suppress(OSError):
         path.unlink(missing_ok=True)
-    except OSError:
-        pass
 
 
 # --------------------------------------------------------------------------- #
