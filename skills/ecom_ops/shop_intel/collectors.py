@@ -427,7 +427,6 @@ def _collect_woo_signals(
     woo: Any,
     *,
     domains: set[str],
-    cfg: ShopIntelConfig,
     max_products: int,
     bridge_data: dict[str, Any] | None = None,
     sources: list[str],
@@ -1120,7 +1119,6 @@ def collect_shop_signals(
     woo_data = _collect_woo_signals(
         woo,
         domains=domain_set,
-        cfg=cfg,
         max_products=max_products,
         bridge_data=bridge_data,
         sources=sources,

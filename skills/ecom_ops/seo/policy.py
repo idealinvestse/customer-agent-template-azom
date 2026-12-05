@@ -411,6 +411,7 @@ def classify_anchor(
     brand_terms: frozenset[str] | None = None,
 ) -> str:
     """Classify an anchor into ``brand|naked_url|generic|partial_match|exact_match``."""
+    del market  # Kept in public signature for caller compatibility.
     raw = " ".join(str(anchor_text or "").strip().split())
     low = raw.lower().strip(" .,:;!?→»")
     if not low:
