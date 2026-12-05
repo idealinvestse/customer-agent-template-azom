@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from ecom_ops import clock as wall_clock
 from ecom_ops.wp_ops.models import files_root_narrow
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,60}$")
@@ -186,7 +187,7 @@ def plan_expired(plan: dict[str, Any], now: datetime) -> bool:
     except ValueError:
         return True
     if not isinstance(now, datetime):
-        now = datetime.now(UTC)
+        now = wall_clock.now()
     if now.tzinfo is None:
         now = now.replace(tzinfo=UTC)
     if parsed.tzinfo is None:

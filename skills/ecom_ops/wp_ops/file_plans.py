@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from ecom_ops import clock as wall_clock
 from ecom_ops.rbac import Permission
 from ecom_ops.wp_ops.config import is_mock_mode
 from ecom_ops.wp_ops.credentials import bind_credential, redact_secret_text, scrub_secrets
@@ -499,7 +500,7 @@ class FileEditor:
         if plan.get("status") != "pending":
             return self.fail_result("PlanNotPending", "Edit plan is not pending.")
         current_time = self.clock()
-        if plan_expired(plan, current_time if isinstance(current_time, datetime) else datetime.now(UTC)):
+        if plan_expired(plan, current_time if isinstance(current_time, datetime) else wall_clock.now()):
             return self.fail_result("PlanExpired", "The edit plan has expired.")
         try:
             proposed = self.validate_text(new_text)
@@ -786,7 +787,7 @@ class FileChangeOps:
     def _now(self) -> datetime:
         current = self.editor.clock()
         if not isinstance(current, datetime):
-            return datetime.now(UTC)
+            return wall_clock.now()
         if current.tzinfo is None:
             return current.replace(tzinfo=UTC)
         return current

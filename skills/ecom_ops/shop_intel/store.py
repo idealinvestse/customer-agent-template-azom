@@ -8,10 +8,11 @@ import os
 import re
 import sqlite3
 import threading
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+from ecom_ops import clock as wall_clock
 from ecom_ops.research.sanitizer import sanitize_untrusted_text
 from ecom_ops.shop_intel.models import (
     SHOP_INTEL_RUN_ID_RE,
@@ -532,7 +533,7 @@ class ShopIntelStore:
         retention_days: int = 90,
     ) -> int:
         clean_site = _normalize_site_id(site_id)
-        cutoff_iso = (datetime.now(UTC) - timedelta(days=max(1, int(retention_days)))).isoformat()
+        cutoff_iso = (wall_clock.now() - timedelta(days=max(1, int(retention_days)))).isoformat()
         with _LOCK:
             with contextlib.closing(self._connect()) as conn, conn:
                 rows = conn.execute(

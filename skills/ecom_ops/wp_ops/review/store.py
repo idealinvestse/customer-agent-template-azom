@@ -274,6 +274,10 @@ def public_plan(plan: dict[str, Any]) -> dict[str, Any]:
     for stage_key in ("staging_deploy", "staging_approval", "production_promotion"):
         val = plan.get(stage_key)
         clean[stage_key] = dict(val) if isinstance(val, dict) else None
+    # BH-10: keep any non-null marker verbatim (unknown shapes stay blocking, never silently dropped).
+    marker = plan.get("promotion_partial")
+    if marker is not None:
+        clean["promotion_partial"] = dict(marker) if isinstance(marker, dict) else marker
     checks = []
     for row in plan.get("checks") or []:
         if not isinstance(row, dict):

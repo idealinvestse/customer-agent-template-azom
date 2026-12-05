@@ -6,10 +6,11 @@ import json
 import re
 import threading
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+from ecom_ops import clock as wall_clock
 from ecom_ops.wp_ops.models import WpOpsResult
 from ecom_ops.wp_ops.tools.registry import count_outcome, plan_id_outcome, register_tool
 from ecom_ops.wp_ops.tools.types import (
@@ -89,7 +90,7 @@ def _build_preview_plan(
     channel: str,
     conversation_id: str,
 ) -> ToolOutput:
-    now = datetime.now(UTC)
+    now = wall_clock.now()
     backups = tools.service.list_backups(site_id, actor=actor)
     if not backups.ok:
         return ToolOutput(safe_failure(backups), site_id)

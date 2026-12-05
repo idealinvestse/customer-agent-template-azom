@@ -6,9 +6,9 @@ import re
 import sys
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
 from typing import Any
 
+from ecom_ops import clock as wall_clock
 from ecom_ops.profile import load_profile
 from ecom_ops.wp_ops.file_changes import rest_reads_allowed as _default_rest_reads_allowed
 from ecom_ops.wp_ops.models import Site
@@ -728,7 +728,7 @@ def handle_build_sample_data(tools: Any, ctx: ToolContext, arguments: dict[str, 
     }
     sample_order = {
         "order_number": f"{order_prefix}-1042",
-        "order_date": datetime.now(UTC).strftime("%Y-%m-%d"),
+        "order_date": wall_clock.now().strftime("%Y-%m-%d"),
         "status": "Behandlas (exempel)",
         "payment_method": "Klarna / Kort (exempel)",
         "shipping_method": "Standardleverans 2–4 vardagar (exempel)",

@@ -5,9 +5,10 @@ from __future__ import annotations
 import time
 import uuid
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
+from ecom_ops import clock as wall_clock
 from ecom_ops.runtime_env import env_flag
 from ecom_ops.wp_ops.backup import BackupService
 from ecom_ops.wp_ops.config import is_mock_mode
@@ -45,7 +46,7 @@ class HealthChecker:
         self.backups = backups
         self.uptime = uptime or MockUptime()
         self.rest = rest or MockRest()
-        self.clock = clock or (lambda: datetime.now(UTC))
+        self.clock = clock or (lambda: wall_clock.now())
         self.bridge_factory = bridge_factory
 
     def _now(self) -> datetime:

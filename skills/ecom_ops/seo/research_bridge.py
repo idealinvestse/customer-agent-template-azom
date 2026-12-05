@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from ecom_ops import clock as wall_clock
 from ecom_ops.audit import log_action
 from ecom_ops.profile import load_profile
 from ecom_ops.seo.models import normalize_market
@@ -470,7 +471,7 @@ def _find_reusable_recent_audit(
         recent = service.list_audits(site_id=site_id, limit=5)
     except Exception:
         return None
-    now = datetime.now(UTC)
+    now = wall_clock.now()
     for row in recent:
         if not isinstance(row, dict):
             continue

@@ -9,10 +9,11 @@ from __future__ import annotations
 import contextlib
 import difflib
 from collections.abc import Callable, Iterator
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ecom_ops import clock as wall_clock
 from ecom_ops.audit import log_action
 from ecom_ops.rbac import AccessDenied, Permission, require_permission, resolve_actor
 from ecom_ops.wp_ops.config import data_dir_path
@@ -100,7 +101,7 @@ class ReviewPlans:
     ) -> None:
         self.data_dir = data_dir_path(data_dir)
         self.registry_path = registry_path
-        self.clock = clock or (lambda: datetime.now(UTC))
+        self.clock = clock or (lambda: wall_clock.now())
         self.transport_factory = transport_factory
         self.gate = SandboxGate()
         self.store = PlanStore(data_dir=self.data_dir, clock=self.clock, gate=self.gate)

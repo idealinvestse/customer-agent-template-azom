@@ -11,8 +11,10 @@ WooCommerce REST). Staging mirrors use isolated credentials and safety verificat
 from __future__ import annotations
 
 import contextlib
+import functools
 import re
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
@@ -20,6 +22,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from ecom_ops import clock as wall_clock
 from ecom_ops.audit import log_action
 from ecom_ops.integrations.wp.bridge_client import (
     BridgeError,
@@ -41,6 +44,7 @@ from ecom_ops.wp_ops.config import data_dir_path, is_mock_mode
 from ecom_ops.wp_ops.deploy_orchestrator import DeployOrchestrator, live_deploy_enabled
 from ecom_ops.wp_ops.file_policy import is_safe_pure_css_file
 from ecom_ops.wp_ops.html_sanitize import sanitize_page_draft_html
+from ecom_ops.wp_ops.locks import LockTimeout
 from ecom_ops.wp_ops.models import Site, WpOpsResult, fail_result, ok_result
 from ecom_ops.wp_ops.pii import contains_real_pii
 from ecom_ops.wp_ops.registry import (
@@ -57,12 +61,16 @@ from ecom_ops.wp_ops.review.store import (
     _TERMINAL,
     _diff_ops,
     check_staging_approval,
+    effective_expires_at,
     public_plan,
 )
 from ecom_ops.wp_ops.review.workspace_io import ReviewError, workspace_root, write_manifest
 
 _PRICE_NUM_RE = re.compile(r"\d+(?:[.,]\d{1,2})?")
 _ALLOWED_PAGE_STATUSES = frozenset({"draft", "publish", "private"})
+_PROMOTION_LOCK_TIMEOUT_S = 120.0
+_PARTIAL_BLOCKED = "blocked"
+_PARTIAL_RESOLVED = "resolved"
 _EXEC_LOCKS: dict[str, threading.Lock] = {}
 _EXEC_LOCK_GUARD = threading.Lock()
 
@@ -81,15 +89,30 @@ def _hold_promotion_locks(*keys: str) -> Iterator[None]:
     """Acquire outer promotion execution locks in deterministic order (never nests inside PlanStore locks)."""
     ordered = sorted({k for k in keys if k})
     acquired: list[threading.Lock] = []
+    deadline = time.monotonic() + _PROMOTION_LOCK_TIMEOUT_S
     try:
         for key in ordered:
             lock = _exec_lock(key)
-            lock.acquire()
+            if not lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+                raise LockTimeout()
             acquired.append(lock)
         yield
     finally:
         for lock in reversed(acquired):
             lock.release()
+
+
+def _lock_timeout_guard(fn: Callable[..., WpOpsResult]) -> Callable[..., WpOpsResult]:
+    """Turn a busy-lock ``LockTimeout`` into a classified (``unavailable``) failed result."""
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> WpOpsResult:
+        try:
+            return fn(*args, **kwargs)
+        except LockTimeout as exc:
+            return fail_result("LockTimeout", exc.message, executed=False, error_kind=exc.error_class)
+
+    return wrapper
 
 
 def _attach_partial_state(
@@ -106,6 +129,27 @@ def _attach_partial_state(
     if live_calls:
         data["live_calls"] = True
     return WpOpsResult(False, res.message, data)
+
+
+def _promotion_partial_block(plan: dict[str, Any], *, plan_id: str, site_id: str) -> WpOpsResult | None:
+    """Fail closed while a ``promotion_partial`` marker exists that no human resolved.
+
+    Any unknown, malformed or legacy marker value counts as blocked.
+    """
+    if "promotion_partial" not in plan or plan.get("promotion_partial") is None:
+        return None
+    marker = plan.get("promotion_partial")
+    if isinstance(marker, dict) and marker.get("state") == _PARTIAL_RESOLVED:
+        return None
+    return fail_result(
+        "PromotionPartialBlocked",
+        "Planen har en delvis genomförd produktionspromovering. Jonatan eller Oscar måste granska "
+        "produktionssajten och lösa spärren manuellt innan ny promovering.",
+        executed=False,
+        plan_id=plan_id,
+        site_id=site_id,
+        promotion_partial=True,
+    )
 
 
 def _normalize_price(raw: Any) -> str:
@@ -298,7 +342,7 @@ class StagingPromotionService:
     ) -> None:
         self.data_dir = data_dir_path(data_dir)
         self.registry_path = registry_path
-        self.clock = clock or (lambda: datetime.now(UTC))
+        self.clock = clock or (lambda: wall_clock.now())
         self.bridge_factory = bridge_factory
         self.deploy_transport_factory = deploy_transport_factory
         self.wp_client_factory = wp_client_factory
@@ -320,6 +364,114 @@ class StagingPromotionService:
     def _now(self) -> datetime:
         current = self.clock()
         return current.replace(tzinfo=UTC) if current.tzinfo is None else current
+
+    def _fail_partial(
+        self,
+        site_id: str,
+        plan_id: str,
+        res: WpOpsResult,
+        change_ids: list[str],
+        *,
+        live_calls: bool,
+        actor: str,
+        locked_plan: dict[str, Any] | None = None,
+    ) -> WpOpsResult:
+        """Fail a promotion; persist ``promotion_partial`` when production was already written."""
+        failed = _attach_partial_state(res, change_ids, live_calls=live_calls)
+        data = dict(failed.data or {})
+        if not (change_ids or data.get("executed") is True):
+            return failed
+        marker = {
+            "state": _PARTIAL_BLOCKED,
+            "error_class": str(data.get("error_class") or "PromotionFailed"),
+            "change_ids": list(change_ids),
+            "failed_at": self._now().isoformat(),
+            "failed_by": actor,
+        }
+        persisted = True
+        try:
+            if locked_plan is not None:
+                self._store_partial(site_id, plan_id, locked_plan, marker)
+            else:
+                with self.plans._locks(site_id, plan_id):
+                    plan = self.plans._row(site_id, plan_id)
+                    if plan is None:
+                        persisted = False
+                    else:
+                        self._store_partial(site_id, plan_id, plan, marker)
+        except (OSError, ValueError, ReviewError):
+            persisted = False
+        data.update(promotion_partial=True, partial_persisted=persisted, partial_change_ids=list(change_ids))
+        log_action(
+            actor=actor,
+            action="wp_production_promote",
+            target="wp_sites",
+            target_id=site_id,
+            success=False,
+            details={
+                "plan_id": plan_id,
+                "error_class": marker["error_class"],
+                "promotion_partial": True,
+                "change_ids": list(change_ids),
+            },
+        )
+        message = (
+            f"{failed.message} Produktionen är delvis ändrad — planen är spärrad tills människa har "
+            "granskat och löst den."
+        )
+        return WpOpsResult(False, message, data)
+
+    def _store_partial(self, site_id: str, plan_id: str, plan: dict[str, Any], marker: dict[str, Any]) -> None:
+        plan["promotion_partial"] = marker
+        self.plans._replace(plan)
+        write_manifest(workspace_root(self.data_dir, site_id, plan_id), plan)
+
+    def resolve_promotion_partial(
+        self, site_id: str, plan_id: str, *, actor: str, note: str
+    ) -> WpOpsResult:
+        """Human-only (Oscar, ``WP_OPS_ADMIN``) release of a ``promotion_partial`` block."""
+        human, denied = self._require_human_reviewer(
+            actor,
+            action="wp_promotion_partial_resolve",
+            site_id=site_id,
+            plan_id=plan_id,
+            require_admin=True,
+        )
+        if denied is not None or human is None:
+            return denied or fail_result("AccessDenied", "Saknar behörighet.", executed=False)
+        clean_note = str(note or "").strip()
+        if not clean_note:
+            return fail_result(
+                "NoteRequired",
+                "En notering om hur produktionen kontrollerats krävs för att lösa spärren.",
+                executed=False,
+            )
+        with self.plans._locks(site_id, plan_id):
+            plan = self.plans._row(site_id, plan_id)
+            if plan is None:
+                return fail_result("UnknownPlan", "Okänd plan.", executed=False)
+            marker = plan.get("promotion_partial")
+            if marker is None or (isinstance(marker, dict) and marker.get("state") == _PARTIAL_RESOLVED):
+                return fail_result(
+                    "NoPartialPromotion", "Planen har ingen aktiv promoteringsspärr.", executed=False
+                )
+            resolved = dict(marker) if isinstance(marker, dict) else {}
+            resolved.update(
+                state=_PARTIAL_RESOLVED,
+                resolved_by=human,
+                resolved_at=self._now().isoformat(),
+                resolution_note=clean_note[:500],
+            )
+            self._store_partial(site_id, plan_id, plan, resolved)
+        log_action(
+            actor=human,
+            action="wp_promotion_partial_resolve",
+            target="wp_sites",
+            target_id=site_id,
+            success=True,
+            details={"plan_id": plan_id},
+        )
+        return ok_result("Promoteringsspärren är löst av människa.", plan_id=plan_id, site_id=site_id)
 
     def _require(self, actor: str, *perms: Permission, action: str) -> WpOpsResult | None:
         try:
@@ -945,6 +1097,7 @@ class StagingPromotionService:
             live_calls=live_calls,
         )
 
+    @_lock_timeout_guard
     def deploy_to_staging(
         self,
         site_id: str,
@@ -1353,6 +1506,7 @@ class StagingPromotionService:
             live_calls=live_calls,
         )
 
+    @_lock_timeout_guard
     def approve_staging_review(
         self,
         site_id: str,
@@ -1455,6 +1609,7 @@ class StagingPromotionService:
             live_calls=False,
         )
 
+    @_lock_timeout_guard
     def reject_staging_review(
         self,
         site_id: str,
@@ -1649,6 +1804,7 @@ class StagingPromotionService:
             live_calls=any(bool(r.get("live_calls")) for r in rollback_results),
         )
 
+    @_lock_timeout_guard
     def promote_to_production(
         self,
         site_id: str,
@@ -1728,6 +1884,9 @@ class StagingPromotionService:
                 plan = self.plans._row(site_id, plan_id)
                 if plan is None:
                     return fail_result("UnknownPlan", "Okänd plan.", executed=False)
+                partial_block = _promotion_partial_block(plan, plan_id=plan_id, site_id=prod_site.id)
+                if partial_block is not None:
+                    return partial_block
                 blocked = self.plans._gate(plan, base_sha256, work_sha256)
                 if blocked is not None:
                     return blocked
@@ -1867,7 +2026,9 @@ class StagingPromotionService:
                     },
                 )
                 if not code_res.ok:
-                    return _attach_partial_state(code_res, prod_change_ids, live_calls=live_calls)
+                    return self._fail_partial(
+                        site_id, plan_id, code_res, prod_change_ids, live_calls=live_calls, actor=actor
+                    )
                 cdata = code_res.data or {}
                 artifact_kinds.append("code")
                 if cdata.get("change_id"):
@@ -1893,10 +2054,13 @@ class StagingPromotionService:
                     wp_client=wp_client,
                 )
                 if page_err is not None or page_info is None:
-                    return _attach_partial_state(
+                    return self._fail_partial(
+                        site_id,
+                        plan_id,
                         page_err or fail_result("PageUpsertFailed", "Kunde inte skicka sida till produktion."),
                         prod_change_ids,
                         live_calls=live_calls,
+                        actor=actor,
                     )
                 artifact_kinds.append("page_draft")
                 prod_change_ids.append(str(page_info["change_id"]))
@@ -1939,7 +2103,9 @@ class StagingPromotionService:
                     prod_change_ids.append(str(row["change_id"]))
                     live_calls = live_calls or bool(row.get("live_calls"))
                 if prod_err is not None:
-                    return _attach_partial_state(prod_err, prod_change_ids, live_calls=live_calls)
+                    return self._fail_partial(
+                        site_id, plan_id, prod_err, prod_change_ids, live_calls=live_calls, actor=actor
+                    )
                 artifact_kinds.append("product_edits")
                 product_results = prod_rows
                 if not primary_transport:
@@ -1976,22 +2142,54 @@ class StagingPromotionService:
                         prod_change_ids,
                         live_calls=live_calls,
                     )
+                final_err: WpOpsResult | None = None
                 if (
                     str(plan.get("status") or "") != "staging_approved"
                     or str(plan.get("work_sha256") or "") != work_sha256
                     or plan.get("superseded_by")
                 ):
-                    return _attach_partial_state(
-                        fail_result(
-                            "StagingApprovalRequired",
-                            "Planens status ändrades under produktionspromoveringen.",
+                    final_err = fail_result(
+                        "StagingApprovalRequired",
+                        "Planens status ändrades under produktionspromoveringen.",
+                        executed=False,
+                        plan_id=plan_id,
+                        site_id=prod_site.id,
+                        status=plan.get("status"),
+                    )
+                else:
+                    final_gate = check_staging_approval(
+                        plan,
+                        expected_staging_site_id=staging_site.id,
+                        work_sha256=work_sha256,
+                    )
+                    expires_at = effective_expires_at(plan)
+                    if final_gate is not None:
+                        final_err = fail_result(
+                            final_gate[0],
+                            final_gate[1],
                             executed=False,
                             plan_id=plan_id,
                             site_id=prod_site.id,
                             status=plan.get("status"),
-                        ),
+                        )
+                    elif expires_at is not None and self._now() >= expires_at:
+                        final_err = fail_result(
+                            "Expired",
+                            "Staging-godkännandet löpte ut under produktionspromoveringen.",
+                            executed=False,
+                            plan_id=plan_id,
+                            site_id=prod_site.id,
+                            status=plan.get("status"),
+                        )
+                if final_err is not None:
+                    return self._fail_partial(
+                        site_id,
+                        plan_id,
+                        final_err,
                         prod_change_ids,
                         live_calls=live_calls,
+                        actor=actor,
+                        locked_plan=plan,
                     )
                 plan["production_promotion"] = promotion_record
                 if draft_page_record is not None:

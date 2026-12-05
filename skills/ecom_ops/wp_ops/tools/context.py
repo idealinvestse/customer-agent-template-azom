@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
 from typing import Any
 
+from ecom_ops import clock as wall_clock
 from ecom_ops.wp_ops.tools.types import SITE_ID_RE, WP_TOOL_MAX_AGE_SECONDS
 from ecom_ops.wp_ops.tools.validation import is_expired, safe_operation_id
 
@@ -25,7 +25,7 @@ def context_for_storage(
         "conversation_id": conversation_id[:120],
         "site_id": site_id,
         "operation_ids": [value for value in operation_ids[:20] if safe_operation_id(value)],
-        "updated_at": datetime.now(UTC).isoformat(),
+        "updated_at": wall_clock.now_iso(),
     }
 
 

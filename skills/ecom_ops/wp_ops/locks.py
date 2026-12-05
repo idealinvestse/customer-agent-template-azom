@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import threading
 import time
@@ -11,6 +12,33 @@ from pathlib import Path
 
 _LOCKS: dict[str, threading.Lock] = {}
 _LOCK_GUARD = threading.Lock()
+
+# errno values that mean "another holder has the lock" (never a real I/O fault).
+_BUSY_ERRNOS = frozenset(
+    {
+        errno.EAGAIN,
+        errno.EACCES,
+        errno.EWOULDBLOCK,
+        getattr(errno, "EDEADLK", errno.EAGAIN),
+        getattr(errno, "EDEADLOCK", errno.EAGAIN),
+    }
+)
+
+
+class LockTimeout(TimeoutError, BlockingIOError):
+    """The lock stayed busy for the whole timeout (classified ``unavailable``).\r\n\r\n    Also a ``BlockingIOError`` so pre-existing ``except BlockingIOError`` callers keep working.\r\n    """
+
+    error_class = "unavailable"
+
+    def __init__(self, message: str = "Sajten är låst av en annan körning.") -> None:
+        super().__init__(message)
+        self.message = message
+
+
+def _is_busy(exc: OSError) -> bool:
+    if isinstance(exc, BlockingIOError):
+        return True
+    return exc.errno in _BUSY_ERRNOS or getattr(exc, "winerror", None) in {32, 33}
 
 
 def site_lock(site_id: str) -> threading.Lock:
@@ -24,10 +52,17 @@ def site_lock(site_id: str) -> threading.Lock:
 
 
 @contextlib.contextmanager
-def hold_site(site_id: str) -> Iterator[None]:
-    """Acquire ``site_lock(site_id)`` for the duration of the context."""
+def hold_site(site_id: str, *, timeout: float | None = None) -> Iterator[None]:
+    """Acquire ``site_lock(site_id)`` for the duration of the context.
+
+    ``timeout=None`` blocks indefinitely (legacy behaviour); a number raises
+    :class:`LockTimeout` once the lock stayed busy for that many seconds.
+    """
     lock = site_lock(site_id)
-    lock.acquire()
+    if timeout is None:
+        lock.acquire()
+    elif not lock.acquire(timeout=max(0.0, float(timeout))):
+        raise LockTimeout()
     try:
         yield
     finally:
@@ -42,7 +77,10 @@ def _chmod_quiet(path: Path, mode: int | None) -> None:
 
 
 def _acquire_posix_lock(fd: int, *, timeout_s: float, raise_on_timeout: bool) -> bool:
-    """Acquire non-blocking POSIX ``fcntl.flock`` with bounded timeout."""
+    """Acquire non-blocking POSIX ``fcntl.flock`` with bounded timeout.
+
+    Only a busy lock counts as contention; any other ``OSError`` propagates.
+    """
     import fcntl
 
     deadline = time.monotonic() + max(0.0, float(timeout_s))
@@ -50,10 +88,12 @@ def _acquire_posix_lock(fd: int, *, timeout_s: float, raise_on_timeout: bool) ->
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return True
-        except BlockingIOError:
+        except OSError as exc:
+            if not _is_busy(exc):
+                raise
             if time.monotonic() >= deadline:
                 if raise_on_timeout:
-                    raise
+                    raise LockTimeout() from exc
                 return False
             time.sleep(0.02)
 
@@ -66,7 +106,10 @@ def advisory_file_lock(
     mode: int | None = None,
     raise_on_timeout: bool = True,
 ) -> Iterator[None]:
-    """Cross-platform advisory exclusive file lock (``fcntl.flock`` / ``msvcrt.locking``)."""
+    """Cross-platform advisory exclusive file lock (``fcntl.flock`` / ``msvcrt.locking``).
+
+    Raises :class:`LockTimeout` when the lock stays busy; other ``OSError`` propagate.
+    """
     path = Path(lock_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     if mode is not None:
@@ -91,10 +134,12 @@ def advisory_file_lock(
                     msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
                     locked = True
                     break
-                except OSError:
+                except OSError as exc:
+                    if not _is_busy(exc):
+                        raise
                     if time.monotonic() >= deadline:
                         if raise_on_timeout:
-                            raise
+                            raise LockTimeout() from exc
                         break
                     time.sleep(0.02)
         else:

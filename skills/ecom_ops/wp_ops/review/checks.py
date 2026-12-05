@@ -8,9 +8,9 @@ the isolated runtime that is not wired yet and stay unavailable.
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
 from pathlib import Path
 
+from ecom_ops import clock as wall_clock
 from ecom_ops.integrations.wp_review_process import run_php_lint
 from ecom_ops.wp_ops.review.risk import ORDER_RISK_RE
 
@@ -68,7 +68,7 @@ def requirements(kind: str, files: list[tuple[str, str]], risk: str) -> dict[str
 
 
 def _now() -> str:
-    return datetime.now(UTC).isoformat()
+    return wall_clock.now_iso()
 
 
 def _row(job: str, status: str, **extra: object) -> dict:
