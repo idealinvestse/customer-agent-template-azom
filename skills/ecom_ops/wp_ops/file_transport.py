@@ -34,6 +34,35 @@ class FileTransport(Protocol):
     def create_bytes(self, rel_path: str, data: bytes, *, overwrite: bool = False) -> Any: ...
 
 
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write ``data`` via temp file in the same dir + fsync + ``os.replace``; original survives failures."""
+    import os
+    import tempfile
+
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def write_backup_once(path: Path) -> None:
+    """Write ``<name>.azom-bak`` atomically; never overwrite an existing (first) backup."""
+    backup = path.with_name(path.name + ".azom-bak")
+    if backup.exists():
+        return
+    atomic_write_bytes(backup, path.read_bytes())
+
+
 class LocalTree:
     """Map the site's remote root onto a directory in AZOM_DATA_DIR."""
 
@@ -132,7 +161,7 @@ class LocalTree:
             if not overwrite:
                 raise TransportError("AlreadyExists")
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(payload)
+        atomic_write_bytes(path, payload)
         return {
             "path": clean_rel,
             "bytes": len(payload),
@@ -145,9 +174,8 @@ class LocalTree:
         path = self._local_checked(absolute_file)
         if not path.is_file():
             raise TransportError("FileMissing")
-        backup = path.with_name(path.name + ".azom-bak")
-        backup.write_bytes(path.read_bytes())
-        path.write_bytes(data)
+        write_backup_once(path)
+        atomic_write_bytes(path, data)
 
     def _resolve_remote(self, path_or_rel: str) -> tuple[str, str]:
         if not isinstance(path_or_rel, str):

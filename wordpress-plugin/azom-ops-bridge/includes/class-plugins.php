@@ -56,23 +56,27 @@ final class Azom_Ops_Bridge_Plugins {
         return new WP_REST_Response($body, $status);
     }
 
-    private static function harden_vault_dir(string $dir): void {
-        @chmod($dir, 0700);
-        $htaccess = $dir . '/.htaccess';
-        if (!is_file($htaccess)) {
-            @file_put_contents($htaccess, "Deny from all\n<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n");
+    private static function harden_vault_dir(string $dir): bool {
+        $ok = true;
+        if (!@chmod($dir, 0700) && (fileperms($dir) & 0777) !== 0700) {
+            $ok = false;
         }
-        @chmod($htaccess, 0600);
-        $webconfig = $dir . '/web.config';
-        if (!is_file($webconfig)) {
-            @file_put_contents($webconfig, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<configuration><system.webServer><authorization><deny users=\"*\" /></authorization></system.webServer></configuration>\n");
+        $files = [
+            '.htaccess' => "Deny from all\n<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n",
+            'web.config' => "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<configuration><system.webServer><authorization><deny users=\"*\" /></authorization></system.webServer></configuration>\n",
+            'index.php' => "<?php\n// Silence is golden.\n",
+        ];
+        foreach ($files as $name => $content) {
+            $path = $dir . '/' . $name;
+            if (!is_file($path)) {
+                if (@file_put_contents($path, $content) === false) {
+                    $ok = false;
+                    continue;
+                }
+            }
+            @chmod($path, 0600);
         }
-        @chmod($webconfig, 0600);
-        $index = $dir . '/index.php';
-        if (!is_file($index)) {
-            @file_put_contents($index, "<?php\n// Silence is golden.\n");
-        }
-        @chmod($index, 0600);
+        return $ok;
     }
 
     public static function plugin_backup_dir(): string {
@@ -84,8 +88,9 @@ final class Azom_Ops_Bridge_Plugins {
             if (!is_link($primary)) {
                 $dir_ok = is_dir($primary) || (function_exists('wp_mkdir_p') ? wp_mkdir_p($primary) : @mkdir($primary, 0700, true));
                 if ($dir_ok && !is_link($primary) && is_writable($primary)) {
-                    self::harden_vault_dir($primary);
-                    return $primary;
+                    if (self::harden_vault_dir($primary)) {
+                        return $primary;
+                    }
                 }
             }
         }
@@ -101,7 +106,9 @@ final class Azom_Ops_Bridge_Plugins {
         if (!is_dir($snap_fallback) && !wp_mkdir_p($snap_fallback)) {
             return '';
         }
-        self::harden_vault_dir($snap_fallback);
+        if (!self::harden_vault_dir($snap_fallback)) {
+            return '';
+        }
         $dir = $snap_fallback . '/plugin-backups';
         if (is_link($dir)) {
             return '';
@@ -109,7 +116,9 @@ final class Azom_Ops_Bridge_Plugins {
         if (!is_dir($dir) && !wp_mkdir_p($dir)) {
             return '';
         }
-        self::harden_vault_dir($dir);
+        if (!self::harden_vault_dir($dir)) {
+            return '';
+        }
         return $dir;
     }
 

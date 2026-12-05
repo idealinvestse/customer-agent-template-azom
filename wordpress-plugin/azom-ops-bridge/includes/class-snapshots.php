@@ -82,23 +82,27 @@ final class Azom_Ops_Bridge_Snapshots {
         return $dynamic !== '' && $lower === ($dynamic . '.php');
     }
 
-    private static function harden_vault_dir(string $dir): void {
-        @chmod($dir, 0700);
-        $htaccess = $dir . '/.htaccess';
-        if (!is_file($htaccess)) {
-            @file_put_contents($htaccess, "Deny from all\n<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n");
+    private static function harden_vault_dir(string $dir): bool {
+        $ok = true;
+        if (!@chmod($dir, 0700) && (fileperms($dir) & 0777) !== 0700) {
+            $ok = false;
         }
-        @chmod($htaccess, 0600);
-        $webconfig = $dir . '/web.config';
-        if (!is_file($webconfig)) {
-            @file_put_contents($webconfig, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<configuration><system.webServer><authorization><deny users=\"*\" /></authorization></system.webServer></configuration>\n");
+        $files = [
+            '.htaccess' => "Deny from all\n<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n",
+            'web.config' => "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<configuration><system.webServer><authorization><deny users=\"*\" /></authorization></system.webServer></configuration>\n",
+            'index.php' => "<?php\n// Silence is golden.\n",
+        ];
+        foreach ($files as $name => $content) {
+            $path = $dir . '/' . $name;
+            if (!is_file($path)) {
+                if (@file_put_contents($path, $content) === false) {
+                    $ok = false;
+                    continue;
+                }
+            }
+            @chmod($path, 0600);
         }
-        @chmod($webconfig, 0600);
-        $index = $dir . '/index.php';
-        if (!is_file($index)) {
-            @file_put_contents($index, "<?php\n// Silence is golden.\n");
-        }
-        @chmod($index, 0600);
+        return $ok;
     }
 
     public static function vault_root_dir(): string {
@@ -108,8 +112,9 @@ final class Azom_Ops_Bridge_Snapshots {
             if ($custom !== '' && !@is_link($custom) && (is_dir($custom) || (is_dir($parent_custom) && @is_writable($parent_custom)))) {
                 $ok = is_dir($custom) || (function_exists('wp_mkdir_p') ? wp_mkdir_p($custom) : @mkdir($custom, 0700, true));
                 if ($ok && !@is_link($custom) && @is_writable($custom)) {
-                    self::harden_vault_dir($custom);
-                    return $custom;
+                    if (self::harden_vault_dir($custom)) {
+                        return $custom;
+                    }
                 }
             }
         }
@@ -127,8 +132,9 @@ final class Azom_Ops_Bridge_Snapshots {
             if ($can_above) {
                 $ok = @is_dir($above_dir) || (function_exists('wp_mkdir_p') ? @wp_mkdir_p($above_dir) : @mkdir($above_dir, 0700, true));
                 if ($ok && !@is_link($above_dir) && @is_writable($above_dir)) {
-                    self::harden_vault_dir($above_dir);
-                    return $above_dir;
+                    if (self::harden_vault_dir($above_dir)) {
+                        return $above_dir;
+                    }
                 }
             }
         }
@@ -143,8 +149,9 @@ final class Azom_Ops_Bridge_Snapshots {
             if ($can_try_primary) {
                 $vault_ok = is_dir($vault_root) || (function_exists('wp_mkdir_p') ? wp_mkdir_p($vault_root) : @mkdir($vault_root, 0700, true));
                 if ($vault_ok && !is_link($vault_root) && is_writable($vault_root)) {
-                    self::harden_vault_dir($vault_root);
-                    return $vault_root;
+                    if (self::harden_vault_dir($vault_root)) {
+                        return $vault_root;
+                    }
                 }
             }
         }
@@ -185,8 +192,9 @@ final class Azom_Ops_Bridge_Snapshots {
             if (!is_link($primary)) {
                 $snap_ok = is_dir($primary) || (function_exists('wp_mkdir_p') ? wp_mkdir_p($primary) : @mkdir($primary, 0700, true));
                 if ($snap_ok && !is_link($primary) && is_writable($primary)) {
-                    self::harden_vault_dir($primary);
-                    return $primary;
+                    if (self::harden_vault_dir($primary)) {
+                        return $primary;
+                    }
                 }
             }
         }
@@ -202,7 +210,9 @@ final class Azom_Ops_Bridge_Snapshots {
         if (!is_dir($dir) && !wp_mkdir_p($dir)) {
             return '';
         }
-        self::harden_vault_dir($dir);
+        if (!self::harden_vault_dir($dir)) {
+            return '';
+        }
         return $dir;
     }
 
