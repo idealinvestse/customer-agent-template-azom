@@ -17,7 +17,7 @@ from ecom_ops.runtime_env import env_flag, staging_deploy_enabled, staging_first
 from ecom_ops.wp_ops.config import is_mock_mode, rest_reads_allowed
 from ecom_ops.wp_ops.file_paths import PathRejected, TransportError, resolve_file
 from ecom_ops.wp_ops.file_policy import is_safe_pure_css_file, production_deploy_block
-from ecom_ops.wp_ops.file_transport import LocalTree
+from ecom_ops.wp_ops.file_transport import LocalTree, write_backup_once
 from ecom_ops.wp_ops.html_sanitize import sanitize_page_draft_html
 from ecom_ops.wp_ops.models import WpOpsResult
 from ecom_ops.wp_ops.pii import contains_real_pii
@@ -174,8 +174,7 @@ def approve_staging(
                 elif action == "delete":
                     local_target = transport._local_checked(absolute)
                     if local_target.is_file():
-                        backup = local_target.with_name(local_target.name + ".azom-bak")
-                        backup.write_bytes(local_target.read_bytes())
+                        write_backup_once(local_target)
                         local_target.unlink()
                 applied_actions.append((action, absolute, relative))
         except Exception as exc:
