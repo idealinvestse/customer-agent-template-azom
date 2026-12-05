@@ -4,10 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
-import threading
-import time
-import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -46,29 +42,9 @@ def write_last_case_poll(
     if extra:
         payload.update(extra)
     encoded = json.dumps(payload, ensure_ascii=False)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.",
-        suffix=".tmp",
-        dir=str(path.parent),
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(encoded)
-        for attempt in range(5):
-            try:
-                os.replace(tmp_path, path)
-                break
-            except PermissionError:
-                if attempt >= 4:
-                    raise
-                time.sleep(_WIN_RETRY_DELAYS[min(attempt, len(_WIN_RETRY_DELAYS) - 1)])
-    finally:
-        if tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+    from ecom_ops.model_router.store import atomic_write_text
+
+    atomic_write_text(path, encoded)
     return path
 
 

@@ -944,19 +944,12 @@ def mid_already_seen(
         except Exception:
             seen = {}
     def _write_mids(payload: dict[str, float]) -> None:
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp")
+        from ecom_ops.model_router.store import atomic_write_text
+
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp.write_text(json.dumps(payload), encoding="utf-8")
-            os.replace(tmp, path)
+            atomic_write_text(path, json.dumps(payload))
         except OSError as exc:
             log.warning("Failed writing messenger_mids.json (%s)", type(exc).__name__)
-        finally:
-            if tmp.exists():
-                try:
-                    tmp.unlink()
-                except OSError:
-                    pass
 
     # prune
     seen = {k: ts for k, ts in seen.items() if now - ts < ttl_sec}
