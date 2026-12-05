@@ -8,12 +8,22 @@ import math
 import os
 import sys
 import time
+import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from flask import Flask, Response, g, render_template, request, send_from_directory
+from flask import (
+    Flask,
+    Response,
+    abort,
+    g,
+    make_response,
+    render_template,
+    request,
+    send_from_directory,
+)
 
 _ROOT = Path(__file__).resolve().parents[2]
 _DASH_DIR = Path(__file__).resolve().parent
@@ -248,7 +258,9 @@ def create_app() -> Flask:
         cookie_secure = False
     else:
         cookie_secure = live
-    application.config.setdefault("MAX_CONTENT_LENGTH", 2 * 1024 * 1024)
+    # Flask pre-seeds MAX_CONTENT_LENGTH=None, so setdefault never applied the limit.
+    if application.config.get("MAX_CONTENT_LENGTH") is None:
+        application.config["MAX_CONTENT_LENGTH"] = _resolve_max_body_bytes()
     application.config.update(
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Lax",
@@ -298,12 +310,13 @@ def create_app() -> Flask:
         static_dir = _DASH_DIR / "static"
         svg = static_dir / "favicon.svg"
         if svg.is_file():
-            return send_from_directory(
-                str(static_dir), "favicon.svg", mimetype="image/svg+xml"
-            )
+            return send_from_directory(str(static_dir), "favicon.svg", mimetype="image/svg+xml")
         return Response("", 204)
 
     def _render_http_error(status: int, title: str, message: str):
+        rid = getattr(g, "request_id", "")
+        if rid:
+            message = f"{message} (Referens: {rid})"
         if (
             getattr(g, "actor", None)
             and not request.is_json
@@ -351,14 +364,66 @@ def create_app() -> Flask:
             "Sidan eller resursen du sökte finns inte.",
         )
 
+    _swedish_errors = {
+        400: (
+            "Ogiltig begäran",
+            "Begäran kunde inte tolkas. Kontrollera uppgifterna och försök igen.",
+        ),
+        405: ("Metoden tillåts inte", "Den här sidan stöder inte den begärda metoden."),
+        408: ("Begäran tog för lång tid", "Begäran avbröts på grund av tidsgräns. Försök igen."),
+        413: (
+            "Förfrågan för stor",
+            "Det du skickade är för stort. Minska storleken och försök igen.",
+        ),
+        429: (
+            "För många förfrågningar",
+            "Du har gjort för många förfrågningar. Vänta en stund och försök igen.",
+        ),
+        503: (
+            "Tjänsten är otillgänglig",
+            "Tjänsten är tillfälligt otillgänglig. Försök igen om en stund.",
+        ),
+    }
+
+    def _make_swedish_handler(status: int):
+        title, message = _swedish_errors[status]
+
+        def _handler(exc):
+            # Never log request bodies/headers; only method, path (no query), class.
+            logging.getLogger("azom.dashboard.http").warning(
+                "HTTP %d on %s %s ref=%s: %s",
+                status,
+                request.method,
+                request.path,
+                getattr(g, "request_id", "-"),
+                type(exc).__name__,
+            )
+            resp = make_response(_render_http_error(status, title, message))
+            retry = getattr(exc, "retry_after", None)
+            if status == 429 and retry:
+                resp.headers["Retry-After"] = str(int(retry))
+            return resp
+
+        _handler.__name__ = f"_handle_{status}"
+        return _handler
+
+    for _status in _swedish_errors:
+        application.register_error_handler(_status, _make_swedish_handler(_status))
+
     @application.errorhandler(500)
     def _handle_500(exc):
-        logging.getLogger("azom.dashboard.http").error(
-            "Unhandled 500 on %s %s: %s",
+        log = logging.getLogger("azom.dashboard.http")
+        log.error(
+            "Unhandled 500 on %s %s ref=%s: %s",
             request.method,
             request.path,
+            getattr(g, "request_id", "-"),
             type(exc).__name__,
         )
+        original = getattr(exc, "original_exception", None)
+        if original is not None:
+            # Traceback goes to the log file only, never to the response.
+            log.debug("Traceback ref=%s", getattr(g, "request_id", "-"), exc_info=original)
         return _render_http_error(
             500,
             "Ett oväntat fel uppstod",
@@ -368,6 +433,10 @@ def create_app() -> Flask:
     @application.before_request
     def _track_request_start() -> None:
         g._req_started_mono = time.monotonic()
+        g.request_id = uuid.uuid4().hex[:8]
+        limit = application.config.get("MAX_CONTENT_LENGTH")
+        if limit and (request.content_length or 0) > limit:
+            abort(413)
 
     @application.after_request
     def _security_headers(resp):
@@ -377,17 +446,24 @@ def create_app() -> Flask:
             status_code = int(getattr(resp, "status_code", 200) or 200)
             http_log = logging.getLogger("azom.dashboard.http")
             if status_code >= 500:
-                http_log.error("%s %s -> %d (%dms)", request.method, request.path, status_code, dur_ms)
+                http_log.error(
+                    "%s %s -> %d (%dms)", request.method, request.path, status_code, dur_ms
+                )
             elif status_code >= 400:
-                http_log.warning("%s %s -> %d (%dms)", request.method, request.path, status_code, dur_ms)
+                http_log.warning(
+                    "%s %s -> %d (%dms)", request.method, request.path, status_code, dur_ms
+                )
             elif os.environ.get("AZOM_DASHBOARD_ACCESS_LOG", "").strip() == "1":
-                http_log.info("%s %s -> %d (%dms)", request.method, request.path, status_code, dur_ms)
+                http_log.info(
+                    "%s %s -> %d (%dms)", request.method, request.path, status_code, dur_ms
+                )
+        rid = getattr(g, "request_id", "")
+        if rid:
+            resp.headers.setdefault("X-Request-ID", rid)
         resp.headers.setdefault("X-Frame-Options", "DENY")
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
         resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-        resp.headers.setdefault(
-            "Permissions-Policy", "geolocation=(), microphone=(), camera=()"
-        )
+        resp.headers.setdefault("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
         proto_hdr = (request.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
         if request.is_secure or proto_hdr == "https":
             resp.headers.setdefault(
@@ -411,6 +487,57 @@ def create_app() -> Flask:
     return application
 
 
+def _resolve_int_env(name: str, default: int, lo: int, hi: int, raw: str | None = None) -> int:
+    """Parse an int env var; invalid/empty -> default, otherwise clamped to [lo, hi]."""
+    text = (os.environ.get(name) if raw is None else raw) or ""
+    try:
+        parsed = int(str(text).strip())
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, parsed))
+
+
+def _resolve_max_body_bytes(raw: str | None = None) -> int:
+    return _resolve_int_env(
+        "DASHBOARD_MAX_BODY_BYTES", 2 * 1024 * 1024, 64 * 1024, 16 * 1024 * 1024, raw
+    )
+
+
+def _resolve_waitress_options(environ: dict[str, str] | None = None) -> dict[str, int]:
+    """Waitress limits from env; invalid values fall back to safe defaults, others are clamped."""
+    env = os.environ if environ is None else environ
+
+    def _get(name: str, default: int, lo: int, hi: int) -> int:
+        return _resolve_int_env(name, default, lo, hi, raw=env.get(name, ""))
+
+    return {
+        "channel_timeout": _get("DASHBOARD_CHANNEL_TIMEOUT", 60, 10, 600),
+        "connection_limit": _get("DASHBOARD_CONNECTION_LIMIT", 100, 10, 1000),
+        "max_request_body_size": _get(
+            "DASHBOARD_MAX_BODY_BYTES", 2 * 1024 * 1024, 64 * 1024, 16 * 1024 * 1024
+        ),
+        "max_request_header_size": _get(
+            "DASHBOARD_MAX_HEADER_BYTES", 64 * 1024, 8 * 1024, 256 * 1024
+        ),
+        "cleanup_interval": _get("DASHBOARD_CLEANUP_INTERVAL", 30, 5, 300),
+    }
+
+
+def _install_sigterm_handler() -> None:
+    """Turn SIGTERM into a controlled shutdown (waitress closes sockets on SystemExit)."""
+    import signal
+    import threading
+
+    if threading.current_thread() is not threading.main_thread():
+        return
+
+    def _on_sigterm(_signum, _frame):
+        logging.getLogger("azom.dashboard.http").info("SIGTERM mottagen; stänger ned kontrollerat.")
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
+
+
 def _resolve_dashboard_threads(raw: str | None = None) -> int:
     text = (os.environ.get("DASHBOARD_THREADS") if raw is None else raw) or ""
     try:
@@ -423,13 +550,30 @@ def _resolve_dashboard_threads(raw: str | None = None) -> int:
 app = create_app()
 
 
-if __name__ == "__main__":
+def main() -> None:
+    from ecom_ops.runtime_env import env_flag
+
     host = os.environ.get("DASHBOARD_HOST", "127.0.0.1")
     port = int(os.environ.get("DASHBOARD_PORT", "8080"))
     threads = _resolve_dashboard_threads()
     try:
         from waitress import serve
-
-        serve(app, host=host, port=port, threads=threads)
     except ImportError:
+        if not env_flag("AZOM_USE_MOCK", default=True):
+            logging.getLogger("azom.dashboard.http").error(
+                "waitress saknas i live-läge; Flask-utvecklingsservern används inte."
+            )
+            print(
+                "FEL: Pakettet 'waitress' saknas. Live-läge (AZOM_USE_MOCK=0) kräver "
+                "waitress. Installera med: pip install waitress",
+                file=sys.stderr,
+            )
+            raise SystemExit(1) from None
         app.run(host=host, port=port, debug=False)
+        return
+    _install_sigterm_handler()
+    serve(app, host=host, port=port, threads=threads, **_resolve_waitress_options())
+
+
+if __name__ == "__main__":
+    main()

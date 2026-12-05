@@ -15,8 +15,10 @@ Environment=DASHBOARD_HOST=127.0.0.1
 Environment=DASHBOARD_PORT=8080
 Environment=AZOM_USE_MOCK=0
 EnvironmentFile=-/opt/azom-agent/.env
-# waitress production server (falls back to Flask if waitress missing)
+# waitress production server (live mode exits 1 if waitress is missing; no Flask fallback)
 ExecStart=/opt/azom-agent/.venv/bin/python infrastructure/dashboard/app.py
+KillSignal=SIGTERM
+TimeoutStopSec=30
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true

@@ -127,6 +127,12 @@ def _dashboard_actor(actor_dict: dict) -> Any:
     return _Actor(name=actor_dict["name"], role=actor_dict["role"])
 
 
+def _ref_suffix() -> str:
+    """Short correlation id suffix for user-facing error text (empty if unset)."""
+    rid = getattr(g, "request_id", "")
+    return f" (Referens: {rid})" if rid else ""
+
+
 def _ensure_csrf_token() -> str:
     _configure_secret_key()
     tok = session.get("csrf_token")
@@ -138,21 +144,18 @@ def _ensure_csrf_token() -> str:
 
 def _validate_csrf() -> Response | None:
     expected = session.get("csrf_token")
-    got = (
-        request.headers.get("X-CSRF-Token")
-        or request.form.get("_csrf")
-        or ""
-    )
+    got = request.headers.get("X-CSRF-Token") or request.form.get("_csrf") or ""
     if not got:
         body = request.get_json(silent=True)
         if isinstance(body, dict):
             got = str(body.get("_csrf") or "")
-    if (
-        not expected
-        or not got
-        or not secrets.compare_digest(str(got), str(expected))
-    ):
-        return Response("CSRF validation failed", 400)
+    if not expected or not got or not secrets.compare_digest(str(got), str(expected)):
+        return Response(
+            "Säkerhetskontrollen (CSRF) misslyckades. Ladda om sidan och försök igen."
+            + _ref_suffix(),
+            400,
+            mimetype="text/plain",
+        )
     return None
 
 
@@ -253,7 +256,9 @@ def _session_actor() -> tuple[dict | None, bool]:
         return None, False
 
     try:
-        max_hours = max(1, min(168, int(session.get("_session_max_hours") or _default_session_hours())))
+        max_hours = max(
+            1, min(168, int(session.get("_session_max_hours") or _default_session_hours()))
+        )
     except (TypeError, ValueError):
         max_hours = _default_session_hours()
 
@@ -313,7 +318,7 @@ def _auth_required(view):
             retry_after = _rate_limit_retry_after(ip)
             if retry_after > 0:
                 return Response(
-                    "Too many failed login attempts. Try again later.",
+                    "För många misslyckade inloggningsförsök. Försök igen senare." + _ref_suffix(),
                     429,
                     {"Retry-After": str(retry_after)},
                 )
@@ -322,11 +327,7 @@ def _auth_required(view):
                 _record_login_failure(ip)
         if actor is None:
             if _is_browser_html_request():
-                next_raw = (
-                    request.full_path.rstrip("?")
-                    if request.query_string
-                    else request.path
-                )
+                next_raw = request.full_path.rstrip("?") if request.query_string else request.path
                 target_params: dict[str, str] = {"next": _safe_next_url(next_raw)}
                 if session_expired:
                     target_params["expired"] = "1"
@@ -349,7 +350,7 @@ def _auth_required(view):
                 if now - ls > timedelta(hours=session_timeout_h):
                     session.clear()
                     return Response(
-                        "Session expired — please re-authenticate",
+                        "Sessionen har gått ut. Logga in igen." + _ref_suffix(),
                         401,
                         {"WWW-Authenticate": 'Basic realm="Azom Dashboard"'},
                     )
@@ -427,9 +428,7 @@ def register_auth_routes(app: Flask) -> None:
     @app.route("/login", methods=["GET", "POST"])
     def login():
         configure_secret_key(app)
-        next_url = _safe_next_url(
-            request.values.get("next") or request.args.get("next")
-        )
+        next_url = _safe_next_url(request.values.get("next") or request.args.get("next"))
 
         if request.method == "GET":
             actor, expired = _session_actor()

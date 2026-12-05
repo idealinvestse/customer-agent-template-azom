@@ -113,7 +113,7 @@ def test_messenger_webhook_handles_message(messenger_client):
 
 def test_health_includes_messenger(monkeypatch, messenger_client):
     monkeypatch.delenv("MESSENGER_PAGE_ACCESS_TOKEN", raising=False)
-    resp = messenger_client.get("/health")
+    resp = messenger_client.get("/health", headers={"Authorization": "Basic " + __import__("base64").b64encode(b"jonatan:jonatan").decode()})
     assert resp.status_code == 200
     data = resp.get_json()
     assert "messenger" in data
