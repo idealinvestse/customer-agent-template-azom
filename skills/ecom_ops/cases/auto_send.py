@@ -9,11 +9,17 @@ experiment explicitly wires a sender.
 from __future__ import annotations
 
 import json
+import logging
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
 from ecom_ops.cases.suggest import CasesAiConfig, load_cases_ai_config
+
+_log = logging.getLogger(__name__)
+
+# Counter state that cannot be trusted counts as "cap reached" (fail-closed).
+COUNTER_CORRUPT_SENTINEL = 10**9
 
 # Reserved telemetry action — unused until an experiment wires a sender.
 AUTO_SEND_TELEMETRY_ACTION = "case_auto_sent"
@@ -112,43 +118,60 @@ class AutoSendDayCounter:
     def _today(self) -> str:
         return date.today().isoformat()
 
-    def _read(self) -> dict[str, Any]:
-        if not self.path.is_file():
+    def _read(self) -> dict[str, Any] | None:
+        """Return stored counter, fresh state when absent, or ``None`` when corrupt."""
+        if not self.path.exists():
             return {"date": self._today(), "count": 0}
         try:
             with self.path.open(encoding="utf-8") as fh:
                 raw = json.load(fh)
-            if not isinstance(raw, dict):
-                return {"date": self._today(), "count": 0}
-            return raw
-        except (OSError, json.JSONDecodeError):
-            return {"date": self._today(), "count": 0}
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            _log.warning("Auto-send day counter unreadable (%s); cap treated as reached", type(exc).__name__)
+            return None
+        if not isinstance(raw, dict):
+            _log.warning("Auto-send day counter malformed; cap treated as reached")
+            return None
+        return raw
 
     def _write(self, payload: dict[str, Any]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-        with tmp.open("w", encoding="utf-8") as fh:
-            json.dump(payload, fh)
-        tmp.replace(self.path)
+        from ecom_ops.model_router.store import atomic_write_text
+
+        atomic_write_text(self.path, json.dumps(payload))
+
+    @staticmethod
+    def _parse_count(data: dict[str, Any]) -> int | None:
+        raw = data.get("count")
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return None
+        return value if value >= 0 else None
 
     def count_today(self) -> int:
+        """Today's count; corrupt/truncated state returns a sentinel above any cap."""
         data = self._read()
+        if data is None:
+            return COUNTER_CORRUPT_SENTINEL
         if str(data.get("date") or "") != self._today():
             return 0
-        try:
-            return max(0, int(data.get("count") or 0))
-        except (TypeError, ValueError):
-            return 0
+        count = self._parse_count(data)
+        if count is None:
+            _log.warning("Auto-send day counter has invalid count; cap treated as reached")
+            return COUNTER_CORRUPT_SENTINEL
+        return count
+
+    def cap_reached(self, max_per_day: int) -> bool:
+        """True when the daily cap is reached or the counter state is untrusted."""
+        return self.count_today() >= max_per_day
 
     def increment(self) -> int:
         today = self._today()
-        data = self._read()
-        count = 0
-        if str(data.get("date") or "") == today:
-            try:
-                count = max(0, int(data.get("count") or 0))
-            except (TypeError, ValueError):
-                count = 0
+        count = self.count_today()
+        if count >= COUNTER_CORRUPT_SENTINEL:
+            # Never "heal" an untrusted counter by resetting it to 1.
+            return count
         count += 1
         self._write(
             {

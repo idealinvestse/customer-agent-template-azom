@@ -43,6 +43,49 @@ _MAX_INBOUND_IMAGES = 4
 _MAX_OUTBOUND_IMAGES = 4
 _MAX_QUICK_REPLIES = 13
 _MAX_MESSENGER_IMAGE_BYTES = 5 * 1024 * 1024
+_MAX_GRAPH_RESPONSE_BYTES = 256 * 1024
+
+_GRAPH_ERROR_MESSAGES_SV = {
+    "auth": "Messenger avvisade åtkomsttoken (auth). Kontrollera sidans token.",
+    "config": "Messenger avvisade anropet (konfiguration). Kontrollera inställningarna.",
+    "rate_limit": "Messenger begränsar antalet anrop (rate limit). Försök igen senare.",
+    "unavailable": "Messenger är tillfälligt otillgängligt. Försök igen senare.",
+}
+
+
+def classify_graph_status(status: int) -> str:
+    """Map a Graph HTTP status to auth/config/rate_limit/unavailable."""
+    if status in (401, 403):
+        return "auth"
+    if status == 429:
+        return "rate_limit"
+    if status >= 500 or status in (408,):
+        return "unavailable"
+    return "config"
+
+
+def _graph_http_failure(exc: urllib.error.HTTPError, what: str) -> dict[str, Any]:
+    """Log only status + class (never the provider body) and return a classed result."""
+    status = int(exc.code)
+    klass = classify_graph_status(status)
+    log.warning("Messenger %s failed: status=%s class=%s", what, status, klass)
+    return {
+        "ok": False,
+        "error": f"http_{status}",
+        "error_class": klass,
+        "status": status,
+        "message": _GRAPH_ERROR_MESSAGES_SV[klass],
+    }
+
+
+def _graph_transport_failure(exc: Exception, what: str) -> dict[str, Any]:
+    log.warning("Messenger %s error: %s", what, type(exc).__name__)
+    return {
+        "ok": False,
+        "error": type(exc).__name__,
+        "error_class": "unavailable",
+        "message": _GRAPH_ERROR_MESSAGES_SV["unavailable"],
+    }
 _TRUE_FLAGS = frozenset({"1", "true", "yes", "on"})
 _FALSE_FLAGS = frozenset({"0", "false", "no", "off"})
 
@@ -672,11 +715,12 @@ def send_sender_action(
     )
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
-            raw = resp.read().decode("utf-8")
+            raw = resp.read(_MAX_GRAPH_RESPONSE_BYTES).decode("utf-8", errors="replace")
             return json.loads(raw) if raw else {"ok": True}
+    except urllib.error.HTTPError as exc:
+        return _graph_http_failure(exc, "sender_action")
     except Exception as exc:
-        log.debug("Messenger sender_action failed: %s", exc)
-        return {"ok": False, "error": str(exc)[:200]}
+        return _graph_transport_failure(exc, "sender_action")
 
 
 def send_messenger_message(
@@ -713,15 +757,12 @@ def send_messenger_message(
     )
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
-            raw = resp.read().decode("utf-8")
+            raw = resp.read(_MAX_GRAPH_RESPONSE_BYTES).decode("utf-8", errors="replace")
             return json.loads(raw) if raw else {"ok": True}
     except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")[:500]
-        log.warning("Messenger send failed: %s %s", exc.code, err_body)
-        return {"ok": False, "error": err_body, "status": exc.code}
+        return _graph_http_failure(exc, "send")
     except Exception as exc:
-        log.warning("Messenger send error: %s", exc)
-        return {"ok": False, "error": str(exc)[:300]}
+        return _graph_transport_failure(exc, "send")
 
 
 def send_messenger_image(
@@ -785,15 +826,12 @@ def send_messenger_image(
     )
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
-            raw = resp.read().decode("utf-8")
+            raw = resp.read(_MAX_GRAPH_RESPONSE_BYTES).decode("utf-8", errors="replace")
             return json.loads(raw) if raw else {"ok": True}
     except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")[:500]
-        log.warning("Messenger image send failed: %s %s", exc.code, err_body)
-        return {"ok": False, "error": err_body, "status": exc.code}
+        return _graph_http_failure(exc, "image send")
     except Exception as exc:
-        log.warning("Messenger image send error: %s", type(exc).__name__)
-        return {"ok": False, "error": type(exc).__name__}
+        return _graph_transport_failure(exc, "image send")
 
 
 def send_bot_reply(
@@ -906,19 +944,12 @@ def mid_already_seen(
         except Exception:
             seen = {}
     def _write_mids(payload: dict[str, float]) -> None:
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp")
+        from ecom_ops.model_router.store import atomic_write_text
+
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp.write_text(json.dumps(payload), encoding="utf-8")
-            os.replace(tmp, path)
+            atomic_write_text(path, json.dumps(payload))
         except OSError as exc:
             log.warning("Failed writing messenger_mids.json (%s)", type(exc).__name__)
-        finally:
-            if tmp.exists():
-                try:
-                    tmp.unlink()
-                except OSError:
-                    pass
 
     # prune
     seen = {k: ts for k, ts in seen.items() if now - ts < ttl_sec}

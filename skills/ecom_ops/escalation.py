@@ -111,12 +111,10 @@ def telegram_notify_factory(chat_id: str | int, *, token_env: str = "TELEGRAM_BO
             f"Reason: {ticket.reason.value}\n"
             f"Summary: {ticket.summary[:300]}"
         )
-        url = (
-            f"https://api.telegram.org/bot{token}/sendMessage"
-            f"?chat_id={chat_id}&text=" + __import__("urllib.parse", fromlist=["quote"]).quote(text)
-        )
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        body = urllib.parse.urlencode({"chat_id": str(chat_id), "text": text}).encode("utf-8")
         try:
-            req = urllib.request.Request(url, method="GET")
+            req = urllib.request.Request(url, data=body, method="POST")
             with urllib.request.urlopen(req, timeout=10) as resp:
                 if resp.status >= 400:
                     logger.warning("Telegram notify HTTP %s", resp.status)

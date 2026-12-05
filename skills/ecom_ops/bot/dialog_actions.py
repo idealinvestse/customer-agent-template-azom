@@ -201,7 +201,7 @@ def parse_order_status_intent(
             oid = validate_order_id(order_id)
             st = validate_order_status(status)
             return {"order_id": oid, "status": st}
-        except Exception:
+        except (ValueError, SecurityError):
             continue
     return None
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import tempfile
@@ -10,6 +11,8 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+_log = logging.getLogger(__name__)
 
 VALID_TELEGRAM_ACTORS = frozenset({"jonatan", "oscar", "agent"})
 _TELEGRAM_ID_RE = re.compile(r"^-?\d{3,20}$")
@@ -117,6 +120,26 @@ def _parse_telegram_id_tokens(
             seen.add(tok)
             cleaned.append(tok)
     return cleaned
+
+
+def telegram_access_store_untrusted() -> bool:
+    """True when ``telegram_access.json`` exists but cannot be trusted (fail-closed).
+
+    Covers symlinks, unreadable files, invalid JSON and malformed structure.
+    A missing file is *not* untrusted.
+    """
+    path = telegram_access_path()
+    if path.is_symlink():
+        return True
+    if not path.exists():
+        return False
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return True
+    if not isinstance(raw, dict):
+        return True
+    return "actors" in raw and not isinstance(raw["actors"], dict)
 
 
 def load_telegram_access_store() -> dict[str, list[str]]:
@@ -304,6 +327,9 @@ def resolve_channel_actor(channel: str, peer_id: str | int) -> str:
     """
     ch = (channel or "telegram").strip().lower()
     force_key = "MESSENGER_FAIL_CLOSED" if ch == "messenger" else "TELEGRAM_FAIL_CLOSED"
+    if ch != "messenger" and telegram_access_store_untrusted():
+        _log.warning("telegram_access.json unreadable or malformed; denying Telegram actor")
+        raise TelegramActorDenied(peer_id)
     mapping = parse_actor_map(ch)
     key = str(peer_id)
     force = _fail_closed_flag(force_key) or prod_channel_fail_closed()
@@ -339,6 +365,9 @@ def channel_peer_allowed(channel: str, peer_id: str | int) -> bool:
         allowed = {p.strip() for p in raw.split(",") if p.strip()}
         return str(peer_id) in allowed
 
+    if telegram_access_store_untrusted():
+        _log.warning("telegram_access.json unreadable or malformed; denying Telegram peer")
+        return False
     allowed = effective_telegram_allowlist()
     if not allowed:
         return not prod_channel_fail_closed()

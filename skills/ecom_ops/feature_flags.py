@@ -318,12 +318,18 @@ def _load_overrides_map(data_dir: Path | None = None) -> dict[str, bool]:
         return {}
     try:
         st = path.stat()
-    except OSError:
+    except FileNotFoundError:
         with _CACHE_LOCK:
             if data_dir is None:
                 _CACHE_KEY = None
                 _CACHE_OVERRIDES = {}
         return {}
+    except OSError as exc:
+        _log.warning(
+            "Cannot stat feature_flags.json (%s); all toggleable flags disabled",
+            type(exc).__name__,
+        )
+        return {name: False for name in TOGGLEABLE_FEATURE_FLAGS}
 
     key = (str(path), int(st.st_mtime_ns), int(st.st_size))
     with _CACHE_LOCK:
@@ -333,14 +339,20 @@ def _load_overrides_map(data_dir: Path | None = None) -> dict[str, bool]:
     parsed: dict[str, bool] = {}
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-        flags_raw = raw.get("flags") if isinstance(raw, dict) else None
+        if not isinstance(raw, dict) or not isinstance(raw.get("flags"), dict):
+            raise ValueError("feature_flags.json malformed")
+        flags_raw = raw["flags"]
         if isinstance(flags_raw, dict):
             for k, v in flags_raw.items():
                 if k in TOGGLEABLE_FEATURE_FLAGS and isinstance(v, bool):
                     parsed[k] = v
     except (OSError, json.JSONDecodeError, ValueError) as exc:
-        _log.warning("Failed to parse feature_flags.json (%s); using defaults", type(exc).__name__)
-        parsed = {}
+        # Fail-closed: an unreadable flag file switches every toggleable flag off.
+        _log.warning(
+            "Failed to parse feature_flags.json (%s); all toggleable flags disabled",
+            type(exc).__name__,
+        )
+        parsed = {name: False for name in TOGGLEABLE_FEATURE_FLAGS}
 
     with _CACHE_LOCK:
         _CACHE_KEY = key

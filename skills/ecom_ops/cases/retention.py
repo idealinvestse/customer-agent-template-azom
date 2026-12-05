@@ -127,16 +127,9 @@ def purge_jsonl(
             removed += 1
             continue
         kept.append(s)
-    tmp = path.with_name(path.name + ".tmp")
-    try:
-        tmp.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
-        os.replace(tmp, path)
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                _log.debug("Failed to unlink temp jsonl file %s", tmp)
+    from ecom_ops.model_router.store import atomic_write_text
+
+    atomic_write_text(path, "\n".join(kept) + ("\n" if kept else ""))
     return removed
 
 
