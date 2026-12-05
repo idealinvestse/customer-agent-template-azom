@@ -32,7 +32,7 @@ Use this section to orient in under 60 seconds before touching any code or docs:
 | RBAC permissions & protected overlay keys | **22** `Permission` enums · **41** `PROTECTED_OVERLAY_KEYS` | `rbac.py`, `runtime_env.py` |
 | Dashboard Flask routes | **166** routes (`1` app + `2` auth + `3` health + `2` webhook + `14` core + `4` cases + `4` marketing + `9` oauth + `10` google_oauth + `24` oscar + `12` research + `23` seo + `5` shop_intel + `53` wp) | `infrastructure/dashboard/` |
 | Companion Bridge & Staging Guard | `azom-ops-bridge` **`v2.2.0`** (`schema_version=2`, **43** REST route paths / **47** handlers, **12** PHP files / **14** plugin files, **15** hooks) + `azom-staging-guard` **`v1.0.0`** (**11** hooks) | `wordpress-plugin/` |
-| Config, scripts, systemd & living docs | **18** config files · **21** `bin/` scripts · **12** systemd units (`7` `.service`, `5` `.timer`) · **72** living `.md` docs | `config/`, `bin/`, `infrastructure/systemd/` |
+| Config, scripts, systemd & living docs | **18** config files · **23** `bin/` scripts · **12** systemd units (`7` `.service`, `5` `.timer`) · **73** living `.md` docs | `config/`, `bin/`, `infrastructure/systemd/` |
 
 ### Hard HITL & Safety Invariants (Never Violate)
 
