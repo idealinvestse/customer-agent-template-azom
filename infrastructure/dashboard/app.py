@@ -503,6 +503,41 @@ def _resolve_max_body_bytes(raw: str | None = None) -> int:
     )
 
 
+def _resolve_waitress_options(environ: dict[str, str] | None = None) -> dict[str, int]:
+    """Waitress limits from env; invalid values fall back to safe defaults, others are clamped."""
+    env = os.environ if environ is None else environ
+
+    def _get(name: str, default: int, lo: int, hi: int) -> int:
+        return _resolve_int_env(name, default, lo, hi, raw=env.get(name, ""))
+
+    return {
+        "channel_timeout": _get("DASHBOARD_CHANNEL_TIMEOUT", 60, 10, 600),
+        "connection_limit": _get("DASHBOARD_CONNECTION_LIMIT", 100, 10, 1000),
+        "max_request_body_size": _get(
+            "DASHBOARD_MAX_BODY_BYTES", 2 * 1024 * 1024, 64 * 1024, 16 * 1024 * 1024
+        ),
+        "max_request_header_size": _get(
+            "DASHBOARD_MAX_HEADER_BYTES", 64 * 1024, 8 * 1024, 256 * 1024
+        ),
+        "cleanup_interval": _get("DASHBOARD_CLEANUP_INTERVAL", 30, 5, 300),
+    }
+
+
+def _install_sigterm_handler() -> None:
+    """Turn SIGTERM into a controlled shutdown (waitress closes sockets on SystemExit)."""
+    import signal
+    import threading
+
+    if threading.current_thread() is not threading.main_thread():
+        return
+
+    def _on_sigterm(_signum, _frame):
+        logging.getLogger("azom.dashboard.http").info("SIGTERM mottagen; stänger ned kontrollerat.")
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
+
+
 def _resolve_dashboard_threads(raw: str | None = None) -> int:
     text = (os.environ.get("DASHBOARD_THREADS") if raw is None else raw) or ""
     try:
@@ -536,7 +571,8 @@ def main() -> None:
             raise SystemExit(1) from None
         app.run(host=host, port=port, debug=False)
         return
-    serve(app, host=host, port=port, threads=threads)
+    _install_sigterm_handler()
+    serve(app, host=host, port=port, threads=threads, **_resolve_waitress_options())
 
 
 if __name__ == "__main__":

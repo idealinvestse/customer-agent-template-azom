@@ -166,3 +166,73 @@ def test_registered_handlers_are_swedish(dash, status):
     text = resp.get_data(as_text=True)
     assert "Referens:" in text and "english" not in text.lower()
     assert "Referens:" in text
+
+
+# --- BH-08 ---------------------------------------------------------------
+
+
+def test_waitress_options_defaults(dash):
+    opts = dash._resolve_waitress_options({})
+    assert opts["channel_timeout"] == 60
+    assert opts["connection_limit"] == 100
+    assert opts["max_request_body_size"] == 2 * 1024 * 1024
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("", 60),
+        ("   ", 60),
+        ("abc", 60),
+        ("1e3", 60),
+        ("5", 10),
+        ("-1", 10),
+        ("999999", 600),
+        ("120", 120),
+    ],
+)
+def test_waitress_channel_timeout_clamped(dash, raw, expected):
+    assert (
+        dash._resolve_waitress_options({"DASHBOARD_CHANNEL_TIMEOUT": raw})["channel_timeout"]
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("", 2097152), ("junk", 2097152), ("10", 65536), ("999999999999", 16 * 1024 * 1024)],
+)
+def test_max_body_bytes_clamped(dash, raw, expected):
+    assert dash._resolve_max_body_bytes(raw) == expected
+    got = dash._resolve_waitress_options({"DASHBOARD_MAX_BODY_BYTES": raw})
+    assert got["max_request_body_size"] == expected
+
+
+def test_main_passes_limits_and_installs_sigterm(dash, monkeypatch):
+    import signal
+    import types
+
+    captured = {}
+    fake = types.SimpleNamespace(serve=lambda app, **kw: captured.update(kw))
+    monkeypatch.setitem(sys.modules, "waitress", fake)
+    monkeypatch.setenv("DASHBOARD_CHANNEL_TIMEOUT", "junk")
+    prev = signal.getsignal(signal.SIGTERM)
+    try:
+        dash.main()
+        handler = signal.getsignal(signal.SIGTERM)
+        assert handler is not prev
+        with pytest.raises(SystemExit) as exc:
+            handler(signal.SIGTERM, None)
+        assert exc.value.code == 0
+    finally:
+        signal.signal(signal.SIGTERM, prev)
+    assert captured["channel_timeout"] == 60
+    assert captured["connection_limit"] == 100
+    assert captured["max_request_body_size"] == 2 * 1024 * 1024
+
+
+def test_systemd_unit_has_stop_timeout():
+    text = (ROOT / "infrastructure" / "systemd" / "azom-dashboard.service").read_text(
+        encoding="utf-8"
+    )
+    assert "TimeoutStopSec=" in text
