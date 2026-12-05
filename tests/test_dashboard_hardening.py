@@ -101,3 +101,68 @@ def test_health_readiness_raises_returns_503_unavailable(dash, monkeypatch):
 def test_compose_healthcheck_uses_live():
     text = (ROOT / "infrastructure" / "docker-compose.prod.yml").read_text(encoding="utf-8")
     assert "/live" in text and "8080/health'" not in text
+
+
+# --- BH-07 ---------------------------------------------------------------
+
+_CANARY = "CANARY-7f3a9c-secret-body"
+
+
+def _assert_clean(text: str) -> None:
+    assert _CANARY not in text
+    assert "Traceback" not in text
+    assert "CSRF validation failed" not in text
+
+
+def test_oversized_post_is_413_swedish(dash, caplog):
+    client = dash.app.test_client()
+    big = _CANARY + ("x" * (3 * 1024 * 1024))
+    with caplog.at_level("DEBUG"):
+        resp = client.post("/login", data={"password": big})
+    assert resp.status_code == 413
+    text = resp.get_data(as_text=True)
+    assert "för stort" in text.lower()
+    assert "Referens:" in text
+    _assert_clean(text)
+    _assert_clean(caplog.text)
+    assert resp.headers.get("X-Request-ID")
+
+
+def test_csrf_failure_is_swedish(dash, caplog):
+    client = dash.app.test_client()
+    with caplog.at_level("DEBUG"):
+        resp = client.post(
+            "/login",
+            data={"username": "jonatan", "password": _CANARY, "_csrf": "wrong"},
+        )
+    assert resp.status_code == 400
+    text = resp.get_data(as_text=True)
+    assert "Säkerhetskontrollen" in text
+    assert "Referens:" in text
+    _assert_clean(text)
+    _assert_clean(caplog.text)
+
+
+def test_405_is_swedish_without_traceback(dash):
+    resp = dash.app.test_client().post("/live")
+    assert resp.status_code == 405
+    text = resp.get_data(as_text=True)
+    assert "stöder inte" in text
+    _assert_clean(text)
+
+
+@pytest.mark.parametrize("status", [400, 408, 413, 429, 503])
+def test_registered_handlers_are_swedish(dash, status):
+    from flask import abort
+
+    app = dash.app
+
+    @app.route(f"/__raise_{status}")
+    def _raiser():  # pragma: no cover - exercised via client
+        abort(status)
+
+    resp = app.test_client().get(f"/__raise_{status}")
+    assert resp.status_code == status
+    text = resp.get_data(as_text=True)
+    assert "Referens:" in text and "english" not in text.lower()
+    assert "Referens:" in text
