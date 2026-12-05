@@ -62,10 +62,7 @@ def _fmt_dt(value: Any) -> str:
                 return datetime.fromtimestamp(num, tz=UTC).strftime("%Y-%m-%d %H:%M")
             return ""
         dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=UTC)
-        else:
-            dt = dt.astimezone(UTC)
+        dt = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
         return dt.strftime("%Y-%m-%d %H:%M")
     except Exception:
         s = str(value).strip()

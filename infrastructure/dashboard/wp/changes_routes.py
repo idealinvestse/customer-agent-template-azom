@@ -365,7 +365,7 @@ def _safe_next_url(site_id: str, raw: str | None) -> str | None:
     if not text.startswith("/") or text.startswith("//"):
         return None
     allowed_prefixes = (f"/wp/{site_id}",)
-    if not any(text == p or text.startswith(p + "/") or text.startswith(p + "?") for p in allowed_prefixes):
+    if not any(text == p or text.startswith((f"{p}/", f"{p}?")) for p in allowed_prefixes):
         return None
     return text
 

@@ -319,9 +319,8 @@ def register_plugins_routes(app: Flask) -> None:
         if blocked is not None:
             return blocked
         site = (shown.data or {}).get("site") or {}
-        if site.get("environment") == "production" or include_critical:
-            if not _is_oscar_admin():
-                return Response("Saknar behörighet", 403)
+        if (site.get("environment") == "production" or include_critical) and not _is_oscar_admin():
+            return Response("Saknar behörighet", 403)
         mode = (request.form.get("selection_mode") or "policy").strip().lower()
         if mode not in {"single", "selected", "all", "policy"}:
             mode = "policy"

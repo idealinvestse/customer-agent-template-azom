@@ -44,7 +44,7 @@
 | `ALL_FILE_TOOLS` | **73** (`FILE_TOOL_NAMES=16` + `EXTRA_FILE_TOOLS=57`) | `skills/ecom_ops/wp_ops/agent_tools.py` |
 | `WP_TOOL_NAMES` | **17** (`10` shared with `ALL_FILE_TOOLS`) | `skills/ecom_ops/wp_ops/agent_tools.py` |
 | `PARALLEL_SAFE_TOOLS` / `READ_ONLY_TOOLS` | **48** / **48** (`_WORKSPACE_TOOLS=18`, `_WORKSPACE_MUTATING_TOOLS=10`, `_UNTRUSTED_OUTPUT_TOOLS=45`) | `skills/ecom_ops/wp_ops/tools/registry.py` |
-| Fast-read / Page-review / Research tools | **4** (`_FAST_READ_TOOL_SCHEMAS`), **4** (`PAGE_REVIEW_TOOLS`), **5** (`RESEARCH_TOOL_SCHEMAS`) | `wp_ops/agent_tools.py`, `page_review_loop.py`, `research/tools.py` |
+| Fast-read / Page-review / Research tools | **4** (`_FAST_READ_TOOL_SCHEMAS`), **4** (`PAGE_REVIEW_TOOLS`), **5** (`RESEARCH_TOOL_SCHEMAS`) | `bot/wp_turn.py`, `page_review_loop.py`, `research/tools.py` |
 | `PLAYBOOK_TOPICS` | **23** topics | `skills/ecom_ops/wp_ops/playbooks.py` |
 | Skill cards (`skills/*/SKILL.md`) | **16** skills | `skills/ecom_ops/skill_loader.py` |
 | Model profiles | **9** task-scoped profiles (`prompts.yaml`: **7** prompts) | `config/model_profiles.yaml`, `config/prompts.yaml` |
