@@ -36,6 +36,10 @@ _BANNED_PHP_RE = re.compile(
     r"\b(?:eval|shell_exec|exec|system|passthru|proc_open|popen|pcntl_exec|unserialize|assert)\s*\(",
     re.IGNORECASE,
 )
+_OPEN_PERMISSION_RE = re.compile(
+    r"""['"]permission_callback['"]\s*=>\s*['"]?\\?__return_true['"]?""",
+    re.IGNORECASE,
+)
 _ABSPATH_RE = re.compile(r"defined\s*\(\s*['\"](?:ABSPATH|WP_UNINSTALL_PLUGIN)['\"]\s*\)")
 _DEFINE_VERSION_RE = re.compile(
     r"define\s*\(\s*['\"]AZOM_OPS_BRIDGE_VERSION['\"]\s*,\s*['\"]([^'\"]+)['\"]\s*\)"
@@ -133,6 +137,9 @@ def validate_plugin_source(plugin_dir: Path = _PLUGIN_DIR) -> dict[str, Any]:
         match = _BANNED_PHP_RE.search(code_only)
         if match:
             violations.append(f"{rel}: banned call {match.group(0).strip()}")
+        open_perm = _OPEN_PERMISSION_RE.search(text)
+        if open_perm:
+            violations.append(f"{rel}: open permission_callback __return_true")
         if php_bin:
             proc = subprocess.run(
                 [php_bin, "-l", str(pf)],
