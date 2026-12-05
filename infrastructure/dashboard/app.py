@@ -423,13 +423,29 @@ def _resolve_dashboard_threads(raw: str | None = None) -> int:
 app = create_app()
 
 
-if __name__ == "__main__":
+def main() -> None:
+    from ecom_ops.runtime_env import env_flag
+
     host = os.environ.get("DASHBOARD_HOST", "127.0.0.1")
     port = int(os.environ.get("DASHBOARD_PORT", "8080"))
     threads = _resolve_dashboard_threads()
     try:
         from waitress import serve
-
-        serve(app, host=host, port=port, threads=threads)
     except ImportError:
+        if not env_flag("AZOM_USE_MOCK", default=True):
+            logging.getLogger("azom.dashboard.http").error(
+                "waitress saknas i live-läge; Flask-utvecklingsservern används inte."
+            )
+            print(
+                "FEL: Pakettet 'waitress' saknas. Live-läge (AZOM_USE_MOCK=0) kräver "
+                "waitress. Installera med: pip install waitress",
+                file=sys.stderr,
+            )
+            raise SystemExit(1) from None
         app.run(host=host, port=port, debug=False)
+        return
+    serve(app, host=host, port=port, threads=threads)
+
+
+if __name__ == "__main__":
+    main()
