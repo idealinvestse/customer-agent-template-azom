@@ -51,7 +51,7 @@ Use this section to orient in under 60 seconds before touching any code or docs:
 | `infrastructure/docker-compose*.yml` | Dev, prod (`azom-agent:3.0`), and local staging WP compose stacks |
 | `wordpress-plugin/` | `azom-ops-bridge` v2.2.0 REST bridge & `azom-staging-guard` v1.0.0 MU-plugin |
 | `config/` | **18** declarative YAML/JSON configs (`AZOM_CONFIG_DIR`, mounted read-only in Docker) |
-| `bin/` | **21** install, launch, poll, backup, soak, staging-sync, and runtime-fetch scripts |
+| `bin/` | **23** install, launch, poll, backup, soak, staging-sync, and runtime-fetch scripts |
 | `docs/` | Living documentation (`34` root docs + `18` `docs/runbooks/*.md`) |
 | `tests/` | `pytest` unit/integration/doc-drift/PHP contract suites |
 
@@ -420,7 +420,7 @@ flowchart LR
 ### 2.14 Configuration, Scripts, Systemd, Docker & Reverse Proxy
 
 - **`config/` (18 files):** Declarative YAML/JSON policies for sites, RBAC, mailboxes, OpenRouter budget, Cases AI, Marketing, WP live/mock paired sites, Research (`13` profiles), Shop Intel (`7` domains), Model Profiles (`9` profiles), Prompts (`7` prompts), Loop Controller (`5` profiles), Profile, Integrations, Dashboard (reserved), Baseline example, and Customer metadata.
-- **`bin/` (21 scripts):** Installers (`install.sh`, `install-ubuntu26.sh`, `bootstrap-ubuntu24.sh`), runtime launchers (`launch.sh`, `launch.ps1`, `dashboard.sh`, `start-dashboard.sh`, `dedicated-bot.sh`, `ecom-automation.sh`, `spinup.sh`), scheduled job runners (`cases-poll.sh`, `daily-brief-azom.sh`, `shop-intel.sh`, `backup-azom-data.sh`), verification/soak (`healthcheck.sh`, `systemcheck.sh`, `mock-soak-azom.sh`, `mock-marketing-azom.sh`), and WP tooling (`build-wp-bridge-plugin.py`, `fetch-wp-runtime.py`, `wp-staging-sync.sh`).
+- **`bin/` (23 scripts):** Installers (`install.sh`, `install-ubuntu26.sh`, `bootstrap-ubuntu24.sh`), runtime launchers (`launch.sh`, `launch.ps1`, `dashboard.sh`, `start-dashboard.sh`, `dedicated-bot.sh`, `ecom-automation.sh`, `spinup.sh`), scheduled job runners (`cases-poll.sh`, `daily-brief-azom.sh`, `shop-intel.sh`, `backup-azom-data.sh`), verification/soak (`healthcheck.sh`, `systemcheck.sh`, `mock-soak-azom.sh`, `mock-marketing-azom.sh`), and WP tooling (`build-wp-bridge-plugin.py`, `fetch-wp-runtime.py`, `wp-staging-sync.sh`).
 - **`infrastructure/`:** **12** systemd units (`7` `.service`, `5` `.timer`), **3** Docker Compose stacks (`docker-compose.yml`, `docker-compose.prod.yml` `azom-agent:3.0`, `docker-compose.staging-wp.yml` MariaDB 11 + WP 6.7 PHP 8.3 + WP-CLI), **2** Nginx configs (`dashboard.azom.no.conf`, `staging.azom.no.conf`), and **2** Caddy configs (`Caddyfile`, `Caddyfile.staging.example`).
 
 ---
@@ -650,7 +650,7 @@ Dashboard overlays (`runtime.env`, `secrets.env`) are blocked from setting these
 | `azom-retention-purge.service` / `.timer` | Timer (periodic) | GDPR `cases retention-purge` |
 | `azom-shop-intel.service` / `.timer` | Timer (daily) | `bin/shop-intel.sh` due Webshop Intelligence learning & drift check |
 
-### 7.2 `bin/` Scripts (**21** Scripts)
+### 7.2 `bin/` Scripts (**23** Scripts)
 
 | Category | Scripts |
 |----------|---------|
