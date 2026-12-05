@@ -30,6 +30,7 @@ from ecom_ops.rbac import AccessDenied, Actor, Permission, require_permission, r
 from ecom_ops.research import get_research_service
 from ecom_ops.research.config import is_mock_mode
 from ecom_ops.research.firewall import OutboundQueryFirewall, QueryTaintContext
+from ecom_ops.research.models import SearchPolicyError
 from ecom_ops.runtime_profile import null_send_active
 from ecom_ops.telemetry import Telemetry, default_telemetry
 
@@ -365,8 +366,11 @@ def _strip_taint_colliding_words(
             continue
         try:
             fw.check_query(word, taint=taint)
-        except Exception:
+        except SearchPolicyError:
             continue
+        except Exception as exc:
+            _log.error("Case research firewall fault: %s", type(exc).__name__)
+            raise
         seen_low.add(low)
         safe_words.append(word)
     return " ".join(safe_words).strip()
@@ -620,8 +624,11 @@ class CaseService:
             if cleaned and len(cleaned) >= 4:
                 try:
                     return fw.check_query(cleaned[:220], taint=taint)
-                except Exception:
+                except SearchPolicyError:
                     continue
+                except Exception as exc:
+                    _log.error("Case research firewall fault: %s", type(exc).__name__)
+                    raise
         return fw.check_query("ecom info", taint=taint)
 
     def start_case_research(
