@@ -11,7 +11,7 @@ WorkingDirectory=/opt/azom-agent
 Environment=AZOM_DATA_DIR=/var/lib/azom
 Environment=AZOM_BACKUP_DIR=/var/lib/azom/backups
 EnvironmentFile=-/opt/azom-agent/.env
-# Set AZOM_BACKUP_DEST in /opt/azom-agent/.env or override file to enable off-box rsync
+# Set AZOM_BACKUP_OUTBOX in /opt/azom-agent/.env or override file to change where the backup archive + .sha256 sidecar land (default ${AZOM_BACKUP_DIR}/outbox)
 ExecStart=/bin/bash /opt/azom-agent/bin/backup-azom-data.sh
 NoNewPrivileges=true
 PrivateTmp=true
