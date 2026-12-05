@@ -417,7 +417,7 @@ def _safe_member(info: zipfile.ZipInfo) -> str | None:
     if stat.S_ISLNK(mode):
         raise RuntimeFetchError("zip_slip")
     raw = info.filename.replace("\\", "/")
-    if raw.startswith("/") or raw.startswith("//"):
+    if raw.startswith("/"):
         raise RuntimeFetchError("zip_slip")
     if len(raw) >= 2 and raw[1] == ":":
         raise RuntimeFetchError("zip_slip")

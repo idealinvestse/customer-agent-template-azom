@@ -664,9 +664,7 @@ def _is_continuation_offset(arguments: Mapping[str, Any] | None) -> bool:
     if isinstance(offset, int) and not isinstance(offset, bool) and offset > 0:
         return True
     start_line = arguments.get("start_line")
-    if isinstance(start_line, int) and not isinstance(start_line, bool) and start_line > 1:
-        return True
-    return False
+    return isinstance(start_line, int) and not isinstance(start_line, bool) and start_line > 1
 
 
 def _bump_int(
@@ -950,9 +948,7 @@ class DynamicLoopController:
             per_file = self.chunked_read_continuations.get(fkey, 0)
             if per_file >= self.profile.max_chunk_continuations_per_file:
                 return False
-            if self.total_chunk_continuations >= self.profile.max_chunk_continuations_per_turn:
-                return False
-            return True
+            return self.total_chunk_continuations < self.profile.max_chunk_continuations_per_turn
 
     def check_hard_ceilings(
         self,
@@ -1278,10 +1274,10 @@ class DynamicLoopController:
             if self.total_attempts >= self.max_total_attempts:
                 allow_continue = False
                 breaker_reason = "hard_ceiling"
-            elif self.hard_max_wall_seconds is not None and wall_elapsed_s > self.hard_max_wall_seconds:
-                allow_continue = False
-                breaker_reason = "time_budget"
-            elif self.hard_max_tool_seconds is not None and tool_elapsed_s > self.hard_max_tool_seconds:
+            elif (
+                (self.hard_max_wall_seconds is not None and wall_elapsed_s > self.hard_max_wall_seconds)
+                or (self.hard_max_tool_seconds is not None and tool_elapsed_s > self.hard_max_tool_seconds)
+            ):
                 allow_continue = False
                 breaker_reason = "time_budget"
 

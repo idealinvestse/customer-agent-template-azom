@@ -235,7 +235,7 @@ def _is_wp_static_asset(parsed: urllib.parse.ParseResult) -> bool:
     for p in (raw_path, decoded_path):
         if ".." in p or "\\" in p:
             return False
-        if not (p.startswith("/wp-content/") or p.startswith("/wp-includes/")):
+        if not p.startswith(("/wp-content/", "/wp-includes/")):
             return False
     dot_idx = decoded_path.rfind(".")
     slash_idx = decoded_path.rfind("/")
