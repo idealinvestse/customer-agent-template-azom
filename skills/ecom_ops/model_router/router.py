@@ -637,7 +637,7 @@ class ModelRouter:
             )
             return slot_req, chosen_model
 
-        def _try_slot(slot: MountSlot, route: Any, *, idx: int, bypass_breaker: bool = False) -> ModelResult | None:
+        def _try_slot(slot: MountSlot, route: Any, *, idx: int) -> ModelResult | None:
             nonlocal primary_route, primary_error_class, primary_error_code, attempts, schema_escalated
             norm_rid = slot.route_id
             slot_req, chosen_model = _build_slot_request(slot, route)
@@ -845,7 +845,7 @@ class ModelRouter:
         # All-open safety valve: if all configured routes were transiently open and none ran, allow 1 probe.
         if attempts == 0 and skipped_transient and allow_fallback:
             orig_idx, slot, route, _ = skipped_transient[0]
-            res = _try_slot(slot, route, idx=orig_idx, bypass_breaker=True)
+            res = _try_slot(slot, route, idx=orig_idx)
             if res is not None:
                 return res
 

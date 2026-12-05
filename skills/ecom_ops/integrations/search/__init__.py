@@ -46,4 +46,24 @@ def __dir__() -> list[str]:
     return sorted(set(globals()) | set(_LAZY_EXPORTS))
 
 
-__all__ = sorted(_LAZY_EXPORTS)
+__all__ = [
+    "ALLOWED_FETCH_MIME_TYPES",
+    "FetchResult",
+    "LIVE_ROUTE_IDS",
+    "SafePublicHttpClient",
+    "SearchAuthError",
+    "SearchCapabilities",
+    "SearchConfigError",
+    "SearchHit",
+    "SearchPolicyError",
+    "SearchRateLimitError",
+    "SearchRequest",
+    "SearchResult",
+    "SearchRoute",
+    "SearchRouteError",
+    "SearchRouter",
+    "SearchUnavailableError",
+    "extract_clean_text_from_html",
+    "get_search_router",
+    "reset_search_router",
+]

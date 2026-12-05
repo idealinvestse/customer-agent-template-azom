@@ -601,6 +601,119 @@ class MarketingService:
         except AccessDenied as exc:
             return MarketingResult(ok=False, message=str(exc))
 
+    def _finalize_mutate_result(
+        self,
+        suggest_id: str,
+        *,
+        actor_name: str,
+        result: Any,
+        fail_message: str,
+        ok_message: str,
+        data: dict[str, Any],
+    ) -> MarketingResult:
+        """Persist suggest status after a mutation attempt and return MarketingResult."""
+        if not self._mutate_ok(result):
+            self.suggests.set_status(suggest_id, "failed", actor=actor_name)
+            return MarketingResult(ok=False, message=fail_message, data=data)
+        self.suggests.set_status(suggest_id, "applied", actor=actor_name)
+        return MarketingResult(ok=True, message=ok_message, data=data)
+
+    def _approve_ads_suggest(
+        self, suggest_id: str, item: Any, actor_obj: Actor
+    ) -> MarketingResult:
+        """Apply an Ads suggest after verifying gate and payload operation."""
+        allowed, reason = ads_mutate_allowed()
+        if not allowed:
+            self.telemetry.record(
+                action="ads_mutate_blocked_kill",
+                site="azom",
+                meta={
+                    "suggest_id": suggest_id,
+                    "reason": reason,
+                    "actor": actor_obj.name,
+                },
+            )
+            return MarketingResult(
+                ok=False,
+                message=f"Ads mutate blocked ({reason})",
+                data=item.to_dict(),
+            )
+        expected_ops = {
+            "negative": "add_negative_keyword",
+            "pause": "pause_campaign",
+            "budget": "adjust_budget",
+            "recommendation": "apply_recommendation",
+        }
+        op = str(item.payload.get("op") or "")
+        if op != expected_ops.get(item.kind, op):
+            return MarketingResult(
+                ok=False,
+                message=f"Payload op {op!r} does not match kind {item.kind!r}",
+                data=item.to_dict(),
+            )
+        result = self.ads.mutate([item.payload])
+        res = self._finalize_mutate_result(
+            suggest_id,
+            actor_name=actor_obj.name,
+            result=result,
+            fail_message="Ads mutate failed",
+            ok_message="Ads mutate applied",
+            data={"suggest_id": suggest_id, "result": result},
+        )
+        if res.ok:
+            self.telemetry.record(
+                action="ads_mutated",
+                site="azom",
+                meta={
+                    "suggest_id": suggest_id,
+                    "kind": item.kind,
+                    "actor": actor_obj.name,
+                },
+            )
+        return res
+
+    def _approve_mp_suggest(
+        self, suggest_id: str, item: Any, actor_obj: Actor
+    ) -> MarketingResult:
+        """Apply a Measurement Protocol suggest after verifying MP gate."""
+        allowed, reason = mp_allowed()
+        if not allowed:
+            return MarketingResult(ok=False, message=f"MP blocked ({reason})")
+        result = self.ga4.send_measurement_protocol(item.payload)
+        return self._finalize_mutate_result(
+            suggest_id,
+            actor_name=actor_obj.name,
+            result=result,
+            fail_message="Measurement Protocol send failed",
+            ok_message="Measurement Protocol event sent",
+            data={"result": result},
+        )
+
+    def _approve_merchant_suggest(
+        self, suggest_id: str, item: Any, actor_obj: Actor
+    ) -> MarketingResult:
+        """Apply a Merchant Center suggest after verifying write gate."""
+        allowed, reason = merchant_write_allowed()
+        if not allowed:
+            return MarketingResult(
+                ok=False, message=f"Merchant write blocked ({reason})"
+            )
+        op = str(item.payload.get("op") or "upsert")
+        if op == "delete":
+            result = self.merchant.delete_product(str(item.payload.get("id") or ""))
+        else:
+            result = self.merchant.upsert_product(
+                dict(item.payload.get("product") or item.payload)
+            )
+        return self._finalize_mutate_result(
+            suggest_id,
+            actor_name=actor_obj.name,
+            result=result,
+            fail_message="Merchant write failed",
+            ok_message="Merchant write applied",
+            data={"result": result},
+        )
+
     def approve_and_mutate(
         self, suggest_id: str, *, actor: Actor | str | None = None
     ) -> MarketingResult:
@@ -623,119 +736,11 @@ class MarketingService:
             else:
                 require_permission(actor_obj, Permission.MARKETING_MUTATE)
             if kind in {"negative", "pause", "budget", "recommendation"}:
-                allowed, reason = ads_mutate_allowed()
-                if not allowed:
-                    self.telemetry.record(
-                        action="ads_mutate_blocked_kill",
-                        site="azom",
-                        meta={
-                            "suggest_id": suggest_id,
-                            "reason": reason,
-                            "actor": actor_obj.name,
-                        },
-                    )
-                    return MarketingResult(
-                        ok=False,
-                        message=f"Ads mutate blocked ({reason})",
-                        data=item.to_dict(),
-                    )
-                expected_ops = {
-                    "negative": "add_negative_keyword",
-                    "pause": "pause_campaign",
-                    "budget": "adjust_budget",
-                    "recommendation": "apply_recommendation",
-                }
-                op = str(item.payload.get("op") or "")
-                if op != expected_ops.get(kind, op):
-                    return MarketingResult(
-                        ok=False,
-                        message=f"Payload op {op!r} does not match kind {kind!r}",
-                        data=item.to_dict(),
-                    )
-                ops = [item.payload]
-                result = self.ads.mutate(ops)
-                if not self._mutate_ok(result):
-                    self.suggests.set_status(
-                        suggest_id, "failed", actor=actor_obj.name
-                    )
-                    return MarketingResult(
-                        ok=False,
-                        message="Ads mutate failed",
-                        data={"suggest_id": suggest_id, "result": result},
-                    )
-                self.suggests.set_status(
-                    suggest_id, "applied", actor=actor_obj.name
-                )
-                self.telemetry.record(
-                    action="ads_mutated",
-                    site="azom",
-                    meta={
-                        "suggest_id": suggest_id,
-                        "kind": kind,
-                        "actor": actor_obj.name,
-                    },
-                )
-                return MarketingResult(
-                    ok=True,
-                    message="Ads mutate applied",
-                    data={"suggest_id": suggest_id, "result": result},
-                )
+                return self._approve_ads_suggest(suggest_id, item, actor_obj)
             if kind == "mp":
-                allowed, reason = mp_allowed()
-                if not allowed:
-                    return MarketingResult(
-                        ok=False, message=f"MP blocked ({reason})"
-                    )
-                result = self.ga4.send_measurement_protocol(item.payload)
-                if not self._mutate_ok(result):
-                    self.suggests.set_status(
-                        suggest_id, "failed", actor=actor_obj.name
-                    )
-                    return MarketingResult(
-                        ok=False,
-                        message="Measurement Protocol send failed",
-                        data={"result": result},
-                    )
-                self.suggests.set_status(
-                    suggest_id, "applied", actor=actor_obj.name
-                )
-                return MarketingResult(
-                    ok=True,
-                    message="Measurement Protocol event sent",
-                    data={"result": result},
-                )
+                return self._approve_mp_suggest(suggest_id, item, actor_obj)
             if kind == "merchant":
-                allowed, reason = merchant_write_allowed()
-                if not allowed:
-                    return MarketingResult(
-                        ok=False, message=f"Merchant write blocked ({reason})"
-                    )
-                op = str(item.payload.get("op") or "upsert")
-                if op == "delete":
-                    result = self.merchant.delete_product(
-                        str(item.payload.get("id") or "")
-                    )
-                else:
-                    result = self.merchant.upsert_product(
-                        dict(item.payload.get("product") or item.payload)
-                    )
-                if not self._mutate_ok(result):
-                    self.suggests.set_status(
-                        suggest_id, "failed", actor=actor_obj.name
-                    )
-                    return MarketingResult(
-                        ok=False,
-                        message="Merchant write failed",
-                        data={"result": result},
-                    )
-                self.suggests.set_status(
-                    suggest_id, "applied", actor=actor_obj.name
-                )
-                return MarketingResult(
-                    ok=True,
-                    message="Merchant write applied",
-                    data={"result": result},
-                )
+                return self._approve_merchant_suggest(suggest_id, item, actor_obj)
             return MarketingResult(ok=False, message=f"Unknown suggest kind: {kind}")
         except AccessDenied as exc:
             return MarketingResult(ok=False, message=str(exc))

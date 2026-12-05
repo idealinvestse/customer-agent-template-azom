@@ -41,7 +41,6 @@ def drift_check(
     *,
     telemetry: Telemetry | None = None,
     days: int = 7,
-    min_accuracy: float = DEFAULT_MIN_ACCURACY,
     min_confidence_mean: float = DEFAULT_MIN_CONFIDENCE_MEAN,
     confidence_stddev_max: float = DEFAULT_CONFIDENCE_STDDEV_MAX,
     now: datetime | None = None,

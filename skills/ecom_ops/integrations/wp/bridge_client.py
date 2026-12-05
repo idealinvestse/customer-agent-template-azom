@@ -998,7 +998,7 @@ class InMemoryWpBridgeTransport:
                 raise _bridge_error(400, f"Invalid canary_paths entry: {clean_p}", error_code="invalid_canary_path")
             low_p = clean_p.lower()
             if any(
-                low_p == blk or low_p.startswith(blk + "/") or low_p.startswith(blk + ".")
+                low_p == blk or low_p.startswith((f"{blk}/", f"{blk}."))
                 for blk in _BLOCKED_CANARY_PREFIXES
             ):
                 raise _bridge_error(
