@@ -59,3 +59,45 @@ def test_mock_without_waitress_falls_back_to_flask(dash, monkeypatch):
     monkeypatch.setattr(dash.app, "run", lambda **kw: ran.append(kw))
     dash.main()
     assert len(ran) == 1
+
+
+# --- BH-06 ---------------------------------------------------------------
+
+_BASIC = {"Authorization": "Basic " + __import__("base64").b64encode(b"jonatan:jonatan").decode()}
+_HIDDEN = ("messenger", "budget_ratio", "null_send", "last_poll_errors")
+
+
+def test_anonymous_health_is_minimal(dash):
+    resp = dash.app.test_client().get("/health")
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["ok"] is True
+    for key in _HIDDEN:
+        assert key not in data
+    assert "web_search_status" not in data
+
+
+def test_authenticated_health_has_details(dash):
+    data = dash.app.test_client().get("/health", headers=_BASIC).get_json()
+    for key in _HIDDEN:
+        assert key in data
+
+
+def test_health_readiness_raises_returns_503_unavailable(dash, monkeypatch):
+    import ecom_ops.ops_status as ops_status
+
+    def boom():
+        raise RuntimeError("secret-detail /var/lib/x")
+
+    monkeypatch.setattr(ops_status, "readiness_from_last_poll", boom)
+    client = dash.app.test_client()
+    for path in ("/health", "/ready"):
+        resp = client.get(path)
+        assert resp.status_code == 503
+        assert resp.get_json()["error_class"] == "unavailable"
+        assert "secret-detail" not in resp.get_data(as_text=True)
+
+
+def test_compose_healthcheck_uses_live():
+    text = (ROOT / "infrastructure" / "docker-compose.prod.yml").read_text(encoding="utf-8")
+    assert "/live" in text and "8080/health'" not in text

@@ -695,7 +695,7 @@ def test_dashboard_research_routes_taint_steer_cancel_next_url_hub_detail_health
     assert "Inaktiverad (fail-closed)" not in hub_html
 
     # 8) GET /health includes web_search_status
-    health_resp = client.get("/health")
+    health_resp = client.get("/health", headers={"Authorization": "Basic " + __import__("base64").b64encode(b"jonatan:jonatan").decode()})
     assert health_resp.status_code == 200
     health_json = health_resp.get_json()
     assert "web_search_status" in health_json

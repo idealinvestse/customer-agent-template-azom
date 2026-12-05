@@ -79,7 +79,7 @@ def test_health_includes_readiness_last_poll(tmp_path, monkeypatch):
     mod = _load_dashboard()
     mod.app.config["TESTING"] = True
     client = mod.app.test_client()
-    resp = client.get("/health")
+    resp = client.get("/health", headers={"Authorization": "Basic " + __import__("base64").b64encode(b"jonatan:jonatan").decode()})
     assert resp.status_code == 200
     data = resp.get_json()
     assert data["ok"] is True

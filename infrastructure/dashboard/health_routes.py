@@ -2,25 +2,51 @@
 
 from __future__ import annotations
 
+import logging
 import os
 
-from flask import Flask, jsonify
+from flask import Flask, jsonify, request
+
+_log = logging.getLogger("azom.dashboard.http")
 
 
-def register_health_routes(app: Flask) -> None:
-    @app.route("/health")
-    def health():
-        from ecom_ops import __version__
-        from ecom_ops.bot.actors import channel_posture
-        from ecom_ops.ops_status import health_extras, readiness_from_last_poll
-        from ecom_ops.runtime_env import env_flag
+def _health_caller_authenticated() -> bool:
+    """True for a valid session or Basic Auth caller (shares the login rate limit)."""
+    try:
+        from auth import (
+            _authenticate,
+            _rate_limit_retry_after,
+            _record_login_failure,
+            _session_actor,
+        )
 
-        readiness = readiness_from_last_poll()
-        extras = health_extras()
-        is_mock = env_flag("AZOM_USE_MOCK", default=True)
-        page_token = bool((os.environ.get("MESSENGER_PAGE_ACCESS_TOKEN") or "").strip())
-        posture = channel_posture("messenger")
-        messenger = {
+        actor, _expired = _session_actor()
+        if actor is not None:
+            return True
+        creds = request.authorization
+        if creds is None:
+            return False
+        ip = request.remote_addr or "unknown"
+        if _rate_limit_retry_after(ip) > 0:
+            return False
+        if _authenticate(creds.username or "", creds.password or "") is None:
+            _record_login_failure(ip)
+            return False
+        return True
+    except Exception as exc:
+        _log.warning("health auth check failed: %s", type(exc).__name__)
+        return False
+
+
+def _health_details(is_mock: bool) -> dict:
+    from ecom_ops.bot.actors import channel_posture
+    from ecom_ops.ops_status import health_extras
+
+    extras = health_extras()
+    page_token = bool((os.environ.get("MESSENGER_PAGE_ACCESS_TOKEN") or "").strip())
+    posture = channel_posture("messenger")
+    return {
+        "messenger": {
             "configured": bool(
                 (os.environ.get("MESSENGER_APP_SECRET") or "").strip()
                 and (os.environ.get("MESSENGER_VERIFY_TOKEN") or "").strip()
@@ -31,23 +57,51 @@ def register_health_routes(app: Flask) -> None:
             "actor_map_set": bool(posture.get("actor_map_set")),
             "fail_closed": bool(posture.get("fail_closed")),
             "mutations_enabled": page_token or is_mock,
+        },
+        "null_send": extras.get("null_send"),
+        "budget_ratio": extras.get("budget_ratio"),
+        "budget_pacing_warn": extras.get("budget_pacing_warn"),
+        "last_poll_errors": extras.get("last_poll_errors"),
+        "web_search_status": extras.get("web_search_status"),
+    }
+
+
+def register_health_routes(app: Flask) -> None:
+    @app.route("/health")
+    def health():
+        from ecom_ops import __version__
+        from ecom_ops.runtime_env import env_flag
+
+        is_mock = env_flag("AZOM_USE_MOCK", default=True)
+        try:
+            from ecom_ops.ops_status import readiness_from_last_poll
+
+            readiness = readiness_from_last_poll()
+        except Exception as exc:
+            _log.error("readiness_from_last_poll failed: %s", type(exc).__name__)
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "service": "azom-dashboard",
+                        "liveness": True,
+                        "error_class": "unavailable",
+                        "message": "Beredskapskontrollen är tillfälligt otillgänglig.",
+                    }
+                ),
+                503,
+            )
+        payload = {
+            "ok": True,
+            "service": "azom-dashboard",
+            "version": __version__,
+            "mode": "mock" if is_mock else "live",
+            "liveness": True,
+            "readiness": readiness,
         }
-        return jsonify(
-            {
-                "ok": True,
-                "service": "azom-dashboard",
-                "version": __version__,
-                "mode": "mock" if is_mock else "live",
-                "liveness": True,
-                "readiness": readiness,
-                "messenger": messenger,
-                "null_send": extras.get("null_send"),
-                "budget_ratio": extras.get("budget_ratio"),
-                "budget_pacing_warn": extras.get("budget_pacing_warn"),
-                "last_poll_errors": extras.get("last_poll_errors"),
-                "web_search_status": extras.get("web_search_status"),
-            }
-        )
+        if _health_caller_authenticated():
+            payload.update(_health_details(is_mock))
+        return jsonify(payload)
 
     @app.route("/live")
     def liveness():
@@ -57,6 +111,10 @@ def register_health_routes(app: Flask) -> None:
     def readiness():
         from ecom_ops.ops_status import readiness_from_last_poll
 
-        rd = readiness_from_last_poll()
+        try:
+            rd = readiness_from_last_poll()
+        except Exception as exc:
+            _log.error("readiness_from_last_poll failed: %s", type(exc).__name__)
+            return jsonify({"ok": False, "error_class": "unavailable"}), 503
         ok = bool(rd.get("ok", False))
         return jsonify({"ok": ok, "readiness": rd}), (200 if ok else 503)
