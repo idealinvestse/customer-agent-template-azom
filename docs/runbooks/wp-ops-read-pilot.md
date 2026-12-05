@@ -92,13 +92,13 @@ Förhandsvisning mot en sandlåda som inte har `state: running` svarar `PreviewB
 
 ## Agentbackup är ett annat flöde
 
-`bin/backup-azom-data.sh` kan rsynca `AZOM_BACKUP_DIR` när `--dest` eller `AZOM_BACKUP_DEST` är satt. Tarbollen kan innehålla `wp_ops_state.json` och `wp_review_plans.json`. Den utesluter `wp_workspaces/`. En plan utan arbetsyta blir `not_resumable` och kan inte återuppta kontroller. Det är inte en sajtåterställning. Kör inte skriptet mot `/var/lib/azom` (eller `/app/.azom-data` i Docker) från den här checklistan.
+`bin/backup-azom-data.sh` har inget rsync-steg; det packar backupen till ett arkiv + `.sha256` i en lokal outbox (`AZOM_BACKUP_OUTBOX`). Tarbollen kan innehålla `wp_ops_state.json` och `wp_review_plans.json`. Den utesluter `wp_workspaces/`. En plan utan arbetsyta blir `not_resumable` och kan inte återuppta kontroller. Det är inte en sajtåterställning. Kör inte skriptet mot `/var/lib/azom` (eller `/app/.azom-data` i Docker) från den här checklistan.
 
 ## Okänt, med ägare
 
 | Fråga | Ägare | Status |
 |-------|--------|--------|
 | Var den pinnade WordPress-imagen och webbläsarprofilen ska lagras | Oscar | Okänd. Ingen image är dragen i den här sprinten. |
-| Om en rsync-destination får innehålla `wp_review_plans.json` | Oscar | Okänd. Skriptet inkluderar filen när destinationen är satt. |
+| Om outbox-arkivet får lämna värden med `wp_review_plans.json` | Oscar | Okänd. Arkivet innehåller filen; uppsamling är separat kod. |
 | Om startsidans jobb (`page_review`) ska bära `plan_id` och `run_id` | Oscar | Inte byggt. Jobbet har sajt-id. Fillänkens granskningssida visar körnings-id. |
 | Vem som startar om Telegram-boten efter en leverans | Oscar | Den redan körande processen läser inte ny kod förrän en begärd omstart (`sudo systemctl restart azom-bot`). |
