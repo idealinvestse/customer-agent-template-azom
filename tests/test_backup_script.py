@@ -61,7 +61,9 @@ def _run(sb: dict, args: list[str] | None = None, **extra_env: str):
 
 
 def _dirs(sb: dict) -> list[Path]:
-    return sorted(p for p in sb["backups"].iterdir() if p.is_dir()) if sb["backups"].exists() else []
+    return (
+        sorted(p for p in sb["backups"].iterdir() if p.is_dir()) if sb["backups"].exists() else []
+    )
 
 
 def test_script_is_lf_strict_bash() -> None:
