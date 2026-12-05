@@ -122,6 +122,8 @@ class WebhookReceiver:
         self._async = async_dispatch
         self._seen_lock = threading.Lock()
         self._seen_deliveries: dict[str, float] = {}
+        self.handler_error_count = 0
+        self.rejected_count = 0
         if async_dispatch:
             import atexit
             import queue
@@ -145,6 +147,13 @@ class WebhookReceiver:
                 break
             try:
                 self._run_handlers(event)
+            except Exception as exc:  # worker thread must survive handler faults
+                self.handler_error_count += 1
+                logger.error(
+                    "Woo webhook worker error (%s, count=%d)",
+                    type(exc).__name__,
+                    self.handler_error_count,
+                )
             finally:
                 self._queue.task_done()
 
@@ -246,7 +255,10 @@ class WebhookReceiver:
             logger.warning("Woo webhook expected JSON object payload (got %s)", type(payload).__name__)
             return False
         event = self._build_event(topic, payload)
-        self._dispatch(event)
+        if not self._dispatch(event) and delivery_id:
+            # Rejected (queue full): allow the sender's retry through replay guard.
+            with self._seen_lock:
+                self._seen_deliveries.pop(str(delivery_id).strip(), None)
         return True
 
     def _build_event(self, topic: str, payload: dict[str, Any]) -> WebhookEvent:
@@ -264,17 +276,27 @@ class WebhookReceiver:
             raw=payload if isinstance(payload, dict) else {},
         )
 
-    def _dispatch(self, event: WebhookEvent) -> None:
-        """Dispatch event — async (queued) or sync based on config (P2.5)."""
+    def _dispatch(self, event: WebhookEvent) -> bool:
+        """Dispatch event — async (queued) or sync based on config (P2.5).
+
+        Returns False when an async event was rejected because the queue is full.
+        """
         if self._async:
             import queue as _q
 
             try:
                 self._queue.put_nowait(event)
             except _q.Full:
-                logger.warning("Woo webhook queue full; dropping event topic=%s", event.topic)
-            return
+                self.rejected_count += 1
+                logger.warning(
+                    "Woo webhook kön är full; händelsen avvisades (topic=%s, avvisade=%d)",
+                    event.topic,
+                    self.rejected_count,
+                )
+                return False
+            return True
         self._run_handlers(event)
+        return True
 
     def _run_handlers(self, event: WebhookEvent) -> None:
         handlers: list[HandlerFn] = []
@@ -285,9 +307,12 @@ class WebhookReceiver:
         for handler in handlers:
             try:
                 handler(event)
-            except Exception:
-                logger.exception(
-                    "Woo webhook handler error (topic=%s, id=%s)",
+            except Exception as exc:
+                self.handler_error_count += 1
+                logger.error(
+                    "Woo webhook handler error (topic=%s, id=%s, class=%s, count=%d)",
                     event.topic,
                     event.resource_id,
+                    type(exc).__name__,
+                    self.handler_error_count,
                 )
