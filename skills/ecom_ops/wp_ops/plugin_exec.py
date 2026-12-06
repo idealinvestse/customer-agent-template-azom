@@ -282,10 +282,17 @@ class PluginExecMixin:
                         )
 
                     req_id = "chg-" + uuid.uuid4().hex[:12]
-                    item_canary_paths = list(
-                        item.get("canary_paths")
-                        or canary_fn(item, is_woocommerce_site=bool(site.woocommerce))
-                    )
+                    if item.get("canary_paths"):
+                        item_canary_paths = list(item.get("canary_paths") or [])
+                    else:
+                        try:
+                            item_canary_paths = list(
+                                canary_fn(item, is_woocommerce_site=bool(site.woocommerce), site=site)
+                            )
+                        except TypeError:
+                            item_canary_paths = list(
+                                canary_fn(item, is_woocommerce_site=bool(site.woocommerce))
+                            )
                     try:
                         res = client.update_plugin(
                             change_id=req_id,

@@ -64,7 +64,7 @@ class SeoAuditsMixin:
         scope: str = "site",
         target_id: str | None = None,
         path: str = "/",
-        market: str = "no",
+        market: str | None = None,
         limit: int = 50,
     ) -> dict[str, Any]:
         """Run a full or scoped SEO audit and persist the ``seoa-*`` report."""
@@ -76,8 +76,11 @@ class SeoAuditsMixin:
             raise ValueError(
                 f"Invalid audit scope {scope!r}. Allowed: {sorted(valid_scopes)}"
             )
-        mkt = _svc_attr("normalize_market", normalize_market)(market)
-        site = self._resolve_site(site_id, market=mkt)
+        site = self._resolve_site(site_id, market=market)
+        raw_mkt = str(market or "").strip().lower()
+        if not raw_mkt and hasattr(site, "resolved_market") and callable(site.resolved_market):
+            raw_mkt = str(site.resolved_market() or "").strip().lower()
+        mkt = _svc_attr("normalize_market", normalize_market)(raw_mkt or "no")
         clean_path = "/" + str(path or "/").lstrip("/")
 
         obj_filter = (
@@ -293,15 +296,40 @@ class SeoAuditsMixin:
 
             tech_issues: list[dict[str, Any]] = []
             if overview.get("blog_public") is False:
+                from urllib.parse import urlparse
+
+                site_host = (urlparse(str(getattr(site, "canonical_url", "") or "")).hostname or "").lower()
+                wp_env = str(overview.get("wp_environment_type") or "").strip().lower()
+                br_env = str(overview.get("bridge_env") or "").strip().lower()
+                is_staging_noindex = (
+                    str(getattr(site, "environment", "") or "").strip().lower() == "staging"
+                    or wp_env in {"staging", "development", "local"}
+                    or br_env == "staging"
+                    or bool(overview.get("staging_guard_active") or overview.get("azom_staging_guard"))
+                    or site_host.startswith("staging.")
+                    or ".staging." in site_host
+                )
                 tech_issues.append(
                     issue_cls(
                         code="wp_blog_public_disabled",
-                        severity="critical",
+                        severity="info" if is_staging_noindex else "critical",
                         category="technical",
-                        title="WordPress 'blog_public' är avstängt (Discourage search engines)",
-                        detail="Inställningen 'Be sökmotorer att inte indexera denna webbplats' är aktiv.",
+                        title=(
+                            "WordPress 'blog_public' är avstängt (förväntat på staging)"
+                            if is_staging_noindex
+                            else "WordPress 'blog_public' är avstängt (Discourage search engines)"
+                        ),
+                        detail=(
+                            "Staging-läge eller staging-guard är aktivt; indexering ska förbli avstängd tills lansering."
+                            if is_staging_noindex
+                            else "Inställningen 'Be sökmotorer att inte indexera denna webbplats' är aktiv."
+                        ),
                         url=origin,
-                        suggestion="Aktivera sökmotorsynlighet i WordPress (Inställningar -> Läsning).",
+                        suggestion=(
+                            "Aktivera sökmotorsynlighet först vid produktionslansering (cutover)."
+                            if is_staging_noindex
+                            else "Aktivera sökmotorsynlighet i WordPress (Inställningar -> Läsning)."
+                        ),
                     ).to_dict()
                 )
             tech_issues.extend(html_analysis.get("issues") or [])
@@ -326,16 +354,29 @@ class SeoAuditsMixin:
 
         # On-page audit
         if clean_scope in {"site", "page", "product"}:
-            on_page_data = _svc_attr("audit_entities_on_page", audit_entities_on_page)(
-                entities,
-                categories=categories if clean_scope == "site" else None,
-                seo_plugin=str(overview.get("seo_plugin") or "yoast"),
-            )
+            on_page_fn = _svc_attr("audit_entities_on_page", audit_entities_on_page)
+            try:
+                on_page_data = on_page_fn(
+                    entities,
+                    categories=categories if clean_scope == "site" else None,
+                    seo_plugin=str(overview.get("seo_plugin") or "yoast"),
+                    market=mkt,
+                )
+            except TypeError:
+                on_page_data = on_page_fn(
+                    entities,
+                    categories=categories if clean_scope == "site" else None,
+                    seo_plugin=str(overview.get("seo_plugin") or "yoast"),
+                )
             all_issues.extend(on_page_data.get("issues") or [])
 
         # Media SEO audit
         if clean_scope in {"site", "media"}:
-            media_data = _svc_attr("audit_media_seo", audit_media_seo)(media)
+            media_fn = _svc_attr("audit_media_seo", audit_media_seo)
+            try:
+                media_data = media_fn(media, market=mkt)
+            except TypeError:
+                media_data = media_fn(media)
             all_issues.extend(media_data.get("issues") or [])
 
         # Internal link graph
@@ -466,24 +507,43 @@ class SeoAuditsMixin:
         self,
         site: Site,
         *,
-        market: str = "no",
+        market: str | None = None,
         entities: list[dict[str, Any]] | None = None,
         entities_loader: Callable[[], list[dict[str, Any]]] | None = None,
         days: int = 28,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Lazily load ``ecom_ops.integrations.gsc`` and compute quick-wins (mock-safe)."""
         mock = _svc_attr("is_mock_mode", is_mock_mode)()
+        raw_mkt = str(market or "").strip().lower()
+        if not raw_mkt and hasattr(site, "resolved_market") and callable(site.resolved_market):
+            raw_mkt = str(site.resolved_market() or "").strip().lower()
+        eff_mkt = _svc_attr("normalize_market", normalize_market)(raw_mkt or "no")
         status_info: dict[str, Any]
         rows: list[dict[str, Any]] = []
 
         try:
             from ecom_ops.integrations import gsc as gsc_mod
 
-            status_info = dict(gsc_mod.gsc_status()) if hasattr(gsc_mod, "gsc_status") else {}
-            client = gsc_mod.gsc_client_from_env(use_mock=mock)
+            if hasattr(gsc_mod, "gsc_status"):
+                try:
+                    status_info = dict(
+                        gsc_mod.gsc_status(site_url=site.canonical_url, market=eff_mkt)
+                    )
+                except TypeError:
+                    status_info = dict(gsc_mod.gsc_status())
+            else:
+                status_info = {}
+            try:
+                client = gsc_mod.gsc_client_from_env(
+                    use_mock=mock,
+                    site_url=site.canonical_url,
+                    market=eff_mkt,
+                )
+            except TypeError:
+                client = gsc_mod.gsc_client_from_env(use_mock=mock)
             resp = client.query_search_analytics(
                 site_url=site.canonical_url,
-                market=market,
+                market=eff_mkt,
                 days=int(days),
                 row_limit=100,
             )
@@ -568,12 +628,15 @@ class SeoAuditsMixin:
         *,
         days: int = 28,
         actor: str = "jonatan",
-        market: str = "no",
+        market: str | None = None,
     ) -> dict[str, Any]:
         """Return read-only GSC strike-distance, low-CTR, and query cannibalization opportunities."""
         _svc_attr("require_seo_read", require_seo_read)(actor)
-        mkt = _svc_attr("normalize_market", normalize_market)(market)
-        site = self._resolve_site(site_id, market=mkt)
+        site = self._resolve_site(site_id, market=market)
+        raw_mkt = str(market or "").strip().lower()
+        if not raw_mkt and hasattr(site, "resolved_market") and callable(site.resolved_market):
+            raw_mkt = str(site.resolved_market() or "").strip().lower()
+        mkt = _svc_attr("normalize_market", normalize_market)(raw_mkt or "no")
         gsc_status_data, analysis = self._fetch_gsc_quick_wins_internal(
             site,
             market=mkt,
@@ -585,6 +648,7 @@ class SeoAuditsMixin:
         return {
             "ok": True,
             "site_id": site.id,
+            "market": mkt,
             "days": int(days),
             "gsc_status": gsc_status_data,
             "strike_distance": analysis["strike_distance"],
@@ -664,14 +728,18 @@ class SeoAuditsMixin:
         *,
         max_pages: int = 10,
         actor: str = "jonatan",
-        market: str = "no",
+        market: str | None = None,
         fetcher: Callable[..., Any] | None = None,
     ) -> dict[str, Any]:
         """Expand XML sitemap index and crawl up to ``max_pages`` URLs for status, redirect, and noindex/canonical issues."""
         actor_obj = _svc_attr("require_seo_read", require_seo_read)(actor)
-        mkt = _svc_attr("normalize_market", normalize_market)(market)
-        site = self._resolve_site(site_id, market=mkt)
+        site = self._resolve_site(site_id, market=market)
+        raw_mkt = str(market or "").strip().lower()
+        if not raw_mkt and hasattr(site, "resolved_market") and callable(site.resolved_market):
+            raw_mkt = str(site.resolved_market() or "").strip().lower()
+        mkt = _svc_attr("normalize_market", normalize_market)(raw_mkt or "no")
         res = self._run_deep_crawl_internal(site, max_pages=max_pages, market=mkt, fetcher=fetcher)
+        res["market"] = mkt
         _svc_attr("log_action", log_action)(
             actor=actor_obj.name,
             action="seo_deep_crawl_run",
@@ -806,7 +874,20 @@ class SeoAuditsMixin:
                     response_headers=home_res.get("headers"),
                 )
                 lang_low = str(parsed.get("html_lang") or "").lower()
-                primary_mkt = "se" if lang_low.startswith("sv") else ("dk" if lang_low.startswith("da") else "no")
+                fallback_mkt = (
+                    site.resolved_market()
+                    if hasattr(site, "resolved_market") and callable(site.resolved_market)
+                    else ""
+                ) or "no"
+                primary_mkt = (
+                    "se"
+                    if lang_low.startswith("sv")
+                    else (
+                        "dk"
+                        if lang_low.startswith("da")
+                        else ("no" if lang_low.startswith(("nb", "nn", "no")) else fallback_mkt)
+                    )
+                )
                 pages_map.setdefault(primary_mkt, []).append(
                     {"key": "/", "url": home_res.get("final_url") or home_url, "html": home_res["text"]}
                 )

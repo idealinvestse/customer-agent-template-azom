@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
 from ecom_ops.seo.policy import require_seo_read
 from ecom_ops.seo.service import SeoStudioService
 from ecom_ops.wp_ops.config import is_mock_mode
+
+_log = logging.getLogger(__name__)
 
 
 def build_seo_plugin_drift_digest(
@@ -60,11 +63,21 @@ def build_seo_plugin_drift_digest(
     }
 
     # 2. GSC quick wins
-    gsc_res = (
-        gsc_result
-        if isinstance(gsc_result, dict)
-        else svc.get_gsc_quick_wins(clean_site, days=max(days_int, 28), actor=actor)
-    )
+    site_market: str | None = None
+    if hasattr(svc, "_resolve_site_and_market"):
+        try:
+            _resolved_site, site_market = svc._resolve_site_and_market(clean_site, None)
+        except Exception as exc:
+            _log.debug("seo_digest_market_resolve_skipped (%s)", type(exc).__name__)
+    if isinstance(gsc_result, dict):
+        gsc_res = gsc_result
+    else:
+        try:
+            gsc_res = svc.get_gsc_quick_wins(
+                clean_site, days=max(days_int, 28), actor=actor, market=site_market
+            )
+        except TypeError:
+            gsc_res = svc.get_gsc_quick_wins(clean_site, days=max(days_int, 28), actor=actor)
     gsc_sum = dict(gsc_res.get("summary") or {})
     top_strike = [
         {
@@ -100,6 +113,7 @@ def build_seo_plugin_drift_digest(
         "total_pages": int(parity_sum.get("total_pages", 0)),
         "missing_translations": int(parity_sum.get("missing_translations", 0)),
         "swedish_leaks": int(parity_sum.get("swedish_leaks", 0)),
+        "norwegian_leaks": int(parity_sum.get("norwegian_leaks", 0)),
         "wrong_currency": int(parity_sum.get("wrong_currency", 0)),
         "hreflang_issues": int(parity_sum.get("hreflang_issues", 0)),
         "total_issues": int(parity_sum.get("total_issues", 0)),
@@ -203,6 +217,7 @@ def build_seo_plugin_drift_digest(
         f"- **Nordisk paritet (SE/NO/DK):** {parity_summary['total_issues']} fynd "
         f"(saknad översättning: {parity_summary['missing_translations']}, "
         f"svenskläckage: {parity_summary['swedish_leaks']}, "
+        f"norskläckage: {parity_summary['norwegian_leaks']}, "
         f"fel valuta: {parity_summary['wrong_currency']}, "
         f"hreflang: {parity_summary['hreflang_issues']})"
     )

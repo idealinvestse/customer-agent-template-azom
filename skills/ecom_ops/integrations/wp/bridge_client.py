@@ -430,6 +430,10 @@ class BridgeHostMismatch(BridgeError):
     """Raised when live Bridge ``home_host`` does not match the registered site host."""
 
 
+class BridgeEnvironmentMismatch(BridgeError):
+    """Raised when a live staging Bridge unexpectedly reports a production WP environment."""
+
+
 def _canonical_seo_sha256(snapshot: dict[str, Any]) -> str:
     encoded = json.dumps(snapshot, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -4568,6 +4572,7 @@ class WpBridgeClient:
         site_id: str,
         transport: BridgeTransport,
         expected_host: str = "",
+        expected_environment: str = "",
     ) -> None:
         self.site_id = site_id
         self.transport = transport
@@ -4579,6 +4584,7 @@ class WpBridgeClient:
             if base_url:
                 derived_host = (urlsplit(base_url).hostname or "").strip()
         self.expected_host = derived_host.lower().rstrip(".")
+        self.expected_environment = str(expected_environment or "").strip().lower()
 
     @property
     def is_live(self) -> bool:
@@ -4640,15 +4646,60 @@ class WpBridgeClient:
         except TypeError:
             return self.transport.call(method, route, params=params, payload=payload)
 
+    def _annotate_environment_mismatch(
+        self,
+        response: dict[str, Any],
+        *,
+        fail_closed_on_staging_to_prod: bool = False,
+    ) -> None:
+        """Surface environment mismatch metadata; fail closed if staging hits live production."""
+        if not self.expected_environment or not isinstance(response, dict):
+            return
+        wp_env = str(response.get("wp_environment_type") or "").strip().lower()
+        bridge_env = str(response.get("bridge_env") or "").strip().lower()
+        remote_env = wp_env or bridge_env
+        if not remote_env:
+            return
+        mismatch = (
+            (bool(wp_env) and wp_env != self.expected_environment)
+            or (bool(bridge_env) and bridge_env != self.expected_environment)
+        )
+        if not mismatch:
+            return
+        response["environment_mismatch"] = True
+        response["expected_environment"] = self.expected_environment
+        response["remote_environment"] = remote_env
+        if (
+            fail_closed_on_staging_to_prod
+            and self.is_live
+            and self.expected_environment == "staging"
+            and (wp_env == "production" or (not wp_env and bridge_env == "production"))
+        ):
+            raise BridgeEnvironmentMismatch(
+                f"Bridge environment mismatch for staging site {self.site_id}: remote reports {remote_env!r}",
+                status=409,
+                error_code="BridgeEnvironmentMismatch",
+                bridge_response=response,
+                details={
+                    "site_id": self.site_id,
+                    "expected_environment": self.expected_environment,
+                    "remote_environment": remote_env,
+                    "wp_environment_type": wp_env,
+                    "bridge_env": bridge_env,
+                },
+            )
+
     def health(self, *, require_host: bool = False) -> dict[str, Any]:
         res = self._call("GET", "/azom-ops/v1/health")
         self._verify_live_host(res, require_host=require_host)
+        self._annotate_environment_mismatch(res, fail_closed_on_staging_to_prod=False)
         return res
 
     def staging_safety(self) -> dict[str, Any]:
         """Return staging mirror safety checks (noindex, mail sink, gateways, webhooks, guard)."""
         res = self._call("GET", "/azom-ops/v1/staging/safety")
         self._verify_live_host(res, require_host=True)
+        self._annotate_environment_mismatch(res, fail_closed_on_staging_to_prod=True)
         return res
 
     def files_manifest(self, *, kind: str, slug: str) -> dict[str, Any]:
@@ -5419,11 +5470,13 @@ def bridge_client_for_site(site: Site, *, force_mock: bool | None = None) -> WpB
     """Return a ``WpBridgeClient`` for ``site`` (mock when mock mode, else only if enabled+secret valid)."""
     use_mock = is_mock_mode() if force_mock is None else bool(force_mock)
     expected_host = (urlsplit(str(site.canonical_url or "")).hostname or "").strip().lower()
+    expected_env = str(getattr(site, "environment", "") or "").strip().lower()
     if use_mock:
         return WpBridgeClient(
             site_id=site.id,
             transport=InMemoryWpBridgeTransport(site_id=site.id, base_url=site.canonical_url),
             expected_host=expected_host,
+            expected_environment=expected_env,
         )
     if not bridge_enabled():
         return None
@@ -5434,10 +5487,12 @@ def bridge_client_for_site(site: Site, *, force_mock: bool | None = None) -> WpB
         site_id=site.id,
         transport=PinnedBridgeHttpTransport(base_url=site.canonical_url, secret=secret),
         expected_host=expected_host,
+        expected_environment=expected_env,
     )
 
 
 __all__ = [
+    "BridgeEnvironmentMismatch",
     "BridgeError",
     "BridgeHostMismatch",
     "BridgeTransport",

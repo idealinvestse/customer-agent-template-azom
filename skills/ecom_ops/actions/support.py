@@ -59,18 +59,47 @@ def resolve_shop_intel_context(
 
     is_generic_site = raw_site in {"", "azom"}
     if not is_generic_site:
-        _add(raw_site)
-    else:
-        if dom and sites:
-            for s in sites:
-                sid = (s.id or "").lower()
-                url = (s.canonical_url or "").lower()
-                if (
-                    sid.endswith((f"-{dom}", f"_{dom}"))
-                    or f".{dom}" in url
-                    or f"://{dom}" in url
-                ):
-                    _add(s.id)
+        site_mkt = woo_domain_from_market(raw_site)
+        if site_mkt and "." in raw_site and sites:
+            dom = dom or site_mkt
+            is_generic_site = True
+        else:
+            _add(raw_site)
+
+    if is_generic_site:
+        mkt = woo_domain_from_market(dom) if dom else None
+        if mkt and sites:
+            from urllib.parse import urlparse
+
+            from ecom_ops.wp_ops.registry import site_for_market
+
+            rich_sites = [s for s in sites if callable(getattr(s, "resolved_market", None))]
+            matched = site_for_market(rich_sites, mkt, prefer_production=True) if rich_sites else None
+            if matched is not None:
+                _add(matched.id)
+            else:
+                # Support lightweight site stubs in tests that lack resolved_market().
+                stub_sites = [s for s in sites if not callable(getattr(s, "resolved_market", None))]
+                prod_matches: list[str] = []
+                other_matches: list[str] = []
+                for s in stub_sites:
+                    sid = str(getattr(s, "id", "") or "").lower()
+                    host = (urlparse(str(getattr(s, "canonical_url", "") or "")).hostname or "").lower()
+                    env_val = str(getattr(s, "environment", "production") or "production").lower()
+                    id_match = sid.endswith((f"-{mkt}", f"_{mkt}")) or sid == mkt
+                    other_id_mkt = any(
+                        sid.endswith((f"-{om}", f"_{om}"))
+                        for om in ("se", "no", "dk", "fi")
+                        if om != mkt
+                    )
+                    host_match = (not other_id_mkt) and host.endswith(f".{mkt}") and ".staging." not in host
+                    if id_match or host_match:
+                        if env_val == "production":
+                            prod_matches.append(sid)
+                        else:
+                            other_matches.append(sid)
+                for sid in prod_matches or other_matches:
+                    _add(sid)
         if (
             is_mock_mode()
             and not candidates

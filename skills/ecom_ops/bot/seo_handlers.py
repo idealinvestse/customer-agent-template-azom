@@ -944,8 +944,8 @@ def handle_seo_command(
 
         if sub == "gsc":
             cand = rest.split()[0] if rest else None
-            site_id, _market = _resolve_site_and_market(handler, chat_id, cand)
-            res = svc.get_gsc_quick_wins(site_id, days=28, actor=actor)
+            site_id, market = _resolve_site_and_market(handler, chat_id, cand)
+            res = svc.get_gsc_quick_wins(site_id, days=28, actor=actor, market=market)
             if not isinstance(res, dict) or not res.get("ok"):
                 return _finish(_service_failure_text(res, "GSC quick-wins misslyckades"), ok=False)
             txt, acts = _format_gsc_reply(site_id, res)

@@ -49,33 +49,33 @@ _LANG_MARKERS: dict[str, re.Pattern[str]] = {
 }
 
 _USP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("Fri frakt", re.compile(r"\bfri\s+frakt\b|\bfree\s+shipping\b|\bkostenloser?\s+versand\b", re.I)),
+    ("Fri frakt", re.compile(r"\bfri\s+frakt\b|\bfri\s+fragt\b|\bfree\s+shipping\b|\bkostenloser?\s+versand\b", re.I)),
     ("Plug-and-play", re.compile(r"\bplug[\s-]+and[\s-]+play\b", re.I)),
-    ("Nordisk garanti", re.compile(r"\bnordisk\s+garanti\b|\b\d+\s*(?:års|år|jahre|years?)\s+garanti(?:e)?\b", re.I)),
-    ("Öppet köp", re.compile(r"\b[öo]ppet\s+k[öo]p\b|\b[åa]pent\s+kj[øo]p\b|\br[üu]ckgaberecht\b|\bwiderrufsrecht\b", re.I)),
-    ("Snabb leverans", re.compile(r"\bsnabb\s+leverans\b|\brask\s+levering\b|\bfast\s+delivery\b|\bschnelle\s+lieferung\b", re.I)),
-    ("Trådlös CarPlay", re.compile(r"\btr[åa]dl[öo]s(?:\s+apple)?\s+carplay\b", re.I)),
-    ("Trygg betalning", re.compile(r"\b(?:klarna|vipps|swish|paypal|sepa|kreditkarte)\b", re.I)),
+    ("Nordisk garanti", re.compile(r"\bnordisk\s+garanti\b|\b\d+\s*(?:års|år|jahre|years?)\s+(?:garanti(?:e)?|reklamationsret)\b", re.I)),
+    ("Öppet köp", re.compile(r"\b[öo]ppet\s+k[öo]p\b|\b[åa]pent\s+kj[øo]p\b|\bfortrydelsesret\b|\br[üu]ckgaberecht\b|\bwiderrufsrecht\b", re.I)),
+    ("Snabb leverans", re.compile(r"\bsnabb\s+leverans\b|\brask\s+levering\b|\bhurtig\s+levering\b|\bfast\s+delivery\b|\bschnelle\s+lieferung\b", re.I)),
+    ("Trådlös CarPlay", re.compile(r"\btr[åa]dl[öoø]s(?:\s+apple)?\s+carplay\b", re.I)),
+    ("Trygg betalning", re.compile(r"\b(?:klarna|vipps|swish|mobilepay|dankort|quickpay|pensopay|paypal|sepa|kreditkarte)\b", re.I)),
 )
 
 _CTA_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("Köp nu", re.compile(r"\bk[öo]p(?:\s+nu)?\b|\bjetzt\s+kaufen\b|\bbuy\s+now\b", re.I)),
-    ("Lägg i varukorg", re.compile(r"\bl[äa]gg\s+i\s+(?:varukorg|handlekurv)\b|\bin\s+den\s+warenkorb\b|\badd\s+to\s+cart\b", re.I)),
-    ("Beställ", re.compile(r"\bbest[äa]ll\b|\bbestellen\b", re.I)),
-    ("Uppgradera", re.compile(r"\buppgradera\b|\boppgrader\b|\bentdecken\b", re.I)),
-    ("Läs mer", re.compile(r"\bl[äa]s\s+mer\b|\bles\s+mer\b|\bmehr\s+erfahren\b|\blearn\s+more\b", re.I)),
-    ("Kontakta oss", re.compile(r"\bkontakta\s+oss\b|\bkontakt\s+oss\b|\bkontaktieren\b|\bcontact\s+us\b", re.I)),
+    ("Köp nu", re.compile(r"\bk[öo]p(?:\s+nu)?\b|\bk[øo]b(?:\s+nu)?\b|\bjetzt\s+kaufen\b|\bbuy\s+now\b", re.I)),
+    ("Lägg i varukorg", re.compile(r"\bl[äa]gg\s+i\s+(?:varukorg|handlekurv)\b|\bl[æa]g\s+i\s+(?:kurv|indk[øo]bskurv)\b|\bin\s+den\s+warenkorb\b|\badd\s+to\s+cart\b", re.I)),
+    ("Beställ", re.compile(r"\bbest[äa]ll\b|\bbestil\b|\bbestellen\b", re.I)),
+    ("Uppgradera", re.compile(r"\buppgradera\b|\boppgrader\b|\bopgrader\b|\bentdecken\b", re.I)),
+    ("Läs mer", re.compile(r"\bl[äa]s\s+mer\b|\bles\s+mer\b|\bl[æa]s\s+mere\b|\bmehr\s+erfahren\b|\blearn\s+more\b", re.I)),
+    ("Kontakta oss", re.compile(r"\bkontakta\s+oss\b|\bkontakt\s+oss\b|\bkontakt\s+os\b|\bkontaktieren\b|\bcontact\s+us\b", re.I)),
 )
 
 _POLICY_MATCHERS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("angerratt", re.compile(r"\b(?:[åa]ngerr[äa]tt|angrerett|fortrydelsesret|[öo]ppet[\s-]+k[öo]p|oppent[\s-]+kjop|widerruf\w*|withdrawal)\b", re.I)),
     ("retur", re.compile(r"\b(?:retur\w*|return\w*|byte|byten|r[üu]ckgabe\w*|rueckgabe\w*)\b", re.I)),
-    ("frakt", re.compile(r"\b(?:frakt\w*|leverans\w*|levering\w*|shipping|forsendelse|versand\w*|lieferung\w*)\b", re.I)),
+    ("frakt", re.compile(r"\b(?:frakt\w*|fragt\w*|leverans\w*|levering\w*|shipping|forsendelse|versand\w*|lieferung\w*)\b", re.I)),
     ("garanti", re.compile(r"\b(?:garanti\w*|warranty|reklamation\w*|gew[äa]hrleistung\w*)\b", re.I)),
     ("kopvillkor", re.compile(r"\b(?:k[öo]pvillkor|kopvillkor|vilk[åa]r|handelsbetingelser|allm[äa]nna\s+villkor|terms|agb|gesch[äa]ftsbedingungen)\b", re.I)),
-    ("integritet", re.compile(r"\b(?:integritet\w*|personuppgifter|personvern|privacy|gdpr|cookies?|datenschutz\w*|impressum)\b", re.I)),
-    ("om_oss", re.compile(r"\b(?:om[\s-]+oss|about[\s-]+us|kontakt\w*|contact|[üu]ber[\s-]+uns)\b", re.I)),
-    ("faq", re.compile(r"\b(?:faq|vanliga[\s-]+fr[åa]gor|sp[øo]rsm[åa]l|h[äa]ufige[\s-]+fragen)\b", re.I)),
+    ("integritet", re.compile(r"\b(?:integritet\w*|personuppgifter|personvern|privatlivspolitik|privatliv\w*|persondata\w*|privacy|gdpr|cookies?|datenschutz\w*|impressum)\b", re.I)),
+    ("om_oss", re.compile(r"\b(?:om[\s-]+oss|om[\s-]+os|about[\s-]+us|kontakt\w*|contact|[üu]ber[\s-]+uns)\b", re.I)),
+    ("faq", re.compile(r"\b(?:faq|vanliga[\s-]+fr[åa]gor|sp[øo]rsm[åa]l|sp[øo]rgsm[åa]l|ofte[\s-]+stillede|h[äa]ufige[\s-]+fragen)\b", re.I)),
 )
 
 _RETURN_DAYS_RE = re.compile(
@@ -95,7 +95,7 @@ _DELIVERY_WINDOW_RE = re.compile(
     re.I,
 )
 _FREE_SHIPPING_TEXT_RE = re.compile(
-    r"(?:fri\s+frakt\s+(?:[öo]ver|over|fr[åa]n|fra|vid\s+k[öo]p\s+[öo]ver)|kostenloser\s+versand\s+ab|free\s+shipping\s+over)\s*(\d[\d\s]{1,6})\s*(?:kr|sek|nok|dkk|eur|€|gbp|chf|usd)",
+    r"(?:fri\s+(?:frakt|fragt)\s+(?:[öo]ver|over|fr[åa]n|fra|vid\s+k[öo]p\s+[öo]ver|ved\s+k[øo]b\s+over)|kostenloser\s+versand\s+ab|free\s+shipping\s+over)\s*(\d[\d\s]{1,6})\s*(?:kr|sek|nok|dkk|eur|€|gbp|chf|usd)",
     re.I,
 )
 
@@ -207,6 +207,7 @@ def _analyze_platform_rules(signals: dict[str, Any]) -> dict[str, Any]:
                 for carrier_name in (
                     "PostNord",
                     "Bring",
+                    "DAO",
                     "DHL",
                     "Budbee",
                     "Instabox",
@@ -759,9 +760,9 @@ def _classify_plugin(slug: str, name: str) -> str:
     custom_grp = "custom_azom" if cust == "azom" else f"custom_{cust}"
     if slug.startswith(("azom-", f"{cust}-")) or "azom" in slug or (cust and cust in slug):
         return custom_grp
-    if any(k in text for k in ("klarna", "vipps", "stripe", "svea", "paypal", "sepa", "mollie", "sofort", "payment")):
+    if any(k in text for k in ("klarna", "vipps", "mobilepay", "quickpay", "pensopay", "dankort", "stripe", "svea", "paypal", "sepa", "mollie", "sofort", "payment")):
         return "payment"
-    if any(k in text for k in ("postnord", "bring", "dhl", "dpd", "gls", "hermes", "shipping", "shipment-tracking", "frakt", "versand")):
+    if any(k in text for k in ("postnord", "bring", "dao", "dhl", "dpd", "gls", "hermes", "shipping", "shipment-tracking", "frakt", "fragt", "versand")):
         return "shipping"
     if any(k in text for k in ("yoast", "wordpress-seo", "rank-math", "aioseo", "seopress", "seo")):
         return "seo"
@@ -976,17 +977,55 @@ def compute_drift_and_security(
 
     blog_pub = bridge_ov.get("blog_public")
     if blog_pub is False or blog_pub == 0:
+        site_meta = signals.get("site") or {}
+        br_health = (signals.get("bridge") or {}).get("health") or {}
+        raw_url = str(site_meta.get("canonical_url") or "").strip().lower()
+        site_host = raw_url.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0]
+        wp_env = str(
+            br_health.get("wp_environment_type")
+            or bridge_ov.get("wp_environment_type")
+            or ""
+        ).strip().lower()
+        br_env = str(
+            br_health.get("bridge_env")
+            or bridge_ov.get("bridge_env")
+            or ""
+        ).strip().lower()
+        is_staging_noindex = (
+            str(site_meta.get("environment") or "").strip().lower() == "staging"
+            or wp_env in {"staging", "development", "local"}
+            or br_env == "staging"
+            or bool(
+                br_health.get("staging_guard_active")
+                or br_health.get("azom_staging_guard")
+                or bridge_ov.get("staging_guard_active")
+            )
+            or site_host.startswith("staging.")
+            or ".staging." in site_host
+        )
         findings.append(
             _make_finding(
                 run_id=run_id,
                 site_id=site_id,
-                severity="high",
+                severity="info" if is_staging_noindex else "high",
                 category="indexing",
                 code="BLOG_PUBLIC_DISABLED",
-                title="Sökmotorindexering blockerad (blog_public=0)",
-                detail="WordPress inställning 'Avråd sökmotorer från att indexera' är aktiv.",
-                recommendation="Verifiera om sajten är live och aktivera indexering om detta är produktion.",
-                evidence={"blog_public": blog_pub},
+                title=(
+                    "Sökmotorindexering blockerad på staging (blog_public=0, förväntat)"
+                    if is_staging_noindex
+                    else "Sökmotorindexering blockerad (blog_public=0)"
+                ),
+                detail=(
+                    "Staging-läge eller staging-guard är aktivt; indexering ska förbli avstängd tills cutover."
+                    if is_staging_noindex
+                    else "WordPress inställning 'Avråd sökmotorer från att indexera' är aktiv."
+                ),
+                recommendation=(
+                    "Aktivera indexering först vid lansering på live-domänen."
+                    if is_staging_noindex
+                    else "Verifiera om sajten är live och aktivera indexering om detta är produktion."
+                ),
+                evidence={"blog_public": blog_pub, "staging_expected": is_staging_noindex},
             )
         )
 

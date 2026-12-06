@@ -408,7 +408,7 @@ class SeoStudioService(SeoAuditsMixin, SeoProposalsMixin, SeoCampaignsMixin):
 
     # --- Internal site/client resolvers ----------------------------------- #
 
-    def _resolve_site(self, site_id: str, *, market: str = "no") -> Site:
+    def _resolve_site(self, site_id: str, *, market: str | None = None) -> Site:
         sid = str(site_id or "").strip().lower()
         sites = load_sites(data_dir=self.data_dir, apply_overlay=False)
         found = site_by_id(sites, sid) if sid else None
@@ -423,7 +423,8 @@ class SeoStudioService(SeoAuditsMixin, SeoProposalsMixin, SeoCampaignsMixin):
                 )
             raise ValueError("No WordPress sites configured in live mode.")
         # Synthetic fallback site for custom site IDs in mock/tests ONLY
-        normalize_market(market)
+        if market:
+            normalize_market(market)
         clean_sid = sid or "mock-shop"
         url = f"https://{clean_sid}.example.test"
         return Site(
@@ -458,6 +459,19 @@ class SeoStudioService(SeoAuditsMixin, SeoProposalsMixin, SeoCampaignsMixin):
             ssh_host=f"{clean_sid}.example.test",
         )
 
+    def _resolve_site_and_market(
+        self,
+        site_id: str,
+        market: str | None = None,
+    ) -> tuple[Site, str]:
+        """Resolve registered ``Site`` FIRST, then derive market from explicit arg or ``site.resolved_market()``."""
+        site = self._resolve_site(site_id, market=market)
+        raw_mkt = str(market or "").strip().lower()
+        if not raw_mkt and hasattr(site, "resolved_market") and callable(site.resolved_market):
+            raw_mkt = str(site.resolved_market() or "").strip().lower()
+        mkt = normalize_market(raw_mkt or "no")
+        return site, mkt
+
     def _get_bridge(self, site: Site) -> Any | None:
         if self._bridge_client_factory is not None:
             return self._bridge_client_factory(site)
@@ -469,31 +483,56 @@ class SeoStudioService(SeoAuditsMixin, SeoProposalsMixin, SeoCampaignsMixin):
             _log.debug("seo_bridge_unavailable", extra={"site_id": site.id, "error": str(exc)[:160]})
             return None
 
-    def _get_wp_client(self, site: Site, *, market: str = "no") -> Any | None:
+    def _get_wp_client(self, site: Site, *, market: str | None = None) -> Any | None:
+        eff_mkt = str(market or "").strip().lower() or (
+            site.resolved_market()
+            if hasattr(site, "resolved_market") and callable(site.resolved_market)
+            else ""
+        ) or "no"
         if self._wp_client_factory is not None:
-            return self._wp_client_factory(base_url=site.canonical_url, domain=market)
+            return self._wp_client_factory(base_url=site.canonical_url, domain=eff_mkt)
         try:
-            from ecom_ops.integrations.wordpress import wp_client_from_env
+            if is_mock_mode():
+                from ecom_ops.integrations.wordpress import wp_client_from_env
 
-            return wp_client_from_env(
-                base_url=site.canonical_url,
-                domain=market,
-                use_mock=is_mock_mode(),
+                return wp_client_from_env(
+                    base_url=site.canonical_url,
+                    domain=eff_mkt,
+                    use_mock=True,
+                )
+            from ecom_ops.integrations.wp.component_reads import wp_client_for_site
+
+            return wp_client_for_site(
+                site,
+                fallback_to_env=(str(getattr(site, "environment", "") or "").lower() != "staging"),
             )
         except Exception as exc:
             _log.debug("seo_wp_client_unavailable", extra={"site_id": site.id, "error": str(exc)[:160]})
             return None
 
-    def _get_woo_client(self, site: Site, *, market: str = "no") -> Any | None:
+    def _get_woo_client(self, site: Site, *, market: str | None = None) -> Any | None:
+        eff_mkt = str(market or "").strip().lower() or (
+            site.resolved_market()
+            if hasattr(site, "resolved_market") and callable(site.resolved_market)
+            else ""
+        ) or "no"
         if self._woo_client_factory is not None:
-            return self._woo_client_factory(base_url=site.canonical_url, domain=market)
+            return self._woo_client_factory(base_url=site.canonical_url, domain=eff_mkt)
         try:
-            from ecom_ops.integrations.woocommerce import client_from_env
+            if is_mock_mode():
+                from ecom_ops.integrations.woocommerce import client_from_env
 
-            return client_from_env(
-                base_url=site.canonical_url,
-                domain=market,
-                use_mock=is_mock_mode(),
+                return client_from_env(
+                    base_url=site.canonical_url,
+                    domain=eff_mkt,
+                    use_mock=True,
+                )
+            from ecom_ops.integrations.woocommerce import woo_client_for_site
+
+            return woo_client_for_site(
+                site,
+                use_mock=False,
+                fallback_to_env=(str(getattr(site, "environment", "") or "").lower() != "staging"),
             )
         except Exception as exc:
             _log.debug("seo_woo_client_unavailable", extra={"site_id": site.id, "error": str(exc)[:160]})
@@ -540,6 +579,15 @@ class SeoStudioService(SeoAuditsMixin, SeoProposalsMixin, SeoCampaignsMixin):
                         sources.append("azom_ops_bridge:seo_overview")
                 except Exception as exc:
                     _log.warning("seo_bridge_overview_failed", extra={"site_id": site.id, "error": str(exc)[:160]})
+            if overview.get("blog_public") is False and hasattr(bridge, "health") and "wp_environment_type" not in overview:
+                try:
+                    h_res = bridge.health()
+                    if isinstance(h_res, dict) and h_res.get("ok"):
+                        for k in ("wp_environment_type", "bridge_env", "staging_guard_active", "azom_staging_guard"):
+                            if k in h_res:
+                                overview[k] = h_res[k]
+                except Exception as exc:
+                    _log.debug("seo_bridge_health_env_probe_failed", extra={"site_id": site.id, "error": str(exc)[:160]})
             if hasattr(bridge, "seo_entities"):
                 ent_ok = False
                 for page_num in range(1, max_pages + 1):
@@ -745,12 +793,11 @@ class SeoStudioService(SeoAuditsMixin, SeoProposalsMixin, SeoCampaignsMixin):
         site_id: str,
         actor: str = "jonatan",
         *,
-        market: str = "no",
+        market: str | None = None,
     ) -> dict[str, Any]:
         """Return live Bridge SEO diagnostics (schema emitters, canonical mismatches, sitemaps) with graceful fallback."""
         require_seo_read(actor)
-        mkt = normalize_market(market)
-        site = self._resolve_site(site_id, market=mkt)
+        site, _mkt = self._resolve_site_and_market(site_id, market)
         bridge = self._get_bridge(site)
 
         bridge_error = ""
@@ -819,12 +866,11 @@ class SeoStudioService(SeoAuditsMixin, SeoProposalsMixin, SeoCampaignsMixin):
         site_id: str,
         actor: str = "jonatan",
         *,
-        market: str = "no",
+        market: str | None = None,
     ) -> dict[str, Any]:
         """Return Bridge SEO redirects and virtual robots.txt with graceful fallback."""
         require_seo_read(actor)
-        mkt = normalize_market(market)
-        site = self._resolve_site(site_id, market=mkt)
+        site, _mkt = self._resolve_site_and_market(site_id, market)
         bridge = self._get_bridge(site)
 
         bridge_error = ""

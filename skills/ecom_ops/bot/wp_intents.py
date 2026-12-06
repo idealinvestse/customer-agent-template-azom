@@ -129,13 +129,14 @@ WP_WORKSPACE_TERMS: tuple[str, ...] = (
     r"plu-[a-f0-9]{4,12}",
     r"pau-[a-f0-9]{4,12}",
     r"plr-[a-f0-9]{4,12}",
+    r"i18n-[a-f0-9]{4,12}",
 )
 
 WP_TOOL_PATTERNS: tuple[str, ...] = (
     r"wp_(?:open_review_workspace|list_workspaces|workspace_\w+|theme_overview|plugin_overview|"
     r"plugin_inventory|mu_plugins_and_dropins|plugin_diagnostics|"
     r"plan_plugin_updates|plan_plugin_autoupdate|plan_plugin_recovery|"
-    r"bridge_health|staging_status|list_translations|change_history|"
+    r"bridge_health|staging_status|list_translations|change_history|i18n_\w+|"
     r"code_index|template_hierarchy|component_intel|playbook|propose_\w+|read_theme_plugin_file|"
     r"list_products|get_product|list_pages|get_page|build_sample_data|fetch_page_html|preview_page|inspect_element)",
     r"wc_template_overrides_audit",
@@ -199,6 +200,19 @@ WP_FALLTHROUGH_EXTRA: tuple[str, ...] = (
 # ---------------------------------------------------------------------------
 # Compiled intent regexes
 # ---------------------------------------------------------------------------
+
+WP_I18N_INTENT_RE = re.compile(
+    r"\b(?:"
+    r"wp_i18n_\w+|"
+    r"i18n-[a-f0-9]{4,12}|"
+    r"i18n|"
+    r"lokalisering\w*|lokalisera\w*|"
+    r"total[öo]vers[äa]tt\w*|sajt[öo]vers[äa]tt\w*|marknadsklon\w*|"
+    r"bokm[åa]lsl[äa]ck\w*|spr[åa]kpaket\w*|gettext|"
+    r"[öo]vers[äa]tt(?:a|ning\w*)?\s+(?:hela\s+)?(?:sajt\w*|butik\w*|webbplats\w*|teman?|plugins?|katalog\w*|produkt\w*|sidor\w*|azom[\.-](?:no|dk|se))"
+    r")\b",
+    re.I,
+)
 
 WP_OPS_INTENT_RE = re.compile(
     r"\b(wordpress|wordpress-sajt|wp[- ]?ops|wp-cli|plugin(?:er|s)?|till[äa]gg(?:et|en|ens|s)?|tema(?:n|t|r)?|"
@@ -311,7 +325,8 @@ WP_CONTEXT_CONTINUITY_RE = re.compile(
     r"staging|produktion|deploy\w*|sandbox|sandl[åa]d\w*|granskning\w*|"
     r"f[öo]rhandsvisning\w*|preview|kontroll(?:er)?|"
     r"wr-[a-f0-9]{4,12}|fe-[a-f0-9]{4,12}|"
-    r"plu-[a-f0-9]{4,12}|pau-[a-f0-9]{4,12}|plr-[a-f0-9]{4,12})\b",
+    r"plu-[a-f0-9]{4,12}|pau-[a-f0-9]{4,12}|plr-[a-f0-9]{4,12}|"
+    r"i18n-[a-f0-9]{4,12}|wp_i18n_\w+)\b",
     re.I,
 )
 

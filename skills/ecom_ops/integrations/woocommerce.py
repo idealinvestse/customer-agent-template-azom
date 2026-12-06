@@ -21,7 +21,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 from ecom_ops.integrations._http_transport import HttpTransport, RequestsTransport
 from ecom_ops.security import (
@@ -1434,6 +1434,50 @@ class InMemoryWooTransport:
 # --------------------------------------------------------------------------- #
 
 
+def _domain_env_tag(domain: str | None) -> str:
+    """Normalize an explicit market/domain value into its uppercase env tag (e.g. ``'DK'``)."""
+    raw = str(domain or "").strip()
+    if not raw:
+        return ""
+    from ecom_ops.config import _normalize_market_domain
+
+    norm = _normalize_market_domain(raw)
+    if norm in {"no", "se", "dk", "fi"}:
+        return norm.upper()
+    for mkt in ("no", "se", "dk", "fi"):
+        if norm in {f"azom-{mkt}", f"azom_{mkt}", f"azom{mkt}"}:
+            return mkt.upper()
+    clean = "".join(ch if ch.isalnum() else "_" for ch in norm.upper()).strip("_")
+    return clean
+
+
+def _allow_unscoped_woo_fallback(*, base_url: str, dom_tag: str) -> bool:
+    """Refuse unscoped ``WOO_CONSUMER_*`` fallback in multi-site or staging contexts."""
+    if not dom_tag:
+        return True
+    host = (urlparse(base_url).hostname or "").strip().lower()
+    if host.startswith("staging.") or ".staging." in host:
+        return False
+    unscoped_url = get_env("WOO_BASE_URL", "").strip()
+    if unscoped_url:
+        unscoped_host = (urlparse(unscoped_url).hostname or "").strip().lower()
+        if unscoped_host and host and unscoped_host != host:
+            return False
+    other_markets = {"NO", "SE", "DK", "FI"} - {dom_tag}
+    for other in other_markets:
+        if (
+            get_env(f"WOO_CONSUMER_KEY_{other}", "").strip()
+            or get_env(f"WOO_CONSUMER_SECRET_{other}", "").strip()
+            or get_env(f"WOO_BASE_URL_{other}", "").strip()
+            or get_env(f"WOO_{other}_BASE_URL", "").strip()
+        ):
+            return False
+    for key, val in os.environ.items():
+        if key.startswith("WOO_SECRET_") and str(val or "").strip():
+            return False
+    return True
+
+
 class WooCommerceClient:
     def __init__(
         self,
@@ -1447,16 +1491,47 @@ class WooCommerceClient:
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.domain = domain
-        dom_tag = str(domain or "").strip().lower().lstrip(".").rsplit(".", 1)[-1].upper()
-        dom_key = get_env(f"WOO_CONSUMER_KEY_{dom_tag}", "") if dom_tag else ""
-        dom_sec = get_env(f"WOO_CONSUMER_SECRET_{dom_tag}", "") if dom_tag else ""
-        self.consumer_key = consumer_key or dom_key or get_env("WOO_CONSUMER_KEY", "")
-        self.consumer_secret = consumer_secret or dom_sec or get_env("WOO_CONSUMER_SECRET", "")
+        dom_tag = _domain_env_tag(domain)
+        dom_key = get_env(f"WOO_CONSUMER_KEY_{dom_tag}", "").strip() if dom_tag else ""
+        dom_sec = get_env(f"WOO_CONSUMER_SECRET_{dom_tag}", "").strip() if dom_tag else ""
         self.transport = transport or RequestsTransport(
             default_timeout=timeout, service_name="WooCommerce"
         )
         self.timeout = float(timeout)
-        if getattr(self.transport, "requires_auth", True):
+        requires_auth = bool(getattr(self.transport, "requires_auth", True))
+
+        if consumer_key or consumer_secret:
+            self.consumer_key = (consumer_key or "").strip()
+            self.consumer_secret = (consumer_secret or "").strip()
+        elif dom_tag:
+            if dom_key and dom_sec:
+                self.consumer_key = dom_key
+                self.consumer_secret = dom_sec
+            elif dom_key or dom_sec:
+                # Never mix a market-scoped half-pair with an unscoped secret/key.
+                self.consumer_key = ""
+                self.consumer_secret = ""
+                if requires_auth:
+                    raise SecurityError(
+                        f"Incomplete WooCommerce credentials for domain {dom_tag}: "
+                        f"both WOO_CONSUMER_KEY_{dom_tag} and WOO_CONSUMER_SECRET_{dom_tag} are required"
+                    )
+            elif _allow_unscoped_woo_fallback(base_url=self.base_url, dom_tag=dom_tag):
+                self.consumer_key = get_env("WOO_CONSUMER_KEY", "").strip()
+                self.consumer_secret = get_env("WOO_CONSUMER_SECRET", "").strip()
+            else:
+                self.consumer_key = ""
+                self.consumer_secret = ""
+                if requires_auth:
+                    raise SecurityError(
+                        f"WOO_CONSUMER_KEY_{dom_tag} and WOO_CONSUMER_SECRET_{dom_tag} "
+                        f"are required for domain {dom_tag} (refusing cross-site fallback)"
+                    )
+        else:
+            self.consumer_key = get_env("WOO_CONSUMER_KEY", "").strip()
+            self.consumer_secret = get_env("WOO_CONSUMER_SECRET", "").strip()
+
+        if requires_auth:
             if not self.consumer_key or not self.consumer_secret:
                 raise SecurityError(
                     "WOO_CONSUMER_KEY and WOO_CONSUMER_SECRET are required"

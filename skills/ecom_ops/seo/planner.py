@@ -1457,9 +1457,18 @@ def _batch_meta_locale(market: str) -> dict[str, str]:
         base = dict(_BATCH_META_LOCALE[market])
         base["brand_suffix"] = f" | {brand}"
         base["title_addon"] = f" – {topic_fallback.title()}" if topic_fallback.lower() != brand.lower() else ""
-        base["desc_tpl"] = f"Upptäck {{title}} hos {brand}. Snabb leverans och hög kvalitet."
-        base["alt_suffix"] = f" – {brand} produktbild"
-        base["alt_fallback"] = f"{brand} {topic_fallback} produktbild"
+        if market == "dk":
+            base["desc_tpl"] = f"Opdag {{title}} hos {brand}. Hurtig levering og høj kvalitet i Danmark."
+            base["alt_suffix"] = f" – {brand} produktbillede"
+            base["alt_fallback"] = f"{brand} {topic_fallback} produktbillede"
+        elif market == "no":
+            base["desc_tpl"] = f"Oppdag {{title}} hos {brand}. Rask levering og høy kvalitet i Norge."
+            base["alt_suffix"] = f" – {brand} produktbilde"
+            base["alt_fallback"] = f"{brand} {topic_fallback} produktbilde"
+        else:
+            base["desc_tpl"] = f"Upptäck {{title}} hos {brand}. Snabb leverans och hög kvalitet."
+            base["alt_suffix"] = f" – {brand} produktbild"
+            base["alt_fallback"] = f"{brand} {topic_fallback} produktbild"
         return base
     return {
         "brand_suffix": f" | {brand}",

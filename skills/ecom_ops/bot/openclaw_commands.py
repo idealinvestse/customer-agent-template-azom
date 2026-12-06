@@ -510,11 +510,20 @@ def cmd_context(ctx: CommandContext) -> str:
     digest_line = digest.replace("\n", " · ")[:200] if digest else "(none)"
     sticky_order = ctx.session.get("last_order_id") or "(none)"
     sticky_case = ctx.session.get("last_case_id8") or "(none)"
+    wp_ctx = ctx.session.get("wp_ops_context")
+    wp_site = (
+        str(wp_ctx.get("site_id") or "").strip()
+        if isinstance(wp_ctx, dict)
+        else ""
+    ) or "(none)"
+    last_market = str(ctx.session.get("last_market") or "").strip() or "(none)"
     return (
         f"Context\n"
         f"flow: {flow or 'idle'}\n"
         f"turns: {n_msg}\n"
         f"model: {model}\n"
+        f"wp_site: {wp_site}\n"
+        f"last_market: {last_market}\n"
         f"last_order_id: {sticky_order}\n"
         f"last_case_id8: {sticky_case}\n"
         f"last_product_id: {ctx.session.get('last_product_id') or '(none)'}\n"

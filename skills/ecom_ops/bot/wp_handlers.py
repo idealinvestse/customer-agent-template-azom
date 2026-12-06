@@ -1237,8 +1237,8 @@ def _resolve_explicit_wp_site_arg(raw_arg: str) -> str:
         resolved = resolve_site_id_from_text(cand)
         if resolved:
             return resolved
-    except Exception:
-        pass
+    except Exception as exc:
+        log.debug("wp site alias lookup skipped (%s)", type(exc).__name__)
     return cand
 
 
@@ -1269,7 +1269,7 @@ def handle_wp_changes_command(
     rows = list((res.data or {}).get("changes") or [])
     if not rows:
         if explicit_site:
-            shown = svc.show_site(explicit_site, actor=actor)
+            shown = svc.show_site(site_id or explicit_site, actor=actor)
             if not shown.ok and (shown.data or {}).get("error_class") == "UnknownSite":
                 return BotReply(text=f"Okänd WordPress-sajt: {explicit_site}.")
         scope = f" för {site_id}" if site_id else ""
@@ -1649,6 +1649,13 @@ def handle_wp_context_command(
                 "wp_review_hashes",
                 "wp_staging_review_hashes",
                 "active_wp_review",
+                "last_market",
+                "task_scratchpad",
+                "last_order_id",
+                "last_product_id",
+                "last_page_id",
+                "last_post_id",
+                "order_list_shown",
             ),
         )
         return BotReply(text="WordPress-sajtkontexten är rensad.")
@@ -1756,11 +1763,7 @@ def handle_wp_context_command(
         prev_site = str(prev_ctx.get("site_id") or "").strip() if isinstance(prev_ctx, dict) else ""
         prev_rev = prev_session.get("active_wp_review")
         prev_rev_site = str(prev_rev.get("site_id") or "").strip() if isinstance(prev_rev, dict) else ""
-        pop_keys: tuple[str, ...] = ()
-        if (prev_site and prev_site != output.site_id) or (
-            prev_rev_site and prev_rev_site != output.site_id
-        ):
-            pop_keys = ("wp_review_hashes", "active_wp_review")
+        prev_market = str(prev_session.get("last_market") or "").strip().lower()
         site_market = ""
         try:
             from ecom_ops.wp_ops.registry import load_sites, site_by_id
@@ -1768,8 +1771,27 @@ def handle_wp_context_command(
             site_obj = site_by_id(load_sites(apply_overlay=False), output.site_id)
             if site_obj is not None:
                 site_market = site_obj.resolved_market()
-        except Exception:
+        except Exception as exc:
+            log.debug("wp use market lookup skipped (%s)", type(exc).__name__)
             site_market = ""
+        pop_keys: tuple[str, ...] = ()
+        if (
+            (prev_site and prev_site != output.site_id)
+            or (prev_rev_site and prev_rev_site != output.site_id)
+            or (prev_market and site_market and prev_market != site_market)
+        ):
+            pop_keys = (
+                "wp_review_hashes",
+                "wp_staging_review_hashes",
+                "active_wp_review",
+                "task_scratchpad",
+                "last_order_id",
+                "last_product_id",
+                "last_page_id",
+                "last_post_id",
+                "order_list_shown",
+                "pending_action",
+            )
         session_updates: dict[str, Any] = {"wp_ops_context": context}
         if site_market:
             session_updates["last_market"] = site_market

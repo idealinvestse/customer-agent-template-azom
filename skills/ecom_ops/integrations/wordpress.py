@@ -403,6 +403,54 @@ def _make_live_transport(timeout: float) -> RequestsTransport:
 # --------------------------------------------------------------------------- #
 
 
+def _wp_domain_env_tag(domain: str | None) -> str:
+    """Normalize an explicit market/domain value into its uppercase env tag (e.g. ``'DK'``)."""
+    raw = str(domain or "").strip()
+    if not raw:
+        return ""
+    from ecom_ops.config import _normalize_market_domain
+
+    norm = _normalize_market_domain(raw)
+    if norm in {"no", "se", "dk", "fi"}:
+        return norm.upper()
+    for mkt in ("no", "se", "dk", "fi"):
+        if norm in {f"azom-{mkt}", f"azom_{mkt}", f"azom{mkt}"}:
+            return mkt.upper()
+    return "".join(ch if ch.isalnum() else "_" for ch in norm.upper()).strip("_")
+
+
+def _allow_unscoped_wp_fallback(*, base_url: str, dom_tag: str) -> bool:
+    """Refuse unscoped ``WP_USERNAME``/``WP_APP_PASSWORD`` fallback in multi-site or staging contexts."""
+    if not dom_tag:
+        return True
+    from urllib.parse import urlparse
+
+    host = (urlparse(base_url).hostname or "").strip().lower()
+    if host.startswith("staging.") or ".staging." in host:
+        return False
+    for unscoped_key in ("WP_BASE_URL", "WOO_BASE_URL"):
+        unscoped_url = get_env(unscoped_key, "").strip()
+        if unscoped_url:
+            unscoped_host = (urlparse(unscoped_url).hostname or "").strip().lower()
+            if unscoped_host and host and unscoped_host != host:
+                return False
+    other_markets = {"NO", "SE", "DK", "FI"} - {dom_tag}
+    for other in other_markets:
+        if (
+            get_env(f"WP_USERNAME_{other}", "").strip()
+            or get_env(f"WORDPRESS_USERNAME_{other}", "").strip()
+            or get_env(f"WP_APP_PASSWORD_{other}", "").strip()
+            or get_env(f"WORDPRESS_APP_PASSWORD_{other}", "").strip()
+            or get_env(f"WP_BASE_URL_{other}", "").strip()
+            or get_env(f"WOO_BASE_URL_{other}", "").strip()
+        ):
+            return False
+    for key, val in os.environ.items():
+        if key.startswith("WP_SECRET_") and str(val or "").strip():
+            return False
+    return True
+
+
 class WordPressClient:
     """WordPress REST API client (/wp-json/wp/v2/).
 
@@ -423,9 +471,9 @@ class WordPressClient:
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.domain = domain
-        dom_tag = str(domain or "").strip().lower().lstrip(".").rsplit(".", 1)[-1].upper()
+        dom_tag = _wp_domain_env_tag(domain)
         dom_user = (
-            (get_env(f"WP_USERNAME_{dom_tag}", "") or get_env(f"WORDPRESS_USERNAME_{dom_tag}", ""))
+            (get_env(f"WP_USERNAME_{dom_tag}", "") or get_env(f"WORDPRESS_USERNAME_{dom_tag}", "")).strip()
             if dom_tag
             else ""
         )
@@ -433,22 +481,53 @@ class WordPressClient:
             (
                 get_env(f"WP_APP_PASSWORD_{dom_tag}", "")
                 or get_env(f"WORDPRESS_APP_PASSWORD_{dom_tag}", "")
-            )
+            ).strip()
             if dom_tag
             else ""
         )
-        self.username = (
-            username or dom_user or get_env("WP_USERNAME", "") or get_env("WORDPRESS_USERNAME", "")
-        )
-        self.app_password = (
-            app_password
-            or dom_pass
-            or get_env("WP_APP_PASSWORD", "")
-            or get_env("WORDPRESS_APP_PASSWORD", "")
-        )
         self.transport = transport or _make_live_transport(timeout)
         self.timeout = float(timeout)
-        if getattr(self.transport, "requires_auth", True):
+        requires_auth = bool(getattr(self.transport, "requires_auth", True))
+
+        if username or app_password:
+            self.username = (username or "").strip()
+            self.app_password = (app_password or "").strip()
+        elif dom_tag:
+            if dom_user and dom_pass:
+                self.username = dom_user
+                self.app_password = dom_pass
+            elif dom_user or dom_pass:
+                self.username = ""
+                self.app_password = ""
+                if requires_auth:
+                    raise SecurityError(
+                        f"Incomplete WordPress credentials for domain {dom_tag}: "
+                        f"both WP_USERNAME_{dom_tag} and WP_APP_PASSWORD_{dom_tag} are required"
+                    )
+            elif _allow_unscoped_wp_fallback(base_url=self.base_url, dom_tag=dom_tag):
+                self.username = (
+                    get_env("WP_USERNAME", "") or get_env("WORDPRESS_USERNAME", "")
+                ).strip()
+                self.app_password = (
+                    get_env("WP_APP_PASSWORD", "") or get_env("WORDPRESS_APP_PASSWORD", "")
+                ).strip()
+            else:
+                self.username = ""
+                self.app_password = ""
+                if requires_auth:
+                    raise SecurityError(
+                        f"WP_USERNAME_{dom_tag} and WP_APP_PASSWORD_{dom_tag} "
+                        f"are required for domain {dom_tag} (refusing cross-site fallback)"
+                    )
+        else:
+            self.username = (
+                get_env("WP_USERNAME", "") or get_env("WORDPRESS_USERNAME", "")
+            ).strip()
+            self.app_password = (
+                get_env("WP_APP_PASSWORD", "") or get_env("WORDPRESS_APP_PASSWORD", "")
+            ).strip()
+
+        if requires_auth:
             if not self.username or not self.app_password:
                 raise SecurityError(
                     "WP_USERNAME and WP_APP_PASSWORD are required for WordPress REST"

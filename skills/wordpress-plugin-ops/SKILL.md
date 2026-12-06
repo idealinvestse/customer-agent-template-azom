@@ -22,7 +22,7 @@ See `docs/WP_SKILL_GUARDRAILS.md` for full shared loop budgets, untrusted-bytes 
 - **Fail-closed process-env gates (all default OFF except staging-first/safety policies, protected from dashboard env overlays):**
   - `AZOM_USE_MOCK=0` required for any live eligibility (`1` = deterministic mock mode).
   - `AZOM_WP_BRIDGE_ENABLED=1` — HMAC-authenticated `azom-ops-bridge` REST calls.
-  - `AZOM_WP_STAGING_DEPLOY_ENABLED=1` — allow Oscar HITL deploys to paired staging mirrors (`staging.azom.no`), guarded by `AZOM_WP_STAGING_SAFETY_REQUIRED=1` (default ON) and `AZOM_WP_STAGING_FIRST_REQUIRED=1` (default ON — all `wr-*` sandbox changes must pass staging mirror + human sign-off before production promotion; inspect with `wp_staging_status`).
+  - `AZOM_WP_STAGING_DEPLOY_ENABLED=1` — allow Oscar HITL deploys to paired staging mirrors (`staging.azom.no` / `staging.azom.dk`), guarded by `AZOM_WP_STAGING_SAFETY_REQUIRED=1` (default ON) and `AZOM_WP_STAGING_FIRST_REQUIRED=1` (default ON — all `wr-*` sandbox changes must pass staging mirror + human sign-off before production promotion; inspect with `wp_staging_status`).
   - `AZOM_WP_PLUGIN_UPDATES_ENABLED=1` — execute approved `plu-*` plugin update plans.
   - `AZOM_WP_AUTOUPDATE_WRITE_ENABLED=1` — execute approved `pau-*` auto-update policy plans.
   - `AZOM_WP_RESTORE_ENABLED=1` — execute approved `plr-*` rollback or quarantine plans.

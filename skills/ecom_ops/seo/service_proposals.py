@@ -707,7 +707,7 @@ class SeoProposalsMixin:
         target_id: str | int,
         proposed: dict[str, Any],
         summary: str = "",
-        market: str = "no",
+        market: str | None = None,
         taxonomy: str | None = None,
     ) -> dict[str, Any]:
         """Create an immutable, SHA-256-pinned SEO fix plan (``seom-*``) — never executes."""
@@ -758,8 +758,11 @@ class SeoProposalsMixin:
                     f"Invalid taxonomy {taxonomy!r} for target_type='term'. Allowed: ['product_cat', 'product_tag']"
                 )
 
-        mkt = _svc_attr("normalize_market", normalize_market)(market)
-        site = self._resolve_site(site_id, market=mkt)
+        site = self._resolve_site(site_id, market=market)
+        raw_mkt = str(market or "").strip().lower()
+        if not raw_mkt and hasattr(site, "resolved_market") and callable(site.resolved_market):
+            raw_mkt = str(site.resolved_market() or "").strip().lower()
+        mkt = _svc_attr("normalize_market", normalize_market)(raw_mkt or "no")
 
         before, before_sha = self._fetch_current_target_state(
             site,
@@ -905,7 +908,7 @@ class SeoProposalsMixin:
         try:
             site = self._resolve_site(
                 str(initial_plan["site_id"]),
-                market=str(initial_plan.get("market") or "no"),
+                market=initial_plan.get("market") or None,
             )
         except Exception as exc:
             return _err(type(exc).__name__, str(exc)[:200])
@@ -959,7 +962,11 @@ class SeoProposalsMixin:
 
             live_calls = gate_reason == "live"
             bridge = self._get_bridge(site)
-            plan_market = str(plan.get("market") or "no")
+            plan_market = (
+                str(plan.get("market") or "").strip().lower()
+                or (site.resolved_market() if hasattr(site, "resolved_market") and callable(site.resolved_market) else "")
+                or "no"
+            )
 
             has_bridge_media = bridge is not None and hasattr(bridge, "seo_update_media")
             has_bridge_meta = bridge is not None and hasattr(bridge, "seo_update_meta")
@@ -1603,7 +1610,7 @@ class SeoProposalsMixin:
         try:
             site = self._resolve_site(
                 str(initial["site_id"]),
-                market=str(initial.get("market") or "no"),
+                market=initial.get("market") or None,
             )
         except Exception as exc:
             return _err(type(exc).__name__, str(exc)[:200], batch_obj=initial)
@@ -1666,7 +1673,11 @@ class SeoProposalsMixin:
 
             live_calls = gate_reason == "live"
             bridge = self._get_bridge(site)
-            batch_market = str(batch.get("market") or "no")
+            batch_market = (
+                str(batch.get("market") or "").strip().lower()
+                or (site.resolved_market() if hasattr(site, "resolved_market") and callable(site.resolved_market) else "")
+                or "no"
+            )
             has_bridge_meta = bridge is not None and hasattr(bridge, "seo_update_meta")
             has_bridge_media = bridge is not None and hasattr(bridge, "seo_update_media")
 
@@ -2124,7 +2135,7 @@ class SeoProposalsMixin:
         site_id: str,
         *,
         items: list[dict[str, Any]],
-        market: str = "no",
+        market: str | None = None,
         summary: str = "",
         actor: str = "jonatan",
         source_ref: str = "",
@@ -2141,8 +2152,11 @@ class SeoProposalsMixin:
         if len(items) > 200:
             raise ValueError("items batch exceeds maximum of 200 entries")
 
-        mkt = _svc_attr("normalize_market", normalize_market)(market)
-        site = self._resolve_site(site_id, market=mkt)
+        site = self._resolve_site(site_id, market=market)
+        raw_mkt = str(market or "").strip().lower()
+        if not raw_mkt and hasattr(site, "resolved_market") and callable(site.resolved_market):
+            raw_mkt = str(site.resolved_market() or "").strip().lower()
+        mkt = _svc_attr("normalize_market", normalize_market)(raw_mkt or "no")
 
         pinned_items: list[dict[str, Any]] = []
         hash_items: list[dict[str, Any]] = []
@@ -2336,7 +2350,7 @@ class SeoProposalsMixin:
         *,
         rules: list[dict[str, Any]],
         mode: str = "merge",
-        market: str = "no",
+        market: str | None = None,
         summary: str = "",
         actor: str = "jonatan",
     ) -> dict[str, Any]:
@@ -2346,8 +2360,11 @@ class SeoProposalsMixin:
         if clean_mode not in {"merge", "replace"}:
             raise ValueError("mode must be 'merge' or 'replace'")
         clean_rules = self._validate_redirect_rules(rules)
-        mkt = _svc_attr("normalize_market", normalize_market)(market)
-        site = self._resolve_site(site_id, market=mkt)
+        site = self._resolve_site(site_id, market=market)
+        raw_mkt = str(market or "").strip().lower()
+        if not raw_mkt and hasattr(site, "resolved_market") and callable(site.resolved_market):
+            raw_mkt = str(site.resolved_market() or "").strip().lower()
+        mkt = _svc_attr("normalize_market", normalize_market)(raw_mkt or "no")
 
         bridge = self._get_bridge(site)
         before_provider = "none"
@@ -2477,7 +2494,7 @@ class SeoProposalsMixin:
 
         site = self._resolve_site(
             str(initial["site_id"]),
-            market=str(initial.get("market") or "no"),
+            market=initial.get("market") or None,
         )
         with hold_site_fn(site.id):
             plan = self.store.get_redirect_plan(plan_id)

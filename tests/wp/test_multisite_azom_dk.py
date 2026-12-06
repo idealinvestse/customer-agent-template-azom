@@ -13,15 +13,26 @@ from ecom_ops.bot.seo_handlers import _resolve_site_and_market
 from ecom_ops.bot.shop_intel_handlers import _resolve_site_id
 from ecom_ops.bot.wp_handlers import _active_wp_site_id, handle_wp_context_command
 from ecom_ops.integrations.woocommerce import woo_client_for_site
+from ecom_ops.integrations.wp.bridge_client import (
+    BridgeEnvironmentMismatch,
+    WpBridgeClient,
+)
 from ecom_ops.integrations.wp.component_reads import wp_client_for_site
 from ecom_ops.wp_ops.change_ledger import resolve_ledger_site_id
 from ecom_ops.wp_ops.models import parse_site
 from ecom_ops.wp_ops.registry import (
     load_sites,
+    paired_production_site,
+    paired_staging_site,
     resolve_site_id_from_text,
     site_by_id,
     site_for_market,
 )
+from ecom_ops.wp_ops.review.preview_coordinator import _shared_baseline_cache_dir
+from ecom_ops.wp_ops.rollback_service import ChangeRollbackService
+from ecom_ops.wp_ops.tools.catalog import infer_site_currency
+from ecom_ops.wp_ops.tools.pages import handle_build_sample_data
+from ecom_ops.wp_ops.tools.types import ToolContext
 
 ROOT = Path(__file__).resolve().parents[2]
 LIVE_REGISTRY = ROOT / "config" / "wp_sites.yaml"
@@ -138,9 +149,22 @@ def test_resolve_site_id_from_text_uses_aliases_and_rejects_ambiguity() -> None:
         == "azom-dk"
     )
     assert resolve_site_id_from_text("kolla plugins på azom.dk", path=LIVE_REGISTRY) == "azom-dk"
-    assert resolve_site_id_from_text("uppdatera danska sajten", path=LIVE_REGISTRY) == "azom-dk"
+    assert resolve_site_id_from_text("hur går det i danmark?", path=LIVE_REGISTRY) == "azom-dk"
     assert resolve_site_id_from_text("kolla ordrar på azom.no", path=LIVE_REGISTRY) == "azom-no"
     assert resolve_site_id_from_text("hur ser norge ut?", path=LIVE_REGISTRY) == "azom-no"
+    # Bare language adjectives must NOT trigger a session/site hijack
+    assert (
+        resolve_site_id_from_text(
+            "Byt ut den norska texten på köpknappen", path=LIVE_REGISTRY
+        )
+        == ""
+    )
+    assert (
+        resolve_site_id_from_text(
+            "Översätt produkttiteln till danska", path=LIVE_REGISTRY
+        )
+        == ""
+    )
     # Ambiguous mention of two sites returns empty string
     assert (
         resolve_site_id_from_text("jämför azom.no och azom.dk", path=LIVE_REGISTRY) == ""
@@ -238,3 +262,190 @@ def test_seo_shop_intel_and_chat_agent_respect_last_market_and_aliases(
     # Default shop intel site honors market="dk" even on azomdk.staging.intelliserve.se
     assert chat_agent._resolve_default_shop_intel_site(market="dk") == "azom-dk"
     assert chat_agent._resolve_default_shop_intel_site(site_id="azom-dk") == "azom-dk"
+
+
+def test_azom_dk_staging_mirror_pairing_and_alias_hygiene() -> None:
+    sites = load_sites(LIVE_REGISTRY, apply_overlay=False)
+    dk_prod = site_by_id(sites, "azom-dk")
+    dk_stg = site_by_id(sites, "azom-dk-staging")
+    no_prod = site_by_id(sites, "azom-no")
+    assert dk_prod is not None and dk_stg is not None and no_prod is not None
+    assert dk_prod.staging_site_id == "azom-dk-staging"
+    assert dk_stg.production_site_id == "azom-dk"
+    assert dk_stg.environment == "staging"
+    assert dk_stg.resolved_market() == "dk"
+    assert dk_stg.secret_ref == "WP_SECRET_AZOM_DK_STAGING"
+    assert paired_staging_site(sites, "azom-dk") == dk_stg
+    assert paired_production_site(sites, "azom-dk-staging") == dk_prod
+    assert dk_prod.aliases == ("azom.dk", "danmark")
+    assert no_prod.aliases == ("azom.no", "norge")
+
+
+def test_infer_site_currency_uses_resolved_market_before_se_tld() -> None:
+    sites = load_sites(LIVE_REGISTRY, apply_overlay=False)
+    azom_dk = site_by_id(sites, "azom-dk")
+    azom_no = site_by_id(sites, "azom-no")
+    assert azom_dk is not None and azom_no is not None
+    # azom-dk has canonical_url https://azomdk.staging.intelliserve.se (.se TLD)
+    assert infer_site_currency(azom_dk) == "DKK"
+    assert infer_site_currency(azom_dk, "1 490 kr") == "DKK"
+    assert infer_site_currency(azom_no) == "NOK"
+    # Explicit currency in price_text still wins
+    assert infer_site_currency(azom_dk, "99 EUR") == "EUR"
+
+
+def test_wp_build_sample_data_localizes_danish_strings_for_azom_dk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AZOM_USE_MOCK", "1")
+    sites = load_sites(LIVE_REGISTRY, apply_overlay=False)
+    azom_dk = site_by_id(sites, "azom-dk")
+    assert azom_dk is not None
+
+    class _FakeTools:
+        def _site_for_preview(self, _site_id: str, _actor: str):
+            return azom_dk, None
+
+        def _parse_numeric_price(self, raw):
+            try:
+                return float(str(raw).split()[0])
+            except (TypeError, ValueError):
+                return None
+
+        def _list_products(self, _site_id: str, _args: dict, *, actor: str):
+            return SimpleNamespace(
+                data={
+                    "ok": True,
+                    "products": [
+                        {
+                            "id": 101,
+                            "name": "Trådløs CarPlay Skærm",
+                            "price": "1490",
+                            "currency": "",
+                            "image_url": "https://azomdk.staging.intelliserve.se/img.jpg",
+                        }
+                    ],
+                    "live_calls": False,
+                }
+            )
+
+        def _list_pages(self, _site_id: str, _args: dict, *, actor: str):
+            return SimpleNamespace(data={"ok": True, "pages": [], "live_calls": False})
+
+    out = handle_build_sample_data(
+        _FakeTools(),
+        ToolContext(site_id="azom-dk", actor="jonatan"),
+        {"scenario": "thankyou", "product_count": 1},
+    )
+    assert out.data["ok"] is True
+    assert out.data["currency"] == "DKK"
+    cust = out.data["sample_customer"]
+    order = out.data["sample_order"]
+    assert cust["shipping_address"] == "Eksempelgade 1, 2100 København Ø"
+    assert order["shipping"] == "0 DKK (Fri fragt)"
+    assert order["shipping_method"] == "Standardlevering 1–3 hverdage (eksempel)"
+    assert order["payment_method"] == "MobilePay / Kort"
+
+
+def test_rollback_service_wp_client_matches_resolved_market_not_se_tld(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AZOM_USE_MOCK", "0")
+    monkeypatch.setenv("WP_SECRET_AZOM_DK", "dk_site_user:dk_site_pass")
+    monkeypatch.setenv("WP_USERNAME_DK", "dk_env_user")
+    monkeypatch.setenv("WP_APP_PASSWORD_DK", "dk_env_pass")
+    monkeypatch.setenv("WP_USERNAME_SE", "se_env_user")
+    monkeypatch.setenv("WP_APP_PASSWORD_SE", "se_env_pass")
+
+    sites = load_sites(LIVE_REGISTRY, apply_overlay=False)
+    azom_dk = site_by_id(sites, "azom-dk")
+    assert azom_dk is not None
+
+    # 1. Per-site WP_SECRET_AZOM_DK is chosen for domain="dk" despite .intelliserve.se host
+    client_per_site = ChangeRollbackService._wp_client(azom_dk, domain="dk", use_mock=False)
+    assert client_per_site.base_url == "https://azomdk.staging.intelliserve.se"
+    assert client_per_site.username == "dk_site_user"
+
+    # 2. When WP_SECRET_AZOM_DK is absent, fallback passes base_url=site.canonical_url + domain="dk"
+    monkeypatch.delenv("WP_SECRET_AZOM_DK", raising=False)
+    client_fallback = ChangeRollbackService._wp_client(azom_dk, domain="dk", use_mock=False)
+    assert client_fallback.base_url == "https://azomdk.staging.intelliserve.se"
+    assert client_fallback.username == "dk_env_user"
+    assert client_fallback.domain == "dk"
+
+    # 3. domain="se" must NOT falsely match azom-dk's .intelliserve.se host
+    monkeypatch.setenv("WP_SECRET_AZOM_DK", "dk_site_user:dk_site_pass")
+    client_se = ChangeRollbackService._wp_client(azom_dk, domain="se", use_mock=False)
+    assert client_se.username == "se_env_user"
+    assert client_se.base_url != "https://azomdk.staging.intelliserve.se"
+
+
+def test_bridge_client_surfaces_env_mismatch_and_blocks_staging_hitting_prod() -> None:
+    class _FakeLiveTransport:
+        is_mock = False
+
+        def __init__(self, base_url: str, response: dict) -> None:
+            self.base_url = base_url
+            self._response = response
+
+        def call(self, _method: str, _route: str, **_kwargs):
+            return dict(self._response)
+
+    # Prod site hitting remote staging pre-launch: health() succeeds with mismatch metadata
+    prod_client = WpBridgeClient(
+        site_id="azom-dk",
+        transport=_FakeLiveTransport(
+            "https://azomdk.staging.intelliserve.se",
+            {
+                "ok": True,
+                "home_host": "azomdk.staging.intelliserve.se",
+                "wp_environment_type": "staging",
+                "bridge_env": "staging",
+            },
+        ),
+        expected_host="azomdk.staging.intelliserve.se",
+        expected_environment="production",
+    )
+    health_res = prod_client.health(require_host=True)
+    assert health_res["ok"] is True
+    assert health_res["environment_mismatch"] is True
+    assert health_res["expected_environment"] == "production"
+    assert health_res["remote_environment"] == "staging"
+
+    # Staging site accidentally hitting live production: staging_safety() fails closed!
+    stg_client = WpBridgeClient(
+        site_id="azom-dk-staging",
+        transport=_FakeLiveTransport(
+            "https://staging.azom.dk",
+            {
+                "ok": True,
+                "home_host": "staging.azom.dk",
+                "wp_environment_type": "production",
+                "bridge_env": "production",
+                "safe_for_staging_deploy": False,
+            },
+        ),
+        expected_host="staging.azom.dk",
+        expected_environment="staging",
+    )
+    with pytest.raises(BridgeEnvironmentMismatch):
+        stg_client.staging_safety()
+
+
+def test_shared_baseline_cache_dir_isolates_site_host_across_cutover(tmp_path: Path) -> None:
+    pre = _shared_baseline_cache_dir(
+        tmp_path,
+        "azom-dk",
+        clean_path="/",
+        full_page=False,
+        site_host="azomdk.staging.intelliserve.se",
+    )
+    post = _shared_baseline_cache_dir(
+        tmp_path,
+        "azom-dk",
+        clean_path="/",
+        full_page=False,
+        site_host="azom.dk",
+    )
+    assert pre is not None and post is not None
+    assert pre != post

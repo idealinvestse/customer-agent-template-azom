@@ -152,6 +152,7 @@ class ProductDescService:
         telemetry: Telemetry | None = None,
         escalation: EscalationService | None = None,
     ) -> None:
+        self._woo_injected = woo is not None
         self.woo = woo or client_from_env(use_mock=None)
         self.generator = generator  # None → model router, else template fallback
         self.telemetry = telemetry or default_telemetry
@@ -303,14 +304,25 @@ class ProductDescService:
                 "generate a draft first and review before publishing."
             )
 
+        from ecom_ops.order_context import woo_domain_from_market
+
         site = validate_site(site)
         actor_obj = actor if isinstance(actor, Actor) else resolve_actor(actor)
         lang = re.sub(r"[^a-z]", "", language.lower())[:5] or "sv"
+        eff_domain = domain or woo_domain_from_market(site)
+        if not eff_domain and site.startswith(("azom-", "azom_")):
+            cand = site[5:]
+            if cand in {"se", "no", "dk", "fi"}:
+                eff_domain = cand
         woo_client = self.woo
-        if domain and woo_client is not None and getattr(woo_client, "domain", None) != domain:
+        if (
+            (domain or (eff_domain and not self._woo_injected))
+            and woo_client is not None
+            and getattr(woo_client, "domain", None) != eff_domain
+        ):
             from ecom_ops.integrations.woocommerce import client_from_env
 
-            woo_client = client_from_env(use_mock=None, domain=domain)
+            woo_client = client_from_env(use_mock=None, domain=eff_domain)
 
         try:
             require_permission(actor_obj, Permission.PRODUCT_DESC_WRITE)
@@ -357,7 +369,7 @@ class ProductDescService:
                 features_s,
                 lang,
                 site=site,
-                domain=domain or getattr(woo_client, "domain", None),
+                domain=eff_domain or getattr(woo_client, "domain", None),
                 allow_llm=allow_llm,
                 research_context=research_context if research_applied else None,
             )
@@ -378,7 +390,7 @@ class ProductDescService:
                 from ecom_ops.wp_ops.change_ledger import resolve_ledger_site_id, safe_record_change
                 from ecom_ops.wp_ops.config import is_mock_mode
 
-                woo_domain = domain or getattr(woo_client, "domain", None)
+                woo_domain = eff_domain or getattr(woo_client, "domain", None)
                 if not woo_domain and site in {"azom.no", "azom.se", "azom.dk", "no", "se", "dk"}:
                     woo_domain = site.removeprefix("azom.")
                 safe_record_change(

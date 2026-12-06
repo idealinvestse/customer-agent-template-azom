@@ -529,13 +529,18 @@ def _shared_baseline_cache_dir(
     *,
     clean_path: str,
     full_page: bool,
+    site_host: str = "",
 ) -> Path | None:
     clean_site = str(site_id or "").strip()
     if not clean_site or "/" in clean_site or "\\" in clean_site or ".." in clean_site:
         return None
-    digest = hashlib.sha256(
-        f"{clean_path}|full={1 if full_page else 0}".encode("utf-8", errors="replace")
-    ).hexdigest()[:24]
+    norm_host = str(site_host or "").strip().lower().rstrip(".")
+    key_material = (
+        f"{norm_host}|{clean_path}|full={1 if full_page else 0}"
+        if norm_host
+        else f"{clean_path}|full={1 if full_page else 0}"
+    )
+    digest = hashlib.sha256(key_material.encode("utf-8", errors="replace")).hexdigest()[:24]
     root = (Path(data_dir) / "wp_preview_cache").resolve()
     target = (root / clean_site / digest).resolve()
     try:
@@ -566,9 +571,17 @@ def _save_shared_live_baseline(
     *,
     clean_path: str,
     full_page: bool,
+    site_host: str = "",
 ) -> None:
     """Persist reusable ``live-{desktop,mobile}.png`` in ``data_dir/wp_preview_cache/`` for sibling plans."""
-    cache_dir = _shared_baseline_cache_dir(data_dir, site_id, clean_path=clean_path, full_page=full_page)
+    norm_host = str(site_host or "").strip().lower().rstrip(".")
+    cache_dir = _shared_baseline_cache_dir(
+        data_dir,
+        site_id,
+        clean_path=clean_path,
+        full_page=full_page,
+        site_host=norm_host,
+    )
     if cache_dir is None:
         return
     ld = artifact_dir / "live-desktop.png"
@@ -587,12 +600,33 @@ def _save_shared_live_baseline(
         _atomic_write_bytes(cache_dir / "live-desktop.png", ld_bytes)
         _atomic_write_bytes(cache_dir / "live-mobile.png", lm_bytes)
         meta_payload = json.dumps(
-            {"site_id": site_id, "path": clean_path, "full_page": bool(full_page)},
+            {
+                "site_id": site_id,
+                "site_host": norm_host,
+                "path": clean_path,
+                "full_page": bool(full_page),
+            },
             ensure_ascii=False,
         )
         atomic_write_text(cache_dir / "preview.json", meta_payload)
     except OSError:
         pass
+
+
+def _resolve_plan_site_host(plans_obj: Any, site_id: str) -> str:
+    try:
+        from ecom_ops.wp_ops.registry import load_sites, site_by_id
+
+        sites = load_sites(
+            getattr(plans_obj, "registry_path", None),
+            data_dir=getattr(plans_obj, "data_dir", None),
+        )
+        site = site_by_id(sites, site_id)
+        if site is not None and getattr(site, "canonical_url", ""):
+            return (urlparse(str(site.canonical_url)).hostname or "").strip().lower().rstrip(".")
+    except (ValueError, OSError) as exc:
+        logger.debug("preview baseline site_host lookup skipped (%s)", type(exc).__name__)
+    return ""
 
 
 def reusable_live_baseline_dir(
@@ -602,9 +636,11 @@ def reusable_live_baseline_dir(
     *,
     clean_path: str,
     full_page: bool,
+    site_host: str = "",
 ) -> Path | None:
     """Find a recent artifact or cross-plan cache dir with matching ``live-{desktop,mobile}.png``."""
     now_ts = plans_obj._now().timestamp()
+    norm_host = str(site_host or "").strip().lower().rstrip(".") or _resolve_plan_site_host(plans_obj, site_id)
     candidate_dirs: list[Path] = []
     seen_plan_ids: list[str] = [str(plan.get("plan_id") or "")]
     vg = str(plan.get("variant_group") or "").strip()
@@ -625,7 +661,11 @@ def reusable_live_baseline_dir(
             continue
 
     shared_dir = _shared_baseline_cache_dir(
-        plans_obj.data_dir, site_id, clean_path=clean_path, full_page=full_page
+        plans_obj.data_dir,
+        site_id,
+        clean_path=clean_path,
+        full_page=full_page,
+        site_host=norm_host,
     )
     if shared_dir is not None:
         candidate_dirs.append(shared_dir)
@@ -651,10 +691,12 @@ def reusable_live_baseline_dir(
             meta = json.loads(pv_json.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError, UnicodeError):
             continue
+        meta_host = str(meta.get("site_host") or "").strip().lower().rstrip(".") if isinstance(meta, dict) else ""
         if (
             isinstance(meta, dict)
             and str(meta.get("path") or "") == clean_path
             and bool(meta.get("full_page")) is bool(full_page)
+            and (not norm_host or not meta_host or meta_host == norm_host)
         ):
             return art
     return None
@@ -1505,12 +1547,14 @@ def live_preview(
 
     # Persist freshly rendered live baseline PNGs into cross-plan cache for sibling plans.
     if not is_standalone and not is_quick and not reused_baseline:
+        baseline_host = (urlparse(str(site.canonical_url or "")).hostname or "").strip().lower().rstrip(".")
         _save_shared_live_baseline(
             plans_obj.data_dir,
             site_id,
             artifact_dir,
             clean_path=clean_path,
             full_page=clean_full_page,
+            site_host=baseline_host,
         )
 
     precomputed_pixel_diff: float | None = None

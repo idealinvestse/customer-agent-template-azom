@@ -31,15 +31,24 @@ def _facade_attr(name: str, default: Any) -> Any:
 def wp_client_for_site(
     site: Site | None,
     *,
+    use_mock: bool | None = None,
     fallback_to_env: bool = True,
 ) -> WordPressClient | None:
     """Bind a per-site WordPressClient using ``site.secret_ref`` (``user:app_password``).
 
+    When ``use_mock`` is True, returns a mock ``WordPressClient`` bound to
+    ``site.canonical_url`` (if available) without reading live secrets.
     When ``site`` has no valid ``user:app_password`` secret ref, falls back to
     ``wp_client_from_env(use_mock=False)`` if ``fallback_to_env`` is True;
     otherwise returns ``None``.
     """
     from ecom_ops.integrations.wordpress import WordPressClient, wp_client_from_env
+
+    if use_mock is True:
+        return wp_client_from_env(
+            base_url=str(site.canonical_url) if site and site.canonical_url else None,
+            use_mock=True,
+        )
 
     if site is not None:
         from ecom_ops.wp_ops.credentials import bind_credential

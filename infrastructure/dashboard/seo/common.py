@@ -142,9 +142,42 @@ def _parse_bool_flag(raw: Any, *, default: bool = False) -> bool:
     return default
 
 
-def _parse_market(raw: Any, *, default: str = "no") -> str:
-    market = str(raw or default).strip().lower()
-    return market if market in _VALID_MARKETS else default
+def _site_default_market(
+    sites: list[dict[str, str]],
+    site_id: str | None,
+    *,
+    fallback: str = "no",
+) -> str:
+    clean_sid = str(site_id or "").strip().lower()
+    if clean_sid:
+        for row in sites or ():
+            if str(row.get("id") or "").strip().lower() == clean_sid:
+                mkt = str(row.get("market") or "").strip().lower()
+                if mkt in _VALID_MARKETS:
+                    return mkt
+        if clean_sid.endswith(("-dk", "_dk")) or "-dk-" in clean_sid:
+            return "dk"
+        if clean_sid.endswith(("-se", "_se")) or "-se-" in clean_sid:
+            return "se"
+        if clean_sid.endswith(("-no", "_no")) or "-no-" in clean_sid:
+            return "no"
+    return fallback if fallback in _VALID_MARKETS else "no"
+
+
+def _parse_market(
+    raw: Any,
+    *,
+    default: str = "no",
+    sites: list[dict[str, str]] | None = None,
+    site_id: str | None = None,
+) -> str:
+    eff_default = (
+        _site_default_market(sites, site_id, fallback=default)
+        if (sites is not None and site_id)
+        else default
+    )
+    market = str(raw or eff_default).strip().lower()
+    return market if market in _VALID_MARKETS else eff_default
 
 
 def _parse_web_research_form_flag(form: Any) -> bool:
@@ -192,15 +225,27 @@ def _safe_seo_next(raw: str | None, fallback: str) -> str:
 def _load_sites_list() -> list[dict[str, str]]:
     out: list[dict[str, str]] = []
     try:
+        from urllib.parse import urlparse
+
         from ecom_ops.wp_ops.registry import load_sites
 
         for site in load_sites(data_dir=_data_dir()):
+            canonical = str(getattr(site, "canonical_url", "") or "").strip()
+            host = (urlparse(canonical).hostname or "").strip() if canonical else ""
+            domain = host or str(getattr(site, "domain", "") or "").strip()
+            resolved_mkt = (
+                str(site.resolved_market() or "").strip().lower()
+                if callable(getattr(site, "resolved_market", None))
+                else str(getattr(site, "market", "") or "").strip().lower()
+            )
             out.append(
                 {
                     "id": str(site.id),
                     "display_name": str(getattr(site, "display_name", "") or site.id),
                     "environment": str(getattr(site, "environment", "") or "staging"),
-                    "domain": str(getattr(site, "domain", "") or ""),
+                    "domain": domain,
+                    "canonical_url": canonical,
+                    "market": resolved_mkt,
                 }
             )
     except Exception as exc:
@@ -212,6 +257,8 @@ def _load_sites_list() -> list[dict[str, str]]:
                 "display_name": "Mock Staging",
                 "environment": "staging",
                 "domain": "staging.azom.example",
+                "canonical_url": "https://staging.azom.example",
+                "market": "no",
             }
         )
     return out
@@ -434,6 +481,7 @@ def _seo_common_ctx(
         seo_nav_tabs=_seo_nav_tabs(selected_site, active_section, kpis_val),
         sites=sites,
         selected_site=selected_site,
+        selected_site_market=_site_default_market(sites, selected_site),
         selected_site_registered=selected_site in known_site_ids,
         posture=_seo_posture(),
         can_suggest=_can_suggest(actor_obj),
@@ -495,5 +543,6 @@ __all__ = [
     "_seo_nav_tabs",
     "_seo_posture",
     "_seo_service",
+    "_site_default_market",
     "_split_csv_or_lines",
 ]

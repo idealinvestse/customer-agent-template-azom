@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import time  # noqa: F401  # compatibility re-export
 import uuid  # noqa: F401  # compatibility re-export
@@ -218,6 +219,8 @@ from ecom_ops.research.sanitizer import (  # noqa: F401
 from ecom_ops.research.tools import _format_search_hits_text  # noqa: F401
 from ecom_ops.security import validate_order_id
 from ecom_ops.telemetry import default_telemetry  # noqa: F401
+
+log = logging.getLogger(__name__)
 
 _HTTPS_WR_REVIEW_URL_RE = re.compile(
     r"https://[^\s)>\]]+/wp/([a-z][a-z0-9-]{0,62})/reviews/(wr-[a-f0-9]{12})(?:/preview)?(?=[/?#\s)>\]]|$)",
@@ -867,6 +870,13 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
             except Exception:
                 review_plan_row = None
 
+        prev_market = str(session.get("last_market") or "").strip().lower()
+        prev_wp_ctx = session.get("wp_ops_context")
+        prev_ctx_sid = (
+            str(prev_wp_ctx.get("site_id") or "").strip().lower()
+            if isinstance(prev_wp_ctx, dict)
+            else ""
+        )
         if result.sticky_order_id:
             session_updates["last_order_id"] = str(result.sticky_order_id)
         if result.sticky_case_id8:
@@ -895,9 +905,12 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
             session_updates["wp_ops_context"] = result.wp_ops_context
             if "wp_ops_context" in pop_session_keys:
                 pop_session_keys.remove("wp_ops_context")
-            if not result.sticky_market and isinstance(result.wp_ops_context, dict):
+            if isinstance(result.wp_ops_context, dict):
                 ctx_sid = str(result.wp_ops_context.get("site_id") or "").strip().lower()
-                if ctx_sid:
+                site_changed = bool(ctx_sid and ctx_sid != prev_ctx_sid)
+                res_mkt = str(result.sticky_market or "").strip().lower()
+                explicit_market_changed = bool(res_mkt and res_mkt != prev_market)
+                if ctx_sid and (not res_mkt or (site_changed and not explicit_market_changed)):
                     try:
                         from ecom_ops.wp_ops.registry import load_sites, site_by_id
 
@@ -905,8 +918,8 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
                         ctx_mkt = ctx_site_obj.resolved_market() if ctx_site_obj is not None else ""
                         if ctx_mkt:
                             session_updates["last_market"] = ctx_mkt
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        log.debug("wp_ops_context market sync skipped (%s)", type(exc).__name__)
         merged_active_review = getattr(result, "active_wp_review", None)
         if review_plan_id and isinstance(review_plan_row, dict):
             merged_active_review = _merge_active_wp_review(

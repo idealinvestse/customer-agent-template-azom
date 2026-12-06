@@ -54,12 +54,25 @@ def _infer_market(site_url: str | None = None, market: str | None = None) -> str
         if clean in _VALID_MARKETS:
             return clean
     if site_url:
-        host = (urlparse(str(site_url).strip()).hostname or str(site_url)).lower()
-        if host.endswith(".se") or ".se/" in host or "-se" in host:
+        raw_site = str(site_url).strip().lower()
+        host = (urlparse(raw_site).hostname or raw_site).lower()
+        # Check explicit azom-market host/id markers BEFORE generic TLD suffixes
+        # so staging hosts like azomdk.staging.intelliserve.se resolve to "dk", not "se".
+        for mkt in ("dk", "no", "se"):
+            if (
+                host.startswith(f"azom{mkt}.")
+                or host.startswith(f"azom-{mkt}.")
+                or f"-{mkt}" in host
+                or f"_{mkt}" in host
+                or f"azom{mkt}" in raw_site
+                or f"azom-{mkt}" in raw_site
+            ):
+                return mkt
+        if host.endswith(".se") or ".se/" in host:
             return "se"
-        if host.endswith(".dk") or ".dk/" in host or "-dk" in host:
+        if host.endswith(".dk") or ".dk/" in host:
             return "dk"
-        if host.endswith(".no") or ".no/" in host or "-no" in host:
+        if host.endswith(".no") or ".no/" in host:
             return "no"
     return "no"
 
@@ -364,7 +377,7 @@ class GoogleSearchConsoleClient:
         self,
         *,
         site_url: str,
-        market: str = "no",
+        market: str | None = None,
         days: int = 28,
         row_limit: int = 100,
     ) -> dict[str, Any]:
@@ -374,8 +387,12 @@ class GoogleSearchConsoleClient:
 
         clean_days = max(1, min(int(days or 28), 365))
         clean_limit = max(1, min(int(row_limit or 100), 1000))
-        mkt = _infer_market(site_url, market)
-        prop_url = self.property_url or _resolve_property_url(site_url, mkt)
+        explicit_site = str(site_url or "").strip()
+        mkt = _infer_market(explicit_site or None, market)
+        if explicit_site or market:
+            prop_url = _resolve_property_url(explicit_site or None, mkt)
+        else:
+            prop_url = self.property_url or _resolve_property_url(None, mkt)
 
         if self.use_mock:
             base_origin = str(site_url or "").strip()

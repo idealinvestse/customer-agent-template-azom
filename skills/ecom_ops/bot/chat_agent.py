@@ -428,7 +428,7 @@ def _should_inject_general_shop_intel(
     }
     return any(name in store_tools for name, _body in pref.results)
 _MARKET_MENTION_RE = re.compile(
-    r"\b(?:azom\.(?P<tld>no|se|dk|fi)|"
+    r"\b(?:azom[.-](?P<tld>no|se|dk|fi)|"
     r"(?P<name>norge|norway|sverige|sweden|danmark|denmark|finland))\b",
     re.I,
 )
@@ -727,7 +727,7 @@ def tool_lookup_order(order_id: str, *, domain: str | None = None) -> str:
         oid = validate_order_id(order_id)
         woo = client_from_env(use_mock=None, domain=domain)
         order = woo.get_order(oid)
-        block = format_order_context_block(order)
+        block = format_order_context_block(order, domain=domain)
         market_note = f" (marknad: {domain})" if domain else ""
         return (
             f"{block}\n"
@@ -1032,8 +1032,7 @@ def _resolve_default_shop_intel_site(
     mkt = (market or "").strip().lower()
     if mkt and sites:
         matched = site_for_market(sites, mkt, prefer_production=True)
-        if matched is not None:
-            return matched.id
+        return matched.id if matched is not None else None
     if sites:
         return sites[0].id
     return "mock-shop"
@@ -4207,6 +4206,20 @@ def run_chat(
         )
     if site_id:
         context_bits.append(f"site_id={site_id}")
+    active_market = str(pref.sticky_market or sticky_market or "").strip().lower()
+    if not active_market and site_id:
+        try:
+            from ecom_ops.wp_ops.registry import load_sites, site_by_id
+
+            site_meta = site_by_id(load_sites(apply_overlay=False), site_id)
+            if site_meta is not None:
+                active_market = site_meta.resolved_market()
+        except Exception as exc:
+            log.debug("Session market lookup skipped (%s)", type(exc).__name__)
+    if active_market:
+        currency_map = {"no": "NOK", "dk": "DKK", "se": "SEK", "fi": "EUR"}
+        curr = currency_map.get(active_market, "")
+        context_bits.append(f"market={active_market}" + (f" ({curr})" if curr else ""))
     if context_bits:
         ctx_line = "Session context: " + ", ".join(context_bits)
         tool_block = f"{tool_block}\n{ctx_line}".strip() if tool_block else ctx_line

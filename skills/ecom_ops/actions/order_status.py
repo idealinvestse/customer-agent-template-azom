@@ -42,6 +42,7 @@ class OrderStatusService:
         telemetry: Telemetry | None = None,
         escalation: EscalationService | None = None,
     ) -> None:
+        self._woo_injected = woo is not None
         self.woo = woo or client_from_env(use_mock=None)
         self.telemetry = telemetry or default_telemetry
         self.escalation = escalation or default_escalation
@@ -56,11 +57,18 @@ class OrderStatusService:
         note: str | None = None,
         domain: str | None = None,
     ) -> OrderStatusResult:
+        from ecom_ops.order_context import woo_domain_from_market
+
         site = validate_site(site)
         actor_obj = actor if isinstance(actor, Actor) else resolve_actor(actor)
+        eff_domain = domain or woo_domain_from_market(site)
+        if not eff_domain and site.startswith(("azom-", "azom_")):
+            cand = site[5:]
+            if cand in {"se", "no", "dk", "fi"}:
+                eff_domain = cand
         woo = self.woo
-        if domain:
-            woo = client_from_env(use_mock=None, domain=domain)
+        if (domain or (eff_domain and not self._woo_injected)) and getattr(woo, "domain", None) != eff_domain:
+            woo = client_from_env(use_mock=None, domain=eff_domain)
 
         try:
             require_permission(actor_obj, Permission.ORDER_STATUS_UPDATE)
@@ -72,7 +80,7 @@ class OrderStatusService:
                 self.telemetry.record(
                     action="order_status_noop",
                     site=site,
-                    meta={"order_id": oid, "status": new_status, "domain": domain},
+                    meta={"order_id": oid, "status": new_status, "domain": eff_domain},
                 )
                 return OrderStatusResult(
                     ok=True,
@@ -87,7 +95,7 @@ class OrderStatusService:
             from ecom_ops.wp_ops.config import is_mock_mode
 
             safe_record_change(
-                site_id=resolve_ledger_site_id(domain=domain),
+                site_id=resolve_ledger_site_id(domain=eff_domain),
                 environment="staging" if is_mock_mode() else "production",
                 category="order",
                 transport="woo_rest",
@@ -96,7 +104,7 @@ class OrderStatusService:
                 target_ref=f"order:{oid}",
                 before_data={"status": current.status},
                 after_data={"status": updated.status},
-                metadata={"order_id": oid, "domain": domain or ""},
+                metadata={"order_id": oid, "domain": eff_domain or ""},
             )
             self.telemetry.record(
                 action="order_status_update",
@@ -107,7 +115,7 @@ class OrderStatusService:
                     "to": new_status,
                     "actor": actor_obj.name,
                     "note": note,
-                    "domain": domain,
+                    "domain": eff_domain,
                 },
             )
             return OrderStatusResult(

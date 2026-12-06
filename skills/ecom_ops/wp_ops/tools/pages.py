@@ -685,18 +685,28 @@ def handle_build_sample_data(tools: Any, ctx: ToolContext, arguments: dict[str, 
                 + f" {detected_currency}",
             }
         )
+    resolved_market = (
+        site_obj.resolved_market()
+        if hasattr(site_obj, "resolved_market") and callable(site_obj.resolved_market)
+        else ""
+    )
+    is_dk = resolved_market == "dk" or (not resolved_market and detected_currency == "DKK")
+
     free_shipping_threshold = float(profile.free_shipping_threshold)
     shipping_num = 0.0 if subtotal >= free_shipping_threshold else 99.0
     total_num = round(subtotal + shipping_num, 2)
 
     def _fmt_amt(val: float) -> str:
         if val == 0.0:
-            return f"0 {detected_currency} (Fri frakt)"
+            free_label = "Fri fragt" if is_dk else "Fri frakt"
+            return f"0 {detected_currency} ({free_label})"
         s = f"{int(val)}" if float(val).is_integer() else f"{val:.2f}"
         return f"{s} {detected_currency}"
 
     cities = profile.sample_cities or ("Oslo", "Stockholm")
-    if cities == ("Oslo", "Stockholm"):
+    if is_dk:
+        shipping_addr = "Eksempelgade 1, 2100 København Ø"
+    elif cities == ("Oslo", "Stockholm"):
         shipping_addr = (
             "Exempelgatan 1, 0150 Oslo" if detected_currency == "NOK" else "Exempelgatan 1, 111 22 Stockholm"
         )
@@ -721,7 +731,7 @@ def handle_build_sample_data(tools: Any, ctx: ToolContext, arguments: dict[str, 
 
     order_prefix = (profile.sample_order_prefix or "AZ-TEST").strip()
     sample_customer = {
-        "name": "Test Kund",
+        "name": "Test Kunde" if is_dk else "Test Kund",
         "email": "test@example.invalid",
         "shipping_address": shipping_addr,
         "contains_real_pii": False,
@@ -729,9 +739,13 @@ def handle_build_sample_data(tools: Any, ctx: ToolContext, arguments: dict[str, 
     sample_order = {
         "order_number": f"{order_prefix}-1042",
         "order_date": wall_clock.now().strftime("%Y-%m-%d"),
-        "status": "Behandlas (exempel)",
-        "payment_method": "Klarna / Kort (exempel)",
-        "shipping_method": "Standardleverans 2–4 vardagar (exempel)",
+        "status": "Behandles (eksempel)" if is_dk else "Behandlas (exempel)",
+        "payment_method": "MobilePay / Kort" if is_dk else "Klarna / Kort (exempel)",
+        "shipping_method": (
+            "Standardlevering 1–3 hverdage (eksempel)"
+            if is_dk
+            else "Standardleverans 2–4 vardagar (exempel)"
+        ),
         "currency": detected_currency,
         "subtotal": _fmt_amt(subtotal),
         "shipping": _fmt_amt(shipping_num),

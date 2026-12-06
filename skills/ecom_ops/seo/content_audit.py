@@ -93,15 +93,22 @@ def _significant_tokens(text: str) -> set[str]:
     return {t for t in raw_tokens if len(t) >= 3 and t not in _NORDIC_STOPWORDS}
 
 
-def _suggest_alt_from_media(item: dict[str, Any]) -> str:
+def _meta_locale(market: str) -> dict[str, str]:
+    from ecom_ops.seo.planner import _batch_meta_locale
+
+    return _batch_meta_locale(normalize_market(market))
+
+
+def _suggest_alt_from_media(item: dict[str, Any], *, market: str = "no") -> str:
+    loc = _meta_locale(market)
     title = " ".join(str(item.get("title") or "").strip().split())
     filename = str(item.get("filename") or "").rsplit(".", 1)[0]
     cleaned_file = " ".join(re.sub(r"[-_]+", " ", filename).split()).strip()
     if title and not is_generic_alt(title):
-        return f"{title} – Azom produktbild"[:ALT_TEXT_MAX]
+        return f"{title}{loc['alt_suffix']}"[:ALT_TEXT_MAX]
     if cleaned_file and not is_generic_filename(filename):
-        return f"{cleaned_file.capitalize()} – Azom"[:ALT_TEXT_MAX]
-    return "Azom trådlös CarPlay-produkt monterad i bil"
+        return f"{cleaned_file.capitalize()}{loc['alt_suffix']}"[:ALT_TEXT_MAX]
+    return loc["alt_fallback"][:ALT_TEXT_MAX]
 
 
 # --------------------------------------------------------------------------- #
@@ -114,8 +121,11 @@ def audit_entities_on_page(
     *,
     categories: list[dict[str, Any]] | None = None,
     seo_plugin: str = "yoast",
+    market: str = "no",
 ) -> dict[str, Any]:
     """Audit Woo products, WP pages/posts, and product categories for SEO completeness."""
+    mkt = normalize_market(market)
+    loc = _meta_locale(mkt)
     issues: list[dict[str, Any]] = []
     title_to_urls: dict[str, list[str]] = defaultdict(list)
     desc_to_urls: dict[str, list[str]] = defaultdict(list)
@@ -167,7 +177,9 @@ def audit_entities_on_page(
                         url=url,
                         suggestion="Utöka SEO-titeln med huvudsökord och köpargument (30–60 tecken).",
                         fix_type="seo_meta",
-                        proposed_fields={"meta_title": f"{title} | Trådlös CarPlay – Azom"[:60]},
+                        proposed_fields={
+                            "meta_title": f"{title}{loc['title_addon']}{loc['brand_suffix']}"[:60]
+                        },
                     ).to_dict()
                 )
             elif len(meta_title) > SEO_TITLE_MAX:
@@ -184,7 +196,7 @@ def audit_entities_on_page(
                         url=url,
                         suggestion="Korta ned SEO-titeln till <= 60 tecken för att undvika avklippning.",
                         fix_type="seo_meta",
-                        proposed_fields={"meta_title": f"{title[:46].rstrip()} | Azom"},
+                        proposed_fields={"meta_title": f"{title[:46].rstrip()}{loc['brand_suffix']}"[:60]},
                     ).to_dict()
                 )
         else:
@@ -201,7 +213,7 @@ def audit_entities_on_page(
                     url=url,
                     suggestion=f"Sätt en unik SEO-titel på {SEO_TITLE_MIN}–{SEO_TITLE_MAX} tecken.",
                     fix_type="seo_meta",
-                    proposed_fields={"meta_title": f"{title[:46].rstrip()} | Azom"},
+                    proposed_fields={"meta_title": f"{title[:46].rstrip()}{loc['brand_suffix']}"[:60]},
                 ).to_dict()
             )
 
@@ -226,10 +238,8 @@ def audit_entities_on_page(
                 )
         else:
             ent_issues.append("missing_meta_description")
-            suggested_desc = (
-                f"Upptäck {title or 'vår lösning'} hos Azom. Enkel plug & play-montering, "
-                f"2 års garanti och snabb nordisk leverans. Beställ online idag!"
-            )[:META_DESC_MAX]
+            fallback_title = {"dk": "vores løsning", "no": "vår løsning"}.get(mkt, "vår lösning")
+            suggested_desc = loc["desc_tpl"].format(title=title or fallback_title)[:META_DESC_MAX]
             issues.append(
                 SeoIssue(
                     code="missing_meta_description",
@@ -457,8 +467,13 @@ def audit_entities_on_page(
 # --------------------------------------------------------------------------- #
 
 
-def audit_media_seo(media_items: list[dict[str, Any]]) -> dict[str, Any]:
+def audit_media_seo(
+    media_items: list[dict[str, Any]],
+    *,
+    market: str = "no",
+) -> dict[str, Any]:
     """Audit WP Media Library items for missing/generic alt, filenames, WebP, size, and CLS."""
+    mkt = normalize_market(market)
     issues: list[dict[str, Any]] = []
     alt_seen: dict[str, list[int]] = defaultdict(list)
     items_out: list[dict[str, Any]] = []
@@ -491,7 +506,7 @@ def audit_media_seo(media_items: list[dict[str, Any]]) -> dict[str, Any]:
         attached = row.get("attached_post_id")
 
         item_flags: list[str] = []
-        suggested_alt = _suggest_alt_from_media(row)
+        suggested_alt = _suggest_alt_from_media(row, market=mkt)
 
         if not alt:
             missing_alt += 1
@@ -996,7 +1011,7 @@ def compute_seo_score(issues: list[dict[str, Any]]) -> tuple[int, str]:
 def build_product_jsonld(product: dict[str, Any], *, market: str = "no") -> dict[str, Any]:
     """Generate clean Schema.org Product JSON-LD for a WooCommerce product."""
     mkt = normalize_market(market)
-    currency = {"no": "NOK", "se": "SEK", "dk": "DKK"}[mkt]
+    currency = {"no": "NOK", "se": "SEK", "dk": "DKK"}.get(mkt, "EUR")
     stock_status = str(product.get("stock_status") or "instock").strip().lower()
     if stock_status == "outofstock":
         availability = "https://schema.org/OutOfStock"

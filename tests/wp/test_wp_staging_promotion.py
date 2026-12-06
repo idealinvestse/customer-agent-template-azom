@@ -158,14 +158,26 @@ def test_registry_pairing_live_and_mock_configs() -> None:
     assert stg.public_dict(credential_present=False)["production_site_id"] == "mock-shop"
 
     live_sites = load_sites(LIVE_REGISTRY, apply_overlay=False)
-    assert [s.id for s in live_sites] == ["azom-no", "azom-no-staging", "azom-dk"]
+    assert [s.id for s in live_sites] == ["azom-no", "azom-no-staging", "azom-dk", "azom-dk-staging"]
     azom_prod = site_by_id(live_sites, "azom-no")
     azom_stg = site_by_id(live_sites, "azom-no-staging")
     azom_dk = site_by_id(live_sites, "azom-dk")
-    assert azom_prod is not None and azom_stg is not None and azom_dk is not None
+    azom_dk_stg = site_by_id(live_sites, "azom-dk-staging")
+    assert azom_prod is not None and azom_stg is not None and azom_dk is not None and azom_dk_stg is not None
     assert azom_dk.resolved_market() == "dk"
     assert "azom.dk" in azom_dk.aliases
+    assert "danska" not in azom_dk.aliases
+    assert "norska" not in azom_prod.aliases
+    assert azom_dk.staging_site_id == "azom-dk-staging"
     assert azom_dk.canary_paths == ("/", "/webshop/", "/cart/", "/checkout/")
+    assert azom_dk_stg.production_site_id == "azom-dk"
+    assert azom_dk_stg.canonical_url == "https://staging.azom.dk"
+    assert azom_dk_stg.secret_ref == "WP_SECRET_AZOM_DK_STAGING"
+    assert azom_dk_stg.resolved_market() == "dk"
+    assert azom_dk_stg.woocommerce is True
+    assert azom_dk_stg.canary_paths == ("/", "/webshop/", "/cart/", "/checkout/")
+    assert paired_staging_site(live_sites, "azom-dk") == azom_dk_stg
+    assert paired_production_site(live_sites, "azom-dk-staging") == azom_dk
     assert azom_prod.staging_site_id == "azom-no-staging"
     assert azom_stg.production_site_id == "azom-no"
     assert azom_stg.canonical_url == "https://staging.azom.no"

@@ -265,6 +265,7 @@ def regenerate_draft(
             "customer_email": cust_email if "@" in cust_email else None,
             "language": case.language or "sv",
             "site": case.site or load_profile().customer,
+            "domain": woo_domain,
             "actor": load_profile().operator_actor,
             "use_mock": use_mock,
             "order_context": order_ctx,

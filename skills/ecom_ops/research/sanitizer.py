@@ -10,7 +10,7 @@ import os
 import re
 import secrets
 
-from ecom_ops.security import SECRET_ENV_KEYS
+from ecom_ops.security import collect_env_secret_values
 from ecom_ops.wp_ops.credentials import redact_secret_text
 
 _CONTROL_TAG_RE = re.compile(r"<\s*/?\s*(?:tool_call|clarify)\b[^>]*>", re.IGNORECASE)
@@ -31,15 +31,16 @@ _SEARCH_SECRET_ENV_KEYS = (
 
 def _active_extra_secrets(extra_secrets: list[str] | None) -> list[str]:
     out: list[str] = list(extra_secrets or [])
-    for key in SECRET_ENV_KEYS + _SEARCH_SECRET_ENV_KEYS:
-        val = (os.environ.get(key) or "").strip()
-        if len(val) >= 8:
+    seen: set[str] = set(out)
+    for val in collect_env_secret_values():
+        if val not in seen:
+            seen.add(val)
             out.append(val)
-    for env_key, env_val in os.environ.items():
-        if env_key.startswith(("WP_SECRET_", "WP_BRIDGE_SECRET_", "WOO_SECRET_")):
-            val = (env_val or "").strip()
-            if len(val) >= 8:
-                out.append(val)
+    for key in _SEARCH_SECRET_ENV_KEYS:
+        val = (os.environ.get(key) or "").strip()
+        if len(val) >= 8 and val not in seen:
+            seen.add(val)
+            out.append(val)
     return out
 
 

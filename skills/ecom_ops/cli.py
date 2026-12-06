@@ -282,12 +282,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_order = sub.add_parser("order-status", help="Update WooCommerce order status")
     p_order.add_argument("--order-id", required=True)
     p_order.add_argument("--status", required=True)
+    p_order.add_argument("--domain", default=None, help="Market/domain override (se, no, dk, fi)")
 
     p_prod = sub.add_parser("product-desc", help="Generate product description")
     p_prod.add_argument("--product-id")
     p_prod.add_argument("--name")
     p_prod.add_argument("--features", default="")
     p_prod.add_argument("--language", default="sv")
+    p_prod.add_argument("--domain", default=None, help="Market/domain override (se, no, dk, fi)")
     p_prod.add_argument("--publish", action="store_true")
     p_prod.add_argument(
         "--research-brief",
@@ -1060,7 +1062,7 @@ def build_parser() -> argparse.ArgumentParser:
             "deep_crawl",
         ),
     )
-    p_seo_audit.add_argument("--market", default="no", choices=("no", "se", "dk"))
+    p_seo_audit.add_argument("--market", default=None, choices=("no", "se", "dk"))
     p_seo_audit.add_argument("--path", default="/")
     p_seo_audit.add_argument("--target-id", default=None, dest="target_id")
     p_seo_audit.add_argument("--limit", type=int, default=50)
@@ -1124,7 +1126,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--mode", default="merge", choices=("merge", "replace")
     )
     p_seo_redir_prop.add_argument("--summary", default="")
-    p_seo_redir_prop.add_argument("--market", default="no", choices=("no", "se", "dk"))
+    p_seo_redir_prop.add_argument("--market", default=None, choices=("no", "se", "dk"))
 
     p_seo_redir_apply = seo_sub.add_parser(
         "redirects-apply",
@@ -1185,7 +1187,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_seo_propose.add_argument("--target-id", required=True, dest="target_id")
     p_seo_propose.add_argument("--json-fields", required=True, dest="json_fields")
     p_seo_propose.add_argument("--summary", default="")
-    p_seo_propose.add_argument("--market", default="no", choices=("no", "se", "dk"))
+    p_seo_propose.add_argument("--market", default=None, choices=("no", "se", "dk"))
 
     p_seo_apply = seo_sub.add_parser(
         "fix-apply", help="Apply a hash-pinned SEO fix plan (Oscar WP_OPS_ADMIN only)"
@@ -1197,7 +1199,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_seo_strat = seo_sub.add_parser("strategy", help="Generate a Nordic SEO strategy (seos-*)")
     p_seo_strat.add_argument("--site", default=None, dest="seo_site_id")
     p_seo_strat.add_argument("--title", required=True)
-    p_seo_strat.add_argument("--market", default="no", choices=("no", "se", "dk"))
+    p_seo_strat.add_argument("--market", default=None, choices=("no", "se", "dk"))
     p_seo_strat.add_argument("--topics", default="", help="Comma-separated focus topics")
     p_seo_strat.add_argument("--goals", default="")
     p_seo_strat.add_argument("--research-brief", default=None, dest="research_brief_id")
@@ -1205,7 +1207,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_seo_camp = seo_sub.add_parser("campaign", help="Generate an SEO campaign (seoc-*)")
     p_seo_camp.add_argument("--site", default=None, dest="seo_site_id")
     p_seo_camp.add_argument("--name", required=True)
-    p_seo_camp.add_argument("--market", default="no", choices=("no", "se", "dk"))
+    p_seo_camp.add_argument("--market", default=None, choices=("no", "se", "dk"))
     p_seo_camp.add_argument("--strategy-id", default=None, dest="strategy_id")
     p_seo_camp.add_argument("--keywords", default="", help="Comma-separated target keywords")
     p_seo_camp.add_argument("--urls", default="", help="Comma-separated target URLs")
@@ -1232,7 +1234,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_seo_lp.add_argument("--site", default=None, dest="seo_site_id")
     p_seo_lp.add_argument("--name", required=True)
-    p_seo_lp.add_argument("--market", default="no", choices=("no", "se", "dk"))
+    p_seo_lp.add_argument("--market", default=None, choices=("no", "se", "dk"))
     p_seo_lp.add_argument("--campaign-id", default=None, dest="campaign_id")
     p_seo_lp.add_argument("--budget", type=float, default=15000.0, dest="budget_sek")
     p_seo_lp.add_argument("--links", type=int, default=6, dest="link_count")
@@ -1288,7 +1290,7 @@ def build_parser() -> argparse.ArgumentParser:
         "vendors",
         help="Vet and rank white-hat Nordic SEO link-shops (SE/NO/DK) for a market & budget",
     )
-    p_seo_vendors.add_argument("--market", default="no", choices=("no", "se", "dk"))
+    p_seo_vendors.add_argument("--market", default=None, choices=("no", "se", "dk"))
     p_seo_vendors.add_argument("--budget", type=float, default=15000.0, dest="budget_sek")
     p_seo_vendors.add_argument("--links", type=int, default=6, dest="link_count")
     p_seo_vendors.add_argument("--goal", default="organic_growth")
@@ -1557,30 +1559,46 @@ def _run_cli_command(
     # Defer Woo client — version/status/mail/cases must not require Woo secrets
     woo = None
 
-    def _woo():
+    def _woo(domain: str | None = None):
         nonlocal woo
+        if domain:
+            return client_from_env(use_mock=args.mock or None, domain=domain)
         if woo is None:
             woo = client_from_env(use_mock=args.mock or None)
         return woo
 
     if args.command == "order-status":
-        svc = OrderStatusService(woo=_woo())
+        from ecom_ops.order_context import woo_domain_from_market
+
+        site_clean = str(args.site or "").strip().lower()
+        eff_domain = getattr(args, "domain", None) or woo_domain_from_market(site_clean)
+        if not eff_domain and site_clean.startswith(("azom-", "azom_")) and site_clean[5:] in {"se", "no", "dk", "fi"}:
+            eff_domain = site_clean[5:]
+        svc = OrderStatusService(woo=_woo(domain=eff_domain))
         result = svc.update(
             order_id=args.order_id,
             status=args.status,
             site=args.site,
             actor=args.actor,
+            domain=eff_domain,
         )
         return _print(result)
 
     if args.command == "product-desc":
-        svc = ProductDescService(woo=_woo())
+        from ecom_ops.order_context import woo_domain_from_market
+
+        site_clean = str(args.site or "").strip().lower()
+        eff_domain = getattr(args, "domain", None) or woo_domain_from_market(site_clean)
+        if not eff_domain and site_clean.startswith(("azom-", "azom_")) and site_clean[5:] in {"se", "no", "dk", "fi"}:
+            eff_domain = site_clean[5:]
+        svc = ProductDescService(woo=_woo(domain=eff_domain))
         kwargs: dict[str, Any] = {
             "product_id": args.product_id,
             "name": args.name,
             "features": args.features,
             "language": args.language,
             "site": args.site,
+            "domain": eff_domain,
             "publish": args.publish,
             "actor": args.actor,
             "allow_llm": not _mock_mode(),

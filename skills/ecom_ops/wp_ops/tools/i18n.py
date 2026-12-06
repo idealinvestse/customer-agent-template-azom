@@ -130,11 +130,9 @@ def _require_staging_site(tools: Any, site_id: str, actor: str) -> tuple[Any, To
 
 def _build_clients_for_site(site_obj: Any) -> tuple[Any, Any, Any]:
     """Return isolated ``(woo, wp, bridge)`` clients for ``site_obj``."""
-    from ecom_ops.integrations.wordpress import wp_client_from_env
-
     mock = is_mock_mode()
     woo = woo_client_for_site(site_obj, use_mock=mock, fallback_to_env=False)
-    wp = wp_client_from_env(use_mock=True) if mock else wp_client_for_site(site_obj, fallback_to_env=False)
+    wp = wp_client_for_site(site_obj, use_mock=mock, fallback_to_env=False)
     bridge = bridge_client_for_site(site_obj, force_mock=mock)
     return woo, wp, bridge
 
@@ -398,10 +396,33 @@ def handle_i18n_discover(
     raw_target = str(
         arguments.get("target_site_id")
         or getattr(src_obj, "staging_site_id", "")
-        or source_site_id
+        or ""
     ).strip()
-    if not SITE_ID_RE.match(raw_target):
-        return ToolOutput(error_payload("InvalidToolArguments"), site_id=source_site_id)
+    if not raw_target:
+        paired_prod = str(getattr(src_obj, "production_site_id", "") or "").strip()
+        if (
+            not arguments.get("source_site_id")
+            and str(getattr(src_obj, "environment", "") or "").strip().lower() == "staging"
+            and paired_prod
+        ):
+            raw_target = source_site_id
+            source_site_id = paired_prod
+            src_obj, src_err = _require_site(tools, source_site_id, ctx.actor)
+            if src_err is not None:
+                return src_err
+    if not raw_target or not SITE_ID_RE.match(raw_target):
+        payload = error_payload("InvalidToolArguments")
+        payload["hint"] = (
+            f"Ange target_site_id (staging-spegel) eller konfigurera staging_site_id för '{source_site_id}'."
+        )
+        return ToolOutput(payload, site_id=source_site_id)
+    if raw_target == source_site_id:
+        payload = error_payload("InvalidToolArguments")
+        payload["hint"] = (
+            f"source_site_id och target_site_id får inte vara samma sajt ('{source_site_id}'). "
+            "Ange en separat staging-spegel som target_site_id."
+        )
+        return ToolOutput(payload, site_id=source_site_id)
 
     mode = str(arguments.get("mode") or "full").strip().lower()
     if mode not in _VALID_MODES:
@@ -1145,8 +1166,21 @@ def handle_i18n_run_wave(
 
     try:
         seo_svc = SeoStudioService(data_dir=dd)
+        market_map = MarketSyncMap(data_dir=dd)
+        discovery_engine: SiteDiscoveryEngine | None = None
+        if source_site_id != target_site_id:
+            src_woo, src_wp, src_bridge = _build_clients_for_site(src_obj)
+            discovery_engine = SiteDiscoveryEngine(
+                woo_client=src_woo,
+                wp_client=src_wp,
+                bridge_client=src_bridge,
+                market_map=market_map,
+                data_dir=dd,
+            )
         orch = SiteLocalizationOrchestrator(
+            discovery=discovery_engine,
             service=svc,
+            market_map=market_map,
             woo_client=woo,
             wp_client=wp,
             bridge_client=bridge,

@@ -404,9 +404,15 @@ def push_page_draft(
                                 "WpClientUnavailable",
                                 f"Staging-sajten {site.id} saknar isolerad hemlighet ({site.secret_ref}) — fallback till produktionsnycklar nekas.",
                             )
+                        resolved_mkt = (
+                            site.resolved_market()
+                            if hasattr(site, "resolved_market") and callable(site.resolved_market)
+                            else ""
+                        )
                         wp_client = wp_client_from_env(
                             base_url=str(site.canonical_url or "https://mock.local"),
                             use_mock=False,
+                            domain=resolved_mkt or None,
                         )
                     live_calls = True
             except Exception as exc:

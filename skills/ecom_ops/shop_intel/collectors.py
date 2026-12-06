@@ -207,12 +207,20 @@ def _serialize_wp_post(post: Any) -> dict[str, Any]:
 
 def _default_woo_client(site: Site, *, market: str) -> Any | None:
     try:
-        from ecom_ops.integrations.woocommerce import client_from_env
+        if is_mock_mode():
+            from ecom_ops.integrations.woocommerce import client_from_env
 
-        return client_from_env(
-            base_url=site.canonical_url,
-            domain=market,
-            use_mock=is_mock_mode(),
+            return client_from_env(
+                base_url=site.canonical_url,
+                domain=market,
+                use_mock=True,
+            )
+        from ecom_ops.integrations.woocommerce import woo_client_for_site
+
+        return woo_client_for_site(
+            site,
+            use_mock=False,
+            fallback_to_env=(str(getattr(site, "environment", "") or "").lower() != "staging"),
         )
     except Exception as exc:
         _log.debug("shop_intel_woo_client_unavailable", extra={"site_id": site.id, "error": scrub_text(exc, max_chars=120)})
@@ -221,12 +229,19 @@ def _default_woo_client(site: Site, *, market: str) -> Any | None:
 
 def _default_wp_client(site: Site, *, market: str) -> Any | None:
     try:
-        from ecom_ops.integrations.wordpress import wp_client_from_env
+        if is_mock_mode():
+            from ecom_ops.integrations.wordpress import wp_client_from_env
 
-        return wp_client_from_env(
-            base_url=site.canonical_url,
-            domain=market,
-            use_mock=is_mock_mode(),
+            return wp_client_from_env(
+                base_url=site.canonical_url,
+                domain=market,
+                use_mock=True,
+            )
+        from ecom_ops.integrations.wp.component_reads import wp_client_for_site
+
+        return wp_client_for_site(
+            site,
+            fallback_to_env=(str(getattr(site, "environment", "") or "").lower() != "staging"),
         )
     except Exception as exc:
         _log.debug("shop_intel_wp_client_unavailable", extra={"site_id": site.id, "error": scrub_text(exc, max_chars=120)})
@@ -259,6 +274,10 @@ def _default_file_transport(site: Site, data_dir: Path) -> Any | None:
 
 
 def _market_for_site(site: Site) -> str:
+    if hasattr(site, "resolved_market") and callable(site.resolved_market):
+        explicit_mkt = str(site.resolved_market() or "").strip().lower()
+        if explicit_mkt:
+            return explicit_mkt
     host = extract_url_host(site.canonical_url)
     site_id_low = str(site.id or "").strip().lower()
     prof = load_profile()
@@ -267,8 +286,19 @@ def _market_for_site(site: Site) -> str:
             (*prof.markets, "se", "no", "dk", "fi", "de", "at", "ch", "fr", "nl", "uk", "us")
         )
     )
+    # Check explicit site_id tokens before host TLD so staging hosts like
+    # azomdk.staging.intelliserve.se never misclassify azom-dk as "se".
     for suffix in candidates:
-        if host.endswith(f".{suffix}") or site_id_low.endswith((f"-{suffix}", f"_{suffix}")) or site_id_low == suffix:
+        if (
+            site_id_low.endswith((f"-{suffix}", f"_{suffix}"))
+            or f"-{suffix}-" in site_id_low
+            or f"_{suffix}_" in site_id_low
+            or site_id_low == suffix
+            or host.startswith(f"azom{suffix}.")
+        ):
+            return suffix
+    for suffix in candidates:
+        if host.endswith(f".{suffix}"):
             return suffix
     if prof.markets:
         return prof.markets[0].lower()

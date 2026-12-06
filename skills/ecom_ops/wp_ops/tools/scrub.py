@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
 
+from ecom_ops.security import collect_env_secret_values
 from ecom_ops.wp_ops.credentials import bind_credential, redact_secret_text
 from ecom_ops.wp_ops.models import Site
 from ecom_ops.wp_ops.tools.validation import utf8_window
+
+_log = logging.getLogger(__name__)
 
 _CONTROL_OR_TAG_RE = re.compile(
     r"(?i)[\x00-\x1f\x7f]|</?(?:tool_call|clarify)\b[^>]*>|<<<(?:END_)?UNTRUSTED_[^>\r\n]{0,120}>>>|<<<(?:END_)?UNTRUSTED_"
@@ -15,14 +19,32 @@ _CONTROL_OR_TAG_RE = re.compile(
 
 
 def site_bound_secrets(site_obj: Site | None) -> list[str]:
-    """Return bound per-site secret values (empty if unset or inaccessible)."""
-    if site_obj is None:
-        return []
-    try:
-        bound = bind_credential(site_obj)
-        return [bound.value] if bound.present else []
-    except Exception:
-        return []
+    """Return bound per-site and active env secret values (incl. colon-split halves)."""
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_val: str) -> None:
+        val = str(raw_val or "").strip()
+        if len(val) >= 8 and val not in seen:
+            seen.add(val)
+            out.append(val)
+        if ":" in val:
+            for part in val.split(":"):
+                p = part.strip()
+                if len(p) >= 8 and p not in seen:
+                    seen.add(p)
+                    out.append(p)
+
+    if site_obj is not None:
+        try:
+            bound = bind_credential(site_obj)
+            if bound.present:
+                _add(bound.value)
+        except Exception as exc:
+            _log.debug("site_bound_secrets bind skipped (%s)", type(exc).__name__)
+    for sec in collect_env_secret_values():
+        _add(sec)
+    return out
 
 
 def scrub_bounded(site_obj: Site | None, text: Any, *, max_len: int) -> str:

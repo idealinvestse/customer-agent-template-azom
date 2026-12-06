@@ -248,16 +248,20 @@ def _seo_service(tools: Any) -> Any:
     return SeoStudioService(data_dir=data_dir)
 
 
-def _infer_market(site_id: str, raw_market: Any) -> str | None:
+def _infer_market(site_id: str, raw_market: Any, *, site_obj: Any = None) -> str | None:
     if raw_market is not None:
         if not isinstance(raw_market, str):
             return None
         norm = raw_market.strip().lower()
         return norm if norm in _SEO_MARKETS else None
+    if site_obj is not None and callable(getattr(site_obj, "resolved_market", None)):
+        resolved = str(site_obj.resolved_market() or "").strip().lower()
+        if resolved in _SEO_MARKETS:
+            return resolved
     low = site_id.strip().lower()
-    if low.endswith(("-se", "_se", ".se")):
+    if low.endswith(("-se", "_se", ".se")) or "-se-" in low or "_se_" in low:
         return "se"
-    if low.endswith(("-dk", "_dk", ".dk")):
+    if low.endswith(("-dk", "_dk", ".dk")) or "-dk-" in low or "_dk_" in low:
         return "dk"
     return "no"
 
@@ -470,7 +474,7 @@ def handle_seo_audit(
         return _seo_error("InvalidToolArguments", "InvalidToolArguments", site_id)
 
     explicit_market = "market" in arguments and arguments.get("market") is not None
-    market = _infer_market(site_id, arguments.get("market"))
+    market = _infer_market(site_id, arguments.get("market"), site_obj=site_obj)
     if market is None:
         return _seo_error("InvalidToolArguments", "InvalidToolArguments", site_id)
 
@@ -743,7 +747,7 @@ def handle_seo_plan_meta(
     taxonomy = arguments.get("taxonomy")
     proposed = arguments.get("proposed")
     summary = arguments.get("summary", "")
-    market = _infer_market(site_id, arguments.get("market"))
+    market = _infer_market(site_id, arguments.get("market"), site_obj=site_obj)
 
     if not isinstance(fix_type, str) or fix_type not in _SEO_FIX_TYPES:
         return _seo_error("InvalidToolArguments", "InvalidToolArguments", site_id)
@@ -1021,7 +1025,7 @@ def handle_seo_strategy(
     title = arguments.get("title")
     if not isinstance(title, str) or not title.strip() or len(title.strip()) > 200:
         return _seo_error("InvalidToolArguments", "InvalidToolArguments", site_id)
-    market = _infer_market(site_id, arguments.get("market"))
+    market = _infer_market(site_id, arguments.get("market"), site_obj=site_obj)
     if market is None:
         return _seo_error("InvalidToolArguments", "InvalidToolArguments", site_id)
 
@@ -1122,7 +1126,7 @@ def handle_seo_campaign(
     name = arguments.get("name")
     if not isinstance(name, str) or not name.strip() or len(name.strip()) > 200:
         return _seo_error("InvalidToolArguments", "InvalidToolArguments", site_id)
-    market = _infer_market(site_id, arguments.get("market"))
+    market = _infer_market(site_id, arguments.get("market"), site_obj=site_obj)
     if market is None:
         return _seo_error("InvalidToolArguments", "InvalidToolArguments", site_id)
 
@@ -1216,7 +1220,7 @@ def _run_seo_vendors(
     if site_err is not None:
         return site_err
 
-    market = _infer_market(site_id, arguments.get("market"))
+    market = _infer_market(site_id, arguments.get("market"), site_obj=site_obj)
     if market is None:
         return _seo_error("InvalidToolArguments", "InvalidToolArguments", site_id)
     raw_budget = arguments.get("budget_sek", 15000.0)
@@ -1562,7 +1566,7 @@ def handle_seo_link_package(
     name = arguments.get("name")
     if not isinstance(name, str) or not name.strip() or len(name.strip()) > 200:
         return _seo_error("InvalidToolArguments", "InvalidToolArguments", site_id)
-    market = _infer_market(site_id, arguments.get("market"))
+    market = _infer_market(site_id, arguments.get("market"), site_obj=site_obj)
     if market is None:
         return _seo_error("InvalidToolArguments", "InvalidToolArguments", site_id)
 
@@ -1708,7 +1712,7 @@ def handle_seo_autopilot(
     if not isinstance(topic, str) or len(topic.strip()) > 200:
         return _seo_error("InvalidToolArguments", "InvalidToolArguments", site_id)
 
-    market = _infer_market(site_id, arguments.get("market"))
+    market = _infer_market(site_id, arguments.get("market"), site_obj=site_obj)
     if market is None:
         return _seo_error("InvalidToolArguments", "InvalidToolArguments", site_id)
 

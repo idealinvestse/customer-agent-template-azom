@@ -19,7 +19,7 @@ from ecom_ops.research.config import (
     load_research_config,
 )
 from ecom_ops.research.models import SearchPolicyError
-from ecom_ops.security import SECRET_ENV_KEYS
+from ecom_ops.security import collect_env_secret_values
 from ecom_ops.wp_ops.credentials import redact_secret_text
 from ecom_ops.wp_ops.pii import contains_real_pii, has_valid_dk_cpr, normalize_pii_text
 
@@ -154,23 +154,24 @@ class QueryTaintContext:
 
 def _active_env_secrets(taint: QueryTaintContext | None) -> list[str]:
     secrets_list: list[str] = []
-    for key in SECRET_ENV_KEYS:
-        val = (os.environ.get(key) or "").strip()
-        if len(val) >= 8:
-            secrets_list.append(val)
+    seen: set[str] = set()
+
+    def _add(val: str) -> None:
+        v = str(val or "").strip()
+        if len(v) >= 8 and v not in seen:
+            seen.add(v)
+            secrets_list.append(v)
+
+    for val in collect_env_secret_values():
+        _add(val)
     for key in _SEARCH_SECRET_ENV_KEYS:
-        val = (os.environ.get(key) or "").strip()
-        if len(val) >= 8:
-            secrets_list.append(val)
-    for env_key, env_val in os.environ.items():
-        if env_key.startswith(("WP_SECRET_", "WP_BRIDGE_SECRET_", "WOO_SECRET_")):
-            v = (env_val or "").strip()
-            if len(v) >= 8:
-                secrets_list.append(v)
+        _add(os.environ.get(key) or "")
     if taint is not None:
         for sec in taint.secrets:
-            if len(sec) >= 8:
-                secrets_list.append(sec)
+            _add(sec)
+            if ":" in sec:
+                for part in sec.split(":"):
+                    _add(part)
     return secrets_list
 
 

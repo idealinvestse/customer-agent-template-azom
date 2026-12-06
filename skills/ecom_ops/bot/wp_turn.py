@@ -55,6 +55,7 @@ from ecom_ops.bot.wp_intents import (
     WP_AFFIRMATIVE_CONTINUE_RE,
     WP_CODE_INTENT_RE,
     WP_CONTEXT_CONTINUITY_RE,
+    WP_I18N_INTENT_RE,
     WP_OPS_INTENT_RE,
     WP_UI_FOLLOWUP_RE,
     WP_WORKSPACE_INTENT_RE,
@@ -379,6 +380,8 @@ def resolve_focus_capabilities(
         caps.append("shop_intel")
     if SEO_INTENT_RE.search(user_message or "") and "seo" not in caps:
         caps.append("seo")
+    if (state.has_i18n_intent or WP_I18N_INTENT_RE.search(user_message or "")) and "i18n" not in caps:
+        caps.append("i18n")
     if web_search_available() and "web_research" not in caps:
         caps.append("web_research")
     return tuple(caps)
@@ -397,6 +400,8 @@ _CAPABILITY_ALIASES: dict[str, tuple[str, ...]] = {
     "ui": ("preview_catalog",),
     "code": ("workspace",),
     "marketing": ("seo",),
+    "localization": ("i18n",),
+    "lokalisering": ("i18n",),
 }
 _ROUTE_SUPPORTS_TOOLS_DEFAULTS: dict[str, bool] = {
     "chatgpt_oauth": True,
@@ -857,6 +862,7 @@ class WpTurnState:
     default_profile_id: str
     review_invalidated: bool = False
     has_shop_intel_intent: bool = False
+    has_i18n_intent: bool = False
     pending_wp_task: dict[str, Any] | None = None
     is_wp_continuation: bool = False
     route_decision: TurnRouteDecision | None = None
@@ -1151,12 +1157,22 @@ def prepare_wp_turn(
             has_shop_intel_intent = bool(resolve_actor(actor).has(Permission.WP_OPS_READ))
         except Exception:
             has_shop_intel_intent = False
+    has_i18n_intent = False
+    if WP_I18N_INTENT_RE.search(user_message) or (
+        clarification_clean and WP_I18N_INTENT_RE.search(clarification_clean)
+    ):
+        try:
+            has_i18n_intent = bool(resolve_actor(actor).has(Permission.WP_OPS_READ))
+        except Exception as exc:
+            log.debug("wp_i18n_intent permission check skipped (%s)", type(exc).__name__)
+            has_i18n_intent = False
     support_order_suppress = (
         not has_wp_site_context
         and not editable_active_review
         and not inbound_images
         and not explicit_site_id
         and not has_seo_intent
+        and not has_i18n_intent
         and not has_plugin_ops_intent
         and not has_shop_intel_intent
         and not clarify_ctx_wp_code
@@ -1178,6 +1194,7 @@ def prepare_wp_turn(
             or active_review_followup
             or sticky_active_review
             or has_seo_intent
+            or has_i18n_intent
             or has_plugin_ops_intent
         )
     )
@@ -1243,6 +1260,7 @@ def prepare_wp_turn(
         default_profile_id=default_profile_id,
         review_invalidated=site_switch or review_site_mismatch,
         has_shop_intel_intent=has_shop_intel_intent,
+        has_i18n_intent=has_i18n_intent,
         pending_wp_task=pending_wp_task,
         is_wp_continuation=is_wp_continuation,
         route_decision=route_decision,
@@ -1288,13 +1306,59 @@ def _validate_pre_clarify_snapshot(
     return dict(raw_snap)
 
 
+_SITE_MARKET_LOCALE_HINTS: dict[str, tuple[str, str]] = {
+    "no": ("nb-NO", "NOK"),
+    "dk": ("da-DK", "DKK"),
+    "se": ("sv-SE", "SEK"),
+    "fi": ("fi-FI", "EUR"),
+}
+
+
+def _site_market_hint(site_id: str | None) -> str:
+    """Return compact market/language/currency metadata for the active WP site."""
+    clean_id = str(site_id or "").strip()
+    if not clean_id:
+        return ""
+    site_obj = None
+    try:
+        from ecom_ops.wp_ops.registry import load_sites, site_by_id
+
+        sites = load_sites(apply_overlay=False)
+        site_obj = site_by_id(sites, clean_id)
+    except Exception as exc:
+        log.debug("site market hint lookup skipped for %s (%s)", clean_id, type(exc).__name__)
+    market = ""
+    if site_obj is not None and hasattr(site_obj, "resolved_market"):
+        market = str(site_obj.resolved_market() or "").strip().lower()
+    else:
+        low = clean_id.lower()
+        for code in ("dk", "no", "se", "fi"):
+            if low.endswith((f"-{code}", f"_{code}")) or f"-{code}-" in low:
+                market = code
+                break
+    if not market:
+        return ""
+    locale_pair = _SITE_MARKET_LOCALE_HINTS.get(market)
+    if locale_pair:
+        lang_tag, curr = locale_pair
+        return f"market={market}, language={lang_tag}, currency={curr}"
+    return f"market={market}"
+
+
 def append_wp_context_blocks(tool_block: str, state: WpTurnState) -> str:
     """Append explicit site hint, active WP review, checkpoints, snapshots, and Shop Intel."""
     if state.explicit_site_id:
+        mkt_hint = _site_market_hint(state.explicit_site_id)
+        mkt_suffix = f" ({mkt_hint})" if mkt_hint else ""
         site_hint = (
-            f"Site context hint: user named domain/site matching site_id={state.explicit_site_id}."
+            f"Site context hint: user named domain/site matching site_id={state.explicit_site_id}{mkt_suffix}."
         )
         tool_block = f"{tool_block}\n{site_hint}".strip() if tool_block else site_hint
+    elif state.site_id:
+        mkt_hint = _site_market_hint(state.site_id)
+        if mkt_hint:
+            site_hint = f"Site context hint: active site_id={state.site_id} ({mkt_hint})."
+            tool_block = f"{tool_block}\n{site_hint}".strip() if tool_block else site_hint
     active_review_line = format_active_wp_review_block(state.active_wp_review_out)
     if active_review_line:
         tool_block = (

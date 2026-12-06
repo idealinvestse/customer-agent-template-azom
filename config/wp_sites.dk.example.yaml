@@ -21,7 +21,6 @@ sites:
     aliases:
       - azom.dk
       - danmark
-      - danska
     business_owner: Azom
     hosting_provider: unconfigured
     wordpress_version: ""

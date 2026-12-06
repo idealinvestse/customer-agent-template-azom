@@ -288,14 +288,14 @@ PLAYBOOKS: dict[str, dict[str, Any]] = {
         "title": "Staging-kopia och 4-stegs promoveringsflöde till produktion",
         "summary": (
             "Alla ändringar i wr-*-sandlåda (kodfiler, sidutkast och produktändringar) måste först "
-            "skickas till den kopplade staging-kopian (t.ex. staging.azom.no) för bred mänsklig "
-            "testning och hash-bunden sign-off innan Oscar promoverar till produktion (azom.no)."
+            "skickas till sajtens kopplade staging-kopia (t.ex. staging.azom.no / staging.azom.dk) för bred mänsklig "
+            "testning och hash-bunden sign-off innan Oscar promoverar till produktion (t.ex. azom.no / azom.dk)."
         ),
         "steps": [
             "Steg 1 (Sandlåda): Bygg och verifiera ändringen i en isolerad wr-*-arbetsyta med wp_open_review_workspace, wp_workspace_page_draft / wp_workspace_product_edit / kodpatchar, wp_preview_page, wp_workspace_static_checks och wp_workspace_run_checks.",
             "Steg 2 (Staging-kopia): Inspektera kopplad staging-kopia, paritet och säkerhetsskydd (noindex, mailsänka, betalsandlåda, pausade webhooks) med wp_staging_status. Oscar skickar verifierad hash till staging-kopian via HITL-knapp, Dashboard (/wp/<site_id>/reviews/<plan_id>) eller CLI (wp staging-deploy).",
-            "Steg 3 (Mänsklig kontroll på staging): Jonatan eller Oscar testar ändringen skarpt på staging-kopian (staging.azom.no) och loggar hash-bunden sign-off för exakt work_sha256 via Dashboard, Bot-knappen 'Godkänn staging' eller CLI (wp staging-approve). Agenten kan aldrig själv godkänna staging.",
-            "Steg 4 (Promovera till produktion): Först efter godkänd staging-sign-off kan Oscar promovera exakt verifierad work_sha256 till produktion (azom.no) via Dashboard eller CLI (wp promote) med Change Vault-snapshot och kanariekontroll med automatisk återställning.",
+            "Steg 3 (Mänsklig kontroll på staging): Jonatan eller Oscar testar ändringen skarpt på sajtens staging-kopia (t.ex. staging.azom.no / staging.azom.dk) och loggar hash-bunden sign-off för exakt work_sha256 via Dashboard, Bot-knappen 'Godkänn staging' eller CLI (wp staging-approve). Agenten kan aldrig själv godkänna staging.",
+            "Steg 4 (Promovera till produktion): Först efter godkänd staging-sign-off kan Oscar promovera exakt verifierad work_sha256 till vald produktionssajt (t.ex. azom.no / azom.dk) via Dashboard eller CLI (wp promote) med Change Vault-snapshot och kanariekontroll med automatisk återställning.",
         ],
         "tools": [
             "wp_staging_status",

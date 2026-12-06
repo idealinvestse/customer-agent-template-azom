@@ -1985,6 +1985,7 @@ class ChangeRollbackService:
         from ecom_ops.integrations.wp_component_reads import wp_client_for_site
 
         dom_clean = str(domain or "").strip().lower().lstrip(".")
+        site_matches_domain = False
         if not use_mock and site is not None:
             if site.environment == "staging":
                 per_site = wp_client_for_site(site, fallback_to_env=False)
@@ -1993,13 +1994,27 @@ class ChangeRollbackService:
                         f"Staging WordPress-klient saknar isolerad hemlighet ({site.secret_ref}) för {site.id}."
                     )
                 return per_site
+            site_market = (
+                site.resolved_market()
+                if hasattr(site, "resolved_market") and callable(site.resolved_market)
+                else ""
+            )
             site_host = (urlparse(str(site.canonical_url or "")).hostname or "").lower()
-            if not dom_clean or site_host.endswith(f".{dom_clean}"):
+            site_matches_domain = (
+                not dom_clean
+                or (bool(site_market) and site_market == dom_clean)
+                or (not site_market and site_host.endswith(f".{dom_clean}"))
+            )
+            if site_matches_domain:
                 per_site = wp_client_for_site(site, fallback_to_env=False)
                 if per_site is not None:
                     return per_site
         return wp_client_from_env(
-            base_url=str(site.canonical_url) if (not use_mock and site is not None and not dom_clean) else None,
+            base_url=(
+                str(site.canonical_url)
+                if (not use_mock and site is not None and site.canonical_url and site_matches_domain)
+                else None
+            ),
             use_mock=use_mock,
             domain=domain,
         )

@@ -143,7 +143,7 @@ verify_sqlite() {
 }
 
 # SQLite's online backup API keeps each live database consistent under WAL writes.
-for database in cases telegram_jobs research_jobs messenger_jobs messenger_proposals wp_change_ledger seo_studio shop_intel; do
+for database in cases telegram_jobs research_jobs messenger_jobs messenger_proposals wp_change_ledger seo_studio shop_intel market_sync i18n; do
   case "$database" in
     cases)
       SOURCE_DB="${DATA_DIR}/cases.db"
@@ -176,6 +176,14 @@ for database in cases telegram_jobs research_jobs messenger_jobs messenger_propo
     shop_intel)
       SOURCE_DB="${DATA_DIR}/shop_intel.sqlite3"
       TARGET_DB="${BUILD_DIR}/shop_intel.sqlite3"
+      ;;
+    market_sync)
+      SOURCE_DB="${DATA_DIR}/market_sync.sqlite3"
+      TARGET_DB="${BUILD_DIR}/market_sync.sqlite3"
+      ;;
+    i18n)
+      SOURCE_DB="${DATA_DIR}/i18n.sqlite3"
+      TARGET_DB="${BUILD_DIR}/i18n.sqlite3"
       ;;
   esac
   if [[ -f "$SOURCE_DB" ]]; then
@@ -241,6 +249,12 @@ tar -czf "$TARBALL" \
   --exclude="*/shop_intel.sqlite3" \
   --exclude="*/shop_intel.sqlite3-wal" \
   --exclude="*/shop_intel.sqlite3-shm" \
+  --exclude="*/market_sync.sqlite3" \
+  --exclude="*/market_sync.sqlite3-wal" \
+  --exclude="*/market_sync.sqlite3-shm" \
+  --exclude="*/i18n.sqlite3" \
+  --exclude="*/i18n.sqlite3-wal" \
+  --exclude="*/i18n.sqlite3-shm" \
   --exclude="*/web_search_cache.sqlite3*" \
   --exclude="*/model_oauth" \
   --exclude="*/model_oauth/*" \

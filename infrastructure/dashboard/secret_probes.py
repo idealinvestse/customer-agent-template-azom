@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from collections.abc import Callable
@@ -9,6 +10,8 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Any
 from urllib.request import Request, urlopen
+
+_log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -77,15 +80,23 @@ def _scrub_error(exc: Exception | str) -> str:
         "SEARXNG_API_KEY",
         *{str(k) for k in SECRET_ENV_KEYS},
     }
+    try:
+        from ecom_ops.security import collect_env_secret_values
+
+        for sec in collect_env_secret_values():
+            if sec in text:
+                text = text.replace(sec, "***")
+    except Exception as exc:
+        _log.debug("secret_probes collect_env_secret_values skipped (%s)", type(exc).__name__)
     for env_key, env_val in os.environ.items():
         if env_key in explicit_keys or env_key.startswith(
-            ("WP_SECRET_", "WP_BRIDGE_SECRET_", "WOO_CONSUMER_", "WP_APP_PASSWORD_")
+            ("WP_SECRET_", "WP_BRIDGE_SECRET_", "WOO_SECRET_", "WOO_CONSUMER_", "WP_APP_PASSWORD_")
         ):
             val = str(env_val or "").strip()
             if val and len(val) >= 4 and val in text:
                 text = text.replace(val, "***")
     text = re.sub(
-        r"\b((?:WOO_WEBHOOK_SECRET|WOO_CONSUMER_SECRET|WP_APP_PASSWORD|WORDPRESS_APP_PASSWORD|WP_SECRET_[A-Z0-9_]+|WP_BRIDGE_SECRET_[A-Z0-9_]+))\s*=\s*[^\s,;\"']+",
+        r"\b((?:WOO_WEBHOOK_SECRET|WOO_CONSUMER_KEY(?:_[A-Z0-9_]+)?|WOO_CONSUMER_SECRET(?:_[A-Z0-9_]+)?|WOO_SECRET_[A-Z0-9_]+|WP_APP_PASSWORD(?:_[A-Z0-9_]+)?|WORDPRESS_APP_PASSWORD|WP_SECRET_[A-Z0-9_]+|WP_BRIDGE_SECRET_[A-Z0-9_]+))\s*=\s*[^\s,;\"']+",
         r"\1=***",
         text,
     )

@@ -34,6 +34,7 @@ from .common import (
     _safe_seo_next,
     _safe_service_call,
     _seo_common_ctx,
+    _site_default_market,
 )
 
 _log = logging.getLogger("azom.dashboard.seo.audit")
@@ -279,8 +280,20 @@ def _render_seo_hub(
     )
     research_jobs = _load_seo_research_jobs(actor_name)
 
+    selected_market = _site_default_market(sites, selected_site)
+    gsc_fn = getattr(svc, "get_gsc_quick_wins", None)
+    gsc_kwargs: dict[str, Any] = {"days": 28, "actor": actor_name}
+    if callable(gsc_fn):
+        try:
+            gsc_params = inspect.signature(gsc_fn).parameters
+            if "market" in gsc_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in gsc_params.values()
+            ):
+                gsc_kwargs["market"] = selected_market
+        except (TypeError, ValueError) as exc:
+            _log.debug("gsc_quick_wins signature check skipped: %s", type(exc).__name__)
     gsc_data = _safe_service_call(
-        svc, "get_gsc_quick_wins", selected_site, days=28, actor=actor_name, default={}
+        svc, "get_gsc_quick_wins", selected_site, default={}, **gsc_kwargs
     )
     if not isinstance(gsc_data, dict):
         gsc_data = {}
@@ -463,8 +476,21 @@ def register_audit_routes(bp: Blueprint) -> None:
         if not callable(fn):
             _flash("Djup flersidig crawl är inte tillgänglig.", "error")
             return redirect(next_url)
+        crawl_kwargs: dict[str, Any] = {
+            "site_id": site_id,
+            "max_pages": max_pages,
+            "actor": g.actor["name"],
+        }
         try:
-            res = fn(site_id=site_id, max_pages=max_pages, actor=g.actor["name"])
+            crawl_params = inspect.signature(fn).parameters
+            if "market" in crawl_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in crawl_params.values()
+            ):
+                crawl_kwargs["market"] = _site_default_market(sites, site_id)
+        except (TypeError, ValueError) as exc:
+            _log.debug("run_deep_crawl signature check skipped: %s", type(exc).__name__)
+        try:
+            res = fn(**crawl_kwargs)
         except AccessDenied:
             return _forbidden()
         except Exception as exc:
@@ -493,7 +519,7 @@ def register_audit_routes(bp: Blueprint) -> None:
         scope = (request.form.get("scope") or "site").strip().lower()
         if scope not in _VALID_SCOPES:
             scope = "site"
-        market = _parse_market(request.form.get("market"))
+        market = _parse_market(request.form.get("market"), sites=sites, site_id=site_id)
         path = (request.form.get("path") or "/").strip() or "/"
         target_id = (request.form.get("target_id") or "").strip() or None
 

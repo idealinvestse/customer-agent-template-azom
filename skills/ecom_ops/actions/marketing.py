@@ -274,20 +274,49 @@ class MarketingService:
             d = int(days or cfg.default_lookback_days)
             ads = self.ads.digest(days=d)
             spend = float(ads.get("cost") or 0)
-            rev = woo_revenue
-            if rev is None:
-                rev = self._woo_revenue(days=d)
-            mer_val = (float(rev) / spend) if spend > 0 else None
+            ads_currency = str(ads.get("currency") or cfg.default_currency).strip().upper()
+            rev_by_currency: dict[str, float] = {}
+            currency_mixed = False
+            if woo_revenue is not None:
+                rev: float | None = float(woo_revenue)
+                rev_by_currency = {ads_currency: round(rev, 2)}
+                mer_val = (rev / spend) if spend > 0 else None
+            else:
+                rev_by_currency = self._woo_revenue_by_currency(days=d)
+                if len(rev_by_currency) > 1:
+                    currency_mixed = True
+                    matching = rev_by_currency.get(ads_currency)
+                    rev = matching
+                    mer_val = (float(matching) / spend) if (matching is not None and spend > 0) else None
+                elif len(rev_by_currency) == 1:
+                    only_cur, only_val = next(iter(rev_by_currency.items()))
+                    rev = only_val
+                    if only_cur != ads_currency:
+                        currency_mixed = True
+                        mer_val = None
+                    else:
+                        mer_val = (float(only_val) / spend) if spend > 0 else None
+                else:
+                    rev = 0.0
+                    mer_val = (0.0 / spend) if spend > 0 else None
+            note = (
+                "MER uses Woo revenue ÷ Google Ads spend only (Meta not included). "
+                "Multi-currency Woo revenues are separated by currency without FX conversion."
+                if currency_mixed
+                else "MER uses Woo revenue ÷ Google Ads spend only (Meta not included)"
+            )
             return MarketingResult(
                 ok=True,
                 message="MER (Woo revenue / Ads spend)",
                 data={
                     "days": d,
                     "woo_revenue": rev,
+                    "woo_revenue_by_currency": rev_by_currency,
+                    "currency_mixed": currency_mixed,
                     "ads_spend": spend,
                     "mer": round(mer_val, 3) if mer_val is not None else None,
-                    "currency": ads.get("currency") or cfg.default_currency,
-                    "note": "MER uses Woo revenue ÷ Google Ads spend only (Meta not included)",
+                    "currency": ads_currency,
+                    "note": note,
                 },
             )
         except (AccessDenied, PermissionError) as exc:
@@ -830,14 +859,25 @@ class MarketingService:
             "on",
         }
 
+    @staticmethod
+    def _is_staging_url(url: str) -> bool:
+        from urllib.parse import urlparse
+
+        host = (urlparse(str(url or "").strip()).hostname or "").lower()
+        if not host:
+            return False
+        return host.startswith("staging.") or ".staging." in host or host.startswith("mock.")
+
     def _woo_orders_in_window(self, *, days: int) -> list[Any]:
-        """Orders in lookback window across configured markets (paginated, capped)."""
+        """Orders in lookback window across live production markets (skips staging hosts)."""
         from ecom_ops.integrations.woocommerce import client_from_env
 
+        is_mock = self._mock_runtime()
         domains_to_query: list[str | None] = [None]
-        if not self._mock_runtime():
+        if not is_mock:
             for dom in ("se", "no", "dk", "fi"):
-                if os.environ.get(f"WOO_BASE_URL_{dom.upper()}", "").strip():
+                env_url = os.environ.get(f"WOO_BASE_URL_{dom.upper()}", "").strip()
+                if env_url and not self._is_staging_url(env_url):
                     domains_to_query.append(dom)
 
         end = datetime.now(UTC)
@@ -854,6 +894,8 @@ class MarketingService:
                     woo = client_from_env(use_mock=self._use_mock, domain=dom)
                 except TypeError:
                     woo = client_from_env(use_mock=self._use_mock)
+            if not is_mock and self._is_staging_url(str(getattr(woo, "base_url", "") or "")):
+                continue
             page = 1
             while page <= 20 and len(collected) < 2000:
                 batch = woo.list_orders(
@@ -887,23 +929,40 @@ class MarketingService:
             _log.warning("marketing_woo_purchase_count_failed", extra={"days": days, "error": str(exc)[:160]})
             return 0
 
-    def _woo_revenue(self, *, days: int) -> float:
+    def _woo_revenue_by_currency(self, *, days: int) -> dict[str, float]:
+        cfg = load_marketing_config()
+        default_cur = str(cfg.default_currency or "SEK").strip().upper()
         if self._mock_runtime():
-            return 132_000.0
+            return {default_cur: 132_000.0}
         try:
-            total = 0.0
+            totals: dict[str, float] = {}
             for order in self._woo_orders_in_window(days=days):
                 raw = getattr(order, "total", None)
-                if raw is None and isinstance(order, dict):
-                    raw = order.get("total")
+                cur = getattr(order, "currency", None)
+                if isinstance(order, dict):
+                    if raw is None:
+                        raw = order.get("total")
+                    if cur is None:
+                        cur = order.get("currency")
+                cur_code = str(cur or default_cur).strip().upper() or default_cur
                 try:
-                    total += float(raw or 0)
+                    val = float(raw or 0)
                 except (TypeError, ValueError):
                     continue
-            return round(total, 2)
+                totals[cur_code] = totals.get(cur_code, 0.0) + val
+            return {k: round(v, 2) for k, v in sorted(totals.items())}
         except Exception as exc:
             _log.warning("marketing_woo_revenue_failed", extra={"days": days, "error": str(exc)[:160]})
+            return {}
+
+    def _woo_revenue(self, *, days: int) -> float:
+        by_cur = self._woo_revenue_by_currency(days=days)
+        if not by_cur:
             return 0.0
+        if len(by_cur) == 1:
+            return next(iter(by_cur.values()))
+        default_cur = str(load_marketing_config().default_currency or "SEK").strip().upper()
+        return float(by_cur.get(default_cur, 0.0))
 
     @staticmethod
     def _mutate_ok(result: Any) -> bool:

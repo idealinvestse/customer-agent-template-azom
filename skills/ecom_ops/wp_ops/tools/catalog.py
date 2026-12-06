@@ -104,6 +104,14 @@ _TLD_CURRENCY_MAP: dict[str, str] = {
 }
 
 
+_MARKET_CURRENCY_MAP: dict[str, str] = {
+    "no": "NOK",
+    "dk": "DKK",
+    "se": "SEK",
+    "fi": "EUR",
+}
+
+
 def infer_site_currency(site_obj: Site, price_text: str = "") -> str:
     raw_text = str(price_text or "")
     text_up = raw_text.upper()
@@ -114,6 +122,13 @@ def infer_site_currency(site_obj: Site, price_text: str = "") -> str:
         return "EUR"
     if "£" in raw_text:
         return "GBP"
+    resolved_mkt = (
+        site_obj.resolved_market()
+        if hasattr(site_obj, "resolved_market") and callable(site_obj.resolved_market)
+        else ""
+    )
+    if resolved_mkt in _MARKET_CURRENCY_MAP:
+        return _MARKET_CURRENCY_MAP[resolved_mkt]
     host = (urllib.parse.urlparse(str(site_obj.canonical_url or "")).hostname or "").lower().rstrip(".")
     for suffix, curr in _TLD_CURRENCY_MAP.items():
         if host.endswith(suffix):

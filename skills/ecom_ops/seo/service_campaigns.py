@@ -56,15 +56,18 @@ class SeoCampaignsMixin:
         site_id: str,
         actor: str,
         title: str,
-        market: str = "no",
+        market: str | None = None,
         focus_topics: list[str] | None = None,
         goals: str = "",
         research_brief_id: str | None = None,
         serp_research: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         actor_obj = _svc_attr("require_seo_propose", require_seo_propose)(actor)
-        mkt = _svc_attr("normalize_market", normalize_market)(market)
-        site = self._resolve_site(site_id, market=mkt)
+        site = self._resolve_site(site_id, market=market)
+        raw_mkt = str(market or "").strip().lower()
+        if not raw_mkt and hasattr(site, "resolved_market") and callable(site.resolved_market):
+            raw_mkt = str(site.resolved_market() or "").strip().lower()
+        mkt = _svc_attr("normalize_market", normalize_market)(raw_mkt or "no")
         recent_audits = self.store.list_audits(site_id=site.id, limit=1)
         latest_audit = recent_audits[0] if recent_audits else None
         gsc_qw = (latest_audit or {}).get("gsc_quick_wins") or None
@@ -108,7 +111,7 @@ class SeoCampaignsMixin:
         site_id: str,
         actor: str,
         name: str,
-        market: str = "no",
+        market: str | None = None,
         strategy_id: str | None = None,
         target_keywords: list[str] | None = None,
         target_urls: list[str] | None = None,
@@ -118,8 +121,11 @@ class SeoCampaignsMixin:
         serp_research: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         actor_obj = _svc_attr("require_seo_propose", require_seo_propose)(actor)
-        mkt = _svc_attr("normalize_market", normalize_market)(market)
-        site = self._resolve_site(site_id, market=mkt)
+        site = self._resolve_site(site_id, market=market)
+        raw_mkt = str(market or "").strip().lower()
+        if not raw_mkt and hasattr(site, "resolved_market") and callable(site.resolved_market):
+            raw_mkt = str(site.resolved_market() or "").strip().lower()
+        mkt = _svc_attr("normalize_market", normalize_market)(raw_mkt or "no")
         recent_audits = self.store.list_audits(site_id=site.id, limit=1)
         gsc_qw = ((recent_audits[0] if recent_audits else None) or {}).get("gsc_quick_wins") or None
         if not gsc_qw:
@@ -190,12 +196,16 @@ class SeoCampaignsMixin:
         _svc_attr("require_seo_read", require_seo_read)(actor)
         site = self._resolve_site(site_id)
         cur_targets: list[dict[str, Any]] = []
-        mkt = "no"
+        mkt = (
+            site.resolved_market()
+            if hasattr(site, "resolved_market") and callable(site.resolved_market)
+            else ""
+        ) or "no"
         if include_package_id:
             inc = self.store.get_link_package(include_package_id)
             if inc is not None:
                 cur_targets = list(inc.get("targets") or [])
-                mkt = str(inc.get("market") or "no")
+                mkt = str(inc.get("market") or mkt)
         return self._compute_cumulative_anchor_mix_for_site(
             site.id,
             current_targets=cur_targets,
@@ -210,7 +220,7 @@ class SeoCampaignsMixin:
         site_id: str,
         actor: str,
         name: str,
-        market: str = "no",
+        market: str | None = None,
         campaign_id: str | None = None,
         budget_sek: float = 15000.0,
         link_count: int = 6,
@@ -224,8 +234,11 @@ class SeoCampaignsMixin:
         budget, count = _svc_attr("validate_link_package_inputs", validate_link_package_inputs)(
             budget_sek, link_count
         )
-        mkt = _svc_attr("normalize_market", normalize_market)(market)
-        site = self._resolve_site(site_id, market=mkt)
+        site = self._resolve_site(site_id, market=market)
+        raw_mkt = str(market or "").strip().lower()
+        if not raw_mkt and hasattr(site, "resolved_market") and callable(site.resolved_market):
+            raw_mkt = str(site.resolved_market() or "").strip().lower()
+        mkt = _svc_attr("normalize_market", normalize_market)(raw_mkt or "no")
         pkg = _svc_attr("build_link_package", build_link_package)(
             site_id=site.id,
             actor=actor_obj.name,
@@ -834,7 +847,7 @@ class SeoCampaignsMixin:
     def vet_link_vendors(
         self,
         *,
-        market: str = "no",
+        market: str | None = None,
         budget_sek: float = 15000.0,
         link_count: int = 6,
         goal: str = "organic_growth",
@@ -848,7 +861,7 @@ class SeoCampaignsMixin:
         budget, count = _svc_attr("validate_link_package_inputs", validate_link_package_inputs)(
             budget_sek, link_count
         )
-        mkt = _svc_attr("normalize_market", normalize_market)(market)
+        mkt = _svc_attr("normalize_market", normalize_market)(market or "no")
         res = _svc_attr("vet_link_vendors_via_web", vet_link_vendors_via_web)(
             mkt,
             actor=actor_obj.name,
