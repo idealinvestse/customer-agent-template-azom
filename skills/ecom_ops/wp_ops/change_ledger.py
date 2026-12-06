@@ -123,10 +123,13 @@ def resolve_ledger_site_id(
         return site_id.strip().lower()
     dom = str(domain or "").strip().lower().lstrip(".")
     try:
-        from ecom_ops.wp_ops.registry import load_sites
+        from ecom_ops.wp_ops.registry import load_sites, site_for_market
 
         sites = load_sites()
         if dom:
+            matched = site_for_market(sites, dom, prefer_production=True)
+            if matched is not None:
+                return matched.id
             matches = [
                 s
                 for s in sites

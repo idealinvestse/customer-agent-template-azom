@@ -2556,9 +2556,17 @@ def woo_client_for_site(
     # Fail-closed isolation: staging MUST NEVER fall back to production WOO_CONSUMER_KEY_* envs.
     if site_env == "staging" or not fallback_to_env:
         return None
-    from urllib.parse import urlparse
+    resolved_mkt = (
+        site.resolved_market()
+        if hasattr(site, "resolved_market") and callable(site.resolved_market)
+        else ""
+    )
+    if resolved_mkt in {"no", "se", "dk", "fi"}:
+        domain: str | None = resolved_mkt
+    else:
+        from urllib.parse import urlparse
 
-    host = (urlparse(site_url).hostname or "").lower()
-    tail = host.rsplit(".", 1)[-1] if "." in host else ""
-    domain = tail if tail in {"no", "se", "dk", "fi"} else None
+        host = (urlparse(site_url).hostname or "").lower()
+        tail = host.rsplit(".", 1)[-1] if "." in host else ""
+        domain = tail if tail in {"no", "se", "dk", "fi"} else None
     return client_from_env(base_url=site_url, use_mock=False, domain=domain, timeout=timeout)

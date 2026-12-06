@@ -60,15 +60,24 @@ def _resolve_site_id(
     chat_id: str | int,
     candidate_site: str | None = None,
 ) -> str:
-    """Resolve site_id (explicit > session wp_ops_context > first registered site)."""
-    known_ids = _known_site_ids()
+    """Resolve site_id (explicit > session wp_ops_context > last_market > first registered site)."""
+    from ecom_ops.wp_ops.registry import load_sites, resolve_site_id_from_text, site_for_market
+
+    try:
+        sites = load_sites(apply_overlay=False)
+    except Exception:
+        sites = ()
+    known_ids = [s.id for s in sites]
     if candidate_site is not None and candidate_site.strip():
         cand = candidate_site.strip().lower()
-        if not _SITE_ID_RE.fullmatch(cand):
-            raise _UnknownSiteError(cand)
-        if known_ids and cand not in known_ids:
-            raise _UnknownSiteError(cand)
-        return cand
+        if known_ids and cand in known_ids:
+            return cand
+        if not known_ids and _SITE_ID_RE.fullmatch(cand):
+            return cand
+        alias_resolved = resolve_site_id_from_text(cand)
+        if alias_resolved:
+            return alias_resolved
+        raise _UnknownSiteError(cand)
 
     prev = handler.store.get(chat_id) or {}
     session = dict(prev.get("session") or {})
@@ -77,6 +86,12 @@ def _resolve_site_id(
         ctx_site = wp_ctx["site_id"].strip().lower()
         if _SITE_ID_RE.fullmatch(ctx_site) and (not known_ids or ctx_site in known_ids):
             return ctx_site
+
+    raw_mkt = str(session.get("last_market") or "").strip().lower()
+    if raw_mkt and sites:
+        mkt_site = site_for_market(sites, raw_mkt, prefer_production=True)
+        if mkt_site is not None:
+            return mkt_site.id
 
     return known_ids[0] if known_ids else "mock-shop"
 

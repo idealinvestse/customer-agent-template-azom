@@ -1014,21 +1014,26 @@ def _prefetch_listed_orders(
     return steers[:3]
 
 
-def _resolve_default_shop_intel_site(*, market: str | None = None) -> str | None:
+def _resolve_default_shop_intel_site(
+    *,
+    market: str | None = None,
+    site_id: str | None = None,
+) -> str | None:
     """Resolve active/default site id for read-only Shop Intel context injection."""
     try:
-        from ecom_ops.wp_ops.registry import load_sites
+        from ecom_ops.wp_ops.registry import load_sites, site_by_id, site_for_market
 
         sites = load_sites(apply_overlay=False)
     except Exception:
-        sites = ()
+        return "mock-shop"
+    clean_sid = (site_id or "").strip().lower()
+    if clean_sid and sites and site_by_id(sites, clean_sid) is not None:
+        return clean_sid
     mkt = (market or "").strip().lower()
     if mkt and sites:
-        for s in sites:
-            sid = (s.id or "").lower()
-            url = (s.canonical_url or "").lower()
-            if sid.endswith((f"-{mkt}", f"_{mkt}")) or f".{mkt}" in url:
-                return s.id
+        matched = site_for_market(sites, mkt, prefer_production=True)
+        if matched is not None:
+            return matched.id
     if sites:
         return sites[0].id
     return "mock-shop"
@@ -4211,8 +4216,14 @@ def run_chat(
         pref=pref,
         clarification_context=clarification_context_clean,
     ):
+        ctx_sid = (
+            str(wp_ops_context.get("site_id") or "").strip()
+            if isinstance(wp_ops_context, dict)
+            else ""
+        )
         default_intel_site = _resolve_default_shop_intel_site(
-            market=pref.sticky_market or sticky_market
+            market=pref.sticky_market or sticky_market,
+            site_id=ctx_sid or None,
         )
         if default_intel_site:
             try:

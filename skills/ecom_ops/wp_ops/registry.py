@@ -153,6 +153,26 @@ def paired_production_site(sites: Sequence[Site], staging_site_id: str) -> Site 
     return None
 
 
+def site_for_market(
+    sites: Sequence[Site],
+    market: str,
+    *,
+    prefer_production: bool = True,
+) -> Site | None:
+    """Return the matching ``Site`` for a market (``no``/``se``/``dk``/``fi``)."""
+    mkt = str(market or "").strip().lower().lstrip(".")
+    if not mkt:
+        return None
+    matches = [s for s in sites if s.resolved_market() == mkt]
+    if not matches:
+        return None
+    if prefer_production:
+        for s in matches:
+            if s.environment == "production":
+                return s
+    return matches[0]
+
+
 def resolve_site_id_from_text(
     text: str,
     *,
@@ -164,7 +184,8 @@ def resolve_site_id_from_text(
     if not raw:
         return ""
     sites = load_sites(path=path, data_dir=data_dir, apply_overlay=False)
-    matches: list[Site] = []
+    exact_matches: list[Site] = []
+    alias_matches: list[Site] = []
     for site in sites:
         id_hit = bool(
             site.id
@@ -183,8 +204,35 @@ def resolve_site_id_from_text(
                 re.I,
             )
         )
-        if id_hit or host_hit:
-            matches.append(site)
-    if len(matches) == 1:
-        return matches[0].id
+        dot_alias_hit = False
+        word_alias_hit = False
+        for alias in getattr(site, "aliases", ()) or ():
+            clean_alias = str(alias or "").strip()
+            if not clean_alias:
+                continue
+            if "." in clean_alias:
+                if re.search(
+                    rf"(?<![A-Za-z0-9.-]){re.escape(clean_alias)}(?![A-Za-z0-9.-])",
+                    raw,
+                    re.I,
+                ):
+                    dot_alias_hit = True
+            elif re.search(
+                rf"(?<![\w-]){re.escape(clean_alias)}(?![\w-])",
+                raw,
+                re.I,
+            ):
+                word_alias_hit = True
+        if id_hit or host_hit or dot_alias_hit:
+            exact_matches.append(site)
+        elif word_alias_hit:
+            alias_matches.append(site)
+    if exact_matches:
+        return exact_matches[0].id if len(exact_matches) == 1 else ""
+    if len(alias_matches) == 1:
+        return alias_matches[0].id
+    if len(alias_matches) > 1:
+        prod = [s for s in alias_matches if s.environment == "production"]
+        if len(prod) == 1:
+            return prod[0].id
     return ""

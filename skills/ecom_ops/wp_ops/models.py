@@ -29,6 +29,9 @@ _CAPABILITIES = (
 )
 _CAP_VALUES = frozenset({"available", "unavailable", "unknown"})
 _ENVIRONMENTS = frozenset({"production", "staging"})
+_MARKETS = frozenset({"no", "se", "dk", "fi"})
+_SITE_MARKET_TOKEN_RE = re.compile(r"(?:^|[-_.])(no|se|dk|fi)(?:$|[-_.])", re.I)
+_ALIAS_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _QUERY_SECRET = ("password", "token", "secret", "key")
 _FILES_ROOT = re.compile(r"^/[A-Za-z0-9][A-Za-z0-9_./-]{0,180}$")
 _SSH_HOST = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
@@ -162,6 +165,27 @@ class Site:
     canary_paths: tuple[str, ...] = ()
     staging_site_id: str = ""
     production_site_id: str = ""
+    market: str = ""
+    aliases: tuple[str, ...] = ()
+
+    def resolved_market(self) -> str:
+        """Return explicit or inferred market tag (``no``/``se``/``dk``/``fi``), or ``""``."""
+        if self.market in _MARKETS:
+            return self.market
+        match = _SITE_MARKET_TOKEN_RE.search(str(self.id or "").lower())
+        if match:
+            return match.group(1).lower()
+        for alias in self.aliases:
+            if "." in alias:
+                tail = alias.rsplit(".", 1)[-1].lower()
+                if tail in _MARKETS:
+                    return tail
+        host = (urlsplit(str(self.canonical_url or "")).hostname or "").strip().lower().rstrip(".")
+        if "." in host:
+            tail = host.rsplit(".", 1)[-1]
+            if tail in _MARKETS:
+                return tail
+        return ""
 
     def capability_map(self) -> dict[str, str]:
         return dict(self.capabilities)
@@ -189,6 +213,8 @@ class Site:
             "woocommerce": self.woocommerce,
             "critical_urls": list(self.critical_urls),
             "canary_paths": list(self.canary_paths),
+            "market": self.market,
+            "aliases": list(self.aliases),
             "maintenance_window": self.maintenance_window,
             "secret_ref": self.secret_ref,
             "credential_present": credential_present,
@@ -270,6 +296,10 @@ def parse_site(raw: Any) -> Site:
             raise ValueError(f"{site_id}: production_site_id is only allowed on staging sites")
         if production_site_id == site_id:
             raise ValueError(f"{site_id}: production_site_id cannot reference itself")
+    market = str(raw.get("market") or "").strip().lower()
+    if market and market not in _MARKETS:
+        raise ValueError(f"{site_id}: market must be one of no, se, dk, fi")
+    aliases = _validate_aliases(raw.get("aliases"), site_id=site_id)
     return Site(
         id=site_id,
         display_name=_short_text(raw.get("display_name"), field=f"{site_id} display_name", limit=80),
@@ -315,7 +345,24 @@ def parse_site(raw: Any) -> Site:
         canary_paths=_validate_canary_paths(raw.get("canary_paths"), site_id=site_id),
         staging_site_id=staging_site_id,
         production_site_id=production_site_id,
+        market=market,
+        aliases=aliases,
     )
+
+
+def _validate_aliases(value: Any, *, site_id: str) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list) or len(value) > 10:
+        raise ValueError(f"{site_id}: aliases must be a list of at most 10 entries")
+    cleaned: list[str] = []
+    for raw_item in value:
+        item = str(raw_item or "").strip().lower()
+        if not item or _ALIAS_CTRL_RE.search(item) or len(item) < 2 or len(item) > 64:
+            raise ValueError(f"{site_id}: invalid alias {raw_item!r}")
+        if item not in cleaned:
+            cleaned.append(item)
+    return tuple(cleaned)
 
 
 def _validate_canary_paths(value: Any, *, site_id: str) -> tuple[str, ...]:

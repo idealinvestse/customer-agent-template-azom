@@ -1223,9 +1223,28 @@ def handle_wp_plan_command(
     return BotReply(text="\n".join(lines))
 
 
+def _resolve_explicit_wp_site_arg(raw_arg: str) -> str:
+    """Resolve an explicit ``/wp`` site argument or alias (e.g. ``azom.dk``) to a registered site id."""
+    cand = str(raw_arg or "").strip().lower()
+    if not cand:
+        return ""
+    try:
+        from ecom_ops.wp_ops.registry import load_sites, resolve_site_id_from_text, site_by_id
+
+        sites = load_sites(apply_overlay=False)
+        if site_by_id(sites, cand) is not None:
+            return cand
+        resolved = resolve_site_id_from_text(cand)
+        if resolved:
+            return resolved
+    except Exception:
+        pass
+    return cand
+
+
 def _active_wp_site_id(handler: Any, chat_id: str | int, explicit: str | None = None) -> str | None:
     if explicit and explicit.strip():
-        return explicit.strip().lower()
+        return _resolve_explicit_wp_site_arg(explicit)
     try:
         prev = handler.store.get(chat_id) or {}
         ctx = (prev.get("session") or {}).get("wp_ops_context")
@@ -1653,7 +1672,10 @@ def handle_wp_context_command(
     if action == "mu-plugins" and len(parts) in {1, 2}:
         return handle_wp_mu_plugins_command(handler, chat_id, actor, parts)
     if action == "plans" and len(parts) in {1, 2}:
-        return handle_wp_plans_command(actor, parts)
+        resolved_parts = list(parts)
+        if len(resolved_parts) == 2:
+            resolved_parts[1] = _resolve_explicit_wp_site_arg(resolved_parts[1])
+        return handle_wp_plans_command(actor, resolved_parts)
     if action == "plan" and len(parts) == 2:
         return handle_wp_plan_command(handler, chat_id, actor, parts)
     if action == "changes" and len(parts) in {1, 2}:
@@ -1696,7 +1718,7 @@ def handle_wp_context_command(
         return BotReply(text="\n".join(lines))
 
     if action == "use" and len(parts) == 2:
-        site_id = parts[1]
+        site_id = _resolve_explicit_wp_site_arg(parts[1])
         tracker = _ProgressTracker(
             on_progress,
             step_id=f"cmd:wp:use:{site_id}",
@@ -1739,14 +1761,28 @@ def handle_wp_context_command(
             prev_rev_site and prev_rev_site != output.site_id
         ):
             pop_keys = ("wp_review_hashes", "active_wp_review")
+        site_market = ""
+        try:
+            from ecom_ops.wp_ops.registry import load_sites, site_by_id
+
+            site_obj = site_by_id(load_sites(apply_overlay=False), output.site_id)
+            if site_obj is not None:
+                site_market = site_obj.resolved_market()
+        except Exception:
+            site_market = ""
+        session_updates: dict[str, Any] = {"wp_ops_context": context}
+        if site_market:
+            session_updates["last_market"] = site_market
         handler._update_session_atomic(
             chat_id,
-            session_updates={"wp_ops_context": context},
+            session_updates=session_updates,
             pop_session_keys=pop_keys,
         )
-        tracker.complete(f"aktiv sajt: {site_id}", f"Aktiv WordPress-sajt: {site_id}.")
+        resolved_sid = str(output.site_id or site_id).strip().lower()
+        tracker.complete(f"aktiv sajt: {resolved_sid}", f"Aktiv WordPress-sajt: {resolved_sid}.")
+        mkt_note = f" (marknad: {site_market.upper()})" if site_market else ""
         return BotReply(
-            text=f"Aktiv WordPress-sajt: {site_id}. Fråga om status, backup eller uppdateringar."
+            text=f"Aktiv WordPress-sajt: {resolved_sid}{mkt_note}. Fråga om status, backup eller uppdateringar."
         )
 
     return BotReply(

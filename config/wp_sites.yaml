@@ -9,6 +9,11 @@ sites:
     canonical_url: https://azom.no
     environment: production
     staging_site_id: azom-no-staging
+    market: no
+    aliases:
+      - azom.no
+      - norge
+      - norska
     business_owner: Azom
     hosting_provider: unconfigured
     wordpress_version: ""
@@ -41,6 +46,7 @@ sites:
     canonical_url: https://staging.azom.no
     environment: staging
     production_site_id: azom-no
+    market: no
     business_owner: Azom
     hosting_provider: unconfigured
     wordpress_version: ""
@@ -56,6 +62,42 @@ sites:
     maintenance_window: "not agreed"
     secret_ref: WP_SECRET_AZOM_NO_STAGING
     alert_owner: unassigned
+    alert_confirmations: 2
+    check_interval_seconds: 300
+    timeout_seconds: 10
+    dedupe_window_seconds: 30
+    capabilities:
+      hosting_api: unknown
+      wp_cli: unknown
+      staging: unknown
+      backup: unknown
+      restore: unknown
+      uptime: unknown
+      security_scanner: unknown
+  - id: azom-dk
+    display_name: Azom Danmark (azom.dk)
+    canonical_url: https://azomdk.staging.intelliserve.se
+    environment: production
+    market: dk
+    aliases:
+      - azom.dk
+      - danmark
+      - danska
+    business_owner: Azom
+    hosting_provider: hetzner
+    wordpress_version: ""
+    php_version: ""
+    woocommerce: true
+    critical_urls:
+      - https://azomdk.staging.intelliserve.se/
+    canary_paths:
+      - /
+      - /webshop/
+      - /cart/
+      - /checkout/
+    maintenance_window: "not agreed"
+    secret_ref: WP_SECRET_AZOM_DK
+    alert_owner: oscar
     alert_confirmations: 2
     check_interval_seconds: 300
     timeout_seconds: 10

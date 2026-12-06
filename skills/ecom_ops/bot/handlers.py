@@ -895,6 +895,18 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
             session_updates["wp_ops_context"] = result.wp_ops_context
             if "wp_ops_context" in pop_session_keys:
                 pop_session_keys.remove("wp_ops_context")
+            if not result.sticky_market and isinstance(result.wp_ops_context, dict):
+                ctx_sid = str(result.wp_ops_context.get("site_id") or "").strip().lower()
+                if ctx_sid:
+                    try:
+                        from ecom_ops.wp_ops.registry import load_sites, site_by_id
+
+                        ctx_site_obj = site_by_id(load_sites(apply_overlay=False), ctx_sid)
+                        ctx_mkt = ctx_site_obj.resolved_market() if ctx_site_obj is not None else ""
+                        if ctx_mkt:
+                            session_updates["last_market"] = ctx_mkt
+                    except Exception:
+                        pass
         merged_active_review = getattr(result, "active_wp_review", None)
         if review_plan_id and isinstance(review_plan_row, dict):
             merged_active_review = _merge_active_wp_review(

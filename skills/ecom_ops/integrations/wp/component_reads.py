@@ -60,6 +60,18 @@ def wp_client_for_site(
     # Staging sites must never inherit production WP_USERNAME_* / WP_APP_PASSWORD_* creds.
     if site is not None and str(getattr(site, "environment", "") or "").lower() == "staging":
         return None
+    if site is not None:
+        resolved_mkt = (
+            site.resolved_market()
+            if hasattr(site, "resolved_market") and callable(site.resolved_market)
+            else ""
+        )
+        if resolved_mkt in {"no", "se", "dk", "fi"}:
+            return wp_client_from_env(
+                base_url=str(site.canonical_url) if site.canonical_url else None,
+                use_mock=False,
+                domain=resolved_mkt,
+            )
     if site is not None and site.canonical_url:
         from urllib.parse import urlparse
 

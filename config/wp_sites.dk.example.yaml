@@ -17,6 +17,11 @@ sites:
     canonical_url: https://azom.dk
     environment: production
     staging_site_id: azom-dk-staging
+    market: dk
+    aliases:
+      - azom.dk
+      - danmark
+      - danska
     business_owner: Azom
     hosting_provider: unconfigured
     wordpress_version: ""
@@ -26,9 +31,9 @@ sites:
       - https://azom.dk/
     canary_paths:
       - /
-      - /butik/
-      - /kurv/
-      - /kasse/
+      - /webshop/
+      - /cart/
+      - /checkout/
     maintenance_window: "not agreed"
     secret_ref: WP_SECRET_AZOM_DK
     alert_owner: unassigned
@@ -49,6 +54,7 @@ sites:
     canonical_url: https://staging.azom.dk
     environment: staging
     production_site_id: azom-dk
+    market: dk
     business_owner: Azom
     hosting_provider: unconfigured
     wordpress_version: ""
@@ -58,9 +64,9 @@ sites:
       - https://staging.azom.dk/
     canary_paths:
       - /
-      - /butik/
-      - /kurv/
-      - /kasse/
+      - /webshop/
+      - /cart/
+      - /checkout/
     maintenance_window: "not agreed"
     secret_ref: WP_SECRET_AZOM_DK_STAGING
     alert_owner: unassigned

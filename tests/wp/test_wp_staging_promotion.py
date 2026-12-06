@@ -158,10 +158,14 @@ def test_registry_pairing_live_and_mock_configs() -> None:
     assert stg.public_dict(credential_present=False)["production_site_id"] == "mock-shop"
 
     live_sites = load_sites(LIVE_REGISTRY, apply_overlay=False)
-    assert [s.id for s in live_sites] == ["azom-no", "azom-no-staging"]
+    assert [s.id for s in live_sites] == ["azom-no", "azom-no-staging", "azom-dk"]
     azom_prod = site_by_id(live_sites, "azom-no")
     azom_stg = site_by_id(live_sites, "azom-no-staging")
-    assert azom_prod is not None and azom_stg is not None
+    azom_dk = site_by_id(live_sites, "azom-dk")
+    assert azom_prod is not None and azom_stg is not None and azom_dk is not None
+    assert azom_dk.resolved_market() == "dk"
+    assert "azom.dk" in azom_dk.aliases
+    assert azom_dk.canary_paths == ("/", "/webshop/", "/cart/", "/checkout/")
     assert azom_prod.staging_site_id == "azom-no-staging"
     assert azom_stg.production_site_id == "azom-no"
     assert azom_stg.canonical_url == "https://staging.azom.no"
