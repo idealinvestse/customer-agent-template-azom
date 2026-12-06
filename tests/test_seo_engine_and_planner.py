@@ -1489,3 +1489,105 @@ def test_s1_10_s1_11_s1_13_anchor_mix_drip_jsonld_and_export_rbac(mock_env: Path
         svc.export_link_package(pid, fmt="md", actor="unknown-hacker")
     fn, _ct, _body = svc.export_link_package(pid, fmt="md", actor="jonatan")
     assert fn == f"{pid}.md"
+
+
+def test_seo_term_propose_and_apply_with_taxonomy(mock_env: Path) -> None:
+    shared_tr = InMemoryWpBridgeTransport(site_id="mock-shop", base_url="https://mock.azom.local")
+    shared_tr.seo_entities_store[("term", 42)] = {
+        "object_type": "term",
+        "object_id": 42,
+        "taxonomy": "product_cat",
+        "title": "CarPlay Skjermer",
+        "slug": "carplay-skjermer",
+        "url": "https://mock.azom.local/produkt-kategori/carplay-skjermer/",
+        "status": "publish",
+        "excerpt": "Norsk kategoribeskrivelse.",
+        "meta_title": "CarPlay Skjermer | Azom",
+        "meta_description": "Norsk meta.",
+        "focus_keyphrase": "carplay skjermer",
+        "canonical": "",
+        "robots": "index,follow",
+        "og_title": "",
+        "og_description": "",
+        "schema_type": "CollectionPage",
+    }
+    shared_tr.seo_entities_store[("term", 77)] = {
+        "object_type": "term",
+        "object_id": 77,
+        "taxonomy": "product_tag",
+        "title": "Traadlos",
+        "slug": "traadlos",
+        "url": "https://mock.azom.local/produkt-tag/traadlos/",
+        "status": "publish",
+        "excerpt": "Tag text",
+        "meta_title": "Traadlos | Azom",
+        "meta_description": "",
+        "focus_keyphrase": "",
+        "canonical": "",
+        "robots": "index,follow",
+        "og_title": "",
+        "og_description": "",
+        "schema_type": "",
+    }
+    bridge = WpBridgeClient(site_id="mock-shop", transport=shared_tr)
+    svc = SeoStudioService(
+        data_dir=mock_env,
+        bridge_client_factory=lambda _s: bridge,
+    )
+
+    with pytest.raises(ValueError, match="Invalid taxonomy"):
+        svc.propose_fix(
+            site_id="mock-shop",
+            actor="jonatan",
+            fix_type="seo_meta",
+            target_type="term",
+            target_id=42,
+            taxonomy="invalid_tax",
+            proposed={"meta_title": "Bad"},
+        )
+
+    cat_prop = svc.propose_fix(
+        site_id="mock-shop",
+        actor="jonatan",
+        fix_type="seo_meta",
+        target_type="term",
+        target_id=42,
+        taxonomy="product_cat",
+        proposed={
+            "title": "CarPlay Skærme",
+            "meta_title": "CarPlay Skærme til Bil | Azom",
+            "meta_description": "Dansk kategoribeskrivelse til bilradio og skærme.",
+        },
+    )
+    plan = cat_prop["plan"]
+    assert plan["before"]["taxonomy"] == "product_cat"
+    cat_apply = svc.apply_fix(
+        site_id="mock-shop",
+        plan_id=plan["plan_id"],
+        actor="oscar",
+        expected_sha256=plan["plan_sha256"],
+    )
+    assert cat_apply["ok"] is True
+    assert cat_apply["executed"] is True
+    assert shared_tr.seo_entities_store[("term", 42)]["title"] == "CarPlay Skærme"
+    assert shared_tr.seo_entities_store[("term", 42)]["meta_title"] == "CarPlay Skærme til Bil | Azom"
+
+    tag_prop = svc.propose_fix(
+        site_id="mock-shop",
+        actor="jonatan",
+        fix_type="seo_meta",
+        target_type="term",
+        target_id=77,
+        taxonomy="product_tag",
+        proposed={"meta_title": "Trådløs CarPlay | Azom"},
+    )
+    tag_plan = tag_prop["plan"]
+    assert tag_plan["before"]["taxonomy"] == "product_tag"
+    tag_apply = svc.apply_fix(
+        site_id="mock-shop",
+        plan_id=tag_plan["plan_id"],
+        actor="oscar",
+        expected_sha256=tag_plan["plan_sha256"],
+    )
+    assert tag_apply["ok"] is True
+    assert shared_tr.seo_entities_store[("term", 77)]["meta_title"] == "Trådløs CarPlay | Azom"

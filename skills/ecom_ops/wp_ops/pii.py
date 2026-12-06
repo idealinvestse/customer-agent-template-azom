@@ -6,6 +6,7 @@ Leaf module with no internal package imports so both ``review_plan`` and
 
 from __future__ import annotations
 
+import calendar
 import html as _html_mod
 import re
 import urllib.parse
@@ -29,7 +30,24 @@ _SE_PERSONNUMMER_RE = re.compile(
 _NO_FODSELSNUMMER_RE = re.compile(
     r"(?<!\d)(?:0[1-9]|[12]\d|3[01])(?:0[1-9]|1[0-2])\d{2}\s?\d{5}(?!\d)"
 )
+_DK_CPR_RE = re.compile(r"(?<!\d)(\d{2})(\d{2})(\d{2})-(\d{4})(?!\d)")
 _ZERO_WIDTH_RE = re.compile(r"[\u00ad\u034f\u200b-\u200f\u2060\ufeff]")
+
+
+def has_valid_dk_cpr(text: str) -> bool:
+    """Return True when ``text`` contains a hyphenated Danish CPR with a valid calendar date."""
+    for match in _DK_CPR_RE.finditer(text):
+        day = int(match.group(1))
+        month = int(match.group(2))
+        year_2 = int(match.group(3))
+        if not (1 <= month <= 12):
+            continue
+        max_day = calendar.monthrange(2000 + year_2, month)[1]
+        if month == 2 and day == 29:
+            return True
+        if 1 <= day <= max_day:
+            return True
+    return False
 
 
 def normalize_pii_text(raw: str) -> str:
@@ -57,6 +75,8 @@ def contains_real_pii(value: Any) -> bool:
             if _SE_PERSONNUMMER_RE.search(cand):
                 return True
             if _NO_FODSELSNUMMER_RE.search(cand):
+                return True
+            if has_valid_dk_cpr(cand):
                 return True
         return False
     if isinstance(value, dict):

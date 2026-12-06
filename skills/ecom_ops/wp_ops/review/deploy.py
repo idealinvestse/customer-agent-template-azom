@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 
 from ecom_ops.rbac import Permission
 from ecom_ops.runtime_env import env_flag, staging_deploy_enabled, staging_first_required
+from ecom_ops.security import transliterate_nordic_slug
 from ecom_ops.wp_ops.config import is_mock_mode, rest_reads_allowed
 from ecom_ops.wp_ops.file_paths import PathRejected, TransportError, resolve_file
 from ecom_ops.wp_ops.file_policy import is_safe_pure_css_file, production_deploy_block
@@ -333,7 +334,12 @@ def push_page_draft(
             return _err("DraftMissing", "Arbetsytan saknar work/page_draft.json.")
 
         title = " ".join(str(draft.get("title") or "").split()).strip()[:200]
-        slug = str(draft.get("slug") or "").strip().strip("/").lower()
+        slug = transliterate_nordic_slug(
+            str(draft.get("slug") or ""),
+            max_len=199,
+            allow_slash=True,
+            allow_underscore=True,
+        )
         raw_body = str(draft.get("body_html") or "")
         page_css = str(draft.get("page_css") or "")
         synthetic_ctx = (

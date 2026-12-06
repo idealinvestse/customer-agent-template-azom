@@ -944,12 +944,19 @@ def test_telemetry_cost_cache_invalidated_on_same_second_truncate_and_ignores_ba
     assert tel.sum_cost_usd() == pytest.approx(0.0)
 
 
-def test_runtime_env_refuses_symlink_and_preserves_41_protected_keys(
+def test_runtime_env_refuses_symlink_and_preserves_45_protected_keys(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     from ecom_ops.runtime_env import PROTECTED_OVERLAY_KEYS, apply_overlays
 
-    assert len(PROTECTED_OVERLAY_KEYS) == 41
+    assert len(PROTECTED_OVERLAY_KEYS) == 45
+    for i18n_key in (
+        "AZOM_WP_I18N_WRITE_ENABLED",
+        "AZOM_WP_I18N_KILL",
+        "AZOM_I18N_LIVE_ENABLED",
+        "AZOM_I18N_KILL",
+    ):
+        assert i18n_key in PROTECTED_OVERLAY_KEYS
     outside = tmp_path / "outside.env"
     outside.write_text("OPENROUTER_API_KEY=leaked-from-symlink\n", encoding="utf-8")
     data_dir = tmp_path / "data"

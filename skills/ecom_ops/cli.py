@@ -348,6 +348,22 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Fixture directory (default: tests/fixtures/draft_quality)",
     )
+    p_i18n_eval = sub.add_parser(
+        "i18n-eval",
+        help="Score Danish localization quality & Omnibus/trap guards against fixture pack",
+    )
+    p_i18n_eval.add_argument(
+        "--allow-llm",
+        action="store_true",
+        default=False,
+        dest="allow_llm",
+        help="Opt-in flag for live LLM benchmarking (default: deterministic offline pack)",
+    )
+    p_i18n_eval.add_argument(
+        "--fixtures",
+        default="",
+        help="Fixture JSON path (default: tests/fixtures/i18n_da_dk/cases.json)",
+    )
     p_drift = sub.add_parser(
         "drift-check",
         help="Detect LLM classify model drift (confidence + error rate) from telemetry",
@@ -1093,6 +1109,33 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_seo_redir.add_argument("--site", default=None, dest="seo_site_id")
 
+    p_seo_redir_prop = seo_sub.add_parser(
+        "redirects-propose",
+        help="Create a SHA-256-pinned SEO redirect plan (seor-*); never executes",
+    )
+    p_seo_redir_prop.add_argument("--site", default=None, dest="seo_site_id")
+    p_seo_redir_prop.add_argument(
+        "--rules-json",
+        required=True,
+        dest="rules_json",
+        help="JSON list of redirect rules ({source, target, status_code?, enabled?})",
+    )
+    p_seo_redir_prop.add_argument(
+        "--mode", default="merge", choices=("merge", "replace")
+    )
+    p_seo_redir_prop.add_argument("--summary", default="")
+    p_seo_redir_prop.add_argument("--market", default="no", choices=("no", "se", "dk"))
+
+    p_seo_redir_apply = seo_sub.add_parser(
+        "redirects-apply",
+        help="Apply a SHA-256-pinned SEO redirect plan (seor-*) (Oscar WP_OPS_ADMIN only)",
+    )
+    p_seo_redir_apply.add_argument("--site", default=None, dest="seo_site_id")
+    p_seo_redir_apply.add_argument("--plan", required=True, dest="plan_id")
+    p_seo_redir_apply.add_argument(
+        "--expected-sha256", required=True, dest="expected_sha256"
+    )
+
     p_seo_gsc = seo_sub.add_parser("gsc", help="Read-only GSC strike-distance quick-wins")
     p_seo_gsc.add_argument("--site", default=None, dest="seo_site_id")
     p_seo_gsc.add_argument("--days", type=int, default=28)
@@ -1130,7 +1173,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--target-type",
         required=True,
         dest="target_type",
-        choices=("product", "page", "post", "media", "category", "site"),
+        choices=("product", "page", "post", "media", "term", "category", "site"),
+    )
+    p_seo_propose.add_argument(
+        "--taxonomy",
+        default=None,
+        dest="taxonomy",
+        choices=("product_cat", "product_tag"),
+        help="Taxonomy when --target-type is 'term' (default: product_cat)",
     )
     p_seo_propose.add_argument("--target-id", required=True, dest="target_id")
     p_seo_propose.add_argument("--json-fields", required=True, dest="json_fields")
@@ -1332,6 +1382,137 @@ def build_parser() -> argparse.ArgumentParser:
     si_en_grp = p_si_sset.add_mutually_exclusive_group()
     si_en_grp.add_argument("--enabled", action="store_true", dest="sched_enabled", default=True)
     si_en_grp.add_argument("--disabled", action="store_false", dest="sched_enabled")
+
+    # Nordic Localization / Danish i18n Engine
+    p_i18n = sub.add_parser(
+        "i18n",
+        help="Nordic localization & Danish translation pipeline (mock-first, fail-closed)",
+    )
+    i18n_sub = p_i18n.add_subparsers(dest="i18n_command", required=True)
+
+    p_i18n_plan = i18n_sub.add_parser(
+        "plan", help="Create a persisted localization plan (i18n-*) with TM & Day-2 lock checks"
+    )
+    p_i18n_plan.add_argument("--source-site", default="azom-no", dest="source_site")
+    p_i18n_plan.add_argument("--target-site", default="azom-dk", dest="target_site")
+    p_i18n_plan.add_argument(
+        "--mode",
+        default="full",
+        choices=("full", "incremental", "retranslate_flagged"),
+    )
+    p_i18n_plan.add_argument(
+        "--items-json",
+        default="",
+        dest="items_json",
+        help="JSON list of localization items (or object with 'items' key)",
+    )
+    p_i18n_plan.add_argument(
+        "--items-file",
+        default="",
+        dest="items_file",
+        help="Path to JSON file containing localization items",
+    )
+    p_i18n_plan.add_argument("--source-lang", default="", dest="source_lang")
+    p_i18n_plan.add_argument("--target-lang", default="", dest="target_lang")
+    p_i18n_plan.add_argument("--budget-cap-usd", type=float, default=None, dest="budget_cap_usd")
+
+    p_i18n_run = i18n_sub.add_parser(
+        "run", help="Execute a resumable localization job (Stage 1/2 QA + sampling)"
+    )
+    p_i18n_run.add_argument("--job", required=True, dest="job_id")
+    p_i18n_run.add_argument("--max-items", type=int, default=None, dest="max_items")
+    p_i18n_run.add_argument("--dry-run", action="store_true", default=False, dest="dry_run")
+
+    p_i18n_status = i18n_sub.add_parser(
+        "status", help="Show localization job status, sampling defect gate, and budget"
+    )
+    p_i18n_status.add_argument("--job", required=True, dest="job_id")
+
+    p_i18n_rev_exp = i18n_sub.add_parser(
+        "review-export", help="Export mandatory + sampled + flagged items for human review"
+    )
+    p_i18n_rev_exp.add_argument("--job", required=True, dest="job_id")
+    p_i18n_rev_exp.add_argument("--out", default="", dest="out_path")
+    p_i18n_rev_exp.add_argument(
+        "--format", default="json", choices=("json", "csv"), dest="export_fmt"
+    )
+
+    p_i18n_rev_imp = i18n_sub.add_parser(
+        "review-import", help="Import human editorial review decisions (locks approved/edited TM)"
+    )
+    p_i18n_rev_imp.add_argument("--job", required=True, dest="job_id")
+    p_i18n_rev_imp.add_argument("--file", required=True, dest="file_path")
+
+    p_i18n_assets = i18n_sub.add_parser(
+        "scan-assets", help="Scan image/PDF assets for likely baked-in Norwegian text"
+    )
+    p_i18n_assets.add_argument("--site", default="azom-no", dest="i18n_site_id")
+    p_i18n_assets.add_argument(
+        "--paths",
+        default="",
+        dest="scan_paths",
+        help="Directory path to scan locally for image/PDF assets",
+    )
+    p_i18n_assets.add_argument(
+        "--media-json",
+        default="",
+        dest="media_json",
+        help="JSON list of media records (or path to JSON file)",
+    )
+    p_i18n_assets.add_argument("--out", default="", dest="out_path")
+
+    p_i18n_budget = i18n_sub.add_parser(
+        "budget", help="Show isolated i18n USD budget status (separate from live OpenRouter cap)"
+    )
+    p_i18n_budget.add_argument("--job", default=None, dest="job_id")
+
+    p_i18n_discover = i18n_sub.add_parser(
+        "discover",
+        help="Discover all translatable surfaces across Woo, WP, Bridge, SEO, and media (read-only)",
+    )
+    p_i18n_discover.add_argument("--source-site", default="azom-no", dest="source_site")
+    p_i18n_discover.add_argument("--target-site", default="azom-dk-staging", dest="target_site")
+    p_i18n_discover.add_argument(
+        "--mode", default="full", choices=("full", "incremental")
+    )
+    p_i18n_discover.add_argument("--source-lang", default="nb", dest="source_lang")
+    p_i18n_discover.add_argument("--target-lang", default="da", dest="target_lang")
+
+    p_i18n_apply = i18n_sub.add_parser(
+        "apply-staging",
+        help="Apply translated i18n job items to a staging mirror ONLY (fail-closed on prod)",
+    )
+    p_i18n_apply.add_argument("--site", required=True, dest="i18n_site_id")
+    p_i18n_apply.add_argument("--job", required=True, dest="job_id")
+    p_i18n_apply.add_argument("--source-site", default="", dest="source_site")
+    p_i18n_apply.add_argument("--dry-run", action="store_true", default=False, dest="dry_run")
+
+    p_i18n_verify = i18n_sub.add_parser(
+        "verify-staging",
+        help="Run closed-loop staging localization verification and readiness scoring",
+    )
+    p_i18n_verify.add_argument("--site", required=True, dest="i18n_site_id")
+    p_i18n_verify.add_argument("--source-site", default="", dest="source_site")
+    p_i18n_verify.add_argument("--job", default=None, dest="job_id")
+
+    p_i18n_orch = i18n_sub.add_parser(
+        "orchestrate",
+        help="Run autonomous iterative total-site localization loop (Discover -> Translate -> Staging Apply -> Verify)",
+    )
+    p_i18n_orch.add_argument("--source-site", default="azom-no", dest="source_site")
+    p_i18n_orch.add_argument("--target-site", default="azom-dk-staging", dest="target_site")
+    p_i18n_orch.add_argument(
+        "--mode", default="full", choices=("full", "incremental")
+    )
+    p_i18n_orch.add_argument(
+        "--apply-staging", action="store_true", default=False, dest="apply_staging"
+    )
+    p_i18n_orch.add_argument("--max-waves", type=int, default=3, dest="max_waves")
+    p_i18n_orch.add_argument(
+        "--target-readiness", type=float, default=95.0, dest="target_readiness"
+    )
+    p_i18n_orch.add_argument("--max-items", type=int, default=None, dest="max_items")
+    p_i18n_orch.add_argument("--budget-cap-usd", type=float, default=None, dest="budget_cap_usd")
 
     return parser
 
@@ -1540,6 +1721,17 @@ def _run_cli_command(
 
         fix = (getattr(args, "dir", None) or "").strip() or None
         result = evaluate_drafts(directory=fix)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result.get("ok") else 1
+
+    if args.command == "i18n-eval":
+        from ecom_ops.i18n.eval_harness import run_i18n_eval
+
+        fix = (getattr(args, "fixtures", None) or "").strip() or None
+        result = run_i18n_eval(
+            allow_llm=bool(getattr(args, "allow_llm", False)),
+            fixtures_path=fix,
+        )
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result.get("ok") else 1
 
@@ -2729,6 +2921,42 @@ def _run_cli_command(
                 if not callable(fn):
                     return _print({"ok": False, "error_class": "NotImplemented", "message": "SEO redirects unavailable."})
                 return _print(fn(site_id=seo_site, actor=args.actor))
+            if scmd == "redirects-propose":
+                try:
+                    rules = json.loads(args.rules_json)
+                except json.JSONDecodeError as exc:
+                    return _print(
+                        {
+                            "ok": False,
+                            "error_class": "InvalidJson",
+                            "message": f"Invalid --rules-json JSON: {exc}",
+                        }
+                    )
+                if not isinstance(rules, list) or not rules:
+                    return _print(
+                        {
+                            "ok": False,
+                            "error_class": "InvalidInput",
+                            "message": "--rules-json must be a non-empty JSON list",
+                        }
+                    )
+                res = svc.propose_redirects(
+                    site_id=seo_site,
+                    rules=rules,
+                    mode=args.mode,
+                    market=args.market,
+                    summary=args.summary,
+                    actor=args.actor,
+                )
+                return _print(res)
+            if scmd == "redirects-apply":
+                res = svc.apply_redirects(
+                    site_id=seo_site,
+                    plan_id=args.plan_id,
+                    expected_sha256=args.expected_sha256,
+                    actor=args.actor,
+                )
+                return _print(res)
             if scmd == "gsc":
                 fn = getattr(svc, "get_gsc_quick_wins", None)
                 if not callable(fn):
@@ -2814,6 +3042,7 @@ def _run_cli_command(
                     proposed=proposed,
                     summary=args.summary,
                     market=args.market,
+                    taxonomy=getattr(args, "taxonomy", None),
                 )
                 return _print(res)
             if scmd == "fix-apply":
@@ -3190,6 +3419,342 @@ def _run_cli_command(
         except (AccessDenied, KeyError, ValueError) as exc:
             return _cli_error_result(exc)
         parser.error(f"Unknown shop-intel command: {icmd}")
+        return 2
+
+    if args.command == "i18n":
+        import csv
+        import os
+        from dataclasses import replace
+        from pathlib import Path
+
+        from ecom_ops.i18n.config import load_localization_config
+        from ecom_ops.i18n.service import LocalizationService
+        from ecom_ops.rbac import AccessDenied
+        from ecom_ops.telemetry import Telemetry
+        from ecom_ops.wp_ops.store import atomic_write_text
+
+        data_dir = Path(os.environ.get("AZOM_DATA_DIR", ".azom-data"))
+        cfg = load_localization_config()
+        src_lang = str(getattr(args, "source_lang", "") or "").strip()
+        tgt_lang = str(getattr(args, "target_lang", "") or "").strip()
+        if src_lang or tgt_lang:
+            cfg = replace(
+                cfg,
+                source_lang=src_lang or cfg.source_lang,
+                target_lang=tgt_lang or cfg.target_lang,
+            )
+        svc = LocalizationService(
+            config=cfg,
+            data_dir=data_dir,
+            telemetry=Telemetry(path=data_dir / "telemetry.jsonl"),
+        )
+        icmd = args.i18n_command
+
+        def _print_i18n(payload: dict[str, Any]) -> int:
+            print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+            return 0 if payload.get("ok") else 1
+
+        try:
+            if icmd == "plan":
+                raw_json = str(getattr(args, "items_json", "") or "").strip()
+                items_file = str(getattr(args, "items_file", "") or "").strip()
+                if items_file:
+                    loaded = json.loads(Path(items_file).read_text(encoding="utf-8"))
+                elif raw_json:
+                    loaded = json.loads(raw_json)
+                else:
+                    return _print_i18n(
+                        {
+                            "ok": False,
+                            "error_class": "InvalidInput",
+                            "message": "Provide --items-json or --items-file.",
+                        }
+                    )
+                if isinstance(loaded, dict) and isinstance(loaded.get("items"), list):
+                    items_list = loaded["items"]
+                elif isinstance(loaded, list):
+                    items_list = loaded
+                else:
+                    return _print_i18n(
+                        {
+                            "ok": False,
+                            "error_class": "InvalidInput",
+                            "message": "Items payload must be a JSON list or {'items': [...]}.",
+                        }
+                    )
+                res = svc.plan(
+                    source_site_id=args.source_site,
+                    target_site_id=args.target_site,
+                    items=items_list,
+                    mode=args.mode,
+                    actor=args.actor,
+                    budget_cap_usd=args.budget_cap_usd,
+                )
+                return _print_i18n(res)
+
+            if icmd == "run":
+                res = svc.run(
+                    job_id=args.job_id,
+                    actor=args.actor,
+                    max_items=args.max_items,
+                    dry_run=bool(getattr(args, "dry_run", False)),
+                )
+                return _print_i18n(res)
+
+            if icmd == "status":
+                res = svc.status(job_id=args.job_id, actor=args.actor)
+                return _print_i18n(res)
+
+            if icmd == "review-export":
+                res = svc.review_export(
+                    job_id=args.job_id,
+                    actor=args.actor,
+                    fmt=args.export_fmt,
+                )
+                out_str = str(getattr(args, "out_path", "") or "").strip()
+                if out_str and res.get("ok"):
+                    out_p = Path(out_str)
+                    if args.export_fmt == "csv":
+                        atomic_write_text(out_p, str(res.get("csv") or ""))
+                    else:
+                        atomic_write_text(
+                            out_p,
+                            json.dumps(res.get("rows") or [], ensure_ascii=False, indent=2),
+                        )
+                    res = {**res, "written_path": str(out_p)}
+                return _print_i18n(res)
+
+            if icmd == "review-import":
+                fpath = Path(args.file_path)
+                if not fpath.is_file():
+                    raise FileNotFoundError(f"Review file not found: {fpath}")
+                text = fpath.read_text(encoding="utf-8")
+                if fpath.suffix.lower() == ".csv":
+                    decisions = [dict(r) for r in csv.DictReader(text.splitlines())]
+                else:
+                    parsed = json.loads(text)
+                    if isinstance(parsed, dict):
+                        decisions = list(parsed.get("decisions") or parsed.get("rows") or [])
+                    elif isinstance(parsed, list):
+                        decisions = list(parsed)
+                    else:
+                        raise ValueError("Review JSON must be a list or object with rows/decisions")
+                res = svc.review_import(
+                    job_id=args.job_id,
+                    decisions=decisions,
+                    actor=args.actor,
+                )
+                return _print_i18n(res)
+
+            if icmd == "scan-assets":
+                media_raw = str(getattr(args, "media_json", "") or "").strip()
+                paths_raw = str(getattr(args, "scan_paths", "") or "").strip()
+                if media_raw:
+                    maybe_path = Path(media_raw)
+                    if maybe_path.is_file():
+                        records = json.loads(maybe_path.read_text(encoding="utf-8"))
+                    else:
+                        records = json.loads(media_raw)
+                    if isinstance(records, dict) and isinstance(records.get("media"), list):
+                        records = records["media"]
+                    if not isinstance(records, list):
+                        raise ValueError("--media-json must be a JSON list of media records")
+                    res = svc.scan_assets(
+                        site_id=args.i18n_site_id,
+                        media_records=records,
+                        actor=args.actor,
+                    )
+                elif paths_raw:
+                    scan_dir = Path(paths_raw)
+                    res = svc.scan_assets(
+                        site_id=args.i18n_site_id,
+                        directory=scan_dir,
+                        actor=args.actor,
+                    )
+                else:
+                    res = svc.scan_assets(
+                        site_id=args.i18n_site_id,
+                        media_records=[],
+                        actor=args.actor,
+                    )
+                if isinstance(res, dict) and "ok" not in res:
+                    res = {"ok": True, **res}
+                out_str = str(getattr(args, "out_path", "") or "").strip()
+                if out_str and res.get("ok"):
+                    out_p = Path(out_str)
+                    atomic_write_text(
+                        out_p,
+                        json.dumps(res, ensure_ascii=False, indent=2),
+                    )
+                    res = {**res, "written_path": str(out_p)}
+                return _print_i18n(res)
+
+            if icmd == "budget":
+                res = svc.budget_summary(job_id=args.job_id, actor=args.actor)
+                if isinstance(res, dict) and "ok" not in res:
+                    res = {"ok": True, **res}
+                return _print_i18n(res)
+
+            if icmd in {"discover", "apply-staging", "verify-staging", "orchestrate"}:
+                from urllib.parse import urlparse
+
+                from ecom_ops.i18n.applier import StagingTranslationApplier
+                from ecom_ops.i18n.discover import SiteDiscoveryEngine
+                from ecom_ops.i18n.orchestrator import SiteLocalizationOrchestrator
+                from ecom_ops.i18n.verifier import StagingLocalizationVerifier
+                from ecom_ops.integrations.wp.bridge_client import bridge_client_for_site
+                from ecom_ops.integrations.wp.component_reads import (
+                    woo_client_for_site,
+                    wp_client_for_site,
+                )
+                from ecom_ops.rbac import Permission, require_permission, resolve_actor
+                from ecom_ops.security import SecurityError
+                from ecom_ops.seo.market_map import MarketSyncMap
+                from ecom_ops.seo.service import SeoStudioService
+                from ecom_ops.wp_ops.change_ledger import ChangeLedger
+                from ecom_ops.wp_ops.config import is_mock_mode
+                from ecom_ops.wp_ops.registry import load_sites, site_by_id
+
+                actor_obj = resolve_actor(args.actor)
+                require_permission(actor_obj, Permission.WP_OPS_READ)
+                if icmd in {"apply-staging", "orchestrate"} and not (
+                    actor_obj.has(Permission.WP_OPS_OPERATE)
+                    or actor_obj.has(Permission.WP_OPS_ADMIN)
+                ):
+                    raise AccessDenied(
+                        f"Actor {actor_obj.name!r} (role={actor_obj.role}) lacks WP_OPS_OPERATE/WP_OPS_ADMIN"
+                    )
+
+                mock_active = bool(args.mock) or is_mock_mode()
+                sites = load_sites(data_dir=data_dir)
+
+                def _site_clients(site_obj: Any) -> tuple[Any, Any, Any]:
+                    from ecom_ops.integrations.wordpress import wp_client_from_env
+
+                    woo = woo_client_for_site(
+                        site_obj, use_mock=mock_active, fallback_to_env=False
+                    )
+                    wp = (
+                        wp_client_from_env(use_mock=True)
+                        if mock_active
+                        else wp_client_for_site(site_obj, fallback_to_env=False)
+                    )
+                    bridge = bridge_client_for_site(site_obj, force_mock=mock_active)
+                    return woo, wp, bridge
+
+                def _host_of(site_obj: Any, fallback: str = "azom.no") -> str:
+                    if site_obj is None:
+                        return fallback
+                    return (
+                        urlparse(str(getattr(site_obj, "canonical_url", "") or "")).hostname
+                        or fallback
+                    ).lower()
+
+                try:
+                    if icmd == "discover":
+                        src_site = site_by_id(sites, args.source_site)
+                        if src_site is None:
+                            raise KeyError(f"Unknown source site: {args.source_site}")
+                        woo, wp, bridge = _site_clients(src_site)
+                        engine = SiteDiscoveryEngine(
+                            woo_client=woo,
+                            wp_client=wp,
+                            bridge_client=bridge,
+                            data_dir=data_dir,
+                        )
+                        manifest = engine.discover_site(
+                            args.source_site,
+                            args.target_site,
+                            mode=args.mode,
+                            source_lang=args.source_lang or "nb",
+                            target_lang=args.target_lang or "da",
+                        )
+                        res = manifest.to_dict()
+                        return _print_i18n(res)
+
+                    if icmd == "apply-staging":
+                        tgt_site = site_by_id(sites, args.i18n_site_id)
+                        if tgt_site is None:
+                            raise KeyError(f"Unknown target site: {args.i18n_site_id}")
+                        src_id = str(getattr(args, "source_site", "") or "").strip()
+                        src_site = site_by_id(sites, src_id) if src_id else None
+                        woo, wp, bridge = _site_clients(tgt_site)
+                        applier = StagingTranslationApplier(
+                            store=svc.store,
+                            market_map=MarketSyncMap(data_dir=data_dir),
+                            ledger=ChangeLedger(data_dir=data_dir),
+                            woo_client=woo,
+                            wp_client=wp,
+                            bridge_client=bridge,
+                            seo_service=SeoStudioService(data_dir=data_dir),
+                            data_dir=data_dir,
+                        )
+                        res = applier.apply_job(
+                            args.job_id,
+                            actor=args.actor,
+                            target_site=tgt_site,
+                            source_host=_host_of(src_site),
+                            dry_run=bool(getattr(args, "dry_run", False)),
+                        )
+                        return _print_i18n(res)
+
+                    if icmd == "verify-staging":
+                        tgt_site = site_by_id(sites, args.i18n_site_id)
+                        if tgt_site is None:
+                            raise KeyError(f"Unknown target site: {args.i18n_site_id}")
+                        src_id = str(getattr(args, "source_site", "") or "").strip()
+                        src_site = site_by_id(sites, src_id) if src_id else None
+                        woo, wp, bridge = _site_clients(tgt_site)
+                        job_items = (
+                            svc.store.list_items(args.job_id) if args.job_id else None
+                        )
+                        verifier = StagingLocalizationVerifier(
+                            woo_client=woo,
+                            wp_client=wp,
+                            bridge_client=bridge,
+                            source_host=_host_of(src_site),
+                        )
+                        report = verifier.verify_site(
+                            args.i18n_site_id,
+                            job_items=job_items,
+                        )
+                        return _print_i18n(report.to_dict())
+
+                    if icmd == "orchestrate":
+                        src_site = site_by_id(sites, args.source_site)
+                        if src_site is None:
+                            raise KeyError(f"Unknown source site: {args.source_site}")
+                        tgt_site = site_by_id(sites, args.target_site)
+                        if tgt_site is None:
+                            raise KeyError(f"Unknown target site: {args.target_site}")
+                        woo, wp, bridge = _site_clients(tgt_site)
+                        orch = SiteLocalizationOrchestrator(
+                            service=svc,
+                            woo_client=woo,
+                            wp_client=wp,
+                            bridge_client=bridge,
+                            seo_service=SeoStudioService(data_dir=data_dir),
+                            data_dir=data_dir,
+                        )
+                        res = orch.run_autonomous(
+                            args.source_site,
+                            args.target_site,
+                            actor=args.actor,
+                            mode=args.mode,
+                            apply_to_staging=bool(getattr(args, "apply_staging", False)),
+                            max_waves=_positive_int(args.max_waves, "--max-waves"),
+                            target_readiness_score=float(args.target_readiness),
+                            max_items=args.max_items,
+                            budget_cap_usd=args.budget_cap_usd,
+                            target_site=tgt_site,
+                            source_host=_host_of(src_site),
+                        )
+                        return _print_i18n(res)
+                except SecurityError as exc:
+                    return _cli_error_result(exc)
+        except (AccessDenied, KeyError, ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
+            return _cli_error_result(exc)
+        parser.error(f"Unknown i18n command: {icmd}")
         return 2
 
     parser.error(f"Unknown command: {args.command}")

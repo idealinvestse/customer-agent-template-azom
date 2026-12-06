@@ -470,7 +470,9 @@ def test_theme_json_operations_v3_and_rejections() -> None:
 
 
 def test_playbooks_topics_selection_and_formatting() -> None:
-    assert len(PLAYBOOK_TOPICS) == 23
+    assert len(PLAYBOOK_TOPICS) == 25
+    assert "i18n_market_localization" in PLAYBOOK_TOPICS
+    assert "i18n_staging_verification" in PLAYBOOK_TOPICS
     for topic in PLAYBOOK_TOPICS:
         pb = get_playbook(topic)
         assert pb["ok"] is True
@@ -520,6 +522,14 @@ def test_playbooks_topics_selection_and_formatting() -> None:
     assert (
         select_playbooks("Kör en teknisk SEO-audit av hreflang, canonical och internlänkar")[0]["topic"]
         == "seo_technical_and_onpage"
+    )
+    assert (
+        select_playbooks("Översätt hela sajten azom.no till danska azom.dk med Omnibus och CVR")[0]["topic"]
+        == "i18n_market_localization"
+    )
+    assert (
+        select_playbooks("Verifiera staging.azom.dk för norska läckage, kvarvarande NOK och da-DK canonical")[0]["topic"]
+        == "i18n_staging_verification"
     )
     assert (
         select_playbooks("Optimera bild-SEO, alt-text och Yoast meta-titel på produktbilder")[0]["topic"]

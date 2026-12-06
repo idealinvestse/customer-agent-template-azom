@@ -201,7 +201,7 @@ def test_prompt_sync_and_budget_invariants(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.delenv("AZOM_WEB_SEARCH_KILL", raising=False)
 
     prompts_yaml = yaml.safe_load((REPO_ROOT / "config" / "prompts.yaml").read_text(encoding="utf-8"))
-    assert len(prompts_yaml) == 7
+    assert len(prompts_yaml) == 10
     assert set(prompts_yaml) == set(_BUILTIN) == set(_PROMPT_NAMES)
     assert prompts_yaml["chat"]["version"] == "1.9"
     assert prompts_yaml["wp_coder"]["version"] == "1.8"
@@ -221,7 +221,7 @@ def test_prompt_sync_and_budget_invariants(monkeypatch: pytest.MonkeyPatch) -> N
     assert "wp_seo_link_package" in full_wp_prompt
     assert "wp_seo_autopilot" in full_wp_prompt
     assert "vendors" in full_wp_prompt
-    assert len(PLAYBOOK_TOPICS) == 23
+    assert len(PLAYBOOK_TOPICS) == 25
     assert select_playbooks("länkpaket ankartext")[0]["topic"] == "seo_link_packages"
 
 

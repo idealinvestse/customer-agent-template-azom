@@ -76,7 +76,7 @@ def _make_tools(tmp_path: Path) -> WpAgentTools:
 
 
 def test_registry_playbooks_and_prompts_include_shop_intel() -> None:
-    assert len(TOOL_REGISTRY) == 80
+    assert len(TOOL_REGISTRY) == 87
     expected_tools = {
         "wp_shop_intel_run",
         "wp_shop_intel_status",
@@ -98,7 +98,7 @@ def test_registry_playbooks_and_prompts_include_shop_intel() -> None:
     for tool_name in expected_tools:
         assert tool_name in caps_lines
 
-    assert len(PLAYBOOK_TOPICS) == 23
+    assert len(PLAYBOOK_TOPICS) == 25
     assert "shop_intel_learning" in PLAYBOOK_TOPICS
     assert "shop_intel_security_drift" in PLAYBOOK_TOPICS
     pb_learn = get_playbook("shop_intel_learning")

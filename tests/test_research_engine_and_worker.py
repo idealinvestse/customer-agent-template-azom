@@ -84,6 +84,9 @@ def test_five_prompt_registries_sync_and_research_profiles(tmp_path: Path, monke
         "wp_coder",
         "research_planner",
         "research_synthesizer",
+        "i18n_translate_copy",
+        "i18n_translate_strings",
+        "i18n_qa_critic",
     }
     assert set(prompts_yaml) == expected_prompts
     assert set(_BUILTIN) == expected_prompts
@@ -119,13 +122,13 @@ def test_five_prompt_registries_sync_and_research_profiles(tmp_path: Path, monke
         assert f"'{pname}'" in oscar_html
 
     catalog = load_profiles(force=True)
-    assert len(catalog.profiles) == 9
+    assert len(catalog.profiles) == 12
     expected_confirm_expr = "Återställa alla {{ (model_profiles or {}) | length }} modellprofiler till standard?"
     assert expected_confirm_expr in oscar_html
     import jinja2
 
     rendered_confirm = jinja2.Template(expected_confirm_expr).render(model_profiles=catalog.profiles)
-    assert rendered_confirm == "Återställa alla 9 modellprofiler till standard?"
+    assert rendered_confirm == "Återställa alla 12 modellprofiler till standard?"
 
     planner = catalog.profiles["research_planner"]
     synth = catalog.profiles["research_synthesizer"]

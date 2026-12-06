@@ -1,0 +1,54 @@
+# Azom Localization & Translation Pipeline Configuration (Phase 3).
+# Fail-closed posture: live LLM translation requires AZOM_USE_MOCK=0,
+# process-env AZOM_I18N_LIVE_ENABLED=1, and AZOM_I18N_KILL unset/0.
+# Mock mode (AZOM_USE_MOCK=1) uses the deterministic offline Danish translator.
+
+schema_version: 1
+live_enabled: false
+live_enable_env: AZOM_I18N_LIVE_ENABLED
+kill_switch_env: AZOM_I18N_KILL
+
+source_market: "no"
+source_lang: nb
+target_market: dk
+target_lang: da
+
+# Strictly isolated from live support's $100 OpenRouter cap (config/limits.yaml).
+# i18n telemetry logs cost_usd=0.0 and tracks spend in meta.estimated_i18n_usd.
+budgets:
+  per_job_usd_cap: 50.0
+  monthly_usd_cap: 75.0
+  warn_ratio: 0.8
+  max_calls_per_job: 2500
+  max_retries_per_item: 2
+
+pacer:
+  rpm_limit: 20
+  tpm_limit: 80000
+  max_concurrent_workers: 2
+  base_backoff_s: 2.0
+  max_backoff_s: 60.0
+
+batching:
+  po_strings_per_call: 30
+  seo_meta_per_call: 15
+  ui_strings_per_call: 30
+
+qa:
+  critic_min_score: 4.0
+  sample_rate: 0.15
+  max_sample_defect_rate: 0.05
+  max_auto_revisions: 2
+  mandatory_review_scopes:
+    - legal_page
+    - homepage
+    - navigation
+    - footer
+    - checkout_email
+    - top_products_20
+    - seo_templates
+
+pricing:
+  default_fx_nok_to_dkk: 0.65
+  rounding_strategy: nearest_10_minus_1
+  clear_sale_on_launch: true

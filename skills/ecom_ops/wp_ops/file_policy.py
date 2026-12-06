@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import re
+from collections.abc import Iterator
 from typing import Any
 
 _HIGH_RISK = re.compile(
@@ -17,6 +19,10 @@ _CSS_HIGH_RISK = re.compile(
     r"checkout|payment|gateway|kassan|betalning|<\?|<script\b|</|"
     r"javascript:|vbscript:|expression\s*\(|url\s*\(|image-set\s*\(|"
     r"@import\b|behavior\s*:|-moz-binding\s*:",
+    re.I,
+)
+_I18N_UNSAFE_RE = re.compile(
+    r"<\?|<\s*script\b|javascript\s*:|vbscript\s*:|\bon[a-z0-9_-]+\s*=",
     re.I,
 )
 
@@ -58,6 +64,60 @@ def is_safe_pure_css_file(relative: str, text: str) -> bool:
     return True
 
 
+def _is_i18n_data_path(relative: str) -> bool:
+    """True when ``relative`` targets a pure i18n data file (``.po``, ``.pot``, ``languages/*.json``)."""
+    clean = str(relative or "").strip().replace("\\", "/")
+    if not clean or "\x00" in clean:
+        return False
+    raw_parts = [part for part in clean.split("/") if part]
+    if any(part == ".." for part in raw_parts):
+        return False
+    parts = [part.lower() for part in raw_parts if part != "."]
+    if not parts:
+        return False
+    filename = parts[-1]
+    dirs = parts[:-1]
+    if any(part in _HIGH_RISK_PATH_PARTS for part in dirs):
+        return False
+    if filename.endswith((".po", ".pot")):
+        return True
+    return filename.endswith(".json") and "languages" in dirs
+
+
+def _iter_json_strings(obj: Any) -> Iterator[str]:
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for key, value in obj.items():
+            if isinstance(key, str):
+                yield key
+            yield from _iter_json_strings(value)
+    elif isinstance(obj, list):
+        for item in obj:
+            yield from _iter_json_strings(item)
+
+
+def is_safe_i18n_data_file(relative: str, text: str) -> bool:
+    """True ONLY for ``.po``/``.pot``/``languages/*.json`` with no PHP/script/event tokens."""
+    if not _is_i18n_data_path(relative):
+        return False
+    raw_text = text or ""
+    if "\x00" in raw_text or _I18N_UNSAFE_RE.search(raw_text):
+        return False
+    clean = str(relative or "").strip().replace("\\", "/")
+    if clean.lower().endswith(".json"):
+        try:
+            parsed = json.loads(raw_text)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return False
+        if not isinstance(parsed, dict):
+            return False
+        for item in _iter_json_strings(parsed):
+            if "\x00" in item or _I18N_UNSAFE_RE.search(item):
+                return False
+    return True
+
+
 def risk_for(relative: str, text: str) -> str:
     """Classify a file edit as ``'high'`` or ``'low'`` risk."""
     clean = str(relative or "").strip().replace("\\", "/")
@@ -66,6 +126,8 @@ def risk_for(relative: str, text: str) -> str:
         return "high"
     if clean.lower().endswith(".css"):
         return "low" if is_safe_pure_css_file(clean, text) else "high"
+    if _is_i18n_data_path(clean):
+        return "low" if is_safe_i18n_data_file(clean, text) else "high"
     if _HIGH_RISK.search(clean) or _HIGH_RISK.search(text or ""):
         return "high"
     return "low"
@@ -85,6 +147,7 @@ def production_deploy_block() -> dict[str, Any]:
 
 
 __all__ = [
+    "is_safe_i18n_data_file",
     "is_safe_pure_css_file",
     "normalize_css_for_check",
     "production_deploy_block",

@@ -39,6 +39,7 @@ from ecom_ops.runtime_env import (
     staging_first_required,
     staging_safety_required,
 )
+from ecom_ops.security import transliterate_nordic_slug
 from ecom_ops.wp_ops.change_ledger import ChangeLedger
 from ecom_ops.wp_ops.config import data_dir_path, is_mock_mode
 from ecom_ops.wp_ops.deploy_orchestrator import DeployOrchestrator, live_deploy_enabled
@@ -245,7 +246,12 @@ def _prepare_sanitized_page_draft(
     from ecom_ops.integrations.wp_live_preview import _STATIC_ASSET_HOSTS, _allowed_site_hosts
 
     title = " ".join(str(draft.get("title") or "").split()).strip()[:200]
-    slug = str(draft.get("slug") or "").strip().strip("/").lower()
+    slug = transliterate_nordic_slug(
+        str(draft.get("slug") or ""),
+        max_len=199,
+        allow_slash=True,
+        allow_underscore=True,
+    )
     raw_body = str(draft.get("body_html") or "")
     page_css = str(draft.get("page_css") or "")
     page_template = str(draft.get("page_template") or "").strip()[:120]

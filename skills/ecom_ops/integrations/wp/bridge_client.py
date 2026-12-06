@@ -10,6 +10,7 @@ Default posture is mock-first and fail-closed:
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import hmac
 import json
@@ -63,7 +64,7 @@ _SEO_ALLOWED_META_FIELDS = frozenset(
     }
 )
 _SEO_ALLOWED_MEDIA_FIELDS = frozenset({"alt_text", "title", "caption", "description"})
-_BRIDGE_VERSION = "2.2.0"
+_BRIDGE_VERSION = "2.3.0"
 _BRIDGE_SCHEMA_VERSION = 2
 _BRIDGE_CAPABILITIES: tuple[str, ...] = (
     "async_jobs",
@@ -76,6 +77,11 @@ _BRIDGE_CAPABILITIES: tuple[str, ...] = (
     "files_manifest",
     "files_search",
     "files_tree",
+    "i18n_catalog",
+    "i18n_elementor",
+    "i18n_elementor_list",
+    "i18n_packs",
+    "i18n_site_strings",
     "log_summary",
     "maintenance_woo_block",
     "options_allowlist",
@@ -107,6 +113,8 @@ _BRIDGE_LIMITS: dict[str, int] = {
     "max_canary_paths": 6,
     "max_cache_flush_items": 20,
     "max_seo_batch_items": 50,
+    "max_i18n_catalog_bytes": 524288,
+    "max_i18n_elementor_patches": 200,
     "max_autoupdate_changes": 100,
     "max_jobs": 30,
     "max_audit_log_entries": 100,
@@ -148,6 +156,248 @@ _FORBIDDEN_OPTIONS = frozenset(
     }
 )
 _BLOCKED_CANARY_PREFIXES = ("/wp-admin", "/wp-login", "/wp-json", "/xmlrpc", "/wp-cron.php")
+_I18N_ALLOWED_LOCALES = frozenset({"da_DK", "nb_NO", "sv_SE"})
+_I18N_ALLOWED_PACK_TYPES = frozenset({"core", "plugin", "theme"})
+_I18N_ALLOWED_ELEMENTOR_POST_TYPES = frozenset({"page", "post", "product", "elementor_library"})
+_I18N_ALLOWED_SITE_SCOPES = frozenset(
+    {
+        "menus",
+        "widgets",
+        "theme_mods",
+        "fse_templates",
+        "woo_emails",
+        "seo_globals",
+        "woo_store_strings",
+        "all",
+    }
+)
+_I18N_ALLOWED_CATALOG_SCOPES = frozenset(
+    {"loco_plugin", "loco_theme", "wp_plugin", "wp_theme", "theme", "plugin"}
+)
+_I18N_ELEMENTOR_HTML_KEYS = frozenset(
+    {
+        "editor",
+        "html",
+        "tab_content",
+        "alert_description",
+        "description",
+        "testimonial_content",
+        "slide_description",
+    }
+)
+_I18N_ELEMENTOR_TEXT_KEYS = frozenset(
+    {
+        "title",
+        "title_text",
+        "description_text",
+        "text",
+        "caption",
+        "heading",
+        "button_text",
+        "prefix",
+        "suffix",
+        "placeholder",
+        "label",
+        "tab_title",
+        "alert_title",
+        "sub_title",
+        "subtitle",
+        "before_text",
+        "highlighted_text",
+        "after_text",
+        "ribbon_title",
+        "testimonial_name",
+        "testimonial_job",
+        "field_label",
+        "accordion_title",
+        "slide_heading",
+    }
+)
+_I18N_ALLOWED_WIDGET_OPTIONS = frozenset(
+    {"widget_text", "widget_block", "widget_custom_html", "widget_nav_menu"}
+)
+_I18N_ALLOWED_WOO_EMAIL_KEYS = frozenset(
+    {
+        "subject",
+        "heading",
+        "additional_content",
+        "subject_paid",
+        "subject_downloadable",
+        "heading_downloadable",
+    }
+)
+_I18N_ALLOWED_WOO_EMAIL_GLOBAL_OPTIONS = frozenset(
+    {"woocommerce_email_footer_text", "woocommerce_email_from_name"}
+)
+_I18N_ALLOWED_WOO_STORE_OPTIONS = frozenset(
+    {
+        "woocommerce_demo_store_notice",
+        "woocommerce_checkout_privacy_policy_text",
+        "woocommerce_registration_privacy_policy_text",
+        "wapf_add_to_cart_text",
+    }
+)
+_I18N_ALLOWED_WC_FIELDS_OPTIONS = frozenset(
+    {"wc_fields_billing", "wc_fields_shipping", "wc_fields_additional"}
+)
+_I18N_ALLOWED_FKCART_KEYS = frozenset(
+    {
+        "cart_heading",
+        "coupon_placeholder_text",
+        "coupon_heading",
+        "coupon_button_text",
+        "saving_text",
+        "shipping_tax_calculation_text",
+        "reset_to_variations",
+        "continue_shopping_text",
+        "checkout_button_text",
+        "empty_cart_heading",
+        "empty_cart_description",
+        "empty_cart_button_text",
+        "upsell_heading",
+        "reward_title",
+        "reward_free_shipping_text",
+        "reward_discount_text",
+        "reward_free_gift_text",
+        "reward_completed_text",
+        "order_summary_heading",
+        "subtotal_text",
+        "shipping_text",
+        "discount_text",
+        "tax_text",
+        "total_text",
+    }
+)
+_I18N_ALLOWED_SEO_GLOBAL_OPTIONS = frozenset({"wpseo_titles", "rank-math-options-titles"})
+_I18N_ALLOWED_AIOSEO_OPTIONS = frozenset({"aioseo_options", "aioseo_options_dynamic"})
+_I18N_ALLOWED_AIOSEO_BREADCRUMB_KEYS = frozenset(
+    {"homepageLabel", "breadcrumbPrefix", "archiveFormat", "searchResultFormat", "errorFormat404"}
+)
+_I18N_ALLOWED_AIOSEO_SEARCH_KEYS = frozenset(
+    {"title", "metaDescription", "titleFormat", "descriptionFormat", "siteTitle"}
+)
+_I18N_DENIED_THEME_MOD_FIRST_SEGMENTS = frozenset(
+    {
+        "sidebars_widgets",
+        "nav_menu_locations",
+        "custom_css_post_id",
+        "custom_logo",
+        "background_image",
+        "background_color",
+        "header_textcolor",
+        "background_preset",
+        "background_position_x",
+        "background_position_y",
+        "background_size",
+        "background_repeat",
+        "background_attachment",
+    }
+)
+_I18N_KT_WOOMAIL_KEY_RE = re.compile(
+    r"^(?:[a-z0-9_]+_(?:subtitle|body|heading|additional_content|subject)|footer_credit|placeholder_[a-z0-9_]+)$",
+    re.IGNORECASE,
+)
+_I18N_WC_FIELDS_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}\.(?:label|placeholder)$")
+_I18N_WAPF_FIELD_RE = re.compile(
+    r"^fields\.\d+\.(?:label|description|placeholder|options\.default|options\.choices\.\d+\.label)$"
+)
+_I18N_DENIED_SEO_GLOBAL_KEY_RE = re.compile(
+    r"(?:noindex|disable|strip|hide|remove|schema|image|img|logo|icon|id|twitter|facebook|social|redirect|sitemap)",
+    re.IGNORECASE,
+)
+_I18N_BAD_BLOCK_COMMENT_RE = re.compile(
+    r'<\s*script\b|javascript\s*:|vbscript\s*:|\bon[a-z]+\s*=|"on(?:click|error|load|mouseover|mouseenter|mouseleave|focus|blur|submit|change|input|keydown|keyup|keypress|mousedown|mouseup|pointer[a-z]+|touch[a-z]+|animation[a-z]+|transition[a-z]+)"\s*:|<\?',
+    re.IGNORECASE,
+)
+_I18N_BLOCK_COMMENT_RE = re.compile(r"<!--\s*/?wp:[a-z0-9_/-]+(?:\s+[\s\S]*?)?-->", re.IGNORECASE)
+_I18N_DENIED_SECRET_KEY_RE = re.compile(
+    r"(?:secret|token|key|pass|passwd|api|pixel|ga4|gtm|fbq|analytics|webhook|dsn|oauth|auth|private|license|licence|recipient|password|client_id|merchant)",
+    re.IGNORECASE,
+)
+_I18N_WOO_EMAIL_OPT_RE = re.compile(
+    r"^woocommerce_(?:new_order|cancelled_order|failed_order|customer_[a-z0-9_]+)_settings$"
+)
+
+
+def _is_safe_i18n_url(url: str) -> bool:
+    u = str(url or "").strip()
+    if not u or "\x00" in u:
+        return False
+    low = u.lower()
+    if low.startswith(("javascript:", "vbscript:", "data:")):
+        return False
+    return u.startswith(("/", "#")) or low.startswith(("https://", "mailto:", "tel:"))
+
+
+def _is_forbidden_theme_mod_key(key: str) -> bool:
+    if not key:
+        return True
+    segs = key.split(".")
+    if len(segs) > 6:
+        return True
+    if segs[0] in _I18N_DENIED_THEME_MOD_FIRST_SEGMENTS:
+        return True
+    for seg in segs:
+        if not seg or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", seg) or _I18N_DENIED_SECRET_KEY_RE.search(seg):
+            return True
+    return False
+
+
+def _is_allowed_aioseo_key(key: str) -> bool:
+    if not key or ".." in key:
+        return False
+    segs = key.split(".")
+    if len(segs) < 2 or len(segs) > 8:
+        return False
+    for seg in segs:
+        if not seg or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", seg) or _I18N_DENIED_SECRET_KEY_RE.search(seg):
+            return False
+    if segs[0] == "breadcrumbs":
+        return len(segs) == 2 and segs[1] in _I18N_ALLOWED_AIOSEO_BREADCRUMB_KEYS
+    if segs[0] == "searchAppearance":
+        return segs[-1] in _I18N_ALLOWED_AIOSEO_SEARCH_KEYS
+    return False
+
+
+def _set_nested_dict_key(target: dict[str, Any], dotted_key: str, value: Any) -> None:
+    parts = dotted_key.split(".")
+    cur: Any = target
+    for idx, seg in enumerate(parts[:-1]):
+        next_is_idx = parts[idx + 1].isdigit()
+        if isinstance(cur, list):
+            if not seg.isdigit():
+                return
+            i = int(seg)
+            while len(cur) <= i:
+                cur.append([] if next_is_idx else {})
+            if not isinstance(cur[i], (dict, list)):
+                cur[i] = [] if next_is_idx else {}
+            cur = cur[i]
+        elif isinstance(cur, dict):
+            nxt = cur.get(seg)
+            if not isinstance(nxt, (dict, list)):
+                nxt = [] if next_is_idx else {}
+                cur[seg] = nxt
+            cur = nxt
+    last = parts[-1]
+    if isinstance(cur, list) and last.isdigit():
+        i = int(last)
+        while len(cur) <= i:
+            cur.append(None)
+        cur[i] = value
+    elif isinstance(cur, dict):
+        cur[last] = value
+
+
+def _validate_mock_block_html(raw: str) -> str:
+    for m in _I18N_BLOCK_COMMENT_RE.finditer(raw):
+        if _I18N_BAD_BLOCK_COMMENT_RE.search(m.group(0)):
+            raise _bridge_error(
+                400,
+                "Gutenberg block comment contains forbidden script or event-handler payload.",
+                error_code="invalid_block_comment",
+            )
+    return raw
 
 
 class BridgeError(SecurityError):
@@ -235,6 +485,15 @@ def bridge_enabled() -> bool:
     if env_flag("AZOM_WP_DEPLOY_KILL"):
         return False
     return env_flag("AZOM_WP_BRIDGE_ENABLED")
+
+
+def i18n_write_enabled() -> bool:
+    """True only when live mode is active, ``AZOM_WP_I18N_WRITE_ENABLED=1``, and kill-switches are off."""
+    if is_mock_mode():
+        return False
+    if env_flag("AZOM_WP_DEPLOY_KILL") or env_flag("AZOM_WP_I18N_KILL"):
+        return False
+    return env_flag("AZOM_WP_I18N_WRITE_ENABLED")
 
 
 def bridge_secret_env_name(site_id: str) -> str:
@@ -796,6 +1055,173 @@ class InMemoryWpBridgeTransport:
                 "filesize": 1240000,
                 "attached_post_id": 14,
             },
+        }
+        self.elementor_posts_meta: dict[int, dict[str, Any]] = {
+            2: {
+                "post_id": 2,
+                "post_type": "page",
+                "title": "CarPlay Landing",
+                "slug": "carplay-landing",
+                "status": "publish",
+            },
+            301: {
+                "post_id": 301,
+                "post_type": "elementor_library",
+                "title": "Global Header",
+                "slug": "global-header",
+                "status": "publish",
+            },
+        }
+        self.elementor_store: dict[int, list[dict[str, Any]]] = {
+            2: [
+                {
+                    "id": "sec001",
+                    "elType": "section",
+                    "settings": {},
+                    "elements": [
+                        {
+                            "id": "hd001",
+                            "elType": "widget",
+                            "widgetType": "heading",
+                            "settings": {
+                                "title": "Trådløs CarPlay for din bil",
+                                "header_size": "h1",
+                                "link": {"url": "/butikk/", "is_external": False},
+                            },
+                            "elements": [],
+                        },
+                        {
+                            "id": "txt001",
+                            "elType": "widget",
+                            "widgetType": "text-editor",
+                            "settings": {
+                                "editor": "<p>Rask levering i hele Norge.</p>",
+                                "tabs": [
+                                    {
+                                        "_id": "tab1",
+                                        "tab_title": "Garanti",
+                                        "tab_content": "<p>2 års garanti</p>",
+                                    }
+                                ],
+                            },
+                            "elements": [],
+                        },
+                    ],
+                }
+            ],
+            301: [
+                {
+                    "id": "hdr_sec_1",
+                    "elType": "section",
+                    "settings": {},
+                    "elements": [
+                        {
+                            "id": "hdr_promo_1",
+                            "elType": "widget",
+                            "widgetType": "animated-headline",
+                            "settings": {
+                                "before_text": "Gratis frakt over",
+                                "highlighted_text": "999 kr",
+                                "after_text": "i hele Norge",
+                                "ribbon_title": "Populær",
+                                "link": {"url": "/frakt/", "is_external": False},
+                            },
+                            "elements": [],
+                        }
+                    ],
+                }
+            ],
+        }
+        self.site_strings_store: dict[str, Any] = {
+            "menus": [
+                {
+                    "scope": "menus",
+                    "post_type": "nav_menu_item",
+                    "id": 701,
+                    "title": "Handlekurv",
+                    "attr_title": "Se handlekurv",
+                    "url": "/handlekurv/",
+                },
+                {
+                    "scope": "menus",
+                    "post_type": "wp_navigation",
+                    "id": 702,
+                    "title": "Hovedmeny",
+                    "content": "<!-- wp:navigation-link {\"label\":\"Butikk\",\"url\":\"/butikk/\"} /-->",
+                },
+            ],
+            "widgets": {
+                "widget_text": {
+                    2: {"title": "Kundeservice", "text": "<p>Kontakt oss på hverdager.</p>"},
+                },
+                "widget_block": {
+                    3: {"content": "<!-- wp:paragraph --><p>Fri frakt over 999 kr</p><!-- /wp:paragraph -->"},
+                },
+            },
+            "theme_mods": {
+                "hero_cta_label": "Kjøp nå",
+                "footer_copyright": "© Azom Norge",
+                "header": {"topbar_notice": "Rask levering 1-3 virkedager"},
+            },
+            "fse_templates": [
+                {
+                    "scope": "fse_templates",
+                    "post_type": "wp_template_part",
+                    "id": 801,
+                    "slug": "footer",
+                    "title": "Bunntekst",
+                    "content": "<!-- wp:paragraph --><p>Fri frakt i Norge</p><!-- /wp:paragraph -->",
+                }
+            ],
+            "woo_emails": {
+                "woocommerce_email_footer_text": "Takk for at du handlet hos Azom!",
+                "woocommerce_email_from_name": "Azom Norge",
+                "woocommerce_customer_processing_order_settings": {
+                    "subject": "Din bestilling hos Azom er mottatt!",
+                    "heading": "Takk for bestillingen",
+                    "additional_content": "Vi pakker ordren din nå.",
+                },
+            },
+            "seo_globals": {
+                "wpseo_titles": {
+                    "title-home-wpseo": "Azom Norge — Trådløs CarPlay",
+                    "metadesc-home-wpseo": "Kjøp trådløs CarPlay med rask levering i Norge.",
+                },
+            },
+            "woo_store_strings": {
+                "woocommerce_demo_store_notice": "Fri frakt på alle ordrer over 999 kr.",
+                "woocommerce_checkout_privacy_policy_text": "Dine personopplysninger brukes for å behandle bestillingen din.",
+                "woocommerce_registration_privacy_policy_text": "Dine opplysninger brukes til å opprette kontoen din.",
+            },
+        }
+        self.i18n_active_locale: str = "nb_NO"
+        self.i18n_packs_installed: list[dict[str, Any]] = []
+        self.i18n_catalogs: dict[tuple[str, str, str], dict[str, Any]] = {
+            ("loco_theme", "twentytwentyfive", "da_DK"): {
+                "po": (
+                    'msgid ""\nmsgstr ""\n"Language: da_DK\\n"\n'
+                    '"Plural-Forms: nplurals=2; plural=(n != 1);\\n"\n\n'
+                    'msgid "Add to cart"\nmsgstr "Læg i kurv"\n\n'
+                    'msgid "%d item"\nmsgid_plural "%d items"\n'
+                    'msgstr[0] "%d vare"\nmsgstr[1] "%d varer"\n\n'
+                ),
+                "entries": [
+                    {"context": "", "msgid": "Add to cart", "msgstr": "Læg i kurv"},
+                    {
+                        "context": "",
+                        "msgid": "%d item",
+                        "msgid_plural": "%d items",
+                        "msgstr": "%d vare",
+                        "msgstr_plural": ["%d vare", "%d varer"],
+                    },
+                ],
+                "files": [
+                    "twentytwentyfive-da_DK.po",
+                    "twentytwentyfive-da_DK.mo",
+                    "twentytwentyfive-da_DK.l10n.php",
+                ],
+                "jed": {},
+            }
         }
 
     @staticmethod
@@ -1676,8 +2102,29 @@ class InMemoryWpBridgeTransport:
                 snap = self.snapshot_data.get(cid)
                 if snap is None:
                     raise _bridge_error(404, "Local snapshot not found for change_id.", error_code="snapshot_not_found")
+                snap_kind = str(snap.get("kind") or "")
+                if snap_kind in {"elementor", "site_strings", "i18n_catalog"}:
+                    if snap_kind == "elementor":
+                        pid = int(snap["post_id"])
+                        self.elementor_store[pid] = copy.deepcopy(snap["before_tree"])
+                    elif snap_kind == "site_strings":
+                        self.site_strings_store = copy.deepcopy(snap["before_store"])
+                    elif snap_kind == "i18n_catalog":
+                        cat_key = tuple(snap["catalog_key"])
+                        if snap.get("before_catalog") is None:
+                            self.i18n_catalogs.pop(cat_key, None)
+                        else:
+                            self.i18n_catalogs[cat_key] = copy.deepcopy(snap["before_catalog"])
+                    self.cache_flushes += 1
+                    return {
+                        "ok": True,
+                        "change_id": cid,
+                        "kind": snap_kind,
+                        "restored": True,
+                        "http_status": 200,
+                    }
                 if not comp_kind:
-                    comp_kind = str(snap.get("kind") or "theme")
+                    comp_kind = snap_kind or "theme"
                 if not slug:
                     slug = str(snap.get("slug") or "")
                 entries = [
@@ -3114,7 +3561,886 @@ class InMemoryWpBridgeTransport:
                 "canary_results": canary_results,
             }
 
+        if verb == "GET" and route == "/azom-ops/v1/i18n/elementor/list":
+            q = params or {}
+            raw_types = q.get("post_types")
+            if isinstance(raw_types, list):
+                post_types = [str(t).strip().lower() for t in raw_types if str(t).strip()]
+            elif isinstance(raw_types, str) and raw_types.strip():
+                post_types = [t.strip().lower() for t in raw_types.split(",") if t.strip()]
+            else:
+                post_types = sorted(_I18N_ALLOWED_ELEMENTOR_POST_TYPES)
+            for pt in post_types:
+                if pt not in _I18N_ALLOWED_ELEMENTOR_POST_TYPES:
+                    raise _bridge_error(400, "Unsupported post_type for Elementor discovery.", error_code="invalid_post_type")
+            limit = max(1, min(200, int(q.get("limit") or 50)))
+            page = max(1, int(q.get("page") or 1))
+            matched: list[dict[str, Any]] = []
+            for pid, tree in sorted(self.elementor_store.items()):
+                if not tree:
+                    continue
+                pmeta = self.elementor_posts_meta.get(
+                    pid,
+                    {"post_id": pid, "post_type": "page", "title": f"Post {pid}", "slug": f"post-{pid}", "status": "publish"},
+                )
+                if str(pmeta.get("post_type") or "page") not in post_types:
+                    continue
+                node_count = self._count_mock_elementor_nodes(tree)
+                matched.append(
+                    {
+                        "post_id": pid,
+                        "post_type": str(pmeta.get("post_type") or "page"),
+                        "title": str(pmeta.get("title") or ""),
+                        "slug": str(pmeta.get("slug") or ""),
+                        "status": str(pmeta.get("status") or "publish"),
+                        "node_count": node_count,
+                        "entry_count": len(self._extract_mock_elementor_entries(tree)),
+                    }
+                )
+            total = len(matched)
+            offset = (page - 1) * limit
+            sliced = matched[offset : offset + limit]
+            return {
+                "ok": True,
+                "posts": sliced,
+                "total": total,
+                "page": page,
+                "limit": limit,
+                "truncated": (offset + len(sliced)) < total,
+            }
+
+        if verb == "GET" and route == "/azom-ops/v1/i18n/elementor":
+            q = params or {}
+            post_id = int(q.get("post_id") or 0)
+            if post_id <= 0:
+                raise _bridge_error(400, "post_id must be a positive integer.", error_code="invalid_post_id")
+            if post_id not in self.elementor_store and ("page", post_id) not in self.seo_entities_store and post_id not in self.pages_store:
+                raise _bridge_error(404, "Requested post_id does not exist.", error_code="post_not_found")
+            tree = self.elementor_store.get(post_id)
+            has_el = tree is not None and len(tree) > 0
+            entries = self._extract_mock_elementor_entries(tree) if has_el and tree is not None else []
+            canon_raw = json.dumps(tree, separators=(",", ":"), ensure_ascii=False) if has_el else ""
+            pmeta = self.elementor_posts_meta.get(post_id) or {}
+            return {
+                "ok": True,
+                "post_id": post_id,
+                "post_type": str(pmeta.get("post_type") or "page"),
+                "has_elementor": has_el,
+                "before_sha256": hashlib.sha256(canon_raw.encode("utf-8")).hexdigest(),
+                "count": len(entries),
+                "entries": entries,
+            }
+
+        if verb == "POST" and route == "/azom-ops/v1/i18n/elementor/apply":
+            body = payload or {}
+            cid = str(body.get("change_id") or "").strip()
+            if not re.fullmatch(r"[A-Za-z0-9_-]{4,48}", cid):
+                raise _bridge_error(400, "Invalid change_id.", error_code="invalid_change_id")
+            post_id = int(body.get("post_id") or 0)
+            if post_id <= 0:
+                raise _bridge_error(400, "post_id must be a positive integer.", error_code="invalid_post_id")
+            if post_id not in self.elementor_store:
+                raise _bridge_error(404, "Post has no valid _elementor_data.", error_code="elementor_data_missing")
+            patches = body.get("patches")
+            if not isinstance(patches, list) or not patches:
+                raise _bridge_error(400, "patches must be a non-empty array.", error_code="invalid_patches")
+            if len(patches) > 200:
+                raise _bridge_error(400, "Maximum 200 Elementor patches per request.", error_code="too_many_patches")
+            cur_tree = self.elementor_store[post_id]
+            canon_before = json.dumps(cur_tree, separators=(",", ":"), ensure_ascii=False)
+            before_sha = hashlib.sha256(canon_before.encode("utf-8")).hexdigest()
+            expected_sha = str(body.get("expected_before_sha256") or "").strip().lower()
+            if expected_sha and expected_sha != before_sha:
+                raise _bridge_error(
+                    409,
+                    "Elementor data changed before apply; expected_before_sha256 mismatch.",
+                    {"ok": False, "error_code": "stale_digest", "before_sha256": before_sha},
+                    error_code="stale_digest",
+                )
+            new_tree = copy.deepcopy(cur_tree)
+            total_bytes = 0
+            for patch in patches:
+                if not isinstance(patch, dict):
+                    raise _bridge_error(400, "Each patch must be an object.", error_code="invalid_patch")
+                node_id = str(patch.get("node_id") or "").strip()
+                field = str(patch.get("field") or "").strip()
+                path = str(patch.get("path") or "").strip()
+                rep_id = str(patch.get("repeater_id") or "").strip()
+                val = patch.get("value")
+                if not node_id or not field or not isinstance(val, str) or "\x00" in val:
+                    raise _bridge_error(400, "Patch requires node_id, field, and string value.", error_code="invalid_patch")
+                if field != "link.url" and field not in _I18N_ELEMENTOR_HTML_KEYS and field not in _I18N_ELEMENTOR_TEXT_KEYS:
+                    raise _bridge_error(403, "Elementor field is not allowlisted.", error_code="forbidden_elementor_field")
+                if field == "link.url" and not _is_safe_i18n_url(val):
+                    raise _bridge_error(400, "Elementor link.url must be relative, https, #anchor, mailto:, or tel:.", error_code="invalid_url")
+                total_bytes += len(val.encode("utf-8"))
+                if total_bytes > 524288:
+                    raise _bridge_error(413, "Elementor patch payload exceeds 512 KiB limit.", error_code="payload_too_large")
+                if not self._apply_mock_elementor_patch(new_tree, node_id, field, val, path=path, repeater_id=rep_id):
+                    raise _bridge_error(404, "Target Elementor node/field was not found.", error_code="patch_target_not_found")
+            after_json = json.dumps(new_tree, separators=(",", ":"), ensure_ascii=False)
+            after_sha = hashlib.sha256(after_json.encode("utf-8")).hexdigest()
+            dry_run = bool(body.get("dry_run", False))
+            if dry_run:
+                return {
+                    "ok": True,
+                    "dry_run": True,
+                    "change_id": cid,
+                    "post_id": post_id,
+                    "patches_applied": len(patches),
+                    "before_sha256": before_sha,
+                    "after_sha256": after_sha,
+                    "would_write": True,
+                }
+            if cid in self.snapshot_data:
+                raise _bridge_error(409, "Snapshot already exists for change_id.", error_code="duplicate_change_id")
+            self.snapshot_data[cid] = {
+                "kind": "elementor",
+                "post_id": post_id,
+                "before_tree": copy.deepcopy(cur_tree),
+                "before_sha256": before_sha,
+            }
+            self.snapshots.append(f"snap-{cid}.json")
+            self.elementor_store[post_id] = new_tree
+            self.cache_flushes += 1
+            canary_results, canary_ok, _st = self._probe_canary_paths(["/"])
+            return {
+                "ok": True,
+                "dry_run": False,
+                "change_id": cid,
+                "post_id": post_id,
+                "patches_applied": len(patches),
+                "before_sha256": before_sha,
+                "after_sha256": after_sha,
+                "canary_ok": canary_ok,
+                "canary_results": canary_results,
+            }
+
+        if verb == "GET" and route == "/azom-ops/v1/i18n/site-strings":
+            q = params or {}
+            scope = str(q.get("scope") or "all").strip().lower() or "all"
+            if scope not in _I18N_ALLOWED_SITE_SCOPES:
+                raise _bridge_error(400, "Unsupported site-strings scope.", error_code="invalid_scope")
+            items = self._collect_mock_site_strings(scope)
+            return {
+                "ok": True,
+                "scope": scope,
+                "before_sha256": _canonical_seo_sha256({"items": items}),
+                "count": len(items),
+                "total": len(items),
+                "truncated": False,
+                "items": items,
+            }
+
+        if verb == "POST" and route == "/azom-ops/v1/i18n/site-strings/apply":
+            body = payload or {}
+            cid = str(body.get("change_id") or "").strip()
+            if not re.fullmatch(r"[A-Za-z0-9_-]{4,48}", cid):
+                raise _bridge_error(400, "Invalid change_id.", error_code="invalid_change_id")
+            scope = str(body.get("scope") or "all").strip().lower() or "all"
+            if scope not in _I18N_ALLOWED_SITE_SCOPES:
+                raise _bridge_error(400, "Unsupported site-strings scope.", error_code="invalid_scope")
+            updates = body.get("updates")
+            if not isinstance(updates, list) or not updates:
+                raise _bridge_error(400, "updates must be a non-empty array.", error_code="invalid_updates")
+            if len(updates) > 200:
+                raise _bridge_error(400, "Maximum 200 site-string updates per request.", error_code="too_many_updates")
+            before_items = self._collect_mock_site_strings(scope)
+            before_sha = _canonical_seo_sha256({"items": before_items})
+            expected_sha = str(body.get("expected_before_sha256") or "").strip().lower()
+            if expected_sha and expected_sha != before_sha:
+                raise _bridge_error(
+                    409,
+                    "Site strings changed before apply; expected_before_sha256 mismatch.",
+                    {"ok": False, "error_code": "stale_digest", "before_sha256": before_sha},
+                    error_code="stale_digest",
+                )
+            new_store = copy.deepcopy(self.site_strings_store)
+            for upd in updates:
+                if not isinstance(upd, dict):
+                    raise _bridge_error(400, "Each update must be an object.", error_code="invalid_update")
+                u_scope = str(upd.get("scope") or ("" if scope == "all" else scope)).strip().lower()
+                if u_scope not in {"menus", "widgets", "theme_mods", "fse_templates", "woo_emails", "seo_globals", "woo_store_strings"}:
+                    raise _bridge_error(400, "Update specifies unsupported scope.", error_code="invalid_scope")
+                if scope != "all" and u_scope != scope:
+                    raise _bridge_error(400, "Update scope does not match request scope.", error_code="scope_mismatch")
+                val = upd.get("value")
+                if not isinstance(val, str) or "\x00" in val:
+                    raise _bridge_error(400, "Update value must be a valid string.", error_code="invalid_value")
+                if u_scope == "theme_mods":
+                    key = str(upd.get("key") or "").strip()
+                    if _is_forbidden_theme_mod_key(key):
+                        raise _bridge_error(403, "Theme mod key is forbidden or secret-bearing.", error_code="forbidden_theme_mod")
+                    _set_nested_dict_key(new_store["theme_mods"], key, val)
+                elif u_scope == "seo_globals":
+                    opt = str(upd.get("option") or "").strip()
+                    key = str(upd.get("key") or "").strip()
+                    if opt in _I18N_ALLOWED_AIOSEO_OPTIONS:
+                        if not _is_allowed_aioseo_key(key):
+                            raise _bridge_error(403, "AIOSEO global key is forbidden or secret-bearing.", error_code="forbidden_seo_global_key")
+                        root = new_store.setdefault("seo_globals", {}).setdefault(opt, {})
+                        if isinstance(root, str):
+                            root = json.loads(root)
+                            new_store["seo_globals"][opt] = root
+                        _set_nested_dict_key(root, key, val)
+                    else:
+                        if opt not in _I18N_ALLOWED_SEO_GLOBAL_OPTIONS:
+                            raise _bridge_error(403, "SEO global option is not allowlisted.", error_code="forbidden_seo_global_option")
+                        if (
+                            not key
+                            or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", key)
+                            or _I18N_DENIED_SECRET_KEY_RE.search(key)
+                            or _I18N_DENIED_SEO_GLOBAL_KEY_RE.search(key)
+                        ):
+                            raise _bridge_error(403, "SEO global key is forbidden or secret-bearing.", error_code="forbidden_seo_global_key")
+                        new_store.setdefault("seo_globals", {}).setdefault(opt, {})[key] = val
+                elif u_scope == "woo_store_strings":
+                    opt = str(upd.get("option") or "").strip()
+                    field = str(upd.get("field") or "value").strip()
+                    if opt == "_wapf_fieldgroup":
+                        pid_val = int(upd.get("post_id") or 0)
+                        if pid_val <= 0 or not _I18N_WAPF_FIELD_RE.fullmatch(field):
+                            raise _bridge_error(403, "WAPF update requires positive post_id and allowlisted field path.", error_code="forbidden_woo_store_option")
+                        grp = new_store.setdefault("woo_store_strings", {}).setdefault("_wapf_fieldgroup", {}).setdefault(pid_val, {})
+                        _set_nested_dict_key(grp, field, val)
+                    elif opt in _I18N_ALLOWED_WC_FIELDS_OPTIONS:
+                        if not _I18N_WC_FIELDS_KEY_RE.fullmatch(field):
+                            raise _bridge_error(403, "Checkout field update key is not allowlisted.", error_code="forbidden_woo_store_option")
+                        cf = new_store.setdefault("woo_store_strings", {}).setdefault(opt, {})
+                        _set_nested_dict_key(cf, field, val)
+                    elif opt == "fkcart_settings":
+                        if field not in _I18N_ALLOWED_FKCART_KEYS:
+                            raise _bridge_error(403, "FunnelKit Cart field key is not allowlisted.", error_code="forbidden_woo_store_option")
+                        new_store.setdefault("woo_store_strings", {}).setdefault("fkcart_settings", {})[field] = val
+                    else:
+                        if opt not in _I18N_ALLOWED_WOO_STORE_OPTIONS:
+                            raise _bridge_error(403, "WooCommerce store string option is not allowlisted.", error_code="forbidden_woo_store_option")
+                        new_store.setdefault("woo_store_strings", {})[opt] = val
+                elif u_scope == "woo_emails":
+                    opt = str(upd.get("option") or "").strip()
+                    field = str(upd.get("field") or "").strip()
+                    if opt != "kt_woomail" and opt not in _I18N_ALLOWED_WOO_EMAIL_GLOBAL_OPTIONS and not _I18N_WOO_EMAIL_OPT_RE.fullmatch(opt):
+                        raise _bridge_error(403, "WooCommerce email option is not allowlisted.", error_code="forbidden_woo_email_option")
+                    if opt == "kt_woomail":
+                        if not _I18N_KT_WOOMAIL_KEY_RE.fullmatch(field) or _I18N_DENIED_SECRET_KEY_RE.search(field):
+                            raise _bridge_error(403, "Kadence Woo email field is not allowlisted.", error_code="forbidden_woo_email_field")
+                        new_store["woo_emails"].setdefault("kt_woomail", {})[field] = val
+                    elif opt in _I18N_ALLOWED_WOO_EMAIL_GLOBAL_OPTIONS:
+                        new_store["woo_emails"][opt] = val
+                    else:
+                        if field not in _I18N_ALLOWED_WOO_EMAIL_KEYS:
+                            raise _bridge_error(403, "WooCommerce email field is not allowlisted.", error_code="forbidden_woo_email_field")
+                        new_store["woo_emails"].setdefault(opt, {})[field] = val
+                elif u_scope == "widgets":
+                    opt = str(upd.get("option") or "").strip()
+                    inst_id = int(upd.get("instance_id") if upd.get("instance_id") is not None else -1)
+                    field = str(upd.get("field") or "").strip()
+                    if opt not in _I18N_ALLOWED_WIDGET_OPTIONS:
+                        raise _bridge_error(403, "Widget option is not allowlisted.", error_code="forbidden_widget_option")
+                    if inst_id < 0 or field not in {"title", "text", "content"}:
+                        raise _bridge_error(400, "Widget update requires valid instance_id and allowlisted field.", error_code="invalid_widget_update")
+                    if opt == "widget_block" and field != "title":
+                        val = _validate_mock_block_html(val)
+                    new_store["widgets"].setdefault(opt, {}).setdefault(inst_id, {})[field] = val
+                elif u_scope in {"menus", "fse_templates"}:
+                    pid = int(upd.get("id") or 0)
+                    field = str(upd.get("field") or "").strip()
+                    allowed_f = {"title", "attr_title", "url", "content"} if u_scope == "menus" else {"title", "content"}
+                    if field not in allowed_f:
+                        raise _bridge_error(400, "Field is not allowlisted for this scope.", error_code="invalid_field")
+                    if field == "url" and not _is_safe_i18n_url(val):
+                        raise _bridge_error(400, "Menu URL must be relative, https, #anchor, mailto:, or tel:.", error_code="invalid_url")
+                    if field == "content":
+                        val = _validate_mock_block_html(val)
+                    matched = False
+                    for row in new_store[u_scope]:
+                        if int(row.get("id") or 0) == pid:
+                            row[field] = val
+                            matched = True
+                            break
+                    if not matched:
+                        raise _bridge_error(404, "Target post not found.", error_code="post_not_found")
+            dry_run = bool(body.get("dry_run", False))
+            if dry_run:
+                return {
+                    "ok": True,
+                    "dry_run": True,
+                    "change_id": cid,
+                    "scope": scope,
+                    "updates_count": len(updates),
+                    "before_sha256": before_sha,
+                    "would_write": True,
+                }
+            if cid in self.snapshot_data:
+                raise _bridge_error(409, "Snapshot already exists for change_id.", error_code="duplicate_change_id")
+            self.snapshot_data[cid] = {
+                "kind": "site_strings",
+                "scope": scope,
+                "before_store": copy.deepcopy(self.site_strings_store),
+                "before_sha256": before_sha,
+            }
+            self.snapshots.append(f"snap-{cid}.json")
+            self.site_strings_store = new_store
+            self.cache_flushes += 1
+            after_items = self._collect_mock_site_strings(scope)
+            after_sha = _canonical_seo_sha256({"items": after_items})
+            canary_results, canary_ok, _st = self._probe_canary_paths(["/"])
+            return {
+                "ok": True,
+                "dry_run": False,
+                "change_id": cid,
+                "scope": scope,
+                "updates_count": len(updates),
+                "before_sha256": before_sha,
+                "after_sha256": after_sha,
+                "canary_ok": canary_ok,
+                "canary_results": canary_results,
+            }
+
+        if verb == "GET" and route == "/azom-ops/v1/i18n/packs":
+            files_out: list[dict[str, Any]] = []
+            for (sc, dom, loc), cdata in sorted(self.i18n_catalogs.items()):
+                po_bytes = str(cdata.get("po") or "").encode("utf-8")
+                fpath = f"theme/{dom}/languages/{loc}.po" if sc == "theme" else f"{sc}/{dom}-{loc}.po"
+                files_out.append(
+                    {
+                        "path": fpath,
+                        "bytes": len(po_bytes),
+                        "sha256": hashlib.sha256(po_bytes).hexdigest(),
+                    }
+                )
+            return {
+                "ok": True,
+                "active_locale": self.i18n_active_locale,
+                "active_theme_slug": getattr(self, "active_theme_slug", "twentytwentyfive"),
+                "active_theme_text_domain": getattr(self, "active_theme_text_domain", "twentytwentyfive"),
+                "allowed_locales": sorted(_I18N_ALLOWED_LOCALES),
+                "lang_dir_exists": True,
+                "files_count": len(files_out),
+                "files": files_out,
+                "available_updates": [
+                    {"type": "core", "slug": "default", "language": "da_DK", "version": "6.7.1"},
+                    {"type": "plugin", "slug": "woocommerce", "language": "da_DK", "version": "9.4.2"},
+                ],
+            }
+
+        if verb == "POST" and route == "/azom-ops/v1/i18n/packs/install":
+            body = payload or {}
+            locale = str(body.get("locale") or "").strip()
+            if locale not in _I18N_ALLOWED_LOCALES:
+                raise _bridge_error(400, "Locale not allowlisted.", error_code="invalid_locale")
+            pack_type = str(body.get("type") or "core").strip().lower()
+            if pack_type not in _I18N_ALLOWED_PACK_TYPES:
+                raise _bridge_error(400, "Pack type must be core, plugin, or theme.", error_code="invalid_pack_type")
+            slug = str(body.get("slug") or "").strip()
+            if slug and not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,60}", slug):
+                raise _bridge_error(400, "Invalid component slug.", error_code="invalid_slug")
+            if pack_type != "core" and not slug:
+                raise _bridge_error(400, "Plugin and theme language packs require a component slug.", error_code="invalid_slug")
+            switch_locale = bool(body.get("switch_locale", False))
+            dry_run = bool(body.get("dry_run", False))
+            if dry_run:
+                return {
+                    "ok": True,
+                    "dry_run": True,
+                    "locale": locale,
+                    "type": pack_type,
+                    "slug": slug,
+                    "switch_locale": switch_locale,
+                    "would_install": True,
+                }
+            if pack_type != "core" and slug.startswith("missing-"):
+                raise _bridge_error(
+                    404,
+                    "No downloadable translation pack ZIP URL found for requested type/slug/locale.",
+                    error_code="pack_unavailable",
+                )
+            prev_locale = self.i18n_active_locale
+            self.i18n_packs_installed.append({"locale": locale, "type": pack_type, "slug": slug})
+            if switch_locale:
+                self.i18n_active_locale = locale
+            self.cache_flushes += 1
+            return {
+                "ok": True,
+                "dry_run": False,
+                "locale": locale,
+                "type": pack_type,
+                "slug": slug,
+                "installed": True,
+                "upgrader_used": True,
+                "package_resolved": pack_type != "core",
+                "switch_locale": switch_locale,
+                "previous_wplang": prev_locale,
+                "active_locale": self.i18n_active_locale,
+            }
+
+        if verb == "GET" and route == "/azom-ops/v1/i18n/catalog":
+            q = params or {}
+            scope = str(q.get("scope") or "loco_plugin").strip().lower()
+            domain = str(q.get("domain") or "").strip()
+            locale = str(q.get("locale") or "da_DK").strip()
+            fmt = str(q.get("format") or "po").strip().lower()
+            if scope not in _I18N_ALLOWED_CATALOG_SCOPES:
+                raise _bridge_error(400, "Unsupported catalog scope.", error_code="invalid_scope")
+            if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", domain):
+                raise _bridge_error(400, "Invalid text domain.", error_code="invalid_domain")
+            if fmt not in {"po", "pot"}:
+                raise _bridge_error(400, "Format must be po or pot.", error_code="invalid_format")
+            if fmt == "po" and not re.fullmatch(r"[a-z]{2,3}_[A-Z]{2}", locale):
+                raise _bridge_error(400, "Invalid locale format.", error_code="invalid_locale")
+            key = (scope, domain, "" if fmt == "pot" else locale)
+            cat = self.i18n_catalogs.get(key)
+            raw_po = str(cat.get("po") or "") if cat else ""
+            entries = list(cat.get("entries") or []) if cat else []
+            td_m = re.search(r'"X-Domain:\s*([a-z0-9][a-z0-9_-]{0,63})', raw_po, re.I)
+            filename = f"{domain}.pot" if fmt == "pot" else (f"{locale}.po" if scope == "theme" else f"{domain}-{locale}.po")
+            return {
+                "ok": True,
+                "scope": scope,
+                "domain": domain,
+                "text_domain": td_m.group(1) if td_m else "",
+                "locale": "" if fmt == "pot" else locale,
+                "format": fmt,
+                "filename": filename,
+                "exists": cat is not None,
+                "bytes": len(raw_po.encode("utf-8")),
+                "before_sha256": hashlib.sha256(raw_po.encode("utf-8")).hexdigest(),
+                "entry_count": len(entries),
+                "entries": entries,
+                "raw_po": raw_po,
+            }
+
+        if verb == "POST" and route == "/azom-ops/v1/i18n/catalog/apply":
+            body = payload or {}
+            cid = str(body.get("change_id") or "").strip()
+            if not re.fullmatch(r"[A-Za-z0-9_-]{4,48}", cid):
+                raise _bridge_error(400, "Invalid change_id.", error_code="invalid_change_id")
+            scope = str(body.get("scope") or "loco_plugin").strip().lower()
+            domain = str(body.get("domain") or "").strip()
+            locale = str(body.get("locale") or "").strip()
+            if scope not in _I18N_ALLOWED_CATALOG_SCOPES:
+                raise _bridge_error(400, "Unsupported catalog scope.", error_code="invalid_scope")
+            if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", domain):
+                raise _bridge_error(400, "Invalid text domain.", error_code="invalid_domain")
+            if locale not in _I18N_ALLOWED_LOCALES:
+                raise _bridge_error(400, "Locale not allowlisted.", error_code="invalid_locale")
+            po_content = body.get("po_content")
+            entries_in = body.get("entries")
+            entries_norm: list[dict[str, Any]] = []
+            if isinstance(po_content, str):
+                if "\x00" in po_content:
+                    raise _bridge_error(400, "Null byte refused in po_content.", error_code="invalid_po")
+                if len(po_content.encode("utf-8")) > 524288:
+                    raise _bridge_error(413, "PO catalog exceeds 512 KiB limit.", error_code="payload_too_large")
+                for m in re.finditer(r'msgid\s+"([^"]+)"\s*\nmsgstr\s+"([^"]*)"', po_content):
+                    entries_norm.append({"context": "", "msgid": m.group(1), "msgstr": m.group(2)})
+            elif isinstance(entries_in, list):
+                lines = [
+                    'msgid ""',
+                    'msgstr ""',
+                    f'"Language: {locale}\\n"',
+                    '"Plural-Forms: nplurals=2; plural=(n != 1);\\n"',
+                    "",
+                ]
+                for row in entries_in:
+                    if not isinstance(row, dict) or not isinstance(row.get("msgid"), str):
+                        raise _bridge_error(400, "Each entry requires string msgid.", error_code="invalid_entries")
+                    ctx = str(row.get("context") or "")
+                    mid = row["msgid"]
+                    mid_plural = str(row.get("msgid_plural") or "")
+                    mstr = str(row.get("msgstr") or "")
+                    norm_row: dict[str, Any] = {"context": ctx, "msgid": mid, "msgstr": mstr}
+                    if ctx:
+                        lines.append(f'msgctxt "{ctx}"')
+                    lines.append(f'msgid "{mid}"')
+                    if mid_plural:
+                        plurals = [str(p) for p in list(row.get("msgstr_plural") or [mstr, mstr])]
+                        norm_row["msgid_plural"] = mid_plural
+                        norm_row["msgstr_plural"] = plurals
+                        if not norm_row["msgstr"] and plurals:
+                            norm_row["msgstr"] = plurals[0]
+                        lines.append(f'msgid_plural "{mid_plural}"')
+                        for pidx, pval in enumerate(plurals):
+                            lines.append(f'msgstr[{pidx}] "{pval}"')
+                    else:
+                        lines.append(f'msgstr "{mstr}"')
+                    entries_norm.append(norm_row)
+                    lines.append("")
+                po_content = "\n".join(lines)
+                if len(po_content.encode("utf-8")) > 524288:
+                    raise _bridge_error(413, "Compiled PO catalog exceeds 512 KiB limit.", error_code="payload_too_large")
+            else:
+                raise _bridge_error(400, "Provide po_content or entries.", error_code="missing_catalog")
+
+            jed_json = body.get("jed_json")
+            jed_hash = ""
+            if jed_json is not None:
+                if isinstance(jed_json, str):
+                    try:
+                        parsed_jed = json.loads(jed_json)
+                    except json.JSONDecodeError as exc:
+                        raise _bridge_error(422, "jed_json must be valid JSON.", error_code="invalid_jed_json") from exc
+                    if not isinstance(parsed_jed, dict):
+                        raise _bridge_error(422, "jed_json must be a JSON object.", error_code="invalid_jed_json")
+                    jed_raw = jed_json
+                elif isinstance(jed_json, dict):
+                    jed_raw = json.dumps(jed_json, ensure_ascii=False)
+                else:
+                    raise _bridge_error(400, "jed_json must be string or dict.", error_code="invalid_jed_json")
+                if len(jed_raw.encode("utf-8")) > 524288:
+                    raise _bridge_error(413, "jed_json exceeds 512 KiB limit.", error_code="payload_too_large")
+                jed_hash = str(body.get("jed_hash") or "").strip().lower()
+                if not re.fullmatch(r"[a-f0-9]{32}", jed_hash):
+                    raise _bridge_error(400, "jed_hash must be a 32-char lowercase hex hash.", error_code="invalid_jed_hash")
+            else:
+                jed_raw = None
+
+            cat_key = (scope, domain, locale)
+            prev_cat = self.i18n_catalogs.get(cat_key)
+            prev_po = str(prev_cat.get("po") or "") if prev_cat else ""
+            before_sha = hashlib.sha256(prev_po.encode("utf-8")).hexdigest()
+            expected_sha = str(body.get("expected_before_sha256") or "").strip().lower()
+            if expected_sha and expected_sha != before_sha:
+                raise _bridge_error(
+                    409,
+                    "PO catalog changed before apply; expected_before_sha256 mismatch.",
+                    {"ok": False, "error_code": "stale_digest", "before_sha256": before_sha},
+                    error_code="stale_digest",
+                )
+            after_sha = hashlib.sha256(po_content.encode("utf-8")).hexdigest()
+            dry_run = bool(body.get("dry_run", False))
+            if dry_run:
+                return {
+                    "ok": True,
+                    "dry_run": True,
+                    "change_id": cid,
+                    "scope": scope,
+                    "domain": domain,
+                    "locale": locale,
+                    "entry_count": len(entries_norm),
+                    "before_sha256": before_sha,
+                    "after_sha256": after_sha,
+                    "would_write": True,
+                }
+            if cid in self.snapshot_data:
+                raise _bridge_error(409, "Snapshot already exists for change_id.", error_code="duplicate_change_id")
+            self.snapshot_data[cid] = {
+                "kind": "i18n_catalog",
+                "catalog_key": list(cat_key),
+                "before_catalog": copy.deepcopy(prev_cat) if prev_cat is not None else None,
+                "before_sha256": before_sha,
+            }
+            self.snapshots.append(f"snap-{cid}.json")
+            files_written = [f"{domain}-{locale}.po", f"{domain}-{locale}.mo", f"{domain}-{locale}.l10n.php"]
+            jed_map = dict(prev_cat.get("jed") or {}) if prev_cat else {}
+            if jed_raw is not None:
+                files_written.append(f"{domain}-{locale}-{jed_hash}.json")
+                jed_map[jed_hash] = jed_raw
+            self.i18n_catalogs[cat_key] = {
+                "po": po_content,
+                "entries": entries_norm,
+                "files": files_written,
+                "jed": jed_map,
+            }
+            self.cache_flushes += 1
+            return {
+                "ok": True,
+                "dry_run": False,
+                "change_id": cid,
+                "scope": scope,
+                "domain": domain,
+                "locale": locale,
+                "entry_count": len(entries_norm),
+                "files_written": files_written,
+                "before_sha256": before_sha,
+                "after_sha256": after_sha,
+            }
+
         raise SecurityError(f"Unhandled mock bridge route: {verb} {route}")
+
+    @staticmethod
+    def _count_mock_elementor_nodes(tree: list[dict[str, Any]]) -> int:
+        count = 0
+
+        def _walk(nodes: Any) -> None:
+            nonlocal count
+            if not isinstance(nodes, list):
+                return
+            for node in nodes:
+                if not isinstance(node, dict):
+                    continue
+                if str(node.get("id") or "").strip():
+                    count += 1
+                if isinstance(node.get("elements"), list):
+                    _walk(node["elements"])
+
+        _walk(tree)
+        return count
+
+    @staticmethod
+    def _extract_mock_elementor_entries(tree: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        entries: list[dict[str, Any]] = []
+
+        def _walk(nodes: Any, prefix: str) -> None:
+            if not isinstance(nodes, list):
+                return
+            for idx, node in enumerate(nodes):
+                if not isinstance(node, dict):
+                    continue
+                npath = f"{prefix}.{idx}" if prefix else str(idx)
+                nid = str(node.get("id") or "").strip()
+                settings = node.get("settings")
+                if nid and isinstance(settings, dict):
+                    for k, v in settings.items():
+                        if k == "link" and isinstance(v, dict) and isinstance(v.get("url"), str) and v["url"].strip():
+                            uval = v["url"]
+                            entries.append(
+                                {
+                                    "node_id": nid,
+                                    "path": f"{npath}.settings.link.url",
+                                    "field": "link.url",
+                                    "kind": "url",
+                                    "value": uval,
+                                    "sha256": hashlib.sha256(uval.encode("utf-8")).hexdigest(),
+                                }
+                            )
+                        elif isinstance(v, str) and v.strip():
+                            if k in _I18N_ELEMENTOR_HTML_KEYS:
+                                entries.append(
+                                    {
+                                        "node_id": nid,
+                                        "path": f"{npath}.settings.{k}",
+                                        "field": k,
+                                        "kind": "html",
+                                        "value": v,
+                                        "sha256": hashlib.sha256(v.encode("utf-8")).hexdigest(),
+                                    }
+                                )
+                            elif k in _I18N_ELEMENTOR_TEXT_KEYS:
+                                entries.append(
+                                    {
+                                        "node_id": nid,
+                                        "path": f"{npath}.settings.{k}",
+                                        "field": k,
+                                        "kind": "text",
+                                        "value": v,
+                                        "sha256": hashlib.sha256(v.encode("utf-8")).hexdigest(),
+                                    }
+                                )
+                        elif isinstance(v, list):
+                            for r_idx, r_item in enumerate(v):
+                                if not isinstance(r_item, dict) or "_id" not in r_item:
+                                    continue
+                                rep_id = str(r_item["_id"])
+                                for rk, rv in r_item.items():
+                                    if rk == "link" and isinstance(rv, dict) and isinstance(rv.get("url"), str) and rv["url"].strip():
+                                        uval = rv["url"]
+                                        entries.append(
+                                            {
+                                                "node_id": nid,
+                                                "repeater_id": rep_id,
+                                                "path": f"{npath}.settings.{k}.{r_idx}.link.url",
+                                                "field": "link.url",
+                                                "kind": "url",
+                                                "value": uval,
+                                                "sha256": hashlib.sha256(uval.encode("utf-8")).hexdigest(),
+                                            }
+                                        )
+                                        continue
+                                    if not isinstance(rv, str) or not rv.strip():
+                                        continue
+                                    if rk in _I18N_ELEMENTOR_HTML_KEYS or rk in _I18N_ELEMENTOR_TEXT_KEYS:
+                                        entries.append(
+                                            {
+                                                "node_id": nid,
+                                                "repeater_id": rep_id,
+                                                "path": f"{npath}.settings.{k}.{r_idx}.{rk}",
+                                                "field": rk,
+                                                "kind": "html" if rk in _I18N_ELEMENTOR_HTML_KEYS else "text",
+                                                "value": rv,
+                                                "sha256": hashlib.sha256(rv.encode("utf-8")).hexdigest(),
+                                            }
+                                        )
+                if isinstance(node.get("elements"), list):
+                    _walk(node["elements"], f"{npath}.elements")
+
+        _walk(tree, "")
+        return entries
+
+    @staticmethod
+    def _apply_mock_elementor_patch(
+        tree: list[dict[str, Any]],
+        node_id: str,
+        field: str,
+        value: str,
+        *,
+        path: str = "",
+        repeater_id: str = "",
+    ) -> bool:
+        def _walk(nodes: Any, prefix: str) -> bool:
+            if not isinstance(nodes, list):
+                return False
+            for idx, node in enumerate(nodes):
+                if not isinstance(node, dict):
+                    continue
+                npath = f"{prefix}.{idx}" if prefix else str(idx)
+                if str(node.get("id") or "").strip() == node_id and isinstance(node.get("settings"), dict):
+                    settings = node["settings"]
+                    direct = f"{npath}.settings.{field}"
+                    if (
+                        field == "link.url"
+                        and not repeater_id
+                        and (not path or path == direct)
+                        and isinstance(settings.get("link"), dict)
+                        and isinstance(settings["link"].get("url"), str)
+                    ):
+                        settings["link"]["url"] = value.strip()
+                        return True
+                    if not repeater_id and (not path or path == direct) and isinstance(settings.get(field), str):
+                        settings[field] = value
+                        return True
+                    for sk, sv in settings.items():
+                        if not isinstance(sv, list):
+                            continue
+                        for r_idx, r_item in enumerate(sv):
+                            if not isinstance(r_item, dict) or "_id" not in r_item:
+                                continue
+                            rpath = f"{npath}.settings.{sk}.{r_idx}.{field}"
+                            if (
+                                field == "link.url"
+                                and ((repeater_id and str(r_item["_id"]) == repeater_id) or (path and path == rpath))
+                                and isinstance(r_item.get("link"), dict)
+                                and isinstance(r_item["link"].get("url"), str)
+                            ):
+                                r_item["link"]["url"] = value.strip()
+                                return True
+                            if ((repeater_id and str(r_item["_id"]) == repeater_id) or (path and path == rpath)) and isinstance(r_item.get(field), str):
+                                r_item[field] = value
+                                return True
+                if isinstance(node.get("elements"), list) and _walk(node["elements"], f"{npath}.elements"):
+                    return True
+            return False
+
+        return _walk(tree, "")
+
+    def _collect_mock_site_strings(self, scope: str) -> list[dict[str, Any]]:
+        scopes = (
+            ["menus", "widgets", "theme_mods", "fse_templates", "woo_emails", "seo_globals", "woo_store_strings"]
+            if scope == "all"
+            else [scope]
+        )
+        items: list[dict[str, Any]] = []
+        if "menus" in scopes:
+            items.extend(copy.deepcopy(self.site_strings_store["menus"]))
+        if "widgets" in scopes:
+            for opt, insts in sorted(self.site_strings_store["widgets"].items()):
+                for iid, fields in sorted(insts.items()):
+                    for fk, fv in sorted(fields.items()):
+                        items.append(
+                            {
+                                "scope": "widgets",
+                                "option": opt,
+                                "instance_id": int(iid),
+                                "field": fk,
+                                "value": fv,
+                            }
+                        )
+        if "theme_mods" in scopes:
+            def _walk_mods(d: dict[str, Any], prefix: str, depth: int) -> None:
+                if depth > 6:
+                    return
+                for mk, mv in sorted(d.items()):
+                    fkey = f"{prefix}.{mk}" if prefix else str(mk)
+                    if _is_forbidden_theme_mod_key(fkey):
+                        continue
+                    if isinstance(mv, str) and mv.strip():
+                        items.append(
+                            {"scope": "theme_mods", "stylesheet": "twentytwentyfive", "key": fkey, "value": mv}
+                        )
+                    elif isinstance(mv, dict) and depth < 6:
+                        _walk_mods(mv, fkey, depth + 1)
+
+            _walk_mods(self.site_strings_store.get("theme_mods") or {}, "", 0)
+        if "fse_templates" in scopes:
+            items.extend(copy.deepcopy(self.site_strings_store["fse_templates"]))
+        if "woo_emails" in scopes:
+            for opt, val in sorted(self.site_strings_store["woo_emails"].items()):
+                if isinstance(val, str):
+                    items.append({"scope": "woo_emails", "option": opt, "field": "value", "value": val})
+                elif isinstance(val, dict):
+                    for ek, ev in sorted(val.items()):
+                        if not isinstance(ev, str):
+                            continue
+                        if opt == "kt_woomail":
+                            if ev.strip() and _I18N_KT_WOOMAIL_KEY_RE.fullmatch(ek) and not _I18N_DENIED_SECRET_KEY_RE.search(ek):
+                                items.append({"scope": "woo_emails", "option": opt, "field": ek, "value": ev})
+                        elif ek in _I18N_ALLOWED_WOO_EMAIL_KEYS:
+                            items.append({"scope": "woo_emails", "option": opt, "field": ek, "value": ev})
+        if "seo_globals" in scopes:
+            for opt, val in sorted((self.site_strings_store.get("seo_globals") or {}).items()):
+                if opt in _I18N_ALLOWED_AIOSEO_OPTIONS:
+                    data = json.loads(val) if isinstance(val, str) and val.strip() else val
+                    if isinstance(data, dict):
+                        def _walk_aio(node: dict[str, Any], prefix: str, depth: int, opt_name: str = opt) -> None:
+                            if depth > 7:
+                                return
+                            for ak, av in sorted(node.items()):
+                                full = f"{prefix}.{ak}" if prefix else str(ak)
+                                if isinstance(av, str) and av.strip() and _is_allowed_aioseo_key(full):
+                                    items.append({"scope": "seo_globals", "option": opt_name, "key": full, "value": av})
+                                elif isinstance(av, dict) and depth < 7:
+                                    _walk_aio(av, full, depth + 1, opt_name)
+
+                        for branch in ("breadcrumbs", "searchAppearance"):
+                            if isinstance(data.get(branch), dict):
+                                _walk_aio(data[branch], branch, 1)
+                    continue
+                if opt not in _I18N_ALLOWED_SEO_GLOBAL_OPTIONS or not isinstance(val, dict):
+                    continue
+                for sk, sv in sorted(val.items()):
+                    if isinstance(sv, str) and sv.strip() and not _I18N_DENIED_SECRET_KEY_RE.search(sk) and not _I18N_DENIED_SEO_GLOBAL_KEY_RE.search(sk):
+                        items.append({"scope": "seo_globals", "option": opt, "key": sk, "value": sv})
+        if "woo_store_strings" in scopes:
+            for opt, val in sorted((self.site_strings_store.get("woo_store_strings") or {}).items()):
+                if opt in _I18N_ALLOWED_WOO_STORE_OPTIONS and isinstance(val, str):
+                    items.append({"scope": "woo_store_strings", "option": opt, "field": "value", "value": val})
+                elif opt in _I18N_ALLOWED_WC_FIELDS_OPTIONS and isinstance(val, dict):
+                    for fkey, fcfg in sorted(val.items()):
+                        if isinstance(fcfg, dict):
+                            for subk in ("label", "placeholder"):
+                                subval = fcfg.get(subk)
+                                if isinstance(subval, str) and subval.strip():
+                                    items.append({"scope": "woo_store_strings", "option": opt, "field": f"{fkey}.{subk}", "value": subval})
+                elif opt == "fkcart_settings" and isinstance(val, dict):
+                    for fkk in sorted(_I18N_ALLOWED_FKCART_KEYS):
+                        fkv = val.get(fkk)
+                        if isinstance(fkv, str) and fkv.strip():
+                            items.append({"scope": "woo_store_strings", "option": "fkcart_settings", "field": fkk, "value": fkv})
+                elif opt == "_wapf_fieldgroup" and isinstance(val, dict):
+                    for pid_k, grp in sorted(val.items()):
+                        if not isinstance(grp, dict):
+                            continue
+                        fmap_raw = grp.get("fields")
+                        rows = list(enumerate(fmap_raw)) if isinstance(fmap_raw, list) else (sorted(fmap_raw.items()) if isinstance(fmap_raw, dict) else [])
+                        for fidx, fld in rows:
+                            if not isinstance(fld, dict):
+                                continue
+                            base = f"fields.{fidx}"
+                            for fk in ("label", "description", "placeholder"):
+                                fv = fld.get(fk)
+                                if isinstance(fv, str) and fv.strip():
+                                    items.append({"scope": "woo_store_strings", "option": "_wapf_fieldgroup", "post_id": int(pid_k), "field": f"{base}.{fk}", "value": fv})
+                            opts = fld.get("options")
+                            if isinstance(opts, dict):
+                                dval = opts.get("default")
+                                if isinstance(dval, str) and dval.strip():
+                                    items.append({"scope": "woo_store_strings", "option": "_wapf_fieldgroup", "post_id": int(pid_k), "field": f"{base}.options.default", "value": dval})
+                                choices = opts.get("choices")
+                                crows = list(enumerate(choices)) if isinstance(choices, list) else (sorted(choices.items()) if isinstance(choices, dict) else [])
+                                for cidx, ch in crows:
+                                    if isinstance(ch, dict) and isinstance(ch.get("label"), str) and ch["label"].strip():
+                                        items.append({"scope": "woo_store_strings", "option": "_wapf_fieldgroup", "post_id": int(pid_k), "field": f"{base}.options.choices.{cidx}.label", "value": ch["label"]})
+        return items
 
 
 class PinnedBridgeHttpTransport:
@@ -3903,6 +5229,191 @@ class WpBridgeClient:
         """List recent bridge jobs."""
         return self._call("GET", "/azom-ops/v1/jobs")
 
+    def _require_i18n_write_gate(self, *, dry_run: bool = False) -> None:
+        if env_flag("AZOM_WP_DEPLOY_KILL") or env_flag("AZOM_WP_I18N_KILL"):
+            raise BridgeError(
+                "i18n kill switch is active (AZOM_WP_I18N_KILL / AZOM_WP_DEPLOY_KILL).",
+                status=403,
+                error_code="i18n_kill_switch_active",
+            )
+        if self.is_live and not dry_run and not env_flag("AZOM_WP_I18N_WRITE_ENABLED"):
+            raise BridgeError(
+                "Live i18n bridge writes require AZOM_WP_I18N_WRITE_ENABLED=1.",
+                status=403,
+                error_code="i18n_write_disabled",
+            )
+
+    def i18n_elementor_list(
+        self,
+        *,
+        post_types: list[str] | tuple[str, ...] | str | None = None,
+        limit: int = 50,
+        page: int = 1,
+    ) -> dict[str, Any]:
+        """Discover posts/pages/products/elementor_library items containing _elementor_data."""
+        params: dict[str, Any] = {
+            "limit": max(1, min(200, int(limit))),
+            "page": max(1, int(page)),
+        }
+        if post_types is not None:
+            if isinstance(post_types, str):
+                clean_types = post_types.strip()
+            else:
+                clean_types = ",".join(str(t).strip() for t in post_types if str(t).strip())
+            if clean_types:
+                params["post_types"] = clean_types
+        return self._call("GET", "/azom-ops/v1/i18n/elementor/list", params=params)
+
+    def rollback_snapshot(self, change_id: str, *, probe_health: bool = True) -> dict[str, Any]:
+        """Roll back a Bridge vault snapshot (e.g. elementor, site_strings, i18n_catalog) by change_id."""
+        cid = str(change_id or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{4,48}", cid):
+            raise BridgeError("Invalid change_id", status=400, error_code="invalid_change_id")
+        return self._call(
+            "POST",
+            "/azom-ops/v1/rollback",
+            payload={"change_id": cid, "probe_health": bool(probe_health)},
+            timeout=30.0,
+        )
+
+    def i18n_elementor_get(self, *, post_id: int) -> dict[str, Any]:
+        """Extract allowlisted Elementor _elementor_data text/HTML entries for a post/page."""
+        return self._call("GET", "/azom-ops/v1/i18n/elementor", params={"post_id": int(post_id)})
+
+    def i18n_elementor_apply(
+        self,
+        *,
+        change_id: str,
+        post_id: int,
+        patches: list[dict[str, Any]],
+        expected_before_sha256: str = "",
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Patch allowlisted Elementor text/HTML fields with vault snapshot and CSS cache clear."""
+        self._require_i18n_write_gate(dry_run=dry_run)
+        payload: dict[str, Any] = {
+            "change_id": str(change_id),
+            "post_id": int(post_id),
+            "patches": [dict(p) for p in patches],
+        }
+        if expected_before_sha256:
+            payload["expected_before_sha256"] = str(expected_before_sha256).strip()
+        if dry_run:
+            payload["dry_run"] = True
+        return self._call("POST", "/azom-ops/v1/i18n/elementor/apply", payload=payload, timeout=30.0)
+
+    def i18n_site_strings_get(self, *, scope: str = "all") -> dict[str, Any]:
+        """Extract allowlisted site strings (menus, widgets, theme_mods, fse_templates, woo_emails)."""
+        return self._call(
+            "GET",
+            "/azom-ops/v1/i18n/site-strings",
+            params={"scope": str(scope or "all").strip().lower()},
+        )
+
+    def i18n_site_strings_apply(
+        self,
+        *,
+        change_id: str,
+        scope: str,
+        updates: list[dict[str, Any]],
+        expected_before_sha256: str = "",
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Apply allowlisted site-string updates with SHA-256 drift guard and vault snapshot."""
+        self._require_i18n_write_gate(dry_run=dry_run)
+        payload: dict[str, Any] = {
+            "change_id": str(change_id),
+            "scope": str(scope or "all").strip().lower(),
+            "updates": [dict(u) for u in updates],
+        }
+        if expected_before_sha256:
+            payload["expected_before_sha256"] = str(expected_before_sha256).strip()
+        if dry_run:
+            payload["dry_run"] = True
+        return self._call("POST", "/azom-ops/v1/i18n/site-strings/apply", payload=payload, timeout=30.0)
+
+    def i18n_packs_list(self) -> dict[str, Any]:
+        """List active locale, installed language files under WP_LANG_DIR, and available pack updates."""
+        return self._call("GET", "/azom-ops/v1/i18n/packs")
+
+    def i18n_packs_install(
+        self,
+        *,
+        locale: str,
+        pack_type: str = "core",
+        slug: str = "",
+        switch_locale: bool = False,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Install an allowlisted WordPress language pack via pure-PHP Language_Pack_Upgrader."""
+        self._require_i18n_write_gate(dry_run=dry_run)
+        payload: dict[str, Any] = {
+            "locale": str(locale or "").strip(),
+            "type": str(pack_type or "core").strip().lower(),
+            "switch_locale": bool(switch_locale),
+        }
+        if slug:
+            payload["slug"] = str(slug).strip()
+        if dry_run:
+            payload["dry_run"] = True
+        return self._call("POST", "/azom-ops/v1/i18n/packs/install", payload=payload, timeout=60.0)
+
+    def i18n_catalog_get(
+        self,
+        *,
+        scope: str,
+        domain: str,
+        locale: str = "da_DK",
+        fmt: str = "po",
+    ) -> dict[str, Any]:
+        """Read and parse a .po or .pot gettext catalog (<= 512 KiB)."""
+        return self._call(
+            "GET",
+            "/azom-ops/v1/i18n/catalog",
+            params={
+                "scope": str(scope).strip().lower(),
+                "domain": str(domain).strip(),
+                "locale": str(locale).strip(),
+                "format": str(fmt or "po").strip().lower(),
+            },
+        )
+
+    def i18n_catalog_apply(
+        self,
+        *,
+        change_id: str,
+        scope: str,
+        domain: str,
+        locale: str,
+        po_content: str | None = None,
+        entries: list[dict[str, Any]] | None = None,
+        jed_json: dict[str, Any] | str | None = None,
+        jed_hash: str = "",
+        expected_before_sha256: str = "",
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Write .po and compile .mo + WP 6.5+ .l10n.php (+ optional Jed .json) atomically."""
+        self._require_i18n_write_gate(dry_run=dry_run)
+        payload: dict[str, Any] = {
+            "change_id": str(change_id),
+            "scope": str(scope).strip().lower(),
+            "domain": str(domain).strip(),
+            "locale": str(locale).strip(),
+        }
+        if po_content is not None:
+            payload["po_content"] = str(po_content)
+        if entries is not None:
+            payload["entries"] = [dict(e) for e in entries]
+        if jed_json is not None:
+            payload["jed_json"] = jed_json
+            if jed_hash:
+                payload["jed_hash"] = str(jed_hash).strip().lower()
+        if expected_before_sha256:
+            payload["expected_before_sha256"] = str(expected_before_sha256).strip()
+        if dry_run:
+            payload["dry_run"] = True
+        return self._call("POST", "/azom-ops/v1/i18n/catalog/apply", payload=payload, timeout=30.0)
+
 
 def bridge_client_for_site(site: Site, *, force_mock: bool | None = None) -> WpBridgeClient | None:
     """Return a ``WpBridgeClient`` for ``site`` (mock when mock mode, else only if enabled+secret valid)."""
@@ -3938,6 +5449,7 @@ __all__ = [
     "bridge_secret_env_name",
     "canonical_query",
     "canonical_signed_target",
+    "i18n_write_enabled",
     "resolve_bridge_secret",
     "sign_bridge_request",
 ]

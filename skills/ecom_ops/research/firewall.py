@@ -6,7 +6,6 @@ Leaf module: no ``integrations.*``, ``urllib.request``, ``http.client``,
 
 from __future__ import annotations
 
-import calendar
 import ipaddress
 import os
 import re
@@ -22,7 +21,7 @@ from ecom_ops.research.config import (
 from ecom_ops.research.models import SearchPolicyError
 from ecom_ops.security import SECRET_ENV_KEYS
 from ecom_ops.wp_ops.credentials import redact_secret_text
-from ecom_ops.wp_ops.pii import contains_real_pii, normalize_pii_text
+from ecom_ops.wp_ops.pii import contains_real_pii, has_valid_dk_cpr, normalize_pii_text
 
 MAX_QUERY_CHARS = 250
 MAX_URL_CHARS = 2048
@@ -30,7 +29,6 @@ MAX_URL_CHARS = 2048
 _BIDI_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069]")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
-_DK_CPR_RE = re.compile(r"(?<!\d)(\d{2})(\d{2})(\d{2})-(\d{4})(?!\d)")
 _INTL_PHONE_RE = re.compile(
     r"(?<!\d)(?:\+|00)[1-9]\d{0,2}[\s.\-]?(?:\(\d{1,4}\)[\s.\-]?)?(?:\d[\s.\-]?){6,12}\d(?!\d)"
 )
@@ -176,22 +174,6 @@ def _active_env_secrets(taint: QueryTaintContext | None) -> list[str]:
     return secrets_list
 
 
-def _has_valid_dk_cpr(text: str) -> bool:
-    for match in _DK_CPR_RE.finditer(text):
-        day = int(match.group(1))
-        month = int(match.group(2))
-        year_2 = int(match.group(3))
-        if not (1 <= month <= 12):
-            continue
-        # Validate against 2000+year_2 (allows Feb 29 on century boundaries safely)
-        max_day = calendar.monthrange(2000 + year_2, month)[1]
-        if month == 2 and day == 29:
-            return True
-        if 1 <= day <= max_day:
-            return True
-    return False
-
-
 def _is_ip_or_numeric_host(host: str) -> bool:
     clean = host.strip("[]")
     if not clean:
@@ -293,10 +275,10 @@ def _check_common_policy(
             raise SearchPolicyError("OutboundQueryBlocked: secret_detected")
 
         # 2. PII (emails, Nordic phones, SE personnummer, NO fodselsnummer, DK CPR, intl phones)
+        if has_valid_dk_cpr(cand):
+            raise SearchPolicyError("OutboundQueryBlocked: pii_dk_cpr")
         if contains_real_pii(cand):
             raise SearchPolicyError("OutboundQueryBlocked: pii_detected")
-        if _has_valid_dk_cpr(cand):
-            raise SearchPolicyError("OutboundQueryBlocked: pii_dk_cpr")
         if _INTL_PHONE_RE.search(cand):
             raise SearchPolicyError("OutboundQueryBlocked: pii_phone")
 

@@ -4,7 +4,7 @@ Tags: operations, woocommerce, health, seo, diagnostics, rollback
 Requires at least: 6.4
 Tested up to: 6.7
 Requires PHP: 8.1
-Stable tag: 2.2.0
+Stable tag: 2.3.0
 License: GPLv2 or later
 
 Authenticated health, capabilities, diagnostics, file discovery, multilingual, cache, snapshot, plugin lifecycle, SEO/batch/redirect, staging safety, page upsert, async job, and rollback bridge for AzomOps-Agent.
@@ -12,6 +12,12 @@ Authenticated health, capabilities, diagnostics, file discovery, multilingual, c
 == Description ==
 
 Azom Ops Bridge (`azom-ops/v1`, `schema_version: 2`) provides a fail-closed HMAC-SHA256 authenticated control plane for WordPress and WooCommerce sites managed by AzomOps-Agent.
+
+Key features in 2.3.0:
+* New `i18n` localization control plane (`includes/class-i18n.php`, capabilities `i18n_elementor`, `i18n_site_strings`, `i18n_packs`, `i18n_catalog`) with 8 HMAC-authenticated routes and vault-backed rollback via `POST /rollback`.
+* Safe Elementor `_elementor_data` text/HTML extraction & patching (`GET /i18n/elementor`, `POST /i18n/elementor/apply`) with SHA-256 drift detection (`409 stale_digest`), `wp_kses_post`/`sanitize_text_field` sanitization, and Elementor CSS cache invalidation.
+* Allowlisted site-string extraction & patching (`GET /i18n/site-strings`, `POST /i18n/site-strings/apply`) for classic/FSE menus, widgets, non-secret `theme_mods_*`, FSE templates, and WooCommerce email strings.
+* Pure-PHP language pack inspection/installation (`GET /i18n/packs`, `POST /i18n/packs/install`) via `Language_Pack_Upgrader` and gettext catalog management (`GET /i18n/catalog`, `POST /i18n/catalog/apply`) compiling `.po` -> `.mo` + WP 6.5+ `.l10n.php` + validated Jed `.json` without shell execution.
 
 Key features in 2.2.0:
 * Environment & host identity fields in `GET /health` (`wp_environment_type`, `bridge_env`, `home_host`) and new capabilities `staging_safety`, `files_manifest`, and `pages_upsert`.
@@ -46,6 +52,9 @@ Key features in 2.0.0:
 4. Refresh **Tools -> Azom Ops Bridge** to confirm `AZOM_BRIDGE_SECRET` shows as configured and the vault path is writable outside `uploads/`.
 
 == Changelog ==
+
+= 2.3.0 =
+* Added `includes/class-i18n.php` with 8 authenticated i18n REST routes (Elementor, site strings, language packs, and pure-PHP gettext `.po` -> `.mo`/`.l10n.php`/Jed `.json` compilation) plus vault rollback support.
 
 = 2.0.0 =
 * Schema version 2, capability negotiation (`GET /capabilities`), dual-secret rotation (`AZOM_BRIDGE_SECRET_PREVIOUS`), IP rate limiting, scrubbed audit log, vault relocation outside `uploads/`, diagnostics suite, batch SEO, redirects, file tree/search, allowlisted options, and async jobs.

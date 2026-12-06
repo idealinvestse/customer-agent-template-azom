@@ -37,6 +37,7 @@ _PLUGIN_MUTATE_CATEGORIES = frozenset(
     {"plugin_update", "plugin_autoupdate", "plugin_quarantine", "plugin_rollback", "plugin_toggle"}
 )
 _SEO_CATEGORIES = frozenset({"seo_meta", "media_alt", "seo_redirect"})
+_I18N_CATEGORIES = frozenset({"i18n_elementor", "i18n_site_strings", "i18n_catalog"})
 _SEO_META_ROLLBACK_FIELDS = (
     "meta_title",
     "meta_description",
@@ -117,6 +118,10 @@ def _page_draft_is_rollbackable(snap: dict[str, Any] | None) -> bool:
 
 def _seo_kill_active() -> bool:
     return env_flag("AZOM_SEO_KILL")
+
+
+def _i18n_kill_active() -> bool:
+    return env_flag("AZOM_WP_I18N_KILL")
 
 
 def _restore_live_enabled() -> bool:
@@ -205,6 +210,7 @@ class ChangeRollbackService:
         drift_note = ""
         block_reason = ""
         seo_kill = record["category"] in _SEO_CATEGORIES and _seo_kill_active()
+        i18n_kill = record["category"] in _I18N_CATEGORIES and _i18n_kill_active()
         plugin_kill = record["category"] in _PLUGIN_MUTATE_CATEGORIES and _plugin_mutate_kill_active()
         rec_meta = record.get("metadata") or {}
         non_reversible_plugin_rb = (
@@ -234,6 +240,8 @@ class ChangeRollbackService:
             block_reason = "PluginMutateKillSwitchActive"
         elif seo_kill:
             block_reason = "SeoKillSwitchActive"
+        elif i18n_kill:
+            block_reason = "I18nKillSwitchActive"
         elif not is_mock_mode() and not _restore_live_enabled():
             block_reason = "RestoreGateDisabled"
         elif record["category"] in {"cache_flush", "maintenance"} or non_reversible_plugin_rb:
@@ -262,6 +270,7 @@ class ChangeRollbackService:
             and not _deploy_kill_active()
             and not plugin_kill
             and not seo_kill
+            and not i18n_kill
             and not non_reversible_plugin_rb
             and not page_draft_manual_trash
             and (is_mock_mode() or _restore_live_enabled())
@@ -359,6 +368,13 @@ class ChangeRollbackService:
             return fail_result(
                 "SeoKillSwitchActive",
                 "Nödstopp för SEO-ändringar (AZOM_SEO_KILL) är aktivt.",
+                executed=False,
+            )
+
+        if record["category"] in _I18N_CATEGORIES and _i18n_kill_active():
+            return fail_result(
+                "I18nKillSwitchActive",
+                "Nödstopp för i18n-ändringar (AZOM_WP_I18N_KILL) är aktivt.",
                 executed=False,
             )
 
@@ -946,8 +962,16 @@ class ChangeRollbackService:
                 except ValueError:
                     obj_id = 0
                 if obj_id > 0:
+                    term_tax = (
+                        str(meta.get("taxonomy") or after.get("taxonomy") or "").strip().lower() or None
+                    )
+                    lookup_kw: dict[str, Any] = {}
+                    if obj_type == "term" and term_tax:
+                        lookup_kw["taxonomy"] = term_tax
                     try:
-                        listing = bc.seo_entities(object_type=obj_type, object_id=obj_id, limit=1, page=1)
+                        listing = bc.seo_entities(
+                            object_type=obj_type, object_id=obj_id, limit=1, page=1, **lookup_kw
+                        )
                     except TypeError:
                         listing = bc.seo_entities(object_type=obj_type, limit=100, page=1)
                     match = next(
@@ -1016,6 +1040,54 @@ class ChangeRollbackService:
                                     curr_str = str(raw_val or "")
                                 if curr_str != str(after.get(k) or ""):
                                     return True, f"Mediafält '{k}' har ändrats sedan {record['change_id']}."
+            elif cat in _I18N_CATEGORIES:
+                from ecom_ops.integrations.wp.bridge_client import (
+                    bridge_client_for_site,
+                    bridge_enabled,
+                )
+
+                bc = bridge_client or (
+                    bridge_client_for_site(site)
+                    if (site is not None and (is_mock_mode() or bridge_enabled()))
+                    else None
+                )
+                if bc is None:
+                    if not is_mock_mode():
+                        return False, "Driftkontroll hoppades över (live Bridge ej aktiv)."
+                    return False, ""
+                expected_after = str(
+                    after.get("after_sha256")
+                    or after.get("sha256")
+                    or meta.get("after_sha256")
+                    or ""
+                ).strip().lower()
+                if expected_after:
+                    ref_parts = str(record.get("target_ref") or "").split(":")
+                    if cat == "i18n_elementor":
+                        try:
+                            pid = int(str(meta.get("post_id") or after.get("post_id") or ref_parts[-1]))
+                        except ValueError:
+                            pid = 0
+                        if pid > 0:
+                            curr_el = bc.i18n_elementor_get(post_id=pid)
+                            curr_sha = str((curr_el or {}).get("before_sha256") or "").strip().lower()
+                            if curr_sha and curr_sha != expected_after:
+                                return True, f"Elementor-data för post {pid} har ändrats sedan {record['change_id']}."
+                    elif cat == "i18n_site_strings":
+                        sc = str(meta.get("scope") or after.get("scope") or (ref_parts[-1] if len(ref_parts) >= 2 else "all")).strip().lower() or "all"
+                        curr_ss = bc.i18n_site_strings_get(scope=sc)
+                        curr_sha = str((curr_ss or {}).get("before_sha256") or "").strip().lower()
+                        if curr_sha and curr_sha != expected_after:
+                            return True, f"Webbplatssträngar ({sc}) har ändrats sedan {record['change_id']}."
+                    elif cat == "i18n_catalog":
+                        sc = str(meta.get("scope") or after.get("scope") or (ref_parts[1] if len(ref_parts) >= 4 else "loco_plugin")).strip().lower()
+                        dom = str(meta.get("domain") or after.get("domain") or (ref_parts[2] if len(ref_parts) >= 4 else "")).strip()
+                        loc = str(meta.get("locale") or after.get("locale") or (ref_parts[3] if len(ref_parts) >= 4 else "da_DK")).strip()
+                        if dom:
+                            curr_cat = bc.i18n_catalog_get(scope=sc, domain=dom, locale=loc)
+                            curr_sha = str((curr_cat or {}).get("before_sha256") or "").strip().lower()
+                            if curr_sha and curr_sha != expected_after:
+                                return True, f"Språkkatalog {dom}-{loc} har ändrats sedan {record['change_id']}."
             elif cat == "file_edit":
                 pass
             if (
@@ -1591,11 +1663,21 @@ class ChangeRollbackService:
                 transports_used: list[str] = []
                 live_used = False
                 if bc is not None and bridge_fields:
+                    term_tax = (
+                        str(meta.get("taxonomy") or before.get("taxonomy") or after.get("taxonomy") or "")
+                        .strip()
+                        .lower()
+                        or None
+                    )
+                    meta_kw: dict[str, Any] = {}
+                    if obj_type == "term" and term_tax:
+                        meta_kw["taxonomy"] = term_tax
                     res = bc.seo_update_meta(
                         change_id=f"rb-{record['change_id']}",
                         object_type=obj_type,
                         object_id=obj_id,
                         fields=bridge_fields,
+                        **meta_kw,
                     )
                     if not res.get("ok"):
                         raise ValueError("Bridge SEO meta rollback failed")
@@ -1697,6 +1779,32 @@ class ChangeRollbackService:
                     allow_empty=True,
                 )
                 return {"transport": "wp_rest", "live_calls": not use_mock}
+
+            if cat in _I18N_CATEGORIES:
+                bc = self._resolve_bridge_client(
+                    site,
+                    bridge_client,
+                    use_mock=use_mock,
+                    missing_msg=f"Bridge krävs för återställning av {cat}.",
+                )
+                bridge_change_id = str(
+                    meta.get("bridge_change_id")
+                    or after.get("bridge_change_id")
+                    or after.get("change_id")
+                    or before.get("bridge_change_id")
+                    or record["change_id"]
+                ).strip()
+                if not bridge_change_id:
+                    raise ValueError("Missing bridge_change_id for i18n rollback")
+                res = bc.rollback_snapshot(bridge_change_id, probe_health=True)
+                if not isinstance(res, dict) or not res.get("ok"):
+                    raise ValueError(
+                        str((res or {}).get("error") or f"Bridge {cat} rollback failed")[:180]
+                    )
+                return {
+                    "transport": "bridge",
+                    "live_calls": bool(getattr(bc, "is_live", not use_mock)),
+                }
 
             raise ValueError(f"Unsupported entity rollback category: {cat}")
 

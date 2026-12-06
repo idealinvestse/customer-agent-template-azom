@@ -1,4 +1,4 @@
-"""Declarative WordPress agent tool registry (single source of truth for all 80 tools).
+"""Declarative WordPress agent tool registry (single source of truth for all 87 tools).
 
 Every WordPress tool registers a frozen :class:`ToolSpec` via :func:`register_tool`.
 Schemas, tool-name sets, labels, capability groups, and outcome formatters are all
@@ -60,6 +60,7 @@ class ToolSpec:
         "web_research",
         "seo",
         "shop_intel",
+        "i18n",
         "other",
     ] = "other"
 
@@ -174,6 +175,7 @@ def register_tool(
         "web_research",
         "seo",
         "shop_intel",
+        "i18n",
         "other",
     ] = "other",
 ) -> Callable[[Callable[..., ToolOutput]], Callable[..., ToolOutput]]:
@@ -227,6 +229,7 @@ _DOMAIN_MODULES = (
     "ecom_ops.wp_ops.tools.plugins",
     "ecom_ops.wp_ops.tools.seo",
     "ecom_ops.wp_ops.tools.shop_intel",
+    "ecom_ops.wp_ops.tools.i18n",
 )
 
 
@@ -287,6 +290,10 @@ _PARALLEL_SAFE_TOOL_NAMES: frozenset[str] = frozenset(
         "wp_shop_intel_status",
         "wp_shop_intel_query",
         "wp_shop_intel_security_audit",
+        "wp_i18n_discover",
+        "wp_i18n_status",
+        "wp_i18n_verify_staging",
+        "wp_i18n_scan_assets",
     }
 )
 for _ps_name in _PARALLEL_SAFE_TOOL_NAMES:
@@ -362,6 +369,7 @@ TOOL_CAPABILITIES: dict[str, tuple[str, ...]] = {
         "web_research",
         "seo",
         "shop_intel",
+        "i18n",
     )
 }
 

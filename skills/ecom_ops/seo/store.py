@@ -173,6 +173,26 @@ class SeoStudioStore:
                     "CREATE INDEX IF NOT EXISTS idx_seo_link_packages_site_created "
                     "ON seo_link_packages (site_id, created_at DESC)"
                 )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS seo_redirect_plans (
+                        plan_id TEXT PRIMARY KEY,
+                        site_id TEXT NOT NULL,
+                        market TEXT NOT NULL,
+                        mode TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        plan_sha256 TEXT NOT NULL,
+                        before_sha256 TEXT NOT NULL,
+                        payload_json TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        expires_at TEXT NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_seo_redirect_plans_site_created "
+                    "ON seo_redirect_plans (site_id, created_at DESC)"
+                )
             _chmod_sqlite_files(self.db_path)
 
     # --- Audits ----------------------------------------------------------- #
@@ -552,6 +572,86 @@ class SeoStudioStore:
                     (lim,),
                 ).fetchall()
         return [obj for r in rows if (obj := _json_loads(r["payload_json"])) is not None]
+
+    # --- Redirect plans (seor-*) ------------------------------------------ #
+
+    def save_redirect_plan(self, plan: dict[str, Any]) -> None:
+        with _LOCK:
+            with contextlib.closing(self._connect()) as conn, conn:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO seo_redirect_plans (
+                        plan_id, site_id, market, mode, status,
+                        plan_sha256, before_sha256, payload_json, created_at, expires_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(plan["plan_id"]),
+                        str(plan["site_id"]).strip().lower(),
+                        str(plan.get("market") or "no").strip().lower(),
+                        str(plan.get("mode") or "merge").strip().lower(),
+                        str(plan.get("status") or "pending"),
+                        str(plan["plan_sha256"]),
+                        str(plan.get("before_sha256") or ""),
+                        _json_dumps(plan),
+                        str(plan["created_at"]),
+                        str(plan.get("expires_at") or ""),
+                    ),
+                )
+            _chmod_sqlite_files(self.db_path)
+
+    def get_redirect_plan(self, plan_id: str) -> dict[str, Any] | None:
+        with contextlib.closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM seo_redirect_plans WHERE plan_id = ?",
+                (str(plan_id or "").strip(),),
+            ).fetchone()
+        return _json_loads(row["payload_json"]) if row is not None else None
+
+    def list_redirect_plans(
+        self, site_id: str | None = None, limit: int = 30
+    ) -> list[dict[str, Any]]:
+        lim = max(1, min(int(limit), 200))
+        with contextlib.closing(self._connect()) as conn:
+            if site_id:
+                rows = conn.execute(
+                    "SELECT payload_json FROM seo_redirect_plans WHERE site_id = ? ORDER BY created_at DESC LIMIT ?",
+                    (str(site_id).strip().lower(), lim),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT payload_json FROM seo_redirect_plans ORDER BY created_at DESC LIMIT ?",
+                    (lim,),
+                ).fetchall()
+        return [obj for r in rows if (obj := _json_loads(r["payload_json"])) is not None]
+
+    def compare_and_swap_redirect_plan(
+        self,
+        plan_id: str,
+        *,
+        expected_status: str,
+        new_plan: dict[str, Any],
+    ) -> bool:
+        """Atomically transition a redirect plan from ``expected_status`` to ``new_plan['status']``."""
+        with _LOCK:
+            with contextlib.closing(self._connect()) as conn, conn:
+                cur = conn.execute(
+                    """
+                    UPDATE seo_redirect_plans
+                    SET status = ?, payload_json = ?
+                    WHERE plan_id = ? AND status = ?
+                    """,
+                    (
+                        str(new_plan["status"]),
+                        _json_dumps(new_plan),
+                        str(plan_id or "").strip(),
+                        str(expected_status),
+                    ),
+                )
+                updated = (cur.rowcount or 0) == 1
+            if updated:
+                _chmod_sqlite_files(self.db_path)
+            return updated
 
 
 __all__ = ["SeoStudioStore"]

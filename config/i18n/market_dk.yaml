@@ -1,0 +1,111 @@
+# Denmark (azom.dk) Deterministic Market Pack.
+# Legal, tax, customs, pricing, payment, and shipping rules MUST be applied from
+# this pack — NEVER by literal translation of Norwegian consumer law or checkout copy.
+
+schema_version: 1
+version: "1.0"
+market: dk
+locale: da_DK
+hreflang: da-DK
+
+site:
+  domain: azom.dk
+  canonical_url: https://azom.dk
+  support_email: support@azom.dk
+  currency: DKK
+  currency_symbol: "kr."
+  thousands_sep: "."
+  decimal_sep: ","
+  cvr_placeholder: "{{AZOM_DK_CVR}}"
+  company_name_placeholder: "{{AZOM_DK_COMPANY_NAME}}"
+  return_address_placeholder: "{{AZOM_DK_RETURN_ADDRESS}}"
+
+tax_customs:
+  vat_percent: 25
+  eu_internal_market: true
+  required_label: "inkl. 25 % moms"
+  forbidden_claims:
+    - "VOEC"
+    - "ingen toll"
+    - "tollfritt"
+    - "fortolling"
+    - "norsk lager"
+    - "org.nr"
+    - "MVA"
+
+legal:
+  legal_page_mode: template_replace
+  template_dir: config/i18n/templates/da_dk
+  withdrawal_days: 14
+  withdrawal_term: "14 dages fortrydelsesret"
+  withdrawal_law: "Forbrugeraftaleloven"
+  statutory_claim_years: 2
+  statutory_claim_term: "2 års reklamationsret"
+  statutory_claim_law: "Købeloven"
+  commercial_warranty_note: >-
+    Eventuel frivillig garanti skal give bedre rettigheder end den lovbestemte
+    2 års reklamationsret i henhold til Markedsføringsloven.
+  authorities:
+    - "Forbrugerklagenævnet"
+    - "Center for Klageløsning"
+    - "forbrug.dk"
+    - "Datatilsynet"
+  forbidden_source_law_terms:
+    - "5 års reklamasjonsrett"
+    - "5 års reklamasjon"
+    - "fem års reklamasjonsrett"
+    - "Forbrukerkjøpsloven"
+    - "Angrerettloven"
+    - "Forbrukerrådet"
+    - "Forbrukertilsynet"
+    - "Lovdata"
+    - "datatilsynet.no"
+    - "Konsumentverket"
+    - "Konsumentköplagen"
+
+pricing:
+  mode: deterministic_table_or_fx
+  fx_nok_to_dkk: 0.65
+  rounding: nearest_10_minus_1
+  omnibus_guard:
+    strip_cloned_sale_price: true
+    note: "Fjern klonede NO-tilbudspriser ved lancering for at overholde EU Omnibus / dansk Markedsføringslov (30-dages før-pris)."
+
+payments:
+  allowed:
+    - "MobilePay"
+    - "Dankort"
+    - "Visa/Dankort"
+    - "Mastercard"
+    - "Apple Pay"
+    - "Klarna"
+  forbidden:
+    - "Vipps"
+    - "Swish"
+    - "Faktura NO"
+
+shipping:
+  allowed_carriers:
+    - "GLS"
+    - "PostNord"
+    - "DAO"
+  forbidden_carriers:
+    - "Posten"
+    - "Bring"
+    - "Helthjem"
+  delivery_window: "1–3 hverdage"
+  free_shipping_threshold_dkk: 699
+  woo_paths:
+    shop: "/butik/"
+    cart: "/kurv/"
+    checkout: "/kasse/"
+    my_account: "/min-konto/"
+
+forbidden_source_domains:
+  - "azom.no"
+  - "azom.se"
+  - "staging.azom.no"
+  - "NOK"
+  - "SEK"
+  - "+47"
+  - "+46"

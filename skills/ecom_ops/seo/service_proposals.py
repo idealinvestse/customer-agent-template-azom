@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import inspect
 import logging
+import uuid
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -62,7 +63,7 @@ _WOO_PRODUCT_CONTENT_FIELDS: frozenset[str] = frozenset(
 )
 _WP_POST_CONTENT_FIELDS: frozenset[str] = frozenset({"title", "content", "excerpt", "slug"})
 _SCHEMA_FIELDS: frozenset[str] = frozenset({"schema_type", "schema_json"})
-_NUMERIC_TARGET_TYPES: frozenset[str] = frozenset({"product", "page", "post", "media"})
+_NUMERIC_TARGET_TYPES: frozenset[str] = frozenset({"product", "page", "post", "media", "term"})
 
 _ENTITY_SNAPSHOT_KEYS: tuple[str, ...] = (
     "title",
@@ -130,6 +131,10 @@ def _allowed_proposed_fields(fix_type: str, target_type: str) -> frozenset[str]:
         if fix_type == "schema_jsonld":
             return schema_fields
         raise ValueError(f"fix_type={fix_type!r} is not supported for target_type={target_type!r}")
+    if target_type == "term":
+        if fix_type == "seo_meta":
+            return bridge_meta
+        raise ValueError(f"fix_type={fix_type!r} is not supported for target_type='term'")
     if target_type in {"category", "site"}:
         if fix_type == "seo_meta":
             return bridge_meta
@@ -400,7 +405,15 @@ class SeoProposalsMixin:
         max_pages = _svc_attr("_MAX_BRIDGE_LOOKUP_PAGES", _MAX_BRIDGE_LOOKUP_PAGES)
         for page in range(1, max_pages + 1):
             try:
-                eres = bridge.seo_entities(object_type=obj_filter, limit=100, page=page)
+                page_extra_kw: dict[str, Any] = {}
+                if obj_filter == "term" and taxonomy:
+                    page_extra_kw["taxonomy"] = taxonomy
+                try:
+                    eres = bridge.seo_entities(
+                        object_type=obj_filter, limit=100, page=page, **page_extra_kw
+                    )
+                except TypeError:
+                    eres = bridge.seo_entities(object_type=obj_filter, limit=100, page=page)
             except Exception as exc:
                 _log.warning(
                     "bridge_lookup_entity_page_failed",
@@ -498,6 +511,7 @@ class SeoProposalsMixin:
         target_id: str,
         market: str,
         proposed: dict[str, Any] | None = None,
+        taxonomy: str | None = None,
     ) -> tuple[dict[str, Any], str]:
         """Read current before-state & before_sha256 for the target entity/media."""
         bridge = self._get_bridge(site)
@@ -571,10 +585,15 @@ class SeoProposalsMixin:
 
         # Entity SEO meta / product / page / post / term / schema
         obj_int = int(target_id) if str(target_id).isdigit() else 0
+        term_tax = (
+            (taxonomy or str((proposed or {}).get("taxonomy") or "") or "product_cat").strip().lower()
+            if target_type == "term"
+            else None
+        )
         if obj_int > 0 and target_type in {"product", "page", "post", "term"}:
             ent, seo_plugin = self._bridge_lookup_entity(
                 bridge, target_type=target_type, target_id=obj_int,
-                taxonomy=str((proposed or {}).get("taxonomy") or "") or None,
+                taxonomy=term_tax,
             )
             if ent is not None:
                 before = {
@@ -593,6 +612,8 @@ class SeoProposalsMixin:
                     "og_description": str(ent.get("og_description") or ""),
                     "schema_type": str(ent.get("schema_type") or ""),
                 }
+                if target_type == "term":
+                    before["taxonomy"] = str(ent.get("taxonomy") or term_tax or "product_cat")
                 self._capture_rest_content_fields(
                     site,
                     target_type=target_type,
@@ -643,6 +664,8 @@ class SeoProposalsMixin:
                     "og_description": str(ent.get("og_description") or ""),
                     "schema_type": str(ent.get("schema_type") or ""),
                 }
+                if target_type == "term":
+                    before["taxonomy"] = str(ent.get("taxonomy") or term_tax or "product_cat")
                 if obj_int > 0 and target_type in {"product", "page", "post"}:
                     self._capture_rest_content_fields(
                         site,
@@ -670,6 +693,8 @@ class SeoProposalsMixin:
             "og_description": "",
             "schema_type": "",
         }
+        if target_type == "term":
+            before["taxonomy"] = term_tax or "product_cat"
         return before, entity_sha_fn(before)
 
     def propose_fix(
@@ -683,6 +708,7 @@ class SeoProposalsMixin:
         proposed: dict[str, Any],
         summary: str = "",
         market: str = "no",
+        taxonomy: str | None = None,
     ) -> dict[str, Any]:
         """Create an immutable, SHA-256-pinned SEO fix plan (``seom-*``) — never executes."""
         actor_obj = _svc_attr("require_seo_propose", require_seo_propose)(actor)
@@ -724,6 +750,14 @@ class SeoProposalsMixin:
             if not isinstance(sj, dict) or not str(sj.get("@type") or "").strip():
                 raise ValueError("schema_json must be a JSON object with a non-empty '@type'")
 
+        clean_tax: str | None = None
+        if clean_target_type == "term":
+            clean_tax = (taxonomy or "product_cat").strip().lower()
+            if clean_tax not in {"product_cat", "product_tag"}:
+                raise ValueError(
+                    f"Invalid taxonomy {taxonomy!r} for target_type='term'. Allowed: ['product_cat', 'product_tag']"
+                )
+
         mkt = _svc_attr("normalize_market", normalize_market)(market)
         site = self._resolve_site(site_id, market=mkt)
 
@@ -734,6 +768,7 @@ class SeoProposalsMixin:
             target_id=tid,
             market=mkt,
             proposed=proposed,
+            taxonomy=clean_tax,
         )
         ttl_hours = _svc_attr("FIX_PLAN_TTL_HOURS", FIX_PLAN_TTL_HOURS)
         now_dt = wall_clock.now()
@@ -754,6 +789,8 @@ class SeoProposalsMixin:
             "before_sha256": before_sha,
             "proposed": proposed,
         }
+        if clean_tax is not None:
+            hash_material["taxonomy"] = clean_tax
         plan_sha = _svc_attr("canonical_sha256", canonical_sha256)(hash_material)
 
         plan_cls = _svc_attr("SeoFixPlan", SeoFixPlan)
@@ -1016,13 +1053,22 @@ class SeoProposalsMixin:
                         transports_used.append("wp_rest")
                 else:
                     obj_int = int(target_id)
+                    term_tax = (
+                        str(before.get("taxonomy") or "product_cat").strip().lower()
+                        if target_type == "term"
+                        else None
+                    )
                     if bridge_fields:
+                        meta_kw: dict[str, Any] = {}
+                        if target_type == "term" and term_tax:
+                            meta_kw["taxonomy"] = term_tax
                         res = bridge.seo_update_meta(
                             change_id=plan_id,
                             object_type=target_type,
                             object_id=obj_int,
                             fields=bridge_fields,
                             expected_before_sha256=before_sha,
+                            **meta_kw,
                         )
                         if not isinstance(res, dict) or not res.get("ok", True):
                             raise RuntimeError(str((res or {}).get("error") or "Bridge meta update failed"))
@@ -1109,6 +1155,10 @@ class SeoProposalsMixin:
                 "live_calls": live_calls,
                 "applied_fields": sorted(applied_fields),
             }
+            if target_type == "term":
+                resolved_tax = str(before.get("taxonomy") or "product_cat").strip().lower()
+                ledger_meta["taxonomy"] = resolved_tax
+                after_data.setdefault("taxonomy", resolved_tax)
             vault_category = _finalize_vault_snapshots(
                 is_media=is_media,
                 target_type=target_type,
@@ -2067,6 +2117,498 @@ class SeoProposalsMixin:
                     if ok_flag
                     else f"Batch {batch_id}: {applied_count} applicerade, {failed_count} misslyckades."
                 ),
+            }
+
+    def propose_batch_items(
+        self,
+        site_id: str,
+        *,
+        items: list[dict[str, Any]],
+        market: str = "no",
+        summary: str = "",
+        actor: str = "jonatan",
+        source_ref: str = "",
+    ) -> dict[str, Any]:
+        """Create a SHA-256-pinned batch fix plan (``seob-*``) from explicit translation/SEO items."""
+        actor_obj = _svc_attr("require_seo_propose", require_seo_propose)(actor)
+        valid_fixes = _svc_attr("VALID_FIX_TYPES", VALID_FIX_TYPES)
+        valid_targets = _svc_attr("VALID_TARGET_TYPES", VALID_TARGET_TYPES)
+        numeric_targets = _svc_attr("_NUMERIC_TARGET_TYPES", _NUMERIC_TARGET_TYPES)
+        allowed_fn = _svc_attr("_allowed_proposed_fields", _allowed_proposed_fields)
+
+        if not isinstance(items, list) or not items:
+            raise ValueError("items must be a non-empty list of batch fix specs")
+        if len(items) > 200:
+            raise ValueError("items batch exceeds maximum of 200 entries")
+
+        mkt = _svc_attr("normalize_market", normalize_market)(market)
+        site = self._resolve_site(site_id, market=mkt)
+
+        pinned_items: list[dict[str, Any]] = []
+        hash_items: list[dict[str, Any]] = []
+        seen_fix_types: set[str] = set()
+
+        for idx, raw in enumerate(items, start=1):
+            if not isinstance(raw, dict):
+                raise ValueError(f"Batch item #{idx} must be a dict")
+            fix_type = str(raw.get("fix_type") or "").strip().lower()
+            if fix_type not in valid_fixes:
+                raise ValueError(f"Invalid fix_type {fix_type!r} in item #{idx}")
+            target_type = str(raw.get("target_type") or "").strip().lower()
+            if target_type not in valid_targets:
+                raise ValueError(f"Invalid target_type {target_type!r} in item #{idx}")
+            target_id = str(raw.get("target_id") if raw.get("target_id") is not None else "").strip()
+            if not target_id:
+                raise ValueError(f"target_id is required in item #{idx}")
+            if target_type in numeric_targets and (not target_id.isdigit() or int(target_id) <= 0):
+                raise ValueError(
+                    f"target_id must be a positive integer for target_type={target_type!r} in item #{idx}"
+                )
+
+            raw_proposed = raw.get("proposed")
+            if not isinstance(raw_proposed, dict) or not raw_proposed:
+                raise ValueError(f"proposed must be a non-empty dict in item #{idx}")
+            allowed_fields = allowed_fn(fix_type, target_type)
+            disallowed = sorted(k for k in raw_proposed if k not in allowed_fields)
+            if disallowed:
+                raise ValueError(
+                    f"Unsupported proposed field(s) {disallowed} for fix_type={fix_type!r}, "
+                    f"target_type={target_type!r} in item #{idx}"
+                )
+
+            clean_tax = ""
+            if target_type == "term":
+                clean_tax = str(raw.get("taxonomy") or "product_cat").strip().lower()
+                if clean_tax not in {"product_cat", "product_tag"}:
+                    raise ValueError(
+                        f"Invalid taxonomy {clean_tax!r} in item #{idx}; allowed: product_cat, product_tag"
+                    )
+
+            proposed = dict(raw_proposed)
+            before, before_sha = self._fetch_current_target_state(
+                site,
+                fix_type=fix_type,
+                target_type=target_type,
+                target_id=target_id,
+                market=mkt,
+                proposed=proposed,
+                taxonomy=clean_tax or None,
+            )
+            if clean_tax:
+                before["taxonomy"] = clean_tax
+
+            seen_fix_types.add(fix_type)
+            pinned_entry: dict[str, Any] = {
+                "index": idx,
+                "fix_type": fix_type,
+                "target_type": target_type,
+                "target_id": target_id,
+                "url": str(raw.get("url") or ""),
+                "summary": str(raw.get("summary") or f"{fix_type} {target_type}:{target_id}"),
+                "issue_codes": list(raw.get("issue_codes") or []),
+                "before": before,
+                "proposed": proposed,
+                "before_sha256": before_sha,
+                "status": "pending",
+                "change_id": "",
+                "error": "",
+            }
+            if clean_tax:
+                pinned_entry["taxonomy"] = clean_tax
+            pinned_items.append(pinned_entry)
+
+            hash_entry: dict[str, Any] = {
+                "fix_type": fix_type,
+                "target_type": target_type,
+                "target_id": target_id,
+                "before_sha256": before_sha,
+                "proposed": proposed,
+            }
+            if clean_tax:
+                hash_entry["taxonomy"] = clean_tax
+            hash_items.append(hash_entry)
+
+        scope = (
+            "media_alt"
+            if seen_fix_types == {"media_alt"}
+            else ("seo_meta" if seen_fix_types == {"seo_meta"} else "all")
+        )
+        ttl_hours = _svc_attr("FIX_PLAN_TTL_HOURS", FIX_PLAN_TTL_HOURS)
+        now_dt = wall_clock.now()
+        expires_dt = now_dt + timedelta(hours=ttl_hours)
+        batch_id = _svc_attr("new_seo_id", new_seo_id)("seob")
+        clean_ref = str(source_ref or "").strip()[:80]
+        manifest_sha = _svc_attr("canonical_sha256", canonical_sha256)(
+            {
+                "batch_id": batch_id,
+                "site_id": site.id,
+                "audit_id": clean_ref,
+                "market": mkt,
+                "scope": scope,
+                "items": hash_items,
+            }
+        )
+        clean_summary = (
+            " ".join(str(summary or "").split())[:220]
+            or f"SEO-översättningsbatch ({len(pinned_items)} objekt)"
+        )
+        batch_cls = _svc_attr("SeoFixBatch", SeoFixBatch)
+        batch = batch_cls(
+            batch_id=batch_id,
+            site_id=site.id,
+            audit_id=clean_ref,
+            market=mkt,
+            scope=scope,
+            summary=clean_summary,
+            items=pinned_items,
+            item_count=len(pinned_items),
+            plan_sha256=manifest_sha,
+            status="pending",
+            executed=False,
+            approval_required=True,
+            created_at=now_dt.isoformat(),
+            expires_at=expires_dt.isoformat(),
+            actor=actor_obj.name,
+        )
+        batch_dict = batch.to_dict()
+        self.store.save_fix_batch(batch_dict)
+        _svc_attr("log_action", log_action)(
+            actor=actor_obj.name,
+            action="seo_batch_proposed",
+            target=site.id,
+            target_id=batch_id,
+            details={
+                "source_ref": clean_ref,
+                "scope": scope,
+                "item_count": len(pinned_items),
+                "plan_sha256": manifest_sha,
+            },
+        )
+        return {"ok": True, "batch": batch_dict}
+
+    # --- Redirect Proposals & Apply (seor-*) ------------------------------ #
+
+    @staticmethod
+    def _validate_redirect_rules(rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not isinstance(rules, list) or not rules:
+            raise ValueError("rules must be a non-empty list of redirect dicts")
+        if len(rules) > 100:
+            raise ValueError("Redirect batch exceeds maximum of 100 rules")
+        allowed_codes = {301, 302, 307, 308, 410, 451}
+        validated: list[dict[str, Any]] = []
+        for idx, raw in enumerate(rules, start=1):
+            if not isinstance(raw, dict):
+                raise ValueError(f"Redirect rule #{idx} must be a dict")
+            op = str(raw.get("op") or "upsert").strip().lower()
+            if op not in {"upsert", "delete"}:
+                raise ValueError(f"Invalid redirect op {op!r} in rule #{idx}")
+            source = str(raw.get("source") or "").strip()
+            if not source.startswith("/") or "//" in source or "\x00" in source or ".." in source:
+                raise ValueError(f"Invalid redirect source {source!r} in rule #{idx}")
+            code = int(raw.get("status_code") or 301)
+            if code not in allowed_codes:
+                raise ValueError(f"Unsupported redirect status_code {code} in rule #{idx}")
+            target = str(raw.get("target") or "").strip()
+            if op != "delete":
+                if code in {410, 451}:
+                    target = ""
+                else:
+                    if not target or not (
+                        target.startswith("/") or target.startswith(("https://", "http://"))
+                    ):
+                        raise ValueError(f"Invalid redirect target {target!r} in rule #{idx}")
+                    if target.startswith("/") and target.rstrip("/") == source.rstrip("/"):
+                        raise ValueError(f"Redirect self-loop in rule #{idx}: {source!r}")
+            validated.append(
+                {
+                    "op": op,
+                    "source": source,
+                    "target": target,
+                    "status_code": code,
+                    "enabled": bool(raw.get("enabled", True)),
+                }
+            )
+        return validated
+
+    def propose_redirects(
+        self,
+        site_id: str,
+        *,
+        rules: list[dict[str, Any]],
+        mode: str = "merge",
+        market: str = "no",
+        summary: str = "",
+        actor: str = "jonatan",
+    ) -> dict[str, Any]:
+        """Create a SHA-256-pinned redirect plan (``seor-*``) backed by Bridge ``GET /seo/redirects``."""
+        actor_obj = _svc_attr("require_seo_propose", require_seo_propose)(actor)
+        clean_mode = str(mode or "merge").strip().lower()
+        if clean_mode not in {"merge", "replace"}:
+            raise ValueError("mode must be 'merge' or 'replace'")
+        clean_rules = self._validate_redirect_rules(rules)
+        mkt = _svc_attr("normalize_market", normalize_market)(market)
+        site = self._resolve_site(site_id, market=mkt)
+
+        bridge = self._get_bridge(site)
+        before_provider = "none"
+        before_rules: list[dict[str, Any]] = []
+        before_sha = ""
+        if bridge is not None and hasattr(bridge, "seo_redirects"):
+            snap = bridge.seo_redirects()
+            if isinstance(snap, dict) and snap.get("ok"):
+                before_provider = str(snap.get("provider") or "option")
+                before_rules = list(snap.get("redirects") or [])
+                before_sha = str(snap.get("before_sha256") or "")
+        if not before_sha:
+            before_sha = _svc_attr("canonical_sha256", canonical_sha256)(
+                {"provider": before_provider, "redirects": before_rules}
+            )
+
+        ttl_hours = _svc_attr("FIX_PLAN_TTL_HOURS", FIX_PLAN_TTL_HOURS)
+        now_dt = wall_clock.now()
+        expires_dt = now_dt + timedelta(hours=ttl_hours)
+        plan_id = f"seor-{uuid.uuid4().hex[:12]}"
+        plan_sha = _svc_attr("canonical_sha256", canonical_sha256)(
+            {
+                "plan_id": plan_id,
+                "site_id": site.id,
+                "market": mkt,
+                "mode": clean_mode,
+                "before_sha256": before_sha,
+                "rules": clean_rules,
+            }
+        )
+        clean_summary = (
+            " ".join(str(summary or "").split())[:220]
+            or f"SEO-omdirigeringar ({len(clean_rules)} regler, {clean_mode})"
+        )
+        plan_dict: dict[str, Any] = {
+            "plan_id": plan_id,
+            "site_id": site.id,
+            "market": mkt,
+            "mode": clean_mode,
+            "summary": clean_summary,
+            "provider": before_provider,
+            "before": {"provider": before_provider, "redirects": before_rules},
+            "rules": clean_rules,
+            "before_sha256": before_sha,
+            "plan_sha256": plan_sha,
+            "status": "pending",
+            "executed": False,
+            "approval_required": True,
+            "created_at": now_dt.isoformat(),
+            "expires_at": expires_dt.isoformat(),
+            "actor": actor_obj.name,
+            "applied_change_id": "",
+            "applied_at": "",
+        }
+        self.store.save_redirect_plan(plan_dict)
+        _svc_attr("log_action", log_action)(
+            actor=actor_obj.name,
+            action="seo_redirects_proposed",
+            target=site.id,
+            target_id=plan_id,
+            details={
+                "rule_count": len(clean_rules),
+                "mode": clean_mode,
+                "plan_sha256": plan_sha,
+            },
+        )
+        return {"ok": True, "plan": plan_dict}
+
+    def get_redirect_plan(self, plan_id: str) -> dict[str, Any] | None:
+        return self.store.get_redirect_plan(plan_id)
+
+    def list_redirect_plans(
+        self, site_id: str | None = None, *, limit: int = 30
+    ) -> list[dict[str, Any]]:
+        return self.store.list_redirect_plans(site_id=site_id, limit=limit)
+
+    def apply_redirects(
+        self,
+        site_id: str,
+        plan_id: str,
+        *,
+        expected_sha256: str,
+        actor: str = "oscar",
+    ) -> dict[str, Any]:
+        """Apply a SHA-256-pinned redirect plan (Oscar ``WP_OPS_ADMIN`` ONLY) with Change Vault snapshot."""
+        log_fn = _svc_attr("log_action", log_action)
+        access_denied_cls = _svc_attr("AccessDenied", AccessDenied)
+        hold_site_fn = _svc_attr("hold_site", hold_site)
+
+        def _err(error_class: str, message: str) -> dict[str, Any]:
+            return {
+                "ok": False,
+                "plan_id": str(plan_id or ""),
+                "change_id": "",
+                "executed": False,
+                "live_calls": False,
+                "error_class": error_class,
+                "message": message,
+            }
+
+        try:
+            actor_obj = _svc_attr("require_seo_apply", require_seo_apply)(actor)
+        except access_denied_cls as exc:
+            log_fn(
+                actor=str(actor or "unknown"),
+                action="seo_redirects_apply_denied",
+                target=site_id,
+                target_id=plan_id,
+                success=False,
+                details={"reason": str(exc)},
+            )
+            return _err("AccessDenied", str(exc))
+
+        allowed, gate_reason = _svc_attr("seo_write_allowed", seo_write_allowed)()
+        if not allowed:
+            err_cls, msg = _write_gate_failure(gate_reason)
+            return _err(err_cls, msg)
+
+        initial = self.store.get_redirect_plan(plan_id)
+        if initial is None:
+            return _err("PlanNotFound", f"Redirect-plan '{plan_id}' hittades inte.")
+        if str(initial.get("site_id") or "").lower() != str(site_id or "").strip().lower():
+            return _err(
+                "SiteMismatch",
+                f"Redirect-planen tillhör '{initial.get('site_id')}', inte '{site_id}'.",
+            )
+
+        site = self._resolve_site(
+            str(initial["site_id"]),
+            market=str(initial.get("market") or "no"),
+        )
+        with hold_site_fn(site.id):
+            plan = self.store.get_redirect_plan(plan_id)
+            if plan is None:
+                return _err("PlanNotFound", f"Redirect-plan '{plan_id}' hittades inte.")
+            if plan.get("status") != "pending" or plan.get("executed"):
+                return _err("PlanAlreadyApplied", f"Planen har redan status '{plan.get('status')}'.")
+
+            raw_exp = str(plan.get("expires_at") or "").strip()
+            if not raw_exp:
+                return _err("InvalidPlan", "Redirect-planen saknar utgångsdatum.")
+            try:
+                exp_dt = datetime.fromisoformat(raw_exp)
+            except ValueError:
+                return _err("InvalidPlan", "Redirect-planen har ogiltigt utgångsdatum.")
+            if exp_dt.tzinfo is None or exp_dt.utcoffset() is None:
+                return _err("InvalidPlan", "Redirect-planens utgångsdatum saknar UTC-tidszon.")
+            if wall_clock.now() > exp_dt.astimezone(UTC):
+                self.store.compare_and_swap_redirect_plan(
+                    plan_id, expected_status="pending", new_plan={**plan, "status": "expired"}
+                )
+                return _err("PlanExpired", "Redirect-planen har löpt ut (12h TTL). Skapa en ny plan.")
+
+            if not hmac.compare_digest(
+                str(expected_sha256 or "").strip(), str(plan.get("plan_sha256") or "")
+            ):
+                return _err("PlanHashMismatch", "SHA-256-hash matchar inte redirect-planen.")
+
+            bridge = self._get_bridge(site)
+            if bridge is None or not hasattr(bridge, "seo_apply_redirects"):
+                return _err(
+                    "NoTransportAvailable",
+                    "Azom Ops Bridge (seo_apply_redirects) är inte tillgänglig.",
+                )
+
+            if not self.store.compare_and_swap_redirect_plan(
+                plan_id, expected_status="pending", new_plan={**plan, "status": "applying"}
+            ):
+                return _err("PlanAlreadyApplied", "Redirect-planen har redan påbörjats eller applicerats.")
+
+            live_calls = gate_reason == "live"
+            before_sha = str(plan.get("before_sha256") or "")
+            rules = list(plan.get("rules") or [])
+            try:
+                apply_fn = bridge.seo_apply_redirects
+                sig = inspect.signature(apply_fn)
+                call_kw: dict[str, Any] = {
+                    "change_id": plan_id,
+                    "rules": rules,
+                    "expected_before_sha256": before_sha,
+                }
+                if "mode" in sig.parameters:
+                    call_kw["mode"] = str(plan.get("mode") or "merge")
+                res = apply_fn(**call_kw)
+                if not isinstance(res, dict) or not res.get("ok"):
+                    raise RuntimeError(str((res or {}).get("error") or "Bridge redirect apply failed"))
+            except Exception as exc:
+                self.store.compare_and_swap_redirect_plan(
+                    plan_id, expected_status="applying", new_plan=plan
+                )
+                log_fn(
+                    actor=actor_obj.name,
+                    action="seo_redirects_apply_failed",
+                    target=site.id,
+                    target_id=plan_id,
+                    success=False,
+                    details={"error": str(exc)[:200]},
+                )
+                return _err(type(exc).__name__, f"Kunde inte applicera omdirigeringar: {str(exc)[:200]}")
+
+            before_snap = dict(res.get("before") or plan.get("before") or {})
+            after_snap = dict(res.get("after") or {})
+            after_sha = str(res.get("after_sha256") or "")
+            before_vault = {
+                "provider": str(before_snap.get("provider") or plan.get("provider") or "option"),
+                "redirects": list(before_snap.get("redirects") or []),
+                "before_sha256": str(res.get("before_sha256") or before_sha),
+            }
+            after_vault = {
+                "provider": str(after_snap.get("provider") or res.get("provider") or before_vault["provider"]),
+                "redirects": list(after_snap.get("redirects") or []),
+                "after_sha256": after_sha,
+            }
+            change_row = self.ledger.record_change(
+                site_id=site.id,
+                environment=site.environment,
+                category="seo_redirect",
+                transport="bridge",
+                actor=actor_obj.name,
+                summary=str(plan.get("summary") or f"SEO-omdirigeringar ({len(rules)} regler)"),
+                target_ref=f"seo_redirect:{plan_id}",
+                before_data=before_vault,
+                after_data=after_vault,
+                metadata={
+                    "plan_id": plan_id,
+                    "plan_sha256": str(plan.get("plan_sha256") or ""),
+                    "mode": str(plan.get("mode") or "merge"),
+                    "rule_count": len(rules),
+                    "after_sha256": after_sha,
+                    "live_calls": live_calls,
+                },
+            )
+            change_id = str(change_row["change_id"])
+            plan["status"] = "applied"
+            plan["executed"] = True
+            plan["applied_change_id"] = change_id
+            plan["applied_at"] = _svc_attr("utc_now_iso", utc_now_iso)()
+            self.store.compare_and_swap_redirect_plan(
+                plan_id, expected_status="applying", new_plan=plan
+            )
+            log_fn(
+                actor=actor_obj.name,
+                action="seo_redirects_applied",
+                target=site.id,
+                target_id=plan_id,
+                success=True,
+                details={
+                    "change_id": change_id,
+                    "rule_count": len(rules),
+                    "live_calls": live_calls,
+                },
+            )
+            return {
+                "ok": True,
+                "plan_id": plan_id,
+                "change_id": change_id,
+                "executed": True,
+                "live_calls": live_calls,
+                "after_sha256": after_sha,
+                "error_class": "",
+                "message": f"Omdirigeringar applicerade och sparade i Change Vault ({change_id}).",
             }
 
 

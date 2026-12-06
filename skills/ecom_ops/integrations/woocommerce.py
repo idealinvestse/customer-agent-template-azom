@@ -19,6 +19,7 @@ import os
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import urljoin
 
@@ -27,6 +28,7 @@ from ecom_ops.security import (
     SecurityError,
     get_env,
     sanitize_text,
+    transliterate_nordic_slug,
     validate_order_id,
     validate_order_status,
 )
@@ -38,17 +40,487 @@ _PRODUCT_WRITE_FIELDS = frozenset(
         "description",
         "short_description",
         "regular_price",
+        "sale_price",
         "stock_quantity",
         "stock_status",
         "manage_stock",
         "status",
+        "categories",
+        "tags",
+        "attributes",
+        "upsell_ids",
+        "cross_sell_ids",
+        "meta_data",
     }
 )
+_PRODUCT_CREATE_EXTRA_FIELDS = frozenset({"sku", "type"})
+_PRODUCT_TYPES = frozenset({"simple", "variable", "grouped", "external"})
+_VARIATION_WRITE_FIELDS = frozenset(
+    {
+        "description",
+        "regular_price",
+        "sale_price",
+        "stock_quantity",
+        "stock_status",
+        "manage_stock",
+        "attributes",
+        "status",
+    }
+)
+_VARIATION_CREATE_EXTRA_FIELDS = frozenset({"sku"})
+_SEO_META_KEY_PREFIXES = ("_yoast_", "rank_math_", "_aioseo_", "_seopress_")
+_CATEGORY_DISPLAYS = frozenset({"default", "products", "subcategories", "both"})
+_ATTRIBUTE_ORDER_BY = frozenset({"menu_order", "name", "name_num", "id"})
+_BATCH_CHUNK_SIZE = 50
+_PRICE_RE = re.compile(r"^\d{1,8}(\.\d{1,2})?$")
+_SKU_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _STOCK_STATUSES = frozenset({"instock", "outofstock", "onbackorder"})
 _PRODUCT_STATUSES = frozenset({"draft", "pending", "private", "publish"})
 _TRACKING_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SETTINGS_GROUPS = frozenset({"general", "products", "shipping", "tax", "checkout", "account"})
 _ZONE_ID_RE = re.compile(r"^\d{1,12}$")
+
+
+def _validate_price_str(raw: Any, *, allow_empty: bool = False, label: str = "product price") -> str:
+    price = str(raw).strip()
+    if allow_empty and price == "":
+        return ""
+    if not _PRICE_RE.fullmatch(price):
+        raise SecurityError(f"Invalid {label}")
+    return price
+
+
+def _validate_sale_price_guard(
+    sale_price: str,
+    regular_price: str | None,
+    *,
+    allow_sale_price_write: bool,
+) -> None:
+    """Enforce Omnibus-safe guard on non-empty ``sale_price`` writes."""
+    if sale_price == "":
+        return
+    if not allow_sale_price_write:
+        raise SecurityError(
+            "Omnibus guard: non-empty sale_price requires explicit allow_sale_price_write=True"
+        )
+    if regular_price is not None and regular_price != "":
+        try:
+            sale_dec = Decimal(sale_price)
+            reg_dec = Decimal(regular_price)
+        except InvalidOperation as exc:
+            raise SecurityError("Invalid product sale price") from exc
+        if sale_dec >= reg_dec:
+            raise SecurityError("Omnibus guard: sale_price must be strictly lower than regular_price")
+
+
+def _validate_id_ref_list(raw: Any, *, field_name: str, max_items: int = 50) -> list[dict[str, int]]:
+    if not isinstance(raw, list) or len(raw) > max_items:
+        raise SecurityError(f"Invalid {field_name}: expected list of <= {max_items} id refs")
+    out: list[dict[str, int]] = []
+    for item in raw:
+        if isinstance(item, dict):
+            raw_id = item.get("id")
+        elif isinstance(item, int) and not isinstance(item, bool):
+            raw_id = item
+        else:
+            raise SecurityError(f"Invalid {field_name} entry")
+        if isinstance(raw_id, bool):
+            raise SecurityError(f"Invalid {field_name} id")
+        try:
+            iid = int(str(raw_id).strip())
+        except (TypeError, ValueError) as exc:
+            raise SecurityError(f"Invalid {field_name} id") from exc
+        if iid <= 0:
+            raise SecurityError(f"Invalid {field_name} id")
+        out.append({"id": iid})
+    return out
+
+
+def _validate_int_id_list(raw: Any, *, field_name: str, max_items: int = 30) -> list[int]:
+    if not isinstance(raw, list) or len(raw) > max_items:
+        raise SecurityError(f"Invalid {field_name}: expected list of <= {max_items} ids")
+    out: list[int] = []
+    for item in raw:
+        if isinstance(item, bool):
+            raise SecurityError(f"Invalid {field_name} id")
+        try:
+            iid = int(str(item).strip())
+        except (TypeError, ValueError) as exc:
+            raise SecurityError(f"Invalid {field_name} id") from exc
+        if iid <= 0:
+            raise SecurityError(f"Invalid {field_name} id")
+        out.append(iid)
+    return out
+
+
+def _validate_product_attributes(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list) or len(raw) > 50:
+        raise SecurityError("Invalid product attributes")
+    out: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise SecurityError("Invalid product attribute entry")
+        entry: dict[str, Any] = {}
+        if item.get("id") is not None:
+            raw_id = item["id"]
+            if isinstance(raw_id, bool):
+                raise SecurityError("Invalid attribute id")
+            try:
+                aid = int(str(raw_id).strip())
+            except (TypeError, ValueError) as exc:
+                raise SecurityError("Invalid attribute id") from exc
+            if aid < 0:
+                raise SecurityError("Invalid attribute id")
+            entry["id"] = aid
+        if item.get("name") is not None:
+            entry["name"] = sanitize_text(str(item["name"]), max_len=120)
+        if not entry.get("id") and not entry.get("name"):
+            raise SecurityError("Product attribute requires id or name")
+        if item.get("position") is not None and not isinstance(item["position"], bool):
+            entry["position"] = max(0, int(item["position"]))
+        if "visible" in item:
+            entry["visible"] = bool(item["visible"])
+        if "variation" in item:
+            entry["variation"] = bool(item["variation"])
+        if "options" in item:
+            opts = item["options"]
+            if not isinstance(opts, list) or len(opts) > 200:
+                raise SecurityError("Invalid product attribute options")
+            entry["options"] = [sanitize_text(str(o), max_len=120) for o in opts if str(o).strip()]
+        out.append(entry)
+    return out
+
+
+def _validate_variation_attributes(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list) or len(raw) > 30:
+        raise SecurityError("Invalid variation attributes")
+    out: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise SecurityError("Invalid variation attribute entry")
+        entry: dict[str, Any] = {}
+        if item.get("id") is not None:
+            if isinstance(item["id"], bool):
+                raise SecurityError("Invalid variation attribute id")
+            entry["id"] = max(0, int(item["id"]))
+        if item.get("name") is not None:
+            entry["name"] = sanitize_text(str(item["name"]), max_len=120)
+        if not entry.get("id") and not entry.get("name"):
+            raise SecurityError("Variation attribute requires id or name")
+        if "option" not in item:
+            raise SecurityError("Variation attribute requires option")
+        entry["option"] = sanitize_text(str(item["option"]), max_len=120, allow_empty=True)
+        out.append(entry)
+    return out
+
+
+def _validate_meta_data(
+    raw: Any,
+    *,
+    allowed_meta_keys: frozenset[str] | set[str] | None,
+) -> list[dict[str, Any]]:
+    """Fail-closed ``meta_data`` validation: requires explicit allowlist and forbids SEO plugin keys."""
+    if not allowed_meta_keys:
+        raise SecurityError("meta_data writes are refused without an explicit allowed_meta_keys allowlist")
+    allowed = frozenset(str(k).strip() for k in allowed_meta_keys if str(k).strip())
+    if not allowed:
+        raise SecurityError("meta_data writes are refused without an explicit allowed_meta_keys allowlist")
+    if not isinstance(raw, list) or len(raw) > 100:
+        raise SecurityError("Invalid meta_data payload")
+    out: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise SecurityError("Invalid meta_data entry")
+        key = str(item.get("key") or "").strip()
+        if not key or len(key) > 128 or "\x00" in key:
+            raise SecurityError("Invalid meta_data key")
+        key_low = key.lower()
+        if any(key_low.startswith(prefix) for prefix in _SEO_META_KEY_PREFIXES):
+            raise SecurityError(f"SEO plugin meta key {key!r} is forbidden in Woo meta_data; use Bridge SEO")
+        if key not in allowed:
+            raise SecurityError(f"Disallowed meta_data key: {key!r}")
+        val = item.get("value")
+        if isinstance(val, str):
+            val = sanitize_text(val, max_len=16384, allow_empty=True)
+        elif not isinstance(val, (int, float, bool, list, dict)) and val is not None:
+            raise SecurityError(f"Unsupported meta_data value type for {key!r}")
+        entry: dict[str, Any] = {"key": key, "value": val}
+        if item.get("id") is not None and not isinstance(item["id"], bool):
+            entry["id"] = int(item["id"])
+        out.append(entry)
+    return out
+
+
+def _sanitize_product_payload(
+    fields: dict[str, Any],
+    *,
+    allow_empty: bool = False,
+    allow_sale_price_write: bool = False,
+    allowed_meta_keys: frozenset[str] | set[str] | None = None,
+    is_create: bool = False,
+) -> dict[str, Any]:
+    allowed_keys = (
+        _PRODUCT_WRITE_FIELDS | _PRODUCT_CREATE_EXTRA_FIELDS if is_create else _PRODUCT_WRITE_FIELDS
+    )
+    payload: dict[str, Any] = {}
+    for key, value in (fields or {}).items():
+        if key not in allowed_keys:
+            continue
+        payload[key] = value
+    explicit_manage_stock = payload.get("manage_stock") if "manage_stock" in payload else None
+
+    if "name" in payload:
+        max_name = 400 if allow_empty else 200
+        payload["name"] = sanitize_text(str(payload["name"]), max_len=max_name)
+    elif is_create:
+        raise SecurityError("Product name is required for create_product")
+
+    if "sku" in payload:
+        sku_clean = str(payload["sku"]).strip()
+        if sku_clean and not _SKU_RE.fullmatch(sku_clean):
+            raise SecurityError("Invalid product sku")
+        payload["sku"] = sku_clean
+
+    if "type" in payload:
+        ptype = str(payload["type"]).strip().lower()
+        if ptype not in _PRODUCT_TYPES:
+            raise SecurityError(f"Invalid product type: {ptype}")
+        payload["type"] = ptype
+
+    if "slug" in payload:
+        clean_slug = transliterate_nordic_slug(str(payload["slug"]), max_len=120)
+        if not clean_slug and not allow_empty:
+            raise SecurityError("Invalid product slug")
+        payload["slug"] = clean_slug
+
+    if "description" in payload:
+        max_desc = 32768 if allow_empty else 8000
+        payload["description"] = sanitize_text(
+            str(payload["description"]), max_len=max_desc, allow_empty=allow_empty
+        )
+
+    if "short_description" in payload:
+        max_short = 4000 if allow_empty else 1000
+        payload["short_description"] = sanitize_text(
+            str(payload["short_description"]), max_len=max_short, allow_empty=allow_empty
+        )
+
+    if "regular_price" in payload:
+        payload["regular_price"] = _validate_price_str(
+            payload["regular_price"], allow_empty=allow_empty, label="product price"
+        )
+
+    if "sale_price" in payload:
+        sale_str = _validate_price_str(
+            payload["sale_price"], allow_empty=True, label="product sale_price"
+        )
+        _validate_sale_price_guard(
+            sale_str,
+            payload.get("regular_price"),
+            allow_sale_price_write=allow_sale_price_write,
+        )
+        payload["sale_price"] = sale_str
+
+    if "stock_quantity" in payload:
+        raw_qty = payload["stock_quantity"]
+        if isinstance(raw_qty, bool):
+            raise SecurityError("Invalid stock quantity")
+        try:
+            qty = int(raw_qty)
+        except (TypeError, ValueError) as exc:
+            raise SecurityError("Invalid stock quantity") from exc
+        if qty < 0 or qty > 999999:
+            raise SecurityError("Invalid stock quantity")
+        payload["stock_quantity"] = qty
+        payload["manage_stock"] = True
+
+    if explicit_manage_stock is not None:
+        payload["manage_stock"] = bool(explicit_manage_stock)
+
+    if "stock_status" in payload:
+        stock = str(payload["stock_status"]).strip().lower()
+        if stock not in _STOCK_STATUSES:
+            raise SecurityError("Invalid stock status")
+        payload["stock_status"] = stock
+
+    if "status" in payload:
+        status = str(payload["status"]).strip().lower()
+        if status not in _PRODUCT_STATUSES:
+            raise SecurityError("Invalid product status")
+        payload["status"] = status
+    elif is_create:
+        payload["status"] = "draft"
+
+    if "categories" in payload:
+        payload["categories"] = _validate_id_ref_list(
+            payload["categories"], field_name="categories", max_items=30
+        )
+
+    if "tags" in payload:
+        payload["tags"] = _validate_id_ref_list(payload["tags"], field_name="tags", max_items=50)
+
+    if "attributes" in payload:
+        payload["attributes"] = _validate_product_attributes(payload["attributes"])
+
+    if "upsell_ids" in payload:
+        payload["upsell_ids"] = _validate_int_id_list(
+            payload["upsell_ids"], field_name="upsell_ids", max_items=30
+        )
+
+    if "cross_sell_ids" in payload:
+        payload["cross_sell_ids"] = _validate_int_id_list(
+            payload["cross_sell_ids"], field_name="cross_sell_ids", max_items=30
+        )
+
+    if "meta_data" in payload:
+        payload["meta_data"] = _validate_meta_data(
+            payload["meta_data"], allowed_meta_keys=allowed_meta_keys
+        )
+
+    if not any(key in allowed_keys for key in payload):
+        raise SecurityError("No allowed product fields")
+    return payload
+
+
+def _sanitize_variation_payload(
+    fields: dict[str, Any],
+    *,
+    allow_empty: bool = False,
+    allow_sale_price_write: bool = False,
+    is_create: bool = False,
+) -> dict[str, Any]:
+    allowed_keys = (
+        _VARIATION_WRITE_FIELDS | _VARIATION_CREATE_EXTRA_FIELDS
+        if is_create
+        else _VARIATION_WRITE_FIELDS
+    )
+    payload: dict[str, Any] = {k: v for k, v in (fields or {}).items() if k in allowed_keys}
+    explicit_manage_stock = payload.get("manage_stock") if "manage_stock" in payload else None
+
+    if "sku" in payload:
+        sku_clean = str(payload["sku"]).strip()
+        if sku_clean and not _SKU_RE.fullmatch(sku_clean):
+            raise SecurityError("Invalid variation sku")
+        payload["sku"] = sku_clean
+
+    if "description" in payload:
+        payload["description"] = sanitize_text(
+            str(payload["description"]), max_len=4000, allow_empty=True
+        )
+
+    if "regular_price" in payload:
+        payload["regular_price"] = _validate_price_str(
+            payload["regular_price"], allow_empty=allow_empty, label="variation price"
+        )
+
+    if "sale_price" in payload:
+        sale_str = _validate_price_str(
+            payload["sale_price"], allow_empty=True, label="variation sale_price"
+        )
+        _validate_sale_price_guard(
+            sale_str,
+            payload.get("regular_price"),
+            allow_sale_price_write=allow_sale_price_write,
+        )
+        payload["sale_price"] = sale_str
+
+    if "stock_quantity" in payload:
+        raw_qty = payload["stock_quantity"]
+        if isinstance(raw_qty, bool):
+            raise SecurityError("Invalid stock quantity")
+        try:
+            qty = int(raw_qty)
+        except (TypeError, ValueError) as exc:
+            raise SecurityError("Invalid stock quantity") from exc
+        if qty < 0 or qty > 999999:
+            raise SecurityError("Invalid stock quantity")
+        payload["stock_quantity"] = qty
+        payload["manage_stock"] = True
+
+    if explicit_manage_stock is not None:
+        payload["manage_stock"] = bool(explicit_manage_stock)
+
+    if "stock_status" in payload:
+        stock = str(payload["stock_status"]).strip().lower()
+        if stock not in _STOCK_STATUSES:
+            raise SecurityError("Invalid stock status")
+        payload["stock_status"] = stock
+
+    if "status" in payload:
+        status = str(payload["status"]).strip().lower()
+        if status not in _PRODUCT_STATUSES:
+            raise SecurityError("Invalid variation status")
+        payload["status"] = status
+
+    if "attributes" in payload:
+        payload["attributes"] = _validate_variation_attributes(payload["attributes"])
+
+    if not payload:
+        raise SecurityError("No allowed variation fields")
+    return payload
+
+
+def _sanitize_term_payload(
+    fields: dict[str, Any],
+    *,
+    is_category: bool = False,
+    is_create: bool = False,
+) -> dict[str, Any]:
+    allowed = {"name", "slug", "description"}
+    if is_category:
+        allowed |= {"parent", "display", "image"}
+    payload: dict[str, Any] = {k: v for k, v in (fields or {}).items() if k in allowed}
+
+    if "name" in payload:
+        payload["name"] = sanitize_text(str(payload["name"]), max_len=200)
+    elif is_create:
+        raise SecurityError("Term name is required")
+
+    if "slug" in payload:
+        clean_slug = transliterate_nordic_slug(str(payload["slug"]), max_len=120)
+        if not clean_slug:
+            raise SecurityError("Invalid term slug")
+        payload["slug"] = clean_slug
+
+    if "description" in payload:
+        payload["description"] = sanitize_text(
+            str(payload["description"]), max_len=4000, allow_empty=True
+        )
+
+    if is_category:
+        if "parent" in payload:
+            raw_parent = payload["parent"]
+            if isinstance(raw_parent, bool):
+                raise SecurityError("Invalid category parent")
+            try:
+                pid = int(raw_parent)
+            except (TypeError, ValueError) as exc:
+                raise SecurityError("Invalid category parent") from exc
+            if pid < 0:
+                raise SecurityError("Invalid category parent")
+            payload["parent"] = pid
+        if "display" in payload:
+            disp = str(payload["display"]).strip().lower()
+            if disp not in _CATEGORY_DISPLAYS:
+                raise SecurityError(f"Invalid category display: {disp}")
+            payload["display"] = disp
+        if "image" in payload:
+            img = payload["image"]
+            if not isinstance(img, dict) or (not img.get("id") and not img.get("src")):
+                raise SecurityError("Invalid category image")
+            clean_img: dict[str, Any] = {}
+            if img.get("id") is not None:
+                clean_img["id"] = int(validate_order_id(img["id"]))
+            if img.get("src") is not None:
+                src = str(img["src"]).strip()
+                if not src.startswith("https://"):
+                    raise SecurityError("Category image src must be https://")
+                clean_img["src"] = src
+            payload["image"] = clean_img
+
+    if not payload:
+        raise SecurityError("No allowed term fields")
+    return payload
 
 # --------------------------------------------------------------------------- #
 # Data models
@@ -427,11 +899,32 @@ class InMemoryWooTransport:
                 {"name": "Google Listings & Ads"},
             ],
         }
+        self.variations: dict[str, dict[str, dict[str, Any]]] = {}
+        self.tags: dict[str, dict[str, Any]] = {
+            "21": {
+                "id": 21,
+                "name": "Trådlös",
+                "slug": "tradlos",
+                "description": "",
+                "count": 3,
+            }
+        }
+        self.attribute_terms: dict[str, dict[str, dict[str, Any]]] = {
+            "2": {
+                "31": {"id": 31, "name": "Volvo", "slug": "volvo", "description": "", "count": 4},
+                "32": {"id": 32, "name": "BMW", "slug": "bmw", "description": "", "count": 4},
+            }
+        }
         self.calls: list[tuple[str, str, dict | None]] = []
         self._tracking_counter = 0
         self._note_counter = 9000
         self._refund_counter = 7000
         self._webhook_counter = 5000
+        self._product_counter = 600
+        self._variation_counter = 8000
+        self._category_counter = 100
+        self._tag_counter = 200
+        self._attr_term_counter = 300
 
     def request(
         self,
@@ -602,30 +1095,164 @@ class InMemoryWooTransport:
         json: dict[str, Any] | None,
         params: dict[str, Any] | None,
     ) -> Any:
+        verb = method.upper()
         clean_url = url.split("?")[0].rstrip("/")
-        if clean_url.endswith("/products/attributes"):
-            if method.upper() == "GET":
-                return [dict(row) for row in self.product_attributes]
+        # /products/attributes[/{id}[/terms[/{tid}]]]
+        if "/products/attributes" in clean_url:
+            tail = clean_url.split("/products/attributes", 1)[-1].strip("/")
+            parts = [p for p in tail.split("/") if p]
+            if not parts:
+                if verb == "GET":
+                    return [dict(row) for row in self.product_attributes]
+                raise SecurityError(f"Unhandled mock product attributes URL: {method} {url}")
+            aid = parts[0]
+            attr_row = next((a for a in self.product_attributes if str(a.get("id")) == aid), None)
+            if attr_row is None:
+                raise SecurityError(f"WooCommerce API error 404: attribute {aid}")
+            if len(parts) == 1:
+                if verb == "GET":
+                    return dict(attr_row)
+                if verb == "PUT":
+                    attr_row.update(json or {})
+                    return dict(attr_row)
+                raise SecurityError(f"Unhandled mock product attributes URL: {method} {url}")
+            if len(parts) >= 2 and parts[1] == "terms":
+                terms_map = self.attribute_terms.setdefault(aid, {})
+                if len(parts) == 2:
+                    if verb == "GET":
+                        rows = list(terms_map.values())
+                        query = params or {}
+                        search = str(query.get("search") or "").strip().lower()
+                        if search:
+                            rows = [
+                                r
+                                for r in rows
+                                if search in str(r.get("name") or "").lower()
+                                or search in str(r.get("slug") or "").lower()
+                            ]
+                        per_page = int(query.get("per_page") or 100)
+                        page = int(query.get("page") or 1)
+                        start = (page - 1) * per_page
+                        return [dict(r) for r in rows[start : start + per_page]]
+                    if verb == "POST":
+                        self._attr_term_counter += 1
+                        row = {"id": self._attr_term_counter, "count": 0, **(json or {})}
+                        row.setdefault(
+                            "slug", transliterate_nordic_slug(str(row.get("name") or ""), max_len=120)
+                        )
+                        terms_map[str(row["id"])] = row
+                        return dict(row)
+                if len(parts) == 3:
+                    tid = parts[2]
+                    if tid not in terms_map:
+                        raise SecurityError(f"WooCommerce API error 404: attribute term {tid}")
+                    if verb == "GET":
+                        return dict(terms_map[tid])
+                    if verb == "PUT":
+                        terms_map[tid] = {**terms_map[tid], **(json or {})}
+                        return dict(terms_map[tid])
             raise SecurityError(f"Unhandled mock product attributes URL: {method} {url}")
-        if clean_url.endswith("/products/categories"):
-            if method.upper() == "GET":
-                rows = list(self.categories.values())
-                query = params or {}
-                search = str(query.get("search") or "").strip().lower()
-                if search:
-                    rows = [
-                        r
-                        for r in rows
-                        if search in str(r.get("name") or "").lower()
-                        or search in str(r.get("slug") or "").lower()
-                    ]
-                per_page = int(query.get("per_page") or 50)
-                page = int(query.get("page") or 1)
-                start = (page - 1) * per_page
-                return rows[start : start + per_page]
+
+        # /products/categories[/{id}]
+        if "/products/categories" in clean_url:
+            tail = clean_url.split("/products/categories", 1)[-1].strip("/")
+            if not tail:
+                if verb == "GET":
+                    rows = list(self.categories.values())
+                    query = params or {}
+                    search = str(query.get("search") or "").strip().lower()
+                    if search:
+                        rows = [
+                            r
+                            for r in rows
+                            if search in str(r.get("name") or "").lower()
+                            or search in str(r.get("slug") or "").lower()
+                        ]
+                    per_page = int(query.get("per_page") or 50)
+                    page = int(query.get("page") or 1)
+                    start = (page - 1) * per_page
+                    return rows[start : start + per_page]
+                if verb == "POST":
+                    self._category_counter += 1
+                    row = {"id": self._category_counter, "parent": 0, "count": 0, **(json or {})}
+                    row.setdefault(
+                        "slug", transliterate_nordic_slug(str(row.get("name") or ""), max_len=120)
+                    )
+                    self.categories[str(row["id"])] = row
+                    return dict(row)
+                raise SecurityError(f"Unhandled mock product categories URL: {method} {url}")
+            cid = tail.split("/")[0]
+            if cid not in self.categories:
+                raise SecurityError(f"WooCommerce API error 404: category {cid}")
+            if verb == "GET":
+                return dict(self.categories[cid])
+            if verb == "PUT":
+                self.categories[cid] = {**self.categories[cid], **(json or {})}
+                return dict(self.categories[cid])
             raise SecurityError(f"Unhandled mock product categories URL: {method} {url}")
+
+        # /products/tags[/{id}]
+        if "/products/tags" in clean_url:
+            tail = clean_url.split("/products/tags", 1)[-1].strip("/")
+            if not tail:
+                if verb == "GET":
+                    rows = list(self.tags.values())
+                    query = params or {}
+                    search = str(query.get("search") or "").strip().lower()
+                    if search:
+                        rows = [
+                            r
+                            for r in rows
+                            if search in str(r.get("name") or "").lower()
+                            or search in str(r.get("slug") or "").lower()
+                        ]
+                    per_page = int(query.get("per_page") or 50)
+                    page = int(query.get("page") or 1)
+                    start = (page - 1) * per_page
+                    return [dict(r) for r in rows[start : start + per_page]]
+                if verb == "POST":
+                    self._tag_counter += 1
+                    row = {"id": self._tag_counter, "count": 0, **(json or {})}
+                    row.setdefault(
+                        "slug", transliterate_nordic_slug(str(row.get("name") or ""), max_len=120)
+                    )
+                    self.tags[str(row["id"])] = row
+                    return dict(row)
+                raise SecurityError(f"Unhandled mock product tags URL: {method} {url}")
+            tid = tail.split("/")[0]
+            if tid not in self.tags:
+                raise SecurityError(f"WooCommerce API error 404: tag {tid}")
+            if verb == "GET":
+                return dict(self.tags[tid])
+            if verb == "PUT":
+                self.tags[tid] = {**self.tags[tid], **(json or {})}
+                return dict(self.tags[tid])
+            raise SecurityError(f"Unhandled mock product tags URL: {method} {url}")
+
+        # /products/batch
+        if clean_url.endswith("/products/batch") and verb == "POST":
+            body = json or {}
+            created_out: list[dict[str, Any]] = []
+            updated_out: list[dict[str, Any]] = []
+            for item in body.get("create") or []:
+                self._product_counter += 1
+                row = {"id": self._product_counter, "type": "simple", "status": "draft", **dict(item)}
+                row.setdefault(
+                    "slug", transliterate_nordic_slug(str(row.get("name") or ""), max_len=120)
+                )
+                self.products[str(row["id"])] = row
+                created_out.append(dict(row))
+            for item in body.get("update") or []:
+                pid_item = str(item.get("id") or "")
+                if pid_item not in self.products:
+                    raise SecurityError(f"WooCommerce API error 404: product {pid_item}")
+                patch = {k: v for k, v in item.items() if k != "id"}
+                self.products[pid_item] = {**self.products[pid_item], **patch}
+                updated_out.append(dict(self.products[pid_item]))
+            return {"create": created_out, "update": updated_out}
+
         if clean_url.endswith("/products"):
-            if method.upper() == "GET":
+            if verb == "GET":
                 rows = list(self.products.values())
                 params = params or {}
                 slug_q = str(params.get("slug") or "").strip().lower()
@@ -658,18 +1285,63 @@ class InMemoryWooTransport:
                 page = int(params.get("page") or 1)
                 start = (page - 1) * per_page
                 return rows[start : start + per_page]
+            if verb == "POST":
+                self._product_counter += 1
+                row = {"id": self._product_counter, "type": "simple", "status": "draft", **(json or {})}
+                row.setdefault(
+                    "slug", transliterate_nordic_slug(str(row.get("name") or ""), max_len=120)
+                )
+                self.products[str(row["id"])] = row
+                return dict(row)
             raise SecurityError(f"Unhandled mock products URL: {method} {url}")
-        # /products/{id}[/variations|/...]
-        pid = url.rstrip("/").split("/products/", 1)[-1].split("/")[0].split("?")[0]
-        if "/variations" in url:
-            if method.upper() == "GET":
-                return []  # No variations in mock by default
+
+        # /products/{id}[/variations[/{vid}|/batch]]
+        tail_parts = [p for p in clean_url.split("/products/", 1)[-1].split("/") if p]
+        pid = tail_parts[0]
+        if len(tail_parts) >= 2 and tail_parts[1] == "variations":
+            var_store = self.variations.setdefault(pid, {})
+            if len(tail_parts) == 2:
+                if verb == "GET":
+                    return [dict(v) for v in var_store.values()]
+                if verb == "POST":
+                    self._variation_counter += 1
+                    row = {"id": self._variation_counter, **(json or {})}
+                    var_store[str(row["id"])] = row
+                    return dict(row)
+                raise SecurityError(f"Unhandled mock variations URL: {method} {url}")
+            if len(tail_parts) == 3 and tail_parts[2] == "batch" and verb == "POST":
+                body = json or {}
+                created_v: list[dict[str, Any]] = []
+                updated_v: list[dict[str, Any]] = []
+                for item in body.get("create") or []:
+                    self._variation_counter += 1
+                    row = {"id": self._variation_counter, **dict(item)}
+                    var_store[str(row["id"])] = row
+                    created_v.append(dict(row))
+                for item in body.get("update") or []:
+                    vid = str(item.get("id") or "")
+                    if vid not in var_store:
+                        raise SecurityError(f"WooCommerce API error 404: variation {vid}")
+                    patch = {k: v for k, v in item.items() if k != "id"}
+                    var_store[vid] = {**var_store[vid], **patch}
+                    updated_v.append(dict(var_store[vid]))
+                return {"create": created_v, "update": updated_v}
+            if len(tail_parts) == 3:
+                vid = tail_parts[2]
+                if vid not in var_store:
+                    raise SecurityError(f"WooCommerce API error 404: variation {vid}")
+                if verb == "GET":
+                    return dict(var_store[vid])
+                if verb == "PUT":
+                    var_store[vid] = {**var_store[vid], **(json or {})}
+                    return dict(var_store[vid])
             raise SecurityError(f"Unhandled mock variations URL: {method} {url}")
-        if method.upper() == "GET":
+
+        if verb == "GET":
             if pid not in self.products:
                 raise SecurityError(f"WooCommerce API error 404: product {pid}")
             return self.products[pid]
-        if method.upper() == "PUT":
+        if verb == "PUT":
             if pid not in self.products:
                 raise SecurityError(f"WooCommerce API error 404: product {pid}")
             self.products[pid] = {**self.products[pid], **(json or {})}
@@ -1158,63 +1830,18 @@ class WooCommerceClient:
         fields: dict[str, Any],
         *,
         allow_empty: bool = False,
+        allow_sale_price_write: bool = False,
+        allowed_meta_keys: frozenset[str] | set[str] | None = None,
     ) -> dict[str, Any]:
-        """PUT an allowlisted set of product fields. Unknown keys are dropped."""
+        """PUT an allowlisted set of product fields. Unknown keys (incl. ``sku``) are dropped."""
         pid = validate_order_id(product_id)
-        payload: dict[str, Any] = {}
-        for key, value in (fields or {}).items():
-            if key not in _PRODUCT_WRITE_FIELDS:
-                continue
-            payload[key] = value
-        explicit_manage_stock = payload.get("manage_stock") if "manage_stock" in payload else None
-        if "name" in payload:
-            payload["name"] = sanitize_text(str(payload["name"]), max_len=200)
-        if "slug" in payload:
-            clean_slug = re.sub(r"[^a-z0-9-]+", "-", str(payload["slug"]).strip().lower()).strip("-")[:120]
-            if not clean_slug and not allow_empty:
-                raise SecurityError("Invalid product slug")
-            payload["slug"] = clean_slug
-        if "description" in payload:
-            max_desc = 32768 if allow_empty else 8000
-            payload["description"] = sanitize_text(
-                str(payload["description"]), max_len=max_desc, allow_empty=allow_empty
-            )
-        if "short_description" in payload:
-            max_short = 4000 if allow_empty else 1000
-            payload["short_description"] = sanitize_text(
-                str(payload["short_description"]), max_len=max_short, allow_empty=allow_empty
-            )
-        if "regular_price" in payload:
-            price = str(payload["regular_price"]).strip()
-            if not (allow_empty and price == "") and not re.fullmatch(r"\d{1,8}(\.\d{1,2})?", price):
-                raise SecurityError("Invalid product price")
-            payload["regular_price"] = price
-        if "stock_quantity" in payload:
-            raw_qty = payload["stock_quantity"]
-            if isinstance(raw_qty, bool):
-                raise SecurityError("Invalid stock quantity")
-            try:
-                qty = int(raw_qty)
-            except (TypeError, ValueError) as exc:
-                raise SecurityError("Invalid stock quantity") from exc
-            if qty < 0 or qty > 999999:
-                raise SecurityError("Invalid stock quantity")
-            payload["stock_quantity"] = qty
-            payload["manage_stock"] = True
-        if explicit_manage_stock is not None:
-            payload["manage_stock"] = bool(explicit_manage_stock)
-        if "stock_status" in payload:
-            stock = str(payload["stock_status"]).strip().lower()
-            if stock not in _STOCK_STATUSES:
-                raise SecurityError("Invalid stock status")
-            payload["stock_status"] = stock
-        if "status" in payload:
-            status = str(payload["status"]).strip().lower()
-            if status not in _PRODUCT_STATUSES:
-                raise SecurityError("Invalid product status")
-            payload["status"] = status
-        if not any(key in _PRODUCT_WRITE_FIELDS for key in payload):
-            raise SecurityError("No allowed product fields")
+        payload = _sanitize_product_payload(
+            fields,
+            allow_empty=allow_empty,
+            allow_sale_price_write=allow_sale_price_write,
+            allowed_meta_keys=allowed_meta_keys,
+            is_create=False,
+        )
         return self.transport.request(
             "PUT",
             self._url(f"/wp-json/wc/v3/products/{pid}"),
@@ -1222,6 +1849,93 @@ class WooCommerceClient:
             json=payload,
             timeout=self.timeout,
         )
+
+    def create_product(
+        self,
+        fields: dict[str, Any],
+        *,
+        allow_sale_price_write: bool = False,
+        allowed_meta_keys: frozenset[str] | set[str] | None = None,
+    ) -> dict[str, Any]:
+        """POST /wc/v3/products with allowlisted fields (defaults to ``status='draft'``; allows ``sku``)."""
+        payload = _sanitize_product_payload(
+            fields,
+            allow_empty=True,
+            allow_sale_price_write=allow_sale_price_write,
+            allowed_meta_keys=allowed_meta_keys,
+            is_create=True,
+        )
+        data = self.transport.request(
+            "POST",
+            self._url("/wp-json/wc/v3/products"),
+            auth=self._auth(),
+            json=payload,
+            timeout=self.timeout,
+        )
+        return data if isinstance(data, dict) else {}
+
+    def batch_products(
+        self,
+        *,
+        create: list[dict[str, Any]] | None = None,
+        update: list[dict[str, Any]] | None = None,
+        allow_empty: bool = False,
+        allow_sale_price_write: bool = False,
+        allowed_meta_keys: frozenset[str] | set[str] | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Chunked (<=50 ops/call) POST /wc/v3/products/batch for create/update."""
+        clean_create = [
+            _sanitize_product_payload(
+                item,
+                allow_empty=True,
+                allow_sale_price_write=allow_sale_price_write,
+                allowed_meta_keys=allowed_meta_keys,
+                is_create=True,
+            )
+            for item in (create or [])
+        ]
+        clean_update: list[dict[str, Any]] = []
+        for item in update or []:
+            if not isinstance(item, dict) or item.get("id") is None:
+                raise SecurityError("Batch product update item requires id")
+            pid = int(validate_order_id(item["id"]))
+            body = _sanitize_product_payload(
+                {k: v for k, v in item.items() if k != "id"},
+                allow_empty=allow_empty,
+                allow_sale_price_write=allow_sale_price_write,
+                allowed_meta_keys=allowed_meta_keys,
+                is_create=False,
+            )
+            clean_update.append({"id": pid, **body})
+
+        if not clean_create and not clean_update:
+            raise SecurityError("Empty batch_products payload")
+
+        created_all: list[dict[str, Any]] = []
+        updated_all: list[dict[str, Any]] = []
+        ops: list[tuple[str, dict[str, Any]]] = [
+            ("create", row) for row in clean_create
+        ] + [("update", row) for row in clean_update]
+        for start in range(0, len(ops), _BATCH_CHUNK_SIZE):
+            chunk = ops[start : start + _BATCH_CHUNK_SIZE]
+            payload: dict[str, Any] = {}
+            c_part = [row for kind, row in chunk if kind == "create"]
+            u_part = [row for kind, row in chunk if kind == "update"]
+            if c_part:
+                payload["create"] = c_part
+            if u_part:
+                payload["update"] = u_part
+            resp = self.transport.request(
+                "POST",
+                self._url("/wp-json/wc/v3/products/batch"),
+                auth=self._auth(),
+                json=payload,
+                timeout=self.timeout,
+            )
+            if isinstance(resp, dict):
+                created_all.extend(r for r in (resp.get("create") or []) if isinstance(r, dict))
+                updated_all.extend(r for r in (resp.get("update") or []) if isinstance(r, dict))
+        return {"create": created_all, "update": updated_all}
 
     def list_product_variations(
         self, product_id: str | int, *, per_page: int = 100, page: int = 1
@@ -1235,6 +1949,95 @@ class WooCommerceClient:
             timeout=self.timeout,
         )
         return data if isinstance(data, list) else []
+
+    def update_product_variation(
+        self,
+        product_id: str | int,
+        variation_id: str | int,
+        fields: dict[str, Any],
+        *,
+        allow_empty: bool = False,
+        allow_sale_price_write: bool = False,
+    ) -> dict[str, Any]:
+        """PUT /wc/v3/products/{pid}/variations/{vid} with Omnibus-safe price guards."""
+        pid = validate_order_id(product_id)
+        vid = validate_order_id(variation_id)
+        payload = _sanitize_variation_payload(
+            fields,
+            allow_empty=allow_empty,
+            allow_sale_price_write=allow_sale_price_write,
+            is_create=False,
+        )
+        data = self.transport.request(
+            "PUT",
+            self._url(f"/wp-json/wc/v3/products/{pid}/variations/{vid}"),
+            auth=self._auth(),
+            json=payload,
+            timeout=self.timeout,
+        )
+        return data if isinstance(data, dict) else {}
+
+    def batch_product_variations(
+        self,
+        product_id: str | int,
+        *,
+        create: list[dict[str, Any]] | None = None,
+        update: list[dict[str, Any]] | None = None,
+        allow_empty: bool = False,
+        allow_sale_price_write: bool = False,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Chunked (<=50 ops/call) POST /wc/v3/products/{pid}/variations/batch."""
+        pid = validate_order_id(product_id)
+        clean_create = [
+            _sanitize_variation_payload(
+                item,
+                allow_empty=True,
+                allow_sale_price_write=allow_sale_price_write,
+                is_create=True,
+            )
+            for item in (create or [])
+        ]
+        clean_update: list[dict[str, Any]] = []
+        for item in update or []:
+            if not isinstance(item, dict) or item.get("id") is None:
+                raise SecurityError("Batch variation update item requires id")
+            vid = int(validate_order_id(item["id"]))
+            body = _sanitize_variation_payload(
+                {k: v for k, v in item.items() if k != "id"},
+                allow_empty=allow_empty,
+                allow_sale_price_write=allow_sale_price_write,
+                is_create=False,
+            )
+            clean_update.append({"id": vid, **body})
+
+        if not clean_create and not clean_update:
+            raise SecurityError("Empty batch_product_variations payload")
+
+        created_all: list[dict[str, Any]] = []
+        updated_all: list[dict[str, Any]] = []
+        ops: list[tuple[str, dict[str, Any]]] = [
+            ("create", row) for row in clean_create
+        ] + [("update", row) for row in clean_update]
+        for start in range(0, len(ops), _BATCH_CHUNK_SIZE):
+            chunk = ops[start : start + _BATCH_CHUNK_SIZE]
+            payload: dict[str, Any] = {}
+            c_part = [row for kind, row in chunk if kind == "create"]
+            u_part = [row for kind, row in chunk if kind == "update"]
+            if c_part:
+                payload["create"] = c_part
+            if u_part:
+                payload["update"] = u_part
+            resp = self.transport.request(
+                "POST",
+                self._url(f"/wp-json/wc/v3/products/{pid}/variations/batch"),
+                auth=self._auth(),
+                json=payload,
+                timeout=self.timeout,
+            )
+            if isinstance(resp, dict):
+                created_all.extend(r for r in (resp.get("create") or []) if isinstance(r, dict))
+                updated_all.extend(r for r in (resp.get("update") or []) if isinstance(r, dict))
+        return {"create": created_all, "update": updated_all}
 
     def list_product_categories(
         self,
@@ -1259,6 +2062,81 @@ class WooCommerceClient:
         )
         return [row for row in data if isinstance(row, dict)] if isinstance(data, list) else []
 
+    def create_product_category(self, fields: dict[str, Any]) -> dict[str, Any]:
+        """POST /wc/v3/products/categories with Nordic slug transliteration."""
+        payload = _sanitize_term_payload(fields, is_category=True, is_create=True)
+        data = self.transport.request(
+            "POST",
+            self._url("/wp-json/wc/v3/products/categories"),
+            auth=self._auth(),
+            json=payload,
+            timeout=self.timeout,
+        )
+        return data if isinstance(data, dict) else {}
+
+    def update_product_category(
+        self, category_id: str | int, fields: dict[str, Any]
+    ) -> dict[str, Any]:
+        """PUT /wc/v3/products/categories/{id} with Nordic slug transliteration."""
+        cid = validate_order_id(category_id)
+        payload = _sanitize_term_payload(fields, is_category=True, is_create=False)
+        data = self.transport.request(
+            "PUT",
+            self._url(f"/wp-json/wc/v3/products/categories/{cid}"),
+            auth=self._auth(),
+            json=payload,
+            timeout=self.timeout,
+        )
+        return data if isinstance(data, dict) else {}
+
+    def list_product_tags(
+        self,
+        *,
+        per_page: int = 50,
+        page: int = 1,
+        search: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List WooCommerce product tags (/wc/v3/products/tags)."""
+        params: dict[str, Any] = {
+            "per_page": max(1, min(int(per_page), 100)),
+            "page": max(1, int(page)),
+        }
+        if search:
+            params["search"] = str(search).strip()
+        data = self.transport.request(
+            "GET",
+            self._url("/wp-json/wc/v3/products/tags"),
+            auth=self._auth(),
+            params=params,
+            timeout=self.timeout,
+        )
+        return [row for row in data if isinstance(row, dict)] if isinstance(data, list) else []
+
+    def create_product_tag(self, fields: dict[str, Any]) -> dict[str, Any]:
+        """POST /wc/v3/products/tags with Nordic slug transliteration."""
+        payload = _sanitize_term_payload(fields, is_category=False, is_create=True)
+        data = self.transport.request(
+            "POST",
+            self._url("/wp-json/wc/v3/products/tags"),
+            auth=self._auth(),
+            json=payload,
+            timeout=self.timeout,
+        )
+        return data if isinstance(data, dict) else {}
+
+    def update_product_tag(self, tag_id: str | int, fields: dict[str, Any]) -> dict[str, Any]:
+        """PUT /wc/v3/products/tags/{id} with Nordic slug transliteration."""
+        tid = validate_order_id(tag_id)
+        payload = _sanitize_term_payload(fields, is_category=False, is_create=False)
+        data = self.transport.request(
+            "PUT",
+            self._url(f"/wp-json/wc/v3/products/tags/{tid}"),
+            auth=self._auth(),
+            json=payload,
+            timeout=self.timeout,
+        )
+        return data if isinstance(data, dict) else {}
+
     def list_product_attributes(self) -> list[dict[str, Any]]:
         """List global WooCommerce product attributes (/wc/v3/products/attributes)."""
         data = self.transport.request(
@@ -1268,6 +2146,96 @@ class WooCommerceClient:
             timeout=self.timeout,
         )
         return [row for row in data if isinstance(row, dict)] if isinstance(data, list) else []
+
+    def update_product_attribute(
+        self, attribute_id: str | int, fields: dict[str, Any]
+    ) -> dict[str, Any]:
+        """PUT /wc/v3/products/attributes/{id} (name, slug, order_by, has_archives)."""
+        aid = validate_order_id(attribute_id)
+        payload: dict[str, Any] = {}
+        if "name" in (fields or {}):
+            payload["name"] = sanitize_text(str(fields["name"]), max_len=120)
+        if "slug" in (fields or {}):
+            raw_slug = str(fields["slug"]).strip()
+            has_pa = raw_slug.lower().startswith("pa_")
+            base = raw_slug[3:] if has_pa else raw_slug
+            clean_base = transliterate_nordic_slug(base, max_len=116)
+            if not clean_base:
+                raise SecurityError("Invalid attribute slug")
+            payload["slug"] = f"pa_{clean_base}" if has_pa else clean_base
+        if "order_by" in (fields or {}):
+            ob = str(fields["order_by"]).strip().lower()
+            if ob not in _ATTRIBUTE_ORDER_BY:
+                raise SecurityError(f"Invalid attribute order_by: {ob}")
+            payload["order_by"] = ob
+        if "has_archives" in (fields or {}):
+            payload["has_archives"] = bool(fields["has_archives"])
+        if not payload:
+            raise SecurityError("No allowed attribute fields")
+        data = self.transport.request(
+            "PUT",
+            self._url(f"/wp-json/wc/v3/products/attributes/{aid}"),
+            auth=self._auth(),
+            json=payload,
+            timeout=self.timeout,
+        )
+        return data if isinstance(data, dict) else {}
+
+    def list_attribute_terms(
+        self,
+        attribute_id: str | int,
+        *,
+        per_page: int = 100,
+        page: int = 1,
+        search: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List terms for a global WooCommerce attribute (/wc/v3/products/attributes/{id}/terms)."""
+        aid = validate_order_id(attribute_id)
+        params: dict[str, Any] = {
+            "per_page": max(1, min(int(per_page), 100)),
+            "page": max(1, int(page)),
+        }
+        if search:
+            params["search"] = str(search).strip()
+        data = self.transport.request(
+            "GET",
+            self._url(f"/wp-json/wc/v3/products/attributes/{aid}/terms"),
+            auth=self._auth(),
+            params=params,
+            timeout=self.timeout,
+        )
+        return [row for row in data if isinstance(row, dict)] if isinstance(data, list) else []
+
+    def create_attribute_term(
+        self, attribute_id: str | int, fields: dict[str, Any]
+    ) -> dict[str, Any]:
+        """POST /wc/v3/products/attributes/{id}/terms with Nordic slug transliteration."""
+        aid = validate_order_id(attribute_id)
+        payload = _sanitize_term_payload(fields, is_category=False, is_create=True)
+        data = self.transport.request(
+            "POST",
+            self._url(f"/wp-json/wc/v3/products/attributes/{aid}/terms"),
+            auth=self._auth(),
+            json=payload,
+            timeout=self.timeout,
+        )
+        return data if isinstance(data, dict) else {}
+
+    def update_attribute_term(
+        self, attribute_id: str | int, term_id: str | int, fields: dict[str, Any]
+    ) -> dict[str, Any]:
+        """PUT /wc/v3/products/attributes/{id}/terms/{tid} with Nordic slug transliteration."""
+        aid = validate_order_id(attribute_id)
+        tid = validate_order_id(term_id)
+        payload = _sanitize_term_payload(fields, is_category=False, is_create=False)
+        data = self.transport.request(
+            "PUT",
+            self._url(f"/wp-json/wc/v3/products/attributes/{aid}/terms/{tid}"),
+            auth=self._auth(),
+            json=payload,
+            timeout=self.timeout,
+        )
+        return data if isinstance(data, dict) else {}
 
     # --- settings / shipping / gateways / taxes (read-only) -------------- #
 

@@ -44,37 +44,39 @@ def _find_php_binary() -> Path | None:
 
 def test_bridge_v220_packager_includes_staging_class_and_excludes_mu_guard() -> None:
     mod = _load_bridge_builder()
-    assert mod.expected_bridge_version() == "2.2.0"
+    assert mod.expected_bridge_version() == "2.3.0"
 
     check = mod.validate_plugin_source()
     assert check["ok"] is True
-    assert check["version"] == "2.2.0"
-    assert check["php_files"] == 12
+    assert check["version"] == "2.3.0"
+    assert check["php_files"] == 13
 
     raw_zip, meta = mod.build_plugin_zip_bytes()
     assert meta["ok"] is True
-    assert meta["version"] == "2.2.0"
+    assert meta["version"] == "2.3.0"
     assert meta["schema_version"] == 2
-    assert meta["php_files"] == 12
+    assert meta["php_files"] == 13
     assert "azom-ops-bridge/includes/class-staging.php" in meta["files"]
+    assert "azom-ops-bridge/includes/class-i18n.php" in meta["files"]
     assert not any("azom-staging-guard" in entry for entry in meta["files"])
 
     with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
         assert zf.testzip() is None
         manifest = json.loads(zf.read("azom-ops-bridge/manifest.json").decode("utf-8"))
-        assert manifest["version"] == "2.2.0"
+        assert manifest["version"] == "2.3.0"
         assert manifest["schema_version"] == 2
         files_sha = manifest["files_sha256"]
         assert "includes/class-staging.php" in files_sha
+        assert "includes/class-i18n.php" in files_sha
         for rel, digest in files_sha.items():
             actual = hashlib.sha256(zf.read(f"azom-ops-bridge/{rel}")).hexdigest()
             assert actual == digest
 
     pkg = mod.package_metadata()
-    assert pkg["version"] == "2.2.0"
-    assert pkg["versioned_filename"] == "azom-ops-bridge-2.2.0.zip"
+    assert pkg["version"] == "2.3.0"
+    assert pkg["versioned_filename"] == "azom-ops-bridge-2.3.0.zip"
     assert pkg["schema_version"] == 2
-    assert pkg["php_files"] == 12
+    assert pkg["php_files"] == 13
 
 
 def test_bridge_v220_php_contracts_routes_health_and_staging_class() -> None:
@@ -85,9 +87,9 @@ def test_bridge_v220_php_contracts_routes_health_and_staging_class() -> None:
     ops_php = (_BRIDGE_DIR / "includes" / "class-ops.php").read_text(encoding="utf-8")
     readme_txt = (_BRIDGE_DIR / "readme.txt").read_text(encoding="utf-8")
 
-    assert "Version:     2.2.0" in main_php
-    assert "define('AZOM_OPS_BRIDGE_VERSION', '2.2.0');" in main_php
-    assert "Stable tag: 2.2.0" in readme_txt
+    assert "Version:     2.3.0" in main_php
+    assert "define('AZOM_OPS_BRIDGE_VERSION', '2.3.0');" in main_php
+    assert "Stable tag: 2.3.0" in readme_txt
     assert "includes/class-staging.php" in main_php
     assert "'/staging/safety'" in main_php
     assert "'/files/manifest'" in main_php

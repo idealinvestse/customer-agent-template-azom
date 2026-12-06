@@ -605,7 +605,7 @@
               <div>
                 <label class="az-label" for="prof-{{ pid }}-prompt_ref">Prompt</label>
                 <select class="az-select" id="prof-{{ pid }}-prompt_ref" name="prompt_ref">
-                  {% for pr in ['chat', 'classify', 'draft', 'product_desc', 'wp_coder', 'research_planner', 'research_synthesizer'] %}
+                  {% for pr in ['chat', 'classify', 'draft', 'product_desc', 'wp_coder', 'research_planner', 'research_synthesizer', 'i18n_translate_copy', 'i18n_translate_strings', 'i18n_qa_critic'] %}
                   <option value="{{ pr }}" {% if prof.prompt_ref == pr %}selected{% endif %}>{{ pr }}</option>
                   {% endfor %}
                 </select>

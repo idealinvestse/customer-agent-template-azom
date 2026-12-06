@@ -4,7 +4,7 @@
 **Audience:** Developers and coding agents.  
 **Read this first:** [`DEVELOPER_GUIDE.md`](DEVELOPER_GUIDE.md), [`CURRENT_STATE.md`](CURRENT_STATE.md).
 
-**What you get:** Every operator command in one place: cases, mail, marketing, WordPress site ops (`38` `wp` subcommands), SEO Studio (`23` `seo` subcommands), Webshop Intelligence (`9` `shop-intel` subcommands), web search/research, KPIs, and the launcher. Flags below are the ones `skills/ecom_ops/cli.py` actually accepts. The product tour is [`FUNKTIONER.md`](FUNKTIONER.md).
+**What you get:** Every operator command in one place: cases, mail, marketing, WordPress site ops (`38` `wp` subcommands), SEO Studio (`25` `seo` subcommands), Webshop Intelligence (`9` `shop-intel` subcommands), Danish localization (`11` `i18n` subcommands + `i18n-eval`), web search/research, KPIs, and the launcher. Flags below are the ones `skills/ecom_ops/cli.py` actually accepts. The product tour is [`FUNKTIONER.md`](FUNKTIONER.md).
 
 ## Glossary
 
@@ -144,6 +144,7 @@ Live execution of `ops gc` requires `--actor oscar` (`full_admin`). `--dry-run` 
 | `soak-preflight` | (none) | Read-only A1 pre-flight checks; never marks soak complete |
 | `classify-eval` | `--fixtures DIR` (default `tests/fixtures/support_classify`) | Fixture accuracy check |
 | `draft-eval` | `--dir DIR` (default `tests/fixtures/draft_quality`) | Draft quality fixtures |
+| `i18n-eval` | `--fixtures PATH` (default `tests/fixtures/i18n_da_dk/cases.json`), `--allow-llm` | Danish localization (`da-DK`) Stage 1 validator, trap & Omnibus pricing CI pack (`>= 95%` pass gate) |
 | `drift-check` | `--days` (default 7) | Ops drift signals |
 | `trends` | `--days` (default 30) | Longer-window trends |
 
@@ -153,6 +154,7 @@ python -m ecom_ops kpis --days 7 --baseline config/baseline.example.yaml
 python -m ecom_ops soak-preflight
 python -m ecom_ops classify-eval
 python -m ecom_ops draft-eval
+python -m ecom_ops --mock i18n-eval [--fixtures tests/fixtures/i18n_da_dk/cases.json] [--allow-llm]
 python -m ecom_ops drift-check --days 7
 python -m ecom_ops trends --days 30
 ```
@@ -371,11 +373,13 @@ python -m ecom_ops --mock --actor jonatan seo batch-propose --site mock-shop --a
 python -m ecom_ops --mock --actor oscar seo batch-apply --site mock-shop --batch seob-aaaaaaaaaaaa --expected-sha256 <64-hex>
 python -m ecom_ops --mock --actor jonatan seo diagnostics --site mock-shop
 python -m ecom_ops --mock --actor jonatan seo redirects --site mock-shop
+python -m ecom_ops --mock --actor jonatan seo redirects-propose --site mock-shop --rules-json '[{"op":"upsert","source":"/produkt/old/","target":"/produkt/new/","status_code":301}]' [--mode merge|replace] [--summary "..."] [--market no|se|dk]
+python -m ecom_ops --mock --actor oscar seo redirects-apply --site mock-shop --plan seor-aaaaaaaaaaaa --expected-sha256 <64-hex>
 python -m ecom_ops --mock --actor jonatan seo gsc [--site mock-shop] [--days 28] [--table | --format json|table]
 python -m ecom_ops --mock --actor jonatan seo parity [--site mock-shop] [--table | --format json|table]
 python -m ecom_ops --mock --actor jonatan seo diff [--site mock-shop] [--latest seoa-...] [--previous seoa-...]
 python -m ecom_ops --mock --actor jonatan seo digest [--site mock-shop] [--days 7] [--markdown]
-python -m ecom_ops --mock --actor oscar seo fix-propose --site mock-shop --fix-type seo_meta --target-type product|page|post|media|category|site --target-id 501 --json-fields '{"meta_title":"CarPlay Volvo | Azom"}' [--summary "..."] [--market no|se|dk]
+python -m ecom_ops --mock --actor oscar seo fix-propose --site mock-shop --fix-type seo_meta --target-type product|page|post|media|term|category|site --target-id 501 [--taxonomy product_cat|product_tag] --json-fields '{"meta_title":"CarPlay Volvo | Azom"}' [--summary "..."] [--market no|se|dk]
 python -m ecom_ops --mock --actor oscar seo fix-apply --site mock-shop --plan seom-aaaaaaaaaaaa --expected-sha256 <64-hex>
 python -m ecom_ops --mock --actor jonatan seo strategy --site mock-shop --title "Nordisk CarPlay SEO" [--market no|se|dk] [--topics "CarPlay,DAB+"] [--goals "..."] [--research-brief res-...]
 python -m ecom_ops --mock --actor jonatan seo campaign --site mock-shop --name "CarPlay Volvo" [--market no|se|dk] [--strategy-id seos-...] [--keywords "carplay volvo"] [--urls "/produkt/carplay"] [--campaign-type commercial|seasonal|product_launch|content_hub|technical_sprint|category|informational|technical] [--objective "..."] [--research-brief res-...]
@@ -386,7 +390,29 @@ python -m ecom_ops --mock --actor jonatan seo link-pack-verify --id seol-aaaaaaa
 python -m ecom_ops --mock --actor oscar seo link-pack-status --id seol-aaaaaaaaaaaa --status draft|ready_for_review|approved_for_manual_order|ordered_external|delivered|cancelled [--note "..."]
 python -m ecom_ops --mock --actor jonatan seo vendors --market no --budget 15000 --links 6 [--goal organic_growth] [--no-web-research] [--table | --format json|table]
 python -m ecom_ops --mock --actor jonatan seo autopilot --site mock-shop --topic "Trådlös CarPlay Volvo & BMW" --market no --budget 15000 --links 6 [--no-web-research] [--with-batch] [--table | --format json|table]
-# note: live seo fix-apply / batch-apply requires AZOM_USE_MOCK=0, AZOM_SEO_WRITE_ENABLED=1, AZOM_SEO_KILL unset, and Oscar WP_OPS_ADMIN; seo autopilot & seo vendors are strictly HITL (never auto-buy links or auto-apply WP edits)
+# note: live seo fix-apply / batch-apply / redirects-apply requires AZOM_USE_MOCK=0, AZOM_SEO_WRITE_ENABLED=1, AZOM_SEO_KILL unset, and Oscar WP_OPS_ADMIN; seo autopilot & seo vendors are strictly HITL (never auto-buy links or auto-apply WP edits)
+```
+
+### `i18n`
+
+Fail-closed, mock-first Nordic localization & Danish translation pipeline (`skills/ecom_ops/i18n/`, `config/i18n/`, [`runbooks/wp-market-launch-dk.md`](runbooks/wp-market-launch-dk.md)):
+
+```bash
+# cwd: repository root
+# env: AZOM_USE_MOCK=1
+python -m ecom_ops --mock --actor jonatan i18n discover --source-site mock-shop --target-site mock-staging [--mode full|incremental] [--source-lang nb] [--target-lang da]
+python -m ecom_ops --mock --actor agent i18n plan --source-site mock-shop --target-site mock-staging [--mode full|incremental|retranslate_flagged] [--items-json '[...]' | --items-file ./items.json] [--source-lang nb-NO] [--target-lang da-DK]
+python -m ecom_ops --mock --actor agent i18n run --job i18n-aaaaaaaaaaaa [--max-items 50]
+python -m ecom_ops --mock --actor oscar i18n apply-staging --site mock-staging --job i18n-aaaaaaaaaaaa [--source-site mock-shop] [--dry-run]
+python -m ecom_ops --mock --actor jonatan i18n verify-staging --site mock-staging [--source-site mock-shop] [--job i18n-aaaaaaaaaaaa]
+python -m ecom_ops --mock --actor oscar i18n orchestrate --source-site mock-shop --target-site mock-staging [--mode full|incremental] [--apply-staging] [--max-waves 3] [--target-readiness 95.0] [--max-items 50] [--budget-cap-usd 50.0]
+python -m ecom_ops --mock --actor jonatan i18n status --job i18n-aaaaaaaaaaaa
+python -m ecom_ops --mock --actor jonatan i18n review-export --job i18n-aaaaaaaaaaaa --out ./dk-review.csv [--format json|csv]
+python -m ecom_ops --mock --actor jonatan i18n review-import --job i18n-aaaaaaaaaaaa --file ./dk-review.csv
+python -m ecom_ops --mock --actor jonatan i18n scan-assets --site mock-staging [--paths ./uploads | --media-json '[...]'] [--out ./assets-manifest.csv]
+python -m ecom_ops --mock --actor jonatan i18n budget
+# expect: JSON with ok: true, i18n-* job IDs, SiteReadinessReport, TM/Stage 1/Stage 2 QA summaries, and isolated USD spend (never billed to OpenRouter $100 cap)
+# note: apply-staging & orchestrate --apply-staging hard-block production targets (ProductionWriteRefused); live LLM localization requires AZOM_USE_MOCK=0, AZOM_I18N_LIVE_ENABLED=1, and AZOM_I18N_KILL unset; Bridge /i18n/* live writes require AZOM_WP_I18N_WRITE_ENABLED=1 and AZOM_WP_I18N_KILL unset
 ```
 
 ### `shop-intel`
@@ -439,6 +465,8 @@ python -m ecom_ops --mock --actor oscar shop-intel schedule-set [--site mock-sho
 | `AZOM_WP_STAGING_SAFETY_REQUIRED=1` | Require passing `GET /azom-ops/v1/staging/safety` + `home_host` pin before staging deploys (process env only; default `1`) |
 | `AZOM_WP_ALLOW_PROD_PAGE_PUBLISH=1` | Allow `--publish-page` on `wp promote` for `page_draft.json` (process env only; default `0`, otherwise `draft`) |
 | `AZOM_WP_BRIDGE_ENABLED=1` | Live `azom-ops-bridge` REST client gate (process env only; requires `AZOM_USE_MOCK=0`) |
+| `AZOM_WP_I18N_WRITE_ENABLED=1` / `AZOM_WP_I18N_KILL=1` | Live Bridge `/i18n/*` write gate (`elementor`, `site-strings`, `packs`, `catalog`) / emergency Bridge i18n kill-switch (process env only; default off) |
+| `AZOM_I18N_LIVE_ENABLED=1` / `AZOM_I18N_KILL=1` | Live LLM localization (`skills/ecom_ops/i18n/`) execution gate / emergency i18n engine kill-switch (process env only; default off) |
 | `AZOM_WP_FILES_SSH=1` / `AZOM_WP_DEPLOY_SSH=1` | Read-only SFTP file reads / Oscar-gated deploy SFTP transport (process env only; default off) |
 | `AZOM_WP_LIVE_DEPLOY_ENABLED=1` / `AZOM_WP_DEPLOY_KILL=1` | Live Stage 4 prod deploy gate / emergency deploy kill-switch (process env only) |
 | `AZOM_WP_SANDBOX=1` / `AZOM_WP_LIVE_PREVIEW=1` | Opt-in loopback local WordPress sandbox / read-only live page HTML+CSS preview (process env only; default `0`) |
@@ -451,7 +479,7 @@ python -m ecom_ops --mock --actor oscar shop-intel schedule-set [--site mock-sho
 - Product tour (Swedish): [`FUNKTIONER.md`](FUNKTIONER.md)
 - Cases ops (Swedish): [`CASES.md`](CASES.md)
 - Mail setup (Swedish): [`MAIL_PROVIDERS.md`](MAIL_PROVIDERS.md)
-- WordPress site ops & Staging Mirror: [`WORDPRESS_OPS.md`](WORDPRESS_OPS.md) · [`runbooks/wp-ops-staging-mirror.md`](runbooks/wp-ops-staging-mirror.md)
+- WordPress site ops & Staging Mirror: [`WORDPRESS_OPS.md`](WORDPRESS_OPS.md) · [`runbooks/wp-ops-staging-mirror.md`](runbooks/wp-ops-staging-mirror.md) · [`runbooks/wp-market-launch-dk.md`](runbooks/wp-market-launch-dk.md)
 - SEO Studio (SE / NO / DK): [`SEO_STUDIO.md`](SEO_STUDIO.md)
 - Marketing Google: [`MARKETING_GOOGLE.md`](MARKETING_GOOGLE.md)
 - Web search & research: [`WEB_SEARCH_RESEARCH.md`](WEB_SEARCH_RESEARCH.md)

@@ -452,6 +452,9 @@ def register_oscar_routes(app: Flask) -> None:
                     "wp_coder",
                     "research_planner",
                     "research_synthesizer",
+                    "i18n_translate_copy",
+                    "i18n_translate_strings",
+                    "i18n_qa_critic",
                 )
                 if name in request.form
             }
@@ -480,6 +483,9 @@ def register_oscar_routes(app: Flask) -> None:
             "wp_coder",
             "research_planner",
             "research_synthesizer",
+            "i18n_translate_copy",
+            "i18n_translate_strings",
+            "i18n_qa_critic",
         ):
             system, version = get_prompt(name)
             prompts[name] = {

@@ -23,7 +23,7 @@ from typing import Any
 from urllib.parse import quote, unquote
 
 from ecom_ops.integrations._http_transport import HttpTransport, RequestsTransport
-from ecom_ops.security import SecurityError, get_env, sanitize_text
+from ecom_ops.security import SecurityError, get_env, sanitize_text, transliterate_nordic_slug
 
 _PAGE_STATUSES = frozenset({"draft", "publish", "private", "pending"})
 _PLUGIN_STATUSES = frozenset({"active", "inactive"})
@@ -100,6 +100,25 @@ class InMemoryWpTransport:
             1: {"id": 1, "name": "admin", "slug": "admin"},
         }
         self.comments: dict[int, dict[str, Any]] = {}
+        self.categories: dict[int, dict[str, Any]] = {
+            1: {
+                "id": 1,
+                "name": "Guider",
+                "slug": "guider",
+                "description": "Monteringsguider for bil",
+                "parent": 0,
+                "count": 1,
+            }
+        }
+        self.tags: dict[int, dict[str, Any]] = {
+            1: {
+                "id": 1,
+                "name": "Trådløs CarPlay",
+                "slug": "tradlos-carplay",
+                "description": "Artikler om trådløs CarPlay",
+                "count": 1,
+            }
+        }
         self.settings: dict[str, Any] = {
             "title": "Azom",
             "description": "Nordisk e-handel",
@@ -368,6 +387,10 @@ class InMemoryWpTransport:
             return self.users
         if collection == "comments":
             return self.comments
+        if collection == "categories":
+            return self.categories
+        if collection == "tags":
+            return self.tags
         return None
 
 
@@ -532,7 +555,7 @@ class WordPressClient:
         if excerpt is not None:
             payload["excerpt"] = sanitize_text(excerpt, max_len=600, allow_empty=allow_empty)
         if slug is not None:
-            clean_slug = re.sub(r"[^a-z0-9-]+", "-", str(slug).strip().lower()).strip("-")[:120]
+            clean_slug = transliterate_nordic_slug(str(slug), max_len=120)
             if not clean_slug and not allow_empty:
                 raise SecurityError(f"Invalid {label} slug: {slug}")
             payload["slug"] = clean_slug
@@ -564,7 +587,7 @@ class WordPressClient:
         excerpt: str | None = None,
         slug: str | None = None,
         allow_empty: bool = False,
-        max_content_len: int = 8000,
+        max_content_len: int = 131_072,
     ) -> WpPost:
         return self._update_entry(
             "posts",
@@ -674,7 +697,7 @@ class WordPressClient:
             raise ValueError("Invalid page content")
         if len(content.encode("utf-8")) > 131_072:
             raise ValueError("Page content exceeds 128 KiB limit")
-        clean_slug = re.sub(r"[^a-z0-9-]+", "-", str(slug or "").strip().lower()).strip("-")[:80]
+        clean_slug = transliterate_nordic_slug(str(slug or ""), max_len=80)
 
         target_base = self.base_url
         if domain and getattr(self.transport, "requires_auth", True):
@@ -757,6 +780,134 @@ class WordPressClient:
             page_template=page_template,
             allow_empty=allow_empty,
             max_content_len=max_content_len,
+        )
+
+    # --- blog categories & tags ------------------------------------------ #
+
+    def list_categories(
+        self,
+        *,
+        per_page: int = 50,
+        page: int = 1,
+        search: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List WordPress blog categories (/wp-json/wp/v2/categories)."""
+        params: dict[str, Any] = {
+            "per_page": max(1, min(int(per_page), 100)),
+            "page": max(1, int(page)),
+        }
+        if search:
+            params["search"] = search
+        data = self.transport.request(
+            "GET",
+            self._url("/wp-json/wp/v2/categories"),
+            auth=self._auth(),
+            params=params,
+            timeout=self.timeout,
+        )
+        return [row for row in data if isinstance(row, dict)] if isinstance(data, list) else []
+
+    def _update_taxonomy_term(
+        self,
+        collection: str,
+        label: str,
+        term_id: str | int,
+        *,
+        name: str | None = None,
+        slug: str | None = None,
+        description: str | None = None,
+        parent: int | None = None,
+        allow_empty: bool = False,
+    ) -> dict[str, Any]:
+        tid = _validate_int_id(term_id)
+        payload: dict[str, Any] = {}
+        if name is not None:
+            payload["name"] = sanitize_text(str(name), max_len=200, allow_empty=allow_empty)
+        if slug is not None:
+            clean_slug = transliterate_nordic_slug(str(slug), max_len=120)
+            if not clean_slug and not allow_empty:
+                raise SecurityError(f"Invalid {label} slug: {slug}")
+            payload["slug"] = clean_slug
+        if description is not None:
+            payload["description"] = sanitize_text(
+                str(description), max_len=4000, allow_empty=True
+            )
+        if parent is not None and collection == "categories":
+            payload["parent"] = max(0, int(parent))
+        if not payload:
+            raise SecurityError(f"No {label} fields to update")
+        data = self.transport.request(
+            "POST",
+            self._url(f"/wp-json/wp/v2/{collection}/{tid}"),
+            auth=self._auth(),
+            json=payload,
+            timeout=self.timeout,
+        )
+        return data if isinstance(data, dict) else {}
+
+    def update_category(
+        self,
+        category_id: str | int,
+        *,
+        name: str | None = None,
+        slug: str | None = None,
+        description: str | None = None,
+        parent: int | None = None,
+        allow_empty: bool = False,
+    ) -> dict[str, Any]:
+        """Update a WordPress blog category with Nordic slug transliteration."""
+        return self._update_taxonomy_term(
+            "categories",
+            "category",
+            category_id,
+            name=name,
+            slug=slug,
+            description=description,
+            parent=parent,
+            allow_empty=allow_empty,
+        )
+
+    def list_tags(
+        self,
+        *,
+        per_page: int = 50,
+        page: int = 1,
+        search: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List WordPress blog tags (/wp-json/wp/v2/tags)."""
+        params: dict[str, Any] = {
+            "per_page": max(1, min(int(per_page), 100)),
+            "page": max(1, int(page)),
+        }
+        if search:
+            params["search"] = search
+        data = self.transport.request(
+            "GET",
+            self._url("/wp-json/wp/v2/tags"),
+            auth=self._auth(),
+            params=params,
+            timeout=self.timeout,
+        )
+        return [row for row in data if isinstance(row, dict)] if isinstance(data, list) else []
+
+    def update_tag(
+        self,
+        tag_id: str | int,
+        *,
+        name: str | None = None,
+        slug: str | None = None,
+        description: str | None = None,
+        allow_empty: bool = False,
+    ) -> dict[str, Any]:
+        """Update a WordPress blog tag with Nordic slug transliteration."""
+        return self._update_taxonomy_term(
+            "tags",
+            "tag",
+            tag_id,
+            name=name,
+            slug=slug,
+            description=description,
+            allow_empty=allow_empty,
         )
 
     # --- media                                                            #

@@ -306,7 +306,7 @@ def test_unpaired_prod_site_reports_not_paired_and_suppresses_stage_button(
 
 def test_staging_mirror_and_promotion_playbook() -> None:
     assert "staging_mirror_and_promotion" in PLAYBOOK_TOPICS
-    assert len(PLAYBOOK_TOPICS) == 23
+    assert len(PLAYBOOK_TOPICS) == 25
     pb = get_playbook("staging_mirror_and_promotion")
     assert pb["ok"] is True
     assert len(pb["steps"]) == 4

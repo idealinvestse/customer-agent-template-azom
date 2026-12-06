@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from typing import Any
 
 # WooCommerce order statuses (subset used in V1 pilot)
@@ -170,6 +171,40 @@ def mask_email(addr: str) -> str:
     if not local:
         return f"***@{domain}"
     return f"{local[0]}***@{domain}"
+
+
+_NORDIC_SLUG_MAP = str.maketrans(
+    {
+        "æ": "ae",
+        "ø": "oe",
+        "å": "aa",
+        "ä": "ae",
+        "ö": "oe",
+        "ü": "ue",
+        "ß": "ss",
+    }
+)
+
+
+def transliterate_nordic_slug(
+    raw: str,
+    *,
+    max_len: int = 120,
+    allow_slash: bool = False,
+    allow_underscore: bool = False,
+) -> str:
+    """Transliterate Nordic/Latin characters to a lowercase ASCII URL slug."""
+    text = str(raw or "").strip().lower().translate(_NORDIC_SLUG_MAP)
+    if not text:
+        return ""
+    normalized = unicodedata.normalize("NFKD", text)
+    ascii_only = "".join(ch for ch in normalized if unicodedata.category(ch) != "Mn")
+    pattern = r"[^a-z0-9_-]+" if allow_underscore else r"[^a-z0-9-]+"
+    if allow_slash:
+        parts = [re.sub(pattern, "-", seg).strip("-") for seg in ascii_only.split("/")]
+        joined = "/".join(p for p in parts if p)
+        return joined[:max_len].rstrip("-/")
+    return re.sub(pattern, "-", ascii_only).strip("-")[:max_len].rstrip("-")
 
 
 def sanitize_text(text: str, *, max_len: int = 8000, allow_empty: bool = False) -> str:

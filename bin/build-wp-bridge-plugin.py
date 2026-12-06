@@ -29,6 +29,7 @@ _REQUIRED_FILES = (
     "includes/class-diagnostics.php",
     "includes/class-jobs.php",
     "includes/class-staging.php",
+    "includes/class-i18n.php",
     "uninstall.php",
     "readme.txt",
 )

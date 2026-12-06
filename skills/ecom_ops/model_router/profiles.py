@@ -19,7 +19,18 @@ _logger = logging.getLogger(__name__)
 _VALID_ROUTE_IDS = frozenset({"chatgpt_oauth", "xai_grok_build", "xai_api_key", "openrouter"})
 _VALID_EFFORTS = frozenset({"", "none", "minimal", "low", "medium", "high", "xhigh"})
 _VALID_PROMPT_REFS = frozenset(
-    {"chat", "classify", "draft", "product_desc", "wp_coder", "research_planner", "research_synthesizer"}
+    {
+        "chat",
+        "classify",
+        "draft",
+        "product_desc",
+        "wp_coder",
+        "research_planner",
+        "research_synthesizer",
+        "i18n_translate_copy",
+        "i18n_translate_strings",
+        "i18n_qa_critic",
+    }
 )
 _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,120}$")
 _SECRET_WORDS = ("token", "secret", "password", "api_key", "apikey", "private_key", "auth_json")
@@ -363,6 +374,89 @@ def _builtin_raw_profiles() -> dict[str, Any]:
                     {"slot_id": "fallback_or_long", "route_id": "openrouter", "model_id": "google/gemini-3.8-flash"},
                     {"slot_id": "fallback_or_budget", "route_id": "openrouter", "model_id": "inherit_env"},
                     {"slot_id": "fallback_xai_api", "route_id": "xai_api_key", "model_id": "inherit_env"},
+                ],
+            },
+            "i18n_translate_copy": {
+                "workload_class": "batch_prose",
+                "prompt_ref": "i18n_translate_copy",
+                "runtime_policy_mode": "none",
+                "untrusted_data_isolation": True,
+                "use_global_route_order": False,
+                "generation": {
+                    "max_output_tokens": 4096,
+                    "temperature": 0.2,
+                    "reasoning_effort": "low",
+                    "stream": False,
+                },
+                "timeouts": {"idle_s": 30, "hard_s": 120, "phase_budget_s": 180},
+                "context_budget": {"max_history_turns": 0, "max_history_chars": 0, "max_total_input_chars": 48000},
+                "fallback_policy": {
+                    "allow_fallback": True,
+                    "on_schema_error": "escalate_next_slot",
+                    "on_all_failed": "fail_explicit",
+                    "batch_mode": True,
+                },
+                "mounts": [
+                    {"slot_id": "primary", "route_id": "openrouter", "model_id": "anthropic/claude-sonnet-5.5"},
+                    {"slot_id": "fallback_or_quality", "route_id": "openrouter", "model_id": "google/gemini-4-neon"},
+                    {"slot_id": "fallback_or_long", "route_id": "openrouter", "model_id": "google/gemini-3.8-flash"},
+                    {"slot_id": "fallback_xai_api", "route_id": "xai_api_key", "model_id": "grok-4.7"},
+                    {"slot_id": "fallback_chatgpt", "route_id": "chatgpt_oauth", "model_id": "inherit_env", "enabled": False},
+                ],
+            },
+            "i18n_translate_strings": {
+                "workload_class": "batch_classify",
+                "prompt_ref": "i18n_translate_strings",
+                "runtime_policy_mode": "none",
+                "untrusted_data_isolation": True,
+                "use_global_route_order": False,
+                "generation": {
+                    "max_output_tokens": 4096,
+                    "temperature": 0.1,
+                    "reasoning_effort": "low",
+                    "stream": False,
+                },
+                "timeouts": {"idle_s": 25, "hard_s": 90, "phase_budget_s": 150},
+                "context_budget": {"max_history_turns": 0, "max_history_chars": 0, "max_total_input_chars": 48000},
+                "fallback_policy": {
+                    "allow_fallback": True,
+                    "on_schema_error": "escalate_next_slot",
+                    "on_all_failed": "fail_explicit",
+                    "batch_mode": True,
+                },
+                "mounts": [
+                    {"slot_id": "primary", "route_id": "openrouter", "model_id": "anthropic/claude-sonnet-5.5"},
+                    {"slot_id": "fallback_or_quality", "route_id": "openrouter", "model_id": "google/gemini-4-neon"},
+                    {"slot_id": "fallback_or_long", "route_id": "openrouter", "model_id": "google/gemini-3.8-flash"},
+                    {"slot_id": "fallback_xai_api", "route_id": "xai_api_key", "model_id": "grok-4.7"},
+                    {"slot_id": "fallback_chatgpt", "route_id": "chatgpt_oauth", "model_id": "inherit_env", "enabled": False},
+                ],
+            },
+            "i18n_qa_critic": {
+                "workload_class": "batch_classify",
+                "prompt_ref": "i18n_qa_critic",
+                "runtime_policy_mode": "none",
+                "untrusted_data_isolation": True,
+                "use_global_route_order": False,
+                "generation": {
+                    "max_output_tokens": 2048,
+                    "temperature": 0.0,
+                    "reasoning_effort": "medium",
+                    "stream": False,
+                },
+                "timeouts": {"idle_s": 25, "hard_s": 90, "phase_budget_s": 150},
+                "context_budget": {"max_history_turns": 0, "max_history_chars": 0, "max_total_input_chars": 32000},
+                "fallback_policy": {
+                    "allow_fallback": True,
+                    "on_schema_error": "escalate_next_slot",
+                    "on_all_failed": "fail_explicit",
+                    "batch_mode": True,
+                },
+                "mounts": [
+                    {"slot_id": "primary", "route_id": "openrouter", "model_id": "openai/gpt-6.2-sol"},
+                    {"slot_id": "fallback_or_quality", "route_id": "openrouter", "model_id": "google/gemini-4-neon"},
+                    {"slot_id": "fallback_or_long", "route_id": "openrouter", "model_id": "google/gemini-3.8-flash"},
+                    {"slot_id": "fallback_xai_api", "route_id": "xai_api_key", "model_id": "grok-4.7"},
                 ],
             },
         },

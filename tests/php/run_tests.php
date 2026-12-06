@@ -49,7 +49,7 @@ foreach ([
     }
 }
 
-foreach (['plugin.php', 'file.php', 'misc.php', 'class-wp-upgrader.php', 'update.php'] as $inc) {
+foreach (['plugin.php', 'file.php', 'misc.php', 'class-wp-upgrader.php', 'update.php', 'translation-install.php'] as $inc) {
     file_put_contents($wp_root . '/wp-admin/includes/' . $inc, "<?php\n");
 }
 
@@ -471,6 +471,45 @@ class Plugin_Upgrader {
     }
 }
 
+class Language_Pack_Upgrader {
+    public function __construct($skin = null) {
+        unset($skin);
+    }
+
+    public function bulk_upgrade(array $packs) {
+        $GLOBALS['__wp_last_lang_packs'] = $packs;
+        foreach ($packs as $p) {
+            if (!is_object($p) || empty($p->package)) {
+                return false;
+            }
+        }
+        return !empty($packs) ? $packs : [];
+    }
+}
+
+function wp_download_language_pack(string $locale) {
+    return $locale;
+}
+
+function wp_get_translation_updates(): array {
+    return (array) ($GLOBALS['__wp_translation_updates'] ?? []);
+}
+
+function translations_api(string $type, array $args = []) {
+    $cb = $GLOBALS['__wp_translations_api'] ?? null;
+    if (is_callable($cb)) {
+        return $cb($type, $args);
+    }
+    return ['translations' => []];
+}
+
+function wp_kses_post(string $data): string {
+    // Realistic WP wp_kses_post() strips HTML comments (including Gutenberg block comments!) and <script> tags.
+    $clean = (string) preg_replace('/<!--[\s\S]*?-->/', '', $data);
+    $clean = (string) preg_replace('/<\s*script\b[^>]*>[\s\S]*?<\s*\/\s*script\s*>/i', '', $clean);
+    return $clean;
+}
+
 if (!class_exists('ZipArchive')) {
     class ZipArchive {
         public const CREATE = 1;
@@ -703,6 +742,16 @@ class Azom_Test_Wpdb {
         unset($col);
         if (stripos($sql, '_application_passwords') !== false) {
             return ['a:1:{i:0;a:1:{s:4:"uuid";s:36:"11111111-1111-1111-1111-111111111111";}}'];
+        }
+        if (stripos($sql, '_wapf_fieldgroup') !== false) {
+            $pids = [];
+            foreach ((array) ($GLOBALS['__wp_post_meta'] ?? []) as $pid => $meta_map) {
+                if (is_array($meta_map) && array_key_exists('_wapf_fieldgroup', $meta_map)) {
+                    $pids[] = (int) $pid;
+                }
+            }
+            sort($pids, SORT_NUMERIC);
+            return $pids;
         }
         return [];
     }
@@ -1670,14 +1719,27 @@ function run_test(string $name, callable $fn): void {
 // 1. Plugin registration + Azom_Ops_Bridge_Auth tests
 // ---------------------------------------------------------------------------
 
-run_test('plugin_registers_47_authenticated_routes', static function (): void {
+run_test('plugin_registers_56_authenticated_routes', static function (): void {
     $GLOBALS['__wp_rest_routes'] = [];
     do_action('rest_api_init');
-    assert_same(47, count($GLOBALS['__wp_rest_routes']), 'expected 47 registered REST route entries');
+    assert_same(56, count($GLOBALS['__wp_rest_routes']), 'expected 56 registered REST route entries');
     $routes = array_column($GLOBALS['__wp_rest_routes'], 'route');
     assert_true(in_array('/azom-ops/v1/staging/safety', $routes, true), '/staging/safety registered');
     assert_true(in_array('/azom-ops/v1/files/manifest', $routes, true), '/files/manifest registered');
     assert_true(in_array('/azom-ops/v1/pages/upsert', $routes, true), '/pages/upsert registered');
+    foreach ([
+        '/azom-ops/v1/i18n/elementor/list',
+        '/azom-ops/v1/i18n/elementor',
+        '/azom-ops/v1/i18n/elementor/apply',
+        '/azom-ops/v1/i18n/site-strings',
+        '/azom-ops/v1/i18n/site-strings/apply',
+        '/azom-ops/v1/i18n/packs',
+        '/azom-ops/v1/i18n/packs/install',
+        '/azom-ops/v1/i18n/catalog',
+        '/azom-ops/v1/i18n/catalog/apply',
+    ] as $i18n_route) {
+        assert_true(in_array($i18n_route, $routes, true), "{$i18n_route} registered");
+    }
     foreach ($GLOBALS['__wp_rest_routes'] as $entry) {
         assert_same(
             [Azom_Ops_Bridge_Auth::class, 'verify_request'],
@@ -1821,7 +1883,7 @@ run_test('health_capabilities_etag_304_and_translations_404', static function ()
     assert_same(200, $health_resp->get_status(), '/health status');
     $hdata = $health_resp->get_data();
     assert_same(2, $hdata['schema_version'], 'schema_version 2');
-    assert_same('2.2.0', $hdata['bridge_version'], 'bridge_version 2.2.0');
+    assert_same('2.3.0', $hdata['bridge_version'], 'bridge_version 2.3.0');
     assert_same('production', $hdata['wp_environment_type'], 'wp_environment_type present');
     assert_same('', $hdata['bridge_env'], 'bridge_env empty by default');
     assert_same('mock.local', $hdata['home_host'], 'home_host parsed');
@@ -1833,6 +1895,11 @@ run_test('health_capabilities_etag_304_and_translations_404', static function ()
     assert_true(in_array('staging_safety', $hdata['capabilities'], true), 'staging_safety capability');
     assert_true(in_array('files_manifest', $hdata['capabilities'], true), 'files_manifest capability');
     assert_true(in_array('pages_upsert', $hdata['capabilities'], true), 'pages_upsert capability');
+    assert_true(in_array('i18n_elementor', $hdata['capabilities'], true), 'i18n_elementor capability');
+    assert_true(in_array('i18n_elementor_list', $hdata['capabilities'], true), 'i18n_elementor_list capability');
+    assert_true(in_array('i18n_site_strings', $hdata['capabilities'], true), 'i18n_site_strings capability');
+    assert_true(in_array('i18n_packs', $hdata['capabilities'], true), 'i18n_packs capability');
+    assert_true(in_array('i18n_catalog', $hdata['capabilities'], true), 'i18n_catalog capability');
 
     $direct_health = Azom_Ops_Bridge_Health::build_health_payload();
     assert_same(class_exists('ZipArchive'), $direct_health['zip_archive_available'], 'build_health_payload zip_archive_available');
@@ -1850,6 +1917,8 @@ run_test('health_capabilities_etag_304_and_translations_404', static function ()
     $cap_resp = Azom_Ops_Bridge_Health::handle_capabilities(new WP_REST_Request('GET', '/azom-ops/v1/capabilities'));
     assert_same(200, $cap_resp->get_status(), '/capabilities 200');
     assert_same(2, $cap_resp->get_data()['schema_version'], '/capabilities schema_version 2');
+    assert_same(524288, $cap_resp->get_data()['limits']['max_i18n_catalog_bytes'] ?? 0, 'max_i18n_catalog_bytes limit');
+    assert_same(200, $cap_resp->get_data()['limits']['max_i18n_elementor_patches'] ?? 0, 'max_i18n_elementor_patches limit');
 
     // Nonexistent post_id -> 404 post_not_found.
     $tr_404_req = new WP_REST_Request('GET', '/azom-ops/v1/translations');
@@ -3060,7 +3129,634 @@ run_test('v2_2_0_ops_probe_canary_paths_base_url_override', static function (): 
 });
 
 // ---------------------------------------------------------------------------
-// 9. uninstall.php cleanup test
+// 9. Azom_Ops_Bridge_I18n (v2.3.0) tests
+// ---------------------------------------------------------------------------
+
+run_test('v2_3_0_i18n_elementor_get_apply_guards_and_rollback', static function (): void {
+    $tree = [
+        [
+            'id'       => 'sec01',
+            'elType'   => 'section',
+            'elements' => [
+                [
+                    'id'         => 'hd01',
+                    'elType'     => 'widget',
+                    'widgetType' => 'heading',
+                    'settings'   => [
+                        'title' => 'Trådløs CarPlay til din bil',
+                        'custom_css' => '.x { color: red; }',
+                    ],
+                ],
+                [
+                    'id'         => 'ed01',
+                    'elType'     => 'widget',
+                    'widgetType' => 'text-editor',
+                    'settings'   => [
+                        'editor' => '<p>Gratis frakt i hele Norge.</p>',
+                        'tabs'   => [
+                            ['_id' => 'tab1', 'tab_title' => 'Levering', 'tab_content' => '<p>1-3 dager</p>'],
+                        ],
+                    ],
+                ],
+            ],
+        ],
+    ];
+    $orig_json = (string) wp_json_encode($tree, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    update_post_meta(101, '_elementor_data', wp_slash($orig_json));
+    update_post_meta(101, '_elementor_css', ['status' => 'file']);
+
+    $get_req = new WP_REST_Request('GET', '/azom-ops/v1/i18n/elementor');
+    $get_req->set_query_params(['post_id' => 101]);
+    $get_resp = Azom_Ops_Bridge_I18n::handle_elementor_get($get_req);
+    assert_same(200, $get_resp->get_status(), 'elementor get 200');
+    $gd = $get_resp->get_data();
+    assert_same(true, $gd['has_elementor'], 'has_elementor true');
+    assert_same(4, $gd['count'], 'extracts 4 allowlisted text/html/repeater entries (excludes custom_css)');
+    $before_sha = (string) $gd['before_sha256'];
+
+    // Non-allowlisted field must be refused with 403 forbidden_elementor_field.
+    $forb_req = make_json_request('POST', '/azom-ops/v1/i18n/elementor/apply', [
+        'change_id'              => 'i18n-el-forb-1',
+        'post_id'                => 101,
+        'expected_before_sha256' => $before_sha,
+        'patches'                => [
+            ['node_id' => 'hd01', 'field' => 'custom_css', 'value' => 'body{}'],
+        ],
+    ]);
+    $forb_resp = Azom_Ops_Bridge_I18n::handle_elementor_apply($forb_req);
+    assert_same(403, $forb_resp->get_status(), 'forbidden elementor field returns 403');
+    assert_same('forbidden_elementor_field', $forb_resp->get_data()['error_code'], 'forbidden_elementor_field code');
+
+    // Stale digest returns 409 stale_digest.
+    $stale_req = make_json_request('POST', '/azom-ops/v1/i18n/elementor/apply', [
+        'change_id'              => 'i18n-el-stale-1',
+        'post_id'                => 101,
+        'expected_before_sha256' => str_repeat('0', 64),
+        'patches'                => [
+            ['node_id' => 'hd01', 'field' => 'title', 'value' => 'Trådløs CarPlay til din bil (DK)'],
+        ],
+    ]);
+    $stale_resp = Azom_Ops_Bridge_I18n::handle_elementor_apply($stale_req);
+    assert_same(409, $stale_resp->get_status(), 'stale elementor digest returns 409');
+    assert_same('stale_digest', $stale_resp->get_data()['error_code'], 'stale_digest code');
+
+    // Dry run does not mutate _elementor_data.
+    $dry_req = make_json_request('POST', '/azom-ops/v1/i18n/elementor/apply', [
+        'change_id'              => 'i18n-el-dry-1',
+        'post_id'                => 101,
+        'expected_before_sha256' => $before_sha,
+        'dry_run'                => true,
+        'patches'                => [
+            ['node_id' => 'hd01', 'field' => 'title', 'value' => 'Trådløs CarPlay til din bil (DK)'],
+        ],
+    ]);
+    $dry_resp = Azom_Ops_Bridge_I18n::handle_elementor_apply($dry_req);
+    assert_same(200, $dry_resp->get_status(), 'elementor dry_run 200');
+    assert_same(true, $dry_resp->get_data()['dry_run'], 'dry_run flag true');
+    assert_same($orig_json, get_post_meta(101, '_elementor_data', true), 'dry_run left postmeta intact');
+
+    // Real apply updates direct + repeater fields and clears _elementor_css.
+    $apply_req = make_json_request('POST', '/azom-ops/v1/i18n/elementor/apply', [
+        'change_id'              => 'i18n-el-apply-1',
+        'post_id'                => 101,
+        'expected_before_sha256' => $before_sha,
+        'patches'                => [
+            ['node_id' => 'hd01', 'field' => 'title', 'value' => 'Trådløs CarPlay til din bil i Danmark'],
+            ['node_id' => 'ed01', 'field' => 'editor', 'value' => '<p>Gratis fragt i hele Danmark.</p>'],
+            ['node_id' => 'ed01', 'repeater_id' => 'tab1', 'field' => 'tab_title', 'value' => 'Leveringstid'],
+        ],
+    ]);
+    $apply_resp = Azom_Ops_Bridge_I18n::handle_elementor_apply($apply_req);
+    assert_same(200, $apply_resp->get_status(), 'elementor apply 200');
+    assert_same(3, $apply_resp->get_data()['patches_applied'], '3 patches applied');
+    assert_same('', get_post_meta(101, '_elementor_css', true), '_elementor_css cleared');
+
+    $after_get = Azom_Ops_Bridge_I18n::handle_elementor_get($get_req)->get_data();
+    $by_field = [];
+    foreach ($after_get['entries'] as $e) {
+        $by_field[$e['node_id'] . ':' . $e['field']] = $e['value'];
+    }
+    assert_same('Trådløs CarPlay til din bil i Danmark', $by_field['hd01:title'] ?? '', 'heading patched');
+    assert_same('<p>Gratis fragt i hele Danmark.</p>', $by_field['ed01:editor'] ?? '', 'editor patched');
+    assert_same('Leveringstid', $by_field['ed01:tab_title'] ?? '', 'repeater tab_title patched');
+
+    // Rollback via Azom_Ops_Bridge_Snapshots::handle_rollback restores exact original tree.
+    $rb_req = make_json_request('POST', '/azom-ops/v1/rollback', [
+        'change_id'    => 'i18n-el-apply-1',
+        'probe_health' => true,
+    ]);
+    $rb_resp = Azom_Ops_Bridge_Snapshots::handle_rollback($rb_req);
+    assert_same(200, $rb_resp->get_status(), 'elementor rollback 200');
+    assert_same('elementor', $rb_resp->get_data()['kind'], 'rollback kind elementor');
+    assert_same($orig_json, get_post_meta(101, '_elementor_data', true), 'rollback restored original _elementor_data');
+
+    // Discovery list + Pro widget keys + link.url + _elementor_element_cache clear.
+    $GLOBALS['__wp_posts'][555] = new WP_Post([
+        'ID'          => 555,
+        'post_type'   => 'elementor_library',
+        'post_status' => 'publish',
+        'post_title'  => 'Global Header',
+        'post_name'   => 'global-header',
+    ]);
+    $hdr_tree = [
+        [
+            'id'       => 'hdr_sec',
+            'elType'   => 'section',
+            'elements' => [
+                [
+                    'id'         => 'hdr_w1',
+                    'elType'     => 'widget',
+                    'widgetType' => 'animated-headline',
+                    'settings'   => [
+                        'before_text'      => 'Gratis frakt over',
+                        'highlighted_text' => '999 kr',
+                        'ribbon_title'     => 'Populær',
+                        'link'             => ['url' => '/butikk/', 'is_external' => false],
+                    ],
+                ],
+            ],
+        ],
+    ];
+    update_post_meta(555, '_elementor_data', wp_slash((string) wp_json_encode($hdr_tree, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)));
+    update_post_meta(555, '_elementor_element_cache', 'cached-markup');
+
+    $list_req = new WP_REST_Request('GET', '/azom-ops/v1/i18n/elementor/list');
+    $list_resp = Azom_Ops_Bridge_I18n::handle_elementor_list($list_req);
+    assert_same(200, $list_resp->get_status(), 'elementor/list 200');
+    $ld = $list_resp->get_data();
+    $found_ids = array_column($ld['posts'], 'post_id');
+    assert_true(in_array(101, $found_ids, true) && in_array(555, $found_ids, true), 'elementor/list discovers page + elementor_library');
+
+    $hdr_get = Azom_Ops_Bridge_I18n::handle_elementor_get((static function (): WP_REST_Request {
+        $r = new WP_REST_Request('GET', '/azom-ops/v1/i18n/elementor');
+        $r->set_query_params(['post_id' => 555]);
+        return $r;
+    })())->get_data();
+    $hdr_fields = array_column($hdr_get['entries'], 'field');
+    assert_true(in_array('before_text', $hdr_fields, true) && in_array('link.url', $hdr_fields, true), 'extracts Pro keys + link.url');
+
+    $bad_url_resp = Azom_Ops_Bridge_I18n::handle_elementor_apply(make_json_request('POST', '/azom-ops/v1/i18n/elementor/apply', [
+        'change_id'              => 'i18n-el-badurl',
+        'post_id'                => 555,
+        'expected_before_sha256' => $hdr_get['before_sha256'],
+        'patches'                => [['node_id' => 'hdr_w1', 'field' => 'link.url', 'value' => 'javascript:alert(1)']],
+    ]));
+    assert_same(400, $bad_url_resp->get_status(), 'javascript: link.url rejected with 400');
+
+    $hdr_apply = Azom_Ops_Bridge_I18n::handle_elementor_apply(make_json_request('POST', '/azom-ops/v1/i18n/elementor/apply', [
+        'change_id'              => 'i18n-el-pro-1',
+        'post_id'                => 555,
+        'expected_before_sha256' => $hdr_get['before_sha256'],
+        'patches'                => [
+            ['node_id' => 'hdr_w1', 'field' => 'before_text', 'value' => 'Gratis fragt over'],
+            ['node_id' => 'hdr_w1', 'field' => 'link.url', 'value' => '/butik/'],
+        ],
+    ]));
+    assert_same(200, $hdr_apply->get_status(), 'Pro keys + link.url applied');
+    assert_same('', get_post_meta(555, '_elementor_element_cache', true), '_elementor_element_cache cleared');
+});
+
+run_test('v2_3_0_i18n_site_strings_scopes_secret_denials_and_rollback', static function (): void {
+    $GLOBALS['__wp_posts'][501] = new WP_Post([
+        'ID'           => 501,
+        'post_type'    => 'nav_menu_item',
+        'post_status'  => 'publish',
+        'post_title'   => 'Nettbutikk',
+        'post_excerpt' => 'Gå til nettbutikk',
+    ]);
+    update_post_meta(501, '_menu_item_url', '/butikk/');
+    $GLOBALS['__wp_posts'][502] = new WP_Post([
+        'ID'           => 502,
+        'post_type'    => 'wp_template_part',
+        'post_status'  => 'publish',
+        'post_title'   => 'Footer',
+        'post_name'    => 'footer',
+        'post_content' => '<!-- wp:paragraph --><p>Kundeservice i Norge</p><!-- /wp:paragraph -->',
+    ]);
+    update_option('widget_text', [2 => ['title' => 'Kontakt oss', 'text' => '<p>Ring oss i dag</p>']]);
+    update_option('widget_block', [3 => ['content' => '<!-- wp:paragraph --><p>Fri frakt</p><!-- /wp:paragraph -->']]);
+    update_option('theme_mods_mock-theme', [
+        'header_cta_label' => 'Kjøp nå',
+        'header'           => ['topbar_notice' => 'Rask levering', 'api_secret' => 'nested-secret-no-leak'],
+        'ga4_api_key'      => 'secret-ga4-key-must-never-leak',
+    ]);
+    update_option('wpseo_titles', [
+        'title-home-wpseo' => 'Azom Norge',
+        'noindex-post'     => '1',
+    ]);
+    update_option('woocommerce_demo_store_notice', 'Fri frakt i Norge');
+    update_option('woocommerce_email_footer_text', 'Azom Norge AS');
+    update_option('woocommerce_customer_processing_order_settings', [
+        'subject'   => 'Din bestilling hos Azom',
+        'heading'   => 'Takk for din bestilling',
+        'recipient' => 'ops@azom.no',
+    ]);
+    update_option('woocommerce_stripe_settings', ['secret_key' => 'sk_live_hidden']);
+
+    $get_req = new WP_REST_Request('GET', '/azom-ops/v1/i18n/site-strings');
+    $get_req->set_query_params(['scope' => 'all']);
+    $get_resp = Azom_Ops_Bridge_I18n::handle_site_strings_get($get_req);
+    assert_same(200, $get_resp->get_status(), 'site-strings get 200');
+    $gd = $get_resp->get_data();
+    assert_same(false, $gd['truncated'], 'truncated flag present');
+    assert_same($gd['count'], $gd['total'], 'total matches count');
+    $json_dump = (string) json_encode($gd);
+    assert_true(strpos($json_dump, 'secret-ga4-key-must-never-leak') === false, 'secret theme_mod excluded from GET');
+    assert_true(strpos($json_dump, 'nested-secret-no-leak') === false, 'nested secret theme_mod excluded from GET');
+    assert_true(strpos($json_dump, 'sk_live_hidden') === false, 'stripe option excluded from GET');
+    assert_true(strpos($json_dump, 'ops@azom.no') === false, 'email recipient excluded from GET');
+    assert_true(strpos($json_dump, 'header.topbar_notice') !== false, 'nested theme_mod exposed');
+    assert_true(strpos($json_dump, 'title-home-wpseo') !== false, 'seo_globals exposed');
+    assert_true(strpos($json_dump, 'woocommerce_demo_store_notice') !== false, 'woo_store_strings exposed');
+    $before_sha = (string) $gd['before_sha256'];
+
+    // Malicious script inside Gutenberg block comment JSON rejected with 400.
+    $bad_blk = Azom_Ops_Bridge_I18n::handle_site_strings_apply(make_json_request('POST', '/azom-ops/v1/i18n/site-strings/apply', [
+        'change_id'              => 'i18n-ss-bad-blk',
+        'scope'                  => 'all',
+        'expected_before_sha256' => $before_sha,
+        'updates'                => [[
+            'scope' => 'fse_templates',
+            'id'    => 502,
+            'field' => 'content',
+            'value' => '<!-- wp:paragraph {"onclick":"alert(1)"} --><p>Test</p><!-- /wp:paragraph -->',
+        ]],
+    ]));
+    assert_same(400, $bad_blk->get_status(), 'event handler inside block comment rejected');
+    assert_same('invalid_block_comment', $bad_blk->get_data()['error_code'], 'invalid_block_comment code');
+
+    // Secret theme_mod key refused with 403.
+    $bad_mod = Azom_Ops_Bridge_I18n::handle_site_strings_apply(make_json_request('POST', '/azom-ops/v1/i18n/site-strings/apply', [
+        'change_id'              => 'i18n-ss-bad-mod',
+        'scope'                  => 'all',
+        'expected_before_sha256' => $before_sha,
+        'updates'                => [['scope' => 'theme_mods', 'key' => 'header.meta_pixel_id', 'value' => '12345']],
+    ]));
+    assert_same(403, $bad_mod->get_status(), 'nested secret theme_mod returns 403');
+    assert_same('forbidden_theme_mod', $bad_mod->get_data()['error_code'], 'forbidden_theme_mod code');
+
+    // Payment gateway option refused with 403.
+    $bad_opt = Azom_Ops_Bridge_I18n::handle_site_strings_apply(make_json_request('POST', '/azom-ops/v1/i18n/site-strings/apply', [
+        'change_id'              => 'i18n-ss-bad-opt',
+        'scope'                  => 'all',
+        'expected_before_sha256' => $before_sha,
+        'updates'                => [['scope' => 'woo_emails', 'option' => 'woocommerce_stripe_settings', 'field' => 'subject', 'value' => 'x']],
+    ]));
+    assert_same(403, $bad_opt->get_status(), 'non-email woo option returns 403');
+    assert_same('forbidden_woo_email_option', $bad_opt->get_data()['error_code'], 'forbidden_woo_email_option code');
+
+    // Woo email recipient field refused with 403.
+    $bad_fld = Azom_Ops_Bridge_I18n::handle_site_strings_apply(make_json_request('POST', '/azom-ops/v1/i18n/site-strings/apply', [
+        'change_id'              => 'i18n-ss-bad-fld',
+        'scope'                  => 'all',
+        'expected_before_sha256' => $before_sha,
+        'updates'                => [['scope' => 'woo_emails', 'option' => 'woocommerce_customer_processing_order_settings', 'field' => 'recipient', 'value' => 'evil@example.com']],
+    ]));
+    assert_same(403, $bad_fld->get_status(), 'recipient email field returns 403');
+    assert_same('forbidden_woo_email_field', $bad_fld->get_data()['error_code'], 'forbidden_woo_email_field code');
+
+    // Apply valid updates across all 7 scopes (including Gutenberg block preservation + #anchor/mailto menu URL + nested theme_mods).
+    $apply_resp = Azom_Ops_Bridge_I18n::handle_site_strings_apply(make_json_request('POST', '/azom-ops/v1/i18n/site-strings/apply', [
+        'change_id'              => 'i18n-ss-apply-1',
+        'scope'                  => 'all',
+        'expected_before_sha256' => $before_sha,
+        'updates'                => [
+            ['scope' => 'menus', 'id' => 501, 'field' => 'title', 'value' => 'Webshop'],
+            ['scope' => 'menus', 'id' => 501, 'field' => 'url', 'value' => '#produkter'],
+            ['scope' => 'widgets', 'option' => 'widget_text', 'instance_id' => 2, 'field' => 'title', 'value' => 'Kontakt os'],
+            ['scope' => 'widgets', 'option' => 'widget_block', 'instance_id' => 3, 'field' => 'content', 'value' => '<!-- wp:paragraph --><p>Fri fragt i DK</p><!-- /wp:paragraph -->'],
+            ['scope' => 'theme_mods', 'key' => 'header_cta_label', 'value' => 'Køb nu'],
+            ['scope' => 'theme_mods', 'key' => 'header.topbar_notice', 'value' => 'Hurtig levering'],
+            ['scope' => 'fse_templates', 'id' => 502, 'field' => 'content', 'value' => '<!-- wp:paragraph --><p>Kundeservice i Danmark</p><!-- /wp:paragraph -->'],
+            ['scope' => 'woo_emails', 'option' => 'woocommerce_email_footer_text', 'field' => 'value', 'value' => 'Azom Danmark ApS'],
+            ['scope' => 'woo_emails', 'option' => 'woocommerce_customer_processing_order_settings', 'field' => 'subject', 'value' => 'Din ordre hos Azom Danmark'],
+            ['scope' => 'seo_globals', 'option' => 'wpseo_titles', 'key' => 'title-home-wpseo', 'value' => 'Azom Danmark'],
+            ['scope' => 'woo_store_strings', 'option' => 'woocommerce_demo_store_notice', 'field' => 'value', 'value' => 'Fri fragt i Danmark'],
+        ],
+    ]));
+    assert_same(200, $apply_resp->get_status(), 'site-strings apply 200');
+    assert_same(11, $apply_resp->get_data()['updates_count'], '11 site-string updates applied');
+    assert_same('Webshop', get_post(501)->post_title, 'menu title updated');
+    assert_same('#produkter', get_post_meta(501, '_menu_item_url', true), 'menu #anchor URL allowed');
+    assert_same('Kontakt os', get_option('widget_text')[2]['title'], 'widget title updated');
+    assert_contains('<!-- wp:paragraph -->', get_option('widget_block')[3]['content'], 'widget_block Gutenberg comment preserved');
+    assert_contains('<!-- wp:paragraph -->', get_post(502)->post_content, 'FSE template Gutenberg comment preserved');
+    assert_same('Køb nu', get_option('theme_mods_mock-theme')['header_cta_label'], 'theme_mod updated');
+    assert_same('Hurtig levering', get_option('theme_mods_mock-theme')['header']['topbar_notice'], 'nested theme_mod updated');
+    assert_same('Azom Danmark', get_option('wpseo_titles')['title-home-wpseo'], 'seo_globals updated');
+    assert_same('Fri fragt i Danmark', get_option('woocommerce_demo_store_notice'), 'woo_store_strings updated');
+    assert_same('Azom Danmark ApS', get_option('woocommerce_email_footer_text'), 'woo global footer updated');
+    assert_same('Din ordre hos Azom Danmark', get_option('woocommerce_customer_processing_order_settings')['subject'], 'woo email subject updated');
+
+    // Rollback restores all 7 scopes including nested theme_mods.
+    $rb = Azom_Ops_Bridge_Snapshots::handle_rollback(make_json_request('POST', '/azom-ops/v1/rollback', [
+        'change_id' => 'i18n-ss-apply-1',
+    ]));
+    assert_same(200, $rb->get_status(), 'site-strings rollback 200');
+    assert_same('Nettbutikk', get_post(501)->post_title, 'menu title restored');
+    assert_same('/butikk/', get_post_meta(501, '_menu_item_url', true), 'menu URL restored');
+    assert_same('Kontakt oss', get_option('widget_text')[2]['title'], 'widget title restored');
+    assert_same('Kjøp nå', get_option('theme_mods_mock-theme')['header_cta_label'], 'theme_mod restored');
+    assert_same('Rask levering', get_option('theme_mods_mock-theme')['header']['topbar_notice'], 'nested theme_mod restored');
+    assert_same('Azom Norge', get_option('wpseo_titles')['title-home-wpseo'], 'seo_globals restored');
+    assert_same('Fri frakt i Norge', get_option('woocommerce_demo_store_notice'), 'woo_store_strings restored');
+    assert_same('Azom Norge AS', get_option('woocommerce_email_footer_text'), 'woo global footer restored');
+    assert_same('Din bestilling hos Azom', get_option('woocommerce_customer_processing_order_settings')['subject'], 'woo email subject restored');
+});
+
+run_test('v2_3_0_i18n_ecommerce_plugins_aioseo_noise_and_bundled_theme_po', static function (): void {
+    update_option('theme_mods_mock-theme', [
+        'hero_cta_label'   => 'Kjøp nå',
+        'sidebars_widgets' => ['data' => ['wp_inactive_widgets' => ['search-2']]],
+    ]);
+    update_option('kt_woomail', [
+        'new_order_subtitle' => 'Hallo fra {site_title}!',
+        'api_key'            => 'secret-do-not-expose',
+    ]);
+    update_option('wc_fields_billing', [
+        'billing_first_name' => ['label' => 'Fornavn', 'placeholder' => 'Fornavn'],
+    ]);
+    update_option('fkcart_settings', [
+        'cart_heading'           => 'Handlekurven',
+        'continue_shopping_text' => 'Fortsett til kassen',
+    ]);
+    update_option('aioseo_options', wp_json_encode([
+        'breadcrumbs'      => ['homepageLabel' => 'Hjem', 'archiveFormat' => 'Arkiv %title%'],
+        'searchAppearance' => ['postTypes' => ['product' => ['title' => '#post_title | Azom']]],
+        'webmasterTools'   => ['google' => 'secret-token'],
+    ]));
+    update_post_meta(3264, '_wapf_fieldgroup', [
+        'fields' => [
+            [
+                'label'       => 'Velg farge:',
+                'description' => 'Velg ønsket farge',
+                'options'     => [
+                    'default' => 'Svart',
+                    'choices' => [['label' => 'Svart'], ['label' => 'Hvit']],
+                ],
+            ],
+        ],
+    ]);
+
+    $ss = Azom_Ops_Bridge_I18n::handle_site_strings_get(new WP_REST_Request('GET', '/azom-ops/v1/i18n/site-strings'));
+    assert_same(200, $ss->get_status(), 'extended site_strings get 200');
+    $ss_data = $ss->get_data();
+    $ss_json = wp_json_encode($ss_data);
+    assert_true(strpos($ss_json, 'sidebars_widgets') === false, 'sidebars_widgets noise excluded');
+    assert_true(strpos($ss_json, 'secret-do-not-expose') === false, 'kt_woomail secret excluded');
+    assert_true(strpos($ss_json, 'secret-token') === false, 'aioseo webmasterTools excluded');
+    assert_true(strpos($ss_json, 'new_order_subtitle') !== false, 'kt_woomail exposed');
+    assert_true(strpos($ss_json, 'billing_first_name.label') !== false, 'wc_fields_billing exposed');
+    assert_true(strpos($ss_json, 'fkcart_settings') !== false, 'fkcart_settings exposed');
+    assert_true(strpos($ss_json, 'fields.0.options.choices.1.label') !== false, '_wapf_fieldgroup exposed');
+    assert_true(strpos($ss_json, 'searchAppearance.postTypes.product.title') !== false, 'aioseo searchAppearance exposed');
+
+    $bad_sb = Azom_Ops_Bridge_I18n::handle_site_strings_apply(make_json_request('POST', '/azom-ops/v1/i18n/site-strings/apply', [
+        'change_id'              => 'i18n-sb-deny',
+        'scope'                  => 'all',
+        'expected_before_sha256' => $ss_data['before_sha256'],
+        'updates'                => [['scope' => 'theme_mods', 'key' => 'sidebars_widgets.data.0', 'value' => 'x']],
+    ]));
+    assert_same(403, $bad_sb->get_status(), 'sidebars_widgets denied 403');
+
+    $app = Azom_Ops_Bridge_I18n::handle_site_strings_apply(make_json_request('POST', '/azom-ops/v1/i18n/site-strings/apply', [
+        'change_id'              => 'i18n-ext-apply-1',
+        'scope'                  => 'all',
+        'expected_before_sha256' => $ss_data['before_sha256'],
+        'updates'                => [
+            ['scope' => 'woo_emails', 'option' => 'kt_woomail', 'field' => 'new_order_subtitle', 'value' => 'Hej fra {site_title}!'],
+            ['scope' => 'woo_store_strings', 'option' => 'wc_fields_billing', 'field' => 'billing_first_name.placeholder', 'value' => 'Indtast fornavn'],
+            ['scope' => 'woo_store_strings', 'option' => 'fkcart_settings', 'field' => 'cart_heading', 'value' => 'Indkøbskurv'],
+            ['scope' => 'woo_store_strings', 'option' => '_wapf_fieldgroup', 'post_id' => 3264, 'field' => 'fields.0.options.choices.1.label', 'value' => 'Hvid'],
+            ['scope' => 'seo_globals', 'option' => 'aioseo_options', 'key' => 'breadcrumbs.homepageLabel', 'value' => 'Forside'],
+        ],
+    ]));
+    assert_same(200, $app->get_status(), 'extended apply 200');
+    assert_same('Indkøbskurv', get_option('fkcart_settings')['cart_heading'], 'fkcart_settings updated');
+    assert_same('Hvid', get_post_meta(3264, '_wapf_fieldgroup', true)['fields'][0]['options']['choices'][1]['label'], '_wapf_fieldgroup updated');
+    $aio_after = json_decode((string) get_option('aioseo_options'), true);
+    assert_same('Forside', $aio_after['breadcrumbs']['homepageLabel'], 'aioseo_options updated');
+
+    $rb = Azom_Ops_Bridge_Snapshots::handle_rollback(make_json_request('POST', '/azom-ops/v1/rollback', [
+        'change_id' => 'i18n-ext-apply-1',
+    ]));
+    assert_same(200, $rb->get_status(), 'extended rollback 200');
+    assert_same('Handlekurven', get_option('fkcart_settings')['cart_heading'], 'fkcart_settings restored');
+    assert_same('Hvit', get_post_meta(3264, '_wapf_fieldgroup', true)['fields'][0]['options']['choices'][1]['label'], '_wapf_fieldgroup restored');
+    $aio_restored = json_decode((string) get_option('aioseo_options'), true);
+    assert_same('Hjem', $aio_restored['breadcrumbs']['homepageLabel'], 'aioseo_options restored');
+
+    // Bundled theme bare {locale}.po fallback & X-Domain extraction
+    wp_mkdir_p(WP_CONTENT_DIR . '/themes/mock-theme/languages');
+    file_put_contents(
+        WP_CONTENT_DIR . '/themes/mock-theme/languages/nb_NO.po',
+        "msgid \"\"\nmsgstr \"\"\n\"X-Domain: mock-text-domain\\n\"\n\nmsgid \"Handlekurv\"\nmsgstr \"Handlekurv\"\n"
+    );
+    $req = new WP_REST_Request('GET', '/azom-ops/v1/i18n/catalog');
+    $req->set_query_params(['scope' => 'theme', 'domain' => 'mock-theme', 'locale' => 'nb_NO']);
+    $cat = Azom_Ops_Bridge_I18n::handle_catalog_get($req);
+    assert_same(200, $cat->get_status(), 'theme bare nb_NO.po 200');
+    assert_same(true, $cat->get_data()['exists'], 'theme nb_NO.po exists');
+    assert_same('nb_NO.po', $cat->get_data()['filename'], 'theme bare filename used');
+    assert_same('mock-text-domain', $cat->get_data()['text_domain'], 'X-Domain extracted');
+});
+
+run_test('v2_3_0_i18n_packs_inventory_and_install', static function (): void {
+    // Seed bundled theme + plugin languages/ files to verify handle_packs_get discovers them.
+    wp_mkdir_p(WP_CONTENT_DIR . '/themes/mock-theme/languages');
+    file_put_contents(WP_CONTENT_DIR . '/themes/mock-theme/languages/mock-theme.pot', "msgid \"\"\nmsgstr \"\"\n");
+    wp_mkdir_p(WP_PLUGIN_DIR . '/sample-plugin/languages');
+    file_put_contents(WP_PLUGIN_DIR . '/sample-plugin/languages/sample-plugin.pot', "msgid \"\"\nmsgstr \"\"\n");
+
+    $list_resp = Azom_Ops_Bridge_I18n::handle_packs_get(new WP_REST_Request('GET', '/azom-ops/v1/i18n/packs'));
+    assert_same(200, $list_resp->get_status(), 'packs get 200');
+    assert_same(['da_DK', 'nb_NO', 'sv_SE'], $list_resp->get_data()['allowed_locales'], 'allowed_locales Nordic');
+    $pack_paths = array_column($list_resp->get_data()['files'], 'path');
+    assert_true(in_array('theme/mock-theme/languages/mock-theme.pot', $pack_paths, true), 'scans active theme languages/');
+    assert_true(in_array('plugin/sample-plugin/languages/sample-plugin.pot', $pack_paths, true), 'scans active plugin languages/');
+
+    $bad_loc = Azom_Ops_Bridge_I18n::handle_packs_install(make_json_request('POST', '/azom-ops/v1/i18n/packs/install', [
+        'locale' => 'fr_FR',
+        'type'   => 'core',
+    ]));
+    assert_same(400, $bad_loc->get_status(), 'disallowed locale returns 400');
+    assert_same('invalid_locale', $bad_loc->get_data()['error_code'], 'invalid_locale error_code');
+
+    // Plugin pack without package URL returns clean 404 pack_unavailable.
+    $GLOBALS['__wp_translation_updates'] = [];
+    $GLOBALS['__wp_translations_api'] = null;
+    $unavail = Azom_Ops_Bridge_I18n::handle_packs_install(make_json_request('POST', '/azom-ops/v1/i18n/packs/install', [
+        'locale' => 'da_DK',
+        'type'   => 'plugin',
+        'slug'   => 'missing-plugin',
+    ]));
+    assert_same(404, $unavail->get_status(), 'missing plugin pack returns 404');
+    assert_same('pack_unavailable', $unavail->get_data()['error_code'], 'pack_unavailable code');
+
+    // Plugin pack resolved via translations_api() passes real $pack->package ZIP URL to Language_Pack_Upgrader.
+    $GLOBALS['__wp_translations_api'] = static function (string $type, array $args): array {
+        if ($type === 'plugins' && ($args['slug'] ?? '') === 'woocommerce') {
+            return [
+                'translations' => [
+                    [
+                        'language' => 'da_DK',
+                        'version'  => '9.5.0',
+                        'package'  => 'https://downloads.wordpress.org/translation/plugin/woocommerce/9.5.0/da_DK.zip',
+                    ],
+                ],
+            ];
+        }
+        return ['translations' => []];
+    };
+    $plug_inst = Azom_Ops_Bridge_I18n::handle_packs_install(make_json_request('POST', '/azom-ops/v1/i18n/packs/install', [
+        'locale' => 'da_DK',
+        'type'   => 'plugin',
+        'slug'   => 'woocommerce',
+    ]));
+    assert_same(200, $plug_inst->get_status(), 'plugin pack install 200');
+    assert_same(true, $plug_inst->get_data()['installed'], 'plugin pack installed');
+    assert_same(true, $plug_inst->get_data()['package_resolved'], 'plugin pack ZIP URL resolved');
+    $GLOBALS['__wp_translations_api'] = null;
+
+    $dry = Azom_Ops_Bridge_I18n::handle_packs_install(make_json_request('POST', '/azom-ops/v1/i18n/packs/install', [
+        'locale'        => 'da_DK',
+        'type'          => 'core',
+        'switch_locale' => true,
+        'dry_run'       => true,
+    ]));
+    assert_same(200, $dry->get_status(), 'packs install dry_run 200');
+    assert_same(true, $dry->get_data()['dry_run'], 'dry_run true');
+
+    $inst = Azom_Ops_Bridge_I18n::handle_packs_install(make_json_request('POST', '/azom-ops/v1/i18n/packs/install', [
+        'locale'        => 'da_DK',
+        'type'          => 'core',
+        'switch_locale' => true,
+    ]));
+    assert_same(200, $inst->get_status(), 'packs install 200');
+    assert_same(true, $inst->get_data()['installed'], 'core pack installed via stub');
+    assert_same('da_DK', get_option('WPLANG', ''), 'WPLANG switched to da_DK');
+});
+
+run_test('v2_3_0_i18n_catalog_po_mo_l10n_php_jed_and_rollback', static function (): void {
+    $get_req = new WP_REST_Request('GET', '/azom-ops/v1/i18n/catalog');
+    $get_req->set_query_params([
+        'scope'  => 'loco_plugin',
+        'domain' => 'woocommerce',
+        'locale' => 'da_DK',
+    ]);
+    $initial = Azom_Ops_Bridge_I18n::handle_catalog_get($get_req);
+    assert_same(200, $initial->get_status(), 'catalog get 200');
+    assert_same(false, $initial->get_data()['exists'], 'catalog initially absent');
+    $empty_sha = (string) $initial->get_data()['before_sha256'];
+
+    // Invalid jed_hash refused with 400.
+    $bad_jed = Azom_Ops_Bridge_I18n::handle_catalog_apply(make_json_request('POST', '/azom-ops/v1/i18n/catalog/apply', [
+        'change_id'              => 'i18n-cat-badjed',
+        'scope'                  => 'loco_plugin',
+        'domain'                 => 'woocommerce',
+        'locale'                 => 'da_DK',
+        'expected_before_sha256' => $empty_sha,
+        'entries'                => [['msgid' => 'Cart', 'msgstr' => 'Kurv']],
+        'jed_json'               => ['locale_data' => ['messages' => ['Cart' => ['Kurv']]]],
+        'jed_hash'               => 'not-a-32-hex-md5',
+    ]));
+    assert_same(400, $bad_jed->get_status(), 'invalid jed_hash returns 400');
+    assert_same('invalid_jed_hash', $bad_jed->get_data()['error_code'], 'invalid_jed_hash code');
+
+    $jed_hash = md5('assets/client/blocks/cart.js');
+    $apply = Azom_Ops_Bridge_I18n::handle_catalog_apply(make_json_request('POST', '/azom-ops/v1/i18n/catalog/apply', [
+        'change_id'              => 'i18n-cat-apply-1',
+        'scope'                  => 'loco_plugin',
+        'domain'                 => 'woocommerce',
+        'locale'                 => 'da_DK',
+        'expected_before_sha256' => $empty_sha,
+        'entries'                => [
+            ['msgid' => 'Add to cart', 'msgstr' => 'Læg i kurv'],
+            ['context' => 'checkout', 'msgid' => 'Place order', 'msgstr' => 'Gennemfør ordre'],
+            [
+                'msgid'         => '%d item',
+                'msgid_plural'  => '%d items',
+                'msgstr_plural' => ['%d vare', '%d varer'],
+            ],
+            ['msgid' => 'Path \\n literal', 'msgstr' => 'Sti \\n bogstavelig'],
+        ],
+        'jed_json'               => ['locale_data' => ['messages' => ['Add to cart' => ['Læg i kurv']]]],
+        'jed_hash'               => $jed_hash,
+    ]));
+    assert_same(200, $apply->get_status(), 'catalog apply 200');
+    $ad = $apply->get_data();
+    assert_same(4, $ad['entry_count'], '4 catalog entries including plural & literal backslash-n');
+    assert_same(4, count($ad['files_written']), 'po + mo + l10n.php + jed json written');
+
+    $base = WP_CONTENT_DIR . '/languages/loco/plugins/woocommerce-da_DK';
+    assert_true(is_file($base . '.po'), '.po created');
+    assert_true(is_file($base . '.mo'), '.mo created');
+    assert_true(is_file($base . '.l10n.php'), '.l10n.php created');
+    assert_true(is_file($base . '-' . $jed_hash . '.json'), 'Jed .json created');
+
+    // Re-read .po via handle_catalog_get and verify plurals + literal \\n survive roundtrip!
+    $roundtrip = Azom_Ops_Bridge_I18n::handle_catalog_get($get_req)->get_data();
+    assert_contains('Plural-Forms: nplurals=2; plural=(n != 1);', $roundtrip['raw_po'], 'PO emits Plural-Forms');
+    $by_id = [];
+    foreach ($roundtrip['entries'] as $re_row) {
+        $by_id[$re_row['msgid']] = $re_row;
+    }
+    assert_same('%d items', $by_id['%d item']['msgid_plural'] ?? '', 'msgid_plural parsed back');
+    assert_same(['%d vare', '%d varer'], $by_id['%d item']['msgstr_plural'] ?? [], 'msgstr_plural parsed back');
+    assert_same('Sti \\n bogstavelig', $by_id['Path \\n literal']['msgstr'] ?? '', 'literal \\n preserved without newline corruption');
+
+    // Verify GNU MO binary magic number (little-endian 0x950412de).
+    $mo_bytes = (string) file_get_contents($base . '.mo');
+    $hdr = unpack('Vmagic/Vrev/Vcount', substr($mo_bytes, 0, 12));
+    assert_same(0x950412de, (int) ($hdr['magic'] ?? 0), 'valid GNU MO magic');
+    assert_true(((int) ($hdr['count'] ?? 0)) >= 5, 'MO contains header + 4 entries');
+    assert_true(strpos($mo_bytes, "%d item\0%d items") !== false, 'MO contains plural msgid pair');
+    assert_true(strpos($mo_bytes, "%d vare\0%d varer") !== false, 'MO contains plural msgstr pair');
+
+    // Verify .l10n.php returns valid WP 6.5 translation array with plural-forms.
+    $l10n = require $base . '.l10n.php';
+    assert_same('da_DK', $l10n['language'] ?? '', '.l10n.php language');
+    assert_same('nplurals=2; plural=(n != 1);', $l10n['plural-forms'] ?? '', '.l10n.php plural-forms');
+    assert_same('Læg i kurv', $l10n['messages']['Add to cart'] ?? '', '.l10n.php message');
+    assert_same('Gennemfør ordre', $l10n['messages']["checkout\x04Place order"] ?? '', '.l10n.php context message');
+    assert_same("%d vare\0%d varer", $l10n['messages']['%d item'] ?? '', '.l10n.php plural message');
+
+    // Tampered rollback path outside WP_LANG_DIR must be refused with 403 invalid_rollback_path.
+    $bad_rb = Azom_Ops_Bridge_I18n::rollback_snapshot('tampered-rb', [
+        'kind'  => 'i18n_catalog',
+        'files' => [ABSPATH . 'wp-config.php' => ['existed' => false, 'b64' => '']],
+    ], []);
+    assert_same(403, $bad_rb->get_status(), 'tampered catalog rollback path refused with 403');
+    assert_same('invalid_rollback_path', $bad_rb->get_data()['error_code'], 'invalid_rollback_path code');
+
+    // Packs inventory now lists the written files.
+    $packs_after = Azom_Ops_Bridge_I18n::handle_packs_get(new WP_REST_Request('GET', '/azom-ops/v1/i18n/packs'))->get_data();
+    assert_true($packs_after['files_count'] >= 4, 'packs inventory sees written catalog files');
+
+    // Stale digest refused with 409.
+    $stale = Azom_Ops_Bridge_I18n::handle_catalog_apply(make_json_request('POST', '/azom-ops/v1/i18n/catalog/apply', [
+        'change_id'              => 'i18n-cat-stale',
+        'scope'                  => 'loco_plugin',
+        'domain'                 => 'woocommerce',
+        'locale'                 => 'da_DK',
+        'expected_before_sha256' => $empty_sha,
+        'entries'                => [['msgid' => 'Cart', 'msgstr' => 'Kurv']],
+    ]));
+    assert_same(409, $stale->get_status(), 'stale catalog digest returns 409');
+
+    // Rollback deletes the newly created catalog files cleanly.
+    $rb = Azom_Ops_Bridge_Snapshots::handle_rollback(make_json_request('POST', '/azom-ops/v1/rollback', [
+        'change_id' => 'i18n-cat-apply-1',
+    ]));
+    assert_same(200, $rb->get_status(), 'catalog rollback 200');
+    assert_same(false, is_file($base . '.po'), '.po removed on rollback');
+    assert_same(false, is_file($base . '.mo'), '.mo removed on rollback');
+    assert_same(false, is_file($base . '.l10n.php'), '.l10n.php removed on rollback');
+    assert_same(false, is_file($base . '-' . $jed_hash . '.json'), 'Jed .json removed on rollback');
+});
+
+// ---------------------------------------------------------------------------
+// 10. uninstall.php cleanup test
 // ---------------------------------------------------------------------------
 
 run_test('uninstall_cleans_all_options_transients_cron_and_nonce_table', static function () use ($plugin_src_dir): void {

@@ -105,7 +105,7 @@ def test_release_gate_100_percent_parameter_descriptions() -> None:
     """P2 gate: every property across TOOL_REGISTRY, _FAST_READ_TOOL_SCHEMAS, and RESEARCH_TOOL_SCHEMAS has a non-empty description."""
     missing: list[str] = []
 
-    assert len(TOOL_REGISTRY) == 80
+    assert len(TOOL_REGISTRY) == 87
     for name, spec in sorted(TOOL_REGISTRY.items()):
         missing.extend(_walk_schema_properties(spec.schema, f"TOOL_REGISTRY.{name}"))
 
@@ -179,7 +179,7 @@ def test_release_gate_p5_safety_invariants_and_llm_exposure() -> None:
         assert spec.expose_to_llm is True
 
     all_exported = export_openai_tools()
-    assert len(all_exported) == 80
+    assert len(all_exported) == 87
     all_exported_names = {entry["name"] for entry in all_exported}
     assert _REMOVED_LEGACY_FE_TOOLS.isdisjoint(all_exported_names)
     assert _REMOVED_LEGACY_FE_TOOLS.isdisjoint(ro_names)
@@ -253,13 +253,14 @@ def test_release_gate_focus_capabilities_scoping_shrinks_native_tools(
     assert "wp_plan_plugin_updates" not in seo_names
 
 
-def test_release_gate_skill_loader_health_all_16_skills() -> None:
-    """P6 gate: list_skills() discovers and get_skill() loads all 16/16 skills/*/SKILL.md cleanly."""
+def test_release_gate_skill_loader_health_all_17_skills() -> None:
+    """P6 gate: list_skills() discovers and get_skill() loads all 17/17 skills/*/SKILL.md cleanly."""
     skill_dirs = sorted(p.parent.name for p in (REPO_ROOT / "skills").glob("*/SKILL.md"))
-    assert len(skill_dirs) == 16
+    assert len(skill_dirs) == 17
+    assert "nordic-localization" in skill_dirs
 
     listed = list_skills()
-    assert len(listed) == 16
+    assert len(listed) == 17
     assert [item["name"] for item in listed] == skill_dirs
 
     for skill_name in skill_dirs:

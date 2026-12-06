@@ -70,9 +70,10 @@ def test_skill_loader_list_get_truncate_and_zero_network(monkeypatch: pytest.Mon
     monkeypatch.setattr(socket, "create_connection", _forbid_socket)
 
     skills = list_skills()
-    assert len(skills) == 16
+    assert len(skills) == 17
     names = [s["name"] for s in skills]
     assert "wordpress-seo" in names
+    assert "nordic-localization" in names
     assert "web-research" in names
     assert "ecom-ops" in names
 
@@ -178,8 +179,9 @@ def test_wp_playbook_supports_topic_and_skill_progressive_loading(
     pb_list = tools.execute("wp_playbook", {"skill": "list"}, actor="jonatan")
     assert pb_list.data["ok"] is True
     assert pb_list.data["skill"] == "list"
-    assert pb_list.data["count"] == 16
+    assert pb_list.data["count"] == 17
     assert any(s["name"] == "web-research" for s in pb_list.data["skills"])
+    assert any(s["name"] == "nordic-localization" for s in pb_list.data["skills"])
 
     # skill="<name>" with truncation
     pb_skill = tools.execute(

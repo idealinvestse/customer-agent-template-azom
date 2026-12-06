@@ -3,7 +3,7 @@
  * Plugin Name: Azom Ops Bridge
  * Plugin URI:  https://azom.no
  * Description: Authenticated, fail-closed health, capabilities, diagnostics, file discovery, multilingual, cache, snapshot, plugin lifecycle, SEO/batch/redirect, staging safety, page upsert, async job, and atomic rollback bridge for AzomOps-Agent.
- * Version:     2.2.0
+ * Version:     2.3.0
  * Requires at least: 6.4
  * Requires PHP: 8.1
  * Author:      Azom Ops
@@ -17,7 +17,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('AZOM_OPS_BRIDGE_VERSION', '2.2.0');
+define('AZOM_OPS_BRIDGE_VERSION', '2.3.0');
 define('AZOM_OPS_BRIDGE_DIR', plugin_dir_path(__FILE__));
 
 require_once AZOM_OPS_BRIDGE_DIR . 'includes/class-auth.php';
@@ -30,6 +30,7 @@ require_once AZOM_OPS_BRIDGE_DIR . 'includes/class-seo.php';
 require_once AZOM_OPS_BRIDGE_DIR . 'includes/class-diagnostics.php';
 require_once AZOM_OPS_BRIDGE_DIR . 'includes/class-jobs.php';
 require_once AZOM_OPS_BRIDGE_DIR . 'includes/class-staging.php';
+require_once AZOM_OPS_BRIDGE_DIR . 'includes/class-i18n.php';
 
 register_activation_hook(__FILE__, [Azom_Ops_Bridge_Auth::class, 'install_table']);
 register_deactivation_hook(__FILE__, [Azom_Ops_Bridge_Ops::class, 'clear_maintenance_on_deactivation']);
@@ -410,6 +411,60 @@ add_action('rest_api_init', static function (): void {
     register_rest_route($namespace, '/pages/upsert', [
         'methods'             => WP_REST_Server::CREATABLE,
         'callback'            => [Azom_Ops_Bridge_Staging::class, 'handle_pages_upsert'],
+        'permission_callback' => [Azom_Ops_Bridge_Auth::class, 'verify_request'],
+    ]);
+
+    register_rest_route($namespace, '/i18n/elementor/list', [
+        'methods'             => WP_REST_Server::READABLE,
+        'callback'            => [Azom_Ops_Bridge_I18n::class, 'handle_elementor_list'],
+        'permission_callback' => [Azom_Ops_Bridge_Auth::class, 'verify_request'],
+    ]);
+
+    register_rest_route($namespace, '/i18n/elementor', [
+        'methods'             => WP_REST_Server::READABLE,
+        'callback'            => [Azom_Ops_Bridge_I18n::class, 'handle_elementor_get'],
+        'permission_callback' => [Azom_Ops_Bridge_Auth::class, 'verify_request'],
+    ]);
+
+    register_rest_route($namespace, '/i18n/elementor/apply', [
+        'methods'             => WP_REST_Server::CREATABLE,
+        'callback'            => [Azom_Ops_Bridge_I18n::class, 'handle_elementor_apply'],
+        'permission_callback' => [Azom_Ops_Bridge_Auth::class, 'verify_request'],
+    ]);
+
+    register_rest_route($namespace, '/i18n/site-strings', [
+        'methods'             => WP_REST_Server::READABLE,
+        'callback'            => [Azom_Ops_Bridge_I18n::class, 'handle_site_strings_get'],
+        'permission_callback' => [Azom_Ops_Bridge_Auth::class, 'verify_request'],
+    ]);
+
+    register_rest_route($namespace, '/i18n/site-strings/apply', [
+        'methods'             => WP_REST_Server::CREATABLE,
+        'callback'            => [Azom_Ops_Bridge_I18n::class, 'handle_site_strings_apply'],
+        'permission_callback' => [Azom_Ops_Bridge_Auth::class, 'verify_request'],
+    ]);
+
+    register_rest_route($namespace, '/i18n/packs', [
+        'methods'             => WP_REST_Server::READABLE,
+        'callback'            => [Azom_Ops_Bridge_I18n::class, 'handle_packs_get'],
+        'permission_callback' => [Azom_Ops_Bridge_Auth::class, 'verify_request'],
+    ]);
+
+    register_rest_route($namespace, '/i18n/packs/install', [
+        'methods'             => WP_REST_Server::CREATABLE,
+        'callback'            => [Azom_Ops_Bridge_I18n::class, 'handle_packs_install'],
+        'permission_callback' => [Azom_Ops_Bridge_Auth::class, 'verify_request'],
+    ]);
+
+    register_rest_route($namespace, '/i18n/catalog', [
+        'methods'             => WP_REST_Server::READABLE,
+        'callback'            => [Azom_Ops_Bridge_I18n::class, 'handle_catalog_get'],
+        'permission_callback' => [Azom_Ops_Bridge_Auth::class, 'verify_request'],
+    ]);
+
+    register_rest_route($namespace, '/i18n/catalog/apply', [
+        'methods'             => WP_REST_Server::CREATABLE,
+        'callback'            => [Azom_Ops_Bridge_I18n::class, 'handle_catalog_apply'],
         'permission_callback' => [Azom_Ops_Bridge_Auth::class, 'verify_request'],
     ]);
 });

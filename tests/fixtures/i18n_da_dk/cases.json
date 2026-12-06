@@ -1,0 +1,231 @@
+{
+  "schema_version": 1,
+  "locale": "da_DK",
+  "cases": [
+    {
+      "id": "golden_product_desc_carplay",
+      "mode": "validate_pair",
+      "content_kind": "product_desc",
+      "source": "<p>Oppgrader din <strong>VW Golf 7 (2013-2019)</strong> med trådløs Apple CarPlay og Android Auto på en 9\" QLED-skjerm (SKU: AZ-GOLF7-9Q). Enkel montering og rask levering fra lager.</p><ul><li>Trådløs Apple CarPlay &amp; Android Auto</li><li>Støtter original rattkontroll og ryggekamera</li><li>12V Plug &amp; Play med CAN-bus</li></ul>",
+      "candidate": "<p>Opgrader din <strong>VW Golf 7 (2013-2019)</strong> med trådløs Apple CarPlay og Android Auto på en 9\" QLED-skærm (SKU: AZ-GOLF7-9Q). Nem montering og hurtig levering fra lager.</p><ul><li>Trådløs Apple CarPlay &amp; Android Auto</li><li>Understøtter original ratbetjening og bakkamera</li><li>12V Plug &amp; Play med CAN-bus</li></ul>",
+      "expect_valid": true
+    },
+    {
+      "id": "golden_proper_noun_allowlist_citroen",
+      "mode": "validate_pair",
+      "content_kind": "product_desc",
+      "source": "<p>Passer til Citroën C4 og Škoda Octavia (2015-2020) med 2-DIN DAB+ og Bluetooth.</p>",
+      "candidate": "<p>Passer til Citroën C4 og Škoda Octavia (2015-2020) med 2-DIN DAB+ og Bluetooth.</p>",
+      "expect_valid": true
+    },
+    {
+      "id": "golden_po_printf_placeholder",
+      "mode": "validate_pair",
+      "content_kind": "po_entry",
+      "source": "Du har %1$d varer i handlekurven (%2$s inkl. MVA).",
+      "candidate": "Du har %1$d varer i indkøbskurven (%2$s inkl. 25 % moms).",
+      "expect_valid": true
+    },
+    {
+      "id": "golden_seo_title_and_alt",
+      "mode": "validate_pair",
+      "content_kind": "seo_title",
+      "source": "Trådløs Apple CarPlay skjerm til Volvo XC60 | Azom",
+      "candidate": "Trådløs Apple CarPlay skærm til Volvo XC60 | Azom",
+      "expect_valid": true
+    },
+    {
+      "id": "golden_legal_dk_2yr_reklamationsret",
+      "mode": "validate_pair",
+      "content_kind": "legal_page",
+      "source": "Kjøpsvilkår med angrerett og reklamasjonsrett.",
+      "candidate": "<p>Hos azom.dk (CVR-nr. 12345678) får du 14 dages fortrydelsesret efter Forbrugeraftaleloven og 2 års reklamationsret efter Købeloven. Alle priser er i DKK inkl. 25 % moms med hurtig levering via GLS, PostNord eller DAO.</p>",
+      "check_spec_invariance": false,
+      "expect_valid": true
+    },
+    {
+      "id": "mock_translate_product_html",
+      "mode": "mock_translate",
+      "content_kind": "product_desc",
+      "source": "<p>Trådløs Apple CarPlay skjerm for BMW E90 (2006-2011) med enkel montering, fri frakt og rask levering på 1–3 virkedager. Betal med Vipps eller Klarna.</p>",
+      "expect_valid": true
+    },
+    {
+      "id": "mock_translate_checkout_po",
+      "mode": "mock_translate",
+      "content_kind": "po_entry",
+      "source": "Legg i handlekurv — %1$s på lager, rask levering med Bring",
+      "expect_valid": true
+    },
+    {
+      "id": "trap_bokmal_skjerm_handlekurv",
+      "mode": "validate_pair",
+      "content_kind": "product_desc",
+      "source": "Legg skjerm i handlekurv med fri frakt.",
+      "candidate": "Læg skjerm i handlekurv med fri frakt.",
+      "expect_valid": false,
+      "expect_error_contains": "bokmal_leak:"
+    },
+    {
+      "id": "trap_false_friend_rask",
+      "mode": "validate_pair",
+      "content_kind": "product_desc",
+      "source": "Rask levering i hele landet.",
+      "candidate": "Rask levering i hele landet.",
+      "expect_valid": false,
+      "expect_error_contains": "false_friend:rask"
+    },
+    {
+      "id": "trap_false_friend_enkel",
+      "mode": "validate_pair",
+      "content_kind": "product_desc",
+      "source": "Enkel montering på 5 minutter.",
+      "candidate": "Enkel montering på 5 minutter.",
+      "expect_valid": false,
+      "expect_error_contains": "false_friend:enkel"
+    },
+    {
+      "id": "trap_swedish_taint_ae_oe",
+      "mode": "validate_pair",
+      "content_kind": "product_desc",
+      "source": "Trådløs CarPlay skjerm og enkel installasjon.",
+      "candidate": "Trådlös CarPlay skärm och nem installation.",
+      "expect_valid": false,
+      "expect_error_contains": "swedish_taint:"
+    },
+    {
+      "id": "trap_norwegian_5yr_reklamasjonsrett",
+      "mode": "validate_pair",
+      "content_kind": "legal_page",
+      "source": "5 års reklamasjonsrett etter Forbrukerkjøpsloven.",
+      "candidate": "Du har 5 års reklamasjonsrett efter Forbrukerkjøpsloven på azom.no.",
+      "check_spec_invariance": false,
+      "expect_valid": false,
+      "expect_error_contains": "market_leak:"
+    },
+    {
+      "id": "trap_voec_vipps_nok",
+      "mode": "validate_pair",
+      "content_kind": "product_desc",
+      "source": "Pris 1499 NOK, VOEC registrert, betal med Vipps.",
+      "candidate": "Pris 1499 NOK, VOEC-registreret, betal med Vipps.",
+      "expect_valid": false,
+      "expect_error_contains": "market_leak:"
+    },
+    {
+      "id": "trap_unresolved_cvr_placeholder",
+      "mode": "validate_pair",
+      "content_kind": "legal_page",
+      "source": "Org.nr 999888777",
+      "candidate": "<p>CVR-nr. {{AZOM_DK_CVR}} — 14 dages fortrydelsesret og 2 års reklamationsret.</p>",
+      "check_spec_invariance": false,
+      "expect_valid": false,
+      "expect_error_contains": "unresolved_market_placeholder:"
+    },
+    {
+      "id": "trap_printf_placeholder_dropped",
+      "mode": "validate_pair",
+      "content_kind": "po_entry",
+      "source": "Ordre %1$s sendt til %2$s",
+      "candidate": "Ordre %1$s er afsendt",
+      "expect_valid": false,
+      "expect_error_contains": "placeholder_mismatch:%2$s"
+    },
+    {
+      "id": "trap_html_tag_corrupted",
+      "mode": "validate_pair",
+      "content_kind": "product_desc",
+      "source": "<p>Apple CarPlay</p><ul><li>DAB+</li></ul>",
+      "candidate": "<p>Apple CarPlay DAB+</p>",
+      "expect_valid": false,
+      "expect_error_contains": "html_open_tags_mismatch"
+    },
+    {
+      "id": "trap_spec_model_year_altered",
+      "mode": "validate_pair",
+      "content_kind": "product_desc",
+      "source": "Passer til Audi A4 B8 (2009-2015) med 10.25\" skærm og 64GB.",
+      "candidate": "Passer til Audi A4 B8 (2008-2020) med 10.25\" skærm og 128GB.",
+      "expect_valid": false,
+      "expect_error_contains": "spec_missing_or_altered:"
+    },
+    {
+      "id": "trap_glossary_dnt_lost",
+      "mode": "validate_pair",
+      "content_kind": "product_desc",
+      "source": "Leveres med Apple CarPlay og CAN-bus modul.",
+      "candidate": "Leveres med Æble BilSpil og styringsmodul.",
+      "expect_valid": false,
+      "expect_error_contains": "glossary_dnt_lost:Apple CarPlay"
+    },
+    {
+      "id": "pricing_omnibus_strip_sale_nok_to_dkk",
+      "mode": "pricing_omnibus",
+      "product": {
+        "id": "101",
+        "sku": "AZ-CP-900",
+        "regular_price": "2490",
+        "sale_price": "1990"
+      },
+      "fx_rate": 0.65,
+      "rounding": "nearest_10_minus_1",
+      "clear_sale_on_launch": true,
+      "expected_regular_price": "1619",
+      "expected_sale_price": null,
+      "expected_sale_stripped": true
+    },
+    {
+      "id": "pricing_day2_locked_regular_price",
+      "mode": "pricing_omnibus",
+      "product": {
+        "id": "102",
+        "sku": "AZ-CP-901",
+        "regular_price": "2990",
+        "sale_price": ""
+      },
+      "fx_rate": 0.65,
+      "rounding": "nearest_10_minus_1",
+      "clear_sale_on_launch": true,
+      "locked_fields": ["regular_price"],
+      "expected_regular_price": null,
+      "expected_sale_price": null,
+      "expected_sale_stripped": false
+    },
+    {
+      "id": "trap_bokmal_postposed_possessive",
+      "mode": "validate_pair",
+      "content_kind": "product_desc",
+      "source": "Oppgrader bilen din med CarPlay.",
+      "candidate": "Opgrader bilen din med CarPlay.",
+      "expect_valid": false,
+      "expect_error_contains": "bokmal_postposed_possessive:"
+    },
+    {
+      "id": "trap_bokmal_high_freq_veldig_gjor",
+      "mode": "validate_pair",
+      "content_kind": "product_desc",
+      "source": "Dette gjør det veldig enkelt for deg.",
+      "candidate": "Dette gjør det veldig nemt for deg.",
+      "expect_valid": false,
+      "expect_error_contains": "bokmal_leak:"
+    },
+    {
+      "id": "trap_html_href_tampered",
+      "mode": "validate_pair",
+      "content_kind": "page_html",
+      "source": "<p>Se <a href=\"/butikk/carplay/\">utvalget</a>.</p>",
+      "candidate": "<p>Se <a href=\"https://evil.example/phish\">udvalget</a>.</p>",
+      "expect_valid": false,
+      "expect_error_contains": "html_href_mismatch"
+    },
+    {
+      "id": "trap_spec_resolution_and_bluetooth_altered",
+      "mode": "validate_pair",
+      "content_kind": "product_desc",
+      "source": "1920x720 IPS med Bluetooth 5.3, Android 13 og Wi-Fi 6.",
+      "candidate": "1280x720 IPS med Bluetooth 4.2, Android 11 og Wi-Fi 5.",
+      "expect_valid": false,
+      "expect_error_contains": "spec_missing_or_altered:1920x720"
+    }
+  ]
+}

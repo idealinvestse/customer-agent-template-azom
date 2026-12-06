@@ -53,10 +53,10 @@ def test_packager_includes_class_seo_and_passes_static_audit() -> None:
         names = set(zf.namelist())
         assert "azom-ops-bridge/includes/class-seo.php" in names
         main_src = zf.read("azom-ops-bridge/azom-ops-bridge.php").decode("utf-8")
-        assert "Version:     2.2.0" in main_src
-        assert "AZOM_OPS_BRIDGE_VERSION', '2.2.0'" in main_src
+        assert "Version:     2.3.0" in main_src
+        assert "AZOM_OPS_BRIDGE_VERSION', '2.3.0'" in main_src
         readme_src = zf.read("azom-ops-bridge/readme.txt").decode("utf-8")
-        assert "Stable tag: 2.2.0" in readme_src
+        assert "Stable tag: 2.3.0" in readme_src
 
 
 def test_php_plugin_v120_seo_routes_and_security_invariants() -> None:
@@ -583,3 +583,78 @@ def test_b1_06_s1_04_s1_12_seo_rollback_diff_draft_slug_content_and_live_drift(
     assert rb_prod.data["transport"] == "woo_rest"
     assert woo.get_product("501")["description"] == "<p>Gammal</p>"
     assert woo.get_product("501")["short_description"] == "Gammal kort"
+
+
+def test_rollback_service_term_seo_meta_taxonomy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AZOM_USE_MOCK", "1")
+    monkeypatch.setenv("AZOM_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("AZOM_SEO_KILL", raising=False)
+    monkeypatch.delenv("AZOM_WP_DEPLOY_KILL", raising=False)
+
+    tr = InMemoryWpBridgeTransport(site_id="mock-staging", base_url="https://staging.example.test")
+    tr.seo_entities_store[("term", 42)] = {
+        "object_type": "term",
+        "object_id": 42,
+        "taxonomy": "product_tag",
+        "title": "Trådløs",
+        "slug": "traadloes",
+        "excerpt": "Original tag",
+        "meta_title": "Original Tag Title",
+        "meta_description": "Original Tag Desc",
+        "focus_keyphrase": "",
+        "canonical": "",
+        "robots": "index,follow",
+        "og_title": "",
+        "og_description": "",
+        "schema_type": "",
+    }
+    bc = WpBridgeClient(site_id="mock-staging", transport=tr)
+    ledger = ChangeLedger(data_dir=tmp_path)
+    svc = ChangeRollbackService(data_dir=tmp_path)
+
+    bc.seo_update_meta(
+        change_id="chg-term-1",
+        object_type="term",
+        object_id=42,
+        taxonomy="product_tag",
+        fields={"meta_title": "Ny Dansk Tag Titel"},
+    )
+    row = ledger.record_change(
+        site_id="mock-staging",
+        environment="staging",
+        category="seo_meta",
+        transport="bridge",
+        actor="oscar",
+        summary="Uppdaterade product_tag SEO-meta",
+        target_ref="term:42",
+        before_data={
+            "object_type": "term",
+            "object_id": 42,
+            "taxonomy": "product_tag",
+            "meta_title": "Original Tag Title",
+        },
+        after_data={
+            "object_type": "term",
+            "object_id": 42,
+            "taxonomy": "product_tag",
+            "meta_title": "Ny Dansk Tag Titel",
+        },
+        metadata={"object_type": "term", "object_id": 42, "taxonomy": "product_tag"},
+    )
+
+    prev = svc.preview_rollback("mock-staging", row["change_id"], actor="oscar", bridge_client=bc)
+    assert prev["ok"] is True
+    assert prev["can_rollback"] is True
+    assert prev["drift_detected"] is False
+
+    rb = svc.execute_rollback(
+        "mock-staging",
+        row["change_id"],
+        actor="oscar",
+        expected_before_sha256=row["before_sha256"],
+        bridge_client=bc,
+    )
+    assert rb.ok is True
+    assert tr.seo_entities_store[("term", 42)]["meta_title"] == "Original Tag Title"

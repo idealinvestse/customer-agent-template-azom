@@ -1,0 +1,121 @@
+# Versioned Danish (da-DK) Car-Tech / CarPlay E-Commerce Glossary & Style Guide.
+# Dynamically injected per item so system prompts stay compact and cacheable.
+
+schema_version: 1
+version: "1.0"
+source_lang: nb
+target_lang: da
+locale: da_DK
+
+style_rules:
+  - "Skriv naturligt, idiomatisk dansk rettet mod danske bilister — aldrig ordret bokmål eller svensk-påvirket dansk."
+  - "Brug uformelt tiltaleform: du, dig, din, dit, dine."
+  - "Brug dansk tal- og valutaformat: punktum som tusindtalsseparator (1.499 kr.), komma som decimalseparator (10,25 tommer) og '25 % moms'."
+  - "Oversæt aldrig tekniske mærkenavne, bilmodeller, årgange, chassis-koder, SKU'er eller fysiske mål."
+  - "Opfind aldrig bilkompatibilitet, specifikationer, certificeringer eller garantier, som ikke fremgår af kildeteksten."
+  - "Brug dansk e-handelsterminologi: 'webshop', 'indkøbskurv'/'kurv', 'Læg i kurv', 'Gå til betaling', 'fri fragt', 'hverdage', 'fortrydelsesret', 'reklamationsret'."
+
+do_not_translate:
+  - "Apple CarPlay"
+  - "CarPlay"
+  - "Android Auto"
+  - "DAB+"
+  - "Bluetooth"
+  - "QLED"
+  - "IPS"
+  - "1-DIN"
+  - "2-DIN"
+  - "CAN-bus"
+  - "OEM"
+  - "ISO-stik"
+  - "Plug & Play"
+  - "Azom"
+  - "USB-C"
+  - "HDMI"
+  - "Wi-Fi"
+  - "GPS"
+
+# Preferred mappings from Norwegian (nb) / Swedish (sv) terms to idiomatic Danish (da).
+preferred_terms:
+  skjerm: "skærm"
+  skärm: "skærm"
+  spiller: "bilradio"
+  bilspiller: "bilradio"
+  enhet: "enhed"
+  ryggekamera: "bakkamera"
+  backkamera: "bakkamera"
+  rattkontroll: "ratbetjening"
+  rattknapper: "ratbetjening"
+  årsmodell: "årgang"
+  årsmodeller: "årgange"
+  enkel montering: "nem montering"
+  rask levering: "hurtig levering"
+  snabb leverans: "hurtig levering"
+  frakt: "fragt"
+  fri frakt: "fri fragt"
+  leveranse: "levering"
+  handlekurv: "indkøbskurv"
+  varukorg: "indkøbskurv"
+  legg i handlekurv: "Læg i kurv"
+  gå til kassen: "Gå til betaling"
+  nettbutikk: "webshop"
+  virkedager: "hverdage"
+  vardagar: "hverdage"
+  kjøpsvilkår: "handelsbetingelser"
+  köpvillkor: "handelsbetingelser"
+  angrerett: "fortrydelsesret"
+  ångerrätt: "fortrydelsesret"
+  reklamasjonsrett: "reklamationsret"
+  reklamationsrätt: "reklamationsret"
+  utsolgt: "udsolgt"
+  på lager: "på lager"
+  tilkobling: "tilslutning"
+  spørsmål: "spørgsmål"
+  kjøp: "køb"
+  utvalg: "udvalg"
+  åpne: "åbne"
+  sjekk: "tjek"
+  velg: "vælg"
+  brukervennlig: "brugervenlig"
+  funksjoner: "funktioner"
+  butikk: "butik"
+
+# High-impact NO/SV -> DA false friends that corrupt Danish copy if copied literally.
+false_friends:
+  rask:
+    source_lang: nb
+    source_meaning: "fast / quick"
+    da_meaning: "healthy / well"
+    use_instead: "hurtig"
+  enkel:
+    source_lang: nb
+    source_meaning: "easy"
+    da_meaning: "simple / plain"
+    use_instead: "nem"
+  rar:
+    source_lang: nb
+    source_meaning: "strange / weird"
+    da_meaning: "nice / pleasant"
+    use_instead: "mærkelig / usædvanlig"
+  anledning:
+    source_lang: sv
+    source_meaning: "reason / cause"
+    da_meaning: "occasion"
+    use_instead: "årsag / grund"
+  støtte:
+    source_lang: nb
+    source_meaning: "device/feature support"
+    da_meaning: "support / aid (often awkward for tech specs)"
+    use_instead: "understøtter / understøttelse"
+
+# Allowed proper nouns that may contain ä/ö without tripping the Swedish-taint guard.
+proper_noun_allowlist:
+  - "Citroën"
+  - "Škoda"
+  - "Kärcher"
+  - "Köln"
+  - "München"
+  - "Nürnberg"
+  - "Öhlins"
+  - "Björn"
+  - "Göteborg"

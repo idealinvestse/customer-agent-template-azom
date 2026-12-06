@@ -654,6 +654,7 @@ def format_wp_capabilities_lines() -> str:
     web_research_tools = ", ".join(TOOL_CAPABILITIES.get("web_research", ()))
     seo_tools = ", ".join(TOOL_CAPABILITIES.get("seo", ()))
     shop_intel_tools = ", ".join(TOOL_CAPABILITIES.get("shop_intel", ()))
+    i18n_tools = ", ".join(TOOL_CAPABILITIES.get("i18n", ()))
     lines = [
         f"• WordPress-drift & kodanalys (/wp use <site-id>): {drift_tools}",
         f"• Isolerade wr-*-arbetsytor: {workspace_tools}",
@@ -666,6 +667,8 @@ def format_wp_capabilities_lines() -> str:
         lines.append(f"• SEO Studio & länkpaket (/seo): {seo_tools}")
     if shop_intel_tools:
         lines.append(f"• Butiksintelligens (/shop-intel): {shop_intel_tools}")
+    if i18n_tools:
+        lines.append(f"• Nordisk lokalisering & staging-i18n: {i18n_tools}")
     return "\n".join(lines)
 
 

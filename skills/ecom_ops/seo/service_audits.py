@@ -39,6 +39,7 @@ from ecom_ops.seo.technical import (
 from ecom_ops.wp_ops.config import is_mock_mode
 
 if TYPE_CHECKING:
+    from ecom_ops.seo.market_map import MarketSyncMap
     from ecom_ops.wp_ops.models import Site
 
 _MAX_LIVE_HREFLANG_FETCHES = 5
@@ -684,11 +685,65 @@ class SeoAuditsMixin:
         site: Site,
         *,
         market_pages: dict[str, Any] | None = None,
+        site_ids: dict[str, str] | None = None,
+        market_map: MarketSyncMap | None = None,
     ) -> dict[str, Any]:
         parity_fn = _svc_attr("audit_nordic_parity_matrix", audit_nordic_parity_matrix)
+        translations_map: dict[str, dict[str, str]] | None = None
+        if market_map is not None and hasattr(market_map, "export_hreflang_map"):
+            exported = market_map.export_hreflang_map(key_format="short")
+            if exported:
+                translations_map = exported
+
         if market_pages is not None:
-            result = parity_fn(market_pages)
+            result = parity_fn(market_pages, translations=translations_map)
             return {"ok": True, "site_id": site.id, **result}
+
+        if site_ids:
+            pages_map: dict[str, list[dict[str, Any]]] = {}
+            entity_key_by_site_obj: dict[tuple[str, str, str], str] = {}
+            if market_map is not None and hasattr(market_map, "list_mappings"):
+                for mrow in market_map.list_mappings():
+                    gkey = (
+                        f"sku:{mrow['sku'].lower()}"
+                        if mrow.get("sku")
+                        else f"{mrow['source_type']}:{mrow['source_id']}"
+                    )
+                    entity_key_by_site_obj[
+                        (mrow["source_site_id"], mrow["source_type"], str(mrow["source_id"]))
+                    ] = gkey
+                    entity_key_by_site_obj[
+                        (mrow["target_site_id"], mrow["source_type"], str(mrow["target_id"]))
+                    ] = gkey
+
+            for raw_mkt, sid in site_ids.items():
+                mkt = _svc_attr("normalize_market", normalize_market)(raw_mkt)
+                mkt_site = self._resolve_site(str(sid), market=mkt)
+                _ov, entities, _media, _cats, _srcs = self._load_entities_and_media(
+                    mkt_site, market=mkt, limit=200, object_type="all"
+                )
+                bucket: list[dict[str, Any]] = []
+                for ent in entities:
+                    otype = str(ent.get("object_type") or "")
+                    oid = str(ent.get("object_id") or "")
+                    mapped_key = entity_key_by_site_obj.get((mkt_site.id, otype, oid), "")
+                    page_row: dict[str, Any] = {
+                        "url": str(ent.get("url") or ""),
+                        "slug": str(ent.get("slug") or ""),
+                        "title": str(ent.get("title") or ""),
+                        "meta_title": str(ent.get("meta_title") or ""),
+                        "meta_description": str(ent.get("meta_description") or ""),
+                        "text": str(ent.get("excerpt") or ""),
+                    }
+                    if mapped_key:
+                        page_row["key"] = mapped_key
+                    if ent.get("price_currency"):
+                        page_row["price_currency"] = str(ent["price_currency"])
+                    bucket.append(page_row)
+                pages_map[mkt] = bucket
+
+            result = parity_fn(pages_map, translations=translations_map)
+            return {"ok": True, "site_id": site.id, "site_ids": dict(site_ids), **result}
 
         pages_map: dict[str, list[dict[str, Any]]]
         if _svc_attr("is_mock_mode", is_mock_mode)():
@@ -773,7 +828,7 @@ class SeoAuditsMixin:
                             {"key": "/", "url": alt_res.get("final_url") or hl_url, "html": alt_res["text"]}
                         )
 
-        result = parity_fn(pages_map)
+        result = parity_fn(pages_map, translations=translations_map)
         return {"ok": True, "site_id": site.id, **result}
 
     def run_nordic_parity(
@@ -782,11 +837,18 @@ class SeoAuditsMixin:
         *,
         actor: str = "jonatan",
         market_pages: dict[str, Any] | None = None,
+        site_ids: dict[str, str] | None = None,
+        market_map: MarketSyncMap | None = None,
     ) -> dict[str, Any]:
-        """Audit SE/NO/DK market parity (translations, Swedish leaks, currency, hreflang)."""
+        """Audit SE/NO/DK market parity (translations, Swedish/Norwegian leaks, currency, hreflang)."""
         actor_obj = _svc_attr("require_seo_read", require_seo_read)(actor)
         site = self._resolve_site(site_id)
-        res = self._run_nordic_parity_internal(site, market_pages=market_pages)
+        res = self._run_nordic_parity_internal(
+            site,
+            market_pages=market_pages,
+            site_ids=site_ids,
+            market_map=market_map,
+        )
         _svc_attr("log_action", log_action)(
             actor=actor_obj.name,
             action="seo_nordic_parity_run",

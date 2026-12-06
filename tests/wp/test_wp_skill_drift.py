@@ -157,9 +157,10 @@ def test_wp_docs_and_skills_byte_limits_match_code() -> None:
     assert "10 `PLAYBOOK_TOPICS`" not in wp_ops_text
 
 
-def test_all_16_skill_cards_have_valid_frontmatter_and_loader_coverage() -> None:
+def test_all_17_skill_cards_have_valid_frontmatter_and_loader_coverage() -> None:
     skill_dirs = sorted(p.parent.name for p in (ROOT / "skills").glob("*/SKILL.md"))
-    assert len(skill_dirs) == 16
+    assert len(skill_dirs) == 17
+    assert "nordic-localization" in skill_dirs
     loaded = list_skills()
     assert [item["name"] for item in loaded] == skill_dirs
     for item in loaded:
@@ -177,17 +178,18 @@ def test_guardrails_and_ecom_ops_match_exact_tool_registry_counts() -> None:
         len(READ_ONLY_TOOLS),
         len(PARALLEL_SAFE_TOOLS),
         shared_count,
-    ) == (80, 73, 17, 48, 48, 10)
+    ) == (87, 80, 17, 52, 52, 10)
 
     guardrails = GUARDRAILS_DOC.read_text(encoding="utf-8")
     ecom_skill = (ROOT / "skills" / "ecom-ops" / "SKILL.md").read_text(encoding="utf-8")
 
     for text, label in ((guardrails, "WP_SKILL_GUARDRAILS.md"), (ecom_skill, "ecom-ops/SKILL.md")):
-        assert "80" in text, f"{label} missing total TOOL_REGISTRY count 80"
-        assert "73" in text, f"{label} missing ALL_FILE_TOOLS count 73"
+        assert "87" in text, f"{label} missing total TOOL_REGISTRY count 87"
+        assert "80" in text, f"{label} missing ALL_FILE_TOOLS count 80"
         assert "17" in text, f"{label} missing WP_TOOL_NAMES count 17"
-        assert "48" in text, f"{label} missing READ_ONLY/PARALLEL_SAFE count 48"
+        assert "52" in text, f"{label} missing READ_ONLY/PARALLEL_SAFE count 52"
         assert "wp_staging_status" in text, f"{label} missing wp_staging_status"
+        assert "wp_i18n_discover" in text, f"{label} missing wp_i18n_discover"
         assert "79`" not in text and "(**79**" not in text, f"{label} still has stale 79 tool count"
         assert "81`" not in text and "(**81**" not in text, f"{label} still has stale 81 tool count"
         assert "84`" not in text and "(**84**" not in text, f"{label} still has stale 84 tool count"

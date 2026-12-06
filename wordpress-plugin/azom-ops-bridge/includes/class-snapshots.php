@@ -750,6 +750,9 @@ final class Azom_Ops_Bridge_Snapshots {
             if (($snap_data['kind'] ?? '') === 'page') {
                 return self::rollback_page_snapshot($change_id, $snap_data, $payload);
             }
+            if (in_array((string) ($snap_data['kind'] ?? ''), ['elementor', 'site_strings', 'i18n_catalog'], true) && class_exists('Azom_Ops_Bridge_I18n')) {
+                return Azom_Ops_Bridge_I18n::rollback_snapshot($change_id, $snap_data, $payload);
+            }
             if (empty($snap_data['files']) || !is_array($snap_data['files'])) {
                 return self::error_response('snapshot_corrupt', 'Local snapshot is unreadable or corrupt.', 500);
             }

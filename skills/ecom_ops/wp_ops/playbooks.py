@@ -34,6 +34,8 @@ PLAYBOOK_TOPICS: tuple[str, ...] = (
     "seo_link_packages",
     "shop_intel_learning",
     "shop_intel_security_drift",
+    "i18n_market_localization",
+    "i18n_staging_verification",
 )
 
 PLAYBOOKS: dict[str, dict[str, Any]] = {
@@ -649,6 +651,65 @@ PLAYBOOKS: dict[str, dict[str, Any]] = {
             "Påstå aldrig att en live-sajt skannats när körningen har provenance='mock'.",
         ],
     },
+    "i18n_market_localization": {
+        "topic": "i18n_market_localization",
+        "title": "Nordisk marknadslokalisering & dansk totalöversättning (azom.no -> staging.azom.dk)",
+        "summary": (
+            "Styr hela Wave 0–5-flödet för marknadskloning och målmedveten dansk totalöversättning "
+            "(katalog, Elementor, menyer, widgets, e-post, gettext-kataloger, SEO och priser i DKK) "
+            "mot isolerad staging med Stage 1/2-validering, Omnibus-spärr och mänsklig granskning."
+        ),
+        "steps": [
+            "Wave 0–1 (Preflight & Discover): Verifiera staging-säkerhet med wp_staging_status (safe_for_staging_deploy=true, staging-guard aktiv, norska ordrar/PII hårdrensade via bin/wp-market-clone.sh) och inventera alla sajtytor med wp_i18n_discover och wp_i18n_scan_assets.",
+            "Wave 2 (Planera, översätt & självreparera): Skapa lokaliseringsjobb med wp_i18n_plan_wave och kör segmenterad Pass A/B-översättning + deterministisk NOK->DKK-prissättning (rensa kopierad sale_price enligt EU Omnibus) + Stage 1/2 QA-loop med wp_i18n_run_wave.",
+            "Wave 3–4 (Länkomskrivning & Staged Apply): Applicera godkända objekt enbart mot staging-spegeln med wp_i18n_apply_staging (MarketSyncMap-länkomskrivning, 301-omdirigeringar, Change Vault batch_id via wp_change_history) och kontrollera status med wp_i18n_status.",
+            "Wave 5 (Verifiera, mänsklig granskning & Day-2-lås): Kör sluten verifiering med wp_i18n_verify_staging tills konvergens, exportera 100 % obligatorisk granskning + 15 % stickprov, lås godkända fält (human_locked / field_locks_json) och överlåt go-live cutover till Oscar.",
+        ],
+        "tools": [
+            "wp_staging_status",
+            "wp_i18n_discover",
+            "wp_i18n_plan_wave",
+            "wp_i18n_run_wave",
+            "wp_i18n_apply_staging",
+            "wp_i18n_verify_staging",
+            "wp_i18n_status",
+            "wp_i18n_scan_assets",
+            "wp_change_history",
+        ],
+        "anti_patterns": [
+            "Översätt aldrig norska lagtexter ordagrant (5 års reklamasjonsrett / Forbrukerkjøpsloven / VOEC) — använd alltid de danska mallarna (2 års reklamationsret / Købeloven / Forbrugeraftaleloven).",
+            "Kör aldrig direkt push eller produktions-cutover (--unharden-for-prod) autonomt från chatten — all automatisk översättning stannar på staging.azom.dk tills Oscar godkänner och skiftar över.",
+            "Skriv aldrig över mänskligt låsta danska texter eller priser vid Day-2-synk, och behåll aldrig kopierade norska sale_price-värden vid lansering (Omnibus-brott).",
+        ],
+    },
+    "i18n_staging_verification": {
+        "topic": "i18n_staging_verification",
+        "title": "Sluten verifiering av dansk staging & restläckagekontroll (staging.azom.dk)",
+        "summary": (
+            "Verifiera efter applicering att staging.azom.dk är helt dansk och lanseringsklar "
+            "utan kvarvarande bokmål, svenska, NOK, azom.no-länkar, Vipps/Bring eller trasiga kanarievägar."
+        ),
+        "steps": [
+            "Bekräfta med wp_staging_status att staging-säkerhet (noindex, e-post-sink, avväpnade betalgateways) och lokala kanariesvar på /, /butik/, /kurv/, /kasse/ är gröna.",
+            "Kör sluten verifiering med wp_i18n_verify_staging och komplettera med wp_seo_audit(scope='parity') och wp_fetch_page_html för att hitta restläckor av bokmål (t.ex. rask/enkel/ryggekamera/bilen din), svenska, NOK, MVA, org.nr, 5 års reklamasjonsrett, Vipps/Bring eller oomskrivna azom.no-länkar.",
+            "Kontrollera med wp_i18n_scan_assets att visuella banners och PDF-manualer med inbakad norsk text är listade i media_localization_manifest för manuell designlokalisering.",
+            "Följ jobb- och våghistorik med wp_i18n_status, kör riktad nästa våg med wp_i18n_run_wave tills läckage och olösta länkar är 0, och rapportera tydligt underlag till Jonatan och Oscar inför go-live.",
+        ],
+        "tools": [
+            "wp_staging_status",
+            "wp_i18n_verify_staging",
+            "wp_i18n_scan_assets",
+            "wp_i18n_status",
+            "wp_i18n_run_wave",
+            "wp_seo_audit",
+            "wp_fetch_page_html",
+            "wp_change_history",
+        ],
+        "anti_patterns": [
+            "Förklara aldrig azom.dk lanseringsklar utan att ha kontrollerat bokmålsläckor, olösta azom.no-länkar, CVR-nr, moms (25 %), Omnibus-priser och danska cache-bypass-vägar (/kurv/, /kasse/, /min-konto/).",
+            "Ta aldrig bort staging-guard eller Basic Auth innan Oscar och Jonatan verifierat staging manuellt.",
+        ],
+    },
 }
 
 _MIN_MATCH_SCORE = 2
@@ -785,6 +846,19 @@ _TOPIC_RULES: dict[str, tuple[tuple[re.Pattern[str], int], ...]] = {
         (re.compile(r"\b(?:staging-?kopia\w*|staging\s+mirror|4-?stegs(?:fl[öo]de|pipeline)?)\b", re.I), 5),
         (re.compile(r"\b(?:promover\w*|promote\s+to\s+prod(?:uction)?|wp\s+promote)\b", re.I), 5),
         (re.compile(r"\b(?:godk[äa]nn\s+staging|staging[\s_-]?sign[\s_-]?off|skicka\s+till\s+staging|filparitet|staging[\s_-]?s[äa]kerhet)\b", re.I), 4),
+    ),
+    "i18n_market_localization": (
+        (re.compile(r"wp_i18n_discover|wp_i18n_plan_wave|wp_i18n_run_wave|wp_i18n_apply_staging|\bi18n-[a-f0-9]{4,12}\b", re.I), 5),
+        (re.compile(r"\b(?:azom\.dk|staging\.azom\.dk|da_DK|da-DK|wp-market-clone|wp-i18n-sync|i18n-eval)\b", re.I), 5),
+        (re.compile(r"\b(?:total[öo]vers[äa]tt\w*|marknadslokaliser\w*|dansk(?:a)?\s+(?:butik\w*|version\w*|[öo]vers[äa]ttning\w*)|market\s+localization)\b", re.I), 5),
+        (re.compile(r"\b(?:[öo]vers[äa]tt\w*\s+(?:hela\s+)?(?:sajten|butiken|sidan|temat)|bokm[åa]l\s*->\s*dansk\w*|omnibus|nok\s*->\s*dkk)\b", re.I), 4),
+        (re.compile(r"\b(?:gettext|lokalisering\w*|localization|nordic-localization)\b", re.I), 3),
+    ),
+    "i18n_staging_verification": (
+        (re.compile(r"wp_i18n_verify_staging|wp_i18n_scan_assets|wp_i18n_status", re.I), 6),
+        (re.compile(r"\b(?:bokm[åa]lsl[äa]ck\w*|norsk\w*\s+l[äa]ck\w*|parity_norwegian_leak|restl[äa]ck\w*|readiness_score|media_localization_manifest)\b", re.I), 5),
+        (re.compile(r"\b(?:(?:verifiera|kontrollera|granska)\s+(?:dansk\w*|staging\.azom\.dk|lokalisering\w*)|retranslate_flagged|scan-assets)\b", re.I), 6),
+        (re.compile(r"\b(?:kvarvarande\s+(?:nok|azom\.no|norsk\w*)|ol[öo]sta\s+(?:k[äa]ll)?l[äa]nkar|unresolved_source_links|lanseringsklar\w*\s+dk|dk\s+readiness)\b", re.I), 5),
     ),
 }
 

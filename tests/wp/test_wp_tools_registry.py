@@ -40,14 +40,14 @@ from ecom_ops.wp_ops.tools.registry import (
 
 
 def test_registry_completeness_and_derived_sets() -> None:
-    assert len(TOOL_REGISTRY) == 80
+    assert len(TOOL_REGISTRY) == 87
     assert len(WP_TOOL_SCHEMAS) == 17
     assert len(WP_TOOL_NAMES) == 17
     assert FILE_TOOL_NAMES == LEGACY_FILE_TOOL_NAMES
     assert len(FILE_TOOL_NAMES) == 16
-    assert len(EXTRA_FILE_TOOLS) == 57
-    assert len(ALL_FILE_TOOLS) == 73
-    assert len(FILE_TOOL_SCHEMAS) == 73
+    assert len(EXTRA_FILE_TOOLS) == 64
+    assert len(ALL_FILE_TOOLS) == 80
+    assert len(FILE_TOOL_SCHEMAS) == 80
     assert WP_TOOL_NAMES | ALL_FILE_TOOLS == frozenset(TOOL_REGISTRY)
     assert ALL_FILE_TOOLS == frozenset(FILE_TOOL_SCHEMAS)
     assert "wp_staging_status" in WP_TOOL_NAMES
@@ -60,8 +60,8 @@ def test_registry_completeness_and_derived_sets() -> None:
     assert len(TOOL_CAPABILITIES["fe_plan"]) == 3
     assert len(WORKSPACE_TOOLS) == 18
     assert len(WORKSPACE_MUTATING_TOOLS) == 10
-    assert len(READ_ONLY_TOOLS) == 48
-    assert len(PARALLEL_SAFE_TOOLS) == 48
+    assert len(READ_ONLY_TOOLS) == 52
+    assert len(PARALLEL_SAFE_TOOLS) == 52
     assert "wp_staging_status" in READ_ONLY_TOOLS
     assert "wp_staging_status" in PARALLEL_SAFE_TOOLS
     assert PARALLEL_SAFE_TOOLS & WORKSPACE_MUTATING_TOOLS == set()
@@ -149,12 +149,34 @@ def test_registry_completeness_and_derived_sets() -> None:
         "wp_shop_intel_query",
         "wp_shop_intel_security_audit",
     }
+    i18n_tools = {
+        "wp_i18n_discover",
+        "wp_i18n_status",
+        "wp_i18n_verify_staging",
+        "wp_i18n_scan_assets",
+        "wp_i18n_plan_wave",
+        "wp_i18n_run_wave",
+        "wp_i18n_apply_staging",
+    }
+    assert set(TOOL_CAPABILITIES["i18n"]) == i18n_tools
+    assert i18n_tools.issubset(UNTRUSTED_OUTPUT_TOOLS)
+    assert {
+        "wp_i18n_discover",
+        "wp_i18n_status",
+        "wp_i18n_verify_staging",
+        "wp_i18n_scan_assets",
+    }.issubset(READ_ONLY_TOOLS)
+    assert {
+        "wp_i18n_plan_wave",
+        "wp_i18n_run_wave",
+        "wp_i18n_apply_staging",
+    }.isdisjoint(READ_ONLY_TOOLS)
 
-    # Capability groups cover all 80 tools without duplicates
+    # Capability groups cover all 87 tools without duplicates
     cap_union: list[str] = []
     for tools_in_group in TOOL_CAPABILITIES.values():
         cap_union.extend(tools_in_group)
-    assert len(cap_union) == len(set(cap_union)) == 80
+    assert len(cap_union) == len(set(cap_union)) == 87
 
     # Upgraded schemas: mu_plugin kind + 7 scaffold templates
     for tool_name in (

@@ -44,6 +44,16 @@ _SWEDISH_LEAK_RE = re.compile(
     re.I,
 )
 
+# High-signal Bokmål / Norway-only terms that are not valid Danish
+_NORWEGIAN_LEAK_RE = re.compile(
+    r"\b(handlekurv|nettbutikk|butikk|kj[øo]p|kj[øo]pe|kj[øo]per|angrerett|kj[øo]psvilk[åa]r|"
+    r"skjerm|skjermer|ryggekamera|virkedager|frakt|fraktfritt|personvern|sp[øo]rsm[åa]l|"
+    r"velge|brukervennlig|vipps|norge|org\.?\s*nr)\b",
+    re.I,
+)
+# Case-sensitive NOK check so valid Danish adverb "nok" ("enough") never false-positives
+_NORWEGIAN_CURRENCY_LEAK_RE = re.compile(r"\bNOK\b")
+
 _ORIG_PINNED_HTTPS_REQUEST = pinned_https_request
 _ORIG_IS_MOCK_MODE = is_mock_mode
 _ORIG_NORMALIZE_MARKET = normalize_market
@@ -831,6 +841,7 @@ def audit_nordic_parity_matrix(
 
     missing_translations = 0
     swedish_leaks = 0
+    norwegian_leaks = 0
     wrong_currency = 0
 
     for pkey in all_keys:
@@ -907,6 +918,7 @@ def audit_nordic_parity_matrix(
 
             # Swedish word leaks on NO/DK
             leaks: list[str] = []
+            no_leaks: list[str] = []
             if mkt in {"no", "dk"}:
                 combined_copy = f"{title} {meta_title} {meta_desc} {body_text}"
                 leaks = sorted({m.group(1).lower() for m in _SWEDISH_LEAK_RE.finditer(combined_copy)})
@@ -924,6 +936,25 @@ def audit_nordic_parity_matrix(
                             fix_type="seo_meta",
                         ).to_dict()
                     )
+                if mkt == "dk":
+                    no_hits = {m.group(1).lower() for m in _NORWEGIAN_LEAK_RE.finditer(combined_copy)}
+                    if _NORWEGIAN_CURRENCY_LEAK_RE.search(combined_copy):
+                        no_hits.add("NOK")
+                    no_leaks = sorted(no_hits)
+                    if no_leaks:
+                        norwegian_leaks += 1
+                        issues.append(
+                            SeoIssue(
+                                code="parity_norwegian_leak",
+                                severity="high",
+                                category="on_page",
+                                title=f"Norska (bokmål) ord läcker på DK-sida ({', '.join(no_leaks)})",
+                                detail=f"{page_url} innehåller norska/bokmål-ord: {', '.join(no_leaks)}.",
+                                url=page_url,
+                                suggestion="Översätt kvarvarande norska/bokmål-ord till idiomatisk danska (da-DK).",
+                                fix_type="seo_meta",
+                            ).to_dict()
+                        )
 
             # Currency check (JSON-LD priceCurrency or explicit price_currency/currency)
             expected_cur = _EXPECTED_MARKET_CURRENCY[mkt]
@@ -960,6 +991,7 @@ def audit_nordic_parity_matrix(
                 "currency": currencies[0] if currencies else "",
                 "currency_ok": not bool(wrong_curs),
                 "leaks": leaks,
+                "norwegian_leaks": no_leaks,
                 "untranslated": untranslated,
             }
 
@@ -989,6 +1021,7 @@ def audit_nordic_parity_matrix(
             "markets_checked": len(target_markets),
             "missing_translations": missing_translations,
             "swedish_leaks": swedish_leaks,
+            "norwegian_leaks": norwegian_leaks,
             "wrong_currency": wrong_currency,
             "hreflang_issues": len(hreflang_issues),
             "total_issues": len(issues),

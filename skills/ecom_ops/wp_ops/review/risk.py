@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from ecom_ops.wp_ops.file_policy import (
+    is_safe_i18n_data_file,
     is_safe_pure_css_file,
     normalize_css_for_check,
     risk_for,
@@ -35,6 +36,8 @@ def review_risk(relative: str, text: str) -> str:
         )
     if risk_for(relative, text) == "high":
         return "high"
+    if is_safe_i18n_data_file(relative, text):
+        return "low"
     if clean == "product_edits.json":
         # Marketing copy such as "Gratis frakt" must not trigger order-risk words.
         return "low"

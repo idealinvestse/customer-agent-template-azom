@@ -703,8 +703,13 @@ def handle_seo_audit(
             },
             "target_type": {
                 "type": "string",
-                "enum": ["product", "page", "post", "media"],
-                "description": "Målresurstyp: 'product', 'page', 'post' eller 'media'.",
+                "enum": ["product", "page", "post", "media", "term"],
+                "description": "Målresurstyp: 'product', 'page', 'post', 'media' eller 'term'.",
+            },
+            "taxonomy": {
+                "type": "string",
+                "enum": ["product_cat", "product_tag"],
+                "description": "Taxonomi när target_type='term' ('product_cat' eller 'product_tag').",
             },
             "target_id": {"type": ["string", "integer"], "description": "WordPress/WooCommerce-ID för målobjektet."},
             "proposed": {"type": "object", "description": "Föreslagna fältvärden (t.ex. meta_title, meta_description, alt_text, schema_json)."},
@@ -735,6 +740,7 @@ def handle_seo_plan_meta(
     fix_type = arguments.get("fix_type")
     target_type = arguments.get("target_type")
     raw_target_id = arguments.get("target_id")
+    taxonomy = arguments.get("taxonomy")
     proposed = arguments.get("proposed")
     summary = arguments.get("summary", "")
     market = _infer_market(site_id, arguments.get("market"))
@@ -742,6 +748,8 @@ def handle_seo_plan_meta(
     if not isinstance(fix_type, str) or fix_type not in _SEO_FIX_TYPES:
         return _seo_error("InvalidToolArguments", "InvalidToolArguments", site_id)
     if not isinstance(target_type, str) or target_type not in _SEO_TARGET_TYPES:
+        return _seo_error("InvalidToolArguments", "InvalidToolArguments", site_id)
+    if taxonomy is not None and (not isinstance(taxonomy, str) or taxonomy not in {"product_cat", "product_tag"}):
         return _seo_error("InvalidToolArguments", "InvalidToolArguments", site_id)
     if raw_target_id is None or isinstance(raw_target_id, bool):
         return _seo_error("InvalidToolArguments", "InvalidToolArguments", site_id)
@@ -765,6 +773,7 @@ def handle_seo_plan_meta(
             proposed=dict(proposed),
             summary=summary.strip(),
             market=market,
+            taxonomy=taxonomy,
         )
     except Exception as exc:
         return _seo_exception_error(exc, "SeoPlanFailed", site_id)

@@ -1,0 +1,78 @@
+# Example live WordPress operations registry entries for Azom Denmark (azom.dk).
+#
+# Do NOT commit secret values here. Each secret_ref is an environment variable
+# name (WP_SECRET_*), never WP_USERNAME or WP_APP_PASSWORD.
+#
+# Rollout usage (Oscar-owned):
+#   1. Copy or merge these entries into AZOM_DATA_DIR/wp_sites.yaml (or
+#      config/wp_sites.yaml once live DK operations are authorized).
+#   2. Provision isolated per-site secrets in /opt/azom-agent/.env or secrets.env:
+#        - WP_SECRET_AZOM_DK / WP_SECRET_AZOM_DK_STAGING
+#        - WOO_SECRET_AZOM_DK / WOO_SECRET_AZOM_DK_STAGING
+#        - WP_BRIDGE_SECRET_AZOM_DK / WP_BRIDGE_SECRET_AZOM_DK_STAGING
+#   3. Never share secrets, databases, or Change Vault dirs with azom.no.
+sites:
+  - id: azom-dk
+    display_name: Azom Danmark (azom.dk)
+    canonical_url: https://azom.dk
+    environment: production
+    staging_site_id: azom-dk-staging
+    business_owner: Azom
+    hosting_provider: unconfigured
+    wordpress_version: ""
+    php_version: ""
+    woocommerce: true
+    critical_urls:
+      - https://azom.dk/
+    canary_paths:
+      - /
+      - /butik/
+      - /kurv/
+      - /kasse/
+    maintenance_window: "not agreed"
+    secret_ref: WP_SECRET_AZOM_DK
+    alert_owner: unassigned
+    alert_confirmations: 2
+    check_interval_seconds: 300
+    timeout_seconds: 10
+    dedupe_window_seconds: 30
+    capabilities:
+      hosting_api: unknown
+      wp_cli: unknown
+      staging: unknown
+      backup: unknown
+      restore: unknown
+      uptime: unknown
+      security_scanner: unknown
+  - id: azom-dk-staging
+    display_name: Azom Danmark Staging (staging.azom.dk)
+    canonical_url: https://staging.azom.dk
+    environment: staging
+    production_site_id: azom-dk
+    business_owner: Azom
+    hosting_provider: unconfigured
+    wordpress_version: ""
+    php_version: ""
+    woocommerce: true
+    critical_urls:
+      - https://staging.azom.dk/
+    canary_paths:
+      - /
+      - /butik/
+      - /kurv/
+      - /kasse/
+    maintenance_window: "not agreed"
+    secret_ref: WP_SECRET_AZOM_DK_STAGING
+    alert_owner: unassigned
+    alert_confirmations: 2
+    check_interval_seconds: 300
+    timeout_seconds: 10
+    dedupe_window_seconds: 30
+    capabilities:
+      hosting_api: unknown
+      wp_cli: unknown
+      staging: unknown
+      backup: unknown
+      restore: unknown
+      uptime: unknown
+      security_scanner: unknown

@@ -674,3 +674,246 @@ profiles:
         recommended_model: grok-4
         tier: balanced
         enabled: true
+
+  i18n_translate_copy:
+    description: "Idiomatisk dansk (da-DK) översättning av produkt-, sid- och SEO-prosa (isolerad från live SIWC)"
+    workload_class: batch_prose
+    prompt_ref: i18n_translate_copy
+    runtime_policy_mode: none
+    untrusted_data_isolation: true
+    use_global_route_order: false
+    generation:
+      max_output_tokens: 4096
+      temperature: 0.2
+      reasoning_effort: low
+      stream: false
+      response_format:
+        type: json_schema
+        json_schema:
+          name: i18n_translate_copy_v1
+          strict: true
+          schema:
+            type: object
+            additionalProperties: false
+            required: ["translated", "notes"]
+            properties:
+              translated:
+                type: string
+              notes:
+                type: string
+    timeouts:
+      idle_s: 30
+      hard_s: 120
+      phase_budget_s: 180
+    context_budget:
+      max_history_turns: 0
+      max_history_chars: 0
+      max_total_input_chars: 48000
+    fallback_policy:
+      allow_fallback: true
+      on_schema_error: escalate_next_slot
+      on_rate_limit: immediate_failover
+      on_all_failed: fail_explicit
+      batch_mode: true
+    mounts:
+      - slot_id: primary
+        route_id: openrouter
+        model_id: anthropic/claude-sonnet-5.5
+        recommended_model: anthropic/claude-sonnet-5.5
+        tier: quality
+        enabled: true
+      - slot_id: fallback_or_quality
+        route_id: openrouter
+        model_id: google/gemini-4-neon
+        recommended_model: google/gemini-4-neon
+        tier: quality
+        enabled: true
+      - slot_id: fallback_or_long
+        route_id: openrouter
+        model_id: google/gemini-3.8-flash
+        recommended_model: google/gemini-3.8-flash
+        tier: long_context
+        enabled: true
+      - slot_id: fallback_xai_api
+        route_id: xai_api_key
+        model_id: grok-4.7
+        recommended_model: grok-4.7
+        tier: quality
+        enabled: true
+      - slot_id: fallback_chatgpt
+        route_id: chatgpt_oauth
+        model_id: inherit_env
+        recommended_model: gpt-6.2-sol
+        tier: balanced
+        enabled: false
+
+  i18n_translate_strings:
+    description: "Batch-översättning av UI-, gettext (.po)-, meny- och SEO-metasträngar till danska (da-DK)"
+    workload_class: batch_classify
+    prompt_ref: i18n_translate_strings
+    runtime_policy_mode: none
+    untrusted_data_isolation: true
+    use_global_route_order: false
+    generation:
+      max_output_tokens: 4096
+      temperature: 0.1
+      reasoning_effort: low
+      stream: false
+      response_format:
+        type: json_schema
+        json_schema:
+          name: i18n_translate_strings_v1
+          strict: false
+          schema:
+            type: object
+            additionalProperties: true
+            properties:
+              translated:
+                type: string
+              notes:
+                type: string
+              items:
+                type: array
+                items:
+                  type: object
+                  required: ["id", "translated"]
+                  properties:
+                    id:
+                      type: string
+                    translated:
+                      type: string
+    timeouts:
+      idle_s: 25
+      hard_s: 90
+      phase_budget_s: 150
+    context_budget:
+      max_history_turns: 0
+      max_history_chars: 0
+      max_total_input_chars: 48000
+    fallback_policy:
+      allow_fallback: true
+      on_schema_error: escalate_next_slot
+      on_rate_limit: immediate_failover
+      on_all_failed: fail_explicit
+      batch_mode: true
+    mounts:
+      - slot_id: primary
+        route_id: openrouter
+        model_id: anthropic/claude-sonnet-5.5
+        recommended_model: anthropic/claude-sonnet-5.5
+        tier: quality
+        enabled: true
+      - slot_id: fallback_or_quality
+        route_id: openrouter
+        model_id: google/gemini-4-neon
+        recommended_model: google/gemini-4-neon
+        tier: quality
+        enabled: true
+      - slot_id: fallback_or_long
+        route_id: openrouter
+        model_id: google/gemini-3.8-flash
+        recommended_model: google/gemini-3.8-flash
+        tier: long_context
+        enabled: true
+      - slot_id: fallback_xai_api
+        route_id: xai_api_key
+        model_id: grok-4.7
+        recommended_model: grok-4.7
+        tier: quality
+        enabled: true
+      - slot_id: fallback_chatgpt
+        route_id: chatgpt_oauth
+        model_id: inherit_env
+        recommended_model: gpt-6.2-sol
+        tier: balanced
+        enabled: false
+
+  i18n_qa_critic:
+    description: "Oberoende cross-family dansk QA-granskare för idiomatik, bokmål/svenska-läckage & DK-juridik"
+    workload_class: batch_classify
+    prompt_ref: i18n_qa_critic
+    runtime_policy_mode: none
+    untrusted_data_isolation: true
+    use_global_route_order: false
+    generation:
+      max_output_tokens: 2048
+      temperature: 0.0
+      reasoning_effort: medium
+      stream: false
+      response_format:
+        type: json_schema
+        json_schema:
+          name: i18n_qa_critic_v1
+          strict: true
+          schema:
+            type: object
+            additionalProperties: false
+            required:
+              - naturalness_score
+              - bokmal_bleed
+              - swedish_bleed
+              - terminology_ok
+              - factual_ok
+              - market_compliance_ok
+              - issues
+              - suggested_revision
+            properties:
+              naturalness_score:
+                type: number
+                minimum: 1.0
+                maximum: 5.0
+              bokmal_bleed:
+                type: boolean
+              swedish_bleed:
+                type: boolean
+              terminology_ok:
+                type: boolean
+              factual_ok:
+                type: boolean
+              market_compliance_ok:
+                type: boolean
+              issues:
+                type: array
+                items:
+                  type: string
+              suggested_revision:
+                type: string
+    timeouts:
+      idle_s: 25
+      hard_s: 90
+      phase_budget_s: 150
+    context_budget:
+      max_history_turns: 0
+      max_history_chars: 0
+      max_total_input_chars: 32000
+    fallback_policy:
+      allow_fallback: true
+      on_schema_error: escalate_next_slot
+      on_rate_limit: immediate_failover
+      on_all_failed: fail_explicit
+      batch_mode: true
+    mounts:
+      - slot_id: primary
+        route_id: openrouter
+        model_id: openai/gpt-6.2-sol
+        recommended_model: openai/gpt-6.2-sol
+        tier: quality
+        enabled: true
+      - slot_id: fallback_or_quality
+        route_id: openrouter
+        model_id: google/gemini-4-neon
+        recommended_model: google/gemini-4-neon
+        tier: quality
+        enabled: true
+      - slot_id: fallback_or_long
+        route_id: openrouter
+        model_id: google/gemini-3.8-flash
+        recommended_model: google/gemini-3.8-flash
+        tier: long_context
+        enabled: true
+      - slot_id: fallback_xai_api
+        route_id: xai_api_key
+        model_id: grok-4.7
+        recommended_model: grok-4.7
+        tier: quality
+        enabled: true
