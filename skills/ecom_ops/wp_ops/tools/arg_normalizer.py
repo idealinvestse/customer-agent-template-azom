@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 import urllib.parse
+from collections.abc import Sequence
 from typing import Any
 
 from ecom_ops.wp_ops.tools.types import ToolOutput
@@ -374,9 +375,15 @@ def strip_outer_backticks(value: str) -> str:
     return value
 
 
-def normalize_same_site_url_path(raw_path: str, site_canonical_url: str | None) -> str:
+def normalize_same_site_url_path(
+    raw_path: str,
+    site_canonical_url: str | None,
+    *,
+    site_aliases: Sequence[str] | None = None,
+) -> str:
     """Convert a same-site ``http(s)://...`` URL to a relative path (stripping ``#fragment``).
 
+    Supports both ``site_canonical_url`` and configured hostname ``site_aliases``.
     Foreign hosts and query strings (``?``) are returned unchanged so downstream
     ``validate_preview_path`` fails closed with ``PreviewPathRefused``.
     """
@@ -396,7 +403,15 @@ def normalize_same_site_url_path(raw_path: str, site_canonical_url: str | None) 
         return raw_path
     from ecom_ops.integrations.wp.http_guard import allowed_site_hosts
 
-    if url_host not in allowed_site_hosts(site_host):
+    valid_hosts = set(allowed_site_hosts(site_host))
+    for raw_alias in site_aliases or ():
+        alias = str(raw_alias or "").strip().lower().rstrip(".")
+        if alias.startswith(("http://", "https://")):
+            alias = (urllib.parse.urlparse(alias).hostname or "").strip().lower().rstrip(".")
+        if "." in alias and "/" not in alias and " " not in alias and re.fullmatch(r"[a-z0-9.-]{3,120}", alias):
+            valid_hosts.update(allowed_site_hosts(alias))
+
+    if url_host not in valid_hosts:
         return raw_path
     rel_path = parsed_url.path or "/"
     if not rel_path.startswith("/"):
@@ -509,6 +524,7 @@ def normalize_tool_arguments(
     schema: dict[str, Any] | None = None,
     *,
     site_canonical_url: str | None = None,
+    site_aliases: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Normalize tool arguments: strip None/backticks, map safe aliases, normalize same-site URLs, coerce types."""
     cleaned: dict[str, Any] = {}
@@ -625,7 +641,9 @@ def normalize_tool_arguments(
 
     # 5. Same-site full URL -> relative path normalization (strictly host-allowlisted)
     if name in _URL_PATH_TOOLS and isinstance(cleaned.get("path"), str) and site_canonical_url:
-        cleaned["path"] = normalize_same_site_url_path(cleaned["path"], site_canonical_url)
+        cleaned["path"] = normalize_same_site_url_path(
+            cleaned["path"], site_canonical_url, site_aliases=site_aliases
+        )
 
     # 6. Schema-driven safe scalar/array coercion
     if isinstance(schema, dict):

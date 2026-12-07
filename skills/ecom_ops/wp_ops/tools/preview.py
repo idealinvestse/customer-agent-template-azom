@@ -215,7 +215,9 @@ def handle_fetch_page_html(tools: Any, ctx: ToolContext, arguments: dict[str, An
 
     raw_path_str = str(raw_path or "/").strip()
     if raw_path_str.lower().startswith(("http://", "https://")):
-        raw_path_str = normalize_same_site_url_path(raw_path_str, site_obj.canonical_url)
+        raw_path_str = normalize_same_site_url_path(
+            raw_path_str, site_obj.canonical_url, site_aliases=site_obj.aliases
+        )
     dash_match = DASHBOARD_REVIEW_PATH_RE.fullmatch(raw_path_str)
     if dash_match is not None or raw_path_str.lower().startswith(("http://127.0.0.1", "http://localhost")):
         matched_pid = dash_match.group(2) if dash_match is not None else ""
@@ -488,7 +490,9 @@ def handle_inspect_element(tools: Any, ctx: ToolContext, arguments: dict[str, An
 
     if isinstance(raw_path, str) and raw_path.strip():
         if raw_path.strip().lower().startswith(("http://", "https://")):
-            raw_path = normalize_same_site_url_path(raw_path.strip(), site_obj.canonical_url)
+            raw_path = normalize_same_site_url_path(
+                raw_path.strip(), site_obj.canonical_url, site_aliases=site_obj.aliases
+            )
         dm = DASHBOARD_REVIEW_PATH_RE.fullmatch(raw_path.strip())
         if dm is not None:
             if plan_id is None:
@@ -787,7 +791,9 @@ def handle_preview_page(tools: Any, ctx: ToolContext, arguments: dict[str, Any])
     if isinstance(raw_path, str) and raw_path.strip().lower().startswith(("http://", "https://")):
         site_for_url = tools._site_model(site_id)
         if site_for_url is not None and site_for_url.canonical_url:
-            raw_path = normalize_same_site_url_path(raw_path.strip(), site_for_url.canonical_url)
+            raw_path = normalize_same_site_url_path(
+                raw_path.strip(), site_for_url.canonical_url, site_aliases=site_for_url.aliases
+            )
     try:
         clean_path = validate_preview_path(raw_path)
         focus_section, focus_selector, focus_text, full_page = validate_focus_options(

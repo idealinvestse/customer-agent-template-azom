@@ -39,6 +39,57 @@ def _encode_text_payload(text: Any) -> bytes:
     return encoded
 
 
+def _replace_unique_whitespace_tolerant(
+    current_text: str, old_text: str, new_text: str
+) -> str | None:
+    """Fallback matcher when exact ``old_text`` fails only on CRLF/LF or indentation.
+
+    Never relaxes uniqueness: multiple normalized hits raise ``PatchAmbiguous``.
+    Returns updated text on a single unique match, or ``None`` if absent.
+    """
+    use_crlf = "\r\n" in current_text
+    norm_cur = current_text.replace("\r\n", "\n").replace("\r", "\n")
+    norm_old = old_text.replace("\r\n", "\n").replace("\r", "\n")
+    norm_new = new_text.replace("\r\n", "\n").replace("\r", "\n")
+
+    norm_hits = norm_cur.count(norm_old)
+    if norm_hits > 1:
+        raise ReviewError("PatchAmbiguous")
+    if norm_hits == 1:
+        patched = norm_cur.replace(norm_old, norm_new, 1)
+        return patched.replace("\n", "\r\n") if use_crlf else patched
+
+    old_lines = norm_old.splitlines()
+    old_stripped = [ln.strip() for ln in old_lines]
+    if not old_lines or not any(old_stripped):
+        return None
+
+    cur_lines = norm_cur.splitlines(keepends=True)
+    win = len(old_lines)
+    if win > len(cur_lines):
+        return None
+    matches = [
+        idx
+        for idx in range(len(cur_lines) - win + 1)
+        if [ln.strip() for ln in cur_lines[idx : idx + win]] == old_stripped
+    ]
+    if len(matches) > 1:
+        raise ReviewError("PatchAmbiguous")
+    if not matches:
+        return None
+
+    idx = matches[0]
+    matched_slice = cur_lines[idx : idx + win]
+    last_had_nl = matched_slice[-1].endswith("\n")
+    rep = norm_new
+    if last_had_nl and rep and not rep.endswith("\n"):
+        rep = rep + "\n"
+    elif not last_had_nl and rep.endswith("\n") and not norm_old.endswith("\n"):
+        rep = rep[:-1]
+    patched = "".join(cur_lines[:idx]) + rep + "".join(cur_lines[idx + win :])
+    return patched.replace("\n", "\r\n") if use_crlf else patched
+
+
 def _apply_edit_patches(current_text: str, edits: list[dict[str, Any]]) -> bytes:
     updated = current_text
     for patch in edits:
@@ -51,11 +102,15 @@ def _apply_edit_patches(current_text: str, edits: list[dict[str, Any]]) -> bytes
         if old_text == "":
             raise ReviewError("PatchTargetNotFound")
         occurrences = updated.count(old_text)
-        if occurrences == 0:
-            raise ReviewError("PatchTargetNotFound")
         if occurrences > 1:
             raise ReviewError("PatchAmbiguous")
-        updated = updated.replace(old_text, new_text, 1)
+        if occurrences == 1:
+            updated = updated.replace(old_text, new_text, 1)
+            continue
+        tolerant = _replace_unique_whitespace_tolerant(updated, old_text, new_text)
+        if tolerant is None:
+            raise ReviewError("PatchTargetNotFound")
+        updated = tolerant
     if updated == current_text:
         raise ReviewError("NoChange")
     return _encode_text_payload(updated)

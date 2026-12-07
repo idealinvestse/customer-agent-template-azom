@@ -2768,6 +2768,7 @@ class StagingPromotionService:
         canary_passed = 0
         canary_total = 0
         canary_failures: list[str] = []
+        cache_flushed_and_retried = False
         max_latency_ms = 0
         live_calls = not is_mock_mode()
 
@@ -2793,11 +2794,13 @@ class StagingPromotionService:
                 issues.append(f"Bridge /health fel: {type(exc).__name__}")
             max_latency_ms = max(max_latency_ms, int((time.monotonic() - t0) * 1000))
 
-            t1 = time.monotonic()
-            try:
+            def _run_canaries() -> tuple[int, int, list[str], list[str], list[str]]:
                 c_res = bc.canary_probe(canary_paths=canary_paths_used)
                 rows = list(c_res.get("canary_results") or []) if isinstance(c_res, dict) else []
-                canary_total = len(rows)
+                passed = 0
+                failures: list[str] = []
+                c_issues: list[str] = []
+                c_warnings: list[str] = []
                 for row in rows:
                     if not isinstance(row, dict):
                         continue
@@ -2806,14 +2809,37 @@ class StagingPromotionService:
                     c_ok = bool(row.get("ok"))
                     c_fatal = bool(row.get("fatal_detected"))
                     if c_ok and not c_fatal and 200 <= c_status < 400:
-                        canary_passed += 1
+                        passed += 1
                     else:
                         label = f"{c_path} ({c_status}{' fatal' if c_fatal else ''})"
-                        canary_failures.append(label)
+                        failures.append(label)
                         if c_fatal or c_status >= 500 or c_status == 0:
-                            issues.append(f"Kanarie fel på {label}.")
+                            c_issues.append(f"Kanarie fel på {label}.")
                         else:
-                            warnings.append(f"Kanarie avvikelse på {label}.")
+                            c_warnings.append(f"Kanarie avvikelse på {label}.")
+                return passed, len(rows), failures, c_issues, c_warnings
+
+            t1 = time.monotonic()
+            try:
+                canary_passed, canary_total, canary_failures, c_issues, c_warnings = _run_canaries()
+                if canary_total > 0 and canary_passed < canary_total and callable(getattr(bc, "flush_cache", None)):
+                    try:
+                        bc.flush_cache(scope="all")
+                        cache_flushed_and_retried = True
+                        r_pass, r_tot, r_fail, r_iss, r_warn = _run_canaries()
+                        canary_passed = r_pass
+                        canary_total = r_tot
+                        canary_failures = r_fail
+                        c_issues = r_iss
+                        c_warnings = r_warn
+                    except (BridgeError, BridgeHostMismatch, Exception) as flush_exc:
+                        _LOG.debug(
+                            "Post-deploy auto cache flush/reprobe skipped for %s: %s",
+                            target_site.id,
+                            type(flush_exc).__name__,
+                        )
+                issues.extend(c_issues)
+                warnings.extend(c_warnings)
             except (BridgeError, BridgeHostMismatch, Exception) as exc:
                 warnings.append(f"Kanarie-probe ej körbar: {type(exc).__name__}")
             max_latency_ms = max(max_latency_ms, int((time.monotonic() - t1) * 1000))
@@ -2910,6 +2936,7 @@ class StagingPromotionService:
             "bridge_ok": bridge_ok,
             "canary_passed": canary_passed,
             "canary_total": canary_total,
+            "cache_flushed_and_retried": cache_flushed_and_retried,
             "page_status": page_status,
             "page_http_status": page_http_status,
             "page_check_status": page_check_status,
@@ -2940,6 +2967,7 @@ class StagingPromotionService:
                 "canary_paths": canary_paths_used,
                 "canary_passed": canary_passed,
                 "canary_total": canary_total,
+                "cache_flushed_and_retried": cache_flushed_and_retried,
                 "page_http_status": page_http_status,
             },
         )
@@ -2972,6 +3000,7 @@ class StagingPromotionService:
                 "canary_passed": canary_passed,
                 "canary_total": canary_total,
                 "canary_failures": canary_failures,
+                "cache_flushed_and_retried": cache_flushed_and_retried,
                 "max_latency_ms": max_latency_ms,
                 "page_url": page_url,
                 "page_status": page_status,

@@ -264,6 +264,7 @@ def wp_post_deploy_verify_actions(
     target: str = "production",
     review_url: str | None = None,
     allow_chat_promote_prep: bool = False,
+    rollback_url: str | None = None,
 ) -> ActionMarkup:
     """Build post-deploy verification action menu (<=3 btns, <=20 chars)."""
     pid = _validate_wp_plan_id(plan_id)
@@ -274,8 +275,13 @@ def wp_post_deploy_verify_actions(
     if allow_chat_promote_prep:
         row1.append(ActionButton(label="Förbered prod", payload=f"wpreview:prod_prep:{pid}"))
     rows: list[list[ActionButton]] = [row1]
-    if review_url:
-        rows.append([ActionButton(label="Öppna granskning", url=review_url)])
+    row2: list[ActionButton] = []
+    if rollback_url:
+        row2.append(ActionButton(label="Återställ (Web)", url=rollback_url))
+    if review_url and len(row1) + len(row2) < 3:
+        row2.append(ActionButton(label="Öppna granskning", url=review_url))
+    if row2:
+        rows.append(row2)
     return ActionMarkup(rows=rows)
 
 

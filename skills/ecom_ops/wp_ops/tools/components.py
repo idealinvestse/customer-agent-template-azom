@@ -2256,10 +2256,55 @@ def handle_woo_overrides_audit(tools: Any, ctx: ToolContext, arguments: dict[str
         return ToolOutput(error_payload("ComponentNotFound"), site_id)
     ssh = editor._ssh(site_obj)
     transport = editor._transport(site_obj)
+    used_bridge = False
     try:
         scanned = read_theme_woo_files(transport, site_obj.files_root, target_slug)
     except ReviewError as exc:
-        return tools._file_result(editor._fail(exc.error_class, exc.error_class, ssh=ssh), site_id)
+        bridge_tree = _bridge_component_tree(tools, site_id, "theme", target_slug, "", actor=ctx.actor)
+        if bridge_tree is None or not bridge_tree.ok or not isinstance(bridge_tree.data, dict):
+            return tools._file_result(editor._fail(exc.error_class, exc.error_class, ssh=ssh), site_id)
+        entries = [
+            row
+            for row in (bridge_tree.data.get("entries") or [])
+            if isinstance(row, dict)
+        ]
+        woo_tuples: list[tuple[str, str]] = []
+        root_wc: list[str] = []
+        woo_paths: list[str] = []
+        has_woo_dir = False
+        skipped = 0
+        for row in entries:
+            p = str(row.get("path") or "").lstrip("/")
+            if not p or sensitive_relative(p):
+                continue
+            rkind = str(row.get("kind") or "file").lower()
+            if p == "woocommerce" or p.startswith("woocommerce/"):
+                has_woo_dir = True
+            if "/" not in p and rkind != "dir" and p.lower().startswith("wc-") and p.lower().endswith(".php"):
+                root_wc.append(p)
+            elif (
+                p.startswith("woocommerce/")
+                and rkind != "dir"
+                and "." in p.rsplit("/", 1)[-1]
+                and p.rsplit(".", 1)[-1].lower() in {"php", "css", "js", "html", "json", "txt"}
+            ):
+                woo_paths.append(p)
+        for rel in woo_paths[:30]:
+            f_res = _bridge_read_component_file(
+                tools, site_id, "theme", target_slug, rel, actor=ctx.actor
+            )
+            if f_res is not None and f_res.ok and isinstance(f_res.data, dict):
+                woo_tuples.append((rel, str(f_res.data.get("content") or "")))
+            else:
+                skipped += 1
+        scanned = {
+            "has_woocommerce_dir": has_woo_dir,
+            "root_wc_templates": sorted(root_wc),
+            "woo_files": sorted(woo_tuples),
+            "skipped_files": skipped,
+        }
+        used_bridge = True
+        live_calls = True
     report = run_override_audit(
         scanned["woo_files"],
         woo_version=site_obj.woo_version or None,
@@ -2276,6 +2321,9 @@ def handle_woo_overrides_audit(tools: Any, ctx: ToolContext, arguments: dict[str
         "ssh": ssh,
         "live_calls": bool(ssh or live_calls),
     }
+    if used_bridge:
+        payload["source"] = "wp_bridge"
+        payload["transport"] = "wp_bridge"
     try:
         woo_res = tools.service.bridge_woo_config(site_obj.id, actor=ctx.actor)
         woo_cfg = (woo_res.data or {}).get("woo_config") if woo_res.ok and isinstance(woo_res.data, dict) else None

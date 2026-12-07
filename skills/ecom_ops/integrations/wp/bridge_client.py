@@ -4662,6 +4662,39 @@ class WpBridgeClient:
         except TypeError:
             return self.transport.call(method, route, params=params, payload=payload)
 
+    def _call_read_retry(
+        self,
+        method: str,
+        route: str,
+        *,
+        params: dict[str, Any] | None = None,
+        payload: dict[str, Any] | None = None,
+        timeout: float | None = None,
+        etag: str | None = None,
+        max_attempts: int = 3,
+    ) -> dict[str, Any]:
+        """Execute an idempotent read-only Bridge request with bounded retries on transient errors."""
+        attempts = max(1, min(int(max_attempts), 4))
+        last_exc: BridgeError | None = None
+        for attempt in range(attempts):
+            try:
+                return self._call(
+                    method,
+                    route,
+                    params=params,
+                    payload=payload,
+                    timeout=timeout,
+                    etag=etag,
+                )
+            except BridgeError as exc:
+                if not getattr(exc, "retryable", False) or attempt + 1 >= attempts:
+                    raise
+                last_exc = exc
+                if self.is_live:
+                    time.sleep(0.35 * (attempt + 1))
+        assert last_exc is not None
+        raise last_exc
+
     def _annotate_environment_mismatch(
         self,
         response: dict[str, Any],
@@ -4706,21 +4739,21 @@ class WpBridgeClient:
             )
 
     def health(self, *, require_host: bool = False) -> dict[str, Any]:
-        res = self._call("GET", "/azom-ops/v1/health")
+        res = self._call_read_retry("GET", "/azom-ops/v1/health")
         self._verify_live_host(res, require_host=require_host)
         self._annotate_environment_mismatch(res, fail_closed_on_staging_to_prod=False)
         return res
 
     def staging_safety(self) -> dict[str, Any]:
         """Return staging mirror safety checks (noindex, mail sink, gateways, webhooks, guard)."""
-        res = self._call("GET", "/azom-ops/v1/staging/safety")
+        res = self._call_read_retry("GET", "/azom-ops/v1/staging/safety")
         self._verify_live_host(res, require_host=True)
         self._annotate_environment_mismatch(res, fail_closed_on_staging_to_prod=True)
         return res
 
     def files_manifest(self, *, kind: str, slug: str) -> dict[str, Any]:
         """Return relative file SHA-256 manifest for a theme, plugin, or mu-plugin."""
-        return self._call(
+        return self._call_read_retry(
             "GET",
             "/azom-ops/v1/files/manifest",
             params={"kind": str(kind), "slug": str(slug)},
@@ -4772,7 +4805,7 @@ class WpBridgeClient:
         payload: dict[str, Any] = {}
         if canary_paths is not None:
             payload["canary_paths"] = [str(p) for p in canary_paths]
-        return self._call("POST", "/azom-ops/v1/health/canary", payload=payload)
+        return self._call_read_retry("POST", "/azom-ops/v1/health/canary", payload=payload)
 
     def revisions(self, *, post_id: int | None = None) -> dict[str, Any]:
         params = {"post_id": int(post_id)} if post_id else None

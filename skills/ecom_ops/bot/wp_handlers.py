@@ -601,6 +601,9 @@ def _format_deploy_verification(ver_data: dict[str, Any]) -> list[str]:
         paths_label = ", ".join(c_paths[:6]) if c_paths else "/, /shop, /cart, /checkout"
         lines.append(f"Kanarie ({paths_label}): {c_pass}/{c_tot} OK{lat_txt}{fail_txt}")
 
+    if ver_data.get("cache_flushed_and_retried"):
+        lines.append("Självhelning: cache rensad + kanarie omprovad.")
+
     p_url = str(ver_data.get("page_url") or "")
     p_st = str(ver_data.get("page_status") or "")
     p_http = ver_data.get("page_http_status")
@@ -620,6 +623,8 @@ def _format_deploy_verification(ver_data: dict[str, Any]) -> list[str]:
         lines.append(f"⚠️ {redact_secret_text(str(w))}")
     for err_line in list(ver_data.get("issues") or [])[:4]:
         lines.append(f"❌ {redact_secret_text(str(err_line))}")
+    if verdict == "failed" and cid and ver_data.get("snapshot_recorded"):
+        lines.append(f"Återställ snabbt: /wp rollback {cid} (eller knappen 'Återställ (Web)').")
     if plan_id:
         lines.append(f"Kör /wp verify {plan_id} när som helst för ny kontroll.")
     return lines
@@ -639,7 +644,10 @@ def _compact_verify_summary_line(ver_data: dict[str, Any]) -> str:
         parts.append(f"HTTP {p_http}")
     elif p_st == "draft":
         parts.append("sida status=draft")
-    return " · ".join(parts)
+    out = " · ".join(parts)
+    if ver_data.get("cache_flushed_and_retried"):
+        out += " (cache rensad)"
+    return out
 
 
 def _handle_wpreview_stg_push(
@@ -1045,20 +1053,31 @@ def _handle_wpreview_prod_promote(
             lines.append(
                 "⚠️ Produktion och staging delar backupdomän — sidan skrevs som status='draft' på samma instans."
             )
+        ver_data: dict[str, Any] = {}
         try:
             ver_res = WpOpsService().verify_deployment(
                 prod_site_id, plan_id, target="production", actor=actor
             )
             if isinstance(ver_res.data, dict):
+                ver_data = ver_res.data
                 lines.append("")
-                lines.extend(_format_deploy_verification(ver_res.data))
+                lines.extend(_format_deploy_verification(ver_data))
         except Exception as ver_exc:
             log.debug("Post-prod verify skipped (%s)", type(ver_exc).__name__)
         review_url = review_plan_url(site_id, plan_id)
+        rb_cid = str(ver_data.get("change_id") or change_id or "")
+        rb_url = (
+            changes_url(prod_site_id, rb_cid)
+            if ver_data.get("verdict") == "failed" and rb_cid and ver_data.get("snapshot_recorded")
+            else None
+        )
         return bot_reply(
             "\n".join(lines),
             actions=wp_post_deploy_verify_actions(
-                plan_id, target="production", review_url=review_url
+                plan_id,
+                target="production",
+                review_url=review_url,
+                rollback_url=rb_url,
             ),
         )
 
@@ -1131,6 +1150,13 @@ def _handle_wpreview_verify(
     owner_site = str(data.get("site_id") or site_id)
     plan_status = str(data.get("plan_status") or "")
     review_url = review_plan_url(owner_site, plan_id)
+    rb_cid = str(data.get("change_id") or "")
+    rb_site = str(data.get("target_site_id") or owner_site)
+    rb_url = (
+        changes_url(rb_site, rb_cid)
+        if verdict == "failed" and rb_cid and data.get("snapshot_recorded")
+        else None
+    )
     try:
         actor_obj = resolve_actor(actor)
         can_prep = (
@@ -1147,6 +1173,7 @@ def _handle_wpreview_verify(
             target=resolved_target,
             review_url=review_url,
             allow_chat_promote_prep=can_prep,
+            rollback_url=rb_url,
         ),
     )
 

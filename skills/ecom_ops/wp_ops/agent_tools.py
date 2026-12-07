@@ -471,6 +471,7 @@ def _normalize_tool_arguments(
     name: str = "",
     schema: dict[str, Any] | None = None,
     site_canonical_url: str | None = None,
+    site_aliases: tuple[str, ...] | list[str] | None = None,
 ) -> dict[str, Any]:
     """Strip ``None`` values, outer backticks, and apply safe aliases/coercions when schema is provided."""
     return _normalize_tool_arguments_for_schema(
@@ -478,6 +479,7 @@ def _normalize_tool_arguments(
         arguments,
         schema,
         site_canonical_url=site_canonical_url,
+        site_aliases=site_aliases,
     )
 
 
@@ -650,6 +652,34 @@ class WpAgentTools:
         url = str(getattr(site_model, "canonical_url", "") or "").strip()
         return url or None
 
+    def _site_url_and_aliases_hint(
+        self,
+        arguments: dict[str, Any],
+        *,
+        sticky_site_id: str | None = None,
+        actor: str | None = None,
+    ) -> tuple[str | None, tuple[str, ...]]:
+        raw_sid = arguments.get("site_id")
+        cand = (
+            _strip_outer_backticks(raw_sid)
+            if isinstance(raw_sid, str) and raw_sid.strip()
+            else sticky_site_id
+        )
+        if not isinstance(cand, str) or not _SITE_ID.fullmatch(cand):
+            if actor:
+                cand = self._resolve_single_live_site(actor)
+        if not isinstance(cand, str) or not _SITE_ID.fullmatch(cand):
+            return None, ()
+        try:
+            site_model = self._site_model(cand)
+        except Exception:
+            return None, ()
+        if site_model is None:
+            return None, ()
+        url = str(getattr(site_model, "canonical_url", "") or "").strip() or None
+        aliases = tuple(str(a) for a in (getattr(site_model, "aliases", ()) or ()) if str(a).strip())
+        return url, aliases
+
     def _validate_and_normalize_args(
         self,
         name: str,
@@ -657,12 +687,14 @@ class WpAgentTools:
         schema: dict[str, Any],
         *,
         site_canonical_url: str | None = None,
+        site_aliases: tuple[str, ...] = (),
     ) -> tuple[dict[str, Any] | None, ToolOutput | None]:
         cleaned_args = _normalize_tool_arguments(
             arguments,
             name=name,
             schema=schema,
             site_canonical_url=site_canonical_url,
+            site_aliases=site_aliases,
         )
         allowed_keys = set(schema.get("properties", {}))
         unexpected = sorted(set(cleaned_args) - allowed_keys)
@@ -701,11 +733,15 @@ class WpAgentTools:
                 channel=channel,
                 conversation_id=conversation_id,
             )
-        site_url_hint = self._site_canonical_url_hint(
+        site_url_hint, site_aliases_hint = self._site_url_and_aliases_hint(
             arguments, sticky_site_id=sticky_site_id, actor=actor
         )
         cleaned_args, invalid_out = self._validate_and_normalize_args(
-            name, arguments, spec.schema, site_canonical_url=site_url_hint
+            name,
+            arguments,
+            spec.schema,
+            site_canonical_url=site_url_hint,
+            site_aliases=site_aliases_hint,
         )
         if invalid_out is not None:
             return invalid_out
@@ -755,11 +791,15 @@ class WpAgentTools:
         if spec is None or not spec.in_file_schemas:
             return ToolOutput(_error("InvalidToolRequest"))
         schema = spec.schema
-        site_url_hint = self._site_canonical_url_hint(
+        site_url_hint, site_aliases_hint = self._site_url_and_aliases_hint(
             arguments, sticky_site_id=sticky_site_id, actor=actor
         )
         cleaned_args, invalid_out = self._validate_and_normalize_args(
-            name, arguments, schema, site_canonical_url=site_url_hint
+            name,
+            arguments,
+            schema,
+            site_canonical_url=site_url_hint,
+            site_aliases=site_aliases_hint,
         )
         if invalid_out is not None:
             return invalid_out
