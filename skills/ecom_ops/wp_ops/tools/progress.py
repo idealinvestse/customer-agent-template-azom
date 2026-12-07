@@ -197,12 +197,24 @@ def safe_tool_outcome(
 
 def provenance_for(name: str, data: dict[str, Any] | None) -> str:
     payload = data if isinstance(data, dict) else {}
-    if bool(payload.get("live_calls")) or payload.get("provenance") == "live":
+    explicit_prov = str(payload.get("provenance") or "").strip().lower()
+    if bool(payload.get("live_calls")) or explicit_prov == "live":
         return "live"
-    if payload.get("ssh") is True or payload.get("source") == "sftp":
+    if payload.get("ssh") is True or payload.get("source") == "sftp" or explicit_prov == "live·sftp":
         return "live·sftp"
-    if payload.get("ok") is False and not is_mock_mode():
+    mock_active = is_mock_mode()
+    if payload.get("ok") is False and not mock_active:
         return ""
+    if not mock_active:
+        if str(payload.get("staging_mirror_state") or "").strip().lower() == "unprovisioned":
+            return "ej provisionerad"
+        if name in WORKSPACE_TOOLS or name in {"wp_open_review_workspace", "wp_list_workspaces"}:
+            return "arbetsyta"
+        if explicit_prov in {"arbetsyta", "lokal", "ej provisionerad"}:
+            return explicit_prov
+        if explicit_prov == "config":
+            return "lokal"
+        return "lokal"
     if name in WORKSPACE_TOOLS or name in {"wp_open_review_workspace", "wp_list_workspaces"}:
         return "arbetsyta"
     return "mock"
@@ -296,19 +308,170 @@ def with_review_notice(content: str, results: list[dict[str, Any]]) -> str:
     return f"{cleaned.rstrip()}\n\n{notice}"
 
 
+_ERROR_CLASS_SV: dict[str, str] = {
+    "PreviewPathRefused": "kassa-/varukorgssidor blockeras av PII-skyddet vid live-förhandsvisning",
+    "RealPiiRefused": "utkastet innehöll möjlig persondata och blockerades",
+    "InvalidToolArguments": "ogiltiga eller ofullständiga verktygsargument",
+    "FileMissing": "begärd fil eller komponent hittades inte",
+    "AccessDenied": "saknar behörighet för begärd åtgärd",
+    "UpstreamTimeout": "tidsgräns överskriden mot sajten",
+    "TimeoutError": "tidsgräns överskriden mot sajten",
+    "ToolTimeBudgetExceeded": "tidsbudgeten för verktyg nåddes",
+    "BridgeUnavailable": "Companion Bridge svarade inte",
+    "BridgeHostMismatch": "Bridge-värdnamnet matchade inte registrerad sajt",
+    "VersionsUnknown": "WordPress-/PHP-version saknas för syntetisk sandbox-smoke",
+}
+
+_CHECK_JOB_SV: dict[str, str] = {
+    "php_lint": "PHP-syntax",
+    "wpcs_php": "WPCS",
+    "plugin_check": "plugin-check",
+    "phpunit": "PHPUnit",
+    "assets_lint": "CSS/JS-lint",
+    "woo_static": "WooCommerce-statik",
+    "browser_smoke": "sandbox-smoke",
+    "egress_probe": "egress-kontroll",
+    "page_draft_validate": "sidutkast",
+}
+
+
+def _summarize_check_result_sv(result: dict[str, Any]) -> str:
+    status = str(result.get("status") or "").strip().lower()
+    checks = result.get("checks") if isinstance(result.get("checks"), list) else []
+    passed_jobs: list[str] = []
+    failed_jobs: list[str] = []
+    unavailable_jobs: list[str] = []
+    for row in checks:
+        if not isinstance(row, dict):
+            continue
+        job = str(row.get("job") or "").strip()
+        j_st = str(row.get("status") or "").strip().lower()
+        if not job:
+            continue
+        label = _CHECK_JOB_SV.get(job, job)
+        if j_st == "passed" and label not in passed_jobs:
+            passed_jobs.append(label)
+        elif j_st == "failed" and label not in failed_jobs:
+            failed_jobs.append(label)
+        elif j_st == "unavailable" and label not in unavailable_jobs:
+            unavailable_jobs.append(label)
+
+    if status == "tests_passed":
+        return "Kontroller: godkända (redo för nästa steg mot staging)."
+    if status == "tests_failed":
+        if failed_jobs:
+            return f"Kontroller: fel hittades i {', '.join(failed_jobs[:3])}."
+        return "Kontroller: ett eller flera krav misslyckades — granska fynden i arbetsytan."
+    if status == "checks_incomplete":
+        if passed_jobs and unavailable_jobs:
+            return (
+                f"Kontroller: {', '.join(passed_jobs[:2])} OK, men host-kontroller saknas på servern "
+                f"({', '.join(unavailable_jobs[:3])})."
+            )
+        if unavailable_jobs:
+            return (
+                f"Kontroller: ej kompletta eftersom host-kontroller saknas på servern "
+                f"({', '.join(unavailable_jobs[:3])})."
+            )
+        return "Kontroller: ofullständiga (vissa serverkontroller är inte tillgängliga)."
+    return ""
+
+
 def format_file_results_sv(results: list[dict[str, Any]], reason: str) -> str:
-    lines = [reason]
+    """Summarize WP tool outcomes into at most 4 concise, human-readable Swedish bullets."""
+    header = (reason or "").strip() or "Sammanfattning av utförda steg:"
+    if not results:
+        return header
+
+    sites: list[str] = []
+    plan_ids: list[str] = []
+    edited_paths: list[str] = []
+    has_page_draft = False
+    has_preview = False
+    inspected_count = 0
+    latest_check_result: dict[str, Any] | None = None
+    unprovisioned_staging: str = ""
+    unique_errors: list[str] = []
+
     for result in results:
-        site_id = result.get("site_id") or "sajten"
-        status = result.get("status") or result.get("error_class") or "unknown"
-        path = ""
+        if not isinstance(result, dict):
+            continue
+        site = str(result.get("site_id") or "").strip()
+        if site and site not in sites:
+            sites.append(site)
+
+        plan_id = str(result.get("plan_id") or "").strip()
+        if plan_id and REVIEW_PLAN_RE.fullmatch(plan_id) and plan_id not in plan_ids:
+            plan_ids.append(plan_id)
+
         plan = result.get("plan")
         if isinstance(plan, dict):
-            path = str(plan.get("relative_path") or "")
-        path = path or str(result.get("directory") or "")
-        suffix = f" {path}" if path else ""
-        lines.append(f"Filverktyg för {site_id}{suffix}: {status}.")
-    return "\n".join(lines)
+            rel = str(plan.get("relative_path") or "").strip()
+            if rel and rel not in edited_paths:
+                edited_paths.append(rel)
+
+        status = str(result.get("status") or "").strip().lower()
+        if status in {"tests_passed", "checks_incomplete", "tests_failed"} or isinstance(
+            result.get("checks"), list
+        ):
+            latest_check_result = result
+        if status == "preview" or result.get("preview_html_ready") is True or result.get("screenshots"):
+            has_preview = True
+        if result.get("page_draft") or result.get("page_draft_saved") or (
+            status == "validated" and plan_id
+        ):
+            has_page_draft = True
+        if status in {"inspected", "read", "listed", "hierarchy", "ok", "built"} and result.get("ok") is True:
+            inspected_count += 1
+
+        if str(result.get("staging_mirror_state") or "").strip().lower() == "unprovisioned":
+            unprovisioned_staging = str(
+                result.get("staging_url") or result.get("staging_site_id") or "staging-kopian"
+            ).strip()
+
+        if result.get("ok") is False:
+            err = error_class_token(result.get("error_class")) or ""
+            if err and err not in unique_errors:
+                unique_errors.append(err)
+
+    bullets: list[str] = []
+    site_label = ", ".join(sites[:2]) if sites else "sajten"
+
+    # Bullet 1: Workspace / plans / inspection summary
+    if plan_ids:
+        state_bits: list[str] = []
+        if has_page_draft:
+            state_bits.append("utkast uppdaterat")
+        if edited_paths:
+            state_bits.append(f"filer: {', '.join(edited_paths[:2])}")
+        if has_preview:
+            state_bits.append("förhandsvisning genererad")
+        detail = f" ({', '.join(state_bits)})" if state_bits else ""
+        bullets.append(f"• Arbetsyta på {site_label}: {', '.join(plan_ids[:3])}{detail}.")
+    elif inspected_count > 0:
+        bullets.append(f"• Underlag hämtat från {site_label} ({inspected_count} läs-/inspektionssteg).")
+
+    # Bullet 2: Verification / checks status in clear Swedish
+    if latest_check_result is not None:
+        chk_line = _summarize_check_result_sv(latest_check_result)
+        if chk_line:
+            bullets.append(f"• {chk_line}")
+
+    # Bullet 3: Staging mirror provisioning note if relevant
+    if unprovisioned_staging:
+        bullets.append(
+            f"• Staging-kopia: {unprovisioned_staging} är registrerad men ännu inte provisionerad."
+        )
+
+    # Bullet 4: Unique blockers/errors in clear Swedish (never raw repeated error spam)
+    if unique_errors:
+        translated = [_ERROR_CLASS_SV.get(e, e) for e in unique_errors[:2]]
+        bullets.append(f"• Hinder under körningen: {'; '.join(translated)}.")
+
+    if not bullets:
+        bullets.append(f"• Verktygskörning på {site_label} avslutad utan ytterligare ändringar.")
+
+    return "\n".join([header, *bullets[:4]])
 
 
 def stage_plan_id(data: dict[str, Any]) -> str | None:

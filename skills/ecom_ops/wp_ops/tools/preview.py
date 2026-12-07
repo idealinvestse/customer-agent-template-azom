@@ -242,7 +242,16 @@ def handle_fetch_page_html(tools: Any, ctx: ToolContext, arguments: dict[str, An
             **supported_kwargs(fetch_live_html, {"use_cache": True}),
         )
     except ReviewError as exc:
-        return ToolOutput(error_payload(exc.error_class), site_id)
+        err = error_payload(exc.error_class)
+        if exc.error_class == "PreviewPathRefused":
+            err["recovery_tool"] = "wp_search_component"
+            err["hint"] = (
+                f"Sökvägen '{raw_path_str}' är spärrad av kunddata-/checkout-skyddet "
+                "(/checkout, /cart, /my-account, /order-received, /wp-admin får aldrig hämtas direkt). "
+                "Inspektera i stället tema-/FunnelKit-mallar med wp_search_component eller wp_list_component_tree, "
+                "eller bygg en fristående sandlådeprototyp med wp_workspace_page_draft(shell_path='/')."
+            )
+        return ToolOutput(err, site_id)
 
     raw_html = str(fetched.get("html") or "")
     site_host = (urllib.parse.urlparse(str(site_obj.canonical_url or "")).hostname or "").lower()
@@ -329,7 +338,13 @@ def handle_fetch_page_html(tools: Any, ctx: ToolContext, arguments: dict[str, An
         "type": "object",
         "properties": {
             "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
-            "path": {"type": "string", "description": "Publik URL-sökväg på sajten (standard '/')."},
+            "path": {
+                "type": "string",
+                "description": (
+                    "Publik URL-sökväg på sajten (standard '/'). "
+                    "Aldrig /checkout, /cart, /my-account eller /order-received (spärrade för kunddata)."
+                ),
+            },
             "selector": {"type": "string", "description": "CSS-selektor för elementet som ska inspekteras (t.ex. '.single_add_to_cart_button')."},
             "selectors": {
                 "type": "array",
@@ -466,7 +481,16 @@ def handle_inspect_element(tools: Any, ctx: ToolContext, arguments: dict[str, An
         try:
             effective_path = validate_preview_path(effective_path)
         except ReviewError as exc:
-            return ToolOutput(error_payload(exc.error_class), site_id)
+            err = error_payload(exc.error_class)
+            if exc.error_class == "PreviewPathRefused":
+                err["recovery_tool"] = "wp_search_component"
+                err["hint"] = (
+                    f"Sökvägen '{effective_path}' är spärrad av kunddata-/checkout-skyddet "
+                    "(/checkout, /cart, /my-account, /order-received, /wp-admin får aldrig inspekteras live). "
+                    "Inspektera tema-/pluginmallar via wp_search_component / wp_template_hierarchy(context='checkout'), "
+                    "eller inspektera din sandlåda med plan_id='wr-...' (och shell_path='/')."
+                )
+            return ToolOutput(err, site_id)
 
     if not clean_selector and not clean_selectors and not clean_text:
         err = error_payload("InvalidToolArguments")

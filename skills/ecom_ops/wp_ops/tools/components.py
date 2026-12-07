@@ -1649,7 +1649,23 @@ def handle_list_component_tree(tools: Any, ctx: ToolContext, arguments: dict[str
         bridged = _bridge_component_tree(tools, site_id, kind, slug, relative, actor=ctx.actor)
         if bridged is not None:
             listed = bridged
-    return tools._file_result(listed, site_id)
+    out = tools._file_result(listed, site_id)
+    if (
+        isinstance(out.data, dict)
+        and out.data.get("ok") is False
+        and out.data.get("error_class") == "FileMissing"
+        and not out.data.get("hint")
+    ):
+        patched = dict(out.data)
+        patched["recovery_tool"] = "wp_list_components"
+        patched["hint"] = (
+            f"Komponenten {kind}/{slug}"
+            + (f"/{relative}" if relative else "")
+            + f" hittades inte på {site_id}. Kör wp_list_components(site_id='{site_id}', kind='{kind}') "
+            "för att se exakta installerade slugs i stället för att gissa."
+        )
+        return ToolOutput(patched, site_id=out.site_id, operation_ids=out.operation_ids)
+    return out
 
 
 @register_tool(
@@ -1885,25 +1901,42 @@ def handle_code_index(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -
     query = arguments.get("query")
     symbols = arguments.get("symbols")
 
-    if "kind" in arguments and (not isinstance(kind, str) or kind not in _COMPONENT_KINDS):
-        return ToolOutput(error_payload("InvalidToolArguments"), site_id)
-    if "slug" in arguments and (not isinstance(slug, str) or not SLUG_RE.fullmatch(slug)):
+    if isinstance(query, str) and not query.strip():
+        query = None
+    if isinstance(symbols, str):
+        symbols = [symbols.strip()] if symbols.strip() else None
+    elif isinstance(symbols, list) and not symbols:
+        symbols = None
+
+    if "kind" in arguments and kind is not None and (not isinstance(kind, str) or kind not in _COMPONENT_KINDS):
+        err = error_payload("InvalidToolArguments")
+        err["hint"] = "Ange kind='theme', 'plugin' eller 'mu_plugin' (eller utelämna kind/slug och ange plan_id)."
+        return ToolOutput(err, site_id)
+    if "slug" in arguments and slug is not None and (not isinstance(slug, str) or not SLUG_RE.fullmatch(slug)):
         return ToolOutput(error_payload("InvalidFileTarget"), site_id)
     if plan_id is None and (not isinstance(kind, str) or not isinstance(slug, str)):
-        return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+        err = error_payload("InvalidToolArguments")
+        err["hint"] = (
+            "wp_code_index kräver antingen plan_id='wr-...' (för arbetsytan) "
+            "ELLER både kind ('theme'|'plugin'|'mu_plugin') och slug (t.ex. från wp_list_components)."
+        )
+        return ToolOutput(err, site_id)
     if not isinstance(relative, str) or (relative and FILE_PATH_RE.fullmatch(relative) is None):
         return ToolOutput(error_payload("InvalidFileTarget"), site_id)
     if sensitive_relative(relative):
         return ToolOutput(error_payload("PathRejected"), site_id)
-    if "query" in arguments and (not isinstance(query, str) or len(query) > 80):
-        return ToolOutput(error_payload("InvalidToolArguments"), site_id)
-    if "symbols" in arguments and (
+    if query is not None and (not isinstance(query, str) or len(query) > 80):
+        err = error_payload("InvalidToolArguments")
+        err["hint"] = "query måste vara en textsträng på högst 80 tecken (eller utelämnas)."
+        return ToolOutput(err, site_id)
+    if symbols is not None and (
         not isinstance(symbols, list)
-        or not symbols
         or len(symbols) > 12
         or any(not isinstance(item, str) or not item.strip() for item in symbols)
     ):
-        return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+        err = error_payload("InvalidToolArguments")
+        err["hint"] = "symbols ska vara en lista med 1–12 symbolnamn/typer (t.ex. ['function', 'hook']) eller utelämnas."
+        return ToolOutput(err, site_id)
 
     if plan_id is not None:
         ops = tools._review_plans()
@@ -1984,14 +2017,23 @@ def handle_template_hierarchy(tools: Any, ctx: ToolContext, arguments: dict[str,
 
     context = arguments.get("context")
     if not isinstance(context, str) or not context.strip():
-        return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+        err = error_payload("InvalidToolArguments")
+        err["hint"] = (
+            "Ange ett giltigt context för wp_template_hierarchy "
+            "(t.ex. 'front_page', 'home', 'page', 'single', 'product', 'shop', 'product_cat', 'cart', 'checkout', 'archive', 'search', '404')."
+        )
+        return ToolOutput(err, site_id)
     for opt_key in ("slug", "post_type", "taxonomy", "theme_slug"):
         if opt_key in arguments and arguments[opt_key] is not None and not isinstance(arguments[opt_key], str):
-            return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+            err = error_payload("InvalidToolArguments")
+            err["hint"] = f"Parametern '{opt_key}' måste vara en textsträng."
+            return ToolOutput(err, site_id)
 
     explicit_theme = arguments.get("theme_slug")
     if explicit_theme is not None and explicit_theme != "" and SLUG_RE.fullmatch(explicit_theme) is None:
-        return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+        err = error_payload("InvalidToolArguments")
+        err["hint"] = "theme_slug måste vara en giltig tema-slug (a-z, 0-9, -, _) eller utelämnas för aktivt tema."
+        return ToolOutput(err, site_id)
     target_theme, parent_theme, live_calls = resolve_active_theme(
         tools,
         site_id,
@@ -2008,7 +2050,12 @@ def handle_template_hierarchy(tools: Any, ctx: ToolContext, arguments: dict[str,
             theme_slug=target_theme,
         )
     except ValueError:
-        return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+        err = error_payload("InvalidToolArguments")
+        err["hint"] = (
+            f"Ogiltigt context '{context}' för wp_template_hierarchy. "
+            "Använd t.ex. 'checkout' (inkl. order-received/tacksida), 'cart', 'product', 'shop', 'page', 'single' eller 'front_page'."
+        )
+        return ToolOutput(err, site_id)
 
     existing_set: set[str] = set()
     theme_kind = "unknown"

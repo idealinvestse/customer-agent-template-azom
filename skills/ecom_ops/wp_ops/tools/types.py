@@ -188,6 +188,12 @@ class ToolLoopResult:
     cache_hits: int = 0
     timeout_count: int = 0
     tool_timings_ms: tuple[dict[str, Any], ...] = ()
+    tool_error_count: int = 0
+    tool_error_classes: dict[str, int] | None = None
+    slow_tool_count: int = 0
+    max_tool_ms: int = 0
+    check_outcomes: dict[str, int] | None = None
+    non_retryable_blocker: str | None = None
 
 
 __all__ = [

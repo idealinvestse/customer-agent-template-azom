@@ -343,6 +343,25 @@ def handle_workspace_page_draft(
     raw_title = arguments.get("title")
     raw_body = arguments.get("body_html")
     raw_type = arguments.get("page_type", "custom")
+    if isinstance(raw_type, str):
+        norm_type = raw_type.strip().lower().replace("-", "_").replace(" ", "_")
+        _type_synonyms = {
+            "thank_you": "thankyou",
+            "order_received": "thankyou",
+            "order_confirmation": "thankyou",
+            "tack": "thankyou",
+            "tacksida": "thankyou",
+            "takkeside": "thankyou",
+            "checkout": "thankyou",
+            "landing_page": "landing",
+            "landningssida": "landing",
+            "kampanj": "campaign",
+            "compare": "comparison",
+            "jamforelse": "comparison",
+            "cross_sell": "upsell",
+            "merforsaljning": "upsell",
+        }
+        raw_type = _type_synonyms.get(norm_type, norm_type or "custom")
     raw_css = arguments.get("page_css", "")
     raw_shell = arguments.get("shell_path", "/")
     raw_template = arguments.get("template_file", "")
@@ -429,9 +448,15 @@ def handle_workspace_page_draft(
             err["hint"] = "synthetic_context måste vara ett JSON-objekt (dict)."
             return ToolOutput(err, site_id)
         if tools._contains_real_pii(raw_ctx):
+            from ecom_ops.wp_ops.pii import detect_pii_kinds
+
+            kinds = detect_pii_kinds(raw_ctx)
             err = error_payload("RealPiiRefused")
+            if kinds:
+                err["pii_kinds"] = kinds
+            kind_note = f" (matchade kategorier: {', '.join(kinds)})" if kinds else ""
             err["hint"] = (
-                "synthetic_context får aldrig innehålla riktiga kundmejl, telefonnummer eller personnummer. "
+                f"synthetic_context får aldrig innehålla riktiga kundmejl, telefonnummer eller personnummer{kind_note}. "
                 "Använd syntetiska adresser som 'test@example.invalid' (eller hämta via wp_build_sample_data)."
             )
             return ToolOutput(err, site_id)
@@ -450,10 +475,16 @@ def handle_workspace_page_draft(
         tools._contains_real_pii(field)
         for field in (title, raw_body, sanitized_html, page_css, synthetic_ctx)
     ):
+        from ecom_ops.wp_ops.pii import detect_pii_kinds
+
+        kinds = detect_pii_kinds((title, raw_body, sanitized_html, page_css, synthetic_ctx))
         err = error_payload("RealPiiRefused")
+        if kinds:
+            err["pii_kinds"] = kinds
+        kind_note = f" (matchade kategorier: {', '.join(kinds)})" if kinds else ""
         err["hint"] = (
-            "Sidutkast får inte innehålla riktiga e-postadresser, telefonnummer eller personnummer/PII. "
-            "Använd syntetisk exempeldata (t.ex. 'test@example.invalid')."
+            f"Sidutkast får inte innehålla riktiga kundmejl, telefonnummer eller personnummer/PII{kind_note}. "
+            "Använd syntetisk exempeldata (t.ex. 'test@example.invalid') eller publika butiksadresser som 'support@azom.dk'."
         )
         return ToolOutput(err, site_id)
     synthetic_ctx["contains_real_pii"] = False

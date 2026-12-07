@@ -13,6 +13,7 @@ from typing import Any
 from ecom_ops.wp_ops.source_scan import iter_source_files, parse_version_tuple
 
 _VERSION_TAG_RE = re.compile(r"(?im)@version\s*[:=]?\s*v?(\d+\.\d+(?:\.\d+)*)")
+_THANKYOU_HOOK_RE = re.compile(r"do_action\s*\(\s*['\"]woocommerce_thankyou['\"]", re.I)
 _CRITICAL_PREFIXES = ("cart/", "checkout/", "emails/", "order/")
 _CRITICAL_KEYWORDS = ("cart", "checkout", "payment", "thankyou", "email")
 
@@ -171,6 +172,7 @@ def audit_overrides(
     newer = 0
     unknown = 0
     critical_overrides: list[str] = []
+    missing_thankyou_hooks: list[str] = []
 
     for path, content in normalized_files:
         if not _is_woo_override(path):
@@ -180,6 +182,13 @@ def audit_overrides(
         ref_ver = baseline.get(template)
         status = compare_versions(override_ver, ref_ver)
         critical = _is_critical_template(template)
+        hook_warnings: list[str] = []
+        missing_thankyou_hook = False
+        if template.lower() == "checkout/thankyou.php":
+            if not _THANKYOU_HOOK_RE.search(content or ""):
+                missing_thankyou_hook = True
+                hook_warnings.append("missing_woocommerce_thankyou_hook")
+                missing_thankyou_hooks.append(path)
 
         if status == "outdated":
             outdated += 1
@@ -193,16 +202,19 @@ def audit_overrides(
         if critical:
             critical_overrides.append(path)
 
-        items.append(
-            {
-                "path": path,
-                "template": template,
-                "override_version": override_ver,
-                "reference_version": ref_ver,
-                "status": status,
-                "critical": critical,
-            }
-        )
+        item_entry: dict[str, Any] = {
+            "path": path,
+            "template": template,
+            "override_version": override_ver,
+            "reference_version": ref_ver,
+            "status": status,
+            "critical": critical,
+        }
+        if template.lower() == "checkout/thankyou.php":
+            item_entry["missing_thankyou_hook"] = missing_thankyou_hook
+        if hook_warnings:
+            item_entry["hook_warnings"] = hook_warnings
+        items.append(item_entry)
 
     return {
         "woo_version": str(woo_version).strip() if woo_version and str(woo_version).strip() else "9.x",
@@ -212,5 +224,6 @@ def audit_overrides(
         "newer": newer,
         "unknown": unknown,
         "critical_overrides": critical_overrides,
+        "missing_thankyou_hooks": missing_thankyou_hooks,
         "items": items,
     }

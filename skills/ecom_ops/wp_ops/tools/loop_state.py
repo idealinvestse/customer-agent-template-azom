@@ -73,13 +73,20 @@ TURN_IMMUTABLE_READ_TOOLS: frozenset[str] = frozenset(
         "wp_read_theme_plugin_file",
         "wp_theme_overview",
         "wp_plugin_overview",
+        "wp_plugin_inventory",
+        "wp_list_components",
         "wp_list_component_tree",
+        "wp_list_pages",
+        "wp_list_products",
+        "wp_list_workspaces",
         "wp_code_index",
         "wp_search_component",
         "wp_template_hierarchy",
+        "wc_template_overrides_audit",
         "wp_component_context",
         "wp_playbook",
         "wp_site_status",
+        "wp_staging_status",
         "wp_get_product",
         "wp_get_page",
         "wp_fetch_page_html",
@@ -93,6 +100,9 @@ WORKSPACE_SCOPED_READ_TOOLS: frozenset[str] = frozenset(
         "wp_workspace_list_files",
         "wp_workspace_diff",
         "wp_workspace_status",
+        "wp_workspace_static_checks",
+        "wp_workspace_run_checks",
+        "wp_preview_page",
     }
 )
 _LOWER_NORM_ARG_KEYS: frozenset[str] = frozenset(
@@ -243,15 +253,19 @@ def turn_cache_key(
         r_key = read_cache_key(norm_site, args)
         return (name, norm_site, None, 0, r_key) if r_key is not None else None
 
+    if name == "wp_workspace_run_checks" and args.get("force") is True:
+        return None
+
     is_live = name in TURN_IMMUTABLE_READ_TOOLS
     is_workspace = name in WORKSPACE_SCOPED_READ_TOOLS
     plan_id: str | None = None
-    if name == "wp_inspect_element":
+    if name in {"wp_inspect_element", "wp_preview_page"}:
         raw_pid = args.get("plan_id")
         if isinstance(raw_pid, str) and raw_pid.strip():
             is_workspace = True
             plan_id = raw_pid.strip()
         else:
+            is_workspace = False
             is_live = True
     elif is_workspace:
         raw_pid = args.get("plan_id")
@@ -927,12 +941,12 @@ class LoopBudget:
         if is_recovery:
             self.recovery_retries += 1
         elif not using_preview_bonus:
-            self.calls += 1
-            if name in READ_BUDGET_TOOLS and not skip_read_charge:
-                self.reads += 1
-            if name in SEARCH_BUDGET_TOOLS:
-                self.searches += 1
             if not is_cached:
+                self.calls += 1
+                if name in READ_BUDGET_TOOLS and not skip_read_charge:
+                    self.reads += 1
+                if name in SEARCH_BUDGET_TOOLS:
+                    self.searches += 1
                 if name in WEB_SEARCH_BUDGET_TOOLS:
                     self.web_searches += 1
                     if charge_time:
@@ -1224,7 +1238,13 @@ class ReviewMetaTracker:
             and not candidate_path.startswith("/wp/")
             and len(candidate_path) <= 240
         ):
-            self.preview_path = candidate_path
+            # Do not let a diagnostic homepage HTML fetch clobber an active standalone page draft path.
+            if not (
+                tool_name == "wp_fetch_page_html"
+                and self.page_draft is not None
+                and candidate_path.strip() == "/"
+            ):
+                self.preview_path = candidate_path
 
     def _record_focus_and_theme(
         self,
@@ -1236,7 +1256,13 @@ class ReviewMetaTracker:
         if not raw_focus and tool_name == "wp_inspect_element":
             raw_focus = args.get("selector")
         if isinstance(raw_focus, str) and raw_focus.strip() and len(raw_focus.strip()) <= 200:
-            self.focus_selector = raw_focus.strip()
+            clean_focus = raw_focus.strip()
+            if not (
+                tool_name == "wp_fetch_page_html"
+                and self.page_draft is not None
+                and clean_focus.lower() in {"head", "html", "body"}
+            ):
+                self.focus_selector = clean_focus
 
         comp_kind = data.get("component_kind") or args.get("kind")
         if comp_kind == "theme" or tool_name == "wp_theme_overview":
@@ -1284,12 +1310,18 @@ class ReviewMetaTracker:
     def _record_page_draft(self, data: dict[str, Any]) -> None:
         raw_draft = data.get("page_draft")
         if isinstance(raw_draft, dict) and raw_draft.get("slug"):
+            slug = str(raw_draft.get("slug") or "").strip().strip("/")
             self.page_draft = {
-                "slug": str(raw_draft.get("slug") or ""),
+                "slug": slug,
                 "title": str(raw_draft.get("title") or ""),
                 "page_type": str(raw_draft.get("page_type") or "custom"),
                 "preview_kind": str(data.get("preview_kind") or "standalone_page"),
             }
+            if slug:
+                self.preview_path = f"/{slug}/"
+            draft_focus = raw_draft.get("focus_selector")
+            if isinstance(draft_focus, str) and draft_focus.strip() and len(draft_focus.strip()) <= 200:
+                self.focus_selector = draft_focus.strip()
 
     def build(self, *, site_id: str | None, attachments: list[str]) -> dict[str, Any] | None:
         if not (self.plan_ids or self.product_id or self.preview_path or self.page_draft):
@@ -1583,6 +1615,12 @@ class LoopResultBuilder:
     cache_hits: int = 0
     timeout_count: int = 0
     tool_timings_ms: list[dict[str, Any]] = field(default_factory=list)
+    tool_error_count: int = 0
+    tool_error_classes: dict[str, int] = field(default_factory=dict)
+    slow_tool_count: int = 0
+    max_tool_ms: int = 0
+    check_outcomes: dict[str, int] = field(default_factory=dict)
+    non_retryable_blocker: str | None = None
 
     @property
     def safe_site_id(self) -> str | None:
@@ -1600,19 +1638,44 @@ class LoopResultBuilder:
         ok: bool,
         error_class: str | None = None,
         cached: bool = False,
+        status: str | None = None,
     ) -> None:
-        """Record zero-PII tool timing entry (capped at 20 items)."""
-        if len(self.tool_timings_ms) >= 20:
+        """Record zero-PII tool timing entry (capped at 40 items, prioritizing failed/slow entries)."""
+        ms_val = int(max(0.0, float(elapsed_s)) * 1000)
+        if ms_val > self.max_tool_ms:
+            self.max_tool_ms = ms_val
+        if ms_val >= 5000:
+            self.slow_tool_count += 1
+        if not ok:
+            self.tool_error_count += 1
+            err_key = str(error_class or "ToolFailed")[:60]
+            self.tool_error_classes[err_key] = self.tool_error_classes.get(err_key, 0) + 1
+        clean_status = str(status or "").strip().lower()[:40] or None
+        if str(tool) in {"wp_workspace_run_checks", "wp_workspace_static_checks"} and clean_status:
+            self.check_outcomes[clean_status] = self.check_outcomes.get(clean_status, 0) + 1
+
+        entry: dict[str, Any] = {
+            "tool": str(tool),
+            "ms": ms_val,
+            "ok": bool(ok),
+            "error_class": error_class,
+            "cached": bool(cached),
+        }
+        if clean_status:
+            entry["status"] = clean_status
+        if len(self.tool_timings_ms) < 40:
+            self.tool_timings_ms.append(entry)
             return
-        self.tool_timings_ms.append(
-            {
-                "tool": str(tool),
-                "ms": int(max(0.0, float(elapsed_s)) * 1000),
-                "ok": bool(ok),
-                "error_class": error_class,
-                "cached": bool(cached),
-            }
-        )
+        # Prioritize failed or slow (>=5s) entries when cap is reached by evicting an earlier fast-ok row.
+        if (not ok) or ms_val >= 5000 or clean_status in {"checks_incomplete", "tests_failed"}:
+            for idx, existing in enumerate(self.tool_timings_ms):
+                if (
+                    existing.get("ok") is True
+                    and int(existing.get("ms") or 0) < 5000
+                    and existing.get("status") not in {"checks_incomplete", "tests_failed"}
+                ):
+                    self.tool_timings_ms[idx] = entry
+                    break
 
     def update_from_output(
         self,
@@ -1672,7 +1735,16 @@ class LoopResultBuilder:
         workflow_phase = dyn.phase if dyn is not None else None
         cache_hits = int(self.cache_hits)
         timeout_count = int(self.timeout_count)
-        timings_tuple = tuple(self.tool_timings_ms[:20])
+        timings_tuple = tuple(self.tool_timings_ms[:40])
+        tool_error_count = int(self.tool_error_count)
+        tool_error_classes = dict(self.tool_error_classes) if self.tool_error_classes else None
+        slow_tool_count = int(self.slow_tool_count)
+        max_tool_ms = int(self.max_tool_ms)
+        check_outcomes = dict(self.check_outcomes) if self.check_outcomes else None
+        non_retryable_blocker = (
+            self.non_retryable_blocker
+            or (getattr(dyn, "non_retryable_blocker", None) if dyn is not None else None)
+        )
         if not self.include_file_fields:
             return ToolLoopResult(
                 handled,
@@ -1701,6 +1773,12 @@ class LoopResultBuilder:
                 cache_hits=cache_hits,
                 timeout_count=timeout_count,
                 tool_timings_ms=timings_tuple,
+                tool_error_count=tool_error_count,
+                tool_error_classes=tool_error_classes,
+                slow_tool_count=slow_tool_count,
+                max_tool_ms=max_tool_ms,
+                check_outcomes=check_outcomes,
+                non_retryable_blocker=non_retryable_blocker,
             )
         return ToolLoopResult(
             handled,
@@ -1737,6 +1815,12 @@ class LoopResultBuilder:
             cache_hits=cache_hits,
             timeout_count=timeout_count,
             tool_timings_ms=timings_tuple,
+            tool_error_count=tool_error_count,
+            tool_error_classes=tool_error_classes,
+            slow_tool_count=slow_tool_count,
+            max_tool_ms=max_tool_ms,
+            check_outcomes=check_outcomes,
+            non_retryable_blocker=non_retryable_blocker,
         )
 
 

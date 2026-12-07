@@ -451,7 +451,25 @@ def handle_build_sample_data(tools: Any, ctx: ToolContext, arguments: dict[str, 
         err["hint"] = hint
         return ToolOutput(err, site_id)
 
-    scenario = str(arguments.get("scenario") or "thankyou").strip().lower()
+    raw_scenario = str(arguments.get("scenario") or "thankyou").strip().lower()
+    norm_scenario = raw_scenario.replace("-", "_").replace(" ", "_")
+    _scenario_synonyms = {
+        "thank_you": "thankyou",
+        "order_received": "thankyou",
+        "order_confirmation": "thankyou",
+        "tack": "thankyou",
+        "tacksida": "thankyou",
+        "takkeside": "thankyou",
+        "checkout": "thankyou",
+        "landing_page": "landing",
+        "landningssida": "landing",
+        "kampanj": "campaign",
+        "compare": "comparison",
+        "jamforelse": "comparison",
+        "cross_sell": "upsell",
+        "merforsaljning": "upsell",
+    }
+    scenario = _scenario_synonyms.get(norm_scenario, norm_scenario or "thankyou")
     if scenario not in SAMPLE_SCENARIOS:
         allowed_list = ", ".join(sorted(SAMPLE_SCENARIOS))
         return _invalid_sample_args(

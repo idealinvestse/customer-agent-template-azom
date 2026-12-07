@@ -1549,7 +1549,17 @@ def handle_wp_staging_command(
         return BotReply(text=f"Kunde inte läsa staging-status för {site_id} ({err}): {res.message}")
 
     data = dict(res.data or {})
-    mode = "LIVE" if data.get("live_calls") else "MOCK"
+    gates = data.get("gates") if isinstance(data.get("gates"), dict) else {}
+    mirror_state = str(data.get("staging_mirror_state") or "").strip().lower()
+    unprov_reason = str(data.get("unprovisioned_reason") or "").strip()
+    if gates.get("mock_mode") is True or mirror_state == "mock":
+        mode = "MOCK"
+    elif mirror_state == "unprovisioned":
+        mode = "LIVE · staging ej provisionerad"
+    elif data.get("live_calls") or gates.get("mock_mode") is False:
+        mode = "LIVE"
+    else:
+        mode = "MOCK"
     paired = bool(data.get("paired"))
     prod_id = str(data.get("production_site_id") or "")
     prod_url = str(data.get("production_url") or "")
@@ -1589,7 +1599,21 @@ def handle_wp_staging_command(
         synced_at = str(sync_meta.get("synced_at") or safety.get("synced_at") or "").strip()
         lines.append(f"Synkad: {synced_at or 'okänd'}")
     elif paired:
-        lines.append(f"Säkerhet: ej kontrollerad ({safety_err or 'Bridge ej tillgänglig'})")
+        if mirror_state == "unprovisioned":
+            if unprov_reason.startswith("missing_staging_bridge_secret:"):
+                env_name = unprov_reason.split(":", 1)[1].strip()
+                lines.append(
+                    f"Säkerhet: ej provisionerad (saknar Bridge-hemlighet {env_name} i serverns .env)."
+                )
+            elif unprov_reason == "bridge_disabled":
+                lines.append("Säkerhet: ej provisionerad (Companion Bridge är avstängd).")
+            else:
+                lines.append("Säkerhet: staging-kopian är registrerad men ännu inte provisionerad.")
+            lines.append(
+                "Nästa steg: provisionera staging-kopian och lägg in Bridge-hemligheten + azom-staging-guard före staging-deploy."
+            )
+        else:
+            lines.append(f"Säkerhet: ej kontrollerad ({safety_err or 'Bridge ej tillgänglig'})")
 
     if pending_review:
         lines.append(f"Väntar på mänsklig granskning på staging ({len(pending_review)}):")

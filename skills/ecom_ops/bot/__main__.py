@@ -644,6 +644,7 @@ class _LiveTelegramTurn:
         self._last_recorded_phase = ""
         self._last_event_at = 0.0
         self._route_switch_reported = False
+        self.degraded_reason = ""
         self.stream_text = ""
         self.stream_chunks: list[str] = []
         self.stream_current = ""
@@ -902,6 +903,16 @@ class _LiveTelegramTurn:
                     or bool(item.batch_id)
                     or len(self.board.step_order) == 1
                 )
+                if item.tool in {"wp_loop_controller", "wp_file_loop"}:
+                    err_tok = str(item.error_class or "").strip()
+                    if err_tok in {"anti_loop", "stagnation"}:
+                        self.degraded_reason = f"wp_{err_tok}"
+                    elif err_tok == "ToolTimeBudgetExceeded":
+                        self.degraded_reason = "wp_time_budget"
+                    elif item.label == "Verktygsbudget nådd":
+                        self.degraded_reason = "wp_call_budget"
+                    elif item.label == "Uppgiften inte klar" and not self.degraded_reason:
+                        self.degraded_reason = "wp_incomplete"
                 self._record_job_phase_event_locked(urgent=urgent)
                 immediate = (
                     self.status_message_id is None
@@ -1228,12 +1239,16 @@ def _invoke_resource_lock_fn(fn: Any, lock_key: str, job_id: str) -> Any:
 
 
 def _result_for_reply(reply: BotReply) -> dict:
-    return {
+    payload: dict[str, object] = {
         "text": reply.text,
         "reply_markup": reply.reply_markup,
         "needs_typing": bool(reply.needs_typing),
         "attachments": list(reply.attachments),
     }
+    degraded = str(getattr(reply, "degraded_reason", "") or "").strip()[:80]
+    if degraded:
+        payload["degraded_reason"] = degraded
+    return payload
 
 
 def _reply_from_result(value: dict | None) -> BotReply:
@@ -1248,6 +1263,7 @@ def _reply_from_result(value: dict | None) -> BotReply:
         attachments=tuple(
             str(x) for x in (result.get("attachments") or []) if isinstance(x, str)
         ),
+        degraded_reason=str(result.get("degraded_reason") or "").strip()[:80],
     )
 
 
@@ -1639,12 +1655,18 @@ def _process_job(
             else:
                 state = "completed"
                 finish_ok = True
+            degraded_tag = str(getattr(reply, "degraded_reason", "") or "").strip()[:80]
+            if not degraded_tag and state == "completed" and live.degraded_reason:
+                degraded_tag = live.degraded_reason[:80]
+            if degraded_tag and not getattr(reply, "degraded_reason", ""):
+                reply.degraded_reason = degraded_tag
             delivery_claimed = _try_claim_delivery(job_id)
             _call_supported(
                 store.complete_job,
                 job_id,
                 _result_for_reply(reply),
                 state=state,
+                failure_class=(finish_error_class or degraded_tag or None),
                 initial_delivery_delay_seconds=15.0,
             )
         except ChatCancelled:

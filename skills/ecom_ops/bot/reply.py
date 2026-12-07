@@ -54,6 +54,7 @@ class BotReply:
     actions: ActionMarkup | None = None
     needs_typing: bool = False
     attachments: tuple[str, ...] = ()
+    degraded_reason: str = ""
 
     def __str__(self) -> str:
         return self.text
@@ -591,6 +592,7 @@ def bot_reply(
     reply_markup: dict[str, Any] | None = None,
     needs_typing: bool = False,
     attachments: tuple[str, ...] = (),
+    degraded_reason: str = "",
 ) -> BotReply:
     """Build BotReply with actions and telegram markup kept in sync."""
     if actions and not reply_markup:
@@ -603,6 +605,7 @@ def bot_reply(
         reply_markup=reply_markup,
         needs_typing=needs_typing,
         attachments=attachments,
+        degraded_reason=str(degraded_reason or "").strip()[:80],
     )
 
 

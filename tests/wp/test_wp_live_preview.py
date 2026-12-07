@@ -299,6 +299,8 @@ def test_agent_tools_fetch_html_preview_attachments_and_provenance(monkeypatch, 
     assert _provenance_for("wp_fetch_page_html", {"live_calls": True}) == "live"
     assert _provenance_for("wp_read_theme_plugin_file", {"ssh": True, "live_calls": False}) == "live·sftp"
     assert _provenance_for("wp_workspace_patch_file", {"live_calls": False}) == "arbetsyta"
+    assert _provenance_for("wp_list_sites", {"live_calls": False}) == "lokal"
+    monkeypatch.setenv("AZOM_USE_MOCK", "1")
     assert _provenance_for("wp_list_sites", {"live_calls": False}) == "mock"
 
 

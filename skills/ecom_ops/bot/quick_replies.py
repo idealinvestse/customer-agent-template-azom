@@ -489,6 +489,27 @@ def build_fallback_quick_replies(
             ).strip()
             or None
         )
+        stop_reason = str(pending_wp_task.get("stop_reason") or "").strip().lower()
+        non_retryable_blocker = str(pending_wp_task.get("non_retryable_blocker") or "").strip()
+        if non_retryable_blocker or stop_reason == "host_check_unavailable":
+            status_reply = (
+                f"Visa status och saknade kontroller för {plan_id}"
+                if plan_id
+                else "Sammanfatta vad som är klart och vilka serverkontroller som saknas"
+            )
+            return QuickReplySet(
+                options=(
+                    QuickReplyOption(
+                        id="1",
+                        label="📊 Visa status",
+                        reply_text=status_reply,
+                        kind="reply",
+                    ),
+                ),
+                source="fallback_pending_wp_task_blocked",
+                plan_id=plan_id,
+                site_id=site_id,
+            )
         if not is_review_plan_staging_locked(
             pending_wp_task, plan_id=plan_id, site_id=site_id
         ) and not is_review_plan_staging_locked(

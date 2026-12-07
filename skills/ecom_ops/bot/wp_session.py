@@ -35,6 +35,7 @@ _VALID_STOP_REASONS = frozenset(
         "anti_loop",
         "stagnation",
         "model_error",
+        "host_check_unavailable",
         "",
     }
 )
@@ -209,6 +210,15 @@ def _valid_ttl_timestamp(raw: Any, ttl_seconds: int) -> str | None:
     return raw
 
 
+def _normalize_non_retryable_blocker(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    clean = _HTML_TAG_RE.sub("", raw).strip()[:80]
+    if not clean or "<" in clean or ">" in clean or contains_real_pii(clean):
+        return None
+    return clean
+
+
 def build_pending_wp_task(
     *,
     site_id: str,
@@ -226,6 +236,7 @@ def build_pending_wp_task(
     theme_slug: str | None = None,
     read_files: Sequence[str] | None = None,
     discovery_notes: Sequence[str] | None = None,
+    non_retryable_blocker: str | None = None,
 ) -> dict[str, Any] | None:
     """Build a bounded ``pending_wp_task`` dict for ``wp_ops_context`` storage."""
     clean_site = str(site_id or "").strip()
@@ -233,7 +244,7 @@ def build_pending_wp_task(
         return None
     clean_mode = str(prompt_mode or "chat_wp_file").strip()[:32] or "chat_wp_file"
     clean_tool = str(last_tool or "").strip()[:64]
-    return {
+    task: dict[str, Any] = {
         "site_id": clean_site,
         "prompt_mode": clean_mode,
         "needs_sandbox": bool(needs_sandbox),
@@ -251,6 +262,10 @@ def build_pending_wp_task(
         "discovery_notes": _normalize_discovery_notes(discovery_notes),
         "updated_at": datetime.now(UTC).isoformat(),
     }
+    clean_blocker = _normalize_non_retryable_blocker(non_retryable_blocker)
+    if clean_blocker:
+        task["non_retryable_blocker"] = clean_blocker
+    return task
 
 
 def valid_pending_wp_task(
@@ -272,7 +287,7 @@ def valid_pending_wp_task(
     updated_raw = _valid_ttl_timestamp(task.get("updated_at"), PENDING_WP_TASK_TTL_SECONDS)
     if updated_raw is None:
         return None
-    return {
+    out: dict[str, Any] = {
         "site_id": t_site,
         "prompt_mode": prompt_mode,
         "needs_sandbox": bool(task.get("needs_sandbox")),
@@ -290,6 +305,10 @@ def valid_pending_wp_task(
         "discovery_notes": _normalize_discovery_notes(task.get("discovery_notes")),
         "updated_at": updated_raw,
     }
+    clean_blocker = _normalize_non_retryable_blocker(task.get("non_retryable_blocker"))
+    if clean_blocker:
+        out["non_retryable_blocker"] = clean_blocker
+    return out
 
 
 def build_pre_clarify_snapshot(
@@ -597,14 +616,6 @@ def merge_active_wp_review(
     }
     if page_draft is not None:
         out["page_draft"] = page_draft
-    raw_pad = (
-        m.get("task_scratchpad")
-        if isinstance(m.get("task_scratchpad"), dict)
-        else base.get("task_scratchpad")
-    )
-    scratchpad = valid_task_scratchpad(raw_pad, site_id=resolved_site)
-    if scratchpad is not None:
-        out["task_scratchpad"] = scratchpad
     return out
 
 
@@ -791,18 +802,18 @@ def set_session_task_scratchpad(
     *,
     site_id: str | None = None,
 ) -> dict[str, Any] | None:
-    """Persist validated ``task_scratchpad`` on session (and ``wp_ops_context`` when present)."""
+    """Persist validated ``task_scratchpad`` canonically on ``session['task_scratchpad']``."""
     valid = valid_task_scratchpad(scratchpad, site_id=site_id)
-    if valid is None:
-        session.pop("task_scratchpad", None)
-        ctx = session.get("wp_ops_context")
-        if isinstance(ctx, dict):
-            ctx.pop("task_scratchpad", None)
-        return None
-    session["task_scratchpad"] = valid
     ctx = session.get("wp_ops_context")
     if isinstance(ctx, dict):
-        ctx["task_scratchpad"] = valid
+        ctx.pop("task_scratchpad", None)
+    rev = session.get("active_wp_review")
+    if isinstance(rev, dict):
+        rev.pop("task_scratchpad", None)
+    if valid is None:
+        session.pop("task_scratchpad", None)
+        return None
+    session["task_scratchpad"] = valid
     return valid
 
 

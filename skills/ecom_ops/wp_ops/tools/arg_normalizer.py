@@ -144,15 +144,107 @@ _TOOL_ALIASES: dict[str, dict[str, str]] = {
         "old": "old_text",
         "search": "old_text",
         "find": "old_text",
+        "old_content": "old_text",
         "new": "new_text",
         "replace": "new_text",
         "replacement": "new_text",
+        "new_content": "new_text",
+        "sha256": "base_sha256",
     },
     "wp_workspace_create_file": {
         "new_text": "content",
         "text": "content",
         "body": "content",
         "new_content": "content",
+    },
+    "wp_workspace_fork": {
+        "base_plan_id": "plan_id",
+        "source_plan_id": "plan_id",
+        "from_plan_id": "plan_id",
+        "description": "summary",
+        "title": "summary",
+    },
+    "wp_build_sample_data": {
+        "page_type": "scenario",
+        "type": "scenario",
+        "limit": "product_count",
+        "count": "product_count",
+        "products": "product_ids",
+        "search": "guide_search",
+        "query": "guide_search",
+    },
+    "wp_workspace_page_draft": {
+        "html": "body_html",
+        "content": "body_html",
+        "body": "body_html",
+        "css": "page_css",
+        "styles": "page_css",
+        "type": "page_type",
+        "scenario": "page_type",
+        "page_slug": "slug",
+        "path": "slug",
+        "shell_url": "shell_path",
+        "selector": "focus_selector",
+        "css_selector": "focus_selector",
+        "sample_data": "synthetic_context",
+        "context": "synthetic_context",
+    },
+    "wp_code_index": {
+        "pattern": "query",
+        "search": "query",
+        "dir": "path",
+        "subdir": "path",
+        "folder": "path",
+        "symbol": "symbols",
+        "symbol_types": "symbols",
+    },
+    "wp_template_hierarchy": {
+        "type": "context",
+        "page_type": "context",
+        "theme": "theme_slug",
+    },
+}
+
+_ENUM_SYNONYMS: dict[tuple[str, str], dict[str, str]] = {
+    ("wp_build_sample_data", "scenario"): {
+        "thank_you": "thankyou",
+        "order_received": "thankyou",
+        "order_confirmation": "thankyou",
+        "tack": "thankyou",
+        "tacksida": "thankyou",
+        "takkeside": "thankyou",
+        "checkout": "thankyou",
+        "landing_page": "landing",
+        "landningssida": "landing",
+        "kampanj": "campaign",
+        "compare": "comparison",
+        "jamforelse": "comparison",
+        "cross_sell": "upsell",
+        "merforsaljning": "upsell",
+    },
+    ("wp_workspace_page_draft", "page_type"): {
+        "thank_you": "thankyou",
+        "order_received": "thankyou",
+        "order_confirmation": "thankyou",
+        "tack": "thankyou",
+        "tacksida": "thankyou",
+        "takkeside": "thankyou",
+        "checkout": "thankyou",
+        "landing_page": "landing",
+        "landningssida": "landing",
+        "kampanj": "campaign",
+        "compare": "comparison",
+        "jamforelse": "comparison",
+        "cross_sell": "upsell",
+        "merforsaljning": "upsell",
+    },
+    ("wp_template_hierarchy", "context"): {
+        "thankyou": "checkout",
+        "thank_you": "checkout",
+        "order_received": "checkout",
+        "order_confirmation": "checkout",
+        "tacksida": "checkout",
+        "takkeside": "checkout",
     },
 }
 
@@ -187,6 +279,18 @@ _CURATED_EXAMPLES: dict[str, dict[str, Any]] = {
     "wp_get_product": {"product_id": 123},
     "wp_get_page": {"page_id": 42},
     "wp_workspace_status": {"plan_id": "wr-abcdef012345"},
+    "wp_workspace_fork": {"plan_id": "wr-abcdef012345", "summary": "Variant B (låst plan eller A/B)"},
+    "wp_build_sample_data": {"scenario": "thankyou", "product_count": 2, "currency": "DKK"},
+    "wp_workspace_page_draft": {
+        "plan_id": "wr-abcdef012345",
+        "slug": "azom-thankyou-sandbox",
+        "title": "Tak for din ordre",
+        "page_type": "thankyou",
+        "shell_path": "/",
+        "body_html": "<section class='az-ty'><h1>Tak for din ordre</h1></section>",
+    },
+    "wp_code_index": {"kind": "theme", "slug": "child-theme", "query": "woocommerce_thankyou"},
+    "wp_template_hierarchy": {"context": "checkout", "slug": "checkout"},
 }
 
 
@@ -393,6 +497,19 @@ def normalize_tool_arguments(
     if name == "wp_workspace_apply_changes" and "changes" in cleaned:
         cleaned["changes"] = _normalize_apply_changes_list(cleaned["changes"])
 
+    if name == "wp_code_index":
+        if isinstance(cleaned.get("symbols"), list) and not cleaned["symbols"]:
+            cleaned.pop("symbols", None)
+        if isinstance(cleaned.get("query"), str) and not cleaned["query"].strip():
+            cleaned.pop("query", None)
+
+    # 4b. Safe enum synonym normalization
+    for (tool_name, field_name), syn_map in _ENUM_SYNONYMS.items():
+        if name == tool_name and isinstance(cleaned.get(field_name), str):
+            norm_val = cleaned[field_name].strip().lower().replace("-", "_").replace(" ", "_")
+            if norm_val in syn_map:
+                cleaned[field_name] = syn_map[norm_val]
+
     # 5. Same-site full URL -> relative path normalization (strictly host-allowlisted)
     if name in _URL_PATH_TOOLS and isinstance(cleaned.get("path"), str) and site_canonical_url:
         cleaned["path"] = normalize_same_site_url_path(cleaned["path"], site_canonical_url)
@@ -498,6 +615,10 @@ def enrich_invalid_tool_arguments(
         enriched["allowed_arguments"] = sorted_allowed
     if required_list and "required_arguments" not in enriched:
         enriched["required_arguments"] = required_list
+    if "argument_types" not in enriched:
+        arg_types = compact_argument_types(schema)
+        if arg_types:
+            enriched["argument_types"] = arg_types
     if "example" not in enriched:
         enriched["example"] = synthesize_tool_example(name, schema)
     if not enriched.get("hint"):

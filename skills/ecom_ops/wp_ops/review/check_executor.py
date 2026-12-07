@@ -7,19 +7,26 @@ effective without leaking real local processes.
 
 from __future__ import annotations
 
+import logging
 import secrets
 import sys
+import threading
+import time
 from collections.abc import Callable
+from dataclasses import is_dataclass
+from dataclasses import replace as dataclass_replace
 from pathlib import Path
 from typing import Any
 
 from ecom_ops.rbac import Permission
+from ecom_ops.wp_ops.config import is_mock_mode
 from ecom_ops.wp_ops.file_transport import LocalTree
 from ecom_ops.wp_ops.models import WpOpsResult
 from ecom_ops.wp_ops.review.checks import (
     PROFILE,
     PROFILE_VERSION,
     bind_artifacts,
+    is_page_draft_only,
     requirements,
     run_catalog,
     run_is_publishable,
@@ -27,9 +34,10 @@ from ecom_ops.wp_ops.review.checks import (
     suite_status,
 )
 from ecom_ops.wp_ops.review.preview_coordinator import list_artifact_pngs
-from ecom_ops.wp_ops.review.runner import sandbox_enabled
+from ecom_ops.wp_ops.review.runner import sandbox_enabled, versions_unknown
 from ecom_ops.wp_ops.review.store import (
     _NON_EDITABLE,
+    _diff_ops,
     _fail,
     _generation,
     _ok,
@@ -46,6 +54,103 @@ from ecom_ops.wp_ops.review.workspace_io import (
 )
 
 _FACADE_MODULE = "ecom_ops.wp_ops.review_plan"
+_LOG = logging.getLogger(__name__)
+_BRIDGE_VERSION_CACHE_TTL_S = 300.0
+_BRIDGE_VERSION_CACHE_LOCK = threading.Lock()
+_BRIDGE_VERSION_CACHE: dict[str, tuple[float, dict[str, str]]] = {}
+
+
+def _changed_text_files(root: Path) -> list[tuple[str, str]]:
+    """Return ``(rel, text)`` pairs for files added or modified in ``work/`` vs ``base/``."""
+    out: list[tuple[str, str]] = []
+    for op, rel, data, _existed in _diff_ops(root):
+        if op == "write" and data is not None:
+            out.append((rel, data.decode("utf-8", errors="replace")))
+    return out
+
+
+def _effective_check_files(root: Path) -> tuple[list[tuple[str, str]], bool]:
+    """Scope standalone ``page_draft.json`` workspaces to changed draft files only."""
+    changed = _changed_text_files(root)
+    if is_page_draft_only(changed):
+        return changed, True
+    return _text_files(root / "work"), False
+
+
+def _hydrate_site_versions_from_bridge(site: Any) -> Any:
+    """Populate missing WP/PHP/Woo versions from live Bridge ``health()`` (TTL-cached)."""
+    if site is None or not versions_unknown(site) or is_mock_mode():
+        return site
+    site_id = str(getattr(site, "id", "") or "").strip()
+    now = time.monotonic()
+    cached_versions: dict[str, str] | None = None
+    if site_id:
+        with _BRIDGE_VERSION_CACHE_LOCK:
+            entry = _BRIDGE_VERSION_CACHE.get(site_id)
+            if entry is not None and (now - entry[0]) <= _BRIDGE_VERSION_CACHE_TTL_S:
+                cached_versions = dict(entry[1])
+
+    if cached_versions is None:
+        try:
+            from ecom_ops.integrations.wp.bridge_client import BridgeError, bridge_client_for_site
+
+            bc = bridge_client_for_site(site)
+            if bc is None or not bc.is_live:
+                return site
+            health = bc.health()
+        except (BridgeError, OSError, RuntimeError, ValueError) as exc:
+            _LOG.debug("Bridge version hydration skipped for %s (%s)", site_id, type(exc).__name__)
+            return site
+        if not isinstance(health, dict):
+            return site
+        cached_versions = {
+            "wordpress_version": str(health.get("wp_version") or health.get("wordpress_version") or "").strip()[:32],
+            "php_version": str(health.get("php_version") or "").strip()[:32],
+            "woo_version": str(health.get("woocommerce_version") or health.get("woo_version") or "").strip()[:32],
+        }
+        if site_id and any(cached_versions.values()):
+            with _BRIDGE_VERSION_CACHE_LOCK:
+                _BRIDGE_VERSION_CACHE[site_id] = (now, dict(cached_versions))
+
+    updates: dict[str, str] = {}
+    for field_name in ("wordpress_version", "php_version", "woo_version"):
+        cur = str(getattr(site, field_name, "") or "").strip().lower()
+        val = str(cached_versions.get(field_name) or "").strip()
+        if cur in {"", "unknown", "unconfigured"} and val:
+            updates[field_name] = val
+    if not updates:
+        return site
+    if is_dataclass(site) and not isinstance(site, type):
+        try:
+            return dataclass_replace(site, **updates)
+        except TypeError:
+            return site
+    return site
+
+
+def _classify_check_retryability(
+    status: str,
+    checks: list[dict[str, Any]],
+) -> tuple[bool, list[str], list[str]]:
+    """Return ``(retryable, non_retryable_reasons, unavailable_jobs)`` for a check run."""
+    unavailable_jobs: list[str] = []
+    non_retryable_reasons: list[str] = []
+    failed_jobs: list[str] = []
+    for row in checks:
+        if not isinstance(row, dict):
+            continue
+        job = str(row.get("job") or "").strip()
+        st = str(row.get("status") or "").strip().lower()
+        if st == "failed" and job:
+            failed_jobs.append(job)
+        elif st == "unavailable" and job:
+            unavailable_jobs.append(job)
+            reason = str(row.get("reason") or row.get("sandbox_error_code") or "runtime_unavailable").strip()
+            if reason and reason not in non_retryable_reasons:
+                non_retryable_reasons.append(reason)
+    if status == "checks_incomplete" and not failed_jobs and unavailable_jobs:
+        return False, non_retryable_reasons, unavailable_jobs
+    return True, non_retryable_reasons, unavailable_jobs
 
 
 def resolve_run_catalog() -> Callable[..., list[dict[str, Any]]]:
@@ -77,7 +182,7 @@ def verify_current_evidence(data_dir: Path, plan: dict[str, Any]) -> WpOpsResult
     work_now = tree_hash(root / "work")
     if base_now != plan.get("base_sha256") or work_now != plan.get("work_sha256"):
         return _fail("RevisionStale", "Revisionen har ändrats.", plan_id=plan_id, site_id=site_id)
-    files = _text_files(root / "work")
+    files, _page_draft_only = _effective_check_files(root)
     kind = str(plan.get("kind") or "")
     risk = str(plan.get("risk") or "low")
     run = plan.get("check_run") if isinstance(plan.get("check_run"), dict) else {}
@@ -114,9 +219,12 @@ def run_sandbox_catalog(
     site_id = str(plan.get("site_id") or "")
     plan_id = str(plan.get("plan_id") or "")
     slug = str(plan.get("slug") or "")
+    if is_page_draft_only(files):
+        return catalog_fn(kind, files, risk, artifact_dir=artifact_dir)
     site, missing = plans_obj._site(site_id)
     if missing is not None or site is None:
         return catalog_fn(kind, files, risk, artifact_dir=artifact_dir)
+    site = _hydrate_site_versions_from_bridge(site)
     try:
         if kind == "theme":
             from ecom_ops.integrations.wp_browser_smoke import run_vertical_theme_render
@@ -240,11 +348,13 @@ def execute_checks(
     plan_id: str,
     *,
     actor: str,
+    force: bool = False,
 ) -> WpOpsResult:
     """Run check catalog for one review plan, stamp evidence, and optionally run live preview."""
     denied = plans_obj._need(actor, Permission.WP_OPS_OPERATE, action="wp_review_checks")
     if denied is not None:
         return denied
+    cached_hit: dict[str, Any] | None = None
     with plans_obj._locks(site_id, plan_id):
         plan = plans_obj._row(site_id, plan_id)
         if plan is None:
@@ -267,33 +377,75 @@ def execute_checks(
                 status=cur_status,
             )
         root = workspace_root(plans_obj.data_dir, site_id, plan_id)
-        files = _text_files(root / "work")
+        files, page_draft_only = _effective_check_files(root)
         kind = str(plan.get("kind") or "")
         risk = str(plan.get("risk") or "low")
         policy = requirements(kind, files, risk)
-        generation = _generation(plan) + 1
-        run_id = "cr-" + secrets.token_hex(6)
-        snapshot = {
-            "run_id": run_id,
-            "site_id": site_id,
-            "plan_id": plan_id,
-            "base_sha256": tree_hash(root / "base"),
-            "work_sha256": tree_hash(root / "work"),
-            "policy": policy,
-            "profile": PROFILE,
-            "profile_version": PROFILE_VERSION,
-            "started_at": plans_obj._now().isoformat(),
-            "finished_at": "",
-            "published": False,
-        }
-        plan["check_generation"] = generation
-        plan["status"] = "checks_running"
-        plan["check_run"] = snapshot
-        plans_obj._replace(plan)
-        artifact_dir = root / "artifacts"
+        base_now_pre = tree_hash(root / "base")
+        work_now_pre = tree_hash(root / "work")
+        existing_run = plan.get("check_run") if isinstance(plan.get("check_run"), dict) else {}
+        existing_checks = list(plan.get("checks") or [])
+        if (
+            not force
+            and cur_status in {"tests_passed", "tests_failed", "checks_incomplete"}
+            and existing_checks
+            and existing_run.get("run_id")
+            and existing_run.get("site_id") == site_id
+            and existing_run.get("plan_id") == plan_id
+            and existing_run.get("base_sha256") == base_now_pre
+            and existing_run.get("work_sha256") == work_now_pre
+            and existing_run.get("policy") == policy
+        ):
+            artifact_dir = root / "artifacts"
+            cached_shots = list_artifact_pngs(artifact_dir)[:4]
+            retryable, non_retryable_reasons, unavailable_jobs = _classify_check_retryability(
+                cur_status, existing_checks
+            )
+            cached_hit = {
+                "plan_id": plan_id,
+                "site_id": site_id,
+                "status": cur_status,
+                "checks": existing_checks,
+                "check_run": dict(existing_run),
+                "screenshots": cached_shots,
+                "screenshot_paths": [str(artifact_dir / name) for name in cached_shots],
+                "sandbox_representative": False,
+                "cached": True,
+                "page_draft_only": page_draft_only,
+                "work_sha256": work_now_pre,
+                "retryable": retryable,
+                "non_retryable_reasons": non_retryable_reasons,
+                "unavailable_jobs": unavailable_jobs,
+            }
+        else:
+            generation = _generation(plan) + 1
+            run_id = "cr-" + secrets.token_hex(6)
+            snapshot = {
+                "run_id": run_id,
+                "site_id": site_id,
+                "plan_id": plan_id,
+                "base_sha256": base_now_pre,
+                "work_sha256": work_now_pre,
+                "policy": policy,
+                "profile": PROFILE,
+                "profile_version": PROFILE_VERSION,
+                "started_at": plans_obj._now().isoformat(),
+                "finished_at": "",
+                "published": False,
+            }
+            plan["check_generation"] = generation
+            plan["status"] = "checks_running"
+            plan["check_run"] = snapshot
+            plans_obj._replace(plan)
+            artifact_dir = root / "artifacts"
+
+    if cached_hit is not None:
+        return _ok("Kontrollerna är redan aktuella för denna revision (cache).", **cached_hit)
 
     try:
-        if sandbox_enabled():
+        if page_draft_only:
+            results = resolve_run_catalog()(kind, files, risk, artifact_dir=artifact_dir)
+        elif sandbox_enabled():
             results = plans_obj._run_sandbox_catalog(plan, root, kind, files, risk, artifact_dir)
         else:
             results = resolve_run_catalog()(kind, files, risk, artifact_dir=artifact_dir)
@@ -362,16 +514,32 @@ def execute_checks(
         write_manifest(root, plan)
         plans_obj._replace(plan)
 
-    for row in results:
-        plans_obj._audit(
-            actor,
-            plan,
-            "wp_review_check",
-            row.get("status") == "passed",
-            job=row.get("job"),
-            outcome=row.get("status"),
-            run_id=run_id,
-        )
+    retryable, non_retryable_reasons, unavailable_jobs = _classify_check_retryability(
+        status, stamped
+    )
+    failed_jobs = [
+        str(row.get("job"))
+        for row in stamped
+        if isinstance(row, dict) and row.get("status") == "failed" and row.get("job")
+    ]
+    jobs_summary = {
+        str(row.get("job")): str(row.get("status"))
+        for row in stamped
+        if isinstance(row, dict) and row.get("job")
+    }
+    plans_obj._audit(
+        actor,
+        plan,
+        "wp_review_check",
+        status == "tests_passed" or (status == "checks_incomplete" and not failed_jobs),
+        outcome=status,
+        run_id=run_id,
+        jobs_summary=jobs_summary,
+        failed_jobs=failed_jobs,
+        unavailable_jobs=unavailable_jobs,
+        page_draft_only=page_draft_only,
+        cached=False,
+    )
 
     sandbox_error_code: str | None = None
     sandbox_error_detail: str | None = None
@@ -423,6 +591,12 @@ def execute_checks(
         "screenshots": screenshots,
         "screenshot_paths": [str(artifact_dir / name) for name in screenshots],
         "sandbox_representative": rep_sandbox,
+        "cached": False,
+        "page_draft_only": page_draft_only,
+        "work_sha256": work_now,
+        "retryable": retryable,
+        "non_retryable_reasons": non_retryable_reasons,
+        "unavailable_jobs": unavailable_jobs,
     }
     if sandbox_error_code is not None:
         out_extra["sandbox_error_code"] = sandbox_error_code

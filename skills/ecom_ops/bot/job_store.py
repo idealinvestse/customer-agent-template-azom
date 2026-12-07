@@ -1648,15 +1648,31 @@ class TelegramJobStore:
             ).fetchall()
         return [job for row in rows if (job := self._job(row)) is not None]
 
+    @staticmethod
+    def _with_duration(row: dict[str, Any]) -> dict[str, Any]:
+        started = row.get("started_at")
+        completed = row.get("completed_at")
+        dur_ms: int | None = None
+        if (
+            isinstance(started, (int, float))
+            and not isinstance(started, bool)
+            and isinstance(completed, (int, float))
+            and not isinstance(completed, bool)
+            and completed >= started
+        ):
+            dur_ms = int(round((float(completed) - float(started)) * 1000.0))
+        row["duration_ms"] = dur_ms
+        return row
+
     def conversation_jobs(self, chat_id: str | int) -> list[dict[str, Any]]:
         with self._connection() as conn:
             rows = conn.execute(
-                "SELECT job_id,task_id,kind,state,sequence,created_at,updated_at,completed_at "
+                "SELECT job_id,task_id,kind,state,sequence,created_at,started_at,updated_at,completed_at,failure_class "
                 "FROM bot_jobs WHERE chat_id=? AND state IN "
                 "('queued','running','needs_reconciliation') ORDER BY sequence LIMIT 10",
                 (str(chat_id),),
             ).fetchall()
-        return [dict(row) for row in rows]
+        return [self._with_duration(dict(row)) for row in rows]
 
     def pending_reconciliation(self) -> list[dict[str, Any]]:
         rows = self._read_only_query(
@@ -1712,11 +1728,11 @@ class TelegramJobStore:
     def list_jobs(self, chat_id: str | int, *, limit: int = 8) -> list[dict[str, Any]]:
         with self._connection() as conn:
             rows = conn.execute(
-                "SELECT job_id,task_id,kind,state,sequence,created_at,updated_at,completed_at "
+                "SELECT job_id,task_id,kind,state,sequence,created_at,started_at,updated_at,completed_at,failure_class "
                 "FROM bot_jobs WHERE chat_id=? ORDER BY sequence DESC LIMIT ?",
                 (str(chat_id), max(1, min(int(limit), 20))),
             ).fetchall()
-        return [dict(row) for row in rows]
+        return [self._with_duration(dict(row)) for row in rows]
 
     def research_jobs_summary(
         self,
@@ -1942,9 +1958,13 @@ class TelegramJobStore:
                     "UPDATE telegram_inbox SET state='done' WHERE update_id=?",
                     (row["source_update_id"],),
                 )
-            self._event(
-                conn, job_id, state, "Svar klart" if state == "completed" else "Jobbet avslutades"
-            )
+            if state == "completed" and failure_class:
+                done_summary = f"Delvis klart ({str(failure_class)[:60]})"
+            elif state == "completed":
+                done_summary = "Svar klart"
+            else:
+                done_summary = "Jobbet avslutades"
+            self._event(conn, job_id, state, done_summary)
             leftover = conn.execute(
                 "SELECT steer_id,source_update_id,text FROM bot_job_steers "
                 "WHERE job_id=? AND consumed_at IS NULL ORDER BY steer_id",

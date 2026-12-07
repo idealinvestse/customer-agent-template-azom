@@ -738,6 +738,28 @@ def _percentile_int(values: list[int], pct: float) -> int:
     return int(ordered[idx])
 
 
+def _percentile_float(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = max(0, min(len(ordered) - 1, math.ceil((pct / 100.0) * len(ordered)) - 1))
+    return round(float(ordered[idx]), 3)
+
+
+_STALL_STOP_REASONS: frozenset[str] = frozenset(
+    {
+        "call_budget",
+        "time_budget",
+        "incomplete",
+        "breaker_tripped",
+        "host_check_unavailable",
+    }
+)
+_CHECK_OUTCOME_KEYS: frozenset[str] = frozenset(
+    {"tests_passed", "checks_incomplete", "tests_failed"}
+)
+
+
 def _finite_int(val: Any) -> int:
     if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
         return int(val)
@@ -769,8 +791,16 @@ def _collect_loop_observability(
     breakers = 0
     cache_hits = 0
     callback_dedups = 0
+    degraded_events = 0
+    tool_error_total = 0
+    stalled_turns = 0
+    slow_tools_over_5s = 0
+    wall_samples: list[float] = []
     stop_reasons: dict[str, int] = {}
+    error_classes: dict[str, int] = {}
+    check_outcome_counts: dict[str, int] = {}
     tool_stats: dict[str, dict[str, Any]] = {}
+    degraded_fallback_rows: list[dict[str, Any]] = []
 
     tel_path = root / "telemetry.jsonl"
     if tel_path.is_file() and not tel_path.is_symlink():
@@ -795,11 +825,16 @@ def _collect_loop_observability(
                     if action == "telegram_callback_dedup":
                         callback_dedups += 1
                         continue
+                    if action == "wp_turn_degraded":
+                        degraded_events += 1
+                        degraded_fallback_rows.append(meta)
+                        continue
                     if action != "llm_telegram_chat":
                         continue
 
                     calls = _finite_int(meta.get("wp_tool_calls"))
                     t_sec = _finite_float(meta.get("wp_tool_seconds"))
+                    wall_s = max(0.0, _finite_float(meta.get("wp_wall_seconds")))
                     raw_reason = str(meta.get("wp_stop_reason") or "").strip()
                     clean_reason = _SAFE_OBS_KEY_RE.sub("", raw_reason)[:60]
                     ext_n = _finite_int(meta.get("wp_budget_extensions"))
@@ -808,10 +843,22 @@ def _collect_loop_observability(
                     ch_n = _finite_int(meta.get("wp_cache_hits"))
                     brk = str(meta.get("wp_breaker_tripped") or "").strip()
                     timings = meta.get("tool_timings_ms") if isinstance(meta.get("tool_timings_ms"), list) else []
+                    meta_err_count = _finite_int(meta.get("wp_tool_error_count"))
+                    meta_err_map = (
+                        meta.get("wp_tool_error_classes")
+                        if isinstance(meta.get("wp_tool_error_classes"), dict)
+                        else None
+                    )
+                    meta_check_map = (
+                        meta.get("wp_check_outcomes")
+                        if isinstance(meta.get("wp_check_outcomes"), dict)
+                        else None
+                    )
 
                     is_wp_turn = bool(
                         calls > 0
                         or t_sec > 0.0
+                        or wall_s > 0.0
                         or clean_reason
                         or ext_n > 0
                         or ret_n > 0
@@ -819,6 +866,7 @@ def _collect_loop_observability(
                         or ch_n > 0
                         or brk
                         or timings
+                        or meta_err_count > 0
                     )
                     if not is_wp_turn:
                         continue
@@ -827,6 +875,8 @@ def _collect_loop_observability(
                     wp_tool_calls += max(0, calls)
                     extensions += max(0, ext_n)
                     retries += max(0, ret_n)
+                    if wall_s > 0.0:
+                        wall_samples.append(wall_s)
                     if to_n > 0:
                         timeouts += to_n
                     elif "timeout" in clean_reason.lower():
@@ -836,8 +886,13 @@ def _collect_loop_observability(
                     cache_hits += max(0, ch_n)
                     if clean_reason:
                         stop_reasons[clean_reason] = stop_reasons.get(clean_reason, 0) + 1
+                    if clean_reason.lower() in _STALL_STOP_REASONS or wall_s >= 90.0 or bool(brk):
+                        stalled_turns += 1
 
-                    for item in timings[:20]:
+                    turn_timing_errors = 0
+                    turn_timing_err_classes: dict[str, int] = {}
+                    turn_timing_checks: dict[str, int] = {}
+                    for item in timings[:40]:
                         if not isinstance(item, dict):
                             continue
                         tname = _SAFE_OBS_KEY_RE.sub("", str(item.get("tool") or "").strip())[:60]
@@ -851,12 +906,17 @@ def _collect_loop_observability(
                             and math.isfinite(float(raw_ms))
                             else 0
                         )
-                        err_cls = _SAFE_OBS_KEY_RE.sub("", str(item.get("error_class") or "").strip()).lower()
-                        is_to = "timeout" in err_cls
+                        raw_err_cls = _SAFE_OBS_KEY_RE.sub("", str(item.get("error_class") or "").strip())[:60]
+                        err_cls_low = raw_err_cls.lower()
+                        is_ok = item.get("ok") is not False
+                        is_to = "timeout" in err_cls_low
                         is_cached = bool(item.get("cached", False))
+                        item_status = _SAFE_OBS_KEY_RE.sub("", str(item.get("status") or "").strip()).lower()
+                        if ms_val >= 5000:
+                            slow_tools_over_5s += 1
                         bucket = tool_stats.setdefault(
                             tname,
-                            {"ms": [], "calls": 0, "timeouts": 0, "cache_hits": 0},
+                            {"ms": [], "calls": 0, "timeouts": 0, "cache_hits": 0, "errors": 0},
                         )
                         bucket["calls"] += 1
                         bucket["ms"].append(ms_val)
@@ -864,8 +924,74 @@ def _collect_loop_observability(
                             bucket["timeouts"] += 1
                         if is_cached:
                             bucket["cache_hits"] += 1
+                        if not is_ok:
+                            bucket["errors"] += 1
+                            turn_timing_errors += 1
+                            cls_key = raw_err_cls or "ToolFailed"
+                            turn_timing_err_classes[cls_key] = turn_timing_err_classes.get(cls_key, 0) + 1
+                        if item_status in _CHECK_OUTCOME_KEYS:
+                            turn_timing_checks[item_status] = turn_timing_checks.get(item_status, 0) + 1
+
+                    if meta_err_count > 0 or meta_err_map:
+                        tool_error_total += max(meta_err_count, turn_timing_errors)
+                        if meta_err_map:
+                            for raw_k, raw_v in meta_err_map.items():
+                                k_clean = _SAFE_OBS_KEY_RE.sub("", str(raw_k or "").strip())[:60]
+                                v_clean = max(0, _finite_int(raw_v))
+                                if k_clean and v_clean > 0:
+                                    error_classes[k_clean] = error_classes.get(k_clean, 0) + v_clean
+                        else:
+                            for k_clean, v_clean in turn_timing_err_classes.items():
+                                error_classes[k_clean] = error_classes.get(k_clean, 0) + v_clean
+                    else:
+                        tool_error_total += turn_timing_errors
+                        for k_clean, v_clean in turn_timing_err_classes.items():
+                            error_classes[k_clean] = error_classes.get(k_clean, 0) + v_clean
+
+                    if meta_check_map:
+                        for raw_k, raw_v in meta_check_map.items():
+                            k_clean = _SAFE_OBS_KEY_RE.sub("", str(raw_k or "").strip()).lower()[:40]
+                            v_clean = max(0, _finite_int(raw_v))
+                            if k_clean and v_clean > 0:
+                                check_outcome_counts[k_clean] = check_outcome_counts.get(k_clean, 0) + v_clean
+                    else:
+                        for k_clean, v_clean in turn_timing_checks.items():
+                            check_outcome_counts[k_clean] = check_outcome_counts.get(k_clean, 0) + v_clean
         except OSError:
             pass
+
+    # If telemetry contains standalone wp_turn_degraded events without paired llm_telegram_chat rows,
+    # synthesize summary counts from those degraded events so health never reports 0 on degraded-only streams.
+    if wp_turns == 0 and degraded_fallback_rows:
+        for dmeta in degraded_fallback_rows:
+            wp_turns += 1
+            stalled_turns += 1
+            wp_tool_calls += max(0, _finite_int(dmeta.get("tool_calls") or dmeta.get("wp_tool_calls")))
+            d_wall = max(0.0, _finite_float(dmeta.get("wall_seconds") or dmeta.get("wp_wall_seconds")))
+            if d_wall > 0.0:
+                wall_samples.append(d_wall)
+            d_reason = _SAFE_OBS_KEY_RE.sub(
+                "", str(dmeta.get("stop_reason") or dmeta.get("wp_stop_reason") or "").strip()
+            )[:60]
+            if d_reason:
+                stop_reasons[d_reason] = stop_reasons.get(d_reason, 0) + 1
+            d_errs = max(0, _finite_int(dmeta.get("tool_error_count") or dmeta.get("wp_tool_error_count")))
+            tool_error_total += d_errs
+            d_err_map = dmeta.get("tool_error_classes") or dmeta.get("wp_tool_error_classes")
+            if isinstance(d_err_map, dict):
+                for raw_k, raw_v in d_err_map.items():
+                    k_clean = _SAFE_OBS_KEY_RE.sub("", str(raw_k or "").strip())[:60]
+                    v_clean = max(0, _finite_int(raw_v))
+                    if k_clean and v_clean > 0:
+                        error_classes[k_clean] = error_classes.get(k_clean, 0) + v_clean
+            d_chk_map = dmeta.get("check_outcomes") or dmeta.get("wp_check_outcomes")
+            if isinstance(d_chk_map, dict):
+                for raw_k, raw_v in d_chk_map.items():
+                    k_clean = _SAFE_OBS_KEY_RE.sub("", str(raw_k or "").strip()).lower()[:40]
+                    v_clean = max(0, _finite_int(raw_v))
+                    if k_clean and v_clean > 0:
+                        check_outcome_counts[k_clean] = check_outcome_counts.get(k_clean, 0) + v_clean
+            slow_tools_over_5s += max(0, _finite_int(dmeta.get("slow_tool_count") or dmeta.get("wp_slow_tool_count")))
 
     slowest_tools: list[dict[str, Any]] = []
     for tname, info in tool_stats.items():
@@ -877,11 +1003,30 @@ def _collect_loop_observability(
                 "p95_ms": _percentile_int(ms_list, 95.0),
                 "max_ms": max(ms_list) if ms_list else 0,
                 "timeouts": int(info["timeouts"]),
+                "errors": int(info["errors"]),
                 "cache_hits": int(info["cache_hits"]),
             }
         )
     slowest_tools.sort(key=lambda x: (-x["p95_ms"], -x["max_ms"], -x["calls"], x["tool"]))
     sorted_reasons = dict(sorted(stop_reasons.items(), key=lambda kv: (-kv[1], kv[0]))[:8])
+    top_error_classes = [
+        {"error_class": k, "count": v}
+        for k, v in sorted(error_classes.items(), key=lambda kv: (-kv[1], kv[0]))[:8]
+    ]
+    sorted_checks = dict(sorted(check_outcome_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:8])
+
+    tool_error_rate = round(tool_error_total / wp_tool_calls, 4) if wp_tool_calls > 0 else 0.0
+    stall_rate = round(stalled_turns / wp_turns, 4) if wp_turns > 0 else 0.0
+    wall_p50 = _percentile_float(wall_samples, 50.0)
+    wall_p95 = _percentile_float(wall_samples, 95.0)
+    wall_max = round(max(wall_samples), 3) if wall_samples else 0.0
+
+    degraded_reasons: list[str] = []
+    if wp_turns >= 2 and stall_rate > 0.25:
+        degraded_reasons.append("high_stall_rate")
+    if wall_max >= 120.0:
+        degraded_reasons.append("max_wall_seconds_exceeded")
+    degraded = bool(degraded_reasons)
 
     return {
         "window_hours": hours,
@@ -893,7 +1038,21 @@ def _collect_loop_observability(
         "breakers_24h": breakers,
         "cache_hits_24h": cache_hits,
         "callback_dedups_24h": callback_dedups,
+        "degraded_events_24h": degraded_events,
+        "tool_error_total": tool_error_total,
+        "tool_error_rate": tool_error_rate,
+        "top_error_classes": top_error_classes,
+        "stalled_turns": stalled_turns,
+        "stall_rate": stall_rate,
         "stop_reasons": sorted_reasons,
+        "stop_reason_counts": sorted_reasons,
+        "wall_seconds_p50": wall_p50,
+        "wall_seconds_p95": wall_p95,
+        "wall_seconds_max": wall_max,
+        "check_outcome_counts": sorted_checks,
+        "slow_tools_over_5s": slow_tools_over_5s,
+        "degraded": degraded,
+        "degraded_reasons": degraded_reasons,
         "slowest_tools": slowest_tools[:5],
     }
 
@@ -1075,19 +1234,42 @@ def format_ops_telegram_summary(snapshot: dict[str, Any]) -> str:
             f"{int(tl.get('callback_dedups_24h') or 0)} dubbelklick"
         ),
         f"Långsammaste verktyg (24h): {slowest_line}",
-        (
-            f"Disk: {float(disk.get('total_mb') or 0.0):.2f} MB "
-            f"(wp {wp_mb:.2f} · media {media_mb:.2f} · research {res_mb:.2f} · "
-            f"loggar {logs_mb:.2f} · db {db_mb:.2f} MB)"
-        ),
-        (
-            f"Städbart: {int(disk.get('expired_plans_count') or 0)} utgångna WP-planer · "
-            f"{int(disk.get('untracked_pv_count') or 0)} pv-* arbetsytor · "
-            f"{int(disk.get('expired_research_artifacts_count') or 0)} utgångna research-artefakter"
-        ),
-        f"Dashboard Waitress: {int(waitress.get('configured_threads') or 12)} trådar",
-        f"Senaste driftfel: {recent_total} i buffert",
     ]
+    if (
+        tl.get("degraded")
+        or int(tl.get("stalled_turns") or 0) > 0
+        or int(tl.get("tool_error_total") or 0) > 0
+    ):
+        tl_flag = "VARNING (degraded)" if tl.get("degraded") else "OK"
+        top_errs = [
+            f"{it.get('error_class')}×{it.get('count')}"
+            for it in (tl.get("top_error_classes") or [])[:3]
+            if isinstance(it, dict) and it.get("error_class")
+        ]
+        err_suffix = f" · toppfel: {', '.join(top_errs)}" if top_errs else ""
+        lines.append(
+            f"WP-loop hälsa (24h): {tl_flag} · stalls {int(tl.get('stalled_turns') or 0)} "
+            f"({round(float(tl.get('stall_rate') or 0.0) * 100)}%) · "
+            f"verktygsfel {int(tl.get('tool_error_total') or 0)} · "
+            f"väggtid p95 {float(tl.get('wall_seconds_p95') or 0.0):.1f}s / "
+            f"max {float(tl.get('wall_seconds_max') or 0.0):.1f}s{err_suffix}"
+        )
+    lines.extend(
+        [
+            (
+                f"Disk: {float(disk.get('total_mb') or 0.0):.2f} MB "
+                f"(wp {wp_mb:.2f} · media {media_mb:.2f} · research {res_mb:.2f} · "
+                f"loggar {logs_mb:.2f} · db {db_mb:.2f} MB)"
+            ),
+            (
+                f"Städbart: {int(disk.get('expired_plans_count') or 0)} utgångna WP-planer · "
+                f"{int(disk.get('untracked_pv_count') or 0)} pv-* arbetsytor · "
+                f"{int(disk.get('expired_research_artifacts_count') or 0)} utgångna research-artefakter"
+            ),
+            f"Dashboard Waitress: {int(waitress.get('configured_threads') or 12)} trådar",
+            f"Senaste driftfel: {recent_total} i buffert",
+        ]
+    )
     for err in recent[:3]:
         code = f" HTTP {err['status_code']}" if err.get("status_code") is not None else ""
         lines.append(

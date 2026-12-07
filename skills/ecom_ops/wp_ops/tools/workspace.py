@@ -906,7 +906,14 @@ def handle_list_workspaces(tools: Any, ctx: ToolContext, arguments: dict[str, An
         "type": "object",
         "properties": {
             "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
-            "plan_id": {"type": "string", "description": "Befintligt arbetsyte-ID ('wr-<12 hextecken>') att klona."},
+            "plan_id": {
+                "type": "string",
+                "description": (
+                    "Befintligt arbetsyte-ID ('wr-<12 hextecken>') att klona. "
+                    "Använd bara på låst wr-* (staging_deployed/staging_approved/deployed) eller uttrycklig A/B-variant; "
+                    "uppdatera öppen wr-* på plats."
+                ),
+            },
             "summary": {"type": "string", "description": "Kort beskrivning för den klonade varianten (max 200 tecken)."},
             "variant_group": {"type": "string", "description": "Valfri gruppetikett (a-z, 0-9, -, _, max 48 tecken)."},
         },
@@ -2223,6 +2230,32 @@ def handle_workspace_run_checks(tools: Any, ctx: ToolContext, arguments: dict[st
         if preview_ok
         else ""
     )
+    unavailable_jobs = [
+        str(c.get("job"))
+        for c in compact_checks
+        if c.get("status") == "unavailable" and c.get("job")
+    ]
+    non_retryable_reasons = [
+        str(r) for r in (cdata.get("non_retryable_reasons") or []) if isinstance(r, str) and r
+    ]
+    if not non_retryable_reasons and unavailable_jobs:
+        for c in compact_checks:
+            if c.get("status") == "unavailable":
+                rsn = str(c.get("reason") or "runtime_unavailable").strip()
+                if rsn and rsn not in non_retryable_reasons:
+                    non_retryable_reasons.append(rsn)
+    retryable = bool(
+        cdata.get(
+            "retryable",
+            not (status_val == "checks_incomplete" and not top_findings and bool(unavailable_jobs)),
+        )
+    )
+    work_sha = str(
+        cdata.get("work_sha256")
+        or check_run.get("work_sha256")
+        or (plan_row.get("work_sha256") if isinstance(plan_row, dict) else "")
+        or ""
+    )
     summary_data = {
         "ok": True,
         "plan_id": resolved_plan_id,
@@ -2245,7 +2278,20 @@ def handle_workspace_run_checks(tools: Any, ctx: ToolContext, arguments: dict[st
         "login_required": True,
         "executed": False,
         "live_calls": preview_ok,
+        "cached": bool(cdata.get("cached", False)),
+        "page_draft_only": bool(cdata.get("page_draft_only", False)),
+        "work_sha256": work_sha,
+        "retryable": retryable,
+        "non_retryable_reasons": non_retryable_reasons,
+        "unavailable_jobs": unavailable_jobs,
     }
+    if not retryable:
+        summary_data["do_not_rerun"] = True
+        summary_data["hint"] = (
+            f"Kör inte wp_workspace_run_checks igen för samma work_sha256 ({work_sha[:10]}): "
+            f"servern saknar externa kontrollmiljöer ({', '.join(unavailable_jobs)}). "
+            "Avsluta svaret tydligt och hänvisa till förhandsvisning/dashboard."
+        )
     out = tools._file_result(WpOpsResult(True, res.message, summary_data), site_id)
     return ToolOutput(
         out.data,

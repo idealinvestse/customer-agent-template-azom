@@ -30,6 +30,7 @@ from ecom_ops.integrations.wp.bridge_client import (
     WpBridgeClient,
     bridge_client_for_site,
     bridge_enabled,
+    bridge_secret_env_name,
 )
 from ecom_ops.rbac import AccessDenied, Permission, require_permission, resolve_actor
 from ecom_ops.runtime_env import (
@@ -1012,43 +1013,53 @@ class StagingPromotionService:
         if err is not None or site is None:
             return err or fail_result("UnknownSite", "Okänd webbplats.", executed=False)
 
+        mock_mode = is_mock_mode()
         live_calls = False
         safety_payload: dict[str, Any] | None = None
         safety_error = ""
-        if staging_site is not None:
-            stg_bc = self._bridge_for(staging_site, override=bridge_client)
-            if stg_bc is not None:
-                live_calls = live_calls or bool(stg_bc.is_live)
-                try:
-                    safety_payload = stg_bc.staging_safety()
-                except BridgeHostMismatch as exc:
-                    safety_error = "BridgeHostMismatch"
-                    safety_payload = {
-                        "ok": False,
-                        "safe_for_staging_deploy": False,
-                        "blocking_reasons": ["bridge_host_mismatch"],
-                        "error": str(exc)[:180],
-                    }
-                except Exception as exc:
-                    safety_error = getattr(exc, "error_code", "") or type(exc).__name__
-                    safety_payload = {
-                        "ok": False,
-                        "safe_for_staging_deploy": False,
-                        "blocking_reasons": ["bridge_safety_unavailable"],
-                        "error": str(exc)[:180],
-                    }
+        prod_bc = (
+            self._bridge_for(prod_site, override=prod_bridge_client)
+            if prod_site is not None
+            else None
+        )
+        stg_bc = (
+            self._bridge_for(staging_site, override=bridge_client)
+            if staging_site is not None
+            else None
+        )
+        prod_bridge_configured = bool(prod_bc is not None and (mock_mode or prod_bc.is_live))
+        staging_bridge_configured = bool(stg_bc is not None and (mock_mode or stg_bc.is_live))
+
+        if staging_site is not None and stg_bc is not None:
+            live_calls = live_calls or bool(stg_bc.is_live)
+            try:
+                safety_payload = stg_bc.staging_safety()
+            except BridgeHostMismatch as exc:
+                safety_error = "BridgeHostMismatch"
+                safety_payload = {
+                    "ok": False,
+                    "safe_for_staging_deploy": False,
+                    "blocking_reasons": ["bridge_host_mismatch"],
+                    "error": str(exc)[:180],
+                }
+            except Exception as exc:
+                safety_error = getattr(exc, "error_code", "") or type(exc).__name__
+                safety_payload = {
+                    "ok": False,
+                    "safe_for_staging_deploy": False,
+                    "blocking_reasons": ["bridge_safety_unavailable"],
+                    "error": str(exc)[:180],
+                }
 
         parity: dict[str, Any] | None = None
         clean_kind = str(component_kind or "").strip().lower()
         clean_slug = str(component_slug or "").strip()
         if clean_kind and clean_slug and prod_site is not None and staging_site is not None:
-            p_bc = self._bridge_for(prod_site, override=prod_bridge_client)
-            s_bc = self._bridge_for(staging_site, override=bridge_client)
-            if p_bc is not None and s_bc is not None:
-                live_calls = live_calls or bool(p_bc.is_live or s_bc.is_live)
+            if prod_bc is not None and stg_bc is not None:
+                live_calls = live_calls or bool(prod_bc.is_live or stg_bc.is_live)
                 try:
-                    p_man = p_bc.files_manifest(kind=clean_kind, slug=clean_slug)
-                    s_man = s_bc.files_manifest(kind=clean_kind, slug=clean_slug)
+                    p_man = prod_bc.files_manifest(kind=clean_kind, slug=clean_slug)
+                    s_man = stg_bc.files_manifest(kind=clean_kind, slug=clean_slug)
                     parity = {
                         "kind": clean_kind,
                         "slug": clean_slug,
@@ -1061,6 +1072,26 @@ class StagingPromotionService:
                         "in_sync": None,
                         "error": str(exc)[:160],
                     }
+
+        paired = bool(prod_site is not None and staging_site is not None)
+        unprovisioned_reason = ""
+        if mock_mode:
+            staging_mirror_state = "mock" if paired else "unpaired"
+        elif not paired or staging_site is None:
+            staging_mirror_state = "unpaired"
+        elif stg_bc is None:
+            staging_mirror_state = "unprovisioned"
+            if not bridge_enabled():
+                unprovisioned_reason = "bridge_disabled"
+            else:
+                expected_env = bridge_secret_env_name(staging_site)
+                unprovisioned_reason = f"missing_staging_bridge_secret:{expected_env}"
+        elif isinstance(safety_payload, dict) and safety_payload.get("safe_for_staging_deploy") is True:
+            staging_mirror_state = "live_ready"
+        else:
+            staging_mirror_state = "live_blocked"
+
+        provenance = "mock" if mock_mode else ("live" if live_calls else "config")
 
         relevant_ids = {s.id for s in (site, prod_site, staging_site) if s is not None}
         all_plans = self.plans._load()
@@ -1081,18 +1112,23 @@ class StagingPromotionService:
             "Staging-status hämtad.",
             site_id=site.id,
             environment=site.environment,
-            paired=bool(prod_site is not None and staging_site is not None),
+            paired=paired,
             production_site_id=prod_site.id if prod_site is not None else "",
             production_url=prod_site.canonical_url if prod_site is not None else "",
             staging_site_id=staging_site.id if staging_site is not None else "",
             staging_url=staging_site.canonical_url if staging_site is not None else "",
+            staging_bridge_configured=staging_bridge_configured,
+            prod_bridge_configured=prod_bridge_configured,
+            staging_mirror_state=staging_mirror_state,
+            unprovisioned_reason=unprovisioned_reason,
+            provenance=provenance,
             staging_safety=safety_payload,
             safety_error=safety_error,
             parity=parity,
             pending_staging_review=pending_review,
             ready_for_promotion=ready_promote,
             gates={
-                "mock_mode": is_mock_mode(),
+                "mock_mode": mock_mode,
                 "staging_first_required": staging_first_required(),
                 "staging_deploy_enabled": staging_deploy_enabled(),
                 "staging_safety_required": staging_safety_required(),

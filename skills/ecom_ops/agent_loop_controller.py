@@ -174,6 +174,7 @@ class LoopProfileConfig:
     max_chunk_continuations_per_file: int = 4
     max_chunk_continuations_per_turn: int = 6
     semantic_stall_threshold: int = 3
+    non_recoverable_repeat_threshold: int = 2
 
     @property
     def base_read_calls(self) -> int | None:
@@ -458,6 +459,10 @@ def _merge_profile(base: LoopProfileConfig, raw: Mapping[str, Any]) -> LoopProfi
             _opt_int(raw, "semantic_stall_threshold", base.semantic_stall_threshold)
             or base.semantic_stall_threshold
         ),
+        non_recoverable_repeat_threshold=(
+            _opt_int(raw, "non_recoverable_repeat_threshold", base.non_recoverable_repeat_threshold)
+            or base.non_recoverable_repeat_threshold
+        ),
     )
 
 
@@ -574,6 +579,65 @@ class CallDecision:
     is_duplicate: bool = False
     phase_advanced: bool = False
     is_transient_retry: bool = False
+    non_retryable_blocker: str | None = None
+
+
+def _detect_non_retryable_check_blocker(
+    tool_name: str,
+    payload: Mapping[str, Any],
+) -> str | None:
+    """Detect when ``wp_workspace_run_checks`` failed solely due to host runtime unavailability."""
+    if tool_name != "wp_workspace_run_checks":
+        return None
+    status = str(payload.get("status") or "").strip().lower()
+    if status != "checks_incomplete":
+        return None
+    retryable = payload.get("retryable")
+    raw_reasons = payload.get("non_retryable_reasons")
+    reasons = [
+        str(r).strip()
+        for r in (raw_reasons if isinstance(raw_reasons, (list, tuple)) else ())
+        if isinstance(r, str) and r.strip()
+    ]
+    raw_unavail = payload.get("unavailable_jobs")
+    unavail_jobs = [
+        str(j).strip()
+        for j in (raw_unavail if isinstance(raw_unavail, (list, tuple)) else ())
+        if isinstance(j, str) and j.strip()
+    ]
+    # Also inspect raw checks list/dict when caller didn't pre-populate unavailable_jobs.
+    if not unavail_jobs:
+        checks_raw = payload.get("checks")
+        failed_jobs: list[str] = []
+        if isinstance(checks_raw, list):
+            for row in checks_raw:
+                if not isinstance(row, Mapping):
+                    continue
+                st = str(row.get("status") or "").strip().lower()
+                jname = str(row.get("job") or row.get("name") or "").strip()
+                if st == "unavailable" and jname:
+                    unavail_jobs.append(jname)
+                elif st == "failed" and jname:
+                    failed_jobs.append(jname)
+            if failed_jobs and retryable is not False:
+                return None
+        elif isinstance(checks_raw, Mapping):
+            for jname, row in checks_raw.items():
+                st = (
+                    str(row.get("status") or "").strip().lower()
+                    if isinstance(row, Mapping)
+                    else str(row or "").strip().lower()
+                )
+                if st == "unavailable":
+                    unavail_jobs.append(str(jname))
+                elif st == "failed":
+                    failed_jobs.append(str(jname))
+            if failed_jobs and retryable is not False:
+                return None
+    if retryable is False or reasons or unavail_jobs:
+        detail = ", ".join((unavail_jobs or reasons)[:4])
+        return f"host_check_unavailable:{detail}" if detail else "host_check_unavailable"
+    return None
 
 
 LoopAdvice = CallDecision
@@ -890,6 +954,8 @@ class DynamicLoopController:
         self._only_site_required_failures: bool = True
         self.breaker_tripped: str | None = None
         self.breaker_detail: str | None = None
+        self.non_retryable_blocker: str | None = None
+        self.blocked_check_keys: set[str] = set()
 
         self.truncated_files: set[str] = set()
         self.chunked_read_continuations: dict[str, int] = {}
@@ -1199,12 +1265,32 @@ class DynamicLoopController:
         progress_key = f"{tool_name}|{target_key}"
         counted_as_progress = False
         is_duplicate = False
+        detected_blocker = _detect_non_retryable_check_blocker(tool_name, payload) if ok else None
+        if detected_blocker:
+            self.non_retryable_blocker = detected_blocker
+            work_sha = str(payload.get("work_sha256") or "").strip().lower()[:16]
+            chk_key = f"{progress_key}|{work_sha}"
+            already_blocked = chk_key in self.blocked_check_keys
+            self.blocked_check_keys.add(chk_key)
+            if not strategy_hint:
+                strategy_hint = (
+                    "Icke-återförsökningsbar värdspärr (checks_incomplete): obligatoriska host-kontroller "
+                    "saknas på servern. Kör inte om wp_workspace_run_checks på oförändrad arbetsyta — "
+                    "sammanfatta nuläget och vad som saknas på servern."
+                )
+            if already_blocked:
+                is_duplicate = True
+                self.calls_since_last_progress += 1
+                self.consecutive_fail_or_empty += 1
+            else:
+                self.calls_since_last_progress += 1
+
         if is_cache_hit:
             self.cached_hit_counts[fp] = self.cached_hit_counts.get(fp, 0) + 1
         elif ok:
             self.cached_hit_counts.pop(fp, None)
 
-        if ok and not is_empty:
+        if ok and not is_empty and not detected_blocker:
             self._only_site_required_failures = False
             self.consecutive_fail_or_empty = 0
             if progress_key not in self.unique_progress_keys:
@@ -1222,13 +1308,13 @@ class DynamicLoopController:
                         f"Redan hämtat: {tool_name} kördes redan med samma argument i denna vända. "
                         "Använd redan hämtad data istället för att upprepa samma anrop."
                     )
-        else:
+        elif not detected_blocker:
             self.calls_since_last_progress += 1
             self.consecutive_fail_or_empty += 1
             if ok and is_empty:
                 self._only_site_required_failures = False
 
-        self.recent_window.append((tool_name, target_key, ok, is_empty))
+        self.recent_window.append((tool_name, target_key, ok and not bool(detected_blocker), is_empty))
 
         # Anti-loop / oscillation / stagnation circuit breakers
         # Skip legacy pure SiteRequired bootstrap (0 successful tools + only SiteRequired failures)
@@ -1243,7 +1329,17 @@ class DynamicLoopController:
             if not ok:
                 err_token = str(error_class or "ToolFailed")
                 sig_count = self.error_signatures.get((tool_name, canon, err_token), 0)
-                if sig_count >= 3:
+                is_recoverable_err = (
+                    err_token in CORE_RECOVERY_ERROR_CLASSES
+                    or err_token in SOFT_RECOVERY_ERROR_CLASSES
+                    or (err_token in TRANSIENT_READ_ERROR_CLASSES and resolved_read_only)
+                )
+                repeat_limit = (
+                    3
+                    if is_recoverable_err
+                    else max(2, int(self.profile.non_recoverable_repeat_threshold or 2))
+                )
+                if sig_count >= repeat_limit:
                     self.breaker_tripped = "anti_loop"
                     self.breaker_detail = f"Upprepat misslyckat anrop: {tool_name} ({err_token}) x{sig_count}"
 
@@ -1291,6 +1387,7 @@ class DynamicLoopController:
             is_duplicate=is_duplicate,
             phase_advanced=phase_advanced,
             is_transient_retry=is_transient_retry,
+            non_retryable_blocker=detected_blocker,
         )
 
     def _dimension_at_ceiling(self, dim: str) -> bool:

@@ -29,6 +29,7 @@ from ecom_ops.bot.change_clarifier import (
     build_fallback_clarification,
     detect_change_ambiguity,
     has_clarify_tag,
+    match_recent_clarification,
     parse_clarify_block,
     render_clarification_message,
     strip_clarify_tags,
@@ -147,6 +148,7 @@ from ecom_ops.bot.wp_intents import (
     WP_CODE_INTENT_RE,
     WP_OPS_INTENT_RE,
     is_support_or_order_dominant,
+    is_wp_tracking_implementation,
     wants_wp_plugin_ops_routing,
 )
 from ecom_ops.bot.wp_turn import (
@@ -1960,6 +1962,7 @@ def gather_tool_results(
 
     if (
         MARKETING_INTENT_RE.search(text)
+        and not is_wp_tracking_implementation(text)
         and not (is_seo_intent and not EXPLICIT_ADS_RE.search(text))
         and len(pref.results) < 3
     ):
@@ -3759,6 +3762,63 @@ def _native_tools_active_for_route(router: Any, route_id: str | None) -> bool:
     return eff_route in {"chatgpt_oauth", "openrouter", "openrouter_api_key", "xai_api_key"}
 
 
+def _profile_has_non_native_fallback(
+    router: Any,
+    profile_id: str | None,
+    route_id: str | None,
+) -> bool:
+    """True when an unpinned request may fall back to a route without native tool calling."""
+    if (route_id or "").strip():
+        return False
+    candidate_routes: list[str] = []
+    if profile_id:
+        try:
+            from ecom_ops.model_router.profiles import get_profile
+
+            prof = get_profile(profile_id)
+            if prof is not None:
+                for slot in getattr(prof, "slots", ()) or ():
+                    rid = str(getattr(slot, "route_id", "") or "").strip().lower()
+                    if rid and rid not in candidate_routes:
+                        candidate_routes.append(rid)
+        except Exception as exc:
+            log.debug("Profile fallback route lookup skipped (%s)", type(exc).__name__)
+    if not candidate_routes and hasattr(router, "route_order"):
+        try:
+            candidate_routes = [
+                str(r).strip().lower()
+                for r in (getattr(router, "route_order", ()) or ())
+                if str(r).strip()
+            ]
+        except Exception as exc:
+            log.debug("Router route_order lookup skipped (%s)", type(exc).__name__)
+    for rid in candidate_routes:
+        if rid == "chatgpt_oauth":
+            continue
+        is_cfg = True
+        if hasattr(router, "_route"):
+            try:
+                robj = router._route(rid)
+                if robj is not None and hasattr(robj, "is_configured"):
+                    is_cfg = bool(robj.is_configured())
+            except Exception as exc:
+                log.debug("Fallback route configured check failed for %s (%s)", rid, type(exc).__name__)
+                is_cfg = False
+        if is_cfg and not _native_tools_active_for_route(router, rid):
+            return True
+    return False
+
+
+_XML_TOOL_FALLBACK_REMINDER = (
+    "VIKTIGT: Den aktiva reservmodellen saknar inbyggda native function-calls. "
+    "Anropa WordPress-verktyg med XML-taggen "
+    '<tool_call>{"name": "<verktygsnamn>", "arguments": {...}}</tool_call> '
+    "(t.ex. wp_list_components, wp_search_component, wp_inspect_element, "
+    "wp_open_review_workspace, wp_workspace_page_draft, wp_preview_page). "
+    "Svara inte enbart med text — skicka ett giltigt <tool_call> nu."
+)
+
+
 def run_chat(
     user_message: str,
     *,
@@ -3803,6 +3863,25 @@ def run_chat(
     sticky_post_id = session.get("last_post_id") or None
     clarification_context_clean = (clarification_context or "").strip()
 
+    # Hydrate recent_clarification (15-min TTL) if user re-submitted the exact same request
+    # after a paused/failed clarify turn before a workspace was created.
+    if not clarification_context_clean and not clarification_confirmed:
+        prev_wp_ctx = session.get("wp_ops_context")
+        prev_site = (
+            str(prev_wp_ctx.get("site_id") or "").strip() or None
+            if isinstance(prev_wp_ctx, dict)
+            else None
+        )
+        matched_recent = match_recent_clarification(
+            session.get("recent_clarification"),
+            user_message=user_message,
+            site_id=prev_site,
+            has_pending_wp_task=False,
+        )
+        if matched_recent is not None:
+            clarification_context_clean = str(matched_recent.get("context") or "").strip()
+            clarification_confirmed = bool(matched_recent.get("confirmed", True))
+
     prepare_extra: dict[str, Any] = {}
     for k, v in (
         ("force_wp_continuation", bool(force_wp_continuation)),
@@ -3833,6 +3912,23 @@ def run_chat(
     prior_active_review = wp_state.prior_active_review
     inbound_images = wp_state.inbound_images
     valid_images = wp_state.valid_images
+
+    # Also hydrate recent_clarification on a continuation of a paused clarify turn with 0 workspace.
+    if (
+        not clarification_context_clean
+        and not clarification_confirmed
+        and prior_active_review is None
+        and wp_state.pending_wp_task is not None
+    ):
+        matched_pending = match_recent_clarification(
+            session.get("recent_clarification"),
+            user_message=user_message,
+            site_id=wp_state.site_id,
+            has_pending_wp_task=True,
+        )
+        if matched_pending is not None:
+            clarification_context_clean = str(matched_pending.get("context") or "").strip()
+            clarification_confirmed = bool(matched_pending.get("confirmed", True))
 
     raw_hist_tag = " ".join(str(clarification_history_label or "").split())
     if len(raw_hist_tag) > 160:
@@ -4438,12 +4534,19 @@ def run_chat(
         return content, cost
 
     native_tools_active = _native_tools_active_for_route(router, route_id)
+    has_non_native_fallback = _profile_has_non_native_fallback(
+        router, default_profile_id, route_id
+    )
     prompt_kwargs: dict[str, Any] = {"mode": prompt_mode}
     if pre_clarify_pending and _accepts_kwarg(_build_system_prompt, "read_only_only"):
         prompt_kwargs["read_only_only"] = True
     if focus_caps and _accepts_kwarg(_build_system_prompt, "focus_capabilities"):
         prompt_kwargs["focus_capabilities"] = focus_caps
-    if native_tools_active and _accepts_kwarg(_build_system_prompt, "native_tools"):
+    if (
+        native_tools_active
+        and not has_non_native_fallback
+        and _accepts_kwarg(_build_system_prompt, "native_tools")
+    ):
         prompt_kwargs["native_tools"] = True
     system_prompt, prompt_version = _build_system_prompt(**prompt_kwargs)
     if web_search_available() and prompt_mode in {"chat_core", "chat_wp_drift"}:
@@ -4453,8 +4556,10 @@ def run_chat(
         if prompt_mode in {"chat_wp_file", "chat_wp_drift"}
         else (fast_native_tools or non_wp_native_tools)
     )
-    if native_tools_active and has_active_tools:
+    xml_instructions_stripped = False
+    if native_tools_active and has_active_tools and not has_non_native_fallback:
         system_prompt = _strip_redundant_xml_tool_instructions(system_prompt)
+        xml_instructions_stripped = True
     if prompt_mode == "chat_wp_file":
         clipped_hist = _clip_history_for_profile(hist, max_turns=14, max_chars=10000, max_assistant_chars=1500)
     else:
@@ -4597,6 +4702,42 @@ def run_chat(
                 profile_id=default_profile_id,
                 suppress_text_delta=wp_action_required,
             )
+            # Reactive guard: if primary failed and fell back to a non-native route (e.g.
+            # xai_grok_build) while XML <tool_call> instructions were stripped, re-inject
+            # XML tool grammar and retry once so the fallback model can invoke tools.
+            if (
+                wp_action_required
+                and xml_instructions_stripped
+                and "<tool_call" not in (content or "").lower()
+            ):
+                _init_res = get_last_result()
+                _fb_route = str(getattr(_init_res, "route_id", "") or "").strip().lower()
+                if (
+                    _init_res is not None
+                    and bool(getattr(_init_res, "fallback_used", False))
+                    and _fb_route
+                    and not _native_tools_active_for_route(router, _fb_route)
+                ):
+                    retry_msgs = [
+                        *messages,
+                        {"role": "system", "content": _XML_TOOL_FALLBACK_REMINDER},
+                    ]
+                    try:
+                        retry_content, retry_cost = _complete_stream(
+                            retry_msgs,
+                            max_tokens=initial_max_tokens,
+                            profile_id=default_profile_id,
+                            suppress_text_delta=True,
+                        )
+                        cost += retry_cost
+                        if (retry_content or "").strip():
+                            content = retry_content
+                            messages.append({"role": "system", "content": _XML_TOOL_FALLBACK_REMINDER})
+                    except Exception as retry_exc:
+                        log.debug(
+                            "Non-native fallback XML retry skipped (%s)",
+                            type(retry_exc).__name__,
+                        )
         except Exception as exc:
             emit_progress(
                 on_progress,
@@ -4934,6 +5075,29 @@ def run_chat(
     served_profile = (last_res.profile_id if last_res else None) or fallback_profile
     fallback_used = bool(last_res.fallback_used) if last_res else False
 
+    wp_stop_reason_str = (getattr(wp_loop, "stop_reason", None) or "") if wp_loop.handled else ""
+    wp_wall_s = (
+        round(float(getattr(wp_loop, "wall_seconds", 0.0) or 0.0), 3)
+        if wp_loop.handled
+        else 0.0
+    )
+    wp_tool_err_cnt = int(getattr(wp_loop, "tool_error_count", 0) or 0) if wp_loop.handled else 0
+    wp_tool_err_classes = (
+        dict(getattr(wp_loop, "tool_error_classes", None) or {})
+        if wp_loop.handled and isinstance(getattr(wp_loop, "tool_error_classes", None), dict)
+        else {}
+    )
+    wp_slow_cnt = int(getattr(wp_loop, "slow_tool_count", 0) or 0) if wp_loop.handled else 0
+    wp_max_ms = int(getattr(wp_loop, "max_tool_ms", 0) or 0) if wp_loop.handled else 0
+    wp_check_outcomes = (
+        dict(getattr(wp_loop, "check_outcomes", None) or {})
+        if wp_loop.handled and isinstance(getattr(wp_loop, "check_outcomes", None), dict)
+        else {}
+    )
+    wp_non_retryable = (
+        str(getattr(wp_loop, "non_retryable_blocker", "") or "") if wp_loop.handled else ""
+    )
+
     tel.record(
         action="llm_telegram_chat",
         site=site,
@@ -4958,17 +5122,13 @@ def run_chat(
                 if wp_loop.handled
                 else 0.0
             ),
-            "wp_wall_seconds": (
-                round(float(getattr(wp_loop, "wall_seconds", 0.0) or 0.0), 3)
-                if wp_loop.handled
-                else 0.0
-            ),
+            "wp_wall_seconds": wp_wall_s,
             "wp_phase": (
                 (getattr(wp_loop, "workflow_phase", None) or "")
                 if wp_loop.handled
                 else ""
             ),
-            "wp_stop_reason": (getattr(wp_loop, "stop_reason", None) or "") if wp_loop.handled else "",
+            "wp_stop_reason": wp_stop_reason_str,
             "wp_budget_extensions": int(getattr(wp_loop, "extensions_used", 0) or 0) if wp_loop.handled else 0,
             "wp_extension_reasons": (
                 list(getattr(wp_loop, "extension_reasons", ()) or ())[:10]
@@ -4980,8 +5140,14 @@ def run_chat(
             "wp_breaker_tripped": (getattr(wp_loop, "breaker_tripped", None) or "") if wp_loop.handled else "",
             "wp_cache_hits": int(getattr(wp_loop, "cache_hits", 0) or 0) if wp_loop.handled else 0,
             "wp_timeout_count": int(getattr(wp_loop, "timeout_count", 0) or 0) if wp_loop.handled else 0,
+            "wp_tool_error_count": wp_tool_err_cnt,
+            "wp_tool_error_classes": wp_tool_err_classes,
+            "wp_slow_tool_count": wp_slow_cnt,
+            "wp_max_tool_ms": wp_max_ms,
+            "wp_check_outcomes": wp_check_outcomes,
+            "wp_non_retryable_blocker": wp_non_retryable,
             "tool_timings_ms": (
-                list(getattr(wp_loop, "tool_timings_ms", ()) or ())[:20]
+                list(getattr(wp_loop, "tool_timings_ms", ()) or ())[:40]
                 if wp_loop.handled
                 else []
             ),
@@ -4990,6 +5156,47 @@ def run_chat(
             "image_count": len(valid_images),
         },
     )
+
+    if wp_loop.handled and (
+        bool(wp_stop_reason_str) or wp_tool_err_cnt >= 2 or wp_wall_s >= 60.0
+    ):
+        tel.record(
+            action="wp_turn_degraded",
+            site=site,
+            actor=actor,
+            unit_type="events",
+            units=1.0,
+            cost_usd=0.0,
+            meta={
+                "channel": channel,
+                "route_id": served_route,
+                "model": served_model,
+                "wp_stop_reason": wp_stop_reason_str,
+                "wp_breaker_tripped": (getattr(wp_loop, "breaker_tripped", None) or ""),
+                "wp_tool_calls": wp_loop.calls,
+                "wp_wall_seconds": wp_wall_s,
+                "wp_tool_error_count": wp_tool_err_cnt,
+                "wp_tool_error_classes": wp_tool_err_classes,
+                "wp_check_outcomes": wp_check_outcomes,
+                "wp_non_retryable_blocker": wp_non_retryable,
+            },
+        )
+        hard_stall = (
+            wp_stop_reason_str in {"call_budget", "time_budget", "anti_loop", "stagnation", "hard_ceiling"}
+            or wp_wall_s >= 90.0
+        )
+        if hard_stall:
+            try:
+                from ecom_ops.runtime_health import record_runtime_error
+
+                err_tag = wp_stop_reason_str or "slow_wp_turn"
+                record_runtime_error(
+                    source="wp_turn",
+                    error_class=err_tag,
+                    detail=f"calls={wp_loop.calls} wall={wp_wall_s:.1f}s errs={wp_tool_err_cnt}",
+                )
+            except Exception as obs_exc:
+                log.debug("record_runtime_error skipped for wp_turn (%s)", type(obs_exc).__name__)
 
     verbose = session.get("verbose") in {"on", "full"}
     reply = content

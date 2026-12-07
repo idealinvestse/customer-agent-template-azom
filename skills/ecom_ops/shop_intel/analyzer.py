@@ -754,6 +754,57 @@ def _analyze_policies_legal(signals: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_FUNNEL_CHECKOUT_KEYWORDS = (
+    "funnel-builder",
+    "funnelkit",
+    "woofunnels",
+    "cartflows",
+    "checkoutwc",
+    "aero-checkout",
+)
+
+_ANALYTICS_TRACKING_KEYWORDS = (
+    "gtm4wp",
+    "duracelltomi",
+    "google-site-kit",
+    "pixelyoursite",
+    "pixel-manager",
+    "wgact",
+    "facebook-for-woocommerce",
+    "official-facebook-pixel",
+    "meta-pixel",
+    "woocommerce-google-analytics",
+    "google-listings-and-ads",
+    "monsterinsights",
+    "exactmetrics",
+    "matomo",
+    "plausible",
+    "conversion-bridge",
+    "tracking-code-manager",
+    "ga-google-analytics",
+)
+
+_CONSENT_PLUGIN_KEYWORDS = (
+    "complianz",
+    "cookieyes",
+    "cookiebot",
+    "cookie-law-info",
+    "gdpr-cookie",
+    "borlabs-cookie",
+    "real-cookie-banner",
+    "termly",
+    "iubenda",
+    "cookie-notice",
+)
+
+_CONVERSION_FUNNEL_EMITTER_KEYWORDS = (
+    "funnel-builder",
+    "funnelkit",
+    "woofunnels",
+    "cartflows",
+)
+
+
 def _classify_plugin(slug: str, name: str) -> str:
     text = f"{slug} {name}".lower()
     cust = (load_profile().customer or "azom").strip().lower()
@@ -764,6 +815,12 @@ def _classify_plugin(slug: str, name: str) -> str:
         return "payment"
     if any(k in text for k in ("postnord", "bring", "dao", "dhl", "dpd", "gls", "hermes", "shipping", "shipment-tracking", "frakt", "fragt", "versand")):
         return "shipping"
+    if any(k in text for k in _FUNNEL_CHECKOUT_KEYWORDS):
+        return "funnel_checkout"
+    if any(k in text for k in _ANALYTICS_TRACKING_KEYWORDS):
+        return "analytics_tracking"
+    if any(k in text for k in _CONSENT_PLUGIN_KEYWORDS):
+        return "consent"
     if any(k in text for k in ("yoast", "wordpress-seo", "rank-math", "aioseo", "seopress", "seo")):
         return "seo"
     if any(k in text for k in ("litespeed", "wp-rocket", "cache", "redis", "autoptimize")):
@@ -827,6 +884,9 @@ def _analyze_plugins_ecosystem(signals: dict[str, Any]) -> dict[str, Any]:
     groups: dict[str, list[str]] = {
         "payment": [],
         "shipping": [],
+        "analytics_tracking": [],
+        "funnel_checkout": [],
+        "consent": [],
         "seo": [],
         "cache": [],
         "security": [],
@@ -837,6 +897,10 @@ def _analyze_plugins_ecosystem(signals: dict[str, Any]) -> dict[str, Any]:
     }
     plugins_list: list[dict[str, Any]] = []
     custom_plugins: list[dict[str, Any]] = []
+    active_tracking: list[str] = []
+    active_funnels: list[str] = []
+    active_consent: list[str] = []
+    conversion_emitters: list[str] = []
     active_count = 0
     inactive_count = 0
 
@@ -847,11 +911,56 @@ def _analyze_plugins_ecosystem(signals: dict[str, Any]) -> dict[str, Any]:
         groups.setdefault(grp, []).append(slug)
         if row["active"]:
             active_count += 1
+            if grp == "analytics_tracking":
+                active_tracking.append(slug)
+                conversion_emitters.append(slug)
+            elif grp == "funnel_checkout":
+                active_funnels.append(slug)
+                text_f = f"{slug} {row['name']}".lower()
+                if any(k in text_f for k in _CONVERSION_FUNNEL_EMITTER_KEYWORDS):
+                    conversion_emitters.append(slug)
+            elif grp == "consent":
+                active_consent.append(slug)
         else:
             inactive_count += 1
         if grp == custom_grp:
             custom_plugins.append(row)
         plugins_list.append(row)
+
+    # Collapse pro/companion variants of the same family (e.g. funnel-builder + funnel-builder-pro)
+    # when counting distinct conversion emitter families so double_counting_risk isn't a false positive.
+    emitter_families: set[str] = set()
+    for slug in conversion_emitters:
+        if "funnel-builder" in slug or "woofunnels" in slug or "funnelkit" in slug:
+            emitter_families.add("funnelkit")
+        elif "pixelyoursite" in slug:
+            emitter_families.add("pixelyoursite")
+        elif "gtm4wp" in slug or "duracelltomi" in slug:
+            emitter_families.add("gtm4wp")
+        elif "google-site-kit" in slug:
+            emitter_families.add("google_site_kit")
+        elif "facebook-for-woocommerce" in slug or "facebook-pixel" in slug or "meta-pixel" in slug:
+            emitter_families.add("meta_pixel")
+        elif "pixel-manager" in slug or "wgact" in slug:
+            emitter_families.add("pixel_manager")
+        elif "woocommerce-google-analytics" in slug or "ga-google-analytics" in slug:
+            emitter_families.add("woo_ga")
+        else:
+            emitter_families.add(slug)
+
+    funnelkit_active = any(
+        "funnel-builder" in s or "woofunnels" in s or "funnelkit" in s
+        for s in active_funnels
+    )
+    tracking_stack = {
+        "tracking_plugins": active_tracking,
+        "funnel_plugins": active_funnels,
+        "consent_plugins": active_consent,
+        "conversion_emitters": conversion_emitters,
+        "emitter_families": sorted(emitter_families),
+        "double_counting_risk": len(emitter_families) >= 2,
+        "funnelkit_active": funnelkit_active,
+    }
 
     return {
         "total_plugins": len(plugins_list),
@@ -859,6 +968,7 @@ def _analyze_plugins_ecosystem(signals: dict[str, Any]) -> dict[str, Any]:
         "inactive_count": inactive_count,
         "plugins": plugins_list,
         "groups": groups,
+        "tracking_stack": tracking_stack,
         custom_plugins_key: custom_plugins,
         "rest_namespaces": [str(ns) for ns in (wp.get("namespaces") or [])],
         "webhooks": list(woo.get("webhooks") or []),
@@ -972,6 +1082,90 @@ def compute_drift_and_security(
                 detail="Föråldrade WooCommerce-mallar kan orsaka kassa- eller säkerhetsfel efter Woo-uppdatering.",
                 recommendation="Jämför och uppdatera markerade WooCommerce-overrides i barntemat.",
                 evidence={"outdated": outdated_count, "critical": critical_outdated[:10]},
+            )
+        )
+
+    missing_thankyou_hooks = [
+        str(p) for p in (woo_ov.get("missing_thankyou_hooks") or []) if p
+    ]
+    if missing_thankyou_hooks:
+        findings.append(
+            _make_finding(
+                run_id=run_id,
+                site_id=site_id,
+                severity="high",
+                category="tracking",
+                code="MISSING_WOOCOMMERCE_THANKYOU_HOOK",
+                title="checkout/thankyou.php saknar do_action('woocommerce_thankyou')",
+                detail=(
+                    "Temats override av checkout/thankyou.php anropar inte hooken woocommerce_thankyou, "
+                    "vilket gör att GA4-, Google Ads-, Meta Pixel- och FunnelKit-konverteringar uteblir."
+                ),
+                recommendation=(
+                    "Återställ do_action( 'woocommerce_thankyou', $order->get_id() ) i checkout/thankyou.php "
+                    "eller använd hooks i stället för en full template override."
+                ),
+                evidence={"paths": missing_thankyou_hooks[:10]},
+            )
+        )
+
+    tracking_stack = plugins_dom.get("tracking_stack") if isinstance(plugins_dom.get("tracking_stack"), dict) else {}
+    if tracking_stack.get("double_counting_risk"):
+        emitters = [str(s) for s in (tracking_stack.get("conversion_emitters") or []) if s]
+        families = [str(s) for s in (tracking_stack.get("emitter_families") or []) if s]
+        findings.append(
+            _make_finding(
+                run_id=run_id,
+                site_id=site_id,
+                severity="medium",
+                category="tracking",
+                code="MULTIPLE_TRACKING_EMITTERS",
+                title=f"Risk för dubbelräknade konverteringar ({len(families)} aktiva spårningskällor)",
+                detail=(
+                    f"Flera aktiva plugins kan trigga GA4/Google Ads/Meta Pixel purchase-händelser samtidigt: "
+                    f"{', '.join(emitters[:6])}."
+                ),
+                recommendation=(
+                    "Inventera vilka plugins som sänder purchase/köphändelser, utse en enda primär emitter "
+                    "och verifiera transaction_id/event_id-deduplicering innan nya spårningsskript läggs till."
+                ),
+                evidence={"conversion_emitters": emitters[:10], "emitter_families": families[:10]},
+            )
+        )
+
+    if tracking_stack.get("funnelkit_active"):
+        thankyou_overrides = [
+            str(it.get("path") or "")
+            for it in (woo_ov.get("items") or [])
+            if isinstance(it, dict)
+            and str(it.get("template") or "").strip().lower() == "checkout/thankyou.php"
+        ]
+        funnel_plugins = [str(s) for s in (tracking_stack.get("funnel_plugins") or []) if s]
+        findings.append(
+            _make_finding(
+                run_id=run_id,
+                site_id=site_id,
+                severity="medium" if thankyou_overrides else "info",
+                category="tracking",
+                code="FUNNELKIT_THANKYOU_OVERRIDE_PRESENT",
+                title=(
+                    "FunnelKit aktivt samtidigt med tema-override för checkout/thankyou.php"
+                    if thankyou_overrides
+                    else "FunnelKit aktivt — kan styra tacksida och inbyggd spårning"
+                ),
+                detail=(
+                    "FunnelKit (funnel-builder) kan åsidosätta WooCommerce standardtacksida (checkout/thankyou.php) "
+                    "och har egen GA4/Google Ads/Meta Pixel-integration. Ändringar i temats thankyou.php kan "
+                    "utebli eller krocka med FunnelKits globala tacksida."
+                ),
+                recommendation=(
+                    "Kontrollera om FunnelKits globala tacksida och inbyggda pixel-/GA4-spårning är aktiva "
+                    "innan tacksidans mall eller spårningsskript ändras."
+                ),
+                evidence={
+                    "funnel_plugins": funnel_plugins[:6],
+                    "thankyou_overrides": thankyou_overrides[:5],
+                },
             )
         )
 

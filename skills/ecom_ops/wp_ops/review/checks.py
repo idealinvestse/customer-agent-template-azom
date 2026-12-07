@@ -8,13 +8,21 @@ the isolated runtime that is not wired yet and stay unavailable.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from ecom_ops import clock as wall_clock
 from ecom_ops.integrations.wp_review_process import run_php_lint
+from ecom_ops.wp_ops.file_policy import is_safe_pure_css_file
+from ecom_ops.wp_ops.pii import detect_pii_kinds
 from ecom_ops.wp_ops.review.risk import ORDER_RISK_RE
 
 _ORDER = ORDER_RISK_RE
+_PAGE_DRAFT_ONLY_FILES = frozenset({"page_draft.json", "preview_overlay.json"})
+_PAGE_DRAFT_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9/_-]{0,79}$")
+_PAGE_DRAFT_UNSAFE_HTML_RE = re.compile(
+    r"(?i)<\?|<script\b|<iframe\b|<object\b|<embed\b|javascript\s*:|vbscript\s*:|\bon[a-z0-9_-]+\s*="
+)
 JOBS = (
     "php_lint",
     "wpcs_php",
@@ -24,6 +32,7 @@ JOBS = (
     "woo_static",
     "browser_smoke",
     "egress_probe",
+    "page_draft_validate",
 )
 _UNAVAILABLE = {
     "wpcs_php": "isolated_phpcs_runtime_unavailable",
@@ -50,10 +59,37 @@ def _has_tests(files: list[tuple[str, str]]) -> bool:
     return False
 
 
+def is_page_draft_only(files: list[tuple[str, str]]) -> bool:
+    """Return True when ``files`` contains ``page_draft.json`` and no theme/plugin code edits."""
+    if not files:
+        return False
+    norm_rels = [str(rel or "").strip().replace("\\", "/") for rel, _text in files]
+    return "page_draft.json" in norm_rels and all(rel in _PAGE_DRAFT_ONLY_FILES for rel in norm_rels)
+
+
 def requirements(kind: str, files: list[tuple[str, str]], risk: str) -> dict[str, str]:
+    if is_page_draft_only(files):
+        return {
+            "php_lint": "not_applicable",
+            "wpcs_php": "not_applicable",
+            "plugin_check": "not_applicable",
+            "phpunit": "not_applicable",
+            "assets_lint": "not_applicable",
+            "woo_static": "not_applicable",
+            "browser_smoke": "not_applicable",
+            "egress_probe": "not_applicable",
+            "page_draft_validate": "required",
+        }
     has_php = bool(_php(files))
     visual = kind == "theme" and any(rel.endswith((".css", ".php", ".js", ".html")) for rel, _text in files)
-    orderish = risk == "high" or any(ORDER_RISK_RE.search(rel) or ORDER_RISK_RE.search(text) for rel, text in files)
+    if kind == "plugin":
+        orderish = risk == "high" or any(
+            ORDER_RISK_RE.search(rel) or ORDER_RISK_RE.search(text) for rel, text in files
+        )
+    else:
+        # Themes do not carry WooCommerce plugin headers; only trigger woo_static when
+        # theme PHP touches the legacy shop_order CPT directly.
+        orderish = any("shop_order" in text for _rel, text in _php(files))
     has_lock = any(rel.endswith("package-lock.json") for rel, _text in files)
     return {
         "php_lint": "required" if has_php else "not_applicable",
@@ -64,6 +100,7 @@ def requirements(kind: str, files: list[tuple[str, str]], risk: str) -> dict[str
         "woo_static": "required" if orderish else "not_applicable",
         "browser_smoke": "required" if visual else "not_applicable",
         "egress_probe": "required",
+        "page_draft_validate": "not_applicable",
     }
 
 
@@ -112,14 +149,20 @@ def _php_lint(files: list[tuple[str, str]], artifact_dir: Path | None) -> dict:
     return run_php_lint(_php(files), artifact_dir)
 
 
-def _woo_static(files: list[tuple[str, str]], artifact_dir: Path | None) -> dict:
+def _woo_static(
+    files: list[tuple[str, str]],
+    artifact_dir: Path | None,
+    *,
+    kind: str = "plugin",
+) -> dict:
     started = _now()
     joined = "\n".join(text for _rel, text in files)
     findings: list[str] = []
-    if "WC tested up to" not in joined:
-        findings.append("wc_tested_up_to")
-    if "declare_compatibility" not in joined or "custom_order_tables" not in joined:
-        findings.append("hpos_declaration")
+    if kind == "plugin":
+        if "WC tested up to" not in joined:
+            findings.append("wc_tested_up_to")
+        if "declare_compatibility" not in joined or "custom_order_tables" not in joined:
+            findings.append("hpos_declaration")
     if "shop_order" in joined:
         findings.append("shop_order")
     status = "failed" if findings else "passed"
@@ -142,6 +185,81 @@ def _woo_static(files: list[tuple[str, str]], artifact_dir: Path | None) -> dict
     return row
 
 
+def _page_draft_validate(files: list[tuple[str, str]], artifact_dir: Path | None) -> dict:
+    started = _now()
+    findings: list[str] = []
+    raw_draft = next(
+        (text for rel, text in files if str(rel or "").strip().replace("\\", "/") == "page_draft.json"),
+        "",
+    )
+    if not raw_draft:
+        findings.append("page_draft_missing")
+        draft_obj: dict | None = None
+    elif len(raw_draft.encode("utf-8")) > 65536:
+        findings.append("page_draft_too_large")
+        draft_obj = None
+    else:
+        try:
+            parsed = json.loads(raw_draft)
+            draft_obj = parsed if isinstance(parsed, dict) else None
+            if draft_obj is None:
+                findings.append("page_draft_not_object")
+        except json.JSONDecodeError:
+            findings.append("page_draft_invalid_json")
+            draft_obj = None
+
+    if draft_obj is not None:
+        slug = str(draft_obj.get("slug") or "").strip().strip("/").lower()
+        if not slug or _PAGE_DRAFT_SLUG_RE.fullmatch(slug) is None:
+            findings.append("invalid_slug")
+        title = str(draft_obj.get("title") or "").strip()
+        if not title or len(title) > 200:
+            findings.append("invalid_title")
+        body_html = str(draft_obj.get("body_html") or "")
+        if not body_html.strip():
+            findings.append("empty_body_html")
+        elif _PAGE_DRAFT_UNSAFE_HTML_RE.search(body_html):
+            findings.append("unsafe_body_html")
+        page_css = str(draft_obj.get("page_css") or "")
+        if page_css.strip() and not is_safe_pure_css_file("page-draft.css", page_css):
+            findings.append("unsafe_page_css")
+        pii_kinds = detect_pii_kinds(draft_obj)
+        if pii_kinds:
+            findings.extend(f"pii_detected:{k}" for k in pii_kinds)
+        shell_path = str(draft_obj.get("shell_path") or "/").strip() or "/"
+        from ecom_ops.integrations.wp.http_guard import validate_preview_path
+        from ecom_ops.wp_ops.review.workspace_io import ReviewError
+
+        try:
+            validate_preview_path(shell_path)
+        except ReviewError:
+            findings.append("invalid_shell_path")
+
+    status = "failed" if findings else "passed"
+    row = _row(
+        "page_draft_validate",
+        status,
+        command="internal:page_draft_validate",
+        started_at=started,
+        finished_at=_now(),
+        exit_code=1 if findings else 0,
+        executed=True,
+        simulated=False,
+        findings=findings,
+        summary=(
+            "page_draft_validate passed: JSON, HTML, CSS, shell_path, zero-PII verified"
+            if not findings
+            else f"page_draft_validate failed: {len(findings)} finding(s)"
+        ),
+    )
+    row["artifact_path"] = _artifact(
+        artifact_dir,
+        "page_draft_validate",
+        {"job": "page_draft_validate", "findings": findings},
+    )
+    return row
+
+
 def run_job(
     job: str,
     kind: str,
@@ -159,7 +277,9 @@ def run_job(
     if job == "php_lint":
         return _php_lint(files, artifact_dir)
     if job == "woo_static":
-        return _woo_static(files, artifact_dir)
+        return _woo_static(files, artifact_dir, kind=kind)
+    if job == "page_draft_validate":
+        return _page_draft_validate(files, artifact_dir)
     return _unavailable(job, _UNAVAILABLE.get(job, "runtime_unavailable"))
 
 

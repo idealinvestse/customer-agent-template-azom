@@ -32,6 +32,8 @@ from ecom_ops.bot.dialog_state import (
     STAGING_LOCKED_PLAN_STATUSES,
     DialogMode,
     TurnRouteDecision,
+    _check_wp_tracking_implementation,
+    _is_unambiguous_support_override,
     build_task_scratchpad,
     classify_turn_route,
     format_quoted_reply_untrusted_block,
@@ -786,14 +788,16 @@ def format_active_wp_review_block(review: dict[str, Any] | None) -> str:
             + ". Använd aldrig wp_workspace_patch_file, wp_workspace_page_draft eller "
             "wp_workspace_product_edit direkt mot latest_plan_id. "
             "För nya ändringar eller justeringar: skapa en ny variant med "
-            "wp_workspace_fork(site_id=..., base_plan_id=latest_plan_id) eller öppna en ny wr-*-arbetsyta."
+            "wp_workspace_fork(site_id=..., plan_id=latest_plan_id) eller öppna en ny wr-*-arbetsyta."
         )
     return (
-        "Active WP review (fortsätt på denna i stället för att börja om): "
+        "Active WP review (uppdatera denna olåsta wr-* PÅ PLATS i stället för att börja om eller forka): "
         + ", ".join(bits)
         + ". Använd wp_inspect_element(site_id=..., path=preview_path, plan_id=latest_plan_id) "
-        "för att kontrollera renderad DOM/computed styles (skicka aldrig lokal /wp/.../preview-URL till wp_fetch_page_html), "
-        "och fortsätt/forka befintlig wr-* (wp_workspace_fork / wp_workspace_page_draft / wp_workspace_patch_file) utan redundant <clarify>."
+        "för att kontrollera renderad DOM/computed styles (skicka aldrig lokal /wp/.../preview-URL till wp_fetch_page_html). "
+        "Redigera befintlig latest_plan_id direkt med wp_workspace_page_draft / wp_workspace_patch_file / "
+        "wp_workspace_apply_changes utan redundant <clarify>; använd INTE wp_workspace_fork om inte "
+        "användaren uttryckligen ber om en parallell A/B-variant."
     )
 
 
@@ -963,12 +967,34 @@ def prepare_wp_turn(
         or WP_OPS_INTENT_RE.search(user_message)
         or WP_UI_FOLLOWUP_RE.search(user_message)
     )
+    is_wp_tracking_impl = _check_wp_tracking_implementation(user_message)
+    has_wp_workspace_ctx = bool(
+        has_wp_site_context
+        or explicit_site_id
+        or prior_active_review is not None
+        or has_explicit_wp_cues
+    )
+    prior_review_status = resolve_review_plan_status(prior_active_review)
+    review_locked = prior_review_status in STAGING_LOCKED_PLAN_STATUSES
+    if review_locked and isinstance(prior_active_review, dict):
+        prior_active_review = {**prior_active_review, "status": prior_review_status}
+
+    has_editable_review = prior_active_review is not None and not review_locked and not site_switch
+    support_override = (
+        _is_unambiguous_support_override(user_message)
+        if has_editable_review
+        else is_support_or_order_dominant(user_message)
+    )
+    marketing_override = bool(
+        marketing_intent_re.search(user_message)
+        and not (is_wp_tracking_impl and has_wp_workspace_ctx)
+    )
     non_wp_override = not force_wp_continuation and bool(
         parse_order_status_intent(user_message)
         or extract_order_id(user_message)
         or cases_intent_re.search(user_message)
-        or marketing_intent_re.search(user_message)
-        or is_support_or_order_dominant(user_message)
+        or marketing_override
+        or support_override
         or SEO_INTENT_RE.search(user_message)
         or SHOP_INTEL_INTENT_RE.search(user_message)
         or (
@@ -1000,11 +1026,19 @@ def prepare_wp_turn(
             if non_wp_override:
                 pending_wp_task = None
 
-    prior_review_status = resolve_review_plan_status(prior_active_review)
-    review_locked = prior_review_status in STAGING_LOCKED_PLAN_STATUSES
-    if review_locked and isinstance(prior_active_review, dict):
-        prior_active_review = {**prior_active_review, "status": prior_review_status}
+    def _candidate_goal_text(raw_msg: str) -> str | None:
+        cleaned_msg = " ".join((raw_msg or "").split()).strip()
+        if (
+            not cleaned_msg
+            or cleaned_msg.startswith("/")
+            or force_wp_continuation
+            or WP_AFFIRMATIVE_CONTINUE_RE.fullmatch(cleaned_msg)
+            or CLOSING_OR_SOCIAL_RE.fullmatch(cleaned_msg)
+        ):
+            return None
+        return cleaned_msg[:160]
 
+    turn_goal = _candidate_goal_text(user_message)
     prior_scratchpad = (
         None
         if (site_switch or is_new_page_request)
@@ -1022,8 +1056,25 @@ def prepare_wp_turn(
             site_id=prior_active_review.get("site_id") or site_id,
             preview_path=prior_active_review.get("preview_path"),
             focus_selector=prior_active_review.get("focus_selector"),
+            goal=turn_goal,
             theme_slug=prior_active_review.get("theme_slug"),
             modified_files=prior_active_review.get("changed_files") or (),
+        )
+    elif (
+        prior_scratchpad is None
+        and not non_wp_override
+        and turn_goal
+        and (is_new_page_request or has_explicit_wp_cues or bool(explicit_site_id) or has_wp_site_context)
+        and site_id
+    ):
+        prior_scratchpad = build_task_scratchpad(
+            site_id=site_id,
+            goal=turn_goal,
+        )
+    elif isinstance(prior_scratchpad, dict) and not prior_scratchpad.get("goal") and turn_goal:
+        prior_scratchpad = build_task_scratchpad(
+            goal=turn_goal,
+            prior=prior_scratchpad,
         )
 
     route_decision = classify_turn_route(
@@ -1667,13 +1718,19 @@ class WpLoopOutcome:
     cache_hits: int = 0
     timeout_count: int = 0
     tool_timings_ms: tuple[dict[str, Any], ...] = ()
+    tool_error_count: int = 0
+    tool_error_classes: dict[str, int] | None = None
+    slow_tool_count: int = 0
+    max_tool_ms: int = 0
+    check_outcomes: dict[str, int] | None = None
+    non_retryable_blocker: str | None = None
 
 
 _SAFE_TOOL_TIMING_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]")
 _ALLOWED_WP_PHASES = frozenset({"discovery", "workspace_open", "authoring", "verification"})
 
 
-def _sanitize_tool_timings_ms(raw: Any, *, max_items: int = 20) -> tuple[dict[str, Any], ...]:
+def _sanitize_tool_timings_ms(raw: Any, *, max_items: int = 40) -> tuple[dict[str, Any], ...]:
     """Return a bounded, strictly zero-PII tuple of per-tool latency summaries."""
     if not isinstance(raw, (list, tuple)):
         return ()
@@ -1693,15 +1750,19 @@ def _sanitize_tool_timings_ms(raw: Any, *, max_items: int = 20) -> tuple[dict[st
         raw_err = str(item.get("error_class") or "").strip()
         err_val = _SAFE_TOOL_TIMING_NAME_RE.sub("", raw_err)[:60]
         cached_val = bool(item.get("cached", False))
-        out.append(
-            {
-                "tool": tool,
-                "ms": ms_val,
-                "ok": ok_val,
-                "error_class": err_val,
-                "cached": cached_val,
-            }
-        )
+        entry: dict[str, Any] = {
+            "tool": tool,
+            "ms": ms_val,
+            "ok": ok_val,
+            "error_class": err_val,
+            "cached": cached_val,
+        }
+        raw_status = str(item.get("status") or "").strip()
+        if raw_status:
+            clean_status = _SAFE_TOOL_TIMING_NAME_RE.sub("", raw_status)[:40]
+            if clean_status:
+                entry["status"] = clean_status
+        out.append(entry)
     return tuple(out)
 
 
@@ -2031,6 +2092,18 @@ def dispatch_wp_tool_loop(
         return complete_stream(followup_messages, **kwargs)
 
     state_pad = getattr(state, "task_scratchpad", None)
+    fallback_goal = next(
+        (
+            " ".join(str(m.get("content") or "").split()).strip()[:160]
+            for m in reversed(messages)
+            if isinstance(m, dict)
+            and m.get("role") == "user"
+            and not str(m.get("content") or "").startswith("Untrusted ")
+            and not WP_AFFIRMATIVE_CONTINUE_RE.fullmatch(str(m.get("content") or "").strip())
+            and not str(m.get("content") or "").strip().startswith("/")
+        ),
+        None,
+    )
     loop_scratchpad: dict[str, Any] = (
         dict(state_pad)
         if isinstance(state_pad, dict)
@@ -2045,6 +2118,10 @@ def dispatch_wp_tool_loop(
             focus_selector=(state.prior_active_review or {}).get("focus_selector")
             if isinstance(state.prior_active_review, dict)
             else None,
+            theme_slug=(state.prior_active_review or {}).get("theme_slug")
+            if isinstance(state.prior_active_review, dict)
+            else None,
+            goal=fallback_goal,
         )
     )
     scratchpad_before_ts = str(loop_scratchpad.get("updated_at") or "")
@@ -2177,6 +2254,19 @@ def dispatch_wp_tool_loop(
         review_stage_plan_id=review_stage_plan_id,
         wp_loop=wp_loop,
     )
+    non_retryable_blocker = str(getattr(wp_loop, "non_retryable_blocker", None) or "").strip()[:80]
+    if not non_retryable_blocker:
+        for row in getattr(wp_loop, "results", ()) or ():
+            if (
+                isinstance(row, dict)
+                and str(row.get("status") or "").strip().lower() == "checks_incomplete"
+                and row.get("retryable") is False
+            ):
+                non_retryable_blocker = "host_check_unavailable"
+                break
+    if not non_retryable_blocker and str(getattr(wp_loop, "stop_reason", None) or "").strip().lower() == "host_check_unavailable":
+        non_retryable_blocker = "host_check_unavailable"
+
     if stored_context is not None:
         discovered = _extract_wp_discovery_state(
             wp_loop,
@@ -2211,6 +2301,7 @@ def dispatch_wp_tool_loop(
             (state.prompt_mode == "chat_wp_file" or (use_file_loop and bool(discovered["stop_reason"])))
             and (wp_loop.calls >= 1 or (require_action and bool(discovered["stop_reason"])))
             and (not created_plan or bool(discovered["stop_reason"]))
+            and not (discovered["stop_reason"] == "host_check_unavailable" and not non_retryable_blocker)
         ):
             last_user_txt = next(
                 (
@@ -2239,6 +2330,8 @@ def dispatch_wp_tool_loop(
             if require_page_preview and accepts_kwarg(build_pending_fn, "page_preview_required"):
                 pending_kwargs["page_preview_required"] = True
                 pending_kwargs["draft_plan_id"] = getattr(wp_loop, "draft_plan_id", None)
+            if non_retryable_blocker and accepts_kwarg(build_pending_fn, "non_retryable_blocker"):
+                pending_kwargs["non_retryable_blocker"] = non_retryable_blocker
             for opt_key in (
                 "completed_tools",
                 "plan_id",
@@ -2340,13 +2433,9 @@ def dispatch_wp_tool_loop(
 
     if stored_context is not None:
         stored_context["dialog_mode"] = getattr(state, "dialog_mode", DialogMode.IDLE.value)
-        if final_scratchpad is not None:
-            stored_context["task_scratchpad"] = final_scratchpad
 
     review_meta_raw = getattr(wp_loop, "active_review_meta", None)
     review_meta_merged = dict(review_meta_raw) if isinstance(review_meta_raw, dict) else {}
-    if final_scratchpad is not None:
-        review_meta_merged["task_scratchpad"] = final_scratchpad
     active_wp_review_out = merge_active_wp_review(
         state.active_wp_review_out,
         actor=actor,
@@ -2439,6 +2528,44 @@ def dispatch_wp_tool_loop(
         else 0
     )
     tool_timings_ms = _sanitize_tool_timings_ms(getattr(wp_loop, "tool_timings_ms", ()))
+    raw_err_count = getattr(wp_loop, "tool_error_count", None)
+    tool_error_count = (
+        max(0, int(raw_err_count))
+        if isinstance(raw_err_count, int) and not isinstance(raw_err_count, bool)
+        else sum(1 for item in tool_timings_ms if item.get("ok") is False)
+    )
+    raw_err_classes = getattr(wp_loop, "tool_error_classes", None)
+    tool_error_classes = (
+        {
+            _SAFE_TOOL_TIMING_NAME_RE.sub("", str(k))[:48]: max(0, int(v))
+            for k, v in raw_err_classes.items()
+            if str(k).strip() and isinstance(v, int) and not isinstance(v, bool)
+        }
+        if isinstance(raw_err_classes, dict)
+        else None
+    )
+    raw_slow_count = getattr(wp_loop, "slow_tool_count", None)
+    slow_tool_count = (
+        max(0, int(raw_slow_count))
+        if isinstance(raw_slow_count, int) and not isinstance(raw_slow_count, bool)
+        else sum(1 for item in tool_timings_ms if int(item.get("ms") or 0) >= 5000)
+    )
+    raw_max_ms = getattr(wp_loop, "max_tool_ms", None)
+    max_tool_ms = (
+        max(0, int(raw_max_ms))
+        if isinstance(raw_max_ms, int) and not isinstance(raw_max_ms, bool)
+        else max((int(item.get("ms") or 0) for item in tool_timings_ms), default=0)
+    )
+    raw_check_outcomes = getattr(wp_loop, "check_outcomes", None)
+    check_outcomes = (
+        {
+            _SAFE_TOOL_TIMING_NAME_RE.sub("", str(k))[:40]: max(0, int(v))
+            for k, v in raw_check_outcomes.items()
+            if str(k).strip() and isinstance(v, int) and not isinstance(v, bool)
+        }
+        if isinstance(raw_check_outcomes, dict)
+        else None
+    )
 
     return WpLoopOutcome(
         handled=True,
@@ -2466,6 +2593,12 @@ def dispatch_wp_tool_loop(
         cache_hits=cache_hits,
         timeout_count=timeout_count,
         tool_timings_ms=tool_timings_ms,
+        tool_error_count=tool_error_count,
+        tool_error_classes=tool_error_classes,
+        slow_tool_count=slow_tool_count,
+        max_tool_ms=max_tool_ms,
+        check_outcomes=check_outcomes,
+        non_retryable_blocker=non_retryable_blocker or None,
     )
 
 

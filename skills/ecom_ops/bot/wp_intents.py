@@ -335,13 +335,20 @@ WP_AFFIRMATIVE_CONTINUE_RE = re.compile(
     r"ok(?:ej|ay|e)?|"
     r"(?:ja,?\s+)?(?:k[öo]r(?:\s+(?:p[åa]|vidare|tills\s+(?:du\s+är\s+)?klar))?|"
     r"forts[äa]tt(?:\s+(?:tills\s+(?:du\s+är\s+)?klar|enligt\s+plan|s[åa]|nu|d[åa]|"
-    r"med\s+(?:det|planen|sandl[åa]dan|f[öo]rhandsvisningen)))?|"
+    r"med\s+(?:det|planen|sandl[åa]dan|f[öo]rhandsvisningen|"
+    r"(?:dina|ditt|detta|det|v[åa]ra?)\s+(?:rekommenderade\s+)?(?:f[öo]rslag|sp[åa]r|rekommendation\w*)[^\r\n]{0,260})|"
+    r"och\s+(?:uppdatera|bygg(?:a)?|skapa|kombinera|fixa|polera|verifiera)[^\r\n]{0,200}))?|"
     r"g[öo]r\s+(?:det|s[åa]|klart)|g[åa]\s+vidare)|"
     r"(?:men\s+)?b[öo]rja(?:\s+(?:jobbet|arbetet))?(?:\s+(?:nu|d[åa](?:d[åa])?))?|"
     r"japp|absolut|visst|l[åa]ter\s+bra|"
     r"perfekt(?:\s*,?\s*(?:k[öo]r(?:\s+p[åa])?|forts[äa]tt|g[öo]r\s+det))?|"
     r"yes(?:\s*,?\s*(?:please|continue|proceed|go\s+ahead))?|continue|proceed|go\s+ahead|sounds\s+good"
     r")\s*[.!?,…]*\s*$",
+    re.I,
+)
+
+WP_CONTINUE_PREFIX_RE = re.compile(
+    r"^\s*(?:forts[äa]tt|k[öo]r\s+vidare|utg[åa]\s+fr[åa]n|kombinera|uppdatera|bygg\s+ihop)\b",
     re.I,
 )
 
@@ -473,13 +480,41 @@ WP_PLUGIN_UPDATE_DIRECT_RE = re.compile(
     re.I,
 )
 
+_QUOTED_SPAN_RE = re.compile(r'"[^"\r\n]{1,500}"|”[^”\r\n]{1,500}”|“[^”\r\n]{1,500}”|«[^»\r\n]{1,500}»')
+
 _SUPPORT_ORDER_CUES_RE = re.compile(
     r"\b(?:"
-    r"kunden|kund(?:en|er)?\s+(?:fick|saknar|fr[åa]gar|beh[öo]ver|klagar|undrar)|"
+    r"kund(?:en|er)?\s+(?:fick|saknar|fr[åa]gar|beh[öo]ver|klagar|undrar|har\s+(?:inte\s+f[åa]tt|problem|skrivit)|vill\s+(?:returnera|avboka|ha\s+pengarna))|"
     r"order(?:nr|nummer)?\s*#?\d+|"
     r"bilstereo\w*|ratten|kabel(?:n)?|retursvar|reklamation|"
     r"leverans(?:en)?|sp[åa]rningsnummer|orderbekr[äa]ftelse"
     r")\b",
+    re.I,
+)
+_STRICT_SUPPORT_ORDER_CUES_RE = re.compile(
+    r"\b(?:"
+    r"kund(?:en|er)?\s+(?:fick|saknar|fr[åa]gar|beh[öo]ver|klagar|undrar|har\s+(?:inte\s+f[åa]tt|problem|skrivit)|vill\s+(?:returnera|avboka|ha\s+pengarna))|"
+    r"order(?:nr|nummer)?\s*#?\d+|"
+    r"retursvar|reklamation|sp[åa]rningsnummer"
+    r")\b",
+    re.I,
+)
+
+_TRACKING_IMPL_VERB_RE = re.compile(
+    r"\b(?:l[äa]gg(?:a)?\s+till|installera|koppla|integrera|implementera|aktivera|"
+    r"konfigurera|s[äa]tt(?:a)?\s+upp|fixa|polera|uppdatera|skriv(?:a)?|injektera|"
+    r"add|install|setup|wire|implement|configure)\b",
+    re.I,
+)
+_TRACKING_TECH_TERM_RE = re.compile(
+    r"\b(?:google\s*analytics|ga4|google\s*ads|meta\s*pixel\w*|facebook\s*pixel\w*|"
+    r"pixel(?:n|s)?|tracking|sp[åa]rning\w*|konverteringssp[åa]rning\w*|gtag|datalayer|gtm|tag\s*manager)\b",
+    re.I,
+)
+_MARKETING_REPORT_RE = re.compile(
+    r"\b(?:roas|cpc|ctr|spend|ad\s*spend|annonskostnad\w*|kampanjrapport\w*|digest|"
+    r"hur\s+g[åa]r\s+(?:ads|annonserna|trafiken|kampanj\w*)|"
+    r"visa\s+(?:ads|ga4|analytics|trafik|roas|kampanj\w*))\b",
     re.I,
 )
 
@@ -490,14 +525,26 @@ _EXPLICIT_WP_TECH_RE = _compile_word_union(
 )
 
 
-def is_support_or_order_dominant(text: str) -> bool:
+def is_wp_tracking_implementation(text: str) -> bool:
+    """True when ``text`` asks to implement/configure site tracking tags/pixels (not read Ads/GA4 reports)."""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    if _MARKETING_REPORT_RE.search(raw):
+        return False
+    return bool(_TRACKING_TECH_TERM_RE.search(raw) and _TRACKING_IMPL_VERB_RE.search(raw))
+
+
+def is_support_or_order_dominant(text: str, *, has_active_wp_review: bool = False) -> bool:
     """True when customer-support / order / car-multimedia cues dominate without explicit WP tech terms."""
     raw = text or ""
-    if not _SUPPORT_ORDER_CUES_RE.search(raw):
-        return False
     if WP_OPS_INTENT_RE.search(raw) or _EXPLICIT_WP_TECH_RE.search(raw):
         return False
-    return True
+    # Ignore quoted copy snippets (e.g. quoted thank-you page text mentioning "kunden").
+    unquoted = _QUOTED_SPAN_RE.sub(" ", raw)
+    if has_active_wp_review or WP_CONTINUE_PREFIX_RE.search(unquoted):
+        return bool(_STRICT_SUPPORT_ORDER_CUES_RE.search(unquoted))
+    return bool(_SUPPORT_ORDER_CUES_RE.search(unquoted))
 
 
 def wants_wp_plugin_ops_routing(
@@ -546,6 +593,7 @@ __all__ = [
     "THEME_TOUCH_RE",
     "VISION_WP_INTENT_RE",
     "WP_AFFIRMATIVE_CONTINUE_RE",
+    "WP_CONTINUE_PREFIX_RE",
     "WP_CODE_FILE_RE",
     "WP_CODE_FALLTHROUGH_RE",
     "WP_CODE_INTENT_RE",
@@ -559,5 +607,6 @@ __all__ = [
     "WP_WORKSPACE_INTENT_RE",
     "_CLOSING_OR_SOCIAL_RE",
     "is_support_or_order_dominant",
+    "is_wp_tracking_implementation",
     "wants_wp_plugin_ops_routing",
 ]

@@ -148,6 +148,10 @@ class WpLoopController:
         site = self.site_id or self.draft_site or "sajten"
         dyn = self.dynamic
         if dyn is not None:
+            if getattr(dyn, "non_retryable_blocker", None):
+                plan = self.active_plan_id or (sorted(dyn.opened_plans)[-1] if dyn.opened_plans else None)
+                target = f" för {plan}" if plan else ""
+                return f"Kontrollera saknade serverkontroller{target} i dashboarden."
             unverified = sorted(dyn.unverified_plans)
             if unverified:
                 return f"Förhandsvisar och kör kontroller för {unverified[-1]}."

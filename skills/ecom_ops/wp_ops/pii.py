@@ -20,6 +20,20 @@ _ALLOWED_SYNTHETIC_EMAIL_SUFFIXES = (
     "@example.org",
     "@example.net",
 )
+_MERCHANT_PUBLIC_ROLE_PREFIXES = frozenset(
+    {
+        "support",
+        "info",
+        "kontakt",
+        "hei",
+        "kundeservice",
+        "kundservice",
+        "hej",
+        "order",
+        "ordre",
+    }
+)
+_MERCHANT_PUBLIC_DOMAINS = frozenset({"azom.no", "azom.dk", "azom.se"})
 _NORDIC_PHONE_RE = re.compile(
     r"(?:(?<!\d)(?:\+|00)(?:46|47|45)[\s.-]?(?:\(0\)[\s.-]?)?(?:\d[\s.-]?){7,10}\b|"
     r"(?<!\d)07[02369][\s.-]?\d{3}[\s.-]?\d{2}[\s.-]?\d{2}(?!\d))"
@@ -32,6 +46,17 @@ _NO_FODSELSNUMMER_RE = re.compile(
 )
 _DK_CPR_RE = re.compile(r"(?<!\d)(\d{2})(\d{2})(\d{2})-(\d{4})(?!\d)")
 _ZERO_WIDTH_RE = re.compile(r"[\u00ad\u034f\u200b-\u200f\u2060\ufeff]")
+
+
+def _is_allowed_public_email(addr: str) -> bool:
+    clean = addr.strip().lower()
+    if any(clean.endswith(suffix) for suffix in _ALLOWED_SYNTHETIC_EMAIL_SUFFIXES):
+        return True
+    if "@" in clean:
+        local, domain = clean.rsplit("@", 1)
+        if domain in _MERCHANT_PUBLIC_DOMAINS and local in _MERCHANT_PUBLIC_ROLE_PREFIXES:
+            return True
+    return False
 
 
 def has_valid_dk_cpr(text: str) -> bool:
@@ -61,26 +86,40 @@ def normalize_pii_text(raw: str) -> str:
     return _ZERO_WIDTH_RE.sub("", text)
 
 
-def contains_real_pii(value: Any) -> bool:
-    """Detect real customer PII (non-synthetic emails, Nordic phones, national IDs) in keys & values."""
+def _collect_pii_kinds(value: Any, found: set[str]) -> None:
     if isinstance(value, str):
         candidates = (value, normalize_pii_text(value))
         for cand in candidates:
             for match in _EMAIL_IN_TEXT_RE.finditer(cand):
-                addr = match.group(0).strip().lower()
-                if not any(addr.endswith(suffix) for suffix in _ALLOWED_SYNTHETIC_EMAIL_SUFFIXES):
-                    return True
+                if not _is_allowed_public_email(match.group(0)):
+                    found.add("email")
+                    break
             if _NORDIC_PHONE_RE.search(cand):
-                return True
+                found.add("phone")
             if _SE_PERSONNUMMER_RE.search(cand):
-                return True
+                found.add("se_personnummer")
             if _NO_FODSELSNUMMER_RE.search(cand):
-                return True
+                found.add("no_fodselsnummer")
             if has_valid_dk_cpr(cand):
-                return True
-        return False
+                found.add("dk_cpr")
+        return
     if isinstance(value, dict):
-        return any(contains_real_pii(k) or contains_real_pii(v) for k, v in value.items())
+        for k, v in value.items():
+            _collect_pii_kinds(k, found)
+            _collect_pii_kinds(v, found)
+        return
     if isinstance(value, (list, tuple)):
-        return any(contains_real_pii(v) for v in value)
-    return False
+        for v in value:
+            _collect_pii_kinds(v, found)
+
+
+def detect_pii_kinds(value: Any) -> list[str]:
+    """Return sorted zero-PII category names matched in ``value`` (never raw values)."""
+    found: set[str] = set()
+    _collect_pii_kinds(value, found)
+    return sorted(found)
+
+
+def contains_real_pii(value: Any) -> bool:
+    """Detect real customer PII (non-synthetic emails, Nordic phones, national IDs) in keys & values."""
+    return bool(detect_pii_kinds(value))

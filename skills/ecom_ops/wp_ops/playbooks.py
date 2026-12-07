@@ -122,20 +122,24 @@ PLAYBOOKS: dict[str, dict[str, Any]] = {
     },
     "woo_template_overrides": {
         "topic": "woo_template_overrides",
-        "title": "WooCommerce template overrides och versionsdrift",
+        "title": "WooCommerce template overrides, tacksida, FunnelKit & konverteringsspårning",
         "summary": (
-            "Granska alltid @version-drift i temats woocommerce/-katalog och kopiera endast rena "
-            "mallar in i wr-*-arbetsytan med extra försiktighet kring kassa, varukorg och e-post."
+            "Granska alltid @version-drift och kritiska hooks (särskilt woocommerce_thankyou) i temats "
+            "woocommerce/-katalog, kontrollera om FunnelKit (funnel-builder) styr tacksidan och inventera "
+            "befintliga GA4-/Google Ads-/Meta Pixel-/consent-taggar innan ny spårning eller mall ändras."
         ),
         "steps": [
-            "Kör wc_template_overrides_audit för att hitta temats woocommerce/-overrides och kontrollera @version-drift.",
-            "Öppna en wr-*-arbetsyta på barntemat och kopiera saknad eller uppdaterad mall med wp_workspace_copy_woo_template.",
-            "Jämför ändringen noggrant mot Woo-mallens hooks så att inga nödvändiga actions/filters tappas bort.",
-            "Var extra försiktig med cart-, checkout- och e-postmallar (hög risk; staging-knappen kan blockeras och kräva Oscar).",
-            "Kör wp_workspace_static_checks och wp_workspace_run_checks efter ändring.",
+            "Kör wc_template_overrides_audit för att hitta temats woocommerce/-overrides, kontrollera @version-drift och verifiera att checkout/thankyou.php inte tappat do_action('woocommerce_thankyou', $order->get_id()).",
+            "Inventera aktiva spårnings-, consent- och funnel-plugins (t.ex. FunnelKit/funnel-builder, GTM4WP, Google Site Kit, PixelYourSite, Facebook for WooCommerce, Complianz/CookieYes) via wp_shop_intel_query(domain='plugins_ecosystem') eller wp_list_components samt sök efter gtag/fbq/dataLayer/woocommerce_thankyou med wp_search_component innan du ändrar tacksidan eller lägger till GA4/Google Ads/Meta Pixel.",
+            "Om FunnelKit (funnel-builder) är aktivt: verifiera om en global FunnelKit-tacksida (wffn_ty) eller FunnelKits inbyggda pixel-/GA4-spårning redan är aktiv — redigera inte temats checkout/thankyou.php i blindo och undvik dubbelräknade purchase-händelser.",
+            "Öppna en wr-*-arbetsyta på barntemat (eller sajtpluginet för spårningshooks) och använd wp_workspace_copy_woo_template vid mallkopiering; säkra transaction_id + Meta event_id-deduplicering, order-meta-skydd mot sidomladdning, Consent Mode v2 och noll kund-PII i dataLayer.",
+            "Var extra försiktig med cart-, checkout-, thankyou- och e-postmallar (hög risk; staging-knappen kan blockeras och kräva Oscar) och kör wp_workspace_static_checks + wp_workspace_run_checks efter ändring.",
         ],
         "tools": [
             "wc_template_overrides_audit",
+            "wp_shop_intel_query",
+            "wp_list_components",
+            "wp_search_component",
             "wp_theme_overview",
             "wp_open_review_workspace",
             "wp_workspace_copy_woo_template",
@@ -144,9 +148,10 @@ PLAYBOOKS: dict[str, dict[str, Any]] = {
             "wp_workspace_run_checks",
         ],
         "anti_patterns": [
-            "Patcha aldrig woocommerce-pluginets egna filer direkt.",
-            "Ersätt inte en enkel action-hook med en hel template override om en hook räcker.",
-            "Gissa aldrig att en override är uppdaterad utan att ha kontrollerat @version i wc_template_overrides_audit.",
+            "Patcha aldrig woocommerce-pluginets eller FunnelKits egna filer direkt.",
+            "Ta aldrig bort do_action('woocommerce_thankyou', ...) ur checkout/thankyou.php — då slutar GA4-, Google Ads-, Meta Pixel- och affiliate-hooks att trigga.",
+            "Lägg aldrig till nya gtag-/fbq-purchase-taggar utan att först inventera befintliga emitters (risk för dubbelräknade köp) eller utan deduplicering och consent-respekt.",
+            "Ersätt inte en enkel action-hook med en hel template override om en hook räcker, och avfyra aldrig skarpa purchase-taggar på fristående page_draft.json-prototyper.",
         ],
     },
     "plugin_hooks_and_compat": {
@@ -347,6 +352,7 @@ PLAYBOOKS: dict[str, dict[str, Any]] = {
         ),
         "steps": [
             "Vid behov av extern designinspiration i samma svar: kör web_search och hämta 1–2 topp-URL:er med web_fetch_extract (inte bara snippets — web_research_start är asynkron i bakgrunden och används i stället för djupare flerstegs-research, inte för synkrona svar i samma vända).",
+            "Om uppgiften gäller en WooCommerce-tacksida eller konverteringsspårning (GA4 / Google Ads / Meta Pixel): inventera först aktiva funnel-/spårnings-/consent-plugins (t.ex. FunnelKit/funnel-builder, GTM4WP, PixelYourSite, Site Kit) via wp_shop_intel_query(domain='plugins_ecosystem') eller wp_list_components och läs även guiden woo_template_overrides innan produktionskoppling så inga köp dubbelräknas.",
             "Hämta befintliga guider och syntetisk order-/produktdata via wp_list_pages och wp_build_sample_data (noll kund-PII).",
             "Öppna en wr-*-arbetsyta med wp_open_review_workspace(site_id=..., kind='theme', summary=...) (lämna slug tom för aktivt tema — använd aldrig kind='page' och lägg inte sidsluggen i slug) och spara sidutkastet via wp_workspace_page_draft med riktiga produktkort (<img src=\"...\">, namn, antal, pris) från line_items i wp_build_sample_data när image_url finns.",
             "Rendera fristående förhandsvisning genom att anropa wp_preview_page(plan_id=...) och utelämna path (eller använd publik shell_path som '/').",
@@ -356,6 +362,8 @@ PLAYBOOKS: dict[str, dict[str, Any]] = {
         "tools": [
             "web_search",
             "web_fetch_extract",
+            "wp_shop_intel_query",
+            "wp_list_components",
             "wp_list_pages",
             "wp_build_sample_data",
             "wp_open_review_workspace",
@@ -366,6 +374,7 @@ PLAYBOOKS: dict[str, dict[str, Any]] = {
         "anti_patterns": [
             "Lägg aldrig in riktiga kundmejl, telefonnummer eller personnummer i page_draft.json — använd alltid syntetiska adresser (test@example.invalid).",
             "Försök aldrig hämta /checkout, /checkout/order-received/, /cart eller /varukorg som preview-path; utelämna path för fristående page_draft-preview.",
+            "Avfyra aldrig riktiga GA4-, Google Ads- eller Meta Pixel-purchase-taggar från en fristående page_draft.json-prototyp (då förorenas live-konverteringsdata).",
         ],
     },
     "live_overlay_ui_iteration": {
@@ -735,10 +744,12 @@ _TOPIC_RULES: dict[str, tuple[tuple[re.Pattern[str], int], ...]] = {
         (re.compile(r"\b(?:templates/[\w.-]+\.html|startsidan(?:s)?\s+mall)\b", re.I), 3),
     ),
     "woo_template_overrides": (
-        (re.compile(r"wc_template_overrides_audit|wp_workspace_copy_woo_template", re.I), 5),
+        (re.compile(r"wc_template_overrides_audit|wp_workspace_copy_woo_template|woocommerce_thankyou", re.I), 5),
         (re.compile(r"\b(?:woo(?:commerce)?[\s_-]*(?:template|mall|override)s?|@version|utdaterad(?:e)?\s+mall(?:ar)?)\b", re.I), 5),
+        (re.compile(r"\b(?:funnelkit|funnel-builder|wffn_ty|order[\s_-]?received|konverteringssp[åa]rning|purchase\s+tracking)\b", re.I), 5),
+        (re.compile(r"\b(?:meta\s*pixel|fbq|gtag|datalayer|pixelyoursite|gtm4wp|double[\s_-]?counting|dubbelr[äa]kn\w*)\b", re.I), 4),
         (re.compile(r"woocommerce/", re.I), 4),
-        (re.compile(r"\b(?:email[\s_-]?template|e-?postmall|order-pay|thankyou)\b", re.I), 3),
+        (re.compile(r"\b(?:email[\s_-]?template|e-?postmall|order-pay|thankyou|tacksid\w*)\b", re.I), 3),
         (re.compile(r"\b(?:woocommerce)\b", re.I), 1),
         (re.compile(r"\b(?:checkout|kassan?|cart|varukorg)\b", re.I), 1),
     ),
@@ -778,7 +789,7 @@ _TOPIC_RULES: dict[str, tuple[tuple[re.Pattern[str], int], ...]] = {
     ),
     "new_page_and_sample_data": (
         (re.compile(r"wp_workspace_page_draft|wp_build_sample_data|page_draft\.json", re.I), 5),
-        (re.compile(r"\b(?:tacksida|tack-?sida|thank[\s_-]?you[\s_-]?page|order[\s_-]?confirmation[\s_-]?page|orderbekr[äa]ftelse-?sid(?:a|an))\b", re.I), 5),
+        (re.compile(r"\b(?:tacksida|tack-?sida|thank[\s_-]?you[\s_-]?page|order[\s_-]?confirmation[\s_-]?page|orderbekr[äa]ftelse-?sid(?:a|an)|order[\s_-]?received)\b", re.I), 5),
         (re.compile(r"\b(?:ny\s+(?:sida|landningssida|kampanjsida)|skapa\s+en\s+ny\s+sida|designa\s+en\s+ny\s+sida|landing[\s_-]?page)\b", re.I), 4),
         (re.compile(r"\b(?:exempeldata|syntetisk\s+data|sample[\s_-]?data|standalone[\s_-]?page)\b", re.I), 3),
     ),

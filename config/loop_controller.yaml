@@ -39,6 +39,7 @@ profiles:
     max_chunk_continuations_per_file: 4
     max_chunk_continuations_per_turn: 6
     semantic_stall_threshold: 3
+    non_recoverable_repeat_threshold: 2
 
   wp_file_pre_clarify:
     base_calls: 8

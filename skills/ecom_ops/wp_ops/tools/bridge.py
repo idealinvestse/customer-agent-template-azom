@@ -13,15 +13,22 @@ _PARITY_COMPONENT_KINDS = frozenset({"theme", "plugin", "mu_plugin"})
 
 
 def _staging_status_outcome(data: dict[str, Any], _reads: int | None) -> str:
-    if data.get("paired") is False:
-        return "ingen staging-kopia kopplad"
+    state = str(data.get("staging_mirror_state") or "").strip().lower()
     stg_id = short_text(data.get("staging_site_id"), 32)
+    if state == "unprovisioned":
+        return f"staging-kopia ej provisionerad ({stg_id})" if stg_id else "staging-kopia ej provisionerad"
+    if data.get("paired") is False or state == "unpaired":
+        return "ingen staging-kopia kopplad"
     safety = data.get("staging_safety")
     if isinstance(safety, dict):
         if safety.get("safe_for_staging_deploy") is True:
             return f"staging-kopia klar ({stg_id})" if stg_id else "staging-kopia klar"
         if safety.get("safe_for_staging_deploy") is False:
             return f"staging-kopia blockerad ({stg_id})" if stg_id else "staging-kopia blockerad"
+    if state == "live_ready":
+        return f"staging-kopia klar ({stg_id})" if stg_id else "staging-kopia klar"
+    if state == "live_blocked":
+        return f"staging-kopia blockerad ({stg_id})" if stg_id else "staging-kopia blockerad"
     return f"staging-status läst ({stg_id})" if stg_id else "staging-status läst"
 
 
@@ -563,6 +570,11 @@ def handle_staging_status(
             "production_url": tools._scrub_bounded(site_obj, raw.get("production_url") or "", max_len=160),
             "staging_site_id": stg_id,
             "staging_url": tools._scrub_bounded(stg_obj, raw.get("staging_url") or "", max_len=160),
+            "staging_bridge_configured": bool(raw.get("staging_bridge_configured")),
+            "prod_bridge_configured": bool(raw.get("prod_bridge_configured")),
+            "staging_mirror_state": short_text(raw.get("staging_mirror_state"), 24),
+            "unprovisioned_reason": short_text(raw.get("unprovisioned_reason"), 120),
+            "provenance": short_text(raw.get("provenance"), 24),
             "staging_safety": safety_view,
             "safety_error": short_text(raw.get("safety_error"), 64),
             "parity": parity_view,

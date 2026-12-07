@@ -52,12 +52,26 @@ def review_risk(relative: str, text: str) -> str:
 
 
 def tree_risk(slug: str, files: list[tuple[str, bytes]], summary: str = "") -> str:
-    """Return ``'high'`` if the workspace slug, summary, or any file is high risk."""
-    if review_risk(slug, summary) == "high":
-        return "high"
+    """Return ``'high'`` if the workspace slug, summary, or any file is high risk.
+
+    Standalone ``page_draft.json`` workspaces with low-risk files are not escalated
+    to ``high`` merely because ``summary`` mentions benign words like ``order`` or
+    ``frakt`` (e.g. a thank-you page prototype).
+    """
+    has_page_draft = any(
+        str(rel or "").strip().replace("\\", "/") == "page_draft.json" for rel, _data in files
+    )
     for rel, data in files:
         if review_risk(rel, data.decode("utf-8", errors="replace")) == "high":
             return "high"
+    if has_page_draft:
+        # Still honor strict code/payment/security risk_for() checks on slug/summary,
+        # but do not let benign copy words ("order"/"frakt") in summary force high risk.
+        if risk_for(slug, summary) == "high":
+            return "high"
+        return "low"
+    if review_risk(slug, summary) == "high":
+        return "high"
     return "low"
 
 

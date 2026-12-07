@@ -1809,3 +1809,94 @@ def build_fallback_clarification(
         source="fallback",
         dialog_kind=dialog_kind,
     )
+
+
+RECENT_CLARIFY_TTL_SECONDS = 900  # 15 minutes
+
+
+def _normalize_clarify_request_key(text: str) -> str:
+    return " ".join(str(text or "").strip().lower().split())
+
+
+def clarify_request_hash(text: str) -> str:
+    """Return a short zero-PII SHA-256 hash for matching a re-submitted clarified request."""
+    import hashlib
+
+    norm = _normalize_clarify_request_key(text)
+    if not norm:
+        return ""
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:24]
+
+
+def build_recent_clarification_record(
+    *,
+    original_request: str,
+    site_id: str | None,
+    picks: list[dict[str, Any]],
+    context: str,
+    confirmed: bool = True,
+    now_ts: float | None = None,
+    ttl_seconds: int = RECENT_CLARIFY_TTL_SECONDS,
+) -> dict[str, Any] | None:
+    """Build a bounded, TTL-scoped session record of a user's recent clarification choice."""
+    import time as _time
+
+    req_hash = clarify_request_hash(original_request)
+    clean_ctx = str(context or "").strip()[:1600]
+    if not req_hash or not clean_ctx:
+        return None
+    clean_picks: list[dict[str, str]] = []
+    for p in (picks or ())[-4:]:
+        if not isinstance(p, dict):
+            continue
+        pid = str(p.get("id") or "").strip()[:32]
+        label = str(p.get("label") or "").strip()[:120]
+        summary = str(p.get("summary") or "").strip()[:240]
+        if pid or label or summary:
+            clean_picks.append({"id": pid, "label": label, "summary": summary})
+    now = float(now_ts) if now_ts is not None else _time.time()
+    return {
+        "request_hash": req_hash,
+        "site_id": str(site_id or "").strip().lower() or None,
+        "picks": clean_picks,
+        "context": clean_ctx,
+        "confirmed": bool(confirmed),
+        "created_at": now,
+        "expires_at": now + max(60, int(ttl_seconds)),
+    }
+
+
+def match_recent_clarification(
+    record: Any,
+    *,
+    user_message: str,
+    site_id: str | None = None,
+    has_pending_wp_task: bool = False,
+    now_ts: float | None = None,
+) -> dict[str, Any] | None:
+    """Return ``record`` if it is unexpired and matches the re-submitted or continued request."""
+    import time as _time
+
+    if not isinstance(record, dict):
+        return None
+    expires_at = record.get("expires_at")
+    if not isinstance(expires_at, (int, float)) or isinstance(expires_at, bool):
+        return None
+    now = float(now_ts) if now_ts is not None else _time.time()
+    if now > float(expires_at):
+        return None
+    ctx = str(record.get("context") or "").strip()
+    if not ctx:
+        return None
+    rec_site = str(record.get("site_id") or "").strip().lower()
+    cur_site = str(site_id or "").strip().lower()
+    if rec_site and cur_site and rec_site != cur_site:
+        return None
+    rec_hash = str(record.get("request_hash") or "").strip()
+    msg_hash = clarify_request_hash(user_message)
+    if rec_hash and msg_hash and rec_hash == msg_hash:
+        return record
+    # Also hydrate when resuming a paused clarify turn that failed before opening a workspace.
+    if has_pending_wp_task and (not rec_site or not cur_site or rec_site == cur_site):
+        return record
+    return None

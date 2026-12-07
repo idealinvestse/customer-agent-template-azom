@@ -159,10 +159,23 @@ PROMISE_NEXT_ACTION_RE = re.compile(
     r"ska\s+(?:kontrollera|h[äa]mta|kolla|öppna|skapa|rendera|granska|bygga|designa|"
     r"g[öo]ra\s+research|ta\s+fram))|"
     r"innan\s+jag\s+(?:öppnar|skapar|patchar|ändrar|renderar)|"
-    r"n[äa]sta\s+steg|forts[äa]tter\s+(?:med|nu)|jag\s+återkommer"
+    r"n[äa]sta\s+steg\s+(?:[äa]r|blir)\s+att\s+jag|forts[äa]tter\s+(?:med|nu)|jag\s+återkommer"
     r")\b"
 )
 _PROMISE_NEXT_ACTION_RE = PROMISE_NEXT_ACTION_RE
+_CLOSING_REPORT_CUE_RE = re.compile(
+    r"(?i)\b(?:klart|sammanfattning|f[öo]rhandsvisning\w*|dashboard\w*|godk[äa]nn\w*|"
+    r"staging|kontroller\w*|saknas\s+p[åa]\s+servern|blockera\w*|wr-[a-f0-9]{4,12}|"
+    r"ingen\s+[äa]ndring|inget\s+har\s+(?:skickats|publicerats))\b"
+)
+
+
+def _is_substantive_completed_reply(text: str) -> bool:
+    """True when ``text`` is a real user-facing status/result reply rather than a bare stub."""
+    clean = (text or "").strip()
+    if len(clean) < 60:
+        return False
+    return len(clean) >= 140 or bool(_CLOSING_REPORT_CUE_RE.search(clean))
 _ACTIVE_SANDBOX_REQ_RE = re.compile(
     r"(?i)\b(?:sandbox|sandl[åa]d\w*|wr-[a-f0-9]{4,12}|f[öo]rhandsvis\w*|sk[äa]rmdump\w*|"
     r"screenshot\w*|rendera\w*|wp_preview_page|wp_open_review_workspace|wp_workspace_)\b"
@@ -1365,6 +1378,7 @@ def run_bounded_file_tool_loop(
     clarify_rejections = 0
     read_budget_rejections = 0
     server_blocker_seen = False
+    non_retryable_blocker_seen: str | None = None
     noop_self_fix_rounds = 0
     visual_self_checks = 0
     seen_visual_check_keys: set[tuple[str, str, int]] = set()
@@ -1373,7 +1387,7 @@ def run_bounded_file_tool_loop(
         controller.status("running", "WordPress-uppgift påbörjad", f"Nästa: {controller.next_step}")
 
     def _has_real_server_blocker(text: str) -> bool:
-        return server_blocker_seen or bool(_EXPLICIT_BLOCKER_RE.search(text or ""))
+        return server_blocker_seen or bool(non_retryable_blocker_seen) or bool(_EXPLICIT_BLOCKER_RE.search(text or ""))
 
     def _apply_preview_self_check(
         cname: str,
@@ -1625,8 +1639,11 @@ def run_bounded_file_tool_loop(
         return steered, revised, error
 
     def _record_post_tool(cname: str, cargs: dict[str, Any], output: ToolOutput) -> None:
-        nonlocal last_tool_name, prev_streak_tool, same_tool_streak, last_strategy_hint, server_blocker_seen
+        nonlocal last_tool_name, prev_streak_tool, same_tool_streak, last_strategy_hint, server_blocker_seen, non_retryable_blocker_seen
         builder.update_from_output(cname, output, track_stage_plans=True)
+        if getattr(dynamic, "non_retryable_blocker", None):
+            non_retryable_blocker_seen = str(dynamic.non_retryable_blocker)
+            builder.non_retryable_blocker = non_retryable_blocker_seen
         if output.data.get("ok") is False:
             err_token = error_class_token(output.data.get("error_class")) or ""
             if err_token in _TERMINAL_SERVER_ERROR_CLASSES:
@@ -2021,7 +2038,7 @@ def run_bounded_file_tool_loop(
                 _leading_parallel_batch(
                     parsed_calls,
                     allowed_names=_ALL_WP_TOOL_NAMES,
-                    max_batch=min(4, remaining_calls),
+                    max_batch=min(4, max(remaining_calls, 1)),
                 )
                 if not using_preview_bonus
                 else []
@@ -2040,17 +2057,39 @@ def run_bounded_file_tool_loop(
                     if eff_searches is not None
                     else 99
                 )
+                batch_seen_keys: set[tuple[Any, ...]] = set()
+                calls_rem_batch = remaining_calls
                 for cname, cargs in raw_batch:
-                    if cname in READ_BUDGET_TOOLS and not dynamic.is_continuation_read(
-                        cname, cargs, site_id=builder.safe_site_id
-                    ):
-                        if reads_rem <= 0:
+                    item_site_pre = (
+                        cargs.get("site_id")
+                        if isinstance(cargs.get("site_id"), str)
+                        else builder.safe_site_id
+                    )
+                    pre_key = turn_cache_key(
+                        cname,
+                        item_site_pre,
+                        cargs,
+                        plan_epochs=loop_state.plan_epochs,
+                    )
+                    is_batch_dedup = pre_key is not None and (
+                        pre_key in batch_seen_keys or loop_state.get_cached(pre_key) is not None
+                    )
+                    if not is_batch_dedup:
+                        if calls_rem_batch <= 0:
                             break
-                        reads_rem -= 1
-                    if cname in SEARCH_BUDGET_TOOLS:
-                        if searches_rem <= 0:
-                            break
-                        searches_rem -= 1
+                        if cname in READ_BUDGET_TOOLS and not dynamic.is_continuation_read(
+                            cname, cargs, site_id=builder.safe_site_id
+                        ):
+                            if reads_rem <= 0:
+                                break
+                            reads_rem -= 1
+                        if cname in SEARCH_BUDGET_TOOLS:
+                            if searches_rem <= 0:
+                                break
+                            searches_rem -= 1
+                        calls_rem_batch -= 1
+                        if pre_key is not None:
+                            batch_seen_keys.add(pre_key)
                     runnable_batch.append((cname, cargs))
 
             if len(runnable_batch) >= 2:
@@ -2394,6 +2433,7 @@ def run_bounded_file_tool_loop(
                                 if out_item.data.get("ok") is True
                                 else (error_class_token(out_item.data.get("error_class")) or "ToolFailed"),
                                 cached=is_cache_hit,
+                                status=str(out_item.data.get("status") or "") or None,
                             )
                             reads_snap = builder.budget.reads if cname in READ_BUDGET_TOOLS else None
                         return idx, out_item, encoded_item, elapsed_item, reads_snap, dec_i, retry_i, is_cache_hit
@@ -2707,6 +2747,7 @@ def run_bounded_file_tool_loop(
                     ok=ok,
                     error_class=err_cls,
                     cached=single_cache_hit,
+                    status=str(output.data.get("status") or "") or None,
                 )
                 recovery_stayed = (
                     not ok
@@ -3021,9 +3062,22 @@ def run_bounded_file_tool_loop(
                 break
         break
 
-    if (require_page_preview or (require_action and (
-        not loop_state.completed_tools or _PROMISE_NEXT_ACTION_RE.search(next_content or "")
-    ))) and not _can_clarify(next_content):
+    completed_with_substantive_reply = (
+        bool(loop_state.completed_tools)
+        and _is_substantive_completed_reply(next_content or "")
+        and (_has_plan_or_preview() or bool(non_retryable_blocker_seen))
+    )
+    if (
+        require_page_preview
+        or (
+            require_action
+            and not completed_with_substantive_reply
+            and (
+                not loop_state.completed_tools
+                or _PROMISE_NEXT_ACTION_RE.search(next_content or "")
+            )
+        )
+    ) and not _can_clarify(next_content):
         if _wall_elapsed() >= builder.budget.effective_max_wall_seconds or builder.budget.tool_seconds >= builder.budget.effective_max_seconds:
             return _partial("time_budget", "Tidsgränsen är nådd.")
         if builder.budget.calls >= builder.budget.effective_max_calls:
@@ -3034,8 +3088,14 @@ def run_bounded_file_tool_loop(
             True,
             format_file_results_sv(builder.results, "Filverktyg kördes."),
             append_review_notice=True,
+            stop_reason="host_check_unavailable" if non_retryable_blocker_seen else None,
         )
-    return builder.build(True, next_content, append_review_notice=True)
+    return builder.build(
+        True,
+        next_content,
+        append_review_notice=True,
+        stop_reason="host_check_unavailable" if non_retryable_blocker_seen else None,
+    )
 
 
 __all__ = [

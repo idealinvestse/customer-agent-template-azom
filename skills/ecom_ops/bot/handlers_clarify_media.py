@@ -17,6 +17,7 @@ from ecom_ops.bot.change_clarifier import (
     ClarificationProposal,
     build_clarified_request_message,
     build_fallback_clarification,
+    build_recent_clarification_record,
     detect_change_ambiguity,
     has_explicit_clarify_target,
     render_clarification_message,
@@ -1243,6 +1244,34 @@ class ClarifyMediaMixin:
             confirmed=confirmed,
             dialog_kind="research" if is_research else "change",
         )
+        # Persist the user's clarification choice in session (15-min TTL) so that if this
+        # turn pauses/fails before opening a workspace and the user re-submits or clicks
+        # "Fortsätt", we NEVER force a redundant second <clarify> round.
+        prev_state = self.store.get(chat_id) or {}
+        prev_session = dict(prev_state.get("session") or {})
+        wp_ctx_prev = prev_session.get("wp_ops_context")
+        rec_site_id = (
+            str(wp_ctx_prev.get("site_id") or "").strip() or None
+            if isinstance(wp_ctx_prev, dict)
+            else None
+        )
+        if not rec_site_id and proposal is not None:
+            raw_target = str(getattr(proposal, "target_summary", "") or "")
+            m_site = re.search(r"\b(?:site_id=|sajt:\s*)([a-z0-9][a-z0-9-]{1,31})\b", raw_target, re.I)
+            if m_site:
+                rec_site_id = m_site.group(1).lower()
+        recent_rec = build_recent_clarification_record(
+            original_request=original_request or message,
+            site_id=rec_site_id,
+            picks=picks,
+            context=clarify_ctx,
+            confirmed=True,
+        )
+        if recent_rec is not None:
+            self._update_session_atomic(
+                chat_id,
+                session_updates={"recent_clarification": recent_rec},
+            )
         pick_labels = [
             str(p.get("label") or p.get("id") or "").strip()
             for p in picks
