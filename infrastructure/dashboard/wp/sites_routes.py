@@ -117,6 +117,12 @@ def _staging_mirror_context(
     )
     from ecom_ops.wp_ops.config import is_mock_mode
     from ecom_ops.wp_ops.deploy_orchestrator import live_deploy_enabled
+    from ecom_ops.wp_ops.staging_promotion import StagingPromotionService
+
+    preflight = StagingPromotionService(
+        data_dir=svc.data_dir,
+        registry_path=svc.registry_path,
+    ).staging_preflight(site_id)
 
     if is_mock_mode():
         res = svc.staging_status(site_id, actor=actor)
@@ -138,6 +144,14 @@ def _staging_mirror_context(
             "staging_url": safe_http_url(st_data.get("staging_url")),
             "staging_safety": _normalize_staging_safety(raw_safety),
             "safety_error": safety_error,
+            "staging_mirror_state": str(st_data.get("staging_mirror_state") or preflight.get("staging_mirror_state") or ""),
+            "staging_bridge_configured": bool(st_data.get("staging_bridge_configured", preflight.get("staging_bridge_configured"))),
+            "unprovisioned_reason": str(st_data.get("unprovisioned_reason") or preflight.get("unprovisioned_reason") or ""),
+            "missing_flags": list(preflight.get("missing_flags") or []),
+            "missing_env": list(preflight.get("missing_env") or []),
+            "can_push": bool(preflight.get("can_push")),
+            "blocker_code": str(preflight.get("blocker_code") or ""),
+            "blocker_summary": str(preflight.get("summary_sv") or ""),
             "pending_staging_review": _sanitize_queue_rows(
                 st_data.get("pending_staging_review"), admin=admin
             ),
@@ -219,14 +233,35 @@ def _staging_mirror_context(
                 seen_plan_ids.add(pid)
                 raw_ready.append(item)
 
+    paired_val = bool(prod_site is not None and staging_site is not None)
+    norm_safety = _normalize_staging_safety(raw_safety)
+    if not paired_val:
+        live_mirror_state = "unpaired"
+    elif not preflight.get("staging_bridge_configured"):
+        live_mirror_state = "unprovisioned"
+    elif isinstance(norm_safety, dict) and norm_safety.get("safe_for_staging_deploy") is True:
+        live_mirror_state = "live_ready"
+    elif norm_safety is not None or safety_error:
+        live_mirror_state = "live_blocked"
+    else:
+        live_mirror_state = "configured"
+
     return {
-        "paired": bool(prod_site is not None and staging_site is not None),
+        "paired": paired_val,
         "production_site_id": prod_site.id if prod_site is not None else "",
         "production_url": safe_http_url(prod_site.canonical_url) if prod_site is not None else "",
         "staging_site_id": staging_site.id if staging_site is not None else "",
         "staging_url": safe_http_url(staging_site.canonical_url) if staging_site is not None else "",
-        "staging_safety": _normalize_staging_safety(raw_safety),
+        "staging_safety": norm_safety,
         "safety_error": safety_error,
+        "staging_mirror_state": live_mirror_state,
+        "staging_bridge_configured": bool(preflight.get("staging_bridge_configured")),
+        "unprovisioned_reason": str(preflight.get("unprovisioned_reason") or ""),
+        "missing_flags": list(preflight.get("missing_flags") or []),
+        "missing_env": list(preflight.get("missing_env") or []),
+        "can_push": bool(preflight.get("can_push")),
+        "blocker_code": str(preflight.get("blocker_code") or ""),
+        "blocker_summary": str(preflight.get("summary_sv") or ""),
         "pending_staging_review": _sanitize_queue_rows(raw_pending, admin=admin),
         "ready_for_promotion": _sanitize_queue_rows(raw_ready, admin=admin),
         "gates": {
@@ -366,6 +401,11 @@ def register_sites_routes(app: Flask) -> None:
             msg = f"Staging-säkerhet OK för {stg_id or site_id} (noindex, mail_sink, betalväxlar och webhooks verifierade)."
             _flash(msg, "ok")
             return redirect(url_for("wp_site_detail", site_id=site_id) + f"?{_flash_q(msg)}")
+        if str(data.get("staging_mirror_state") or "").strip().lower() == "unprovisioned":
+            unprov_reason = str(data.get("unprovisioned_reason") or "ej provisionerad")
+            msg = f"Staging-kopian {stg_id or site_id} är inte provisionerad ({unprov_reason})."
+            _flash(msg, "error")
+            return redirect(url_for("wp_site_detail", site_id=site_id) + f"?{_flash_q(err=msg)}")
         reasons = ", ".join(str(r) for r in ((safety or {}).get("blocking_reasons") or []) if str(r).strip())
         detail = reasons or safety_error or "ej verifierad"
         msg = f"Staging-säkerhet spärrad för {stg_id or site_id}: {detail}"

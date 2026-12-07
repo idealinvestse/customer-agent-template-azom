@@ -167,6 +167,21 @@
       <div class="flex flex-wrap items-center gap-1.5 text-xs">
         {{ ui.status_badge('error', 'Säkerhetsfel: ' ~ sm.safety_error) }}
       </div>
+      {% elif sm.staging_mirror_state == 'unprovisioned' %}
+      <div class="az-callout az-callout-warn text-xs" role="alert" data-staging-unprovisioned="true">
+        <span class="mt-0.5 shrink-0">{{ icon('alert-triangle', 'sm') }}</span>
+        <div class="min-w-0 space-y-1">
+          <div><strong>Ej provisionerad</strong> (<code class="az-code font-mono">{{ sm.unprovisioned_reason or 'unprovisioned' }}</code>)</div>
+          {% if sm.blocker_summary %}<div>{{ sm.blocker_summary }}</div>{% endif %}
+          {% if sm.missing_flags or sm.missing_env %}
+          <div class="font-mono text-mist-200">
+            {% if sm.missing_flags %}Flaggor: {{ sm.missing_flags | join(', ') }}{% endif %}
+            {% if sm.missing_flags and sm.missing_env %} · {% endif %}
+            {% if sm.missing_env %}Env: {{ sm.missing_env | join(', ') }}{% endif %}
+          </div>
+          {% endif %}
+        </div>
+      </div>
       {% else %}
       <p class="az-muted text-xs">Staging-säkerhet inte kontrollerad ännu. Klicka <em>Kontrollera staging-säkerhet</em> ovan.</p>
       {% endif %}

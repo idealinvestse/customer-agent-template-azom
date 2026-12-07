@@ -885,3 +885,80 @@ def test_review_staging_approved_exact_and_legacy_deploy_live_alignment(
     _assert_locked(lambda r: r.update({"risk": "high"}))
 
 
+def test_dashboard_disables_staging_push_and_surfaces_unprovisioned_in_live_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dashboard must disable Skicka till staging-kopia and surface StagingDeployDisabled/StagingUnprovisioned in live mode."""
+    meta: dict[str, str] = {}
+
+    def _seed(data_dir: Path) -> None:
+        meta.update(_seed_prod_code_plan(data_dir))
+
+    client = _setup_app(tmp_path, monkeypatch, seed_fn=_seed)
+    (tmp_path / "wp_sites.yaml").write_text(MOCK_REGISTRY.read_text(encoding="utf-8"), encoding="utf-8")
+    pid = meta["plan_id"]
+    base_sha = meta["base_sha"]
+    work_sha = meta["work_sha"]
+    review_url = f"/wp/mock-shop/reviews/{pid}"
+    monkeypatch.setenv("DASHBOARD_PASSWORD", "jonatan")
+    monkeypatch.setenv("DASHBOARD_OSCAR_PASSWORD", "oscar")
+    oscar = dashboard_auth_headers(client, "oscar")
+    jonatan = dashboard_auth_headers(client, "jonatan")
+
+    # Switch to live mode with AZOM_WP_STAGING_DEPLOY_ENABLED=0 and missing staging bridge secret
+    monkeypatch.setenv("AZOM_USE_MOCK", "0")
+    monkeypatch.setenv("AZOM_WP_LIVE_DEPLOY_ENABLED", "1")
+    monkeypatch.delenv("AZOM_WP_STAGING_DEPLOY_ENABLED", raising=False)
+    monkeypatch.setenv("AZOM_WP_BRIDGE_ENABLED", "1")
+    monkeypatch.delenv("WP_BRIDGE_SECRET_MOCK_STAGING", raising=False)
+
+    # 1. /wp/mock-shop surfaces unprovisioned state and missing env/flag without outbound HTTP
+    site_html = client.get("/wp/mock-shop", headers=jonatan).get_data(as_text=True)
+    _assert_strict_csp(site_html)
+    assert 'data-staging-unprovisioned="true"' in site_html
+    assert "missing_staging_bridge_secret:WP_BRIDGE_SECRET_MOCK_STAGING" in site_html
+    assert "AZOM_WP_STAGING_DEPLOY_ENABLED" in site_html
+
+    # POST /wp/mock-shop/staging/check flashes unprovisioned reason clearly
+    chk_resp = client.post("/wp/mock-shop/staging/check", headers=jonatan, follow_redirects=True)
+    chk_html = chk_resp.get_data(as_text=True)
+    assert "inte provisionerad" in chk_html
+    assert "missing_staging_bridge_secret:WP_BRIDGE_SECRET_MOCK_STAGING" in chk_html
+
+    # 2. Review page disables deploy-staging button and shows StagingDeployDisabled + unprovisioned details
+    rev_disabled = client.get(review_url, headers=oscar).get_data(as_text=True)
+    _assert_strict_csp(rev_disabled)
+    assert re.search(r'data-review-action="deploy-staging"[^>]*disabled', rev_disabled, re.S)
+    assert 'data-staging-deploy-hint="StagingDeployDisabled"' in rev_disabled
+    assert "AZOM_WP_STAGING_DEPLOY_ENABLED" in rev_disabled
+    assert "WP_BRIDGE_SECRET_MOCK_STAGING" in rev_disabled
+
+    # Direct POST /deploy-staging fails with StagingDeployDisabled (even with LIVE_DEPLOY_ENABLED=1)
+    post_disabled = client.post(
+        f"{review_url}/deploy-staging",
+        data={"base_sha256": base_sha, "work_sha256": work_sha, "transport_mode": "bridge"},
+        headers=oscar,
+    ).get_data(as_text=True)
+    assert 'data-review-error="StagingDeployDisabled"' in post_disabled
+
+    # 3. Enable AZOM_WP_STAGING_DEPLOY_ENABLED=1 while staging secret still missing -> StagingUnprovisioned
+    monkeypatch.setenv("AZOM_WP_STAGING_DEPLOY_ENABLED", "1")
+    rev_unprov = client.get(review_url, headers=oscar).get_data(as_text=True)
+    _assert_strict_csp(rev_unprov)
+    assert re.search(r'data-review-action="deploy-staging"[^>]*disabled', rev_unprov, re.S)
+    assert 'data-staging-deploy-hint="StagingUnprovisioned"' in rev_unprov
+
+    post_unprov = client.post(
+        f"{review_url}/deploy-staging",
+        data={"base_sha256": base_sha, "work_sha256": work_sha, "transport_mode": "bridge"},
+        headers=oscar,
+    ).get_data(as_text=True)
+    assert 'data-review-error="StagingUnprovisioned"' in post_unprov
+
+    # 4. Provision WP_BRIDGE_SECRET_MOCK_STAGING -> deploy-staging button re-enables
+    monkeypatch.setenv("WP_BRIDGE_SECRET_MOCK_STAGING", "z" * 40)
+    rev_ready = client.get(review_url, headers=oscar).get_data(as_text=True)
+    _assert_strict_csp(rev_ready)
+    assert not re.search(r'data-review-action="deploy-staging"[^>]*disabled', rev_ready, re.S)
+
+

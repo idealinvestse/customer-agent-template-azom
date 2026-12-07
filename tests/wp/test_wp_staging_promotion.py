@@ -1640,3 +1640,104 @@ def test_credential_isolation_host_pinning_slug_lookup_and_bridge_pages_upsert(
     monkeypatch.setenv("WP_APP_PASSWORD", "prod-secret-password")
     no_fallback = stg_plans.push_page_draft("mock-staging", stg_plan_id, actor="oscar", base_sha256=sb, work_sha256=sw)
     assert no_fallback["ok"] is False and no_fallback["error_class"] == "WpClientUnavailable"
+
+
+def test_deploy_to_staging_deterministic_gate_order_and_unprovisioned_before_unsafe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Job 100 vs 102 regression: live_deploy_enabled must not bypass StagingDeployDisabled, and unprovisioned must fail before StagingUnsafe."""
+    _setup_mock_env(tmp_path, monkeypatch)
+    _plans, plan_id, base_sha, work_sha = _seed_prod_code_plan(tmp_path)
+    svc = StagingPromotionService(data_dir=tmp_path, registry_path=MOCK_REGISTRY)
+
+    # Switch to live mode with no staging bridge secret or flags set
+    monkeypatch.setenv("AZOM_USE_MOCK", "0")
+    monkeypatch.delenv("AZOM_WP_STAGING_DEPLOY_ENABLED", raising=False)
+    monkeypatch.delenv("AZOM_WP_BRIDGE_ENABLED", raising=False)
+    monkeypatch.delenv("WP_BRIDGE_SECRET_MOCK_STAGING", raising=False)
+
+    # 1. AZOM_WP_LIVE_DEPLOY_ENABLED=1 MUST NOT bypass AZOM_WP_STAGING_DEPLOY_ENABLED=0!
+    monkeypatch.setenv("AZOM_WP_LIVE_DEPLOY_ENABLED", "1")
+    disabled = svc.deploy_to_staging(
+        "mock-shop", plan_id, base_sha256=base_sha, work_sha256=work_sha, actor="oscar"
+    )
+    assert disabled.ok is False
+    assert disabled.data["error_class"] == "StagingDeployDisabled"
+    assert disabled.data["executed"] is False
+    assert "AZOM_WP_STAGING_DEPLOY_ENABLED" in disabled.data["missing_flags"]
+
+    # Preflight mirrors exact deterministic gate & lists both missing flag and missing bridge secret
+    pre_disabled = svc.staging_preflight("mock-shop")
+    assert pre_disabled["can_push"] is False
+    assert pre_disabled["blocker_code"] == "StagingDeployDisabled"
+    assert pre_disabled["staging_mirror_state"] == "unprovisioned"
+    assert pre_disabled["unprovisioned_reason"] == "bridge_disabled"
+    assert "AZOM_WP_STAGING_DEPLOY_ENABLED" in pre_disabled["missing_flags"]
+    assert "WP_BRIDGE_SECRET_MOCK_STAGING" in pre_disabled["missing_env"]
+
+    # 2. Kill switch overrides StagingDeployDisabled / StagingUnprovisioned
+    monkeypatch.setenv("AZOM_WP_DEPLOY_KILL", "1")
+    monkeypatch.setenv("AZOM_WP_STAGING_DEPLOY_ENABLED", "1")
+    killed = svc.deploy_to_staging(
+        "mock-shop", plan_id, base_sha256=base_sha, work_sha256=work_sha, actor="oscar"
+    )
+    assert killed.ok is False
+    assert killed.data["error_class"] == "DeployKillSwitchActive"
+    monkeypatch.delenv("AZOM_WP_DEPLOY_KILL", raising=False)
+
+    # 3. StagingDeployEnabled=1 + Bridge disabled -> StagingUnprovisioned (NOT StagingUnsafe!)
+    unprov_disabled_bridge = svc.deploy_to_staging(
+        "mock-shop", plan_id, base_sha256=base_sha, work_sha256=work_sha, actor="oscar"
+    )
+    assert unprov_disabled_bridge.ok is False
+    assert unprov_disabled_bridge.data["error_class"] == "StagingUnprovisioned"
+    assert unprov_disabled_bridge.data["staging_mirror_state"] == "unprovisioned"
+    assert unprov_disabled_bridge.data["unprovisioned_reason"] == "bridge_disabled"
+    assert "AZOM_WP_BRIDGE_ENABLED" in unprov_disabled_bridge.data["missing_flags"]
+    assert "WP_BRIDGE_SECRET_MOCK_STAGING" in unprov_disabled_bridge.data["missing_env"]
+
+    # 4. Bridge enabled + missing staging secret -> StagingUnprovisioned with exact env var name
+    monkeypatch.setenv("AZOM_WP_BRIDGE_ENABLED", "1")
+    unprov_secret = svc.deploy_to_staging(
+        "mock-shop", plan_id, base_sha256=base_sha, work_sha256=work_sha, actor="oscar"
+    )
+    assert unprov_secret.ok is False
+    assert unprov_secret.data["error_class"] == "StagingUnprovisioned"
+    assert (
+        unprov_secret.data["unprovisioned_reason"]
+        == "missing_staging_bridge_secret:WP_BRIDGE_SECRET_MOCK_STAGING"
+    )
+    assert unprov_secret.data["missing_env"] == ["WP_BRIDGE_SECRET_MOCK_STAGING"]
+    assert "WP_BRIDGE_SECRET_MOCK_STAGING" in unprov_secret.message
+
+    pre_unprov = svc.staging_preflight("mock-shop")
+    assert pre_unprov["can_push"] is False
+    assert pre_unprov["blocker_code"] == "StagingUnprovisioned"
+    assert (
+        pre_unprov["unprovisioned_reason"]
+        == "missing_staging_bridge_secret:WP_BRIDGE_SECRET_MOCK_STAGING"
+    )
+
+    # 5. Once secret is configured, preflight is ready and unsafe remote safety returns StagingUnsafe
+    monkeypatch.setenv("WP_BRIDGE_SECRET_MOCK_STAGING", "x" * 40)
+    pre_ready = svc.staging_preflight("mock-shop")
+    assert pre_ready["can_push"] is True
+    assert pre_ready["staging_bridge_configured"] is True
+    assert pre_ready["blocker_code"] == ""
+
+    tr_stg = InMemoryWpBridgeTransport(site_id="mock-staging", base_url="https://mock-staging.example.test")
+    tr_stg.staging_safety_override = {
+        "safe_for_staging_deploy": False,
+        "blocking_reasons": ["noindex_disabled"],
+    }
+    bc_stg = WpBridgeClient(site_id="mock-staging", transport=tr_stg)
+    unsafe = svc.deploy_to_staging(
+        "mock-shop",
+        plan_id,
+        base_sha256=base_sha,
+        work_sha256=work_sha,
+        actor="oscar",
+        bridge_client=bc_stg,
+    )
+    assert unsafe.ok is False
+    assert unsafe.data["error_class"] == "StagingUnsafe"

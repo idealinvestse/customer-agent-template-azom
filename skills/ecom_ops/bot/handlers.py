@@ -128,6 +128,7 @@ from ecom_ops.bot.reply import (  # noqa: F401
     safe_workspace_attachments,
     telegram_markup_to_actions,
     triage_cases_actions,
+    wp_staging_blocked_actions,
     yes_no_actions,
 )
 from ecom_ops.bot.seo_handlers import SEO_INTENT_RE, handle_seo_command  # noqa: F401
@@ -157,6 +158,8 @@ from ecom_ops.bot.wp_handlers import (  # noqa: F401
     handle_wpfile_callback,
     handle_wpreview_callback,
     paired_staging_site_id_for,
+    staging_push_blocked_notice,
+    staging_push_preflight,
 )
 from ecom_ops.bot.wp_handlers import (  # noqa: F401
     format_changed_files as _format_changed_files,
@@ -1087,26 +1090,51 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
                 paired_staging_site_id_for(site_id) if (is_prod_site and site_id) else ""
             )
             if is_prod_site and paired_staging_id:
-                if can_push_draft and isinstance(review_plan_row, dict):
-                    bind_staging_callback_proposals(
-                        self,
-                        chat_id,
-                        plan=review_plan_row,
-                        actor=actor,
-                        callbacks=(f"wpreview:stg_push:{review_plan_id}",),
-                        allow_human_reviewers=False,
+                plan_status_val = (
+                    str(review_plan_row.get("status") or "").strip().lower()
+                    if isinstance(review_plan_row, dict)
+                    else ""
+                )
+                plan_stageable = (
+                    isinstance(review_plan_row, dict)
+                    and (not plan_status_val or plan_status_val in {"tests_passed", "staged"})
+                    and not review_plan_row.get("superseded_by")
+                    and review_plan_row.get("risk") != "high"
+                )
+                if can_push_draft and plan_stageable:
+                    preflight = staging_push_preflight(site_id)
+                    if preflight.get("can_push") is True:
+                        bind_staging_callback_proposals(
+                            self,
+                            chat_id,
+                            plan=review_plan_row,
+                            actor=actor,
+                            callbacks=(f"wpreview:stg_push:{review_plan_id}",),
+                            allow_human_reviewers=False,
+                        )
+                        review_actions = _wpreview_stage_actions(
+                            review_plan_id,
+                            review_url=url,
+                            include_stage=False,
+                            include_push_draft=False,
+                            include_staging_push=True,
+                        )
+                        return _finish_reply(
+                            bot_reply(
+                                text,
+                                actions=review_actions,
+                                needs_typing=True,
+                                **attachment_kwargs,
+                            )
+                        )
+                    notice_text, dash_actions = staging_push_blocked_notice(
+                        preflight, plan_id=review_plan_id, review_url=url
                     )
-                    review_actions = _wpreview_stage_actions(
-                        review_plan_id,
-                        review_url=url,
-                        include_stage=False,
-                        include_push_draft=False,
-                        include_staging_push=True,
-                    )
+                    final_text = f"{text}\n\n{notice_text}"
                     return _finish_reply(
                         bot_reply(
-                            text,
-                            actions=review_actions,
+                            final_text,
+                            actions=dash_actions,
                             needs_typing=True,
                             **attachment_kwargs,
                         )
@@ -1114,13 +1142,7 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
                 final_text = text + (
                     f"\n\nGranskning: {url}" if url and url not in text else ""
                 )
-                dash_actions = (
-                    ActionMarkup(
-                        rows=[[ActionButton(label="Öppna granskning", url=url)]]
-                    )
-                    if url
-                    else None
-                )
+                dash_actions = wp_staging_blocked_actions(url)
                 return _finish_reply(
                     bot_reply(
                         final_text,

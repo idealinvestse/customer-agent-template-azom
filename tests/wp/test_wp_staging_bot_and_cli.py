@@ -1087,3 +1087,116 @@ def test_bot_staging_errors_redact_secrets_and_policy_matches_4_stage(
     ):
         assert "BridgeError" in reply.text
         assert secret_token not in reply.text
+
+
+def test_bot_gates_stg_push_button_when_disabled_or_unprovisioned_and_preserves_proposal_on_preflight_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Honest button gating + non-consumed bot_proposals on preflight config/safety errors."""
+    from ecom_ops.bot import handlers as handlers_mod
+    from ecom_ops.bot.chat_agent import ChatResult
+    from ecom_ops.integrations.wp.bridge_client import InMemoryWpBridgeTransport, WpBridgeClient
+    from ecom_ops.wp_ops.staging_promotion import StagingPromotionService
+
+    _setup_env(tmp_path, monkeypatch)
+    (tmp_path / "wp_sites.yaml").write_text(MOCK_REGISTRY.read_text(encoding="utf-8"), encoding="utf-8")
+    plans, plan_id, _base_sha, _work_sha = _seed_prod_plan(tmp_path, with_page_draft=True)
+    orig_style = (
+        tmp_path / "wp_files_mock" / "mock-shop" / "wp-content" / "themes" / "azom-child" / "style.css"
+    ).read_bytes()
+
+    cstore = ConversationStore(tmp_path / "conv.json")
+    jstore = TelegramJobStore(tmp_path / "jobs.sqlite3")
+    bot = BotHandler(store=cstore, proposal_store=jstore)
+
+    monkeypatch.setattr(
+        handlers_mod,
+        "run_chat",
+        lambda *_a, **_k: ChatResult(
+            text="Sandlådan är klar och kontroller passerade.",
+            review_stage_plan_id=plan_id,
+            active_wp_review={
+                "site_id": "mock-shop",
+                "latest_plan_id": plan_id,
+                "page_draft": {"slug": "volvo-carplay-test"},
+            },
+        ),
+    )
+
+    # 1. Live mode with AZOM_WP_STAGING_DEPLOY_ENABLED=0 (+ AZOM_WP_LIVE_DEPLOY_ENABLED=1)
+    #    and missing staging bridge secret -> NO clickable wpreview:stg_push button, NO bound proposal!
+    monkeypatch.setenv("AZOM_USE_MOCK", "0")
+    monkeypatch.setenv("AZOM_WP_LIVE_DEPLOY_ENABLED", "1")
+    monkeypatch.delenv("AZOM_WP_STAGING_DEPLOY_ENABLED", raising=False)
+    monkeypatch.delenv("AZOM_WP_BRIDGE_ENABLED", raising=False)
+    monkeypatch.delenv("WP_BRIDGE_SECRET_MOCK_STAGING", raising=False)
+
+    chat_blocked = bot.handle(100, "bygg landningssida")
+    chat_btns = _extract_buttons(chat_blocked)
+    assert not any((b.payload or "").startswith("wpreview:stg_push:") for b in chat_btns)
+    assert any(b.url == f"https://ops.example.test/wp/mock-shop/reviews/{plan_id}" for b in chat_btns)
+    assert "StagingDeployDisabled" in chat_blocked.text
+    assert "unprovisioned" in chat_blocked.text
+    assert "AZOM_WP_STAGING_DEPLOY_ENABLED=1" in chat_blocked.text
+    assert "WP_BRIDGE_SECRET_MOCK_STAGING" in chat_blocked.text
+    assert jstore.consume_callback_proposal(100, f"wpreview:stg_push:{plan_id}", actor="oscar")[0] == "unbound"
+
+    plan_blocked = bot.handle(100, f"/wp plan {plan_id}")
+    plan_btns = _extract_buttons(plan_blocked)
+    assert not any((b.payload or "").startswith("wpreview:stg_push:") for b in plan_btns)
+    assert any(b.url == f"https://ops.example.test/wp/mock-shop/reviews/{plan_id}" for b in plan_btns)
+    assert "StagingDeployDisabled" in plan_blocked.text
+    assert jstore.consume_callback_proposal(100, f"wpreview:stg_push:{plan_id}", actor="oscar")[0] == "unbound"
+
+    # 2. If proposal WAS bound (e.g. while staging was enabled) and later fails preflight
+    #    (StagingDeployDisabled -> StagingUnprovisioned -> StagingUnsafe), bot_proposals MUST NOT burn!
+    monkeypatch.setenv("AZOM_WP_STAGING_DEPLOY_ENABLED", "1")
+    monkeypatch.setenv("AZOM_WP_BRIDGE_ENABLED", "1")
+    monkeypatch.setenv("WP_BRIDGE_SECRET_MOCK_STAGING", "s" * 40)
+    ready_reply = bot.handle(100, f"/wp plan {plan_id}")
+    assert f"wpreview:stg_push:{plan_id}" in [b.payload for b in _extract_buttons(ready_reply) if b.payload]
+
+    # Case 2a: Flag flips off before click -> StagingDeployDisabled, proposal preserved
+    monkeypatch.setenv("AZOM_WP_STAGING_DEPLOY_ENABLED", "0")
+    fail_disabled = bot.handle_callback(100, f"wpreview:stg_push:{plan_id}")
+    assert "StagingDeployDisabled" in fail_disabled.text
+    assert "Bekräftelsen har inte förbrukats" in fail_disabled.text
+
+    # Case 2b: Flag back on, secret removed before click -> StagingUnprovisioned, proposal preserved
+    monkeypatch.setenv("AZOM_WP_STAGING_DEPLOY_ENABLED", "1")
+    monkeypatch.delenv("WP_BRIDGE_SECRET_MOCK_STAGING", raising=False)
+    fail_unprov = bot.handle_callback(100, f"wpreview:stg_push:{plan_id}")
+    assert "StagingUnprovisioned" in fail_unprov.text
+    assert "WP_BRIDGE_SECRET_MOCK_STAGING" in fail_unprov.text
+    assert "Bekräftelsen har inte förbrukats" in fail_unprov.text
+
+    # Case 2c: Secret restored, staging safety fails -> StagingUnsafe, proposal STILL preserved
+    monkeypatch.setenv("WP_BRIDGE_SECRET_MOCK_STAGING", "s" * 40)
+    tr_stg = InMemoryWpBridgeTransport(site_id="mock-staging", base_url="https://mock-staging.example.test")
+    tr_stg.files["theme/azom-child/style.css"] = orig_style
+    tr_stg.staging_safety_override = {
+        "safe_for_staging_deploy": False,
+        "blocking_reasons": ["noindex_disabled"],
+    }
+    bc_stg = WpBridgeClient(site_id="mock-staging", transport=tr_stg)
+    orig_bridge_for = StagingPromotionService._bridge_for
+    monkeypatch.setattr(
+        StagingPromotionService,
+        "_bridge_for",
+        lambda self, site, override=None: bc_stg if site.id == "mock-staging" and override is None else orig_bridge_for(self, site, override=override),
+    )
+    fail_unsafe = bot.handle_callback(100, f"wpreview:stg_push:{plan_id}")
+    assert "StagingUnsafe" in fail_unsafe.text
+    assert "noindex_disabled" in fail_unsafe.text
+    assert "Bekräftelsen har inte förbrukats" in fail_unsafe.text
+
+    # Case 2d: Safety fixed -> clicking the SAME original callback button succeeds!
+    tr_stg.staging_safety_override = None
+    monkeypatch.setenv("AZOM_USE_MOCK", "1")
+    ok_retry = bot.handle_callback(100, f"wpreview:stg_push:{plan_id}")
+    assert "Deployad till staging-kopian" in ok_retry.text
+    assert plans.get(plan_id)["status"] == "staging_deployed"
+
+    # Case 2e: Replay AFTER successful deploy IS still rejected!
+    replay = bot.handle_callback(100, f"wpreview:stg_push:{plan_id}")
+    assert "redan använd" in replay.text.lower()

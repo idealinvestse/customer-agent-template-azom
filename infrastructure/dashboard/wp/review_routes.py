@@ -45,6 +45,7 @@ _PROD_UNTOUCHED_ERRORS = frozenset(
         "StagingApprovalRequired",
         "StagingMirrorNotConfigured",
         "StagingUnsafe",
+        "StagingUnprovisioned",
         "StagingDeployDisabled",
         "StagingNotDeployed",
         "StagingCanaryFailed",
@@ -445,9 +446,19 @@ def render_review(
         and not superseded_by
         and plan.get("risk") != "high"
     )
+    from ecom_ops.runtime_env import allow_prod_page_publish, staging_first_required
+    from ecom_ops.wp_ops.staging_promotion import StagingPromotionService
+
+    staging_preflight = StagingPromotionService(
+        data_dir=ops.data_dir,
+        registry_path=ops.registry_path,
+    ).staging_preflight(site_id)
+    staging_env_ready = bool(staging_preflight.get("can_push"))
+
     can_deploy_to_staging = bool(
         is_oscar
         and has_paired_staging
+        and staging_env_ready
         and plan_status in {"tests_passed", "staged", "staging_deployed"}
         and not superseded_by
         and plan.get("risk") != "high"
@@ -465,7 +476,6 @@ def render_review(
         and not superseded_by
         and plan.get("risk") != "high"
     )
-    from ecom_ops.runtime_env import allow_prod_page_publish, staging_first_required
 
     prod_page_publish_allowed = bool(allow_prod_page_publish())
     staging_first_req = bool(staging_first_required())
@@ -519,6 +529,7 @@ def render_review(
             staging_approval=staging_approval,
             production_promotion=production_promotion,
             staging_approved_exact=staging_approved_exact,
+            staging_preflight=staging_preflight,
             can_deploy_to_staging=can_deploy_to_staging,
             can_staging_review=can_staging_review,
             can_promote_to_prod=can_promote_to_prod,

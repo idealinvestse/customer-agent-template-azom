@@ -31,6 +31,7 @@ from ecom_ops.integrations.wp.bridge_client import (
     bridge_client_for_site,
     bridge_enabled,
     bridge_secret_env_name,
+    resolve_bridge_secret,
 )
 from ecom_ops.rbac import AccessDenied, Permission, require_permission, resolve_actor
 from ecom_ops.runtime_env import (
@@ -330,6 +331,39 @@ def _compute_manifest_parity(
         "changed_files": changed,
         "truncated": bool(prod_manifest.get("truncated") or staging_manifest.get("truncated")),
     }
+
+
+def _staging_unprovisioned_details(
+    staging_site: Site,
+) -> tuple[str, list[str], list[str], str]:
+    """Return ``(reason, missing_env, missing_flags, swedish_message)`` for an unprovisioned mirror."""
+    expected_env = bridge_secret_env_name(staging_site.id)
+    stg_url = str(staging_site.canonical_url or "").strip()
+    target_label = f"{staging_site.id} ({stg_url})" if stg_url else staging_site.id
+    _sec_name, sec_val = resolve_bridge_secret(staging_site)
+    missing_env = [expected_env] if len(sec_val) < 32 else []
+    if not bridge_enabled():
+        return (
+            "bridge_disabled",
+            missing_env,
+            ["AZOM_WP_BRIDGE_ENABLED"],
+            (
+                f"Staging-kopian {target_label} är inte provisionerad för live-deploy: "
+                "Companion Bridge är avstängd (kräver AZOM_WP_BRIDGE_ENABLED=1"
+                + (f" och {expected_env}" if missing_env else "")
+                + " i servermiljön)."
+            ),
+        )
+    return (
+        f"missing_staging_bridge_secret:{expected_env}",
+        missing_env or [expected_env],
+        [],
+        (
+            f"Staging-kopian {target_label} är inte provisionerad för live-deploy: "
+            f"Bridge-hemlighet {expected_env} (>= 32 tecken) saknas i serverns .env "
+            "(och kontrollera att DNS/TLS + azom-staging-guard är uppsatta)."
+        ),
+    )
 
 
 class StagingPromotionService:
@@ -994,6 +1028,121 @@ class StagingPromotionService:
     # Public 4-Stage API
     # ------------------------------------------------------------------ #
 
+    def staging_preflight(
+        self,
+        site_id: str,
+        *,
+        bridge_client: WpBridgeClient | None = None,
+    ) -> dict[str, Any]:
+        """Zero-HTTP deterministic local readiness check for bot/dashboard staging push buttons."""
+        site, prod_site, staging_site, err = self._resolve_pair(site_id)
+        if err is not None or site is None:
+            err_cls = str((err.data or {}).get("error_class") or "UnknownSite") if err else "UnknownSite"
+            return {
+                "can_push": False,
+                "site_id": str(site_id or ""),
+                "paired": False,
+                "production_site_id": "",
+                "staging_site_id": "",
+                "staging_url": "",
+                "mock_mode": is_mock_mode(),
+                "staging_deploy_enabled": staging_deploy_enabled(),
+                "staging_bridge_configured": False,
+                "staging_mirror_state": "unknown",
+                "unprovisioned_reason": "",
+                "missing_flags": [],
+                "missing_env": [],
+                "blocker_code": err_cls,
+                "summary_sv": str(err.message if err else "Okänd webbplats."),
+            }
+
+        mock_mode = is_mock_mode()
+        deploy_kill = env_flag("AZOM_WP_DEPLOY_KILL")
+        stg_deploy_on = staging_deploy_enabled()
+        safety_req = staging_safety_required()
+        target_staging = site if site.environment == "staging" else staging_site
+        paired = bool(prod_site is not None and staging_site is not None)
+        stg_bc = (
+            self._bridge_for(target_staging, override=bridge_client)
+            if target_staging is not None
+            else None
+        )
+        staging_bridge_configured = bool(stg_bc is not None and (mock_mode or stg_bc.is_live))
+
+        missing_flags: list[str] = []
+        missing_env: list[str] = []
+        unprovisioned_reason = ""
+        blocker_code = ""
+        summary_sv = ""
+        can_push = False
+
+        if deploy_kill:
+            staging_mirror_state = "kill_switch"
+            blocker_code = "DeployKillSwitchActive"
+            summary_sv = "Nödstopp (AZOM_WP_DEPLOY_KILL=1) är aktivt."
+        elif target_staging is None:
+            staging_mirror_state = "unpaired"
+            blocker_code = "StagingMirrorNotConfigured"
+            summary_sv = f"Webbplatsen {site.id} saknar kopplad staging-kopia (staging_site_id)."
+        elif mock_mode:
+            staging_mirror_state = "mock" if paired else ("mock" if site.environment == "staging" else "unpaired")
+            can_push = True
+        else:
+            if not stg_deploy_on:
+                missing_flags.append("AZOM_WP_STAGING_DEPLOY_ENABLED")
+            u_msg = ""
+            if stg_bc is None:
+                unprovisioned_reason, u_env, u_flags, u_msg = _staging_unprovisioned_details(
+                    target_staging
+                )
+                for flag_name in u_flags:
+                    if flag_name not in missing_flags:
+                        missing_flags.append(flag_name)
+                for env_name in u_env:
+                    if env_name not in missing_env:
+                        missing_env.append(env_name)
+                staging_mirror_state = "unprovisioned"
+            else:
+                staging_mirror_state = "configured"
+
+            if not stg_deploy_on:
+                blocker_code = "StagingDeployDisabled"
+                if stg_bc is None:
+                    summary_sv = (
+                        "Live staging-deploy är avstängd (kräver AZOM_WP_STAGING_DEPLOY_ENABLED=1) "
+                        f"och staging-kopian {target_staging.id} är ej provisionerad ({unprovisioned_reason})."
+                    )
+                else:
+                    summary_sv = (
+                        "Live staging-deploy är avstängd (kräver AZOM_WP_STAGING_DEPLOY_ENABLED=1 i processmiljön)."
+                    )
+            elif stg_bc is None and safety_req:
+                blocker_code = "StagingUnprovisioned"
+                summary_sv = u_msg
+            elif stg_bc is None:
+                blocker_code = "StagingUnprovisioned"
+                summary_sv = u_msg
+            else:
+                can_push = True
+
+        return {
+            "can_push": can_push,
+            "site_id": site.id,
+            "paired": paired,
+            "production_site_id": prod_site.id if prod_site is not None else "",
+            "staging_site_id": target_staging.id if target_staging is not None else "",
+            "staging_url": str(target_staging.canonical_url or "") if target_staging is not None else "",
+            "mock_mode": mock_mode,
+            "staging_deploy_enabled": stg_deploy_on,
+            "staging_bridge_configured": staging_bridge_configured,
+            "staging_mirror_state": staging_mirror_state,
+            "unprovisioned_reason": unprovisioned_reason,
+            "missing_flags": missing_flags,
+            "missing_env": missing_env,
+            "blocker_code": blocker_code,
+            "summary_sv": summary_sv,
+        }
+
     def staging_status(
         self,
         site_id: str,
@@ -1075,17 +1224,23 @@ class StagingPromotionService:
 
         paired = bool(prod_site is not None and staging_site is not None)
         unprovisioned_reason = ""
+        missing_env: list[str] = []
+        missing_flags: list[str] = []
+        if not mock_mode and not staging_deploy_enabled():
+            missing_flags.append("AZOM_WP_STAGING_DEPLOY_ENABLED")
         if mock_mode:
             staging_mirror_state = "mock" if paired else "unpaired"
         elif not paired or staging_site is None:
             staging_mirror_state = "unpaired"
         elif stg_bc is None:
             staging_mirror_state = "unprovisioned"
-            if not bridge_enabled():
-                unprovisioned_reason = "bridge_disabled"
-            else:
-                expected_env = bridge_secret_env_name(staging_site.id)
-                unprovisioned_reason = f"missing_staging_bridge_secret:{expected_env}"
+            unprovisioned_reason, u_env, u_flags, _u_msg = _staging_unprovisioned_details(
+                staging_site
+            )
+            missing_env.extend(u_env)
+            for flag_name in u_flags:
+                if flag_name not in missing_flags:
+                    missing_flags.append(flag_name)
         elif isinstance(safety_payload, dict) and safety_payload.get("safe_for_staging_deploy") is True:
             staging_mirror_state = "live_ready"
         else:
@@ -1121,6 +1276,8 @@ class StagingPromotionService:
             prod_bridge_configured=prod_bridge_configured,
             staging_mirror_state=staging_mirror_state,
             unprovisioned_reason=unprovisioned_reason,
+            missing_env=missing_env,
+            missing_flags=missing_flags,
             provenance=provenance,
             staging_safety=safety_payload,
             safety_error=safety_error,
@@ -1192,7 +1349,7 @@ class StagingPromotionService:
                 plan_id=plan_id,
             )
 
-        if not is_mock_mode() and not (staging_deploy_enabled() or live_deploy_enabled()):
+        if not is_mock_mode() and not staging_deploy_enabled():
             return fail_result(
                 "StagingDeployDisabled",
                 "Live staging-deploy är avstängd (kräver AZOM_WP_STAGING_DEPLOY_ENABLED=1 i processmiljön).",
@@ -1200,6 +1357,26 @@ class StagingPromotionService:
                 live_calls=False,
                 site_id=site.id,
                 staging_site_id=target_staging.id,
+                staging_url=str(target_staging.canonical_url or ""),
+                missing_flags=["AZOM_WP_STAGING_DEPLOY_ENABLED"],
+            )
+
+        stg_bc = self._bridge_for(target_staging, override=bridge_client)
+        if not is_mock_mode() and stg_bc is None and (staging_safety_required() or transport_mode == "bridge"):
+            u_reason, u_env, u_flags, u_msg = _staging_unprovisioned_details(target_staging)
+            return fail_result(
+                "StagingUnprovisioned",
+                u_msg,
+                executed=False,
+                live_calls=False,
+                site_id=site.id,
+                staging_site_id=target_staging.id,
+                staging_url=str(target_staging.canonical_url or ""),
+                staging_mirror_state="unprovisioned",
+                unprovisioned_reason=u_reason,
+                missing_env=u_env,
+                missing_flags=u_flags,
+                blocking_reasons=[u_reason],
             )
 
         with _hold_promotion_locks(
@@ -1290,18 +1467,27 @@ class StagingPromotionService:
                     )
 
             # Validate staging safety gate BEFORE mutating staging!
-            stg_bc = self._bridge_for(target_staging, override=bridge_client)
             safety_verified = False
             safety_live_called = False
             if staging_safety_required():
                 if stg_bc is None:
                     if not is_mock_mode():
+                        u_reason, u_env, u_flags, u_msg = _staging_unprovisioned_details(
+                            target_staging
+                        )
                         return fail_result(
-                            "StagingUnsafe",
-                            "Staging-säkerhetskontroll via Bridge kunde inte nås (fail-closed).",
+                            "StagingUnprovisioned",
+                            u_msg,
                             executed=False,
-                            blocking_reasons=["bridge_safety_unavailable"],
+                            live_calls=False,
+                            site_id=site.id,
                             staging_site_id=target_staging.id,
+                            staging_url=str(target_staging.canonical_url or ""),
+                            staging_mirror_state="unprovisioned",
+                            unprovisioned_reason=u_reason,
+                            missing_env=u_env,
+                            missing_flags=u_flags,
+                            blocking_reasons=[u_reason],
                         )
                 else:
                     safety_live_called = bool(stg_bc.is_live)
@@ -1317,12 +1503,24 @@ class StagingPromotionService:
                         )
                     except BridgeError as exc:
                         err_code = str(exc.error_code or f"http_{exc.status}" or "bridge_error")[:60]
+                        is_transport = exc.status == 0 or err_code == "transport_error"
+                        reasons = (
+                            ["bridge_safety_unavailable", err_code]
+                            if is_transport
+                            else ["bridge_safety_error", err_code]
+                        )
+                        detail_suffix = (
+                            f" ({err_code}: {target_staging.canonical_url} ej nåbar via Bridge/DNS)"
+                            if is_transport and target_staging.canonical_url
+                            else f" ({err_code})"
+                        )
                         return fail_result(
                             "StagingUnsafe",
-                            f"Staging-säkerhetskontroll misslyckades ({err_code}).",
+                            f"Staging-säkerhetskontroll misslyckades{detail_suffix}.",
                             executed=False,
-                            blocking_reasons=["bridge_safety_error", err_code],
+                            blocking_reasons=reasons,
                             staging_site_id=target_staging.id,
+                            staging_url=str(target_staging.canonical_url or ""),
                             live_calls=stg_bc.is_live,
                         )
                     except Exception as exc:

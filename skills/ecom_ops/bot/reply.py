@@ -207,6 +207,13 @@ def wp_staging_promote_actions(review_url: str | None) -> ActionMarkup | None:
     return ActionMarkup(rows=[[ActionButton(label="Promovera Dashboard", url=review_url)]])
 
 
+def wp_staging_blocked_actions(review_url: str | None) -> ActionMarkup | None:
+    """Build non-mutating Dashboard URL button when staging deploy is disabled or unprovisioned."""
+    if not review_url:
+        return None
+    return ActionMarkup(rows=[[ActionButton(label="Öppna granskning", url=review_url)]])
+
+
 def wp_push_draft_actions(plan_id: str) -> ActionMarkup:
     """Build HITL button pair for pushing a verified page draft to WP status=draft."""
     pid = _validate_wp_plan_id(plan_id)

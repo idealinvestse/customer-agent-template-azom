@@ -408,8 +408,23 @@
         <p class="text-xs text-warn" data-staging-deploy-hint="high_risk">Hög risk — kräver manuell hantering och kan inte auto-deployas</p>
           {% elif plan_st_low == 'staging_approved' %}
         <p class="text-xs text-teal-400" data-staging-deploy-hint="staging_approved">Redan godkänd på staging — redo för Steg 4 (Promovera till produktion)</p>
-          {% else %}
+          {% elif plan_st_low not in ['tests_passed', 'staged', 'staging_deployed'] %}
         <p class="text-xs text-mist-400" data-staging-deploy-hint="tests_required">Kräver godkända kontroller (<code class="az-code font-mono">tests_passed</code>) innan deploy till staging</p>
+          {% elif staging_preflight and not staging_preflight.can_push %}
+        <div class="az-callout az-callout-warn text-xs" role="alert" data-staging-deploy-hint="{{ staging_preflight.blocker_code | default('StagingUnavailable') }}">
+          <span class="mt-0.5 shrink-0">{{ icon('alert-triangle', 'sm') }}</span>
+          <div class="min-w-0 space-y-1">
+            <div><strong>{{ staging_preflight.blocker_code }}</strong> · läge <code class="az-code font-mono">{{ staging_preflight.staging_mirror_state }}</code></div>
+            {% if staging_preflight.summary_sv %}<div>{{ staging_preflight.summary_sv }}</div>{% endif %}
+            {% if staging_preflight.missing_flags or staging_preflight.missing_env %}
+            <div class="font-mono text-mist-200">
+              {% if staging_preflight.missing_flags %}Flaggor: {{ staging_preflight.missing_flags | join(', ') }}{% endif %}
+              {% if staging_preflight.missing_flags and staging_preflight.missing_env %} · {% endif %}
+              {% if staging_preflight.missing_env %}Env: {{ staging_preflight.missing_env | join(', ') }}{% endif %}
+            </div>
+            {% endif %}
+          </div>
+        </div>
           {% endif %}
         {% endif %}
         {% else %}

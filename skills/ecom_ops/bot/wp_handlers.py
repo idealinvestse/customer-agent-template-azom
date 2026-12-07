@@ -21,6 +21,7 @@ from ecom_ops.bot.reply import (
     BotReply,
     bot_reply,
     wp_review_actions,
+    wp_staging_blocked_actions,
     wp_staging_promote_actions,
     wp_staging_push_actions,
     wp_staging_review_actions,
@@ -38,6 +39,68 @@ log = logging.getLogger(__name__)
 
 _STAGING_REVIEW_TTL_SECONDS = 7 * 24 * 3600
 _STAGING_PUSH_TTL_SECONDS = 12 * 3600
+_PREFLIGHT_REBINDABLE_ERRORS = frozenset(
+    {
+        "StagingDeployDisabled",
+        "StagingUnprovisioned",
+        "StagingUnsafe",
+        "DeployKillSwitchActive",
+        "StagingMirrorNotConfigured",
+        "BridgeHostMismatch",
+    }
+)
+
+
+def staging_push_preflight(site_id: str) -> dict[str, Any]:
+    """Return zero-HTTP local staging readiness preflight for bot/UI button gating."""
+    from ecom_ops.wp_ops.staging_promotion import StagingPromotionService
+
+    return StagingPromotionService().staging_preflight(site_id)
+
+
+def staging_push_blocked_notice(
+    preflight: dict[str, Any],
+    *,
+    plan_id: str,
+    review_url: str | None = None,
+) -> tuple[str, ActionMarkup | None]:
+    """Build non-mutating Swedish blocker text + safe Dashboard URL button when staging push is blocked."""
+    code = str(preflight.get("blocker_code") or "StagingUnavailable").strip()
+    mirror_state = str(preflight.get("staging_mirror_state") or "unknown").strip()
+    summary = redact_secret_text(str(preflight.get("summary_sv") or "").strip())
+    missing_flags = [
+        redact_secret_text(str(x))
+        for x in (preflight.get("missing_flags") or [])
+        if str(x).strip()
+    ]
+    missing_env = [
+        redact_secret_text(str(x))
+        for x in (preflight.get("missing_env") or [])
+        if str(x).strip()
+    ]
+    stg_id = str(preflight.get("staging_site_id") or "").strip()
+
+    header = f"Skicka till staging är inte tillgängligt ({code}, läge={mirror_state}"
+    if stg_id:
+        header += f", mål={stg_id}"
+    header += ")."
+    parts = [header]
+    if summary:
+        parts.append(summary)
+    reqs: list[str] = []
+    if missing_flags:
+        reqs.append("flaggor: " + ", ".join(f"{f}=1" for f in missing_flags))
+    if missing_env:
+        reqs.append("miljövariabler: " + ", ".join(missing_env))
+    if reqs:
+        parts.append("Saknas i servermiljön: " + " · ".join(reqs) + ".")
+    if review_url:
+        parts.append(f"Granskning: {review_url} (kräver inloggning)")
+    elif preflight.get("site_id") and plan_id:
+        parts.append(
+            f"Granskning: /wp/{preflight['site_id']}/reviews/{plan_id} (kräver inloggning)"
+        )
+    return "\n".join(parts), wp_staging_blocked_actions(review_url)
 
 
 def paired_staging_site_id_for(site_id: str) -> str:
@@ -580,14 +643,45 @@ def _handle_wpreview_stg_push(
 
     error = str(data.get("error_class") or "OperationUnavailable")
     tracker.fail(f"skickades inte ({error})", f"Staging-kopia deploy: misslyckades ({error}).")
-    reasons = [redact_secret_text(str(r)) for r in list(data.get("blocking_reasons") or [])]
+    rebound = False
+    if error in _PREFLIGHT_REBINDABLE_ERRORS and data.get("executed") is not True:
+        bind_staging_callback_proposals(
+            handler,
+            chat_id,
+            plan={
+                "plan_id": plan_id,
+                "site_id": site_id,
+                "base_sha256": base_sha,
+                "work_sha256": work_sha,
+            },
+            actor=actor,
+            callbacks=(f"wpreview:stg_push:{plan_id}",),
+            allow_human_reviewers=False,
+            ttl_seconds=_STAGING_PUSH_TTL_SECONDS,
+        )
+        rebound = True
+    reasons = [redact_secret_text(str(r)) for r in list(data.get("blocking_reasons") or []) if str(r).strip()]
+    missing_flags = [redact_secret_text(str(f)) for f in list(data.get("missing_flags") or []) if str(f).strip()]
+    missing_env = [redact_secret_text(str(e)) for e in list(data.get("missing_env") or []) if str(e).strip()]
+    mirror_state = redact_secret_text(str(data.get("staging_mirror_state") or "").strip())
     msg = f"Staging-deploy misslyckades ({error}). Ingen ändring deployades."
+    if mirror_state:
+        msg = f"{msg}\nStaging-läge: {mirror_state}"
+    if missing_flags:
+        msg = f"{msg}\nSaknade flaggor: {', '.join(f'{f}=1' for f in missing_flags)}"
+    if missing_env:
+        msg = f"{msg}\nSaknade miljövariabler: {', '.join(missing_env)}"
     if reasons:
         msg = f"{msg}\nBlockerande orsaker: {', '.join(reasons)}"
     detail = redact_secret_text(str(getattr(res, "message", "") or "").strip())
     if detail and detail != error:
         msg = f"{msg}\n{detail}"
-    return BotReply(text=msg)
+    review_url = review_plan_url(site_id, plan_id)
+    if rebound:
+        msg = f"{msg}\nBekräftelsen har inte förbrukats — försök igen när spärren är åtgärdad."
+    if review_url:
+        msg = f"{msg}\nGranskning: {review_url} (kräver inloggning)"
+    return bot_reply(msg, actions=wp_staging_blocked_actions(review_url))
 
 
 def _handle_wpreview_stg_ok(
@@ -1170,23 +1264,30 @@ def handle_wp_plan_command(
             and evidence_ok
         )
         if can_stage and staging_push_ready:
-            prev = handler.store.get(chat_id) or {}
-            session = dict(prev.get("session") or {})
-            handler._pin_review_hashes(chat_id, session, actor=actor, plan=raw_plan)
-            handler._persist_review_hashes(chat_id, session)
-            bind_staging_callback_proposals(
-                handler,
-                chat_id,
-                plan=raw_plan,
-                actor=actor,
-                callbacks=(f"wpreview:stg_push:{plan_id}",),
-                allow_human_reviewers=False,
-                ttl_seconds=_STAGING_PUSH_TTL_SECONDS,
+            preflight = staging_push_preflight(site_id)
+            if preflight.get("can_push") is True:
+                prev = handler.store.get(chat_id) or {}
+                session = dict(prev.get("session") or {})
+                handler._pin_review_hashes(chat_id, session, actor=actor, plan=raw_plan)
+                handler._persist_review_hashes(chat_id, session)
+                bind_staging_callback_proposals(
+                    handler,
+                    chat_id,
+                    plan=raw_plan,
+                    actor=actor,
+                    callbacks=(f"wpreview:stg_push:{plan_id}",),
+                    allow_human_reviewers=False,
+                    ttl_seconds=_STAGING_PUSH_TTL_SECONDS,
+                )
+                return bot_reply(
+                    "\n".join(lines),
+                    actions=wp_staging_push_actions(plan_id, review_url=url),
+                )
+            notice_text, safe_actions = staging_push_blocked_notice(
+                preflight, plan_id=plan_id, review_url=url
             )
-            return bot_reply(
-                "\n".join(lines),
-                actions=wp_staging_push_actions(plan_id, review_url=url),
-            )
+            lines.append(notice_text)
+            return bot_reply("\n".join(lines), actions=safe_actions)
         if staging_push_ready and not can_stage:
             lines.append("Staging kräver Oscar (WP_OPS_ADMIN + CODE_EDIT).")
         return BotReply(text="\n".join(lines))
@@ -1858,5 +1959,7 @@ __all__ = [
     "handle_wpreview_callback",
     "paired_staging_site_id_for",
     "review_plan_ready",
+    "staging_push_blocked_notice",
+    "staging_push_preflight",
     "wpreview_stage_actions",
 ]
