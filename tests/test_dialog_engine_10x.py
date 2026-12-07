@@ -391,8 +391,8 @@ def test_run_chat_quick_replies_extraction_suppression_and_history_cap(
 def test_semantic_loop_controller_signals_and_bounded_stagnation() -> None:
     prof = get_loop_profile("wp_file")
     assert prof.semantic_stall_threshold == 3
-    assert prof.hard_calls == 32
-    assert prof.hard_wall_seconds == 360.0
+    assert prof.hard_calls == 88
+    assert prof.hard_wall_seconds == 720.0
 
     ctrl = DynamicLoopController("wp_file")
     d1 = ctrl.record_semantic_signal("overlay_noop", detail="php_not_executed_in_static_overlay")

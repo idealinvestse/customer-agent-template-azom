@@ -54,38 +54,38 @@ def test_load_loop_profiles_reads_yaml_and_falls_back_cleanly(tmp_path: Path) ->
     assert set(profiles) >= {"wp_file", "wp_file_pre_clarify", "wp_drift", "fast_read", "non_wp_read"}
 
     wp_file = profiles["wp_file"]
-    assert (wp_file.base_calls, wp_file.ext_calls, wp_file.hard_calls, wp_file.max_extensions) == (16, 6, 32, 3)
-    assert (wp_file.base_reads, wp_file.ext_reads, wp_file.hard_reads) == (10, 4, 20)
-    assert (wp_file.base_searches, wp_file.ext_searches, wp_file.hard_searches) == (5, 2, 10)
-    assert (wp_file.base_web_searches, wp_file.ext_web_searches, wp_file.hard_web_searches) == (3, 1, 5)
-    assert (wp_file.base_web_fetches, wp_file.ext_web_fetches, wp_file.hard_web_fetches) == (2, 1, 4)
-    assert (wp_file.base_web_seconds, wp_file.ext_web_seconds, wp_file.hard_web_seconds) == (18.0, 6.0, 30.0)
-    assert (wp_file.base_tool_seconds, wp_file.ext_tool_seconds, wp_file.hard_tool_seconds) == (60.0, 20.0, 120.0)
-    assert (wp_file.base_wall_seconds, wp_file.ext_wall_seconds, wp_file.hard_wall_seconds) == (240.0, 60.0, 360.0)
-    assert (wp_file.base_total_bytes, wp_file.ext_total_bytes, wp_file.hard_total_bytes) == (81_920, 40_960, 204_800)
-    assert (wp_file.base_recovery_retries, wp_file.ext_recovery_retries, wp_file.hard_recovery_retries) == (4, 2, 8)
-    assert wp_file.max_total_attempts == 46
+    assert (wp_file.base_calls, wp_file.ext_calls, wp_file.hard_calls, wp_file.max_extensions) == (16, 6, 88, 12)
+    assert (wp_file.base_reads, wp_file.ext_reads, wp_file.hard_reads) == (10, 4, 58)
+    assert (wp_file.base_searches, wp_file.ext_searches, wp_file.hard_searches) == (5, 2, 29)
+    assert (wp_file.base_web_searches, wp_file.ext_web_searches, wp_file.hard_web_searches) == (3, 1, 12)
+    assert (wp_file.base_web_fetches, wp_file.ext_web_fetches, wp_file.hard_web_fetches) == (2, 1, 10)
+    assert (wp_file.base_web_seconds, wp_file.ext_web_seconds, wp_file.hard_web_seconds) == (18.0, 6.0, 72.0)
+    assert (wp_file.base_tool_seconds, wp_file.ext_tool_seconds, wp_file.hard_tool_seconds) == (60.0, 20.0, 300.0)
+    assert (wp_file.base_wall_seconds, wp_file.ext_wall_seconds, wp_file.hard_wall_seconds) == (240.0, 60.0, 720.0)
+    assert (wp_file.base_total_bytes, wp_file.ext_total_bytes, wp_file.hard_total_bytes) == (81_920, 40_960, 573_440)
+    assert (wp_file.base_recovery_retries, wp_file.ext_recovery_retries, wp_file.hard_recovery_retries) == (4, 2, 12)
+    assert wp_file.max_total_attempts == 112
 
     pre = profiles["wp_file_pre_clarify"]
-    assert (pre.base_calls, pre.ext_calls, pre.hard_calls, pre.max_extensions) == (8, 2, 10, 1)
-    assert (pre.base_reads, pre.hard_reads) == (6, 8)
-    assert (pre.base_searches, pre.hard_searches) == (4, 5)
-    assert pre.max_total_attempts == 14
+    assert (pre.base_calls, pre.ext_calls, pre.hard_calls, pre.max_extensions) == (8, 2, 18, 5)
+    assert (pre.base_reads, pre.hard_reads) == (6, 16)
+    assert (pre.base_searches, pre.hard_searches) == (4, 9)
+    assert pre.max_total_attempts == 26
 
     drift = profiles["wp_drift"]
-    assert (drift.base_calls, drift.ext_calls, drift.hard_calls, drift.max_extensions) == (3, 2, 6, 2)
-    assert drift.max_total_attempts == 10
+    assert (drift.base_calls, drift.ext_calls, drift.hard_calls, drift.max_extensions) == (3, 2, 15, 6)
+    assert drift.max_total_attempts == 24
 
     fast = profiles["fast_read"]
-    assert (fast.base_calls, fast.ext_calls, fast.hard_calls, fast.max_extensions) == (5, 3, 10, 2)
-    assert fast.max_total_attempts == 14
+    assert (fast.base_calls, fast.ext_calls, fast.hard_calls, fast.max_extensions) == (5, 3, 23, 6)
+    assert fast.max_total_attempts == 32
 
     non_wp = profiles["non_wp_read"]
-    assert (non_wp.base_read_calls, non_wp.hard_read_calls) == (5, 8)
-    assert (non_wp.base_web_calls, non_wp.hard_web_calls) == (3, 5)
-    assert (non_wp.base_fetches, non_wp.hard_fetches) == (2, 4)
-    assert (non_wp.base_wall_seconds, non_wp.hard_wall_seconds) == (25.0, 40.0)
-    assert non_wp.max_total_attempts == 16
+    assert (non_wp.base_read_calls, non_wp.hard_read_calls) == (5, 17)
+    assert (non_wp.base_web_calls, non_wp.hard_web_calls) == (3, 9)
+    assert (non_wp.base_fetches, non_wp.hard_fetches) == (2, 8)
+    assert (non_wp.base_wall_seconds, non_wp.hard_wall_seconds) == (25.0, 85.0)
+    assert non_wp.max_total_attempts == 36
 
     # Missing config falls back to compiled defaults
     missing_profiles = load_loop_profiles(tmp_path / "does_not_exist.yaml")
@@ -155,7 +155,7 @@ def test_dynamic_controller_milestones_and_synthetic_case_b_guard() -> None:
     assert snap["extensions_used"] == 2
     assert snap["extension_reasons"] == ["workspace_opened", "authored_needs_verify"]
     assert snap["effective_max_calls"] == 28
-    assert snap["hard_max_calls"] == 32
+    assert snap["hard_max_calls"] == 88
     assert snap["breaker_tripped"] is None
 
 
@@ -242,22 +242,26 @@ def test_dynamic_controller_chunked_reads_and_override_locks() -> None:
     assert d0.is_continuation_chunk is False
     assert d0.counted_as_progress is True
 
-    # Up to 4 continuation chunks per file are free of read-slot charge
-    for chunk_idx in range(1, 5):
+    # Up to 10 continuation chunks per file are free of read-slot charge
+    for chunk_idx in range(1, 11):
         c_args = {**base_args, "offset": chunk_idx * 8192}
         assert ctrl.is_continuation_read("wp_read_theme_plugin_file", c_args, site_id="mock-shop") is True
         dc = ctrl.record_call(
             "wp_read_theme_plugin_file",
             c_args,
             ok=True,
-            data={"ok": True, "truncated": chunk_idx < 4, "next_offset": (chunk_idx + 1) * 8192 if chunk_idx < 4 else None},
+            data={
+                "ok": True,
+                "truncated": chunk_idx < 10,
+                "next_offset": (chunk_idx + 1) * 8192 if chunk_idx < 10 else None,
+            },
             site_id="mock-shop",
         )
         assert dc.is_continuation_chunk is True
         assert dc.counted_as_progress is True
 
-    # 5th chunk of the same file exceeds per-file continuation cap (4)
-    assert ctrl.is_continuation_read("wp_read_theme_plugin_file", {**base_args, "offset": 40960}, site_id="mock-shop") is False
+    # 11th chunk of the same file exceeds per-file continuation cap (10)
+    assert ctrl.is_continuation_read("wp_read_theme_plugin_file", {**base_args, "offset": 90112}, site_id="mock-shop") is False
 
     # Override locks pin hard ceiling == effective base
     locked = DynamicLoopController("wp_file", override_locks={"calls"}, base_calls=2)
@@ -629,8 +633,8 @@ def test_drift_loop_dynamic_extension_recovery_anti_loop_and_override_lock(
 ) -> None:
     _setup_mock(tmp_path, monkeypatch)
     assert WP_TOOL_MAX_CALLS == 3
-    assert WP_TOOL_HARD_MAX_CALLS == 6
-    assert FILE_LOOP_HARD_MAX_CALLS == 32
+    assert WP_TOOL_HARD_MAX_CALLS == 15
+    assert FILE_LOOP_HARD_MAX_CALLS == 88
     assert len(WP_TOOL_GUIDE) <= 7000
 
     class _DriftTools:
@@ -790,3 +794,61 @@ def test_require_action_anti_loop_preserves_live_status_board_terminal_line_and_
     assert ctrl_ev.phase == "failed"
     assert ctrl_ev.error_class == "anti_loop"
     assert ctrl_ev.label == "Loop-skydd aktiverat"
+
+
+def test_dynamic_budget_scales_past_32_on_sustained_progress_and_sub_budgets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Productive multi-step WP runs dynamically scale past 32 calls while stalls still stop at base cap."""
+    _setup_mock(tmp_path, monkeypatch)
+
+    # 1. Sub-budget extension triggers smoothly after 1 productive call following a prior extension
+    sub_ctrl = DynamicLoopController("wp_file", read_only_tools=READ_ONLY_TOOLS)
+    for i in range(4):
+        sub_ctrl.record_call(f"tool_{i}", {"idx": i}, ok=True, data={"ok": True}, is_read_only=True)
+    ext1 = sub_ctrl.maybe_extend("calls")
+    assert ext1 is not None and ext1.new_max_calls == 22
+    sub_ctrl.record_call("wp_search_component", {"query": "thankyou_kco"}, ok=True, data={"ok": True}, is_read_only=True)
+    ext2 = sub_ctrl.maybe_extend("searches")
+    assert ext2 is not None
+    assert ext2.old_max_searches == 7
+    assert ext2.new_max_searches == 9
+
+    # 2. Full file-loop scales cleanly past the legacy 32-call wall on 44 distinct productive reads/searches
+    class _DeepInspectTools:
+        def execute(self, name: str, arguments: dict[str, Any], **_kw: Any) -> ToolOutput:
+            return ToolOutput(
+                {"ok": True, "site_id": "mock-staging", "hits": [{"line": 1, "excerpt": str(arguments.get("query") or "")}]},
+                site_id="mock-staging",
+            )
+
+    calls = [
+        _tc("wp_search_component", {"site_id": "mock-staging", "kind": "theme", "slug": "azom-child", "query": f"hook_{i}"})
+        if i % 3 == 0
+        else _tc("wp_inspect_element", {"site_id": "mock-staging", "selector": f".sec-{i}"})
+        for i in range(44)
+    ]
+    calls_iter = iter(calls[1:] + ["Djup kodgranskning slutförd efter alla 44 unika steg."])
+    res_deep = run_bounded_file_tool_loop(
+        calls[0],
+        [{"role": "user", "content": "Granska hela kassa- och orderbekräftelseflödet på mock-staging"}],
+        complete=lambda _m: (next(calls_iter), 0.0),
+        actor="oscar",
+        channel="telegram",
+        conversation_id="telegram:deep-44",
+        tools=_DeepInspectTools(),  # type: ignore[arg-type]
+        allow_wp_first=True,
+    )
+    assert res_deep.handled is True
+    assert res_deep.calls == 44
+    assert res_deep.stop_reason is None
+    assert res_deep.extensions_used >= 5
+    assert res_deep.effective_max_calls >= 46
+
+    # 3. Stalling / duplicate calls still fail to earn extensions above base cap (16)
+    stall_ctrl = DynamicLoopController("wp_file", read_only_tools=READ_ONLY_TOOLS)
+    for _i in range(16):
+        # First call succeeds, remaining 15 repeat identical read -> calls_since_last_progress > 0 -> no extension
+        stall_ctrl.record_call("wp_site_status", {"site_id": "mock-shop"}, ok=True, data={"ok": True}, is_read_only=True)
+    assert stall_ctrl.maybe_extend("calls") is None
+    assert stall_ctrl.effective_max_calls == 16

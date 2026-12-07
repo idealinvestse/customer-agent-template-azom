@@ -936,8 +936,8 @@ def test_g2_05_attachment_tracker_fork_dedup_and_sibling_variants(tmp_path: Path
 def test_g2_06_semantic_stall_circuit_breaker() -> None:
     prof = get_loop_profile("wp_file")
     assert prof.semantic_stall_threshold == 3
-    assert prof.hard_calls == 32
-    assert prof.hard_wall_seconds == 360.0
+    assert prof.hard_calls == 88
+    assert prof.hard_wall_seconds == 720.0
 
     ctrl = DynamicLoopController("wp_file")
     d1 = ctrl.record_semantic_signal("overlay_noop", detail="php_not_executed_in_static_overlay")

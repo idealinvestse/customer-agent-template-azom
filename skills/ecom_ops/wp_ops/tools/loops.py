@@ -1867,6 +1867,7 @@ def run_bounded_file_tool_loop(
                     )
                 continue
 
+            is_chunk_cont = dynamic.is_continuation_read(name, arguments, site_id=builder.safe_site_id)
             using_preview_bonus = False
             if builder.budget.calls >= builder.budget.effective_max_calls:
                 _try_extend_budget("calls")
@@ -1880,7 +1881,11 @@ def run_bounded_file_tool_loop(
                 ):
                     loop_state.preview_bonus_used = True
                     using_preview_bonus = True
-                else:
+                elif not (
+                    is_chunk_cont
+                    and builder.budget.calls < dynamic.hard_max_calls
+                    and builder.budget.tool_seconds <= builder.budget.effective_max_seconds
+                ):
                     if builder.budget.tool_seconds <= builder.budget.effective_max_seconds:
                         loop_state.preview_ran, loop_state.preview_bonus_used = _maybe_auto_preview(
                             loop_tools=loop_tools,
@@ -1899,7 +1904,6 @@ def run_bounded_file_tool_loop(
                         f"max {builder.budget.effective_max_calls} anrop",
                     )
 
-            is_chunk_cont = dynamic.is_continuation_read(name, arguments, site_id=builder.safe_site_id)
             pre_t_key = turn_cache_key(
                 name,
                 arguments.get("site_id") if isinstance(arguments.get("site_id"), str) else builder.safe_site_id,
