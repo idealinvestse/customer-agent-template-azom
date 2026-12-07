@@ -596,6 +596,134 @@ def handle_list_open_operations(
     )
 
 
+def _vps_health_outcome(data: dict[str, Any], _reads: int | None) -> str:
+    if not data.get("ok"):
+        return "VPS-hälsa fel"
+    st = short_text(data.get("status"), 24) or "ok"
+    return f"VPS-hälsa: {st}"
+
+
+@register_tool(
+    name="wp_vps_health",
+    group="file",
+    label="Läs VPS-hälsa och SFTP-status",
+    short_label="VPS-hälsa",
+    schema={
+        "type": "object",
+        "properties": {
+            "site_id": {
+                "type": "string",
+                "pattern": SITE_ID_RE.pattern,
+                "description": "Registrerat sajt-ID (t.ex. 'azom-no' eller 'azom-dk').",
+            }
+        },
+        "additionalProperties": False,
+    },
+    outcome=_vps_health_outcome,
+    in_wp_schemas=True,
+    in_file_schemas=True,
+    in_extra_file_tools=True,
+    parallel_safe=True,
+    read_only=True,
+    untrusted_output=True,
+    capability_group="drift_analysis",
+)
+def handle_vps_health(
+    tools: Any,
+    ctx: ToolContext,
+    _arguments: dict[str, Any],
+    **_kw: Any,
+) -> ToolOutput:
+    from ecom_ops.actions.ssh_ops import SSHOpsService
+    from ecom_ops.integrations.wp.sftp_deploy_transport import deploy_ssh_enabled
+    from ecom_ops.rbac import AccessDenied, Permission, require_permission, resolve_actor
+    from ecom_ops.runtime_env import env_flag
+    from ecom_ops.security import redact_secrets
+    from ecom_ops.wp_ops.config import data_dir_path, is_mock_mode, ssh_files_enabled
+    from ecom_ops.wp_ops.registry import load_sites, site_by_id
+    from ecom_ops.wp_ops.ssh_settings import describe_deploy_ssh, describe_ssh
+
+    site_id = str(ctx.site_id)
+    try:
+        actor_obj = resolve_actor(ctx.actor)
+        require_permission(actor_obj, Permission.SSH_READ)
+    except AccessDenied:
+        return ToolOutput(error_payload("AccessDenied"), site_id=site_id)
+
+    mock_mode = is_mock_mode()
+    vps_enabled = env_flag("AZOM_SSH_READ_ENABLED")
+    data_dir = getattr(getattr(tools, "service", None), "data_dir", None)
+    base_dir = data_dir_path(data_dir)
+
+    reg_sites = load_sites(getattr(getattr(tools, "service", None), "registry_path", None))
+    reg_site = site_by_id(reg_sites, site_id)
+    site_obj = None
+    site_model_fn = getattr(tools, "_site_model", None)
+    if callable(site_model_fn):
+        site_obj = site_model_fn(site_id)
+    if site_obj is None:
+        site_obj = reg_site
+
+    files_sftp: dict[str, Any] = {"ssh_enabled": ssh_files_enabled()}
+    deploy_sftp: dict[str, Any] = {"deploy_ssh_enabled": deploy_ssh_enabled()}
+    if site_obj is not None and reg_site is not None:
+        files_view = describe_ssh(site_obj, reg_site, base_dir, include_paths=False)
+        files_sftp = {
+            "ssh_enabled": bool(files_view.get("ssh_enabled")),
+            "ssh_key_stored": bool(files_view.get("ssh_key_stored")),
+            "host_key_present": bool(files_view.get("host_key_present")),
+            "ssh_user": short_text(files_view.get("ssh_user"), 48),
+        }
+        dep_view = describe_deploy_ssh(site_obj, base_dir, include_paths=False)
+        deploy_sftp = {
+            "deploy_ssh_enabled": bool(dep_view.get("deploy_ssh_enabled")),
+            "deploy_key_stored": bool(dep_view.get("deploy_key_stored")),
+            "host_key_present": bool(dep_view.get("host_key_present")),
+            "deploy_ssh_user": short_text(dep_view.get("deploy_ssh_user"), 48),
+        }
+
+    checks: list[dict[str, Any]] = []
+    if mock_mode or vps_enabled:
+        results = SSHOpsService().health(site=site_id, actor=ctx.actor)
+        for row in results:
+            res = row.result
+            checks.append(
+                {
+                    "command": short_text(res.command if res else "?", 64),
+                    "ok": bool(row.ok),
+                    "exit_code": res.exit_code if res else None,
+                    "host": short_text(res.host if res else "", 64),
+                    "stdout": redact_secrets(res.stdout if res else "")[:300].strip(),
+                    "stderr": redact_secrets((res.stderr if res else "") or row.message)[:200].strip(),
+                }
+            )
+
+    live_calls = (not mock_mode) and vps_enabled and bool(checks)
+    if mock_mode:
+        status = "mock"
+    elif not vps_enabled:
+        status = "disabled"
+    elif checks and all(bool(c.get("ok")) for c in checks):
+        status = "ok"
+    else:
+        status = "degraded"
+
+    return ToolOutput(
+        {
+            "ok": True,
+            "status": status,
+            "site_id": site_id,
+            "vps_ssh_enabled": vps_enabled,
+            "wp_files_sftp": files_sftp,
+            "wp_deploy_sftp": deploy_sftp,
+            "checks": checks,
+            "provenance": "mock" if mock_mode else ("live·ssh" if live_calls else "config"),
+            "live_calls": live_calls,
+        },
+        site_id=site_id,
+    )
+
+
 __all__ = [
     "PLAN_LOCK",
     "handle_backup_status",
@@ -605,6 +733,7 @@ __all__ = [
     "handle_prepare_update_plan",
     "handle_security_findings",
     "handle_site_status",
+    "handle_vps_health",
     "load_plans",
     "read_plan_rows",
     "store_plan",

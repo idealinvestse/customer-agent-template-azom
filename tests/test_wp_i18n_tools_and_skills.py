@@ -70,7 +70,7 @@ def _run_cli(
 
 
 def test_i18n_tools_registry_metadata_and_capabilities() -> None:
-    assert len(TOOL_REGISTRY) == 87
+    assert len(TOOL_REGISTRY) == 88
     assert I18N_ALL_TOOLS.issubset(TOOL_REGISTRY)
     assert set(TOOL_CAPABILITIES["i18n"]) == I18N_ALL_TOOLS
     assert I18N_ALL_TOOLS.issubset(ALL_FILE_TOOLS)

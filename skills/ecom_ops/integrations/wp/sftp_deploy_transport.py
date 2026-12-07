@@ -21,7 +21,8 @@ import socket
 import stat
 import uuid
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -201,47 +202,24 @@ class SshDeployTransport:
             raise TransportError("SshFailed") from exc
         finally:
             if sftp is not None:
-                try:
+                with suppress(OSError, EOFError, TimeoutError, paramiko.SSHException):
                     sftp.close()
-                except Exception:
-                    pass
             if transport is not None:
-                try:
+                with suppress(OSError, EOFError, TimeoutError, paramiko.SSHException):
                     transport.close()
-                except Exception:
-                    pass
             elif sock is not None:
-                try:
+                with suppress(OSError):
                     sock.close()
-                except OSError:
-                    pass
 
     def _validate_target_path(self, absolute_file: str) -> str:
         from ecom_ops.integrations.wp.sftp_transport import SshFileTransport
 
         dummy = SshFileTransport(
-            Site(
-                id=self.site.id,
-                display_name=self.site.display_name,
-                canonical_url=self.site.canonical_url,
-                environment=self.site.environment,
-                business_owner=self.site.business_owner,
-                hosting_provider=self.site.hosting_provider,
-                wordpress_version=self.site.wordpress_version,
-                php_version=self.site.php_version,
-                woocommerce=self.site.woocommerce,
-                critical_urls=self.site.critical_urls,
-                maintenance_window=self.site.maintenance_window,
-                secret_ref=self.site.secret_ref,
-                capabilities=self.site.capabilities,
-                alert_confirmations=self.site.alert_confirmations,
-                check_interval_seconds=self.site.check_interval_seconds,
-                timeout_seconds=self.site.timeout_seconds,
-                dedupe_window_seconds=self.site.dedupe_window_seconds,
-                retention_days=self.site.retention_days,
-                alert_owner=self.site.alert_owner,
+            replace(
+                self.site,
                 files_root=self.files_root,
                 ssh_host=self.deploy_host,
+                ssh_port=self.deploy_port,
             ),
             self.data_dir,
         )
@@ -295,7 +273,8 @@ class SshDeployTransport:
             except NotImplementedError:
                 sftp.rename(tmp_path, abs_path)
             except OSError as exc:
-                if getattr(exc, "errno", None) in {
+                err_no = getattr(exc, "errno", None)
+                if err_no is None or err_no in {
                     getattr(errno, "EOPNOTSUPP", -1),
                     getattr(errno, "ENOSYS", -1),
                 }:
@@ -416,8 +395,8 @@ class SshDeployTransport:
                                     rb_sftp.remove(created_abs)
                                 except OSError:
                                     pass
-                    except Exception:
-                        pass
+                    except (OSError, EOFError, TimeoutError, paramiko.SSHException, TransportError, PathRejected):
+                        self._clean_note = "rollback_fallback_failed"
                 if isinstance(exc, (TransportError, PathRejected)):
                     raise
                 raise TransportError("SftpDeployFailed") from exc
@@ -482,7 +461,8 @@ class SshDeployTransport:
         except NotImplementedError:
             sftp.rename(src, dst)
         except OSError as exc:
-            if getattr(exc, "errno", None) in {
+            err_no = getattr(exc, "errno", None)
+            if err_no is None or err_no in {
                 getattr(errno, "EOPNOTSUPP", -1),
                 getattr(errno, "ENOSYS", -1),
             }:

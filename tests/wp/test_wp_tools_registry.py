@@ -40,18 +40,20 @@ from ecom_ops.wp_ops.tools.registry import (
 
 
 def test_registry_completeness_and_derived_sets() -> None:
-    assert len(TOOL_REGISTRY) == 87
-    assert len(WP_TOOL_SCHEMAS) == 17
-    assert len(WP_TOOL_NAMES) == 17
+    assert len(TOOL_REGISTRY) == 88
+    assert len(WP_TOOL_SCHEMAS) == 18
+    assert len(WP_TOOL_NAMES) == 18
     assert FILE_TOOL_NAMES == LEGACY_FILE_TOOL_NAMES
     assert len(FILE_TOOL_NAMES) == 16
-    assert len(EXTRA_FILE_TOOLS) == 64
-    assert len(ALL_FILE_TOOLS) == 80
-    assert len(FILE_TOOL_SCHEMAS) == 80
+    assert len(EXTRA_FILE_TOOLS) == 65
+    assert len(ALL_FILE_TOOLS) == 81
+    assert len(FILE_TOOL_SCHEMAS) == 81
     assert WP_TOOL_NAMES | ALL_FILE_TOOLS == frozenset(TOOL_REGISTRY)
     assert ALL_FILE_TOOLS == frozenset(FILE_TOOL_SCHEMAS)
     assert "wp_staging_status" in WP_TOOL_NAMES
     assert "wp_staging_status" in ALL_FILE_TOOLS
+    assert "wp_vps_health" in WP_TOOL_NAMES
+    assert "wp_vps_health" in ALL_FILE_TOOLS
     assert "wp_read_theme_plugin_file" not in WP_TOOL_NAMES
     assert "wp_read_theme_plugin_file" in FILE_TOOL_SCHEMAS
     assert "wp_shop_intel_run" not in WP_TOOL_NAMES
@@ -60,10 +62,12 @@ def test_registry_completeness_and_derived_sets() -> None:
     assert len(TOOL_CAPABILITIES["fe_plan"]) == 3
     assert len(WORKSPACE_TOOLS) == 18
     assert len(WORKSPACE_MUTATING_TOOLS) == 10
-    assert len(READ_ONLY_TOOLS) == 52
-    assert len(PARALLEL_SAFE_TOOLS) == 52
+    assert len(READ_ONLY_TOOLS) == 53
+    assert len(PARALLEL_SAFE_TOOLS) == 53
     assert "wp_staging_status" in READ_ONLY_TOOLS
     assert "wp_staging_status" in PARALLEL_SAFE_TOOLS
+    assert "wp_vps_health" in READ_ONLY_TOOLS
+    assert "wp_vps_health" in PARALLEL_SAFE_TOOLS
     assert PARALLEL_SAFE_TOOLS & WORKSPACE_MUTATING_TOOLS == set()
     assert READ_ONLY_TOOLS & WORKSPACE_MUTATING_TOOLS == set()
     assert "wp_seo_audit" not in PARALLEL_SAFE_TOOLS
@@ -172,11 +176,11 @@ def test_registry_completeness_and_derived_sets() -> None:
         "wp_i18n_apply_staging",
     }.isdisjoint(READ_ONLY_TOOLS)
 
-    # Capability groups cover all 87 tools without duplicates
+    # Capability groups cover all 88 tools without duplicates
     cap_union: list[str] = []
     for tools_in_group in TOOL_CAPABILITIES.values():
         cap_union.extend(tools_in_group)
-    assert len(cap_union) == len(set(cap_union)) == 87
+    assert len(cap_union) == len(set(cap_union)) == 88
 
     # Upgraded schemas: mu_plugin kind + 7 scaffold templates
     for tool_name in (

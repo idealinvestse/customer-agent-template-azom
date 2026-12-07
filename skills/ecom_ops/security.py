@@ -31,9 +31,14 @@ SSH_ALLOWLIST = frozenset(
         "hostname",
         "uname -a",
         "systemctl is-active nginx",
+        "systemctl is-active apache2",
         "systemctl is-active php-fpm",
+        "systemctl is-active php8.2-fpm",
+        "systemctl is-active php8.3-fpm",
+        "systemctl is-active php8.4-fpm",
         "systemctl is-active mysql",
         "systemctl is-active mariadb",
+        "systemctl is-active redis-server",
     }
 )
 

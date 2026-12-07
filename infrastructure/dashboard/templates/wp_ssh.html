@@ -171,6 +171,10 @@
       {{ ui.status_badge('ok' if deploy_ssh.deploy_ssh_enabled else 'neutral', 'Deploy SSH: PÅ' if deploy_ssh.deploy_ssh_enabled else 'Deploy SSH: AV') }}
     </div>
 
+    {% if deploy_ssh.overlay_error %}
+      {{ ui.flash_banner('warn', deploy_ssh.overlay_error, dismissible=False) }}
+    {% endif %}
+
     <dl class="grid gap-3 sm:grid-cols-2 text-xs">
       <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3">
         <dt class="font-semibold uppercase tracking-wider text-mist-400">Deploy-användare &amp; Port</dt>
@@ -179,6 +183,15 @@
       <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3">
         <dt class="font-semibold uppercase tracking-wider text-mist-400">Deploy-nyckel</dt>
         <dd class="mt-1">{{ ui.status_badge('ok' if deploy_ssh.deploy_key_stored else 'neutral', 'lagrad' if deploy_ssh.deploy_key_stored else 'saknas') }}</dd>
+      </div>
+      <div class="rounded-xl border border-ink-700/80 bg-ink-950/60 p-3 sm:col-span-2">
+        <dt class="font-semibold uppercase tracking-wider text-mist-400">Publik värdnyckel (Deploy)</dt>
+        <dd class="mt-1 space-y-1">
+          {{ ui.status_badge('ok' if deploy_ssh.host_key_present else 'neutral', 'satt' if deploy_ssh.host_key_present else 'saknas') }}
+          {% if deploy_ssh.host_key_fingerprint %}
+          <div class="font-mono text-xs text-mist-300 break-all">{{ deploy_ssh.host_key_fingerprint }}</div>
+          {% endif %}
+        </dd>
       </div>
     </dl>
 

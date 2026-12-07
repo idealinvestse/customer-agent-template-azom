@@ -370,8 +370,8 @@ def test_v1_5_removed_fe_tools_absent_from_registry_and_openai_export(
     assert _REMOVED_FE_TOOLS.isdisjoint(FILE_TOOL_SCHEMAS)
     assert _REMOVED_FE_TOOLS.isdisjoint(exported_all)
     assert _REMOVED_FE_TOOLS.isdisjoint(exported_named)
-    assert len(TOOL_REGISTRY) == 87
-    assert len(exported_all) == 87
+    assert len(TOOL_REGISTRY) == 88
+    assert len(exported_all) == 88
     assert exported_all == set(TOOL_REGISTRY)
     assert exported_named == set(TOOL_REGISTRY)
     assert all(spec.expose_to_llm for spec in TOOL_REGISTRY.values())

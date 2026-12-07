@@ -1084,7 +1084,7 @@ class StagingPromotionService:
             if not bridge_enabled():
                 unprovisioned_reason = "bridge_disabled"
             else:
-                expected_env = bridge_secret_env_name(staging_site)
+                expected_env = bridge_secret_env_name(staging_site.id)
                 unprovisioned_reason = f"missing_staging_bridge_secret:{expected_env}"
         elif isinstance(safety_payload, dict) and safety_payload.get("safe_for_staging_deploy") is True:
             staging_mirror_state = "live_ready"

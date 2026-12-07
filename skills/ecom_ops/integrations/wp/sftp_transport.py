@@ -20,7 +20,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -100,15 +100,11 @@ class _ReadOnlySshPool:
 
     @staticmethod
     def _close_entry(entry: _PooledTransportEntry) -> None:
-        try:
+        with suppress(OSError, EOFError, TimeoutError, paramiko.SSHException):
             entry.transport.close()
-        except Exception:
-            pass
         if entry.sock is not None:
-            try:
+            with suppress(OSError):
                 entry.sock.close()
-            except OSError:
-                pass
 
     def _evict_expired_locked(self, now: float) -> list[_PooledTransportEntry]:
         to_close: list[_PooledTransportEntry] = []
@@ -560,10 +556,8 @@ class SshFileTransport:
                 else:
                     _READ_ONLY_SSH_POOL.touch(pool_key, transport)
             elif transport is not None:
-                try:
+                with suppress(OSError, EOFError, TimeoutError, paramiko.SSHException):
                     transport.close()
-                except Exception:
-                    pass
             elif sock is not None:
                 try:
                     sock.close()

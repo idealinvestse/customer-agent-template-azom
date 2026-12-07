@@ -537,10 +537,44 @@ def cmd_context(ctx: CommandContext) -> str:
 
 # Azom domain commands (kept as first-class)
 
+def _format_ssh_health_line(r: Any, *, redact_fn: Any) -> str:
+    cmd = r.result.command if r.result else "?"
+    if not r.ok:
+        err = redact_fn((r.result.stderr if r.result else "") or r.message or "fail").strip()
+        short_err = " ".join(err.split())[:100]
+        return f"  {cmd}: fail ({short_err})" if short_err else f"  {cmd}: fail"
+    out = redact_fn(r.result.stdout if r.result else "").strip()
+    if cmd == "uptime" and "load average:" in out:
+        part = out.split("load average:", 1)[1].strip()
+        up_head = out.split("load average:", 1)[0].strip().rstrip(",")
+        return f"  uptime: ok ({up_head}, load {part[:40]})"
+    if cmd == "df -h":
+        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        root_ln = next((ln for ln in lines[1:] if ln.endswith(" /") or " / " in ln), lines[-1] if lines else "")
+        if root_ln:
+            return f"  df -h: ok ({' '.join(root_ln.split())[:80]})"
+    if cmd == "free -m":
+        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        mem_ln = next((ln for ln in lines if ln.lower().startswith("mem:")), lines[0] if lines else "")
+        parts = mem_ln.split()
+        if len(parts) >= 4:
+            return f"  free -m: ok (used {parts[2]}/{parts[1]} MB, free {parts[3]} MB)"
+    summary = " ".join(out.split())[:80]
+    return f"  {cmd}: ok ({summary})" if summary else f"  {cmd}: ok"
+
+
 def cmd_health(ctx: CommandContext) -> str:
     try:
         from ecom_ops.actions.ssh_ops import SSHOpsService
         from ecom_ops.bot.actors import ChannelActorDenied, resolve_channel_actor
+        from ecom_ops.security import redact_secrets, validate_site
+        from ecom_ops.wp_ops.config import is_mock_mode
+        from ecom_ops.wp_ops.registry import (
+            load_sites,
+            resolve_site_id_from_text,
+            site_by_id,
+            site_for_market,
+        )
 
         try:
             actor = resolve_channel_actor(ctx.channel, ctx.chat_id)
@@ -554,15 +588,48 @@ def cmd_health(ctx: CommandContext) -> str:
                 "Din chat saknar actor-mapping. "
                 f"Be Oscar uppdatera {map_name}."
             )
-        results = SSHOpsService().health(actor=actor)
-        lines = ["SSH health:"]
-        for r in results:
-            ok = "ok" if r.ok else "fail"
-            cmd = r.result.command if r.result else "?"
-            lines.append(f"{cmd}: {ok}")
-        return "\n".join(lines)
-    except Exception as exc:
-        return f"Health error: {exc}"
+
+        sites = load_sites()
+        raw_arg = " ".join(str(ctx.args or "").strip().split())
+        target_sites: list[str] = []
+        if raw_arg.casefold() in {"all", "alla"}:
+            target_sites = [s.id for s in sites if s.environment == "production"] or ["azom"]
+        elif raw_arg:
+            exact = site_by_id(sites, raw_arg)
+            if exact is not None:
+                target_sites = [exact.id]
+            else:
+                matched = resolve_site_id_from_text(raw_arg)
+                if matched:
+                    target_sites = [matched]
+                else:
+                    target_sites = [validate_site(raw_arg)]
+        else:
+            wp_ctx = ctx.session.get("wp_ops_context")
+            sticky_site = str(wp_ctx.get("site_id") or "").strip() if isinstance(wp_ctx, dict) else ""
+            if sticky_site and site_by_id(sites, sticky_site) is not None:
+                target_sites = [sticky_site]
+            else:
+                last_market = str(ctx.session.get("last_market") or "").strip()
+                m_site = site_for_market(sites, last_market) if last_market else None
+                if m_site is not None:
+                    target_sites = [m_site.id]
+                elif not is_mock_mode():
+                    target_sites = [s.id for s in sites if s.environment == "production"] or ["azom"]
+                else:
+                    target_sites = ["azom"]
+
+        svc = SSHOpsService()
+        blocks: list[str] = []
+        for site_id in target_sites:
+            results = svc.health(site=site_id, actor=actor)
+            lines = [f"SSH health ({site_id}):"]
+            for r in results:
+                lines.append(_format_ssh_health_line(r, redact_fn=redact_secrets))
+            blocks.append("\n".join(lines))
+        return "\n\n".join(blocks)
+    except Exception:
+        return "SSH health misslyckades (kontrollera konfiguration eller loggar)."
 
 
 def cmd_marketing(ctx: CommandContext) -> str:

@@ -689,31 +689,39 @@ def _deploy_changes_from_row(site_id: str, row: dict[str, Any]) -> dict[str, Any
     return cleaned
 
 
-def load_deploy_overlay(data_dir: Path | None) -> dict[str, dict[str, Any]]:
+def _parse_deploy_overlay(data_dir: Path | None) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
     path = deploy_overlay_file(data_dir)
     if not path.is_file():
-        return {}
+        return {}, {}
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError, UnicodeError):
-        return {}
+        return {}, {"__all__": _UNREADABLE}
     if not isinstance(raw, dict) or set(raw) - {"sites"}:
-        return {}
+        return {}, {"__all__": _UNREADABLE}
     sites = raw.get("sites", {})
     if not isinstance(sites, dict):
-        return {}
+        return {}, {"__all__": _UNREADABLE}
     cleaned: dict[str, dict[str, Any]] = {}
+    errors: dict[str, str] = {}
     for site_id, row in sites.items():
         if not isinstance(site_id, str) or _SITE_ID.fullmatch(site_id) is None:
             continue
         if not isinstance(row, dict):
+            errors[site_id] = _ROW
             continue
         try:
             parsed_row = _deploy_changes_from_row(site_id, row)
         except ValueError:
+            errors[site_id] = _ROW
             continue
         if parsed_row:
             cleaned[site_id] = parsed_row
+    return cleaned, errors
+
+
+def load_deploy_overlay(data_dir: Path | None) -> dict[str, dict[str, Any]]:
+    cleaned, _errors = _parse_deploy_overlay(data_dir)
     return cleaned
 
 
@@ -726,7 +734,8 @@ def describe_deploy_ssh(
     from ecom_ops.integrations.wp.sftp_deploy_transport import deploy_ssh_enabled
 
     base = data_dir_path(data_dir)
-    row = load_deploy_overlay(base).get(site.id, {})
+    cleaned, errors = _parse_deploy_overlay(base)
+    row = cleaned.get(site.id, {})
     stored = stored_deploy_key_file(base, site.id).is_file()
     host_key = str(row.get("host_public_key") or site.host_public_key or "").strip()
     return {
@@ -737,7 +746,9 @@ def describe_deploy_ssh(
         "ssh_port": int(row.get("ssh_port") or site.ssh_port or 22),
         "deploy_key_stored": stored,
         "host_key_present": bool(host_key),
+        "host_public_key": host_key if include_paths else "",
         "host_key_fingerprint": host_key_fingerprint(host_key) if include_paths else "",
+        "overlay_error": errors.get(site.id, "") or errors.get("__all__", ""),
         "deploy_ssh_enabled": deploy_ssh_enabled(),
     }
 
@@ -793,6 +804,15 @@ def save_deploy_ssh(
                         )
                 overlay = load_deploy_overlay(base)
                 prev_row = dict(overlay.get(site.id, {}))
+                old_deploy_user = str(prev_row.get("deploy_ssh_user") or "").strip()
+                new_deploy_user = str(row.get("deploy_ssh_user") or "").strip()
+                if old_deploy_user and new_deploy_user:
+                    _enforce_user_rotation_key_policy(
+                        key_path,
+                        old_user=old_deploy_user,
+                        new_user=new_deploy_user,
+                        key_text=key_text,
+                    )
                 if (
                     "host_public_key" not in row
                     and not clear_host_key

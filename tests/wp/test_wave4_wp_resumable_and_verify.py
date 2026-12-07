@@ -546,10 +546,10 @@ def test_budget_stops_populate_stop_reason_completed_tools_and_resume_cue(
 
 def test_locked_contracts_preserved(monkeypatch: pytest.MonkeyPatch) -> None:
     assert FILE_LOOP_MAX_SECONDS == 60.0
-    assert len(WP_TOOL_SCHEMAS) == 17
-    assert len(TOOL_REGISTRY) == 87
-    assert len(PARALLEL_SAFE_TOOLS) == 52
-    assert len(READ_ONLY_TOOLS) == 52
+    assert len(WP_TOOL_SCHEMAS) == 18
+    assert len(TOOL_REGISTRY) == 88
+    assert len(PARALLEL_SAFE_TOOLS) == 53
+    assert len(READ_ONLY_TOOLS) == 53
     assert len(WP_TOOL_GUIDE) <= 7000
 
     monkeypatch.setenv("AZOM_USE_MOCK", "1")

@@ -386,14 +386,14 @@ def test_page_draft_and_product_edit_guidance_and_loop_nudge_unlock_staging(
     prompts_yaml = yaml.safe_load(
         (Path(__file__).resolve().parents[2] / "config" / "prompts.yaml").read_text(encoding="utf-8")
     )
-    assert prompts_yaml["chat"]["version"] == "1.9"
-    assert prompts_yaml["wp_coder"]["version"] == "1.8"
+    assert prompts_yaml["chat"]["version"] == "1.10"
+    assert prompts_yaml["wp_coder"]["version"] == "1.9"
     assert prompts_yaml["chat"] == _BUILTIN["chat"]
     assert prompts_yaml["wp_coder"] == _BUILTIN["wp_coder"]
     chat_sys, chat_ver = get_prompt("chat")
     coder_sys, coder_ver = get_prompt("wp_coder")
-    assert chat_ver == "1.9" and "wp_workspace_run_checks" in chat_sys
-    assert coder_ver == "1.8" and "wp_workspace_run_checks" in coder_sys
+    assert chat_ver == "1.10" and "wp_workspace_run_checks" in chat_sys
+    assert coder_ver == "1.9" and "wp_workspace_run_checks" in coder_sys
 
     # 2. Tool outputs for page_draft and product_edit mention wp_workspace_run_checks
     _svc, tools = _setup_tools(tmp_path, monkeypatch)

@@ -531,15 +531,15 @@ def test_file_loop_promise_nudge_fires_at_zero_calls_and_handles_noop_and_visual
 def test_prompts_v19_v18_synced_and_compressed() -> None:
     repo_root = Path(__file__).resolve().parents[1]
     prompts_yaml = yaml.safe_load((repo_root / "config" / "prompts.yaml").read_text(encoding="utf-8"))
-    assert prompts_yaml["chat"]["version"] == "1.9"
-    assert prompts_yaml["wp_coder"]["version"] == "1.8"
+    assert prompts_yaml["chat"]["version"] == "1.10"
+    assert prompts_yaml["wp_coder"]["version"] == "1.9"
     for key in _PROMPT_NAMES:
         assert str(prompts_yaml[key]["system"]).strip() == str(_BUILTIN[key]["system"]).strip()
         assert str(prompts_yaml[key]["version"]) == str(_BUILTIN[key]["version"])
     chat_sys, chat_ver = get_prompt("chat")
     coder_sys, coder_ver = get_prompt("wp_coder")
-    assert chat_ver == "1.9"
-    assert coder_ver == "1.8"
+    assert chat_ver == "1.10"
+    assert coder_ver == "1.9"
     assert "<quick_replies>" in chat_sys
     assert "wp_staging_status" in chat_sys
     assert "staging.azom.no" in chat_sys
@@ -548,5 +548,5 @@ def test_prompts_v19_v18_synced_and_compressed() -> None:
     assert "wp_staging_status" in coder_sys
     assert "staging.azom.no" in coder_sys
     full_wp_prompt, ver = wp_turn.build_system_prompt(mode="chat_wp_file", include_web_research=True)
-    assert ver == "1.8"
+    assert ver == "1.9"
     assert len(full_wp_prompt) < 13300

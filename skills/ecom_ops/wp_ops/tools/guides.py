@@ -30,7 +30,7 @@ WP_DRIFT_TOOL_GUIDE = (
     "- wp_list_sites() — registrerade sajter (site_id måste komma härifrån eller kontexten)\n"
     "- wp_site_status(site_id?) / wp_backup_status(site_id?) / wp_security_findings(site_id?)\n"
     "- wp_list_open_operations(site_id?)\n"
-    "- wp_bridge_health(site_id?) / wp_staging_status(site_id?, component_kind?, component_slug?) / wp_list_translations(site_id?, post_id?) / wp_change_history(site_id?, limit?, category?)\n"
+    "- wp_bridge_health(site_id?) / wp_staging_status(site_id?, component_kind?, component_slug?) / wp_vps_health(site_id?) / wp_list_translations(site_id?, post_id?) / wp_change_history(site_id?, limit?, category?)\n"
     "- wp_plugin_inventory(site_id?, include_updates?, include_wporg?) / wp_mu_plugins_and_dropins(site_id?)\n"
     "- wp_seo_audit(site_id?, scope?: site|technical|page|product|media|links|cannibalization|gsc|parity|deep_crawl)\n"
     "- wp_shop_intel_status(site_id?) / wp_shop_intel_query(site_id?, domain?, query?) / wp_shop_intel_security_audit(site_id?)\n"
@@ -54,13 +54,13 @@ _GUIDE_SEC_1_RO = (
     f"1. Drift & status (driftloop max {WP_TOOL_MAX_CALLS} anrop/{int(WP_TOOL_MAX_SECONDS)}s, "
     f"{WP_TOOL_MAX_RESULT_BYTES}/{WP_TOOL_MAX_TOTAL_BYTES} B; även i fil-loopen):\n"
     "- wp_list_sites() / wp_site_status / wp_backup_status / wp_security_findings / wp_list_open_operations\n"
-    "- wp_bridge_health / wp_staging_status / wp_list_translations(post_id?) / wp_change_history(limit?, category?)\n"
+    "- wp_bridge_health / wp_staging_status / wp_vps_health / wp_list_translations(post_id?) / wp_change_history(limit?, category?)\n"
     "- wp_shop_intel_status / wp_shop_intel_query / wp_shop_intel_security_audit\n"
 )
 _GUIDE_SEC_1 = (
     f"1. Drift & status ({WP_TOOL_MAX_CALLS} anrop/{int(WP_TOOL_MAX_SECONDS)}s; även i fil-loopen):\n"
     "- wp_list_sites() / wp_site_status / wp_backup_status / wp_security_findings / wp_list_open_operations\n"
-    "- wp_bridge_health / wp_staging_status / wp_list_translations(post_id?) / wp_change_history(limit?, category?)\n"
+    "- wp_bridge_health / wp_staging_status / wp_vps_health / wp_list_translations(post_id?) / wp_change_history(limit?, category?)\n"
     "- wp_shop_intel_status / wp_shop_intel_query / wp_shop_intel_security_audit / wp_shop_intel_run\n"
     "- wp_prepare_update_plan(component_filter?) / wp_prepare_restore_plan(backup_id: bk-12hex) — låsta planer (plan-id, sajt, miljö, backup, återställning, digest).\n"
 )

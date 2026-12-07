@@ -85,7 +85,25 @@ _HOOK_PRIORITY_RE = re.compile(
 
 
 _BRIDGE_FALLBACK_ERRORS = frozenset(
-    {"SshDisabled", "NoFilesAccess", "NotConfigured", "SshKeyMissing", "HostUnreachable"}
+    {
+        "SshDisabled",
+        "NoFilesAccess",
+        "NotConfigured",
+        "SshKeyMissing",
+        "HostUnreachable",
+        "SshIdentityMissing",
+        "SshIdentityRejected",
+        "SshIdentityPermissions",
+        "SshHostKeyMissing",
+        "SshHostKeyMismatch",
+        "SshHostRefused",
+        "SshUserRefused",
+        "SshDedicatedUserRequired",
+        "SshAuthenticationFailed",
+        "SftpUnavailable",
+        "SshFailed",
+        "TransportFailed",
+    }
 )
 
 

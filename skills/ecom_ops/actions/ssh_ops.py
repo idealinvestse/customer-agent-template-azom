@@ -8,12 +8,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from ecom_ops.escalation import EscalationReason, EscalationService, Severity, default_escalation
-from ecom_ops.integrations.ssh import SSHClient, SSHResult
+from ecom_ops.integrations.ssh import SSHClient, SSHResult, resolve_ssh_target
 from ecom_ops.rbac import AccessDenied, Actor, Permission, require_permission, resolve_actor
 from ecom_ops.security import (
     SecurityError,
     is_critical_ssh_command,
     is_ssh_allowlisted,
+    redact_secrets,
     validate_site,
 )
 from ecom_ops.telemetry import Telemetry, default_telemetry
@@ -54,10 +55,28 @@ class SSHOpsService:
         telemetry: Telemetry | None = None,
         escalation: EscalationService | None = None,
     ) -> None:
+        self._custom_client = client is not None
+        self._explicit_host = (host or "").strip() or None
         self.host = host or os.environ.get("SSH_HOST", "")
         self.client = client or SSHClient(host=self.host)
         self.telemetry = telemetry or default_telemetry
         self.escalation = escalation or default_escalation
+
+    def _client_for(self, site: str) -> tuple[SSHClient, str]:
+        if self._custom_client:
+            return self.client, self.client.host or self.host
+        target = resolve_ssh_target(site=site, host=self._explicit_host)
+        eff_host = target.get("host") or self.host
+        raw_port = str(target.get("port") or "22").strip()
+        port_num = int(raw_port) if raw_port.isdigit() else None
+        cli = SSHClient(
+            host=eff_host,
+            user=target.get("user") or None,
+            port=port_num,
+            identity_file=target.get("identity_file") or None,
+            known_hosts=target.get("known_hosts") or None,
+        )
+        return cli, eff_host
 
     def run(
         self,
@@ -69,6 +88,7 @@ class SSHOpsService:
         site = validate_site(site)
         actor_obj = actor if isinstance(actor, Actor) else resolve_actor(actor)
         cmd = " ".join((command or "").strip().split())
+        active_client, active_host = self._client_for(site)
 
         try:
             if not cmd:
@@ -88,7 +108,7 @@ class SSHOpsService:
                     summary="SSH command is outside the read-only allowlist and was blocked.",
                     details={
                         "command_sha256": command_digest,
-                        "host": self.host,
+                        "host": active_host,
                         "site": site,
                         "actor": actor_obj.name,
                     },
@@ -107,7 +127,7 @@ class SSHOpsService:
                         exit_code=126,
                         stdout="",
                         stderr="escalated to Oscar",
-                        host=self.host,
+                        host=active_host,
                         escalated=True,
                         ticket_id=ticket.id,
                     ),
@@ -117,12 +137,18 @@ class SSHOpsService:
                 )
 
             require_permission(actor_obj, Permission.SSH_READ)
-            result = self.client.run_safe(cmd)
+            result = active_client.run_safe(cmd)
             if result.escalated:
+                command_digest = hashlib.sha256(cmd.encode("utf-8")).hexdigest()
                 ticket = self.escalation.escalate(
                     reason=EscalationReason.SSH_UNSAFE,
-                    summary=f"SSH blocked/escalated: {cmd[:120]}",
-                    details={"command": cmd, "host": self.host, "site": site},
+                    summary=f"SSH blocked/escalated (sha256:{command_digest[:12]})",
+                    details={
+                        "command_sha256": command_digest,
+                        "command_preview": redact_secrets(cmd)[:80],
+                        "host": active_host,
+                        "site": site,
+                    },
                 )
                 return SSHOpsResult(
                     ok=False,
@@ -166,11 +192,15 @@ class SSHOpsService:
         except SecurityError as exc:
             return SSHOpsResult(ok=False, result=None, message=str(exc))
 
-    def health(self, *, site: str = "azom", actor: str | None = None) -> list[SSHOpsResult]:
-        return [
-            self.run(cmd, site=site, actor=actor)
-            for cmd in ("uptime", "df -h", "free -m", "hostname")
-        ]
+    def health(
+        self,
+        *,
+        site: str = "azom",
+        actor: str | None = None,
+        commands: tuple[str, ...] | None = None,
+    ) -> list[SSHOpsResult]:
+        cmds = commands or ("uptime", "df -h", "free -m", "hostname")
+        return [self.run(cmd, site=site, actor=actor) for cmd in cmds]
 
 
 def run_ssh_command(
