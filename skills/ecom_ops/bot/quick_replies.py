@@ -557,6 +557,39 @@ def build_fallback_quick_replies(
                 or _NEXT_STEP_NARRATION_RE.search(text) is not None
             )
         ):
+            needs_template_integration = bool(
+                preview_rendered_changes is not False
+                and visual_health_ok is not False
+                and re.search(
+                    r"orderbekräftelse|thankyou|tacksida|koppla|spårning|ga4|meta|testköp|\bmall",
+                    text,
+                    re.I,
+                )
+            )
+            if needs_template_integration:
+                return QuickReplySet(
+                    options=(
+                        QuickReplyOption(
+                            id="1",
+                            label="🔗 Koppla till Woo-mall",
+                            reply_text=(
+                                f"Fortsätt i {plan_id}: kontrollera aktiv WooCommerce-mall via "
+                                "wc_template_overrides_audit och koppla in designen i koden utan "
+                                "att bryta spårningshooks"
+                            ),
+                            kind="wp_continue",
+                        ),
+                        QuickReplyOption(
+                            id="2",
+                            label="📊 Visa planstatus",
+                            reply_text=f"/wp plan {plan_id}",
+                            kind="reply",
+                        ),
+                    ),
+                    source="fallback_active_wp_review",
+                    plan_id=plan_id,
+                    site_id=site_id,
+                )
             return QuickReplySet(
                 options=(
                     QuickReplyOption(

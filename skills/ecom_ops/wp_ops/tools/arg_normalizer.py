@@ -107,6 +107,9 @@ _TOOL_ALIASES: dict[str, dict[str, str]] = {
         "dir": "path",
         "subdir": "path",
         "folder": "path",
+        "file": "path",
+        "file_path": "path",
+        "filename": "path",
         "ext": "extensions",
         "extension": "extensions",
     },
@@ -531,6 +534,19 @@ def normalize_tool_arguments(
             cleaned.pop("symbols", None)
         if isinstance(cleaned.get("query"), str) and not cleaned["query"].strip():
             cleaned.pop("query", None)
+
+    if name == "wp_search_component":
+        raw_slug = cleaned.get("slug")
+        if isinstance(raw_slug, str) and ("." in raw_slug or "/" in raw_slug):
+            if not cleaned.get("path"):
+                cleaned["path"] = raw_slug.strip().lstrip("/")
+            cleaned.pop("slug", None)
+        if cleaned.get("plan_id") is not None and ("kind" in cleaned or "slug" in cleaned):
+            if cleaned.get("kind") == "plugin" and cleaned.get("slug"):
+                cleaned.pop("plan_id", None)
+            else:
+                cleaned.pop("kind", None)
+                cleaned.pop("slug", None)
 
     # 4b. Safe enum synonym normalization
     for (tool_name, field_name), syn_map in _ENUM_SYNONYMS.items():

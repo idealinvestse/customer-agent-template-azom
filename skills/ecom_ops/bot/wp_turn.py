@@ -1604,6 +1604,72 @@ def append_wp_context_blocks(tool_block: str, state: WpTurnState) -> str:
         else:
             act_note = f"Senaste knappåtgärd i chatten lyckades ({act_name}{pid_part}): {act_msg}."
         tool_block = f"{tool_block}\n\n{act_note}".strip() if tool_block else act_note
+    live_plan_id = (
+        str((state.active_wp_review_out or {}).get("latest_plan_id") or "").strip()
+        or (
+            str(action_outcome.get("plan_id") or "").strip()
+            if isinstance(action_outcome, dict)
+            else ""
+        )
+    )
+    if live_plan_id:
+        live_plan_site = (
+            str((state.active_wp_review_out or {}).get("site_id") or "").strip()
+            or state.site_id
+            or None
+        )
+        try:
+            from ecom_ops.wp_ops.review import preview_coordinator
+            from ecom_ops.wp_ops.review.plans import ReviewPlans
+            from ecom_ops.wp_ops.review.workspace_io import workspace_root
+            from ecom_ops.wp_ops.review.workspace_ops import list_work_changes
+
+            plans_svc = ReviewPlans()
+            live_row = plans_svc.get(live_plan_id, site_id=live_plan_site)
+            if isinstance(live_row, dict):
+                l_site = str(live_row.get("site_id") or live_plan_site or "")
+                l_status = str(live_row.get("status") or "")
+                l_risk = str(live_row.get("risk") or "")
+                l_parts = [f"Aktuell sparad planstatus för {live_plan_id} (site_id={l_site}): status={l_status}, risk={l_risk}."]
+                prod_prom = live_row.get("production_promotion")
+                stg_dep = live_row.get("staging_deploy")
+                stg_app = live_row.get("staging_approval")
+                if isinstance(prod_prom, dict) and prod_prom.get("change_id"):
+                    l_parts.append(
+                        f"Promoverad till produktion av {prod_prom.get('promoted_by') or '—'} "
+                        f"({prod_prom.get('promoted_at') or '—'}), change_id={prod_prom.get('change_id')}, "
+                        f"prod_page_status={prod_prom.get('prod_page_status') or '—'}, "
+                        f"prod_page_url={prod_prom.get('prod_page_url') or '—'}."
+                    )
+                elif isinstance(stg_dep, dict) and stg_dep.get("change_id"):
+                    stg_app_by = stg_app.get("approved_by") if isinstance(stg_app, dict) else ""
+                    l_parts.append(
+                        f"Staging-kopia {stg_dep.get('staging_site_id') or '—'}: "
+                        f"change_id={stg_dep.get('change_id')}, "
+                        f"page_status={stg_dep.get('staging_page_status') or '—'}, "
+                        f"preview_url={stg_dep.get('staging_page_url') or stg_dep.get('preview_url') or '—'}"
+                        + (f", godkänd av {stg_app_by}" if stg_app_by else "")
+                        + "."
+                    )
+                try:
+                    pd_meta = preview_coordinator.read_page_draft_meta(
+                        plans_svc.data_dir, l_site, live_plan_id
+                    )
+                    cf_paths = [
+                        f.get("path")
+                        for f in list_work_changes(workspace_root(plans_svc.data_dir, l_site, live_plan_id))
+                        if isinstance(f, dict)
+                    ]
+                    if pd_meta and cf_paths == ["page_draft.json"]:
+                        l_parts.append(
+                            "Typ: fristående designutkast (page_draft.json) — INTE kopplad till WooCommerces aktiva kassa-/orderbekräftelsemall."
+                        )
+                except Exception as meta_exc:
+                    log.debug("live page_draft_meta hint skipped (%s)", type(meta_exc).__name__)
+                live_note = " ".join(l_parts)
+                tool_block = f"{tool_block}\n\n{live_note}".strip() if tool_block else live_note
+        except Exception as exc:
+            log.debug("live review plan status hint skipped (%s)", type(exc).__name__)
     if state.site_id and state.prompt_mode in {"chat_wp_file", "chat_wp_drift"}:
         try:
             from ecom_ops.wp_ops.registry import load_sites, site_by_id

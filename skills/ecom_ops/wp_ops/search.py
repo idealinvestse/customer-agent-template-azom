@@ -526,6 +526,71 @@ class ComponentSearcher:
             },
         )
 
+    def _match_file_entry(
+        self,
+        *,
+        site: Site,
+        transport: Any,
+        kind: str,
+        slug: str,
+        rel: str,
+        query: str,
+        compiled: re.Pattern[str] | None,
+        case_insensitive: bool,
+        context_lines: int,
+        allowed_suffixes: frozenset[str],
+        extra_secrets: list[str],
+        hits: list[dict[str, Any]],
+        scanned_files: int,
+        scanned_bytes: int,
+    ) -> tuple[int, int, bool]:
+        """Scan one file if valid/readable, returning updated counters and truncation."""
+        parts = [p for p in rel.split("/") if p]
+        if not parts or any(
+            sensitive_relative(p) or p.lower() in SKIP_DIRS or not SEGMENT_RE.fullmatch(p)
+            for p in parts
+        ):
+            return scanned_files, scanned_bytes, False
+        suffix = Path(parts[-1]).suffix.lower()
+        if suffix not in allowed_suffixes:
+            return scanned_files, scanned_bytes, False
+        if scanned_files >= SEARCH_FILES or scanned_bytes >= SEARCH_BYTES:
+            return scanned_files, scanned_bytes, True
+        try:
+            resolved_abs = resolve_file(site.files_root, kind, slug, rel)
+        except PathRejected:
+            return scanned_files, scanned_bytes, False
+        body, large_css_used = _read_candidate_text(transport, resolved_abs, suffix)
+        if body is None:
+            return scanned_files, scanned_bytes, False
+        encoded_len = len(body.encode("utf-8"))
+        scanned_files += 1
+        if large_css_used:
+            scanned_bytes += min(encoded_len, MAX_FILE_BYTES)
+        else:
+            scanned_bytes += encoded_len
+            if scanned_bytes > SEARCH_BYTES:
+                return scanned_files, scanned_bytes, True
+        scrubbed = _scrub_search_text(self.editor.scrub_text(site, body), extra_secrets)
+        matched = _match_text_lines(
+            rel,
+            scrubbed,
+            query=query,
+            compiled=compiled,
+            case_insensitive=case_insensitive,
+            context_lines=context_lines,
+            remaining=SEARCH_HITS - len(hits),
+        )
+        truncated = False
+        if large_css_used and matched:
+            matched, css_truncated = _bound_css_hits(hits, matched)
+            if css_truncated:
+                truncated = True
+        hits.extend(matched)
+        if len(hits) >= SEARCH_HITS:
+            truncated = True
+        return scanned_files, scanned_bytes, truncated
+
     def _walk_and_match(
         self,
         *,
@@ -558,6 +623,26 @@ class ComponentSearcher:
                 try:
                     dir_entries = transport_list_entries(transport, current)
                 except (PathRejected, TransportError):
+                    dir_entries = []
+                if not dir_entries and prefix == clean_prefix and clean_prefix:
+                    scanned_files, scanned_bytes, truncated = self._match_file_entry(
+                        site=site,
+                        transport=transport,
+                        kind=kind,
+                        slug=slug,
+                        rel=clean_prefix,
+                        query=query,
+                        compiled=compiled,
+                        case_insensitive=case_insensitive,
+                        context_lines=context_lines,
+                        allowed_suffixes=allowed_suffixes,
+                        extra_secrets=extra_secrets,
+                        hits=hits,
+                        scanned_files=scanned_files,
+                        scanned_bytes=scanned_bytes,
+                    )
+                    if truncated:
+                        break
                     continue
                 for name, is_dir in dir_entries:
                     if sensitive_relative(name) or name.lower() in SKIP_DIRS:
@@ -571,45 +656,23 @@ class ComponentSearcher:
                         except PathRejected:
                             continue
                         continue
-                    suffix = Path(name).suffix.lower()
-                    if suffix not in allowed_suffixes:
-                        continue
-                    if scanned_files >= SEARCH_FILES or scanned_bytes >= SEARCH_BYTES:
-                        truncated = True
-                        break
-                    try:
-                        resolved_abs = resolve_file(site.files_root, kind, slug, rel)
-                    except PathRejected:
-                        continue
-                    body, large_css_used = _read_candidate_text(transport, resolved_abs, suffix)
-                    if body is None:
-                        continue
-                    encoded_len = len(body.encode("utf-8"))
-                    scanned_files += 1
-                    if large_css_used:
-                        scanned_bytes += min(encoded_len, MAX_FILE_BYTES)
-                    else:
-                        scanned_bytes += encoded_len
-                        if scanned_bytes > SEARCH_BYTES:
-                            truncated = True
-                            break
-                    scrubbed = _scrub_search_text(editor.scrub_text(site, body), extra_secrets)
-                    matched = _match_text_lines(
-                        rel,
-                        scrubbed,
+                    scanned_files, scanned_bytes, truncated = self._match_file_entry(
+                        site=site,
+                        transport=transport,
+                        kind=kind,
+                        slug=slug,
+                        rel=rel,
                         query=query,
                         compiled=compiled,
                         case_insensitive=case_insensitive,
                         context_lines=context_lines,
-                        remaining=SEARCH_HITS - len(hits),
+                        allowed_suffixes=allowed_suffixes,
+                        extra_secrets=extra_secrets,
+                        hits=hits,
+                        scanned_files=scanned_files,
+                        scanned_bytes=scanned_bytes,
                     )
-                    if large_css_used and matched:
-                        matched, css_truncated = _bound_css_hits(hits, matched)
-                        if css_truncated:
-                            truncated = True
-                    hits.extend(matched)
-                    if len(hits) >= SEARCH_HITS:
-                        truncated = True
+                    if truncated:
                         break
                 if truncated:
                     break

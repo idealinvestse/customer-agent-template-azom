@@ -1821,7 +1821,17 @@ def handle_search_component(tools: Any, ctx: ToolContext, arguments: dict[str, A
                     )
         return ToolOutput(payload, site_id=site_id)
 
-    if "kind" not in arguments or "slug" not in arguments:
+    if kind is None and slug is None:
+        kind = "theme"
+    if kind == "theme" and not slug:
+        _ed_s, site_s, denied_s = authorize_editor_site(tools.service, site_id, ctx.actor, write=False)
+        if denied_s is not None:
+            return tools._file_result(denied_s, site_id)
+        if site_s is not None:
+            resolved_theme, _parent, _live = resolve_active_theme(tools, site_id, ctx.actor, site_s)
+            if resolved_theme:
+                slug = resolved_theme
+    if not kind or not slug:
         err = error_payload("InvalidToolArguments")
         err["hint"] = (
             "Ange antingen plan_id (för att söka i arbetsytan) eller både kind och slug "
@@ -2215,6 +2225,27 @@ def handle_woo_overrides_audit(tools: Any, ctx: ToolContext, arguments: dict[str
         "ssh": ssh,
         "live_calls": bool(ssh or live_calls),
     }
+    try:
+        woo_res = tools.service.bridge_woo_config(site_obj.id, actor=ctx.actor)
+        woo_cfg = (woo_res.data or {}).get("woo_config") if woo_res.ok and isinstance(woo_res.data, dict) else None
+        if isinstance(woo_cfg, dict):
+            payload["woo_currency"] = str(
+                (woo_cfg.get("settings_summary") or {}).get("currency") or ""
+            )
+            payload["enabled_payment_gateways"] = [
+                {
+                    "id": str(gw.get("id") or ""),
+                    "title": str(gw.get("title") or gw.get("method_title") or ""),
+                }
+                for gw in (woo_cfg.get("payment_gateways") or [])
+                if isinstance(gw, dict) and gw.get("enabled")
+            ]
+            if isinstance(woo_cfg.get("checkout_flow"), dict):
+                payload["checkout_flow"] = dict(woo_cfg["checkout_flow"])
+            if (woo_res.data or {}).get("live_calls"):
+                payload["live_calls"] = True
+    except Exception as exc:
+        logger.debug("bridge_woo_config enrichment skipped for %s (%s)", site_obj.id, type(exc).__name__)
     return tools._file_result(WpOpsResult(True, "woo overrides audited", payload), site_id)
 
 

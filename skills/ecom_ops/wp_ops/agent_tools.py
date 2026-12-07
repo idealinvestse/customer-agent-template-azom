@@ -46,7 +46,7 @@ from ecom_ops.wp_ops.html_sanitize import (
 )
 from ecom_ops.wp_ops.models import Site, WpOpsResult
 from ecom_ops.wp_ops.pii import contains_real_pii, normalize_pii_text
-from ecom_ops.wp_ops.registry import load_sites, site_by_id
+from ecom_ops.wp_ops.registry import load_sites, paired_production_site, site_by_id
 from ecom_ops.wp_ops.service import WpOpsService
 from ecom_ops.wp_ops.tools.arg_normalizer import (
     RAW_CONTENT_ARG_KEYS as _RAW_CONTENT_ARG_KEYS,  # noqa: F401
@@ -788,6 +788,20 @@ class WpAgentTools:
             site_id = self._resolve_single_live_site(actor)
         if not isinstance(site_id, str) or not _SITE_ID.fullmatch(site_id):
             return self._site_required_error(actor)
+
+        resolved_workspace_site_id = ""
+        pid_arg = cleaned_args.get("plan_id")
+        if (
+            isinstance(pid_arg, str)
+            and _REVIEW_PLAN.fullmatch(pid_arg)
+            and spec.plan_kind != "fe"
+        ):
+            resolved_site = self._resolve_paired_prod_for_plan(site_id, pid_arg)
+            if resolved_site != site_id:
+                site_id = resolved_site
+                cleaned_args["site_id"] = resolved_site
+                resolved_workspace_site_id = resolved_site
+
         ctx = ToolContext(
             actor=actor,
             site_id=site_id,
@@ -799,9 +813,35 @@ class WpAgentTools:
             res_out = spec.handler(self, ctx, cleaned_args, ops=self._review_plans())
         else:
             res_out = spec.handler(self, ctx, cleaned_args)
+        if (
+            resolved_workspace_site_id
+            and isinstance(res_out.data, dict)
+            and res_out.data.get("ok") is True
+        ):
+            res_out.data["resolved_workspace_site_id"] = resolved_workspace_site_id
         return _enrich_invalid_tool_arguments(name, schema, res_out)
 
     # --- Preserved compatibility & monkeypatch delegation hooks ---
+
+    def _resolve_paired_prod_for_plan(self, site_id: str, plan_id: str) -> str:
+        """Resolve a staging-queried wr-* plan to its paired production site when absent on staging."""
+        try:
+            sites = load_sites(
+                getattr(self.service, "registry_path", None),
+                data_dir=getattr(self.service, "data_dir", None),
+            )
+            cur = site_by_id(sites, site_id)
+            if cur is None or cur.environment != "staging":
+                return site_id
+            plans = self._review_plans()
+            if plans.get(plan_id, site_id=site_id) is not None:
+                return site_id
+            prod = paired_production_site(sites, site_id)
+            if prod is not None and plans.get(plan_id, site_id=prod.id) is not None:
+                return prod.id
+        except Exception:
+            return site_id
+        return site_id
 
     def _site_model(self, site_id: str) -> Site | None:
         try:

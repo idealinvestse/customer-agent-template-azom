@@ -1732,6 +1732,22 @@ class InMemoryWpBridgeTransport:
                     "supports": ["products", "refunds"],
                 }
             ],
+            "checkout_flow": {
+                "checkout_page_id": 12,
+                "checkout_page_slug": "kasse",
+                "checkout_page_template": "page-checkout.php",
+                "checkout_has_blocks": False,
+                "order_received_endpoint": "order-received",
+                "klarna_checkout_active": True,
+                "funnel_builder_active": False,
+                "funnel_builder_thankyou_pages": [],
+                "thankyou_hooks": [
+                    {"hook": "woocommerce_thankyou", "priority": 10, "callback": "KCO_Templates::add_thankyou_page"},
+                ],
+                "tracking_plugins": [
+                    {"slug": "gtm4wp", "plugin_file": "duracelltomi-google-tag-manager/duracelltomi-google-tag-manager-for-wordpress.php", "active": True},
+                ],
+            },
             "tax_classes": [{"name": "Standard", "slug": "", "rate_count": 1}],
             "webhooks": [],
             "hpos": {

@@ -158,6 +158,9 @@
       {% if page_draft.get('title') %}
       <p class="text-sm font-semibold text-mist-100">{{ page_draft.get('title') }}</p>
       {% endif %}
+      <p class="text-xs text-warn" data-standalone-page-notice="true">
+        Fristående designutkast (page_draft) — skapar en separat sida och ändrar inte WooCommerces aktiva kassa-/orderbekräftelsemall.
+      </p>
       <dl class="grid gap-2 sm:grid-cols-2 lg:grid-cols-4 text-xs">
         {% if page_draft.get('slug') %}
         <div>

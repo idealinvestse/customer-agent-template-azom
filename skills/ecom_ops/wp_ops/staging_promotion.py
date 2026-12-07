@@ -2406,6 +2406,15 @@ class StagingPromotionService:
 
             now = self._now()
             primary_prod_change_id = prod_change_ids[0] if prod_change_ids else ""
+            prod_host = (urlparse(str(prod_site.canonical_url or "")).hostname or "").strip().lower()
+            stg_host = (urlparse(str(staging_site.canonical_url or "")).hostname or "").strip().lower()
+            shared_backup_host = bool(prod_host and stg_host and prod_host == stg_host)
+            shared_backup_domain_warning = bool(
+                sanitized_page is not None
+                and shared_backup_host
+                and target_page_status == "draft"
+                and str(sd.get("staging_page_status") or "").strip().lower() == "publish"
+            )
             promotion_record = {
                 "production_site_id": prod_site.id,
                 "staging_site_id": staging_site.id,
@@ -2427,6 +2436,7 @@ class StagingPromotionService:
                 "prod_page_status": prod_page_status,
                 "high_risk_warning": is_high_risk,
                 "high_risk_backup_change_id": hr_prod_backup_id,
+                "shared_backup_domain_warning": shared_backup_domain_warning,
             }
 
             with self.plans._locks(site_id, plan_id):
@@ -2514,11 +2524,17 @@ class StagingPromotionService:
                 "live_calls": live_calls,
                 "high_risk_warning": is_high_risk,
                 "high_risk_backup_change_id": hr_prod_backup_id,
+                "shared_backup_domain_warning": shared_backup_domain_warning,
             },
         )
         prod_msg = f"Promoverad till produktion {prod_site.id} ({', '.join(artifact_kinds)}, snapshot {primary_prod_change_id})."
         if is_high_risk and hr_prod_backup_id:
             prod_msg += f" Varning (hög risk): extra förhandsbackup {hr_prod_backup_id}."
+        if shared_backup_domain_warning:
+            prod_msg += (
+                " OBS: produktion och staging delar backupdomän — sidan uppdaterades som "
+                "status='draft' på samma instans (aktivera AZOM_WP_ALLOW_PROD_PAGE_PUBLISH=1 för att publicera vid promovering)."
+            )
         return ok_result(
             prod_msg,
             plan_id=plan_id,
@@ -2535,6 +2551,7 @@ class StagingPromotionService:
             live_calls=live_calls,
             high_risk_warning=is_high_risk,
             high_risk_backup_change_id=hr_prod_backup_id,
+            shared_backup_domain_warning=shared_backup_domain_warning,
         )
 
     def _record_high_risk_backup(
