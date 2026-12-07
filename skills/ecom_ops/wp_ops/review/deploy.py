@@ -65,8 +65,7 @@ def approve_staging(
         blocked = plans_obj._gate(plan, base_sha256, work_sha256)
         if blocked is not None:
             return blocked
-        if plan.get("risk") == "high":
-            return _fail("HighRiskBlocked", "Hög risk skrivs inte.", plan_id=plan_id, site_id=site_id)
+        is_high_risk = str(plan.get("risk") or "").lower() == "high"
         site, missing = plans_obj._site(site_id)
         if missing is not None:
             return missing
@@ -163,6 +162,29 @@ def approve_staging(
                 actions.append(("create", absolute, relative, data))
                 notes.append({"path": relative, "op": "created", "bytes": len(data), "sha256": _sha(data)})
 
+        from ecom_ops.wp_ops.change_ledger import (
+            ChangeLedger,
+            record_high_risk_pre_backup,
+            safe_record_change,
+        )
+
+        high_risk_backup_id = ""
+        if is_high_risk:
+            hr_row = record_high_risk_pre_backup(
+                ChangeLedger(data_dir=plans_obj.data_dir),
+                site_id=site_id,
+                environment=site.environment,
+                transport="local_mock",
+                actor=actor,
+                operation="approve_staging",
+                plan_id=plan_id,
+                target_ref=f"{plan.get('kind')}/{plan.get('slug')}",
+                file_entries=[{"path": str(n["path"]), "op": str(n["op"])} for n in notes],
+                before_files=before_files,
+                metadata={"base_sha256": base_sha256, "work_sha256": work_sha256},
+            )
+            high_risk_backup_id = str(hr_row["change_id"])
+
         applied_actions: list[tuple[str, str, str]] = []
         try:
             for action, absolute, relative, data in actions:
@@ -200,8 +222,6 @@ def approve_staging(
         plan["status"] = "staged"
         plan["label"] = "mock"
         plans_obj._replace(plan)
-        from ecom_ops.wp_ops.change_ledger import safe_record_change
-
         safe_record_change(
             data_dir=plans_obj.data_dir,
             site_id=site_id,
@@ -220,11 +240,16 @@ def approve_staging(
                 "slug": plan.get("slug"),
                 "base_sha256": base_sha256,
                 "work_sha256": work_sha256,
+                "high_risk_warning": is_high_risk,
+                "high_risk_backup_change_id": high_risk_backup_id,
             },
         )
     plans_obj._audit(actor, plan, "wp_review_staging", True, files=notes, label="mock")
+    msg = "Mockträdet uppdaterades."
+    if is_high_risk and high_risk_backup_id:
+        msg += f" Varning (hög risk): extra förhandsbackup {high_risk_backup_id}."
     return _ok(
-        "Mockträdet uppdaterades.",
+        msg,
         plan_id=plan_id,
         site_id=site_id,
         status="staged",
@@ -232,6 +257,8 @@ def approve_staging(
         label="mock",
         bytes_copied=False,
         backup_offsite=False,
+        high_risk_warning=is_high_risk,
+        high_risk_backup_change_id=high_risk_backup_id,
     )
 
 
@@ -518,8 +545,6 @@ def request_production(
         blocked = plans_obj._gate(plan, base_sha256, work_sha256)
         if blocked is not None:
             return blocked
-        if plan.get("risk") == "high":
-            return _fail("HighRiskBlocked", "Hög risk går inte till produktion.", plan_id=plan_id)
         plan["status"] = "production_review"
         for name in _UNREACHABLE:
             plan.pop(name, None)

@@ -25,7 +25,7 @@ from ecom_ops.integrations.wp.sftp_deploy_transport import (
 )
 from ecom_ops.rbac import Permission
 from ecom_ops.runtime_env import env_flag, staging_deploy_enabled, staging_first_required
-from ecom_ops.wp_ops.change_ledger import ChangeLedger
+from ecom_ops.wp_ops.change_ledger import ChangeLedger, record_high_risk_pre_backup
 from ecom_ops.wp_ops.config import data_dir_path, is_mock_mode
 from ecom_ops.wp_ops.file_paths import (
     resolve_file,
@@ -209,8 +209,8 @@ class DeployOrchestrator:
             evidence = self.plans._require_current_evidence(plan)
             if evidence is not None:
                 return evidence
-            if plan.get("risk") == "high":
-                return fail_result("HighRiskBlocked", "Hög risk deployas inte automatiskt.", executed=False)
+            is_high_risk = str(plan.get("risk") or "").lower() == "high"
+            high_risk_backup_id = str((extra_metadata or {}).get("high_risk_backup_change_id") or "").strip()
             plan_site, missing = self.plans._site(site_id)
             if missing is not None or plan_site is None:
                 return missing or fail_result("UnknownSite", "Okänd webbplats.", executed=False)
@@ -398,6 +398,21 @@ class DeployOrchestrator:
                                 bridge_result=dry_res,
                             )
 
+                    if is_high_risk and not high_risk_backup_id:
+                        hr_row = record_high_risk_pre_backup(
+                            self.ledger,
+                            site_id=site.id,
+                            environment=site.environment,
+                            transport="bridge",
+                            actor=actor,
+                            operation="deploy_workspace",
+                            plan_id=plan_id,
+                            target_ref=f"{kind}/{slug}",
+                            file_entries=file_entries,
+                            before_files=before_files,
+                            metadata={"base_sha256": base_sha256, "work_sha256": work_sha256},
+                        )
+                        high_risk_backup_id = str(hr_row["change_id"])
                     change_row = self.ledger.record_change(
                         site_id=site.id,
                         environment=site.environment,
@@ -417,6 +432,8 @@ class DeployOrchestrator:
                             "kind": kind,
                             "slug": slug,
                             "canary_paths": resolved_canary_paths,
+                            "high_risk_warning": is_high_risk,
+                            "high_risk_backup_change_id": high_risk_backup_id,
                             **dict(extra_metadata or {}),
                         },
                     )
@@ -567,10 +584,15 @@ class DeployOrchestrator:
                         "canary_paths": resolved_canary_paths,
                         "canary_results": canary_results,
                         "live_calls": client_obj.is_live,
+                        "high_risk_warning": is_high_risk,
+                        "high_risk_backup_change_id": high_risk_backup_id,
                     },
                 )
+                msg = f"Deployad via Azom Ops Bridge (snapshot {change_row['change_id']})."
+                if is_high_risk and high_risk_backup_id:
+                    msg += f" Varning (hög risk): extra förhandsbackup {high_risk_backup_id}."
                 return ok_result(
-                    f"Deployad via Azom Ops Bridge (snapshot {change_row['change_id']}).",
+                    msg,
                     plan_id=plan_id,
                     site_id=site.id,
                     change_id=change_row["change_id"],
@@ -581,6 +603,8 @@ class DeployOrchestrator:
                     canary_paths=resolved_canary_paths,
                     canary_results=canary_results,
                     bridge_result=res,
+                    high_risk_warning=is_high_risk,
+                    high_risk_backup_change_id=high_risk_backup_id,
                 )
 
             # mode == "sftp_deploy"
@@ -609,6 +633,21 @@ class DeployOrchestrator:
                     live_calls=False,
                 )
             sftp_live = not is_mock_mode()
+            if is_high_risk and not high_risk_backup_id:
+                hr_row = record_high_risk_pre_backup(
+                    self.ledger,
+                    site_id=site.id,
+                    environment=site.environment,
+                    transport="sftp_deploy",
+                    actor=actor,
+                    operation="deploy_workspace",
+                    plan_id=plan_id,
+                    target_ref=f"{kind}/{slug}",
+                    file_entries=file_entries,
+                    before_files=before_files,
+                    metadata={"base_sha256": base_sha256, "work_sha256": work_sha256},
+                )
+                high_risk_backup_id = str(hr_row["change_id"])
             try:
                 bundle_res = client_obj.atomic_apply_bundle(
                     sftp_changes,
@@ -676,6 +715,8 @@ class DeployOrchestrator:
                         "plan_site_id": site_id,
                         "kind": kind,
                         "slug": slug,
+                        "high_risk_warning": is_high_risk,
+                        "high_risk_backup_change_id": high_risk_backup_id,
                         **dict(extra_metadata or {}),
                     },
                 )
@@ -698,16 +739,23 @@ class DeployOrchestrator:
                     "transport": "sftp_deploy",
                     "live_calls": sftp_live,
                     "ledger_warning": ledger_warning,
+                    "high_risk_warning": is_high_risk,
+                    "high_risk_backup_change_id": high_risk_backup_id,
                 },
             )
+            msg = f"Deployad via *-wp-deployer SFTP (snapshot {change_id_val or 'varning'}).".strip()
+            if is_high_risk and high_risk_backup_id:
+                msg += f" Varning (hög risk): extra förhandsbackup {high_risk_backup_id}."
             return ok_result(
-                f"Deployad via *-wp-deployer SFTP (snapshot {change_id_val or 'varning'}).".strip(),
+                msg,
                 plan_id=plan_id,
                 site_id=site.id,
                 change_id=change_id_val,
                 transport="sftp_deploy",
                 executed=True,
                 live_calls=sftp_live,
+                high_risk_warning=is_high_risk,
+                high_risk_backup_change_id=high_risk_backup_id,
                 ledger_warning=ledger_warning,
             )
 

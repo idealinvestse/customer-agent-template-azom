@@ -2216,7 +2216,6 @@ def handle_workspace_run_checks(tools: Any, ctx: ToolContext, arguments: dict[st
     checks_ready = (
         status_val == "tests_passed"
         and check_run.get("published") is True
-        and risk != "high"
         and REVIEW_PLAN_RE.fullmatch(resolved_plan_id) is not None
         and (plan_row is None or plan_row.get("status") == "tests_passed")
     )
@@ -2309,6 +2308,8 @@ def handle_workspace_run_checks(tools: Any, ctx: ToolContext, arguments: dict[st
         "live_calls": preview_ok,
         "cached": bool(cdata.get("cached", False)),
         "page_draft_only": bool(cdata.get("page_draft_only", False)),
+        "risk": risk or "",
+        "high_risk_warning": str(risk or "").lower() == "high",
         "work_sha256": work_sha,
         "retryable": retryable,
         "non_retryable_reasons": non_retryable_reasons,

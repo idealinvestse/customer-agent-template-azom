@@ -699,11 +699,73 @@ def safe_record_change(data_dir: Path | None = None, **kwargs: Any) -> dict[str,
         return None
 
 
+HIGH_RISK_WARNING_SV = (
+    "Varning (hög risk): en extra förhandsbackup har sparats i Ändringsloggen före utförande."
+)
+
+
+def record_high_risk_pre_backup(
+    ledger: ChangeLedger,
+    *,
+    site_id: str,
+    environment: str,
+    transport: str,
+    actor: str,
+    operation: str,
+    plan_id: str,
+    target_ref: str,
+    file_entries: list[dict[str, Any]] | None = None,
+    before_files: dict[str, bytes] | None = None,
+    before_data: dict[str, Any] | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Record an immutable pre-execution backup snapshot in ChangeLedger for high-risk changes."""
+    clean_target = str(target_ref or "workspace").strip() or "workspace"
+    meta = {
+        "high_risk_warning": True,
+        "operation": str(operation or ""),
+        "plan_id": str(plan_id or ""),
+        **dict(metadata or {}),
+    }
+    if file_entries is not None:
+        snap_before = dict(before_files or {})
+        return ledger.record_change(
+            site_id=site_id,
+            environment=environment,
+            category="high_risk_backup",
+            transport=transport,
+            actor=actor,
+            summary=f"Extra högrisk-backup före {operation} ({plan_id})",
+            target_ref=f"{plan_id}:{clean_target}",
+            file_entries=file_entries,
+            before_files=snap_before,
+            after_files=snap_before,
+            status="backup_only",
+            metadata=meta,
+        )
+    snap_data = dict(before_data or {"plan_id": plan_id, "operation": operation})
+    return ledger.record_change(
+        site_id=site_id,
+        environment=environment,
+        category="high_risk_backup",
+        transport=transport,
+        actor=actor,
+        summary=f"Extra högrisk-backup före {operation} ({plan_id})",
+        target_ref=f"{plan_id}:{clean_target}",
+        before_data=snap_data,
+        after_data=snap_data,
+        status="backup_only",
+        metadata=meta,
+    )
+
+
 __all__ = [
     "BATCH_ID_RE",
     "CHANGE_ID_RE",
     "ChangeLedger",
+    "HIGH_RISK_WARNING_SV",
     "SnapshotStore",
+    "record_high_risk_pre_backup",
     "resolve_ledger_site_id",
     "safe_record_change",
     "valid_batch_id",

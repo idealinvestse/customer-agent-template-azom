@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import re
 from collections.abc import Callable
 from typing import Any
 
@@ -89,6 +90,12 @@ def _sanitize_staging_deploy(site_id: str, raw: object) -> dict[str, Any]:
         "canary_results": [dict(r) for r in (raw.get("canary_results") or []) if isinstance(r, dict)],
         "artifact_kinds": [str(k) for k in (raw.get("artifact_kinds") or []) if str(k).strip()],
         "safety_verified": raw.get("safety_verified") is True,
+        "high_risk_warning": raw.get("high_risk_warning") is True,
+        "high_risk_backup_change_id": (
+            str(raw.get("high_risk_backup_change_id") or "").strip()
+            if re.fullmatch(r"^chg-[a-f0-9]{12}$", str(raw.get("high_risk_backup_change_id") or "").strip())
+            else ""
+        ),
     }
 
 
@@ -130,6 +137,12 @@ def _sanitize_production_promotion(site_id: str, raw: object) -> dict[str, Any]:
         "prod_page_id": raw.get("prod_page_id"),
         "prod_page_url": safe_http_url(raw.get("prod_page_url")),
         "prod_page_status": str(raw.get("prod_page_status") or "").strip()[:30],
+        "high_risk_warning": raw.get("high_risk_warning") is True,
+        "high_risk_backup_change_id": (
+            str(raw.get("high_risk_backup_change_id") or "").strip()
+            if re.fullmatch(r"^chg-[a-f0-9]{12}$", str(raw.get("high_risk_backup_change_id") or "").strip())
+            else ""
+        ),
     }
 
 
@@ -444,7 +457,6 @@ def render_review(
         and bool(staging_approval.get("approved_by"))
         and str(staging_approval.get("approved_by") or "").strip().lower() != "agent"
         and not superseded_by
-        and plan.get("risk") != "high"
     )
     from ecom_ops.runtime_env import allow_prod_page_publish, staging_first_required
     from ecom_ops.wp_ops.staging_promotion import StagingPromotionService
@@ -461,7 +473,6 @@ def render_review(
         and staging_env_ready
         and plan_status in {"tests_passed", "staged", "staging_deployed"}
         and not superseded_by
-        and plan.get("risk") != "high"
     )
     can_staging_review = bool(
         is_human_reviewer
@@ -474,7 +485,6 @@ def render_review(
         and has_paired_staging
         and staging_approved_exact
         and not superseded_by
-        and plan.get("risk") != "high"
     )
 
     prod_page_publish_allowed = bool(allow_prod_page_publish())

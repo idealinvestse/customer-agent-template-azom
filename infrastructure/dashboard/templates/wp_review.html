@@ -391,12 +391,18 @@
             type="submit"
             data-review-action="deploy-staging"
             {% if not can_deploy_to_staging %}disabled aria-disabled="true"{% endif %}
-            data-confirm="Skicka {{ plan.plan_id }} till staging-kopian {{ paired_staging_id or '' }}?"
+            data-confirm="{% if plan.risk == 'high' %}VARNING (hög risk): En extra förhandsbackup sparas automatiskt i Ändringsloggen före utförande. Skicka {{ plan.plan_id }} till staging-kopian {{ paired_staging_id or '' }}?{% else %}Skicka {{ plan.plan_id }} till staging-kopian {{ paired_staging_id or '' }}?{% endif %}"
             data-confirm-title="Skicka till staging-kopia"
             data-confirm-ok="Skicka till staging"
             data-busy-label="Skickar till staging..."
           >Skicka till staging-kopia</button>
         </form>
+        {% if plan.risk == 'high' %}
+        <div class="az-callout az-callout-warn text-xs" role="alert" data-high-risk-warning="true">
+          <span class="mt-0.5 shrink-0">{{ icon('alert-triangle', 'sm') }}</span>
+          <div>Varning (hög risk): Ändringen berör känsliga delar. En extra förhandsbackup sparas automatiskt i Ändringsloggen före utförande.</div>
+        </div>
+        {% endif %}
         {% if not has_paired_staging %}
         <p class="text-xs text-warn">Webbplatsen saknar kopplad staging-kopia (<code class="az-code font-mono">staging_site_id</code>).</p>
         {% elif not can_deploy_to_staging %}
@@ -404,8 +410,6 @@
         <p class="text-xs text-teal-400" data-staging-deploy-hint="deployed">Redan promoverad till produktion</p>
           {% elif superseded_by %}
         <p class="text-xs text-warn" data-staging-deploy-hint="superseded">Ersatt av nyare plan ({{ superseded_by }}) — kan inte skickas till staging</p>
-          {% elif plan.risk == 'high' %}
-        <p class="text-xs text-warn" data-staging-deploy-hint="high_risk">Hög risk — kräver manuell hantering och kan inte auto-deployas</p>
           {% elif plan_st_low == 'staging_approved' %}
         <p class="text-xs text-teal-400" data-staging-deploy-hint="staging_approved">Redan godkänd på staging — redo för Steg 4 (Promovera till produktion)</p>
           {% elif plan_st_low not in ['tests_passed', 'staged', 'staging_deployed'] %}
@@ -446,6 +450,13 @@
               href="{{ url_for('wp_change_detail', site_id=staging_deploy.staging_site_id or paired_staging_id or plan.site_id, change_id=staging_deploy.change_id) }}"
               data-staging-change-id="{{ staging_deploy.change_id }}"
             >{{ staging_deploy.change_id }}</a>
+            {% endif %}
+            {% if staging_deploy.high_risk_backup_change_id %}
+            <a
+              class="az-badge az-badge-warn font-mono hover:underline"
+              href="{{ url_for('wp_change_detail', site_id=staging_deploy.staging_site_id or paired_staging_id or plan.site_id, change_id=staging_deploy.high_risk_backup_change_id) }}"
+              data-staging-high-risk-backup="{{ staging_deploy.high_risk_backup_change_id }}"
+            >Extra backup: {{ staging_deploy.high_risk_backup_change_id }}</a>
             {% endif %}
           </div>
           {% if staging_deploy.live_url %}
@@ -593,6 +604,13 @@
             {% if production_promotion.staging_change_id %}
             <span class="az-badge az-badge-neutral font-mono" data-linked-staging-change-id="{{ production_promotion.staging_change_id }}">Staging: {{ production_promotion.staging_change_id }}</span>
             {% endif %}
+            {% if production_promotion.high_risk_backup_change_id %}
+            <a
+              class="az-badge az-badge-warn font-mono hover:underline"
+              href="{{ url_for('wp_change_detail', site_id=production_promotion.production_site_id or plan.site_id, change_id=production_promotion.high_risk_backup_change_id) }}"
+              data-prod-high-risk-backup="{{ production_promotion.high_risk_backup_change_id }}"
+            >Extra backup: {{ production_promotion.high_risk_backup_change_id }}</a>
+            {% endif %}
             {% for ak in production_promotion.artifact_kinds %}
             {{ ui.status_badge('info', ak) }}
             {% endfor %}
@@ -644,12 +662,18 @@
               type="submit"
               data-review-action="promote-prod"
               {% if not can_promote_to_prod %}disabled aria-disabled="true"{% endif %}
-              data-confirm="Promovera staging-godkända {{ plan.plan_id }} till PRODUKTION ({{ plan.site_id }}) med automatiskt före-snapshot?"
+              data-confirm="{% if plan.risk == 'high' %}VARNING (hög risk): En extra förhandsbackup sparas automatiskt före produktionsdeploy. Promovera staging-godkända {{ plan.plan_id }} till PRODUKTION ({{ plan.site_id }})?{% else %}Promovera staging-godkända {{ plan.plan_id }} till PRODUKTION ({{ plan.site_id }}) med automatiskt före-snapshot?{% endif %}"
               data-confirm-title="Promovera till Produktion (Oscar)"
               data-confirm-ok="Promovera till produktion"
               data-busy-label="Promoverar..."
             >Promovera till produktion</button>
           </div>
+          {% if plan.risk == 'high' %}
+          <div class="az-callout az-callout-warn text-xs" role="alert" data-high-risk-warning="true">
+            <span class="mt-0.5 shrink-0">{{ icon('alert-triangle', 'sm') }}</span>
+            <div>Varning (hög risk): En extra förhandsbackup sparas automatiskt i Ändringsloggen före produktionsdeploy.</div>
+          </div>
+          {% endif %}
           {% if has_page_draft and prod_page_publish_allowed %}
           <label class="flex items-center gap-2 text-xs text-mist-200 cursor-pointer" data-prod-page-publish-opt="true">
             <input type="checkbox" name="publish_page" value="1" class="rounded border-ink-600 bg-ink-900" {% if not can_promote_to_prod %}disabled{% endif %} />
@@ -775,10 +799,16 @@
         </div>
       </div>
 
-      {% set can_deploy_live = (staging_approved_exact and not superseded_by and plan.risk != 'high') if (is_production_site and staging_first_required) else (plan.status in ['tests_passed', 'staged', 'production_review'] and not superseded_by and plan.risk != 'high') %}
+      {% set can_deploy_live = (staging_approved_exact and not superseded_by) if (is_production_site and staging_first_required) else (plan.status in ['tests_passed', 'staged', 'production_review'] and not superseded_by) %}
       <div class="az-subcard space-y-2.5" data-deploy-live-panel="true">
         <h3 class="text-xs font-semibold uppercase tracking-wider text-oscar-300">2. Kontrollerad deploy med snapshot</h3>
         <p class="az-muted text-xs">Deploy via <strong>Azom Ops Bridge</strong> eller <strong>*-wp-deployer SFTP</strong> med automatiskt före-snapshot i <a class="text-steel-300 hover:underline" href="{{ url_for('wp_changes', site_id=plan.site_id) }}">Ändringsloggen</a>.</p>
+        {% if plan.risk == 'high' %}
+        <div class="az-callout az-callout-warn text-xs" role="alert" data-high-risk-warning="true">
+          <span class="mt-0.5 shrink-0">{{ icon('alert-triangle', 'sm') }}</span>
+          <div>Varning (hög risk): Ändringen berör känsliga delar. En extra förhandsbackup sparas automatiskt i Ändringsloggen före utförande.</div>
+        </div>
+        {% endif %}
         {% if is_production_site and staging_first_required and not staging_approved_exact %}
         <p class="text-xs text-warn" data-deploy-live-staging-gate="true">Produktionssajt med staging-först aktiv: slutför Steg 2 &amp; Steg 3 i 4-stegsflödet ovan innan produktionsdeploy.</p>
         {% endif %}
@@ -796,7 +826,7 @@
             type="submit"
             data-review-action="deploy-live"
             {% if not can_deploy_live %}disabled aria-disabled="true"{% endif %}
-            data-confirm="Deploya {{ plan.plan_id }} med automatiskt före-snapshot och hälsokontroll?"
+            data-confirm="{% if plan.risk == 'high' %}VARNING (hög risk): En extra förhandsbackup sparas automatiskt före deploy. Deploya {{ plan.plan_id }} med automatiskt före-snapshot och hälsokontroll?{% else %}Deploya {{ plan.plan_id }} med automatiskt före-snapshot och hälsokontroll?{% endif %}"
             data-confirm-title="Deploya med snapshot"
             data-confirm-ok="Deploya"
             data-busy-label="Deployar..."
@@ -806,8 +836,6 @@
         <p class="text-xs text-warn">
           {% if superseded_by %}
             Ersatt av nyare plan ({{ superseded_by }}) — kan inte deployas.
-          {% elif plan.risk == 'high' %}
-            Hög risk — kräver manuell hantering och kan inte auto-deployas.
           {% elif plan_st_low == 'deployed' %}
             Redan promoverad till produktion.
           {% elif is_production_site and staging_first_required %}

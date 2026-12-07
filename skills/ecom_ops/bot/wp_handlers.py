@@ -625,6 +625,10 @@ def _handle_wpreview_stg_push(
         ]
         if preview_url:
             lines.append(f"Förhandsvisning på staging: {preview_url}")
+        if data.get("high_risk_warning") and data.get("high_risk_backup_change_id"):
+            lines.append(
+                f"⚠️ Hög risk — extra förhandsbackup sparad: {data['high_risk_backup_change_id']}"
+            )
         if staging_change_id:
             lines.append(f"Change Vault-ID (staging): {staging_change_id}")
         if artifact_kinds:
@@ -1262,11 +1266,11 @@ def handle_wp_plan_command(
         (is_prod_site and paired_staging_id)
         or (is_staging_site and site_id and not is_mock_mode())
     )
+    is_high_risk_plan = str(raw_plan.get("risk") or "").lower() == "high"
     if use_staging_mirror_push:
         staging_push_ready = bool(
             plan_status in {"tests_passed", "staged"}
             and has_deployable
-            and raw_plan.get("risk") != "high"
             and not raw_plan.get("superseded_by")
             and evidence_ok
         )
@@ -1286,6 +1290,10 @@ def handle_wp_plan_command(
                     allow_human_reviewers=False,
                     ttl_seconds=_STAGING_PUSH_TTL_SECONDS,
                 )
+                if is_high_risk_plan:
+                    lines.append(
+                        "⚠️ Varning (hög risk): en extra förhandsbackup sparas automatiskt i Ändringsloggen före utförande."
+                    )
                 return bot_reply(
                     "\n".join(lines),
                     actions=wp_staging_push_actions(plan_id, review_url=url),
@@ -1307,7 +1315,6 @@ def handle_wp_plan_command(
         and not already_pushed
         and not is_prod_site
         and plan_status == "tests_passed"
-        and raw_plan.get("risk") != "high"
         and not raw_plan.get("superseded_by")
         and evidence_ok
     )

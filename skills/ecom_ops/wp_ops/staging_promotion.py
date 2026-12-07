@@ -42,7 +42,7 @@ from ecom_ops.runtime_env import (
     staging_safety_required,
 )
 from ecom_ops.security import transliterate_nordic_slug
-from ecom_ops.wp_ops.change_ledger import ChangeLedger
+from ecom_ops.wp_ops.change_ledger import ChangeLedger, record_high_risk_pre_backup
 from ecom_ops.wp_ops.config import data_dir_path, is_mock_mode
 from ecom_ops.wp_ops.deploy_orchestrator import DeployOrchestrator, live_deploy_enabled
 from ecom_ops.wp_ops.file_policy import is_safe_pure_css_file
@@ -1411,12 +1411,9 @@ class StagingPromotionService:
                 evidence = self.plans._require_current_evidence(plan)
                 if evidence is not None:
                     return evidence
-                if plan.get("risk") == "high":
-                    return fail_result(
-                        "HighRiskBlocked",
-                        "Hög risk skickas inte automatiskt till staging.",
-                        executed=False,
-                    )
+                is_high_risk = str(plan.get("risk") or "").lower() == "high"
+                plan_kind = str(plan.get("kind") or "")
+                plan_slug = str(plan.get("slug") or "")
                 try:
                     root = workspace_root(self.data_dir, site_id, plan_id)
                 except ReviewError as exc:
@@ -1545,6 +1542,27 @@ class StagingPromotionService:
                         )
                     safety_verified = True
 
+            hr_backup_id = ""
+            if is_high_risk:
+                hr_backup_id = self._record_high_risk_backup(
+                    target_site=target_staging,
+                    operation="deploy_to_staging",
+                    plan_id=plan_id,
+                    plan_kind=plan_kind,
+                    plan_slug=plan_slug,
+                    root=root,
+                    code_ops=code_ops,
+                    page_draft=sanitized_page,
+                    product_edits=product_specs,
+                    transport=transport_mode,
+                    actor=actor,
+                    metadata={
+                        "source_site_id": site_id,
+                        "base_sha256": base_sha256,
+                        "work_sha256": work_sha256,
+                    },
+                )
+
             artifact_kinds: list[str] = []
             change_ids: list[str] = []
             primary_transport = ""
@@ -1576,6 +1594,8 @@ class StagingPromotionService:
                         "source_site_id": site_id,
                         "staging_site_id": target_staging.id,
                         "stage": "staging_deploy",
+                        "high_risk_warning": is_high_risk,
+                        "high_risk_backup_change_id": hr_backup_id,
                     },
                 )
                 if not code_res.ok:
@@ -1667,6 +1687,8 @@ class StagingPromotionService:
                 "staging_page_url": staging_page_url,
                 "staging_page_status": staging_page_status,
                 "safety_verified": safety_verified,
+                "high_risk_warning": is_high_risk,
+                "high_risk_backup_change_id": hr_backup_id,
             }
 
             with self.plans._locks(site_id, plan_id):
@@ -1728,10 +1750,18 @@ class StagingPromotionService:
                 "canary_ok": canary_ok,
                 "safety_verified": safety_verified,
                 "live_calls": live_calls,
+                "high_risk_warning": is_high_risk,
+                "high_risk_backup_change_id": hr_backup_id,
             },
         )
+        stg_msg = (
+            f"Deployad till staging-kopian {target_staging.id} ({', '.join(artifact_kinds)}). "
+            "Väntar på mänsklig granskning."
+        )
+        if is_high_risk and hr_backup_id:
+            stg_msg += f" Varning (hög risk): extra förhandsbackup {hr_backup_id}."
         return ok_result(
-            f"Deployad till staging-kopian {target_staging.id} ({', '.join(artifact_kinds)}). Väntar på mänsklig granskning.",
+            stg_msg,
             plan_id=plan_id,
             site_id=site_id,
             staging_site_id=target_staging.id,
@@ -1744,6 +1774,8 @@ class StagingPromotionService:
             product_results=product_results,
             executed=True,
             live_calls=live_calls,
+            high_risk_warning=is_high_risk,
+            high_risk_backup_change_id=hr_backup_id,
         )
 
     @_lock_timeout_guard
@@ -2133,12 +2165,9 @@ class StagingPromotionService:
                 evidence = self.plans._require_current_evidence(plan)
                 if evidence is not None:
                     return evidence
-                if plan.get("risk") == "high":
-                    return fail_result(
-                        "HighRiskBlocked",
-                        "Hög risk promoveras inte automatiskt till produktion.",
-                        executed=False,
-                    )
+                is_high_risk = str(plan.get("risk") or "").lower() == "high"
+                plan_kind = str(plan.get("kind") or "")
+                plan_slug = str(plan.get("slug") or "")
                 gate_err = check_staging_approval(
                     plan,
                     expected_staging_site_id=staging_site.id,
@@ -2242,6 +2271,28 @@ class StagingPromotionService:
             prod_page_status = ""
             draft_page_record: dict[str, Any] | None = None
 
+            hr_prod_backup_id = ""
+            if is_high_risk:
+                hr_prod_backup_id = self._record_high_risk_backup(
+                    target_site=prod_site,
+                    operation="promote_to_prod",
+                    plan_id=plan_id,
+                    plan_kind=plan_kind,
+                    plan_slug=plan_slug,
+                    root=root,
+                    code_ops=code_ops,
+                    page_draft=sanitized_page,
+                    product_edits=product_specs,
+                    transport=transport_mode,
+                    actor=actor,
+                    metadata={
+                        "staging_site_id": staging_site.id,
+                        "staging_change_id": staging_change_id,
+                        "base_sha256": base_sha256,
+                        "work_sha256": work_sha256,
+                    },
+                )
+
             # 1. Code files via DeployOrchestrator targeting production (verifies prod drift vs base_sha256)
             if code_ops:
                 dt_override = self._deploy_transport_for(prod_site, override=deploy_transport)
@@ -2263,6 +2314,8 @@ class StagingPromotionService:
                         "staging_change_id": staging_change_id,
                         "staging_approved_by": approved_by,
                         "stage": "production_promote",
+                        "high_risk_warning": is_high_risk,
+                        "high_risk_backup_change_id": hr_prod_backup_id,
                     },
                 )
                 if not code_res.ok:
@@ -2372,6 +2425,8 @@ class StagingPromotionService:
                 "prod_page_id": prod_page_id,
                 "prod_page_url": prod_page_url,
                 "prod_page_status": prod_page_status,
+                "high_risk_warning": is_high_risk,
+                "high_risk_backup_change_id": hr_prod_backup_id,
             }
 
             with self.plans._locks(site_id, plan_id):
@@ -2457,10 +2512,15 @@ class StagingPromotionService:
                 "transport": primary_transport,
                 "prod_page_status": prod_page_status,
                 "live_calls": live_calls,
+                "high_risk_warning": is_high_risk,
+                "high_risk_backup_change_id": hr_prod_backup_id,
             },
         )
+        prod_msg = f"Promoverad till produktion {prod_site.id} ({', '.join(artifact_kinds)}, snapshot {primary_prod_change_id})."
+        if is_high_risk and hr_prod_backup_id:
+            prod_msg += f" Varning (hög risk): extra förhandsbackup {hr_prod_backup_id}."
         return ok_result(
-            f"Promoverad till produktion {prod_site.id} ({', '.join(artifact_kinds)}, snapshot {primary_prod_change_id}).",
+            prod_msg,
             plan_id=plan_id,
             site_id=prod_site.id,
             staging_site_id=staging_site.id,
@@ -2473,7 +2533,63 @@ class StagingPromotionService:
             product_results=product_results,
             executed=True,
             live_calls=live_calls,
+            high_risk_warning=is_high_risk,
+            high_risk_backup_change_id=hr_prod_backup_id,
         )
+
+    def _record_high_risk_backup(
+        self,
+        *,
+        target_site: Site,
+        operation: str,
+        plan_id: str,
+        plan_kind: str,
+        plan_slug: str,
+        root: Path,
+        code_ops: list[tuple[str, str, bytes | None, bool]],
+        page_draft: dict[str, Any] | None,
+        product_edits: list[dict[str, Any]] | None,
+        transport: str,
+        actor: str,
+        metadata: dict[str, Any],
+    ) -> str:
+        """Record an immutable pre-execution backup snapshot before a high-risk deploy/promote."""
+        file_entries: list[dict[str, Any]] | None = None
+        before_files: dict[str, bytes] | None = None
+        before_data: dict[str, Any] | None = None
+        if code_ops:
+            file_entries = []
+            before_files = {}
+            for op, rel, _new_bytes, _in_base in code_ops:
+                mapped_op = "deleted" if op == "delete" else "updated"
+                base_file = root / "base" / rel
+                if base_file.is_file():
+                    before_files[rel] = base_file.read_bytes()
+                elif op != "delete":
+                    mapped_op = "created"
+                file_entries.append({"path": rel, "op": mapped_op})
+        else:
+            before_data = {
+                "plan_id": plan_id,
+                "target_site_id": target_site.id,
+                "page_draft_slug": str((page_draft or {}).get("slug") or ""),
+                "product_edits_count": len(product_edits or []),
+            }
+        row = record_high_risk_pre_backup(
+            self.ledger,
+            site_id=target_site.id,
+            environment=target_site.environment,
+            transport=str(transport or "auto"),
+            actor=actor,
+            operation=operation,
+            plan_id=plan_id,
+            target_ref=f"{plan_kind}/{plan_slug}" if plan_slug else "workspace",
+            file_entries=file_entries,
+            before_files=before_files,
+            before_data=before_data,
+            metadata=metadata,
+        )
+        return str(row["change_id"])
 
 
 __all__ = ["StagingPromotionService"]

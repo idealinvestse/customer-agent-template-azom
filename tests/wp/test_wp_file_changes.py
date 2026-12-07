@@ -27,6 +27,7 @@ from ecom_ops.wp_ops.agent_tools import (
     run_bounded_file_tool_loop,
     run_bounded_wp_tool_loop,
 )
+from ecom_ops.wp_ops.change_ledger import ChangeLedger, valid_change_id
 from ecom_ops.wp_ops.files import PathRejected, TransportError
 from ecom_ops.wp_ops.registry import load_sites
 from ecom_ops.wp_ops.service import WpOpsResult, WpOpsService
@@ -353,8 +354,17 @@ def test_woo_core_parent_theme_and_high_risk_stop_before_a_write(tmp_path, monke
     assert risky.ok is True
     assert risky.data["plan"]["risk"] == "high"
     staged = service.stage_file_plan(risky.data["plan"]["plan_id"], actor="oscar")
-    assert staged.data["error_class"] == "HighRiskBlocked"
-    assert path.read_bytes() == before
+    assert staged.ok is True
+    assert staged.data["high_risk_warning"] is True
+    backup_id = staged.data["high_risk_backup_change_id"]
+    assert valid_change_id(backup_id)
+    backup_row = ChangeLedger(data_dir=tmp_path).get_change("mock-staging", backup_id)
+    assert backup_row is not None
+    assert backup_row["category"] == "high_risk_backup"
+    assert backup_row["status"] == "backup_only"
+    assert backup_row["snapshot_verified"] is True
+    assert b"/* betalning */" in path.read_bytes()
+    assert b"/* betalning */" not in before
 
 
 def test_staging_local_tree_writes_and_production_does_not(tmp_path, monkeypatch):

@@ -524,7 +524,6 @@ def stage_plan_id(data: dict[str, Any]) -> str | None:
         data.get("approval_required") is True
         and data.get("executed") is False
         and data.get("environment") == "staging"
-        and data.get("risk") != "high"
         and isinstance(plan_id, str)
         and FILE_PLAN_RE.fullmatch(plan_id)
     ):

@@ -15,6 +15,7 @@ from _helpers import (
 )
 from _helpers import (
     clear_dashboard_password_env,
+    passing_catalog,
 )
 from _helpers import (
     dashboard_auth_headers as _auth,
@@ -181,14 +182,39 @@ def test_hash_risk_and_free_text_do_not_write(tmp_path: Path, monkeypatch):
     )
     assert risky.data["risk"] == "high"
     assert review_risk("shipping/rates.php", "order") == "high"
-    blocked = plans.approve_staging(
+    risky_id = risky.data["plan_id"]
+    untested = plans.approve_staging(
         "mock-staging",
-        risky.data["plan_id"],
+        risky_id,
         actor="oscar",
-        base_sha256=plans.show("mock-staging", risky.data["plan_id"], actor="oscar").data["plan"]["base_sha256"],
-        work_sha256=plans.show("mock-staging", risky.data["plan_id"], actor="oscar").data["plan"]["work_sha256"],
+        base_sha256=plans.show("mock-staging", risky_id, actor="oscar").data["plan"]["base_sha256"],
+        work_sha256=plans.show("mock-staging", risky_id, actor="oscar").data["plan"]["work_sha256"],
     )
-    assert blocked.data["error_class"] == "HighRiskBlocked"
+    assert untested.data["error_class"] == "TestsNotPassed"
+    risky_css = (
+        workspace_root(tmp_path / "data", "mock-staging", risky_id) / "work" / "style.css"
+    ).read_text(encoding="utf-8")
+    assert plans.patch_file(
+        "mock-staging",
+        risky_id,
+        "style.css",
+        risky_css,
+        risky_css + "\nbody { color: #222; }\n",
+        actor="oscar",
+    ).ok
+    monkeypatch.setattr("ecom_ops.wp_ops.review_plan.run_catalog", passing_catalog)
+    assert plans.run_checks("mock-staging", risky_id, actor="oscar").ok
+    risky_shown = plans.show("mock-staging", risky_id, actor="oscar").data["plan"]
+    risky_staged = plans.approve_staging(
+        "mock-staging",
+        risky_id,
+        actor="oscar",
+        base_sha256=risky_shown["base_sha256"],
+        work_sha256=risky_shown["work_sha256"],
+    )
+    assert risky_staged.ok is True
+    assert risky_staged.data["high_risk_warning"] is True
+    assert risky_staged.data["high_risk_backup_change_id"].startswith("chg-")
     assert plans.approve_staging(
         "mock-staging", plan_id, actor="agent", base_sha256=base, work_sha256=work
     ).data["error_class"] == "AccessDenied"

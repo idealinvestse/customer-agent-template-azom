@@ -1084,7 +1084,7 @@ class FileChangeOps:
                 return editor.fail_result(exc.error_class, transport_message(exc.error_class))
             if sha256_digest(current.encode()) != plan.get("before_digest"):
                 return editor.fail_result("StaleFile", "The file changed after the plan was created.")
-        advance = plan.get("risk") != "high"
+        advance = True
         if advance and plan.get("status") == "pending_review":
             self._set_status(plan_id, "validated", actor=actor)
         return WpOpsResult(
@@ -1097,6 +1097,7 @@ class FileChangeOps:
                 "site_id": site.id,
                 "environment": site.environment,
                 "risk": plan.get("risk"),
+                "high_risk_warning": plan.get("risk") == "high",
                 "advance": advance,
                 "isolated_execution": "not_available",
                 "executed": False,
@@ -1135,11 +1136,6 @@ class FileChangeOps:
             if not self._has_staging():
                 return editor.fail_result("StagingUnconfigured", "No staging site is registered.")
             return editor.fail_result("ProductionWriteDisabled", "Production file writes are disabled.")
-        if plan.get("risk") == "high":
-            return editor.fail_result(
-                "HighRiskBlocked",
-                "High-risk changes stop until an isolated check exists.",
-            )
         if plan.get("status") not in {"pending_review", "validated"}:
             return editor.fail_result("PlanNotPending", "Edit plan is not pending.")
         if plan_expired(plan, self._now()):
@@ -1204,6 +1200,7 @@ class FileChangeOps:
                 "site_id": site.id,
                 "environment": site.environment,
                 "risk": plan.get("risk"),
+                "high_risk_warning": plan.get("risk") == "high",
                 "live_calls": False,
             },
         )
@@ -1232,6 +1229,34 @@ class FileChangeOps:
                     before_bytes = transport.read_bytes(resolved)
                 except Exception:
                     before_bytes = None
+            rel_key = str(plan.get("relative_path") or resolved)
+            op_kind = "created" if plan.get("created") is True else "updated"
+            is_high_risk = plan.get("risk") == "high"
+            from ecom_ops.wp_ops.change_ledger import (
+                ChangeLedger,
+                record_high_risk_pre_backup,
+                safe_record_change,
+            )
+
+            high_risk_backup_id = ""
+            if is_high_risk:
+                hr_row = record_high_risk_pre_backup(
+                    ChangeLedger(data_dir=editor.store.path.parent),
+                    site_id=site.id,
+                    environment=site.environment,
+                    transport=editor.ledger_transport(site, transport),
+                    actor=actor,
+                    operation="stage_file_plan",
+                    plan_id=plan_id,
+                    target_ref=f"{plan.get('kind')}/{plan.get('slug')}/{rel_key}",
+                    file_entries=[{"path": rel_key, "op": op_kind}],
+                    before_files=({rel_key: before_bytes} if before_bytes is not None else {}),
+                    metadata={
+                        "before_digest": plan.get("before_digest"),
+                        "after_digest": plan.get("after_digest"),
+                    },
+                )
+                high_risk_backup_id = str(hr_row["change_id"])
             try:
                 if plan.get("created") is True:
                     transport.create_bytes(resolved, proposed.encode())
@@ -1247,10 +1272,6 @@ class FileChangeOps:
                 return editor.fail_result("DigestMismatch", "The written file does not match the plan.")
             self._set_status(plan_id, "staged", actor=actor)
             self.payloads.delete(plan_id)
-            from ecom_ops.wp_ops.change_ledger import safe_record_change
-
-            rel_key = str(plan.get("relative_path") or resolved)
-            op_kind = "created" if plan.get("created") is True else "updated"
             safe_record_change(
                 data_dir=editor.store.path.parent,
                 site_id=site.id,
@@ -1268,6 +1289,8 @@ class FileChangeOps:
                     "kind": plan.get("kind"),
                     "slug": plan.get("slug"),
                     "relative_path": rel_key,
+                    "high_risk_warning": is_high_risk,
+                    "high_risk_backup_change_id": high_risk_backup_id,
                     **editor.ledger_transport_meta(site, transport),
                 },
             )
@@ -1282,9 +1305,12 @@ class FileChangeOps:
                 plan_id=plan_id,
                 digest=str(plan.get("after_digest") or ""),
             )
+            msg = "staged"
+            if is_high_risk and high_risk_backup_id:
+                msg = f"staged (varning hög risk — extra förhandsbackup {high_risk_backup_id})"
             return WpOpsResult(
                 ok=True,
-                message="staged",
+                message=msg,
                 data={
                     "ok": True,
                     "status": "staged",
@@ -1294,6 +1320,8 @@ class FileChangeOps:
                     "executed": True,
                     "ssh": False,
                     "live_calls": False,
+                    "high_risk_warning": is_high_risk,
+                    "high_risk_backup_change_id": high_risk_backup_id,
                 },
             )
         finally:

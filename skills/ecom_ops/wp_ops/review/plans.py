@@ -1403,8 +1403,6 @@ class ReviewPlans:
             return False, status
         if plan.get("superseded_by"):
             return False, "ersatt av nyare plan"
-        if plan.get("risk") == "high":
-            return False, "hög risk blockerad"
         if plan.get("environment") != "staging":
             has_paired_staging = False
             site_id = str(plan.get("site_id") or "")
@@ -1425,6 +1423,8 @@ class ReviewPlans:
             return False, f"bevis saknas ({reason})"
         if changed_count is not None and changed_count == 0:
             return False, "inga ändringar"
+        if plan.get("risk") == "high":
+            return True, "redo för staging (varning: hög risk — extra backup tas automatiskt)"
         return True, "redo för staging"
 
     def _describe_row(

@@ -1107,7 +1107,10 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
                     isinstance(review_plan_row, dict)
                     and (not plan_status_val or plan_status_val in {"tests_passed", "staged"})
                     and not review_plan_row.get("superseded_by")
-                    and review_plan_row.get("risk") != "high"
+                )
+                is_high_risk_plan = (
+                    isinstance(review_plan_row, dict)
+                    and str(review_plan_row.get("risk") or "").lower() == "high"
                 )
                 if can_push_draft and plan_stageable:
                     preflight = staging_push_preflight(site_id)
@@ -1127,9 +1130,16 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
                             include_push_draft=False,
                             include_staging_push=True,
                         )
+                        push_text = text
+                        if is_high_risk_plan:
+                            push_text = (
+                                f"{text}\n\n"
+                                "⚠️ Varning (hög risk): en extra förhandsbackup sparas automatiskt "
+                                "i Ändringsloggen innan ändringen skickas."
+                            )
                         return _finish_reply(
                             bot_reply(
-                                text,
+                                push_text,
                                 actions=review_actions,
                                 needs_typing=True,
                                 **attachment_kwargs,

@@ -1743,3 +1743,83 @@ def test_deploy_to_staging_deterministic_gate_order_and_unprovisioned_before_uns
     )
     assert unsafe.ok is False
     assert unsafe.data["error_class"] == "StagingUnsafe"
+
+
+def test_high_risk_warns_and_takes_extra_backup_before_staging_and_prod_promotion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """High-risk plans never hard-block; they warn and capture an extra pre-execution backup snapshot."""
+    _setup_mock_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("AZOM_WP_STAGING_DEPLOY_ENABLED", "1")
+    monkeypatch.setenv("AZOM_WP_LIVE_DEPLOY_ENABLED", "1")
+    monkeypatch.setenv("AZOM_WP_BRIDGE_ENABLED", "1")
+    seed_mock_child_theme(tmp_path, site_id="mock-shop")
+    seed_mock_child_theme(tmp_path, site_id="mock-staging")
+
+    plans = ReviewPlans(data_dir=tmp_path, registry_path=MOCK_REGISTRY)
+    opened = plans.open(
+        "mock-shop",
+        "theme",
+        "azom-child",
+        actor="oscar",
+        summary="Checkout thankyou template tweak",
+        verified_theme=VerifiedTheme("azom-child", "parent-base"),
+    )
+    assert opened.ok is True
+    plan_id = opened.data["plan_id"]
+    patched = plans.patch_file(
+        "mock-shop",
+        plan_id,
+        "style.css",
+        ".btn { background: #111; color: #fff; }",
+        ".btn { background: #0a7; color: #fff; }",
+        actor="oscar",
+    )
+    assert patched.ok is True
+    assert plans.run_checks("mock-shop", plan_id, actor="oscar").ok is True
+    row = plans.get(plan_id, site_id="mock-shop")
+    assert row is not None
+    assert row["risk"] == "high"
+    base_sha = row["base_sha256"]
+    work_sha = row["work_sha256"]
+
+    ready, msg = plans.staging_readiness(row)
+    assert ready is True
+    assert "hög risk" in msg.lower()
+
+    svc = StagingPromotionService(data_dir=tmp_path, registry_path=MOCK_REGISTRY)
+    stg_res = svc.deploy_to_staging(
+        "mock-shop", plan_id, base_sha256=base_sha, work_sha256=work_sha, actor="oscar"
+    )
+    assert stg_res.ok is True
+    assert stg_res.data["high_risk_warning"] is True
+    stg_backup_id = stg_res.data["high_risk_backup_change_id"]
+    assert stg_backup_id.startswith("chg-")
+    assert "extra förhandsbackup" in stg_res.message.lower()
+
+    ledger = ChangeLedger(data_dir=tmp_path)
+    stg_backup = ledger.get_change("mock-staging", stg_backup_id)
+    assert stg_backup is not None
+    assert stg_backup["category"] == "high_risk_backup"
+    assert stg_backup["status"] == "backup_only"
+
+    app_res = svc.approve_staging_review(
+        "mock-shop", plan_id, work_sha256=work_sha, actor="jonatan", note="High risk reviewed on staging"
+    )
+    assert app_res.ok is True
+
+    prod_res = svc.promote_to_production(
+        "mock-shop", plan_id, base_sha256=base_sha, work_sha256=work_sha, actor="oscar"
+    )
+    assert prod_res.ok is True
+    assert prod_res.data["high_risk_warning"] is True
+    prod_backup_id = prod_res.data["high_risk_backup_change_id"]
+    assert prod_backup_id.startswith("chg-")
+    assert prod_backup_id != stg_backup_id
+    assert "extra förhandsbackup" in prod_res.message.lower()
+
+    prod_backup = ledger.get_change("mock-shop", prod_backup_id)
+    assert prod_backup is not None
+    assert prod_backup["category"] == "high_risk_backup"
+    assert prod_backup["status"] == "backup_only"
+

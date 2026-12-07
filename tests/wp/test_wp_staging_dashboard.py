@@ -772,14 +772,14 @@ def test_review_step2_hints_differentiate_states_and_strict_csp(
     assert re.search(r'data-review-action="deploy-live"[^>]*disabled', html_sup, re.S)
     _mutate_plan(**saved)
 
-    # (c) High-risk plan -> high_risk hint + buttons disabled
+    # (c) High-risk plan -> warns with extra backup notice and keeps deploy buttons ENABLED
     saved = _mutate_plan(risk="high")
     html_risk = client.get(review_url, headers=oscar).get_data(as_text=True)
     _assert_strict_csp(html_risk)
-    assert 'data-staging-deploy-hint="high_risk"' in html_risk
-    assert "Hög risk — kräver manuell hantering och kan inte auto-deployas" in html_risk
-    assert re.search(r'data-review-action="deploy-staging"[^>]*disabled', html_risk, re.S)
-    assert re.search(r'data-review-action="deploy-live"[^>]*disabled', html_risk, re.S)
+    assert 'data-high-risk-warning="true"' in html_risk
+    assert "extra förhandsbackup" in html_risk
+    assert "kan inte auto-deployas" not in html_risk
+    assert not re.search(r'data-review-action="deploy-staging"[^>]*disabled', html_risk, re.S)
     _mutate_plan(**saved)
 
     # (d) staging_approved -> ready for Step 4 hint (not tests_passed)
@@ -881,8 +881,17 @@ def test_review_staging_approved_exact_and_legacy_deploy_live_alignment(
     _assert_locked(lambda r: r["staging_approval"].update({"approved_by": "agent"}))
     # 6. superseded_by set
     _assert_locked(lambda r: r.update({"superseded_by": "wr-999999999999"}))
-    # 7. high risk
-    _assert_locked(lambda r: r.update({"risk": "high"}))
+    # 7. high risk does NOT lock promotion — it warns and still allows promoting with extra backup
+    store = json.loads(valid_store_text)
+    for row in store["plans"]:
+        if row["plan_id"] == pid:
+            row["risk"] = "high"
+    plans_path.write_text(json.dumps(store), encoding="utf-8")
+    html_hr = client.get(review_url, headers=oscar).get_data(as_text=True)
+    _assert_strict_csp(html_hr)
+    assert 'data-high-risk-warning="true"' in html_hr
+    assert not re.search(r'data-review-action="promote-prod"[^>]*disabled', html_hr, re.S)
+    plans_path.write_text(valid_store_text, encoding="utf-8")
 
 
 def test_dashboard_disables_staging_push_and_surfaces_unprovisioned_in_live_mode(
