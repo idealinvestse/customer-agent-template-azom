@@ -895,7 +895,7 @@ def build_file_outline(
                 "description": "Läsläge: 'content' (standard) eller 'outline' (kompakt strukturöversikt).",
             },
         },
-        "required": ["kind", "slug"],
+        "required": [],
         "additionalProperties": False,
     },
     outcome=read_budget_outcome("läsning", fallback="fil läst", with_truncated=True),
@@ -926,6 +926,23 @@ def handle_read_theme_plugin_file(
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
     want_outline = raw_outline or raw_mode == "outline"
 
+    if kind is None and not slug:
+        kind = "theme"
+    if kind == "theme" and not slug:
+        _ed_r, site_r, denied_r = authorize_editor_site(
+            tools.service,
+            site_id,
+            ctx.actor,
+            write=False,
+            extra_permission=Permission.WP_OPS_ADMIN,
+            action="wp_ops_file_read",
+        )
+        if denied_r is not None:
+            return tools._file_result(denied_r, site_id)
+        if site_r is not None:
+            resolved_theme, _parent, _live = resolve_active_theme(tools, site_id, ctx.actor, site_r)
+            if resolved_theme:
+                slug = resolved_theme
     if (
         not isinstance(kind, str)
         or kind not in _COMPONENT_KINDS
@@ -1848,6 +1865,23 @@ def handle_search_component(tools: Any, ctx: ToolContext, arguments: dict[str, A
             "(för att söka i ett installerat tema/plugin/MU-plugin)."
         )
         return ToolOutput(err, site_id)
+    if kind is None and not slug:
+        kind = "theme"
+    if kind == "theme" and not slug:
+        _ed_r, site_r, denied_r = authorize_editor_site(
+            tools.service,
+            site_id,
+            ctx.actor,
+            write=False,
+            extra_permission=Permission.WP_OPS_ADMIN,
+            action="wp_ops_file_read",
+        )
+        if denied_r is not None:
+            return tools._file_result(denied_r, site_id)
+        if site_r is not None:
+            resolved_theme, _parent, _live = resolve_active_theme(tools, site_id, ctx.actor, site_r)
+            if resolved_theme:
+                slug = resolved_theme
     if (
         not isinstance(kind, str)
         or kind not in _COMPONENT_KINDS
@@ -1952,6 +1986,13 @@ def handle_code_index(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -
         return ToolOutput(err, site_id)
     if "slug" in arguments and slug is not None and (not isinstance(slug, str) or not SLUG_RE.fullmatch(slug)):
         return ToolOutput(error_payload("InvalidFileTarget"), site_id)
+    if plan_id is None:
+        if kind is None and not slug:
+            kind = "theme"
+        if kind == "theme" and not slug:
+            resolved_theme, _parent, _live = resolve_active_theme(tools, site_id, ctx.actor, site_obj)
+            if resolved_theme:
+                slug = resolved_theme
     if plan_id is None and (not isinstance(kind, str) or not isinstance(slug, str)):
         err = error_payload("InvalidToolArguments")
         err["hint"] = (

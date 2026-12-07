@@ -692,6 +692,55 @@
         {% endif %}
       </div>
     </div>
+    {% if staging_deploy or production_promotion %}
+    <div class="az-subcard space-y-2.5" data-post-deploy-verification-card="true">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <h3 class="text-xs font-semibold uppercase tracking-wider text-mist-200">Post-deploy validering</h3>
+        <div class="flex flex-wrap items-center gap-2">
+          {% if last_post_deploy_verification %}
+            {% if last_post_deploy_verification.verdict == 'passed' %}
+              {{ ui.status_badge('ok', 'Godkänd (' ~ (last_post_deploy_verification.target or 'auto') ~ ')') }}
+            {% elif last_post_deploy_verification.verdict == 'warn' %}
+              {{ ui.status_badge('warn', 'Varning (' ~ (last_post_deploy_verification.target or 'auto') ~ ')') }}
+            {% else %}
+              {{ ui.status_badge('err', 'Fel (' ~ (last_post_deploy_verification.target or 'auto') ~ ')') }}
+            {% endif %}
+          {% else %}
+            {{ ui.status_badge('neutral', 'Ej körd ännu') }}
+          {% endif %}
+          {% if can_verify_deploy %}
+          <form
+            method="post"
+            action="{{ url_for('wp_review_verify_deploy', site_id=plan.site_id, plan_id=plan.plan_id) }}"
+            data-verify-deploy-form="true"
+          >
+            <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
+            <button
+              class="az-btn-secondary az-btn-sm"
+              type="submit"
+              data-review-action="verify-deploy"
+            >Validera deploy</button>
+          </form>
+          {% endif %}
+        </div>
+      </div>
+      {% if last_post_deploy_verification %}
+      <div class="flex flex-wrap items-center gap-2 text-xs text-mist-300 tabular-nums" data-post-deploy-verification-summary="true">
+        <span>Sajt: <span class="font-mono text-mist-100">{{ last_post_deploy_verification.target_site_id or plan.site_id }}</span></span>
+        <span>· Bridge: {{ 'OK' if last_post_deploy_verification.bridge_ok else ('FEL' if last_post_deploy_verification.bridge_ok is false else 'okänd') }}</span>
+        <span>· Kanarie: {{ last_post_deploy_verification.canary_passed }}/{{ last_post_deploy_verification.canary_total }} OK</span>
+        {% if last_post_deploy_verification.page_http_status %}
+        <span>· HTTP {{ last_post_deploy_verification.page_http_status }}</span>
+        {% elif last_post_deploy_verification.page_status %}
+        <span>· Sida: {{ last_post_deploy_verification.page_status }}</span>
+        {% endif %}
+        {% if last_post_deploy_verification.verified_at_fmt or last_post_deploy_verification.verified_at %}
+        <span>· {{ last_post_deploy_verification.verified_at_fmt or last_post_deploy_verification.verified_at }}{% if last_post_deploy_verification.verified_by %} ({{ last_post_deploy_verification.verified_by }}){% endif %}</span>
+        {% endif %}
+      </div>
+      {% endif %}
+    </div>
+    {% endif %}
   </section>
 
   {% if can_review %}

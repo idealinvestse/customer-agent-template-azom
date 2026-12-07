@@ -114,14 +114,25 @@ _TOOL_ALIASES: dict[str, dict[str, str]] = {
         "search": "query",
         "term": "query",
         "needle": "query",
+        "q": "query",
+        "text": "query",
+        "keyword": "query",
+        "regex": "query",
         "dir": "path",
         "subdir": "path",
         "folder": "path",
         "file": "path",
         "file_path": "path",
         "filename": "path",
+        "component_kind": "kind",
+        "type": "kind",
+        "component_slug": "slug",
         "ext": "extensions",
         "extension": "extensions",
+    },
+    "wp_staging_status": {
+        "plan_id": "verify_plan_id",
+        "target": "verify_target",
     },
     "wp_open_review_workspace": {
         "component_kind": "kind",
@@ -319,14 +330,9 @@ _APPLY_OP_ALIASES: dict[str, str] = {
 
 _CURATED_EXAMPLES: dict[str, dict[str, Any]] = {
     "wp_list_component_tree": {
-        "dir": "path",
-        "subdir": "path",
-        "folder": "path",
-        "component_kind": "kind",
-        "type": "kind",
-        "theme": "slug",
-        "theme_slug": "slug",
-        "component_slug": "slug",
+        "kind": "theme",
+        "slug": "child-theme",
+        "path": "woocommerce",
     },
     "wp_search_component": {"kind": "theme", "slug": "child-theme", "query": "woocommerce_before_shop_loop"},
     "wp_inspect_element": {"path": "/product-category/volvo/", "selector": ".products"},
@@ -579,6 +585,8 @@ def normalize_tool_arguments(
             if not cleaned.get("path"):
                 cleaned["path"] = raw_slug.strip().lstrip("/")
             cleaned.pop("slug", None)
+        if isinstance(cleaned.get("extensions"), list) and not cleaned["extensions"]:
+            cleaned.pop("extensions", None)
         if cleaned.get("plan_id") is not None and ("kind" in cleaned or "slug" in cleaned):
             if cleaned.get("kind") == "plugin" and cleaned.get("slug"):
                 cleaned.pop("plan_id", None)

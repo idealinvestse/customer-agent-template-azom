@@ -971,3 +971,64 @@ def test_dashboard_disables_staging_push_and_surfaces_unprovisioned_in_live_mode
     assert not re.search(r'data-review-action="deploy-staging"[^>]*disabled', rev_ready, re.S)
 
 
+
+
+
+def test_dashboard_auto_verifies_on_deploy_and_allows_verify_deploy_button(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dashboard auto-runs post-deploy verification after staging/prod deploy and exposes Validera deploy."""
+    meta: dict[str, str] = {}
+
+    def _seed(data_dir: Path) -> None:
+        meta.update(_seed_prod_code_plan(data_dir))
+
+    client = _setup_app(tmp_path, monkeypatch, seed_fn=_seed)
+    monkeypatch.setenv("AZOM_WP_STAGING_DEPLOY_ENABLED", "1")
+    monkeypatch.setenv("AZOM_WP_LIVE_DEPLOY_ENABLED", "1")
+    pid = meta["plan_id"]
+    base_sha = meta["base_sha"]
+    work_sha = meta["work_sha"]
+    review_url = f"/wp/mock-shop/reviews/{pid}"
+    monkeypatch.setenv("DASHBOARD_PASSWORD", "jonatan")
+    monkeypatch.setenv("DASHBOARD_OSCAR_PASSWORD", "oscar")
+    oscar = dashboard_auth_headers(client, "oscar")
+    jonatan = dashboard_auth_headers(client, "jonatan")
+
+    # 1. Oscar deploys to staging -> auto-verifies staging and renders post-deploy card
+    stg_resp = client.post(
+        f"{review_url}/deploy-staging",
+        data={"base_sha256": base_sha, "work_sha256": work_sha, "transport_mode": "auto"},
+        headers=oscar,
+    )
+    assert stg_resp.status_code == 200
+    stg_html = stg_resp.get_data(as_text=True)
+    _assert_strict_csp(stg_html)
+    assert 'data-post-deploy-verification-card="true"' in stg_html
+    assert 'data-review-action="verify-deploy"' in stg_html
+    assert "Godkänd (staging)" in stg_html
+
+    # 2. Jonatan approves staging -> promotes by Oscar -> auto-verifies production
+    app_resp = client.post(
+        f"{review_url}/staging-approve",
+        data={"work_sha256": work_sha, "note": "Verifierad"},
+        headers=jonatan,
+    )
+    assert app_resp.status_code == 200
+
+    prod_resp = client.post(
+        f"{review_url}/promote-prod",
+        data={"base_sha256": base_sha, "work_sha256": work_sha, "transport_mode": "auto"},
+        headers=oscar,
+    )
+    assert prod_resp.status_code == 200
+    prod_html = prod_resp.get_data(as_text=True)
+    _assert_strict_csp(prod_html)
+    assert "Godkänd (production)" in prod_html
+
+    # 3. Jonatan (read-only) can trigger read-only POST /verify-deploy cleanly
+    ver_resp = client.post(f"{review_url}/verify-deploy", headers=jonatan)
+    assert ver_resp.status_code == 200
+    ver_html = ver_resp.get_data(as_text=True)
+    _assert_strict_csp(ver_html)
+    assert "Godkänd (production)" in ver_html

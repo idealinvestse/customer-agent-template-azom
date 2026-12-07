@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import logging
 import re
 from typing import Any
 
@@ -32,6 +33,7 @@ _RESEARCH_RESULT_BYTE_CAPS: dict[str, int] = {
     "web_research_get": WEB_RESEARCH_GET_MAX_RESULT_BYTES,
 }
 _WR_PLAN_ID_RE = re.compile(r"^wr-[0-9a-f]{12}$")
+_LOG = logging.getLogger(__name__)
 
 
 def _web_search_outcome(data: dict[str, Any], _reads: int | None) -> str:
@@ -290,6 +292,37 @@ def handle_web_fetch_extract(tools: Any, ctx: ToolContext, arguments: dict[str, 
         require_permission(actor_obj, Permission.WEB_SEARCH)
     except AccessDenied:
         return _denied_output()
+    raw_url = arguments.get("url")
+    if isinstance(raw_url, str) and raw_url.strip().lower().startswith(("http://", "https://")):
+        try:
+            from urllib.parse import urlparse
+
+            from ecom_ops.integrations.wp.http_guard import allowed_site_hosts
+            from ecom_ops.wp_ops.registry import load_sites
+
+            parsed = urlparse(raw_url.strip())
+            req_host = (parsed.hostname or "").strip().lower().rstrip(".")
+            if req_host:
+                reg_path = getattr(getattr(tools, "service", None), "registry_path", None)
+                d_dir = getattr(getattr(tools, "service", None), "data_dir", None)
+                for site in load_sites(reg_path, data_dir=d_dir):
+                    site_host = (urlparse(str(site.canonical_url or "")).hostname or "").strip().lower().rstrip(".")
+                    if site_host and req_host in allowed_site_hosts(site_host):
+                        path = parsed.path or "/"
+                        if not path.startswith("/"):
+                            path = f"/{path}"
+                        err = error_payload("UseWordPressTool")
+                        err["site_id"] = site.id
+                        err["recovery_tool"] = "wp_fetch_page_html"
+                        err["hint"] = (
+                            f"URL:en tillhör den registrerade WordPress-sajten '{site.id}'. "
+                            f"Använd inte web_fetch_extract på Azoms egna sajter — använd i stället "
+                            f"wp_fetch_page_html(site_id='{site.id}', path='{path}'), wp_inspect_element "
+                            f"eller wp_staging_status(site_id='{site.id}', verify_plan_id='wr-...')."
+                        )
+                        return ToolOutput(err, site_id=site.id)
+        except Exception as exc:
+            _LOG.debug("web_fetch_extract site host check skipped (%s)", type(exc).__name__)
     return _run_research_facade("web_fetch_extract", tools, ctx, arguments)
 
 

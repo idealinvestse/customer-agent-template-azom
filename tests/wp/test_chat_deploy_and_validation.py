@@ -523,3 +523,150 @@ def test_failed_verify_callback_records_action_outcome_false(
     sess = (cstore.get(100) or {}).get("session") or {}
     assert sess["last_action_outcome"]["action"] == "wpreview:verify"
     assert sess["last_action_outcome"]["ok"] is False
+
+
+
+def test_arg_normalizer_curated_examples_and_aliases(
+    tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ecom_ops.wp_ops.tools.arg_normalizer import _CURATED_EXAMPLES, normalize_tool_arguments
+    from ecom_ops.wp_ops.tools.registry import TOOL_REGISTRY
+
+    _setup_env(tmp_path, monkeypatch)  # type: ignore[arg-type]
+
+    tree_ex = _CURATED_EXAMPLES["wp_list_component_tree"]
+    tree_schema = TOOL_REGISTRY["wp_list_component_tree"].schema
+    norm_tree = normalize_tool_arguments(
+        "wp_list_component_tree", tree_ex, schema=tree_schema
+    )
+    assert set(norm_tree).issubset(set(tree_schema["properties"]))
+    assert norm_tree["kind"] == "theme"
+
+    search_schema = TOOL_REGISTRY["wp_search_component"].schema
+    norm_search = normalize_tool_arguments(
+        "wp_search_component",
+        {
+            "component_kind": "theme",
+            "component_slug": "azom-child",
+            "q": "btn",
+            "extensions": [],
+        },
+        schema=search_schema,
+    )
+    assert norm_search == {"kind": "theme", "slug": "azom-child", "query": "btn"}
+
+    stg_schema = TOOL_REGISTRY["wp_staging_status"].schema
+    norm_stg = normalize_tool_arguments(
+        "wp_staging_status",
+        {"site_id": "mock-shop", "plan_id": "wr-abcdef012345", "target": "production"},
+        schema=stg_schema,
+    )
+    assert norm_stg == {
+        "site_id": "mock-shop",
+        "verify_plan_id": "wr-abcdef012345",
+        "verify_target": "production",
+    }
+
+
+def test_read_theme_file_and_code_index_auto_resolve_active_theme(
+    tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from _helpers import seed_mock_child_theme
+
+    from ecom_ops.wp_ops.agent_tools import WpAgentTools
+    from ecom_ops.wp_ops.service import WpOpsService
+
+    _setup_env(tmp_path, monkeypatch)  # type: ignore[arg-type]
+    seed_mock_child_theme(tmp_path, site_id="mock-shop")  # type: ignore[arg-type]
+    monkeypatch.setattr(
+        "ecom_ops.wp_ops.tools.components.resolve_active_theme",
+        lambda tools, site_id, actor, site_obj, **kw: ("azom-child", "parent-base", False),
+    )
+
+    tools = WpAgentTools(service=WpOpsService(data_dir=tmp_path, registry_path=MOCK_REGISTRY))  # type: ignore[arg-type]
+
+    # Oscar can read active theme file without specifying kind/slug
+    read_out = tools.execute(
+        "wp_read_theme_plugin_file",
+        {"site_id": "mock-shop", "path": "style.css"},
+        actor="oscar",
+    )
+    assert read_out.data["ok"] is True, read_out.data
+    assert ".btn" in read_out.data["content"]
+
+    # Jonatan is still denied before reading/leaking active theme files
+    jonatan_out = tools.execute(
+        "wp_read_theme_plugin_file",
+        {"site_id": "mock-shop", "path": "style.css"},
+        actor="jonatan",
+    )
+    assert jonatan_out.data["ok"] is False
+    assert jonatan_out.data["error_class"] == "AccessDenied"
+
+    # wp_code_index resolves active theme when kind/slug omitted
+    idx_out = tools.execute(
+        "wp_code_index",
+        {"site_id": "mock-shop"},
+        actor="oscar",
+    )
+    assert idx_out.data["ok"] is True, idx_out.data
+    assert idx_out.data["kind"] == "theme"
+    assert idx_out.data["slug"] == "azom-child"
+
+
+def test_web_fetch_extract_redirects_registered_wp_site_urls(
+    tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ecom_ops.wp_ops.agent_tools import WpAgentTools
+    from ecom_ops.wp_ops.service import WpOpsService
+
+    _setup_env(tmp_path, monkeypatch)  # type: ignore[arg-type]
+    tools = WpAgentTools(service=WpOpsService(data_dir=tmp_path, registry_path=MOCK_REGISTRY))  # type: ignore[arg-type]
+    out = tools.execute(
+        "web_fetch_extract",
+        {"url": "https://mock-staging.example.test/webshop/"},
+        actor="oscar",
+    )
+    assert out.data["ok"] is False
+    assert out.data["error_class"] == "UseWordPressTool"
+    assert out.data["recovery_tool"] == "wp_fetch_page_html"
+    assert out.data["site_id"] == "mock-staging"
+
+
+def test_wp_staging_status_surfaces_recent_deployed_and_live_verification(
+    tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ecom_ops.wp_ops.agent_tools import WpAgentTools
+    from ecom_ops.wp_ops.service import WpOpsService
+
+    _setup_env(tmp_path, monkeypatch)  # type: ignore[arg-type]
+    monkeypatch.setenv("AZOM_WP_STAGING_DEPLOY_ENABLED", "1")
+    monkeypatch.setenv("AZOM_WP_LIVE_DEPLOY_ENABLED", "1")
+
+    _, plan_id, base_sha, work_sha = _seed_prod_plan(tmp_path, with_page_draft=False)  # type: ignore[arg-type]
+    promo = StagingPromotionService(data_dir=tmp_path, registry_path=MOCK_REGISTRY)  # type: ignore[arg-type]
+    assert promo.deploy_to_staging(
+        "mock-shop", plan_id, base_sha256=base_sha, work_sha256=work_sha, actor="oscar"
+    ).ok
+    assert promo.approve_staging_review(
+        "mock-shop", plan_id, work_sha256=work_sha, actor="jonatan", note="OK"
+    ).ok
+    assert promo.promote_to_production(
+        "mock-shop", plan_id, base_sha256=base_sha, work_sha256=work_sha, actor="oscar"
+    ).ok
+
+    tools = WpAgentTools(service=WpOpsService(data_dir=tmp_path, registry_path=MOCK_REGISTRY))  # type: ignore[arg-type]
+    # Natural-language plan_id alias triggers verify_plan_id
+    out = tools.execute(
+        "wp_staging_status",
+        {"site_id": "mock-shop", "plan_id": plan_id},
+        actor="jonatan",
+    )
+    assert out.data["ok"] is True, out.data
+    recent = out.data["recent_deployed"]
+    assert any(row["plan_id"] == plan_id for row in recent)
+    dep_ver = out.data["deployment_verification"]
+    assert dep_ver is not None
+    assert dep_ver["verdict"] == "passed"
+    assert dep_ver["target"] == "production"
+    assert dep_ver["canary_passed"] == dep_ver["canary_total"]

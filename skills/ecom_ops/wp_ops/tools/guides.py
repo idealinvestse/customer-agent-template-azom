@@ -30,7 +30,7 @@ WP_DRIFT_TOOL_GUIDE = (
     "- wp_list_sites() — registrerade sajter (site_id måste komma härifrån eller kontexten)\n"
     "- wp_site_status(site_id?) / wp_backup_status(site_id?) / wp_security_findings(site_id?)\n"
     "- wp_list_open_operations(site_id?)\n"
-    "- wp_bridge_health(site_id?) / wp_staging_status(site_id?, component_kind?, component_slug?) / wp_vps_health(site_id?) / wp_list_translations(site_id?, post_id?) / wp_change_history(site_id?, limit?, category?)\n"
+    "- wp_bridge_health(site_id?) / wp_staging_status(site_id?, component_kind?, component_slug?, verify_plan_id?) / wp_vps_health(site_id?) / wp_list_translations(site_id?, post_id?) / wp_change_history(site_id?, limit?, category?)\n"
     "- wp_plugin_inventory(site_id?, include_updates?, include_wporg?) / wp_mu_plugins_and_dropins(site_id?)\n"
     "- wp_seo_audit(site_id?, scope?: site|technical|page|product|media|links|cannibalization|gsc|parity|deep_crawl)\n"
     "- wp_shop_intel_status(site_id?) / wp_shop_intel_query(site_id?, domain?, query?) / wp_shop_intel_security_audit(site_id?)\n"
@@ -102,9 +102,9 @@ _GUIDE_SEC_4 = (
 _GUIDE_SEC_5_HEADER = "5. QA, staging & enfils-plan (fe-[a-f0-9]{12}):\n"
 _GUIDE_SEC_5_HEADER_NO_FE = "5. QA & staging:\n"
 _GUIDE_SEC_5_QA = (
-    "- wp_workspace_static_checks / wp_workspace_run_checks / wp_staging_status "
-    "(4-stegs staging-kopia: wpreview:stg_push:wr-... -> sign-off -> Oscar i Dashboard/CLI; "
-    "kör ej om wp_workspace_run_checks på oförändrad work_sha256/unavailable miljö)\n"
+    "- wp_workspace_static_checks / wp_workspace_run_checks / wp_staging_status(verify_plan_id?) "
+    "(4-stegs staging: stg_push -> stg_ok -> /wp promote & /wp verify; "
+    "kör ej om run_checks på oförändrad sha256/unavailable)\n"
 )
 _GUIDE_SEC_5_FE = "- wp_propose_file_diff / wp_propose_new_file(kind, slug, path, new_text, base_sha256, summary?) / wp_validate_plan (wpfile:stage:fe-...)\n"
 _GUIDE_SEC_5 = _GUIDE_SEC_5_HEADER + _GUIDE_SEC_5_QA + _GUIDE_SEC_5_FE

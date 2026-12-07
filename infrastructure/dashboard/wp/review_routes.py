@@ -99,6 +99,36 @@ def _sanitize_staging_deploy(site_id: str, raw: object) -> dict[str, Any]:
     }
 
 
+def _sanitize_post_deploy_verification(site_id: str, raw: object) -> dict[str, Any]:
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    verdict = str(raw.get("verdict") or "").strip().lower()
+    if verdict not in {"passed", "warn", "failed"}:
+        verdict = "warn"
+    raw_http = raw.get("page_http_status")
+    page_http = raw_http if isinstance(raw_http, int) else None
+    return {
+        "verdict": verdict,
+        "target": str(raw.get("target") or "").strip()[:24],
+        "target_site_id": str(raw.get("target_site_id") or "").strip()[:64],
+        "bridge_ok": raw.get("bridge_ok") if isinstance(raw.get("bridge_ok"), bool) else None,
+        "canary_passed": int(raw.get("canary_passed") or 0),
+        "canary_total": int(raw.get("canary_total") or 0),
+        "page_status": str(raw.get("page_status") or "").strip()[:24],
+        "page_http_status": page_http,
+        "page_check_status": str(raw.get("page_check_status") or "").strip()[:32],
+        "change_id": (
+            str(raw.get("change_id") or "").strip()
+            if re.fullmatch(r"^chg-[a-f0-9]{12}$", str(raw.get("change_id") or "").strip())
+            else ""
+        ),
+        "snapshot_recorded": bool(raw.get("snapshot_recorded")),
+        "verified_at": str(raw.get("verified_at") or "").strip()[:40],
+        "verified_at_fmt": _fmt_dt(raw.get("verified_at")),
+        "verified_by": scrub_posted(site_id, str(raw.get("verified_by") or "").strip())[:60],
+    }
+
+
 def _sanitize_staging_approval(site_id: str, raw: object) -> dict[str, Any]:
     if not isinstance(raw, dict) or not raw:
         return {}
@@ -143,6 +173,36 @@ def _sanitize_production_promotion(site_id: str, raw: object) -> dict[str, Any]:
             if re.fullmatch(r"^chg-[a-f0-9]{12}$", str(raw.get("high_risk_backup_change_id") or "").strip())
             else ""
         ),
+    }
+
+
+def _sanitize_post_deploy_verification(site_id: str, raw: object) -> dict[str, Any]:
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    verdict = str(raw.get("verdict") or "").strip().lower()
+    if verdict not in {"passed", "warn", "failed"}:
+        verdict = "warn"
+    raw_http = raw.get("page_http_status")
+    page_http = raw_http if isinstance(raw_http, int) else None
+    return {
+        "verdict": verdict,
+        "target": str(raw.get("target") or "").strip()[:24],
+        "target_site_id": str(raw.get("target_site_id") or "").strip()[:64],
+        "bridge_ok": raw.get("bridge_ok") if isinstance(raw.get("bridge_ok"), bool) else None,
+        "canary_passed": int(raw.get("canary_passed") or 0),
+        "canary_total": int(raw.get("canary_total") or 0),
+        "page_status": str(raw.get("page_status") or "").strip()[:24],
+        "page_http_status": page_http,
+        "page_check_status": str(raw.get("page_check_status") or "").strip()[:32],
+        "change_id": (
+            str(raw.get("change_id") or "").strip()
+            if re.fullmatch(r"^chg-[a-f0-9]{12}$", str(raw.get("change_id") or "").strip())
+            else ""
+        ),
+        "snapshot_recorded": bool(raw.get("snapshot_recorded")),
+        "verified_at": str(raw.get("verified_at") or "").strip()[:40],
+        "verified_at_fmt": _fmt_dt(raw.get("verified_at")),
+        "verified_by": scrub_posted(site_id, str(raw.get("verified_by") or "").strip())[:60],
     }
 
 
@@ -501,7 +561,8 @@ def render_review(
             "message": str(getattr(result_obj, "message", "") or ""),
             "error_class": effective_err,
             "production_untouched": (
-                action_name in {"production", "deploy_staging", "staging_approve", "staging_reject"}
+                action_name
+                in {"production", "deploy_staging", "staging_approve", "staging_reject", "verify_deploy"}
                 or effective_err in _PROD_UNTOUCHED_ERRORS
             ),
         }
@@ -538,6 +599,12 @@ def render_review(
             staging_deploy=staging_deploy,
             staging_approval=staging_approval,
             production_promotion=production_promotion,
+            last_post_deploy_verification=_sanitize_post_deploy_verification(
+                site_id, plan.get("last_post_deploy_verification")
+            ),
+            can_verify_deploy=bool(
+                can_read_wp() and (staging_deploy or production_promotion)
+            ),
             staging_approved_exact=staging_approved_exact,
             staging_preflight=staging_preflight,
             can_deploy_to_staging=can_deploy_to_staging,
@@ -861,6 +928,13 @@ def register_review_routes(app: Flask) -> None:
         if blocked is not None:
             return blocked
         data = result.data or {}
+        if result.ok and data.get("executed") is True:
+            try:
+                svc.verify_deployment(
+                    site_id, plan_id, target="staging", actor=g.actor["name"]
+                )
+            except Exception as exc:
+                _log.debug("Auto post-staging verify skipped (%s)", type(exc).__name__)
         return render_review(
             site_id,
             plan_id,
@@ -971,6 +1045,13 @@ def register_review_routes(app: Flask) -> None:
         if blocked is not None:
             return blocked
         data = result.data or {}
+        if result.ok and data.get("executed") is True:
+            try:
+                svc.verify_deployment(
+                    site_id, plan_id, target="production", actor=g.actor["name"]
+                )
+            except Exception as exc:
+                _log.debug("Auto post-prod verify skipped (%s)", type(exc).__name__)
         return render_review(
             site_id,
             plan_id,
@@ -978,6 +1059,31 @@ def register_review_routes(app: Flask) -> None:
             result=data,
             result_obj=result,
             action_name="promote_prod",
+        )
+
+    @app.route("/wp/<site_id>/reviews/<plan_id>/verify-deploy", methods=["POST"])
+    @_auth_required
+    def wp_review_verify_deploy(site_id: str, plan_id: str):
+        if not SITE_ID_RE.fullmatch(str(site_id or "")) or not REVIEW_ID_RE.fullmatch(str(plan_id or "")):
+            return Response("Okänd plan", 404)
+        if not can_read_wp():
+            return Response("Saknar behörighet", 403)
+        result = wp_service().verify_deployment(
+            site_id, plan_id, target="auto", actor=g.actor["name"]
+        )
+        data = result.data or {}
+        err_cls = str(data.get("error_class") or "")
+        if err_cls == "AccessDenied":
+            return Response("Saknar behörighet", 403)
+        if err_cls in {"UnknownSite", "UnknownPlan"}:
+            return Response(result.message or "Okänd plan", 404)
+        return render_review(
+            site_id,
+            plan_id,
+            error_class=err_cls,
+            result=data,
+            result_obj=result,
+            action_name="verify_deploy",
         )
 
     @app.route("/wp/<site_id>/reviews/<plan_id>/artifact/<name>")

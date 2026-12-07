@@ -1260,6 +1260,7 @@ class StagingPromotionService:
         all_plans = self.plans._load()
         pending_review: list[dict[str, Any]] = []
         ready_promote: list[dict[str, Any]] = []
+        recent_deployed_raw: list[dict[str, Any]] = []
         for raw in all_plans:
             if str(raw.get("site_id") or "") not in relevant_ids:
                 continue
@@ -1270,6 +1271,18 @@ class StagingPromotionService:
                 pending_review.append(public_plan(raw))
             elif st == "staging_approved":
                 ready_promote.append(public_plan(raw))
+            elif st == "deployed":
+                recent_deployed_raw.append(public_plan(raw))
+
+        recent_deployed_raw.sort(
+            key=lambda row: str(
+                (row.get("production_promotion") or {}).get("promoted_at")
+                or row.get("created_at")
+                or ""
+            ),
+            reverse=True,
+        )
+        recent_deployed = recent_deployed_raw[:5]
 
         return ok_result(
             "Staging-status hämtad.",
@@ -1292,6 +1305,7 @@ class StagingPromotionService:
             parity=parity,
             pending_staging_review=pending_review,
             ready_for_promotion=ready_promote,
+            recent_deployed=recent_deployed,
             gates={
                 "mock_mode": mock_mode,
                 "staging_first_required": staging_first_required(),

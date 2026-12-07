@@ -6,13 +6,24 @@ from typing import Any
 
 from ecom_ops.wp_ops.change_ledger import BATCH_ID_RE, valid_batch_id
 from ecom_ops.wp_ops.tools.registry import count_outcome, register_tool, status_outcome
-from ecom_ops.wp_ops.tools.types import INTEL_SLUG_RE, SITE_ID_RE, ToolContext, ToolOutput
+from ecom_ops.wp_ops.tools.types import (
+    INTEL_SLUG_RE,
+    REVIEW_PLAN_RE,
+    SITE_ID_RE,
+    ToolContext,
+    ToolOutput,
+)
 from ecom_ops.wp_ops.tools.validation import error_payload, safe_failure, short_text
 
 _PARITY_COMPONENT_KINDS = frozenset({"theme", "plugin", "mu_plugin"})
 
 
 def _staging_status_outcome(data: dict[str, Any], _reads: int | None) -> str:
+    dep_ver = data.get("deployment_verification")
+    if isinstance(dep_ver, dict) and dep_ver.get("verdict"):
+        verdict = short_text(dep_ver.get("verdict"), 16)
+        tgt = short_text(dep_ver.get("target"), 24)
+        return f"deploy-validering ({tgt or 'auto'}: {verdict})"
     state = str(data.get("staging_mirror_state") or "").strip().lower()
     stg_id = short_text(data.get("staging_site_id"), 32)
     if state == "unprovisioned":
@@ -62,6 +73,26 @@ def _compact_staging_plan(
         out["approved_at"] = short_text(approval.get("approved_at"), 40)
         if approval.get("note"):
             out["note"] = tools._scrub_bounded(site_obj, approval.get("note") or "", max_len=120)
+    prod_promo = row.get("production_promotion")
+    if isinstance(prod_promo, dict) and prod_promo:
+        out["production_promotion"] = {
+            "change_id": short_text(prod_promo.get("change_id"), 32),
+            "promoted_by": short_text(prod_promo.get("promoted_by"), 32),
+            "promoted_at": short_text(prod_promo.get("promoted_at"), 40),
+            "prod_page_status": short_text(prod_promo.get("prod_page_status"), 24),
+            "prod_page_url": tools._scrub_bounded(
+                site_obj, prod_promo.get("prod_page_url") or "", max_len=160
+            ),
+        }
+    last_ver = row.get("last_post_deploy_verification")
+    if isinstance(last_ver, dict) and last_ver:
+        out["last_post_deploy_verification"] = {
+            "verdict": short_text(last_ver.get("verdict"), 16),
+            "target": short_text(last_ver.get("target"), 24),
+            "canary_passed": int(last_ver.get("canary_passed") or 0),
+            "canary_total": int(last_ver.get("canary_total") or 0),
+            "verified_at": short_text(last_ver.get("verified_at"), 40),
+        }
     return out
 
 
@@ -398,6 +429,19 @@ def handle_change_history(
                 "pattern": INTEL_SLUG_RE.pattern,
                 "description": "Valfri komponentslug för filparitetskontroll (kräver component_kind).",
             },
+            "verify_plan_id": {
+                "type": "string",
+                "pattern": r"^wr-[a-f0-9]{12}$",
+                "description": (
+                    "Valfritt granskningsplan-ID (wr-...) för live skrivskyddad post-deploy-validering "
+                    "(Bridge-hälsa, kanarieflöde, sidstatus, rollback-snapshot)."
+                ),
+            },
+            "verify_target": {
+                "type": "string",
+                "enum": ["auto", "staging", "production"],
+                "description": "Målmiljö för verify_plan_id: 'auto' (standard), 'staging' eller 'production'.",
+            },
         },
         "additionalProperties": False,
     },
@@ -437,6 +481,24 @@ def handle_staging_status(
             "Ange både component_kind och component_slug vid paritetskontroll, eller utelämna båda."
         )
         return ToolOutput(payload, site_id=site_id)
+
+    raw_verify_pid = arguments.get("verify_plan_id")
+    verify_plan_id = ""
+    if raw_verify_pid is not None:
+        if not isinstance(raw_verify_pid, str) or not REVIEW_PLAN_RE.fullmatch(raw_verify_pid.strip().lower()):
+            payload = dict(error_payload("InvalidToolArguments"))
+            payload["hint"] = "verify_plan_id måste vara ett giltigt wr-plan-id (wr-xxxxxxxxxxxx)."
+            return ToolOutput(payload, site_id=site_id)
+        verify_plan_id = raw_verify_pid.strip().lower()
+
+    raw_verify_target = arguments.get("verify_target", "auto")
+    if not isinstance(raw_verify_target, str) or raw_verify_target.strip().lower() not in {
+        "auto",
+        "staging",
+        "production",
+    }:
+        return ToolOutput(error_payload("InvalidToolArguments"), site_id=site_id)
+    verify_target = raw_verify_target.strip().lower()
 
     res = tools.service.staging_status(
         site_id,
@@ -548,6 +610,62 @@ def handle_staging_status(
         for row in (raw.get("ready_for_promotion") or [])[:10]
         if isinstance(row, dict)
     ]
+    recent_deployed = [
+        _compact_staging_plan(tools, site_obj, row, site_id)
+        for row in (raw.get("recent_deployed") or [])[:5]
+        if isinstance(row, dict)
+    ]
+
+    deployment_verification: dict[str, Any] | None = None
+    verify_live_calls = False
+    if verify_plan_id:
+        ver_res = tools.service.verify_deployment(
+            site_id, verify_plan_id, target=verify_target, actor=ctx.actor
+        )
+        v_raw = dict(ver_res.data or {})
+        verify_live_calls = bool(v_raw.get("live_calls"))
+        if v_raw.get("error_class"):
+            deployment_verification = {
+                "ok": False,
+                "error_class": short_text(v_raw.get("error_class"), 48),
+                "message": tools._scrub_bounded(site_obj, ver_res.message or "", max_len=180),
+                "plan_id": verify_plan_id,
+            }
+        else:
+            tgt_obj = tools._site_model(str(v_raw.get("target_site_id") or "")) or site_obj
+            deployment_verification = {
+                "ok": bool(v_raw.get("ok")),
+                "verdict": short_text(v_raw.get("verdict"), 16),
+                "target": short_text(v_raw.get("target"), 24),
+                "target_site_id": short_text(v_raw.get("target_site_id"), 64),
+                "plan_id": verify_plan_id,
+                "bridge_ok": v_raw.get("bridge_ok"),
+                "wp_version": short_text(v_raw.get("wp_version"), 24),
+                "woo_version": short_text(v_raw.get("woo_version"), 24),
+                "php_version": short_text(v_raw.get("php_version"), 24),
+                "canary_paths": [
+                    short_text(p, 80) for p in (v_raw.get("canary_paths") or [])[:10] if p
+                ],
+                "canary_passed": int(v_raw.get("canary_passed") or 0),
+                "canary_total": int(v_raw.get("canary_total") or 0),
+                "canary_failures": [
+                    short_text(x, 64) for x in (v_raw.get("canary_failures") or [])[:6] if x
+                ],
+                "page_status": short_text(v_raw.get("page_status"), 24),
+                "page_http_status": v_raw.get("page_http_status"),
+                "page_check_status": short_text(v_raw.get("page_check_status"), 32),
+                "change_id": short_text(v_raw.get("change_id"), 32),
+                "snapshot_recorded": bool(v_raw.get("snapshot_recorded")),
+                "warnings": [
+                    tools._scrub_bounded(tgt_obj, str(w), max_len=140)
+                    for w in (v_raw.get("warnings") or [])[:5]
+                ],
+                "issues": [
+                    tools._scrub_bounded(tgt_obj, str(i), max_len=140)
+                    for i in (v_raw.get("issues") or [])[:5]
+                ],
+                "verified_at": short_text(v_raw.get("verified_at"), 40),
+            }
     raw_gates = raw.get("gates") if isinstance(raw.get("gates"), dict) else {}
     gates_view = {
         "mock_mode": bool(raw_gates.get("mock_mode")),
@@ -580,9 +698,11 @@ def handle_staging_status(
             "parity": parity_view,
             "pending_staging_review": pending_review,
             "ready_for_promotion": ready_promote,
+            "recent_deployed": recent_deployed,
+            "deployment_verification": deployment_verification,
             "gates": gates_view,
             "dashboard_path": f"/wp/{site_id}",
-            "live_calls": bool(raw.get("live_calls")),
+            "live_calls": bool(raw.get("live_calls")) or verify_live_calls,
         },
         site_id=site_id,
     )
