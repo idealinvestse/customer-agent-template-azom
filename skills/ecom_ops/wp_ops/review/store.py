@@ -368,6 +368,8 @@ def public_plan(plan: dict[str, Any]) -> dict[str, Any]:
                 }
             )
     clean["comments"] = comments
+    if plan.get("active_theme"):
+        clean["active_theme"] = str(plan["active_theme"])[:80]
     return clean
 
 

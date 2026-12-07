@@ -67,7 +67,11 @@ from ecom_ops.wp_ops.tools.validation import (
     short_text,
     utf8_window,
 )
-from ecom_ops.wp_ops.tools.workspace_io import authorize_editor_site, resolve_sandbox_preview_meta
+from ecom_ops.wp_ops.tools.workspace_io import (
+    authorize_editor_site,
+    resolve_sandbox_preview_meta,
+    staging_push_readiness,
+)
 
 _SHIM_CODE_EXTS = (".php", ".phtml", ".inc", ".js", ".jsx", ".ts", ".tsx", ".mjs")
 _DIRECT_PREVIEW_EXTS = (".css", ".scss", ".html", ".htm")
@@ -825,16 +829,28 @@ def handle_open_review_workspace(tools: Any, ctx: ToolContext, arguments: dict[s
                     parent_slug = v_theme.template
                 else:
                     parent_slug = workspace_parent_slug(tools, site_id, opened_pid, actor=ctx.actor)
+                if v_theme is not None and v_theme.stylesheet:
+                    data["active_theme"] = v_theme.stylesheet
+                elif data.get("theme_relationship") == "no_child" and parent_slug:
+                    data["active_theme"] = parent_slug
                 if parent_slug:
                     data["parent_theme_slug"] = parent_slug
                     is_scaffold_only = not ws_files or set(ws_files).issubset(SCAFFOLD_ONLY_FILES)
                     if is_scaffold_only:
-                        data["hint"] = (
-                            f"Barntemats arbetsyta innehåller bara {', '.join(ws_files) or 'grundfiler'}. "
-                            f"Mallfiler ligger i föräldratemat '{parent_slug}'. Sök där med "
-                            f"wp_search_component(site_id='{site_id}', kind='theme', slug='{parent_slug}', query=...) "
-                            f"utan plan_id och kopiera in filen med wp_workspace_copy_from_parent(plan_id='{opened_pid}', path=...) före patch."
-                        )
+                        if data.get("theme_relationship") == "no_child":
+                            data["hint"] = (
+                                f"Sajtets aktiva installerade tema är '{parent_slug}' (inget installerat barntema). "
+                                f"Arbetsytan skapade ett nytt barntema-skelett; sök och läs i installerat tema "
+                                f"'{parent_slug}' med wp_search_component(site_id='{site_id}', kind='theme', slug='{parent_slug}', query=...) "
+                                f"utan plan_id och kopiera in filen med wp_workspace_copy_from_parent(plan_id='{opened_pid}', path=...) före patch."
+                            )
+                        else:
+                            data["hint"] = (
+                                f"Barntemats arbetsyta innehåller bara {', '.join(ws_files) or 'grundfiler'}. "
+                                f"Mallfiler ligger i föräldratemat '{parent_slug}'. Sök där med "
+                                f"wp_search_component(site_id='{site_id}', kind='theme', slug='{parent_slug}', query=...) "
+                                f"utan plan_id och kopiera in filen med wp_workspace_copy_from_parent(plan_id='{opened_pid}', path=...) före patch."
+                            )
             if not is_mock_mode() and not ssh_files_enabled() and (
                 data.get("error_class") == "ComponentMissing" or not ws_files
             ):
@@ -2205,6 +2221,16 @@ def handle_workspace_run_checks(tools: Any, ctx: ToolContext, arguments: dict[st
         and (plan_row is None or plan_row.get("status") == "tests_passed")
     )
     publishable = checks_ready and (env == "staging" or has_paired_staging)
+    readiness = staging_push_readiness(
+        tools.service,
+        site_obj,
+        site_lookup=getattr(tools, "_site_model", None),
+    )
+    if not paired_staging_id and readiness.get("staging_site_id"):
+        paired_staging_id = str(readiness["staging_site_id"])
+    if not paired_staging_url and readiness.get("staging_url"):
+        paired_staging_url = tools._scrub_bounded(site_obj, str(readiness["staging_url"]), max_len=160)
+    staging_ready_live = bool(publishable and readiness.get("staging_ready"))
     review_stage_id = (
         resolved_plan_id
         if (publishable or (checks_ready and is_standalone_page_draft))
@@ -2271,7 +2297,10 @@ def handle_workspace_run_checks(tools: Any, ctx: ToolContext, arguments: dict[st
         "preview_path": preview_path_val,
         "preview_url": preview_url_val,
         "preview_html_ready": preview_html_ready,
-        "staging_ready": publishable,
+        "staging_ready": staging_ready_live,
+        "staging_deploy_enabled": bool(readiness.get("staging_deploy_enabled")),
+        "staging_mirror_state": str(readiness.get("staging_mirror_state") or ""),
+        "staging_blocker": str(readiness.get("missing_reason") or ""),
         "staging_site_id": paired_staging_id,
         "staging_url": paired_staging_url,
         "review_path": f"/wp/{site_id}/reviews/{plan_id}",
@@ -2291,6 +2320,14 @@ def handle_workspace_run_checks(tools: Any, ctx: ToolContext, arguments: dict[st
             f"Kör inte wp_workspace_run_checks igen för samma work_sha256 ({work_sha[:10]}): "
             f"servern saknar externa kontrollmiljöer ({', '.join(unavailable_jobs)}). "
             "Avsluta svaret tydligt och hänvisa till förhandsvisning/dashboard."
+        )
+    elif not readiness.get("staging_ready"):
+        blocker = str(readiness.get("missing_reason") or readiness.get("staging_mirror_state") or "unprovisioned")
+        summary_data["hint"] = (
+            f"Staging-kopia är inte tillgänglig ännu ({blocker}, "
+            f"staging_mirror_state={readiness.get('staging_mirror_state')}, "
+            f"staging_deploy_enabled={readiness.get('staging_deploy_enabled')}). "
+            "Påstå INTE att 'Skicka till staging' är tillgänglig; hänvisa till granskningslänk i dashboarden."
         )
     out = tools._file_result(WpOpsResult(True, res.message, summary_data), site_id)
     return ToolOutput(

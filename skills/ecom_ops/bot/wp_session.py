@@ -6,6 +6,7 @@ validation, hash-pinning, and actor/channel-switch cleanup rails.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from collections.abc import Sequence
@@ -16,6 +17,8 @@ from typing import Any
 from ecom_ops.model_router.base import MAX_MULTIMODAL_IMAGE_BYTES, detect_image_format
 from ecom_ops.wp_ops.agent_tools import context_matches
 from ecom_ops.wp_ops.pii import contains_real_pii
+
+log = logging.getLogger(__name__)
 
 FILE_PLAN_ID_RE = re.compile(r"^fe-[a-f0-9]{12}$")
 REVIEW_PLAN_ID_RE = re.compile(r"^wr-[a-f0-9]{12}$")
@@ -49,6 +52,9 @@ MAX_REVIEW_HASH_CACHE = 24
 MAX_REVIEW_RESEARCH_IDS = 10
 ACTIVE_WP_REVIEW_TTL_SECONDS = 12 * 60 * 60
 PENDING_WP_TASK_TTL_SECONDS = 2 * 60 * 60
+ACTION_OUTCOME_TTL_SECONDS = 45 * 60
+_SAFE_ACTION_NAME_RE = re.compile(r"^[a-z0-9:_-]{1,48}$")
+_SAFE_ERROR_CLASS_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 
 
 def _normalize_completed_tools(tools: Any) -> list[str]:
@@ -582,7 +588,27 @@ def merge_active_wp_review(
 
     variant_group = str(m.get("variant_group") or base.get("variant_group") or "").strip()[:80]
     focus_selector = str(m.get("focus_selector") or base.get("focus_selector") or "").strip()[:160]
-    theme_slug = str(m.get("theme_slug") or base.get("theme_slug") or "").strip()[:80]
+    base_theme = str(base.get("theme_slug") or "").strip()[:80]
+    m_theme = str(m.get("active_theme") or m.get("theme_slug") or "").strip()[:80]
+    if (
+        str(m.get("theme_relationship") or "").strip().lower() == "no_child"
+        and m.get("parent_theme_slug")
+    ):
+        m_theme = str(m.get("active_theme") or m.get("parent_theme_slug") or "").strip()[:80]
+    elif m_theme.endswith("-child") and len(m_theme) > 6:
+        parent_cand = m_theme[:-6]
+        if base_theme == parent_cand:
+            m_theme = base_theme
+        elif latest and REVIEW_PLAN_ID_RE.fullmatch(latest):
+            try:
+                from ecom_ops.wp_ops.review.plans import ReviewPlans
+
+                plan_row = ReviewPlans().get(latest, site_id=resolved_site)
+                if isinstance(plan_row, dict) and str(plan_row.get("theme_relationship") or "").lower() == "no_child":
+                    m_theme = str(plan_row.get("active_theme") or parent_cand).strip()[:80]
+            except Exception as exc:
+                log.debug("no_child theme lookup skipped for %s (%s)", latest, type(exc).__name__)
+    theme_slug = (m_theme or base_theme)[:80]
     raw_changed = m.get("changed_files") or base.get("changed_files") or ()
     changed_files = [
         str(p).strip()[:160] for p in raw_changed if isinstance(p, str) and str(p).strip()
@@ -876,7 +902,56 @@ def prune_mismatched_wp_session(
     return updates, pop_keys
 
 
+def valid_action_outcome(
+    raw: Any,
+    *,
+    site_id: str | None = None,
+    ttl_seconds: int = ACTION_OUTCOME_TTL_SECONDS,
+) -> dict[str, Any] | None:
+    """Validate and return a bounded, zero-PII ``last_action_outcome`` record."""
+    if not isinstance(raw, dict):
+        return None
+    action = str(raw.get("action") or "").strip().lower()
+    if not action or not _SAFE_ACTION_NAME_RE.fullmatch(action):
+        return None
+    raw_site = str(raw.get("site_id") or "").strip().lower()
+    if raw_site and not SITE_ID_TOKEN_RE.fullmatch(raw_site):
+        raw_site = ""
+    if site_id and raw_site and raw_site != str(site_id).strip().lower():
+        return None
+    raw_pid = str(raw.get("plan_id") or "").strip().lower()
+    if raw_pid and not (REVIEW_PLAN_ID_RE.fullmatch(raw_pid) or FILE_PLAN_ID_RE.fullmatch(raw_pid)):
+        raw_pid = ""
+    err_cls = str(raw.get("error_class") or "").strip()
+    if err_cls and not _SAFE_ERROR_CLASS_RE.fullmatch(err_cls):
+        err_cls = ""
+    msg = _HTML_TAG_RE.sub("", str(raw.get("message") or ""))
+    msg = " ".join(msg.split())[:240]
+    if msg and contains_real_pii(msg):
+        msg = ""
+    ts_raw = str(raw.get("timestamp") or "").strip()
+    if ts_raw:
+        try:
+            dt = datetime.fromisoformat(ts_raw)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=UTC)
+            if (datetime.now(UTC) - dt).total_seconds() > ttl_seconds:
+                return None
+        except ValueError:
+            return None
+    return {
+        "action": action,
+        "plan_id": raw_pid,
+        "site_id": raw_site,
+        "ok": bool(raw.get("ok")),
+        "error_class": err_cls,
+        "message": msg,
+        "timestamp": ts_raw or datetime.now(UTC).isoformat(),
+    }
+
+
 __all__ = [
+    "ACTION_OUTCOME_TTL_SECONDS",
     "ACTIVE_WP_REVIEW_TTL_SECONDS",
     "FILE_PLAN_ID_RE",
     "MAX_REVIEW_HASH_CACHE",
@@ -896,6 +971,7 @@ __all__ = [
     "resolve_pinned_hashes",
     "set_session_dialog_mode",
     "set_session_task_scratchpad",
+    "valid_action_outcome",
     "valid_active_wp_review",
     "valid_dialog_mode",
     "valid_pending_wp_task",

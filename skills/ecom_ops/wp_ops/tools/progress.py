@@ -296,10 +296,45 @@ def review_notice(results: list[dict[str, Any]]) -> str:
 
 
 _REL_WP_MD_LINK_RE = re.compile(r"\[([^\]\r\n]+)\]\((/wp/[^)\s]+)\)")
+_FALSE_STAGING_READY_RE = re.compile(
+    r"(?is)(?:knappen\s*['\"«»]?skicka\s+till\s+staging['\"«»]?\s*(?:är\s+(?:nu\s+)?)?(?:tillgänglig|upplåst|aktiverad|redo)|"
+    r"['\"«»]?skicka\s+till\s+staging['\"«»]?\s*(?:är\s+(?:nu\s+)?)?(?:tillgänglig|upplåst|aktiverad|redo)|"
+    r"du\s+kan\s+nu\s+(?:klicka\s+på\s+)?['\"«»]?skicka\s+till\s+staging['\"«»]?)"
+)
+
+
+def _staging_env_blocker(results: list[dict[str, Any]]) -> str:
+    """Return a concise non-empty staging env blocker if any result shows staging unavailable."""
+    for result in results:
+        if not isinstance(result, dict):
+            continue
+        mirror_state = str(result.get("staging_mirror_state") or "").strip().lower()
+        gates = result.get("gates") if isinstance(result.get("gates"), dict) else {}
+        deploy_enabled = result.get("staging_deploy_enabled")
+        if deploy_enabled is None and "staging_deploy_enabled" in gates:
+            deploy_enabled = gates.get("staging_deploy_enabled")
+        blocker = str(
+            result.get("staging_blocker")
+            or result.get("unprovisioned_reason")
+            or ""
+        ).strip()
+        if mirror_state in {"unprovisioned", "unpaired", "live_blocked"}:
+            return blocker or mirror_state
+        if deploy_enabled is False:
+            return blocker or "staging_deploy_disabled"
+        if blocker:
+            return blocker
+    return ""
 
 
 def with_review_notice(content: str, results: list[dict[str, Any]]) -> str:
     cleaned = _REL_WP_MD_LINK_RE.sub(r"\1", content or "")
+    blocker = _staging_env_blocker(results)
+    if blocker and _FALSE_STAGING_READY_RE.search(cleaned):
+        cleaned = _FALSE_STAGING_READY_RE.sub(
+            f"staging-kopian är ännu inte tillgänglig ({blocker})",
+            cleaned,
+        )
     notice = review_notice(results)
     if not notice:
         return cleaned
@@ -357,6 +392,13 @@ def _summarize_check_result_sv(result: dict[str, Any]) -> str:
             unavailable_jobs.append(label)
 
     if status == "tests_passed":
+        if (
+            result.get("staging_ready") is False
+            or result.get("staging_deploy_enabled") is False
+            or str(result.get("staging_mirror_state") or "").strip().lower()
+            in {"unprovisioned", "unpaired", "live_blocked"}
+        ):
+            return "Kontroller: godkända i sandlådan (staging-kopian är ej aktiverad/provisionerad ännu)."
         return "Kontroller: godkända (redo för nästa steg mot staging)."
     if status == "tests_failed":
         if failed_jobs:
@@ -424,7 +466,9 @@ def format_file_results_sv(results: list[dict[str, Any]], reason: str) -> str:
         if status in {"inspected", "read", "listed", "hierarchy", "ok", "built"} and result.get("ok") is True:
             inspected_count += 1
 
-        if str(result.get("staging_mirror_state") or "").strip().lower() == "unprovisioned":
+        if str(result.get("staging_mirror_state") or "").strip().lower() == "unprovisioned" or (
+            result.get("staging_deploy_enabled") is False and result.get("staging_blocker")
+        ):
             unprovisioned_staging = str(
                 result.get("staging_url") or result.get("staging_site_id") or "staging-kopian"
             ).strip()

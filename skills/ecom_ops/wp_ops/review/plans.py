@@ -173,6 +173,8 @@ class ReviewPlans:
         }
         if page_draft is not None:
             record["page_draft"] = dict(page_draft)
+        if kind == "theme" and theme_relationship == "no_child" and isinstance(slug, str) and slug.endswith("-child") and len(slug) > 6:
+            record["active_theme"] = slug[:-6]
         return record
 
     def open(
@@ -270,6 +272,7 @@ class ReviewPlans:
             status=plan["status"],
             risk=plan["risk"],
             theme_relationship=plan["theme_relationship"],
+            active_theme=plan.get("active_theme") or (plan["slug"] if kind == "theme" and plan["theme_relationship"] != "no_child" else ""),
             variant_group=clean_vg,
             forked_from="",
             research_ids=plan["research_ids"],

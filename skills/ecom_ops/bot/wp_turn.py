@@ -69,6 +69,7 @@ from ecom_ops.bot.wp_session import (
     get_session_task_scratchpad,
     merge_active_wp_review,
     pick_followup_images,
+    valid_action_outcome,
     valid_active_wp_review,
     valid_pending_wp_task,
     validate_chat_image_paths,
@@ -875,6 +876,7 @@ class WpTurnState:
     quoted_reply_text: str | None = None
     force_wp_continuation: bool = False
     sticky_active_review: bool = False
+    last_action_outcome: dict[str, Any] | None = None
 
 
 def prepare_wp_turn(
@@ -1289,6 +1291,14 @@ def prepare_wp_turn(
     else:
         dialog_mode = route_decision.domain
 
+    last_action_outcome = (
+        None
+        if site_switch
+        else valid_action_outcome(session.get("last_action_outcome"), site_id=site_id)
+    )
+    if not site_id and last_action_outcome and last_action_outcome.get("site_id"):
+        site_id = str(last_action_outcome["site_id"])
+
     return WpTurnState(
         wp_ops_context=wp_ops_context,
         has_wp_site_context=has_wp_site_context,
@@ -1320,6 +1330,7 @@ def prepare_wp_turn(
         quoted_reply_text=clean_quoted_reply,
         force_wp_continuation=force_wp_continuation,
         sticky_active_review=sticky_active_review,
+        last_action_outcome=last_action_outcome,
     )
 
 
@@ -1574,6 +1585,45 @@ def append_wp_context_blocks(tool_block: str, state: WpTurnState) -> str:
                 if tool_block
                 else pad_block
             )
+    action_outcome = getattr(state, "last_action_outcome", None)
+    if isinstance(action_outcome, dict) and action_outcome.get("action"):
+        act_name = str(action_outcome.get("action") or "")
+        act_pid = str(action_outcome.get("plan_id") or "")
+        act_ok = action_outcome.get("ok") is True
+        act_err = str(action_outcome.get("error_class") or "")
+        act_msg = str(action_outcome.get("message") or "")
+        pid_part = f", plan_id={act_pid}" if act_pid else ""
+        if not act_ok:
+            err_part = f", error_class={act_err}" if act_err else ""
+            act_note = (
+                f"Senaste knappåtgärd i chatten MISSLYCKADES ({act_name}{pid_part}{err_part}): {act_msg}. "
+                "Bygg INTE om arbetsytan eller page_draft.json i blindo när användaren ber att prova igen — "
+                "utgå från att felet ligger i knapp-/staging-gate/konfiguration, kör vid behov wp_staging_status "
+                "och förklara exakt vad som blockerar."
+            )
+        else:
+            act_note = f"Senaste knappåtgärd i chatten lyckades ({act_name}{pid_part}): {act_msg}."
+        tool_block = f"{tool_block}\n\n{act_note}".strip() if tool_block else act_note
+    if state.site_id and state.prompt_mode in {"chat_wp_file", "chat_wp_drift"}:
+        try:
+            from ecom_ops.wp_ops.registry import load_sites, site_by_id
+            from ecom_ops.wp_ops.tools.workspace_io import staging_push_readiness
+
+            sites = load_sites(apply_overlay=False)
+            site_obj = site_by_id(sites, state.site_id)
+            if site_obj is not None:
+                readiness = staging_push_readiness(None, site_obj)
+                if not readiness.get("staging_ready"):
+                    stg_note = (
+                        f"Staging-status för {state.site_id}: "
+                        f"staging_mirror_state={readiness.get('staging_mirror_state')}, "
+                        f"staging_deploy_enabled={readiness.get('staging_deploy_enabled')} "
+                        f"({readiness.get('missing_reason')}). "
+                        "Knappen 'Skicka till staging' är INTE tillgänglig — påstå aldrig att den är upplåst eller redo."
+                    )
+                    tool_block = f"{tool_block}\n\n{stg_note}".strip() if tool_block else stg_note
+        except Exception as exc:
+            log.debug("staging readiness hint skipped for %s (%s)", state.site_id, type(exc).__name__)
     if state.site_id:
         purpose = "wp_coder" if state.prompt_mode == "chat_wp_file" else "chat_general"
         try:
@@ -1872,9 +1922,14 @@ def _extract_wp_discovery_state(
         if row.get("ok") is False:
             continue
         if not theme_slug:
-            cand_theme = row.get("theme_slug") or (
-                row.get("slug") if str(row.get("kind") or "").strip().lower() == "theme" else None
-            )
+            if row.get("theme_relationship") == "no_child" and (
+                row.get("active_theme") or row.get("parent_theme_slug")
+            ):
+                cand_theme = row.get("active_theme") or row.get("parent_theme_slug")
+            else:
+                cand_theme = row.get("active_theme") or row.get("theme_slug") or (
+                    row.get("slug") if str(row.get("kind") or "").strip().lower() == "theme" else None
+                )
             if isinstance(cand_theme, str) and cand_theme.strip():
                 theme_slug = cand_theme.strip()[:80]
         raw_rel_path = row.get("path")
@@ -2023,7 +2078,21 @@ def dispatch_wp_tool_loop(
     ):
         require_action = True
     pending = state.pending_wp_task if require_action and state.is_wp_continuation else None
-    require_page_preview = require_action and (state.is_new_page_request or bool(pending and pending.get("page_preview_required")))
+    last_cb = getattr(state, "last_action_outcome", None)
+    is_failed_staging_cb = (
+        isinstance(last_cb, dict)
+        and last_cb.get("ok") is False
+        and (
+            str(last_cb.get("action") or "").startswith("wpreview:stg_")
+            or str(last_cb.get("error_class") or "")
+            in {"StagingDeployDisabled", "StagingUnprovisioned", "StagingUnsafe", "MissingApprovalHash"}
+        )
+    )
+    require_page_preview = (
+        require_action
+        and not (is_failed_staging_cb and isinstance(state.prior_active_review, dict) and state.prior_active_review.get("latest_plan_id"))
+        and (state.is_new_page_request or bool(pending and pending.get("page_preview_required")))
+    )
 
     loop_context = state.wp_ops_context if state.has_wp_site_context else None
     if loop_context is None and state.site_id:

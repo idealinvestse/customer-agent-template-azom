@@ -340,9 +340,10 @@ WP_AFFIRMATIVE_CONTINUE_RE = re.compile(
     r"och\s+(?:uppdatera|bygg(?:a)?|skapa|kombinera|fixa|polera|verifiera)[^\r\n]{0,200}))?|"
     r"g[öo]r\s+(?:det|s[åa]|klart)|g[åa]\s+vidare)|"
     r"(?:men\s+)?b[öo]rja(?:\s+(?:jobbet|arbetet))?(?:\s+(?:nu|d[åa](?:d[åa])?))?|"
+    r"(?:prova|f[öo]rs[öo]k|k[öo]r)\s+igen(?:\s+(?:nu|d[åa]))?|"
     r"japp|absolut|visst|l[åa]ter\s+bra|"
     r"perfekt(?:\s*,?\s*(?:k[öo]r(?:\s+p[åa])?|forts[äa]tt|g[öo]r\s+det))?|"
-    r"yes(?:\s*,?\s*(?:please|continue|proceed|go\s+ahead))?|continue|proceed|go\s+ahead|sounds\s+good"
+    r"yes(?:\s*,?\s*(?:please|continue|proceed|go\s+ahead))?|continue|proceed|go\s+ahead|try\s+again|sounds\s+good"
     r")\s*[.!?,…]*\s*$",
     re.I,
 )

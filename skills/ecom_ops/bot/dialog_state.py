@@ -667,22 +667,36 @@ def update_scratchpad_from_tool(
             or args.get("kind")
             or ""
         ).strip().lower()
-        cand_theme = (
-            payload.get("theme_slug")
-            or payload.get("active_theme")
-            or (
-                payload.get("component_slug")
-                or plan_obj.get("component_slug")
-                or payload.get("slug")
-                or args.get("slug")
-                or args.get("theme_slug")
-                if (
-                    comp_kind == "theme"
-                    or tool_name in {"wp_theme_overview", "wp_template_hierarchy"}
-                )
-                else None
+        rel_kind = str(
+            payload.get("theme_relationship") or plan_obj.get("theme_relationship") or ""
+        ).strip().lower()
+        if rel_kind == "no_child" and (
+            payload.get("active_theme")
+            or payload.get("parent_theme_slug")
+            or plan_obj.get("active_theme")
+        ):
+            cand_theme = (
+                payload.get("active_theme")
+                or payload.get("parent_theme_slug")
+                or plan_obj.get("active_theme")
             )
-        )
+        else:
+            cand_theme = (
+                payload.get("active_theme")
+                or payload.get("theme_slug")
+                or (
+                    payload.get("component_slug")
+                    or plan_obj.get("component_slug")
+                    or payload.get("slug")
+                    or args.get("slug")
+                    or args.get("theme_slug")
+                    if (
+                        comp_kind == "theme"
+                        or tool_name in {"wp_theme_overview", "wp_template_hierarchy"}
+                    )
+                    else None
+                )
+            )
         if isinstance(cand_theme, str) and cand_theme.strip():
             theme_slug = cand_theme.strip()
 

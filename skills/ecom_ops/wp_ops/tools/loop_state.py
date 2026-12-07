@@ -1265,14 +1265,20 @@ class ReviewMetaTracker:
                 self.focus_selector = clean_focus
 
         comp_kind = data.get("component_kind") or args.get("kind")
-        if comp_kind == "theme" or tool_name == "wp_theme_overview":
-            raw_slug = (
-                data.get("component_slug")
-                or data.get("active_theme")
-                or data.get("slug")
-                or args.get("slug")
-                or args.get("theme_slug")
-            )
+        if comp_kind == "theme" or tool_name in {"wp_theme_overview", "wp_template_hierarchy"}:
+            if data.get("theme_relationship") == "no_child" and (
+                data.get("active_theme") or data.get("parent_theme_slug")
+            ):
+                raw_slug = data.get("active_theme") or data.get("parent_theme_slug")
+            else:
+                raw_slug = (
+                    data.get("active_theme")
+                    or data.get("theme_slug")
+                    or data.get("component_slug")
+                    or data.get("slug")
+                    or args.get("slug")
+                    or args.get("theme_slug")
+                )
             if isinstance(raw_slug, str) and INTEL_SLUG_RE.fullmatch(raw_slug):
                 self.theme_slug = raw_slug
 

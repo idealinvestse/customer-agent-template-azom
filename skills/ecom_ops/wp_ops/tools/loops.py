@@ -2923,12 +2923,12 @@ def run_bounded_file_tool_loop(
             ):
                 verify_nudge_sent = True
                 if loop_state.preview_ran:
-                    controller.replan("Kör arbetsytans kontroller för att låsa upp staging.")
+                    controller.replan("Kör arbetsytans kontroller för att verifiera sandlådan.")
                     verify_prompt = (
                         f"Förhandsvisningen för arbetsytan {loop_state.patched_plan_id} är klar, "
                         f"men arbetsytans kontroller har ännu inte körts. "
                         f"Kör wp_workspace_run_checks (plan_id='{loop_state.patched_plan_id}') som <tool_call> "
-                        "innan du avslutar så att knappen 'Skicka till staging' låses upp."
+                        "innan du avslutar."
                     )
                 else:
                     controller.replan("Kontrollera arbetsytan med en förhandsvisning eller verifiering.")

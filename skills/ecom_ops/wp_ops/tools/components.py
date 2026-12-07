@@ -2011,7 +2011,15 @@ def handle_code_index(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -
         "type": "object",
         "properties": {
             "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
-            "context": {"type": "string", "enum": list(TEMPLATE_CONTEXTS), "description": "WordPress/WooCommerce-sidkontext (t.ex. 'single_product', 'page')."},
+            "context": {
+                "type": "string",
+                "enum": list(TEMPLATE_CONTEXTS),
+                "description": (
+                    "WordPress/WooCommerce-sidkontext (t.ex. 'woo_checkout', 'woo_cart', "
+                    "'woo_product', 'woo_shop', 'woo_category', 'page', 'single', 'front_page'). "
+                    "Alias som 'order-received', 'thankyou', 'checkout', 'cart' normaliseras automatiskt."
+                ),
+            },
             "slug": {"type": "string", "description": "Valfri post-/sidslug för att beräkna specifika mallkandidater."},
             "post_type": {"type": "string", "description": "Valfri post_type (t.ex. 'product', 'page')."},
             "taxonomy": {"type": "string", "description": "Valfri taxonomi (t.ex. 'product_cat')."},
@@ -2036,9 +2044,11 @@ def handle_template_hierarchy(tools: Any, ctx: ToolContext, arguments: dict[str,
     context = arguments.get("context")
     if not isinstance(context, str) or not context.strip():
         err = error_payload("InvalidToolArguments")
+        err["allowed_contexts"] = list(TEMPLATE_CONTEXTS)
         err["hint"] = (
             "Ange ett giltigt context för wp_template_hierarchy "
-            "(t.ex. 'front_page', 'home', 'page', 'single', 'product', 'shop', 'product_cat', 'cart', 'checkout', 'archive', 'search', '404')."
+            "(t.ex. 'woo_checkout' för checkout/order-received/thankyou, 'woo_cart', 'woo_product', "
+            "'woo_shop', 'woo_category', 'page', 'single', 'front_page', 'archive', 'search', '404')."
         )
         return ToolOutput(err, site_id)
     for opt_key in ("slug", "post_type", "taxonomy", "theme_slug"):
@@ -2069,9 +2079,11 @@ def handle_template_hierarchy(tools: Any, ctx: ToolContext, arguments: dict[str,
         )
     except ValueError:
         err = error_payload("InvalidToolArguments")
+        err["allowed_contexts"] = list(TEMPLATE_CONTEXTS)
         err["hint"] = (
             f"Ogiltigt context '{context}' för wp_template_hierarchy. "
-            "Använd t.ex. 'checkout' (inkl. order-received/tacksida), 'cart', 'product', 'shop', 'page', 'single' eller 'front_page'."
+            f"Tillåtna värden: {', '.join(TEMPLATE_CONTEXTS)} "
+            "(alias som 'order-received', 'thankyou', 'checkout', 'cart', 'product', 'shop' stöds också)."
         )
         return ToolOutput(err, site_id)
 

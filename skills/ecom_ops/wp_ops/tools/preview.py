@@ -329,6 +329,65 @@ def handle_fetch_page_html(tools: Any, ctx: ToolContext, arguments: dict[str, An
     return ToolOutput(payload, site_id=site_id)
 
 
+def _split_multi_css_selector(raw: str) -> list[str]:
+    """Split a comma-separated CSS selector list outside brackets/quotes."""
+    parts: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    paren_depth = 0
+    bracket_depth = 0
+    for ch in raw:
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+            buf.append(ch)
+        elif ch == "(":
+            paren_depth += 1
+            buf.append(ch)
+        elif ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+            buf.append(ch)
+        elif ch == "[":
+            bracket_depth += 1
+            buf.append(ch)
+        elif ch == "]" and bracket_depth > 0:
+            bracket_depth -= 1
+            buf.append(ch)
+        elif ch == "," and paren_depth == 0 and bracket_depth == 0:
+            item = " ".join("".join(buf).split()).strip()
+            if item:
+                parts.append(item)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = " ".join("".join(buf).split()).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _invalid_focus_target_output(site_id: str, *, plan_id: Any = None) -> ToolOutput:
+    err = error_payload("InvalidFocusTarget")
+    err["recovery_tool"] = "wp_inspect_element"
+    if isinstance(plan_id, str) and plan_id:
+        err["hint"] = (
+            "Ogiltig CSS-selektor eller fokusmål för wp_inspect_element. "
+            "Varje selektor får vara max 120 tecken utan kontrolltecken/unsafe uttryck; "
+            "använd selectors: [...] för upp till 8 selektorer eller utelämna selector "
+            f"för att inspektera .azom-page-draft-root i {plan_id}."
+        )
+    else:
+        err["hint"] = (
+            "Ogiltig CSS-selektor eller fokusmål för wp_inspect_element. "
+            "Ange en giltig CSS-selektor (max 120 tecken), selectors: [...] (upp till 8) eller text."
+        )
+    return ToolOutput(err, site_id)
+
+
 @register_tool(
     name="wp_inspect_element",
     group="file",
@@ -399,6 +458,13 @@ def handle_inspect_element(tools: Any, ctx: ToolContext, arguments: dict[str, An
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
     if raw_text is not None and not isinstance(raw_text, str):
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+    if isinstance(raw_selector, str):
+        raw_selector = " ".join(raw_selector.split()).strip() or None
+        if raw_selector and len(raw_selector) > 120 and raw_selectors is None and "," in raw_selector:
+            split_sels = _split_multi_css_selector(raw_selector)
+            if len(split_sels) > 1:
+                raw_selectors = split_sels[:8]
+                raw_selector = None
     clean_selectors: list[str] | None = None
     if raw_selectors is not None:
         if (
@@ -408,6 +474,7 @@ def handle_inspect_element(tools: Any, ctx: ToolContext, arguments: dict[str, An
             or any(not isinstance(item, str) or not item.strip() for item in raw_selectors)
         ):
             return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+        raw_selectors = [" ".join(item.split()).strip() for item in raw_selectors]
     clean_viewports: list[str] | None = None
     if raw_viewports is not None:
         if (
@@ -443,33 +510,72 @@ def handle_inspect_element(tools: Any, ctx: ToolContext, arguments: dict[str, An
                 validated_sels.insert(0, clean_selector)
             clean_selectors = validated_sels[:8] if validated_sels else None
     except ReviewError as exc:
+        if exc.error_class == "InvalidFocusTarget":
+            return _invalid_focus_target_output(site_id, plan_id=plan_id)
         return ToolOutput(error_payload(exc.error_class), site_id)
 
     html_override: str | None = None
     target_url: str | None = None
     effective_path = str(raw_path or "/").strip() or "/"
     overlay_meta: dict[str, Any] | None = None
+    preview_kind_out: str | None = None
 
     if isinstance(plan_id, str) and plan_id:
         ops = tools._review_plans()
+        requested_path = raw_path if (isinstance(raw_path, str) and raw_path.strip()) else "/"
         built, err = ops.build_overlay_html(
             site_id,
             plan_id,
             actor=ctx.actor,
-            path=raw_path if (isinstance(raw_path, str) and raw_path.strip()) else "/",
+            path=requested_path,
             use_cache=True,
         )
+        if (err is not None or built is None) and requested_path != "/":
+            err_cls = str(((err.data if err is not None else None) or {}).get("error_class") or "")
+            if err_cls in {"PreviewPathRefused", "LiveFetchFailed", "InvalidPreviewPath"}:
+                try:
+                    ws_draft_file = workspace_root(tools.service.data_dir, site_id, plan_id) / "work" / "page_draft.json"
+                    has_draft_file = ws_draft_file.is_file() and not ws_draft_file.is_symlink()
+                except ReviewError:
+                    has_draft_file = False
+                plan_meta = ops.get(plan_id, site_id=site_id) if hasattr(ops, "get") else None
+                if has_draft_file or (isinstance(plan_meta, dict) and isinstance(plan_meta.get("page_draft"), dict)):
+                    built, err = ops.build_overlay_html(
+                        site_id,
+                        plan_id,
+                        actor=ctx.actor,
+                        path="/",
+                        use_cache=True,
+                    )
         if err is not None or built is None:
             return tools._file_result(err, site_id) if err is not None else ToolOutput(error_payload("LiveFetchFailed"), site_id)
         effective_path = str(built["clean_path"])
         html_override = str(built["overlay"].html)
         target_url = str((built.get("fetched") or {}).get("final_url") or "") or None
         plan_row = built.get("plan") if isinstance(built.get("plan"), dict) else {}
+        draft_obj = (
+            built.get("page_draft")
+            if isinstance(built.get("page_draft"), dict)
+            else (plan_row.get("page_draft") if isinstance(plan_row.get("page_draft"), dict) else None)
+        )
+        is_standalone_draft = built.get("mode") == "standalone_page" or draft_obj is not None
+        if is_standalone_draft:
+            preview_kind_out = "standalone_page"
         if not clean_selector and not clean_selectors and not clean_text:
-            stored_sel = str(plan_row.get("focus_selector") or "").strip()
-            if not stored_sel and isinstance(plan_row.get("page_draft"), dict):
-                stored_sel = str(plan_row["page_draft"].get("focus_selector") or "").strip()
-            if not stored_sel and isinstance(plan_row.get("page_draft"), dict):
+            stored_sel = ""
+            for cand_sel in (
+                plan_row.get("focus_selector"),
+                draft_obj.get("focus_selector") if isinstance(draft_obj, dict) else None,
+            ):
+                if isinstance(cand_sel, str) and cand_sel.strip():
+                    try:
+                        _, validated_stored, _, _ = validate_focus_options(focus_selector=cand_sel.strip())
+                    except ReviewError:
+                        validated_stored = None
+                    if validated_stored:
+                        stored_sel = validated_stored
+                        break
+            if not stored_sel and is_standalone_draft:
                 stored_sel = ".azom-page-draft-root"
             if stored_sel:
                 clean_selector = stored_sel
@@ -539,6 +645,8 @@ def handle_inspect_element(tools: Any, ctx: ToolContext, arguments: dict[str, An
                 **supported_extra,
             )
     except ReviewError as exc:
+        if exc.error_class == "InvalidFocusTarget":
+            return _invalid_focus_target_output(site_id, plan_id=plan_id)
         return ToolOutput(error_payload(exc.error_class), site_id)
 
     safe_inspected = scrub_nested(inspected) if isinstance(inspected, dict) else {}
@@ -552,6 +660,8 @@ def handle_inspect_element(tools: Any, ctx: ToolContext, arguments: dict[str, An
         **safe_inspected,
         "live_calls": True,
     }
+    if preview_kind_out:
+        payload["preview_kind"] = preview_kind_out
     if clean_selectors is not None:
         payload.setdefault("selectors", clean_selectors)
     if clean_viewports is not None:

@@ -24,7 +24,11 @@ from ecom_ops.wp_ops.tools.types import (
     ToolOutput,
 )
 from ecom_ops.wp_ops.tools.validation import error_payload, short_text
-from ecom_ops.wp_ops.tools.workspace_io import read_workspace_json, upsert_workspace_json
+from ecom_ops.wp_ops.tools.workspace_io import (
+    read_workspace_json,
+    staging_push_readiness,
+    upsert_workspace_json,
+)
 
 
 def _product_edit_outcome(data: dict[str, Any], _reads: int | None) -> str:
@@ -250,6 +254,23 @@ def handle_workspace_product_edit(
 
     wdata = dict(write_res.data or {})
     updated_fields = sorted(updates.keys())
+    site_model = tools._site_model(site_id)
+    readiness = staging_push_readiness(
+        tools.service,
+        site_model,
+        site_lookup=getattr(tools, "_site_model", None),
+    )
+    staging_step_note = (
+        f"och kör därefter wp_workspace_run_checks(site_id='{site_id}', plan_id='{plan_id}') "
+        "för att verifiera inför staging."
+        if readiness.get("staging_ready")
+        else (
+            f"och kör därefter wp_workspace_run_checks(site_id='{site_id}', plan_id='{plan_id}') "
+            f"för sandlådeverifiering (staging-kopian är ej aktiverad/provisionerad ännu: "
+            f"{readiness.get('missing_reason') or readiness.get('staging_mirror_state')}; "
+            "påstå inte att 'Skicka till staging' är tillgänglig)."
+        )
+    )
     return ToolOutput(
         {
             "ok": True,
@@ -263,6 +284,9 @@ def handle_workspace_product_edit(
             "work_sha256": wdata.get("work_sha256"),
             "base_sha256": wdata.get("base_sha256"),
             "risk": wdata.get("risk"),
+            "staging_ready": bool(readiness.get("staging_ready")),
+            "staging_deploy_enabled": bool(readiness.get("staging_deploy_enabled")),
+            "staging_mirror_state": str(readiness.get("staging_mirror_state") or ""),
             "review_path": f"/wp/{site_id}/reviews/{plan_id}",
             "login_required": True,
             "executed": False,
@@ -271,8 +295,7 @@ def handle_workspace_product_edit(
                 f"Produktändringen är sparad i sandlådan ({plan_id}) utan skrivning till live WooCommerce. "
                 f"Kör wp_preview_page(site_id='{site_id}', plan_id='{plan_id}', path='{clean_product_path}', focus_text=...) "
                 "för att ta skärmdumpar och skapa klickbar sandbox-URL (preview_url), "
-                f"och kör därefter wp_workspace_run_checks(site_id='{site_id}', plan_id='{plan_id}') "
-                "för att låsa upp knappen 'Skicka till staging'."
+                f"{staging_step_note}"
             ),
         },
         site_id=site_id,
@@ -530,32 +553,62 @@ def handle_workspace_page_draft(
         "template_file": template_file,
         "synthetic_data": True,
     }
-    return ToolOutput(
-        {
-            "ok": True,
-            "status": wdata.get("status") or "validated",
-            "plan_id": plan_id,
-            "site_id": site_id,
-            "path": PAGE_DRAFT_FILE,
-            "page_draft": draft_summary,
-            "focus_selector": clean_focus,
-            "work_sha256": wdata.get("work_sha256"),
-            "base_sha256": wdata.get("base_sha256"),
-            "risk": wdata.get("risk"),
-            "review_path": f"/wp/{site_id}/reviews/{plan_id}",
-            "login_required": True,
-            "synthetic_data": True,
-            "contains_real_pii": False,
-            "executed": False,
-            "live_calls": False,
-            "note": (
-                "Sidutkast sparat i arbetsytans work/page_draft.json. "
-                "Kör wp_preview_page(plan_id=...) för att rendera sidan i sajtens riktiga skal (desktop + mobil), "
-                "och kör därefter wp_workspace_run_checks(plan_id=...) för att låsa upp knappen 'Skicka till staging'."
-            ),
-        },
-        site_id=site_id,
+    readiness = staging_push_readiness(
+        tools.service,
+        site_model,
+        site_lookup=getattr(tools, "_site_model", None),
     )
+    staging_note = (
+        "och kör därefter wp_workspace_run_checks(plan_id=...) för att verifiera inför staging."
+        if readiness.get("staging_ready")
+        else (
+            f"och kör därefter wp_workspace_run_checks(plan_id=...) för sandlådeverifiering "
+            f"(staging-kopian är ej aktiverad/provisionerad ännu: "
+            f"{readiness.get('missing_reason') or readiness.get('staging_mirror_state')}; "
+            "påstå inte att 'Skicka till staging' är tillgänglig)."
+        )
+    )
+    is_thankyou_draft = str(raw_type or "").strip().lower() == "thankyou" or any(
+        tok in str(slug or "").lower() for tok in ("thank", "tack", "takk", "ordre", "order-received", "confirmation")
+    )
+    thankyou_warning = (
+        "OBS: page_draft.json skapar bara en fristående WP-utkast-/prototypsida — den ändrar INTE "
+        "WooCommerces live checkout/order-received-mall (t.ex. wc-order-confirmation.php) eller "
+        "GA4/Google Ads/Meta purchase-spårning. För riktig kassa-/tacksida eller spårning: "
+        "inspektera och patcha det aktiva temat med kind='theme'."
+        if is_thankyou_draft
+        else ""
+    )
+    draft_payload: dict[str, Any] = {
+        "ok": True,
+        "status": wdata.get("status") or "validated",
+        "plan_id": plan_id,
+        "site_id": site_id,
+        "path": PAGE_DRAFT_FILE,
+        "page_draft": draft_summary,
+        "focus_selector": clean_focus,
+        "work_sha256": wdata.get("work_sha256"),
+        "base_sha256": wdata.get("base_sha256"),
+        "risk": wdata.get("risk"),
+        "staging_ready": bool(readiness.get("staging_ready")),
+        "staging_deploy_enabled": bool(readiness.get("staging_deploy_enabled")),
+        "staging_mirror_state": str(readiness.get("staging_mirror_state") or ""),
+        "review_path": f"/wp/{site_id}/reviews/{plan_id}",
+        "login_required": True,
+        "synthetic_data": True,
+        "contains_real_pii": False,
+        "executed": False,
+        "live_calls": False,
+        "note": (
+            "Sidutkast sparat i arbetsytans work/page_draft.json. "
+            "Kör wp_preview_page(plan_id=...) för att rendera sidan i sajtens riktiga skal (desktop + mobil), "
+            f"{staging_note}"
+            + (f" {thankyou_warning}" if thankyou_warning else "")
+        ),
+    }
+    if thankyou_warning:
+        draft_payload["checkout_template_warning"] = thankyou_warning
+    return ToolOutput(draft_payload, site_id=site_id)
 
 
 __all__ = [

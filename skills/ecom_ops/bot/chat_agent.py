@@ -4445,7 +4445,18 @@ def run_chat(
     )
     fast_native_tools = wp_turn.resolve_fast_read_native_tools()
     non_wp_native_tools = wp_turn.resolve_non_wp_read_native_tools(include_fast_reads=True)
-    wp_action_required = not pre_clarify_pending and (
+    last_cb = getattr(wp_state, "last_action_outcome", None)
+    is_failed_staging_cb_retry = bool(
+        isinstance(last_cb, dict)
+        and last_cb.get("ok") is False
+        and (
+            str(last_cb.get("action") or "").startswith("wpreview:stg_")
+            or str(last_cb.get("error_class") or "")
+            in {"StagingDeployDisabled", "StagingUnprovisioned", "StagingUnsafe", "MissingApprovalHash"}
+        )
+        and wp_turn.WP_AFFIRMATIVE_CONTINUE_RE.fullmatch(user_message or "")
+    )
+    wp_action_required = not pre_clarify_pending and not is_failed_staging_cb_retry and (
         (clarification_confirmed and wp_state.prompt_mode == "chat_wp_file")
         or (
             bool(clarification_context_clean)

@@ -45,6 +45,44 @@ TEMPLATE_CONTEXTS: tuple[str, ...] = (
 )
 _SUPPORTED_CONTEXTS = frozenset(TEMPLATE_CONTEXTS)
 
+_CONTEXT_ALIASES: dict[str, str] = {
+    "thankyou": "woo_checkout",
+    "thank_you": "woo_checkout",
+    "order_received": "woo_checkout",
+    "order_confirmation": "woo_checkout",
+    "tacksida": "woo_checkout",
+    "takkeside": "woo_checkout",
+    "ordrebekraeftelse": "woo_checkout",
+    "ordrebekreftelse": "woo_checkout",
+    "checkout": "woo_checkout",
+    "kassa": "woo_checkout",
+    "kasse": "woo_checkout",
+    "cart": "woo_cart",
+    "varukorg": "woo_cart",
+    "kurv": "woo_cart",
+    "handlekurv": "woo_cart",
+    "shop": "woo_shop",
+    "butik": "woo_shop",
+    "butikk": "woo_shop",
+    "store": "woo_shop",
+    "product": "woo_product",
+    "single_product": "woo_product",
+    "product_cat": "woo_category",
+    "product_category": "woo_category",
+    "woo_cat": "woo_category",
+    "product_tag": "woo_tag",
+    "my_account": "woo_account",
+    "myaccount": "woo_account",
+    "account": "woo_account",
+    "mitt_konto": "woo_account",
+    "frontpage": "front_page",
+    "blog": "home",
+    "posts": "home",
+    "post": "single",
+    "not_found": "404",
+    "notfound": "404",
+}
+
 
 @dataclass(frozen=True)
 class _TemplateRule:
@@ -343,7 +381,8 @@ def _clean_wp_token(value: str | None, *, field: str) -> str | None:
 
 
 def _normalize_context(context: str) -> str:
-    cleaned = str(context or "").strip().lower().replace("-", "_")
+    cleaned = str(context or "").strip().lower().replace("-", "_").replace(" ", "_")
+    cleaned = _CONTEXT_ALIASES.get(cleaned, cleaned)
     if cleaned not in _SUPPORTED_CONTEXTS:
         raise ValueError(f"Unsupported template context: {context!r}")
     return cleaned

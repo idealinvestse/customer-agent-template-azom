@@ -89,6 +89,35 @@ def _denied_output(site_id: str | None = None) -> ToolOutput:
     return ToolOutput(denied, site_id=site_id)
 
 
+_MARKET_DEFAULT_LOCALE: dict[str, str] = {
+    "dk": "da-DK",
+    "no": "nb-NO",
+    "se": "sv-SE",
+    "fi": "fi-FI",
+}
+
+
+def _site_market_for_ctx(tools: Any, ctx: ToolContext) -> str:
+    """Resolve lowercase market code (e.g. 'dk', 'no', 'se') from bound WP site context."""
+    site_id = ctx.site_id or ctx.sticky_site_id
+    if not isinstance(site_id, str) or not SITE_ID_RE.fullmatch(site_id):
+        return ""
+    site_obj = None
+    try:
+        site_obj = tools._site_model(site_id)
+    except Exception:
+        site_obj = None
+    if site_obj is not None and callable(getattr(site_obj, "resolved_market", None)):
+        mkt = str(site_obj.resolved_market() or "").strip().lower()
+        if mkt:
+            return mkt
+    low = site_id.lower()
+    for code in ("dk", "no", "se", "fi"):
+        if low.endswith((f"-{code}", f"_{code}")) or f"-{code}-" in low:
+            return code
+    return ""
+
+
 def _taint_for_ctx(tools: Any, ctx: ToolContext) -> Any:
     from ecom_ops.research.firewall import QueryTaintContext
 
@@ -232,7 +261,13 @@ def handle_web_search(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -
         require_permission(actor_obj, Permission.WEB_SEARCH)
     except AccessDenied:
         return _denied_output()
-    return _run_research_facade("web_search", tools, ctx, arguments)
+    norm_args = dict(arguments)
+    raw_locale = norm_args.get("locale")
+    if not isinstance(raw_locale, str) or not raw_locale.strip():
+        market = _site_market_for_ctx(tools, ctx)
+        if market in _MARKET_DEFAULT_LOCALE:
+            norm_args["locale"] = _MARKET_DEFAULT_LOCALE[market]
+    return _run_research_facade("web_search", tools, ctx, norm_args)
 
 
 @register_tool(
@@ -278,6 +313,10 @@ def handle_web_research_start(tools: Any, ctx: ToolContext, arguments: dict[str,
     if target_ref is not None and not isinstance(target_ref, str):
         return ToolOutput(error_payload("InvalidToolArguments"))
     norm_args = dict(arguments)
+    if not norm_args.get("market"):
+        market = _site_market_for_ctx(tools, ctx)
+        if market in _MARKET_DEFAULT_LOCALE:
+            norm_args["market"] = market.upper()
     if isinstance(target_ref, str):
         ref = target_ref.strip()
         if _WR_PLAN_ID_RE.fullmatch(ref) and ctx.sticky_site_id:

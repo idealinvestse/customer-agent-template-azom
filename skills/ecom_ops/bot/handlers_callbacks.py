@@ -9,6 +9,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 
 from ecom_ops.bot.actors import ChannelActorDenied, TelegramActorDenied
@@ -20,6 +21,7 @@ from ecom_ops.bot.dialog_actions import (
     execute_order_status,
     execute_product_desc,
 )
+from ecom_ops.bot.dialog_state import build_task_scratchpad
 from ecom_ops.bot.progress_events import ProgressCallback, ProgressEvent, emit_progress
 from ecom_ops.bot.quick_replies import (
     QUICK_REPLIES_TTL_SECONDS,
@@ -50,6 +52,9 @@ from ecom_ops.bot.wp_session import with_review_hashes as _with_review_hashes
 from ecom_ops.rbac import AccessDenied, Actor, Permission, require_permission, resolve_actor
 from ecom_ops.research import get_research_service
 from ecom_ops.research.models import RESEARCH_ID_RE
+from ecom_ops.research.sanitizer import sanitize_untrusted_text
+from ecom_ops.wp_ops.credentials import redact_secret_text
+from ecom_ops.wp_ops.pii import contains_real_pii
 
 log = logging.getLogger(__name__)
 
@@ -64,6 +69,42 @@ _PROPOSAL_NO_RE = re.compile(r"^proposal:no:(pr-[0-9a-f]{12})$", re.I)
 _QUICK_REPLY_ID_RE = re.compile(r"^qr-[0-9a-f]{12}$", re.I)
 _QUICK_REPLY_CB_RE = re.compile(r"^qr:(qr-[0-9a-f]{12}):([12])$", re.I)
 _MAX_QUICK_REPLY_SESSION_CACHE = 4
+_ACTION_CALLBACK_PREFIXES = (
+    "wpreview:",
+    "wpfile:",
+    "proposal:",
+    "action:yes",
+    "action:no",
+    "escalate:",
+    "order:set:",
+    "order:cancel",
+    "product:desc:",
+    "product:cancel",
+    "cases:approve:",
+    "cases:regen:",
+)
+_ACTION_PLAN_RE = re.compile(r"\b((?:wr|fe)-[a-f0-9]{12})\b", re.I)
+_ACTION_ERR_CLASS_RE = re.compile(r"\(([A-Z][A-Za-z0-9_]{2,48})\)")
+_ACTION_FAIL_MARKERS = (
+    "misslyckades",
+    "skrevs inte",
+    "skapades inte",
+    "registrerades inte",
+    "kunde inte",
+    "ingen ändring utfördes",
+    "saknar behörighet",
+    "kräver oscar",
+    "kräver mänsklig",
+    "spärrad",
+    "redan hanterat",
+    "hittades inte",
+    "ogiltig",
+    "inaktuell",
+    "okänd knapp",
+    "utgånget",
+    "avbröts (",
+    "stoppades",
+)
 
 _PENDING_PROGRESS_LABELS: dict[str, tuple[str, str, str]] = {
     "order_status": ("Orderstatus", "Uppdaterar orderstatus i Woo", "Orderstatus uppdaterad"),
@@ -416,6 +457,170 @@ class CallbacksMixin:
         if qr_reply is not None:
             return qr_reply
 
+        reply = self._dispatch_non_clarify_callback(
+            chat_id,
+            actor,
+            raw,
+            on_progress=on_progress,
+        )
+        self._record_action_callback_outcome(chat_id, raw, reply)
+        return reply
+
+    def _record_action_callback_outcome(
+        self,
+        chat_id: str | int,
+        raw: str,
+        reply: BotReply,
+    ) -> None:
+        """Persist bounded, zero-PII callback outcomes to session, scratchpad, and history."""
+        if self.store is None:
+            return
+        low_raw = (raw or "").strip().lower()
+        if not low_raw.startswith(_ACTION_CALLBACK_PREFIXES):
+            return
+        try:
+            prev = self.store.get(chat_id) or {}
+        except Exception:
+            return
+        session = dict(prev.get("session") or {})
+        parts = low_raw.split(":")
+        if parts[0] in {"wpreview", "wpfile", "proposal", "cases", "order", "product"} and len(parts) >= 2:
+            action_name = f"{parts[0]}:{parts[1]}"
+        else:
+            action_name = low_raw[:48]
+
+        plan_m = _ACTION_PLAN_RE.search(low_raw) or _ACTION_PLAN_RE.search(reply.text or "")
+        plan_id = plan_m.group(1).lower() if plan_m else ""
+        active_rev = session.get("active_wp_review") if isinstance(session.get("active_wp_review"), dict) else {}
+        if not plan_id and parts[0] == "wpreview":
+            cand_pid = str(active_rev.get("latest_plan_id") or "").strip().lower()
+            if _REVIEW_PLAN_ID.fullmatch(cand_pid):
+                plan_id = cand_pid
+
+        wp_ctx = session.get("wp_ops_context") if isinstance(session.get("wp_ops_context"), dict) else {}
+        site_id = str(active_rev.get("site_id") or wp_ctx.get("site_id") or "").strip().lower()[:32]
+        if plan_id and not site_id and plan_id.startswith("wr-"):
+            try:
+                from ecom_ops.wp_ops.review.plans import ReviewPlans
+
+                plan_row = ReviewPlans().get(plan_id)
+                if isinstance(plan_row, dict):
+                    site_id = str(plan_row.get("site_id") or "").strip().lower()[:32]
+            except Exception as exc:
+                log.debug("callback site lookup skipped for %s (%s)", plan_id, type(exc).__name__)
+
+        raw_text = str(reply.text or "")
+        safe_text = redact_secret_text(raw_text)
+        safe_text = sanitize_untrusted_text(safe_text, max_chars=240)
+        safe_text = " ".join(safe_text.split())
+        if contains_real_pii(safe_text):
+            safe_text = ""
+
+        explicit_err = str(getattr(reply, "error_class", "") or "").strip()
+        err_m = _ACTION_ERR_CLASS_RE.search(raw_text)
+        error_class = explicit_err or (err_m.group(1) if err_m else "")
+
+        explicit_ok = getattr(reply, "action_ok", None)
+        low_text = raw_text.lower()
+        is_cancel_btn = low_raw in {"wpreview:no", "wpfile:no", "action:no", "order:cancel", "product:cancel", "escalate:no"} or low_raw.startswith(
+            ("wpreview:no:", "wpfile:no:", "proposal:no:")
+        )
+        if isinstance(explicit_ok, bool):
+            is_ok = explicit_ok
+        elif error_class or any(marker in low_text for marker in _ACTION_FAIL_MARKERS):
+            # "Avvisades ... och återfördes till sandlådan" for stg_no is a normal workflow outcome, not an error.
+            if action_name == "wpreview:stg_no" and "återfördes till sandlådan" in low_text:
+                is_ok = True
+                error_class = ""
+            else:
+                is_ok = False
+        elif is_cancel_btn and "avbrutet" in low_text:
+            is_ok = True
+        else:
+            is_ok = True
+
+        if not safe_text:
+            safe_text = f"{action_name} ({error_class or ('ok' if is_ok else 'failed')})"
+
+        outcome = {
+            "action": action_name[:48],
+            "plan_id": plan_id,
+            "site_id": site_id,
+            "ok": bool(is_ok),
+            "error_class": error_class[:64],
+            "message": safe_text[:240],
+            "timestamp": datetime.now(UTC).isoformat(),
+        }
+        prior_recent = session.get("recent_action_outcomes")
+        recent_list = (
+            [dict(item) for item in prior_recent if isinstance(item, dict)]
+            if isinstance(prior_recent, list)
+            else []
+        )
+        recent_list.append(outcome)
+
+        session_updates: dict[str, Any] = {
+            "last_action_outcome": outcome,
+            "recent_action_outcomes": recent_list[-5:],
+        }
+        existing_pad = session.get("task_scratchpad")
+        if isinstance(existing_pad, dict) or plan_id:
+            pad_summary = (f"{error_class}: {safe_text}" if error_class else safe_text)[:120]
+            updated_pad = build_task_scratchpad(
+                plan_id=plan_id or None,
+                site_id=site_id or None,
+                attempts_log=[
+                    {
+                        "step": action_name[:48],
+                        "summary": pad_summary,
+                        "outcome": "ok" if is_ok else "failed",
+                    }
+                ],
+                prior=existing_pad if isinstance(existing_pad, dict) else None,
+            )
+            session_updates["task_scratchpad"] = updated_pad
+
+        hist_prefix = f"[Knappåtgärd {action_name}" + (f" ({plan_id})" if plan_id else "") + "]"
+        hist_msg = {"role": "assistant", "content": f"{hist_prefix} {safe_text}"[:500]}
+
+        try:
+            if hasattr(self.store, "append_turn_atomic"):
+                self.store.append_turn_atomic(
+                    chat_id,
+                    new_messages=[hist_msg],
+                    session_updates=session_updates,
+                )
+            elif hasattr(self.store, "update_atomic"):
+                def _mut(cur: dict[str, Any]) -> dict[str, Any]:
+                    msgs = list(cur.get("messages") or [])
+                    msgs.append(hist_msg)
+                    sess = dict(cur.get("session") or {})
+                    sess.update(session_updates)
+                    cur["messages"] = msgs[-30:]
+                    cur["session"] = sess
+                    return cur
+
+                self.store.update_atomic(chat_id, _mut)
+            else:
+                msgs = list(prev.get("messages") or [])
+                msgs.append(hist_msg)
+                sess = dict(session)
+                sess.update(session_updates)
+                updated = dict(prev)
+                updated["messages"] = msgs[-30:]
+                updated["session"] = sess
+                self.store.set(chat_id, updated)
+        except Exception as exc:
+            log.debug("callback outcome persistence skipped (%s)", type(exc).__name__)
+
+    def _dispatch_non_clarify_callback(
+        self,
+        chat_id: str | int,
+        actor: str,
+        raw: str,
+        *,
+        on_progress: ProgressCallback | None = None,
+    ) -> BotReply:
         reply_cls = _resolve_handler_attr("BotReply", BotReply, _ORIG_BOT_REPLY_CLS)
         recover = _resolve_handler_attr("with_recovery", with_recovery, _ORIG_WITH_RECOVERY)
         to_reply = _resolve_handler_attr("as_reply", as_reply, _ORIG_AS_REPLY)
