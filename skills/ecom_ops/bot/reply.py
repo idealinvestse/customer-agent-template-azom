@@ -155,7 +155,15 @@ def _validate_wp_plan_id(plan_id: str) -> str:
     pid = str(plan_id or "").strip().lower()
     if _WP_PLAN_TOKEN_RE.fullmatch(pid) is None:
         raise ValueError(f"Invalid plan_id: {plan_id!r}")
-    for prefix in ("wpreview:push_draft:", "wpreview:stg_push:", "wpreview:stg_ok:", "wpreview:stg_no:"):
+    for prefix in (
+        "wpreview:push_draft:",
+        "wpreview:stg_push:",
+        "wpreview:stg_ok:",
+        "wpreview:stg_no:",
+        "wpreview:prod_prep:",
+        "wpreview:prod_promote:",
+        "wpreview:verify:",
+    ):
         if len(f"{prefix}{pid}".encode()) > 64:
             raise ValueError(f"plan_id exceeds callback limit: {plan_id!r}")
     return pid
@@ -200,11 +208,75 @@ def wp_staging_review_actions(
     return ActionMarkup(rows=rows)
 
 
-def wp_staging_promote_actions(review_url: str | None) -> ActionMarkup | None:
-    """Build Dashboard handoff URL button for Oscar production promotion (never 1-tap prod push)."""
+def wp_staging_promote_actions(
+    review_url: str | None,
+    *,
+    plan_id: str | None = None,
+    allow_chat_promote_prep: bool = False,
+    include_verify: bool = False,
+) -> ActionMarkup | None:
+    """Build Dashboard URL button and optional Oscar 2-step prod-prep / verify actions (<=3 btns, <=20 chars)."""
+    if plan_id and allow_chat_promote_prep:
+        pid = _validate_wp_plan_id(plan_id)
+        rows: list[list[ActionButton]] = [
+            [
+                ActionButton(label="Förbered prod", payload=f"wpreview:prod_prep:{pid}"),
+                ActionButton(label="Validera staging", payload=f"wpreview:verify:{pid}"),
+            ]
+        ]
+        if review_url:
+            rows.append([ActionButton(label="Promovera Dashboard", url=review_url)])
+        return ActionMarkup(rows=rows)
+    if plan_id and include_verify:
+        pid = _validate_wp_plan_id(plan_id)
+        row: list[ActionButton] = [
+            ActionButton(label="Validera deploy", payload=f"wpreview:verify:{pid}")
+        ]
+        if review_url:
+            row.append(ActionButton(label="Promovera Dashboard", url=review_url))
+        return ActionMarkup(rows=[row])
     if not review_url:
         return None
     return ActionMarkup(rows=[[ActionButton(label="Promovera Dashboard", url=review_url)]])
+
+
+def wp_prod_promote_confirm_actions(
+    plan_id: str,
+    *,
+    review_url: str | None = None,
+) -> ActionMarkup:
+    """Build explicit 2nd-step SHA-pinned production promote confirmation buttons (<=3 btns, <=20 chars)."""
+    pid = _validate_wp_plan_id(plan_id)
+    rows: list[list[ActionButton]] = [
+        [
+            ActionButton(label="Bekräfta prod", payload=f"wpreview:prod_promote:{pid}"),
+            ActionButton(label="Avbryt", payload=f"wpreview:no:{pid}"),
+        ]
+    ]
+    if review_url:
+        rows.append([ActionButton(label="Öppna granskning", url=review_url)])
+    return ActionMarkup(rows=rows)
+
+
+def wp_post_deploy_verify_actions(
+    plan_id: str,
+    *,
+    target: str = "production",
+    review_url: str | None = None,
+    allow_chat_promote_prep: bool = False,
+) -> ActionMarkup:
+    """Build post-deploy verification action menu (<=3 btns, <=20 chars)."""
+    pid = _validate_wp_plan_id(plan_id)
+    verify_label = "Validera prod" if target == "production" else "Validera staging"
+    row1: list[ActionButton] = [
+        ActionButton(label=verify_label, payload=f"wpreview:verify:{pid}")
+    ]
+    if allow_chat_promote_prep:
+        row1.append(ActionButton(label="Förbered prod", payload=f"wpreview:prod_prep:{pid}"))
+    rows: list[list[ActionButton]] = [row1]
+    if review_url:
+        rows.append([ActionButton(label="Öppna granskning", url=review_url)])
+    return ActionMarkup(rows=rows)
 
 
 def wp_staging_blocked_actions(review_url: str | None) -> ActionMarkup | None:

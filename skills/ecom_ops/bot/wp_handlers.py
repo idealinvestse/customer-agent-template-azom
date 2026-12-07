@@ -20,6 +20,8 @@ from ecom_ops.bot.reply import (
     ActionMarkup,
     BotReply,
     bot_reply,
+    wp_post_deploy_verify_actions,
+    wp_prod_promote_confirm_actions,
     wp_review_actions,
     wp_staging_blocked_actions,
     wp_staging_promote_actions,
@@ -40,6 +42,7 @@ log = logging.getLogger(__name__)
 
 _STAGING_REVIEW_TTL_SECONDS = 7 * 24 * 3600
 _STAGING_PUSH_TTL_SECONDS = 12 * 3600
+_PROD_PROMOTE_TTL_SECONDS = 900
 _PREFLIGHT_REBINDABLE_ERRORS = frozenset(
     {
         "StagingDeployDisabled",
@@ -562,6 +565,75 @@ def _handle_wpreview_push_draft(
     return BotReply(text=msg)
 
 
+def _format_deploy_verification(ver_data: dict[str, Any]) -> list[str]:
+    """Render concise Swedish post-deploy validation lines from ``verify_deployment`` data."""
+    verdict = str(ver_data.get("verdict") or "warn").lower()
+    badge = {"passed": "✅ Godkänd", "warn": "⚠️ Varning", "failed": "❌ Fel"}.get(verdict, "⚠️")
+    target = str(ver_data.get("target") or "staging")
+    target_site = str(ver_data.get("target_site_id") or ver_data.get("site_id") or "-")
+    plan_id = str(ver_data.get("plan_id") or "")
+    lines = [f"Validering ({target} · {target_site}): {badge}"]
+
+    bridge_ok = ver_data.get("bridge_ok")
+    if bridge_ok is True:
+        wp_v = str(ver_data.get("wp_version") or "-")
+        woo_v = str(ver_data.get("woo_version") or "-")
+        php_v = str(ver_data.get("php_version") or "-")
+        host = str(ver_data.get("home_host") or "-")
+        lines.append(f"Bridge: OK ({host} · WP {wp_v} · Woo {woo_v} · PHP {php_v})")
+    elif bridge_ok is False:
+        lines.append("Bridge: EJ TILLGÄNGLIG")
+
+    c_tot = int(ver_data.get("canary_total") or 0)
+    c_pass = int(ver_data.get("canary_passed") or 0)
+    if c_tot > 0:
+        lat = int(ver_data.get("max_latency_ms") or 0)
+        lat_txt = f" · max {lat} ms" if lat > 0 else ""
+        c_fail = [str(x) for x in (ver_data.get("canary_failures") or []) if x]
+        fail_txt = f" (avvikelse: {', '.join(c_fail[:3])})" if c_fail else ""
+        lines.append(f"Kanarie (/, /shop, /cart, /checkout): {c_pass}/{c_tot} OK{lat_txt}{fail_txt}")
+
+    p_url = str(ver_data.get("page_url") or "")
+    p_st = str(ver_data.get("page_status") or "")
+    p_http = ver_data.get("page_http_status")
+    if p_url:
+        http_txt = f" · HTTP {p_http}" if p_http is not None else (" · utkast (kräver inloggning)" if p_st == "draft" else "")
+        lines.append(f"Sida ({p_st or '-'}): {p_url}{http_txt}")
+
+    cid = str(ver_data.get("change_id") or "")
+    if cid:
+        snap = "verifierad" if ver_data.get("snapshot_recorded") else "okänd"
+        lines.append(f"Rollback-snapshot: {cid} ({snap}) · /wp rollback {cid}")
+
+    if ver_data.get("is_standalone_page_draft"):
+        lines.append("Typ: fristående sidutkast (page_draft.json) — ändrar inte WooCommerces aktiva kassa-/tacksidemall.")
+
+    for w in list(ver_data.get("warnings") or [])[:4]:
+        lines.append(f"⚠️ {redact_secret_text(str(w))}")
+    for err_line in list(ver_data.get("issues") or [])[:4]:
+        lines.append(f"❌ {redact_secret_text(str(err_line))}")
+    if plan_id:
+        lines.append(f"Kör /wp verify {plan_id} när som helst för ny kontroll.")
+    return lines
+
+
+def _compact_verify_summary_line(ver_data: dict[str, Any]) -> str:
+    verdict = str(ver_data.get("verdict") or "warn").lower()
+    badge = {"passed": "✅ Godkänd", "warn": "⚠️ Varning", "failed": "❌ Fel"}.get(verdict, "⚠️")
+    parts = [f"Automatisk validering: {badge}"]
+    c_tot = int(ver_data.get("canary_total") or 0)
+    c_pass = int(ver_data.get("canary_passed") or 0)
+    if c_tot > 0:
+        parts.append(f"kanarie {c_pass}/{c_tot}")
+    p_http = ver_data.get("page_http_status")
+    p_st = str(ver_data.get("page_status") or "")
+    if p_http is not None:
+        parts.append(f"HTTP {p_http}")
+    elif p_st == "draft":
+        parts.append("sida status=draft")
+    return " · ".join(parts)
+
+
 def _handle_wpreview_stg_push(
     handler: Any,
     chat_id: str | int,
@@ -633,6 +705,14 @@ def _handle_wpreview_stg_push(
             lines.append(f"Change Vault-ID (staging): {staging_change_id}")
         if artifact_kinds:
             lines.append(f"Artifakter: {', '.join(str(k) for k in artifact_kinds)}")
+        try:
+            ver_res = WpOpsService().verify_deployment(
+                site_id, plan_id, target="staging", actor=actor
+            )
+            if isinstance(ver_res.data, dict):
+                lines.append(_compact_verify_summary_line(ver_res.data))
+        except Exception as ver_exc:
+            log.debug("Post-staging verify skipped (%s)", type(ver_exc).__name__)
         lines.append(
             "Granska på staging och klicka 'Godkänn staging' (Jonatan eller Oscar) eller 'Begär ändring'."
         )
@@ -733,10 +813,32 @@ def _handle_wpreview_stg_ok(
             session = dict(prev.get("session") or {})
             handler._clear_review_tracking(chat_id, session, plan_id)
         review_url = review_plan_url(site_id, plan_id)
+        try:
+            app_actor = resolve_actor(actor)
+            can_promote_prod = app_actor.has(Permission.WP_OPS_ADMIN) and app_actor.has(
+                Permission.CODE_EDIT
+            )
+        except Exception:
+            can_promote_prod = False
         lines = [
             f"Staging-granskning godkänd av {actor} för {plan_id} (revision {work_sha[:12]}).",
-            "Planen är nu redo för Oscars promovering till produktion via Dashboard eller CLI (wp promote).",
         ]
+        if can_promote_prod:
+            lines.append(
+                f"Redo för produktion: klicka 'Förbered prod' (eller /wp promote {plan_id}) för 2-stegs bekräftelse, "
+                f"eller validera först med 'Validera staging' (/wp verify {plan_id})."
+            )
+            return bot_reply(
+                "\n".join(lines),
+                actions=wp_staging_promote_actions(
+                    review_url,
+                    plan_id=plan_id,
+                    allow_chat_promote_prep=True,
+                ),
+            )
+        lines.append(
+            "Planen är nu redo för Oscars promovering till produktion via Dashboard eller CLI (wp promote)."
+        )
         if review_url:
             lines.append(f"Promovera i Dashboard: {review_url} (kräver inloggning)")
         else:
@@ -810,6 +912,194 @@ def _handle_wpreview_stg_no(
     return BotReply(text=msg)
 
 
+def _handle_wpreview_prod_prep(
+    handler: Any,
+    chat_id: str | int,
+    site_id: str,
+    plan_id: str,
+    *,
+    actor: str,
+) -> BotReply:
+    from ecom_ops.wp_ops.review_plan import ReviewPlans
+
+    plans = ReviewPlans()
+    raw_plan = plans.get(plan_id, site_id=site_id) or plans.get(plan_id)
+    if raw_plan is None:
+        return BotReply(text=f"Produktion förbereddes inte (UnknownPlan): {plan_id} hittades inte.")
+    p_status = str(raw_plan.get("status") or "")
+    if p_status != "staging_approved":
+        return BotReply(
+            text=(
+                f"Produktion kan bara förberedas från 'staging_approved' (aktuell status: {p_status}). "
+                f"Kör /wp plan {plan_id} för detaljer."
+            )
+        )
+    owner_site = str(raw_plan.get("site_id") or site_id)
+    stg_app = raw_plan.get("staging_approval") if isinstance(raw_plan.get("staging_approval"), dict) else {}
+    stg_dep = raw_plan.get("staging_deploy") if isinstance(raw_plan.get("staging_deploy"), dict) else {}
+    app_by = str(stg_app.get("approved_by") or "-")
+    work_sha = str(raw_plan.get("work_sha256") or "")[:12]
+    artifacts = [str(a) for a in (stg_dep.get("artifact_kinds") or []) if a]
+    is_high_risk = str(raw_plan.get("risk") or "").lower() == "high"
+    bind_staging_callback_proposals(
+        handler,
+        chat_id,
+        plan=raw_plan,
+        actor=actor,
+        callbacks=(f"wpreview:prod_promote:{plan_id}",),
+        allow_human_reviewers=False,
+        ttl_seconds=_PROD_PROMOTE_TTL_SECONDS,
+    )
+    review_url = review_plan_url(owner_site, plan_id)
+    lines = [
+        f"Produktionspromovering förberedd för {plan_id} ({owner_site})",
+        f"Revision: {work_sha or '-'} · Godkänd på staging av: {app_by}",
+    ]
+    if artifacts:
+        lines.append(f"Artifakter: {', '.join(artifacts)}")
+    if is_high_risk:
+        lines.append("⚠️ Hög risk: extra förhandsbackup tas automatiskt i Ändringsloggen före deploy.")
+    lines.append("Klicka 'Bekräfta prod' för att deploya till produktion och automatiskt validera resultatet.")
+    return bot_reply(
+        "\n".join(lines),
+        actions=wp_prod_promote_confirm_actions(plan_id, review_url=review_url),
+    )
+
+
+def _handle_wpreview_prod_promote(
+    handler: Any,
+    chat_id: str | int,
+    site_id: str,
+    plan_id: str,
+    *,
+    actor: str,
+    base_sha: str,
+    work_sha: str,
+    on_progress: ProgressCallback | None,
+) -> BotReply:
+    from ecom_ops.wp_ops.service import WpOpsService
+
+    tracker = _ProgressTracker(
+        on_progress,
+        step_id=f"wpreview_prod_promote:{plan_id}",
+        tool="wpreview_prod_promote",
+        label="Produktionsdeploy",
+        detail="Promoverar godkänt staging-bygge till produktion och validerar",
+        legacy_start="Promoverar till produktion...",
+    )
+    try:
+        res = WpOpsService().promote_to_production(
+            site_id,
+            plan_id,
+            base_sha256=base_sha,
+            work_sha256=work_sha,
+            actor=actor,
+        )
+    except Exception:
+        tracker.fail("misslyckades", "Produktionsdeploy: misslyckades.")
+        raise
+
+    data = dict(getattr(res, "data", None) or {})
+    if res.ok and data.get("executed") is True:
+        prod_site_id = str(data.get("site_id") or site_id)
+        change_id = str(data.get("change_id") or "")
+        prod_url = str(data.get("prod_page_url") or "")
+        prod_status = str(data.get("prod_page_status") or "")
+        tracker.complete("promoverad till prod", "Produktionsdeploy: klar.")
+        lines = [f"✅ Promoverad till produktion ({prod_site_id}) för {plan_id}."]
+        if change_id:
+            lines.append(f"Change Vault-ID: {change_id} · Återställ med /wp rollback {change_id}")
+        if prod_url:
+            lines.append(f"Produktionssida ({prod_status or '-'}): {prod_url}")
+        if data.get("high_risk_warning") and data.get("high_risk_backup_change_id"):
+            lines.append(f"⚠️ Hög risk — extra förhandsbackup sparad: {data['high_risk_backup_change_id']}")
+        if data.get("shared_backup_domain_warning"):
+            lines.append(
+                "⚠️ Produktion och staging delar backupdomän — sidan skrevs som status='draft' på samma instans."
+            )
+        try:
+            ver_res = WpOpsService().verify_deployment(
+                prod_site_id, plan_id, target="production", actor=actor
+            )
+            if isinstance(ver_res.data, dict):
+                lines.append("")
+                lines.extend(_format_deploy_verification(ver_res.data))
+        except Exception as ver_exc:
+            log.debug("Post-prod verify skipped (%s)", type(ver_exc).__name__)
+        review_url = review_plan_url(site_id, plan_id)
+        return bot_reply(
+            "\n".join(lines),
+            actions=wp_post_deploy_verify_actions(
+                plan_id, target="production", review_url=review_url
+            ),
+        )
+
+    error = str(data.get("error_class") or "OperationUnavailable")
+    tracker.fail(f"misslyckades ({error})", f"Produktionsdeploy: misslyckades ({error}).")
+    detail = redact_secret_text(str(getattr(res, "message", "") or "").strip())
+    msg = f"Produktionsdeploy misslyckades ({error})."
+    if detail and detail != error:
+        msg = f"{msg}\n{detail}"
+    review_url = review_plan_url(site_id, plan_id)
+    return BotReply(text=msg + (f"\nGranskning: {review_url}" if review_url else ""))
+
+
+def _handle_wpreview_verify(
+    site_id: str,
+    plan_id: str,
+    *,
+    actor: str,
+    target: str = "auto",
+    on_progress: ProgressCallback | None = None,
+) -> BotReply:
+    from ecom_ops.wp_ops.service import WpOpsService
+
+    tracker = _ProgressTracker(
+        on_progress,
+        step_id=f"wpreview_verify:{plan_id}",
+        tool="wpreview_verify",
+        label="Deploy-validering",
+        detail="Kontrollerar Bridge-hälsa, kanarie-flöde och sidstatus",
+        legacy_start="Validerar deployad sida och sajt...",
+    )
+    try:
+        res = WpOpsService().verify_deployment(site_id, plan_id, target=target, actor=actor)
+    except Exception:
+        tracker.fail("misslyckades", "Deploy-validering: misslyckades.")
+        raise
+
+    data = dict(getattr(res, "data", None) or {})
+    if not isinstance(data, dict) or data.get("error_class"):
+        err = str(data.get("error_class") or "VerifyFailed")
+        tracker.fail(f"ej klar ({err})", f"Deploy-validering: {err}.")
+        return BotReply(text=f"Kunde inte validera {plan_id} ({err}): {redact_secret_text(res.message)}")
+
+    verdict = str(data.get("verdict") or "warn")
+    tracker.complete(verdict, f"Deploy-validering: {verdict}.")
+    resolved_target = str(data.get("target") or "staging")
+    owner_site = str(data.get("site_id") or site_id)
+    plan_status = str(data.get("plan_status") or "")
+    review_url = review_plan_url(owner_site, plan_id)
+    try:
+        actor_obj = resolve_actor(actor)
+        can_prep = (
+            plan_status == "staging_approved"
+            and actor_obj.has(Permission.WP_OPS_ADMIN)
+            and actor_obj.has(Permission.CODE_EDIT)
+        )
+    except Exception:
+        can_prep = False
+    return bot_reply(
+        "\n".join(_format_deploy_verification(data)),
+        actions=wp_post_deploy_verify_actions(
+            plan_id,
+            target=resolved_target,
+            review_url=review_url,
+            allow_chat_promote_prep=can_prep,
+        ),
+    )
+
+
 def handle_wpreview_callback(
     handler: Any,
     chat_id: str | int,
@@ -818,7 +1108,7 @@ def handle_wpreview_callback(
     *,
     on_progress: ProgressCallback | None = None,
 ) -> BotReply:
-    """Handle ``wpreview:{no,stage,push_draft,stg_push,stg_ok,stg_no}:*`` callbacks."""
+    """Handle ``wpreview:{no,stage,push_draft,stg_push,stg_ok,stg_no,prod_prep,prod_promote,verify}:*`` callbacks."""
     if raw == "wpreview:no" or raw.startswith("wpreview:no:"):
         plan_id = raw.split(":", 2)[2] if raw.startswith("wpreview:no:") else ""
         if plan_id:
@@ -840,9 +1130,33 @@ def handle_wpreview_callback(
     is_stg_push = raw.startswith("wpreview:stg_push:")
     is_stg_ok = raw.startswith("wpreview:stg_ok:")
     is_stg_no = raw.startswith("wpreview:stg_no:")
+    is_prod_prep = raw.startswith("wpreview:prod_prep:")
+    is_prod_promote = raw.startswith("wpreview:prod_promote:")
+    is_verify = raw.startswith("wpreview:verify:")
     plan_id = raw.split(":", 2)[2]
     if not REVIEW_PLAN_ID_RE.fullmatch(plan_id):
         return BotReply(text=with_recovery("Okänd knapp.", footer=FOOTER_UNKNOWN_CALLBACK))
+
+    if is_verify:
+        try:
+            actor_obj = resolve_actor(actor)
+            require_permission(actor_obj, Permission.WP_OPS_READ)
+            actor = actor_obj.name
+        except Exception:
+            return BotReply(text="Deploy-validering kräver WP_OPS_READ.")
+        from ecom_ops.wp_ops.review_plan import ReviewPlans
+
+        plan = ReviewPlans().get(plan_id)
+        if plan is None:
+            return BotReply(text=f"Okänd granskningsplan: {plan_id}.")
+        return _handle_wpreview_verify(
+            str(plan.get("site_id") or ""),
+            plan_id,
+            actor=actor,
+            target="auto",
+            on_progress=on_progress,
+        )
+
     blocked = handler._mutations_blocked_reply()
     if blocked:
         return blocked
@@ -884,6 +1198,8 @@ def handle_wpreview_callback(
                 action_name = "Skicka WP-utkast"
             elif is_stg_push:
                 action_name = "Deploy till staging-kopia"
+            elif is_prod_prep or is_prod_promote:
+                action_name = "Produktionspromovering"
             else:
                 action_name = "Staging av granskningsplan"
             return BotReply(
@@ -902,7 +1218,12 @@ def handle_wpreview_callback(
     prev = handler.store.get(chat_id) or {}
     session = dict(prev.get("session") or {})
 
-    if is_stg_push or is_stg_ok or is_stg_no:
+    if is_prod_prep:
+        return _handle_wpreview_prod_prep(
+            handler, chat_id, site_id, plan_id, actor=actor
+        )
+
+    if is_stg_push or is_stg_ok or is_stg_no or is_prod_promote:
         resolved, err_reply = _resolve_staging_callback_hashes(
             handler,
             chat_id,
@@ -918,6 +1239,17 @@ def handle_wpreview_callback(
                 text=f"Åtgärden avbröts (MissingApprovalHash) för {plan_id}."
             )
         base_sha, work_sha = resolved
+        if is_prod_promote:
+            return _handle_wpreview_prod_promote(
+                handler,
+                chat_id,
+                site_id,
+                plan_id,
+                actor=actor,
+                base_sha=base_sha,
+                work_sha=work_sha,
+                on_progress=on_progress,
+            )
         if is_stg_push:
             return _handle_wpreview_stg_push(
                 handler,
@@ -1186,6 +1518,16 @@ def handle_wp_plan_command(
         if p_url:
             lines.append(f"Produktionssida: {p_url}")
 
+    last_ver = raw_plan.get("last_post_deploy_verification")
+    if isinstance(last_ver, dict) and last_ver.get("verdict"):
+        v_badge = {"passed": "✅", "warn": "⚠️", "failed": "❌"}.get(
+            str(last_ver.get("verdict") or "").lower(), "⚠️"
+        )
+        lines.append(
+            f"Senaste validering ({last_ver.get('target') or '-'}): {v_badge} {last_ver.get('verdict')} "
+            f"· kanarie {last_ver.get('canary_passed') or 0}/{last_ver.get('canary_total') or 0}"
+        )
+
     if changed_files:
         lines.append(f"Ändrade filer ({len(changed_files)}):")
         lines.extend(format_changed_files(changed_files))
@@ -1244,10 +1586,32 @@ def handle_wp_plan_command(
         lines.append("Mänsklig staging-granskning kräver Jonatan eller Oscar.")
         return BotReply(text="\n".join(lines))
 
-    # Stage 3 -> Stage 4: Approved on staging, handoff to Dashboard/CLI for prod promotion
+    # Stage 3 -> Stage 4: Approved on staging, offer Oscar 2-step chat prep + Dashboard/CLI handoff
     if plan_status == "staging_approved":
+        if can_stage:
+            lines.append(
+                f"Redo för Oscars promovering till produktion (2-stegs i chatten via /wp promote {plan_id} eller Dashboard)."
+            )
+            return bot_reply(
+                "\n".join(lines),
+                actions=wp_staging_promote_actions(
+                    url, plan_id=plan_id, allow_chat_promote_prep=True
+                ),
+            )
         lines.append("Redo för Oscars promovering till produktion via Dashboard eller CLI (wp promote).")
-        return bot_reply("\n".join(lines), actions=wp_staging_promote_actions(url))
+        return bot_reply(
+            "\n".join(lines),
+            actions=wp_staging_promote_actions(url, plan_id=plan_id, include_verify=True),
+        )
+
+    if plan_status == "deployed":
+        lines.append(f"Validera live i chatten: /wp verify {plan_id}")
+        return bot_reply(
+            "\n".join(lines),
+            actions=wp_post_deploy_verify_actions(
+                plan_id, target="production", review_url=url
+            ),
+        )
 
     plan_env = str(view.get("environment") or "").lower()
     is_prod_site = plan_env == "production"
@@ -1767,6 +2131,131 @@ def handle_wp_staging_command(
     return BotReply(text="\n".join(lines))
 
 
+def _resolve_plan_id_for_command(
+    handler: Any,
+    chat_id: str | int,
+    parts: list[str],
+    *,
+    preferred_statuses: tuple[str, ...],
+) -> tuple[str | None, str | None]:
+    """Resolve explicit ``wr-*`` argument or infer latest matching plan from chat/site."""
+    if len(parts) >= 2:
+        cand = parts[1].strip().lower()
+        if not REVIEW_PLAN_ID_RE.fullmatch(cand):
+            return None, "Ange ett giltigt plan-id (wr-xxxxxxxxxxxx) eller utelämna för aktiv plan."
+        return cand, None
+
+    from ecom_ops.wp_ops.review_plan import ReviewPlans
+
+    plans = ReviewPlans()
+    try:
+        prev = handler.store.get(chat_id) or {}
+        sess = prev.get("session") or {}
+        active_rev = sess.get("active_wp_review") if isinstance(sess.get("active_wp_review"), dict) else {}
+        sticky_pid = str(active_rev.get("latest_plan_id") or "").strip().lower()
+        if REVIEW_PLAN_ID_RE.fullmatch(sticky_pid):
+            row = plans.get(sticky_pid)
+            if isinstance(row, dict) and str(row.get("status") or "") in preferred_statuses:
+                return sticky_pid, None
+    except Exception as exc:
+        log.debug("active_wp_review lookup skipped (%s)", type(exc).__name__)
+
+    active_site = _active_wp_site_id(handler, chat_id, None)
+    all_rows = plans.list_plans(site_id=active_site) if active_site else plans.list_plans()
+    all_rows = [r for r in (all_rows or []) if isinstance(r, dict)]
+    for st in preferred_statuses:
+        matches = [r for r in all_rows if str(r.get("status") or "") == st]
+        if matches:
+            matches.sort(key=lambda r: str(r.get("updated_at") or r.get("created_at") or ""), reverse=True)
+            return str(matches[0].get("plan_id") or ""), None
+    return None, None
+
+
+def handle_wp_verify_command(
+    handler: Any,
+    chat_id: str | int,
+    actor: str,
+    parts: list[str],
+    *,
+    on_progress: ProgressCallback | None = None,
+) -> BotReply:
+    try:
+        actor_obj = resolve_actor(actor)
+        require_permission(actor_obj, Permission.WP_OPS_READ)
+    except Exception:
+        return BotReply(text="Deploy-validering kräver WP_OPS_READ.")
+    plan_id, err = _resolve_plan_id_for_command(
+        handler,
+        chat_id,
+        parts,
+        preferred_statuses=("deployed", "staging_approved", "staging_deployed"),
+    )
+    if err:
+        return BotReply(text=err)
+    if not plan_id:
+        return BotReply(
+            text="Hittade ingen deployad eller staging-klar plan att validera. Ange /wp verify <plan-id>."
+        )
+    from ecom_ops.wp_ops.review_plan import ReviewPlans
+
+    row = ReviewPlans().get(plan_id)
+    if not isinstance(row, dict):
+        return BotReply(text=f"Okänd granskningsplan: {plan_id}.")
+    return _handle_wpreview_verify(
+        str(row.get("site_id") or ""),
+        plan_id,
+        actor=actor_obj.name,
+        target="auto",
+        on_progress=on_progress,
+    )
+
+
+def handle_wp_promote_command(
+    handler: Any,
+    chat_id: str | int,
+    actor: str,
+    parts: list[str],
+    *,
+    on_progress: ProgressCallback | None = None,
+) -> BotReply:
+    del on_progress
+    try:
+        actor_obj = resolve_actor(actor)
+        require_permission(actor_obj, Permission.WP_OPS_ADMIN)
+        require_permission(actor_obj, Permission.CODE_EDIT)
+    except Exception:
+        return BotReply(
+            text="Produktionspromovering kräver Oscar (WP_OPS_ADMIN och CODE_EDIT). Ingen ändring utfördes."
+        )
+    blocked = handler._mutations_blocked_reply()
+    if blocked:
+        return blocked
+    plan_id, err = _resolve_plan_id_for_command(
+        handler,
+        chat_id,
+        parts,
+        preferred_statuses=("staging_approved",),
+    )
+    if err:
+        return BotReply(text=err)
+    if not plan_id:
+        return BotReply(
+            text="Ingen staging-godkänd plan redo för produktion. Godkänn först på staging eller ange /wp promote <plan-id>."
+        )
+    from ecom_ops.wp_ops.review_plan import ReviewPlans
+
+    row = ReviewPlans().get(plan_id)
+    if not isinstance(row, dict):
+        return BotReply(text=f"Okänd granskningsplan: {plan_id}.")
+    return _handle_wpreview_prod_prep(
+        handler,
+        chat_id,
+        str(row.get("site_id") or ""),
+        plan_id,
+        actor=actor_obj.name,
+    )
+
+
 def handle_wp_context_command(
     handler: Any,
     chat_id: str | int,
@@ -1803,8 +2292,8 @@ def handle_wp_context_command(
             text=(
                 "/wp sites · /wp use <site-id> · /wp staging [site-id] · "
                 "/wp plugins [site-id] · /wp mu-plugins [site-id] · /wp plans [site-id] · "
-                "/wp plan <plan-id> · /wp changes [site-id] · /wp rollback <change-id> · "
-                "/wp bridge [site-id] · /wp clear"
+                "/wp plan <plan-id> · /wp promote [plan-id] · /wp verify [plan-id] · "
+                "/wp changes [site-id] · /wp rollback <change-id> · /wp bridge [site-id] · /wp clear"
             )
         )
     try:
@@ -1813,6 +2302,14 @@ def handle_wp_context_command(
         return handler._deny_actor()
     if action == "staging" and len(parts) in {1, 2}:
         return handle_wp_staging_command(handler, chat_id, actor, parts)
+    if action in {"verify", "validate"} and len(parts) in {1, 2}:
+        return handle_wp_verify_command(
+            handler, chat_id, actor, parts, on_progress=on_progress
+        )
+    if action == "promote" and len(parts) in {1, 2}:
+        return handle_wp_promote_command(
+            handler, chat_id, actor, parts, on_progress=on_progress
+        )
     if action == "plugins" and len(parts) in {1, 2}:
         return handle_wp_plugins_command(handler, chat_id, actor, parts)
     if action == "mu-plugins" and len(parts) in {1, 2}:
@@ -1950,7 +2447,7 @@ def handle_wp_context_command(
         text=(
             "Använd /wp sites, /wp use <site-id>, /wp staging [site-id], "
             "/wp plugins [site-id], /wp mu-plugins [site-id], "
-            "/wp plans [site-id], /wp plan <plan-id>, "
+            "/wp plans [site-id], /wp plan <plan-id>, /wp promote [plan-id], /wp verify [plan-id], "
             "/wp changes [site-id], /wp rollback <change-id>, /wp bridge [site-id] eller /wp clear."
         )
     )
@@ -1967,8 +2464,10 @@ __all__ = [
     "handle_wp_plan_command",
     "handle_wp_plans_command",
     "handle_wp_plugins_command",
+    "handle_wp_promote_command",
     "handle_wp_rollback_command",
     "handle_wp_staging_command",
+    "handle_wp_verify_command",
     "handle_wpfile_callback",
     "handle_wpreview_callback",
     "paired_staging_site_id_for",

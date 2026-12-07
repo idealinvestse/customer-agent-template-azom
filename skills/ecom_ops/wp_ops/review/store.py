@@ -278,6 +278,9 @@ def public_plan(plan: dict[str, Any]) -> dict[str, Any]:
     marker = plan.get("promotion_partial")
     if marker is not None:
         clean["promotion_partial"] = dict(marker) if isinstance(marker, dict) else marker
+    last_ver = plan.get("last_post_deploy_verification")
+    if isinstance(last_ver, dict):
+        clean["last_post_deploy_verification"] = dict(last_ver)
     checks = []
     for row in plan.get("checks") or []:
         if not isinstance(row, dict):

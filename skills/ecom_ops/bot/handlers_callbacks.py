@@ -827,6 +827,9 @@ class CallbacksMixin:
                 "wpreview:stg_push:",
                 "wpreview:stg_ok:",
                 "wpreview:stg_no:",
+                "wpreview:prod_prep:",
+                "wpreview:prod_promote:",
+                "wpreview:verify:",
             )
         ):
             return self._handle_wpreview_callback(

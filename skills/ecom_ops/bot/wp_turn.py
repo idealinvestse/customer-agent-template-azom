@@ -1634,6 +1634,7 @@ def append_wp_context_blocks(tool_block: str, state: WpTurnState) -> str:
                 prod_prom = live_row.get("production_promotion")
                 stg_dep = live_row.get("staging_deploy")
                 stg_app = live_row.get("staging_approval")
+                last_ver = live_row.get("last_post_deploy_verification")
                 if isinstance(prod_prom, dict) and prod_prom.get("change_id"):
                     l_parts.append(
                         f"Promoverad till produktion av {prod_prom.get('promoted_by') or '—'} "
@@ -1650,6 +1651,13 @@ def append_wp_context_blocks(tool_block: str, state: WpTurnState) -> str:
                         f"preview_url={stg_dep.get('staging_page_url') or stg_dep.get('preview_url') or '—'}"
                         + (f", godkänd av {stg_app_by}" if stg_app_by else "")
                         + "."
+                    )
+                if isinstance(last_ver, dict) and last_ver.get("verdict"):
+                    l_parts.append(
+                        f"Senaste post-deploy validering ({last_ver.get('target') or '—'}): "
+                        f"verdict={last_ver.get('verdict')}, "
+                        f"canary={last_ver.get('canary_passed') or 0}/{last_ver.get('canary_total') or 0}, "
+                        f"verified_at={last_ver.get('verified_at') or '—'}."
                     )
                 try:
                     pd_meta = preview_coordinator.read_page_draft_meta(

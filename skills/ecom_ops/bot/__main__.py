@@ -82,6 +82,7 @@ _ACTION_CALLBACK = re.compile(
     r"wpfile:stage:fe-[a-f0-9]{12}|wpreview:stage:wr-[a-f0-9]{12}|"
     r"wpreview:push_draft:wr-[a-f0-9]{12}|"
     r"wpreview:stg_(?:push|ok|no):wr-[a-f0-9]{12}|"
+    r"wpreview:prod_promote:wr-[a-f0-9]{12}|"
     r"proposal:yes:pr-[0-9a-f]{12})$",
     re.I,
 )
@@ -1219,6 +1220,7 @@ def _action_lock_key(job: dict, handler: BotHandler) -> str:
             "wpreview:stg_push:",
             "wpreview:stg_ok:",
             "wpreview:stg_no:",
+            "wpreview:prod_promote:",
         )
     ):
         return "wp-file-edits"

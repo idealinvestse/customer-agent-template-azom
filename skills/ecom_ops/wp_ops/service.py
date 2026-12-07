@@ -2042,3 +2042,20 @@ class WpOpsService:
             health_check_fn=health_check_fn,
             canary_paths=canary_paths,
         )
+
+    def verify_deployment(
+        self,
+        site_id: str,
+        plan_id: str,
+        *,
+        target: str = "auto",
+        actor: str,
+        bridge_client: Any = None,
+    ) -> WpOpsResult:
+        return self._staging_promotion().verify_deployment(
+            site_id,
+            plan_id,
+            target=target,
+            actor=actor,
+            bridge_client=bridge_client,
+        )

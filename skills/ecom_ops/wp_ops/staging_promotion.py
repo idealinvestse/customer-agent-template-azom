@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import logging
 import re
 import threading
 import time
@@ -73,6 +74,7 @@ _PRICE_NUM_RE = re.compile(r"\d+(?:[.,]\d{1,2})?")
 _ALLOWED_PAGE_STATUSES = frozenset({"draft", "publish", "private"})
 _PROMOTION_LOCK_TIMEOUT_S = 120.0
 _PARTIAL_BLOCKED = "blocked"
+_LOG = logging.getLogger(__name__)
 _PARTIAL_RESOLVED = "resolved"
 _EXEC_LOCKS: dict[str, threading.Lock] = {}
 _EXEC_LOCK_GUARD = threading.Lock()
@@ -2607,6 +2609,342 @@ class StagingPromotionService:
             metadata=metadata,
         )
         return str(row["change_id"])
+
+    def verify_deployment(
+        self,
+        site_id: str,
+        plan_id: str,
+        *,
+        target: str = "auto",
+        actor: str,
+        bridge_client: Any = None,
+    ) -> WpOpsResult:
+        """Read-only post-deploy verification (Bridge health, canary funnel, HTTP page check, ledger)."""
+        denied = self._require(actor, Permission.WP_OPS_READ, action="wp_verify_deployment")
+        if denied is not None:
+            return denied
+
+        clean_pid = str(plan_id or "").strip()
+        plan = self.plans.get(clean_pid, site_id=site_id) or self.plans.get(clean_pid)
+        if not isinstance(plan, dict):
+            return fail_result(
+                "UnknownPlan",
+                f"Okänd granskningsplan: {clean_pid}.",
+                executed=False,
+                plan_id=clean_pid,
+                site_id=site_id,
+            )
+        owner_site_id = str(plan.get("site_id") or site_id or "").strip()
+        site, prod_site, stg_site, pair_err = self._resolve_pair(owner_site_id)
+        if pair_err is not None or site is None:
+            return pair_err or fail_result("UnknownSite", "Okänd webbplats.", executed=False, site_id=owner_site_id)
+
+        raw_target = str(target or "auto").strip().lower()
+        plan_status = str(plan.get("status") or "").strip().lower()
+        prod_prom = plan.get("production_promotion") if isinstance(plan.get("production_promotion"), dict) else {}
+        stg_dep = plan.get("staging_deploy") if isinstance(plan.get("staging_deploy"), dict) else {}
+        if raw_target == "auto":
+            if plan_status == "deployed" or bool(prod_prom):
+                resolved_target = "production"
+            elif bool(stg_dep) or plan_status in {"staging_deployed", "staging_approved"}:
+                resolved_target = "staging"
+            else:
+                return fail_result(
+                    "NotDeployedYet",
+                    f"Planen {clean_pid} är ännu inte deployad till staging eller produktion (status={plan_status or '-'}).",
+                    executed=False,
+                    plan_id=clean_pid,
+                    site_id=owner_site_id,
+                    status=plan_status,
+                )
+        elif raw_target in {"production", "prod"}:
+            if not prod_prom and plan_status != "deployed":
+                return fail_result(
+                    "NotDeployedYet",
+                    f"Planen {clean_pid} är ännu inte promoverad till produktion (status={plan_status or '-'}).",
+                    executed=False,
+                    plan_id=clean_pid,
+                    site_id=owner_site_id,
+                    status=plan_status,
+                )
+            resolved_target = "production"
+        elif raw_target in {"staging", "stg"}:
+            if not stg_dep and plan_status not in {"staging_deployed", "staging_approved"}:
+                return fail_result(
+                    "NotDeployedYet",
+                    f"Planen {clean_pid} är ännu inte deployad till staging (status={plan_status or '-'}).",
+                    executed=False,
+                    plan_id=clean_pid,
+                    site_id=owner_site_id,
+                    status=plan_status,
+                )
+            resolved_target = "staging"
+        else:
+            return fail_result(
+                "InvalidToolArguments",
+                f"Ogiltigt mål '{target}' för verify_deployment.",
+                executed=False,
+                plan_id=clean_pid,
+                site_id=owner_site_id,
+            )
+
+        if resolved_target == "production":
+            target_site = prod_site or site
+            deploy_meta = prod_prom
+            change_id = str(deploy_meta.get("change_id") or "")
+            page_url = str(deploy_meta.get("prod_page_url") or "")
+            page_status = str(deploy_meta.get("prod_page_status") or "")
+            shared_warn = bool(deploy_meta.get("shared_backup_domain_warning"))
+        else:
+            target_site = stg_site or site
+            deploy_meta = stg_dep
+            change_id = str(deploy_meta.get("change_id") or "")
+            page_url = str(deploy_meta.get("staging_page_url") or deploy_meta.get("preview_url") or "")
+            page_status = str(deploy_meta.get("staging_page_status") or "")
+            shared_warn = False
+        artifact_kinds = [str(k) for k in (deploy_meta.get("artifact_kinds") or []) if str(k).strip()]
+
+        issues: list[str] = []
+        warnings: list[str] = []
+
+        snapshot_recorded = False
+        if change_id:
+            try:
+                ledger_row = self.ledger.get_change(target_site.id, change_id) or self.ledger.get_change(
+                    owner_site_id, change_id
+                )
+                snapshot_recorded = isinstance(ledger_row, dict)
+            except Exception as exc:
+                _LOG.debug("Ledger lookup failed during verify_deployment: %s", type(exc).__name__)
+        if not change_id or not snapshot_recorded:
+            warnings.append("Ingen verifierad rollback-snapshot hittades i Change Vault.")
+
+        is_standalone = False
+        try:
+            ws = workspace_root(self.data_dir, owner_site_id, clean_pid)
+            pd_data = _load_page_draft(ws)
+            if isinstance(pd_data, dict):
+                changed_paths = {
+                    p.name
+                    for p in (ws / "work").rglob("*")
+                    if p.is_file()
+                }
+                is_standalone = changed_paths == {"page_draft.json"}
+        except Exception as exc:
+            _LOG.debug("Workspace page_draft inspection skipped: %s", type(exc).__name__)
+
+        if shared_warn:
+            warnings.append(
+                "Produktion och staging delar backupdomän — kontrollera aktiv mall/sida separat."
+            )
+
+        bridge_ok: bool | None = None
+        home_host = ""
+        wp_version = str(target_site.wordpress_version or "")
+        woo_version = str(target_site.woo_version or "")
+        php_version = str(target_site.php_version or "")
+        canary_passed = 0
+        canary_total = 0
+        canary_failures: list[str] = []
+        max_latency_ms = 0
+        live_calls = not is_mock_mode()
+
+        bc = self._bridge_for(target_site, bridge_client)
+        if bc is not None:
+            t0 = time.monotonic()
+            try:
+                h_res = bc.health()
+                bridge_ok = bool(isinstance(h_res, dict) and h_res.get("ok") is True)
+                if isinstance(h_res, dict):
+                    home_host = str(h_res.get("home_host") or urlparse(target_site.canonical_url).hostname or "")
+                    wp_version = str(h_res.get("wp_version") or wp_version)
+                    woo_version = str(h_res.get("woo_version") or woo_version)
+                    php_version = str(h_res.get("php_version") or php_version)
+                if bridge_ok is False:
+                    issues.append("Bridge /health svarade inte OK.")
+            except (BridgeError, BridgeHostMismatch, Exception) as exc:
+                bridge_ok = False
+                issues.append(f"Bridge /health fel: {type(exc).__name__}")
+            max_latency_ms = max(max_latency_ms, int((time.monotonic() - t0) * 1000))
+
+            t1 = time.monotonic()
+            try:
+                c_res = bc.canary_probe(canary_paths=["/", "/shop/", "/cart/", "/checkout/"])
+                rows = list(c_res.get("canary_results") or []) if isinstance(c_res, dict) else []
+                canary_total = len(rows)
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    c_path = str(row.get("path") or "/")
+                    c_status = int(row.get("status") or 0)
+                    c_ok = bool(row.get("ok"))
+                    c_fatal = bool(row.get("fatal_detected"))
+                    if c_ok and not c_fatal and 200 <= c_status < 400:
+                        canary_passed += 1
+                    else:
+                        label = f"{c_path} ({c_status}{' fatal' if c_fatal else ''})"
+                        canary_failures.append(label)
+                        if c_fatal or c_status >= 500 or c_status == 0:
+                            issues.append(f"Kanarie fel på {label}.")
+                        else:
+                            warnings.append(f"Kanarie avvikelse på {label}.")
+            except (BridgeError, BridgeHostMismatch, Exception) as exc:
+                warnings.append(f"Kanarie-probe ej körbar: {type(exc).__name__}")
+            max_latency_ms = max(max_latency_ms, int((time.monotonic() - t1) * 1000))
+        else:
+            warnings.append("Bridge ej aktiverad/konfigurerad för målsajten.")
+
+        page_http_status: int | None = None
+        page_check_status = "none"
+        marker_found: bool | None = None
+        if page_url:
+            if page_status == "draft":
+                page_check_status = "draft_requires_login"
+                warnings.append(
+                    "Sidan ligger som utkast (status=draft) — kräver WP-inloggning för att visas publikt."
+                )
+            elif is_mock_mode():
+                page_http_status = 200
+                page_check_status = "ok"
+            else:
+                expected_host = (urlparse(target_site.canonical_url).hostname or "").strip().lower()
+                target_parsed = urlparse(page_url)
+                actual_host = (target_parsed.hostname or "").strip().lower()
+                if target_parsed.scheme not in {"http", "https"} or not actual_host or (
+                    expected_host and actual_host != expected_host
+                ):
+                    page_check_status = "host_mismatch"
+                    warnings.append(
+                        f"Sid-URL värd ({actual_host or '-'}) matchar inte {expected_host or target_site.id}."
+                    )
+                elif bc is None:
+                    page_check_status = "bridge_unavailable"
+                else:
+                    raw_path = target_parsed.path or "/"
+                    if not raw_path.startswith("/"):
+                        raw_path = f"/{raw_path}"
+                    page_path = (
+                        f"{raw_path}?{target_parsed.query}" if target_parsed.query else raw_path
+                    )
+                    t2 = time.monotonic()
+                    try:
+                        p_res = bc.canary_probe(canary_paths=[page_path])
+                        p_rows = (
+                            list(p_res.get("canary_results") or [])
+                            if isinstance(p_res, dict)
+                            else []
+                        )
+                        p_row = p_rows[0] if p_rows and isinstance(p_rows[0], dict) else {}
+                        p_status = int(p_row.get("status") or 0)
+                        p_ok = bool(p_row.get("ok"))
+                        p_fatal = bool(p_row.get("fatal_detected"))
+                        page_http_status = p_status if p_status > 0 else None
+                        if p_fatal:
+                            page_check_status = "fatal_error"
+                            issues.append("PHP fatal error upptäcktes på publicerad sida.")
+                        elif p_ok and 200 <= p_status < 400:
+                            page_check_status = "ok"
+                        else:
+                            page_check_status = f"http_{p_status}" if p_status else "fetch_error"
+                            target_msg = (
+                                f"Publicerad sida svarade HTTP {p_status}."
+                                if p_status
+                                else "Kunde inte verifiera sid-URL via Bridge."
+                            )
+                            if p_status >= 400 or p_status == 0:
+                                issues.append(target_msg)
+                            else:
+                                warnings.append(target_msg)
+                    except (BridgeError, BridgeHostMismatch, Exception) as exc:
+                        page_check_status = "fetch_error"
+                        warnings.append(
+                            f"Kunde inte verifiera sid-URL via Bridge: {type(exc).__name__}"
+                        )
+                    max_latency_ms = max(max_latency_ms, int((time.monotonic() - t2) * 1000))
+
+        verdict = "failed" if issues else ("warn" if warnings else "passed")
+        verified_at = self._now().isoformat()
+        ver_summary = {
+            "verdict": verdict,
+            "target": resolved_target,
+            "target_site_id": target_site.id,
+            "bridge_ok": bridge_ok,
+            "canary_passed": canary_passed,
+            "canary_total": canary_total,
+            "page_status": page_status,
+            "page_http_status": page_http_status,
+            "page_check_status": page_check_status,
+            "change_id": change_id,
+            "snapshot_recorded": snapshot_recorded,
+            "verified_at": verified_at,
+            "verified_by": str(actor or ""),
+        }
+        try:
+            fresh_plan = self.plans.get(clean_pid, site_id=owner_site_id)
+            if isinstance(fresh_plan, dict):
+                fresh_plan["last_post_deploy_verification"] = ver_summary
+                self.plans._replace(fresh_plan)
+                write_manifest(workspace_root(self.data_dir, owner_site_id, clean_pid), fresh_plan)
+        except Exception as exc:
+            _LOG.debug("Failed persisting last_post_deploy_verification: %s", type(exc).__name__)
+
+        log_action(
+            actor=actor,
+            action="wp_verify_deployment",
+            target="wp_sites",
+            target_id=target_site.id,
+            success=(verdict != "failed"),
+            details={
+                "plan_id": clean_pid,
+                "target": resolved_target,
+                "verdict": verdict,
+                "canary_passed": canary_passed,
+                "canary_total": canary_total,
+                "page_http_status": page_http_status,
+            },
+        )
+        msg = (
+            f"Verifiering ({resolved_target} · {target_site.id}): {verdict}"
+            + (f", kanarie {canary_passed}/{canary_total}" if canary_total else "")
+            + (f", HTTP {page_http_status}" if page_http_status is not None else "")
+            + "."
+        )
+        return WpOpsResult(
+            ok=(verdict != "failed"),
+            message=msg,
+            data={
+                "ok": verdict != "failed",
+                "verdict": verdict,
+                "target": resolved_target,
+                "target_site_id": target_site.id,
+                "plan_id": clean_pid,
+                "site_id": owner_site_id,
+                "plan_status": plan_status,
+                "change_id": change_id,
+                "snapshot_recorded": snapshot_recorded,
+                "artifact_kinds": artifact_kinds,
+                "bridge_ok": bridge_ok,
+                "home_host": home_host,
+                "wp_version": wp_version,
+                "woo_version": woo_version,
+                "php_version": php_version,
+                "canary_passed": canary_passed,
+                "canary_total": canary_total,
+                "canary_failures": canary_failures,
+                "max_latency_ms": max_latency_ms,
+                "page_url": page_url,
+                "page_status": page_status,
+                "page_http_status": page_http_status,
+                "page_check_status": page_check_status,
+                "marker_found": marker_found,
+                "is_standalone_page_draft": is_standalone,
+                "issues": issues,
+                "warnings": warnings,
+                "verified_at": verified_at,
+                "verified_by": str(actor or ""),
+                "live_calls": live_calls,
+            },
+        )
 
 
 __all__ = ["StagingPromotionService"]
