@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 from _helpers import MOCK_REGISTRY
 from tests.wp.test_wp_staging_bot_and_cli import (
@@ -21,6 +23,7 @@ from ecom_ops.bot.reply import (
     wp_staging_promote_actions,
 )
 from ecom_ops.bot.store import ConversationStore
+from ecom_ops.bot.wp_handlers import _format_deploy_verification, _handle_wpreview_prod_prep
 from ecom_ops.bot.wp_turn import WpTurnState, append_wp_context_blocks
 from ecom_ops.wp_ops.staging_promotion import StagingPromotionService
 
@@ -117,7 +120,8 @@ def test_verify_deployment_service_not_deployed_staging_and_prod(
     assert stg_ver.data is not None
     assert stg_ver.data["target"] == "staging"
     assert stg_ver.data["verdict"] == "passed"
-    assert stg_ver.data["canary_total"] == 4
+    assert stg_ver.data["canary_paths"] == ["/"]
+    assert stg_ver.data["canary_total"] == 1
     assert stg_ver.data["canary_passed"] == stg_ver.data["canary_total"]
 
     plan_after_stg = plans.get(plan_id, site_id="mock-shop")
@@ -313,4 +317,209 @@ def test_wp_turn_injects_last_post_deploy_verification(
         default_profile_id="wp_coder",
     )
     out = append_wp_context_blocks("", state)
-    assert "Senaste post-deploy validering (staging): verdict=passed, canary=4/4" in out
+    assert "Senaste post-deploy validering (staging): verdict=passed, canary=1/1" in out
+
+
+
+def test_verify_deployment_uses_site_canaries_bridge_versions_and_skips_query_url_probe(
+    tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_env(tmp_path, monkeypatch)  # type: ignore[arg-type]
+    monkeypatch.setenv("AZOM_WP_STAGING_DEPLOY_ENABLED", "1")
+    monkeypatch.setenv("AZOM_WP_LIVE_DEPLOY_ENABLED", "1")
+
+    plans, plan_id, base_sha, work_sha = _seed_prod_plan(tmp_path, with_page_draft=False)  # type: ignore[arg-type]
+    promo = StagingPromotionService(data_dir=tmp_path, registry_path=MOCK_REGISTRY)  # type: ignore[arg-type]
+    assert promo.deploy_to_staging(
+        "mock-shop", plan_id, base_sha256=base_sha, work_sha256=work_sha, actor="oscar"
+    ).ok
+    assert promo.approve_staging_review(
+        "mock-shop", plan_id, work_sha256=work_sha, actor="jonatan", note="OK"
+    ).ok
+    assert promo.promote_to_production(
+        "mock-shop", plan_id, base_sha256=base_sha, work_sha256=work_sha, actor="oscar"
+    ).ok
+
+    # Simulate query-URL published page (e.g. ?page_id=12735 without clean slug)
+    plan_row = plans.get(plan_id, site_id="mock-shop")
+    assert plan_row is not None
+    plan_row["production_promotion"]["prod_page_url"] = "https://mock-shop.example.test/?page_id=12735"
+    plan_row["production_promotion"]["prod_page_status"] = "publish"
+    plans._replace(plan_row)
+
+    # Non-mock path: ensure query URL is skipped without failing canary_probe,
+    # site canary_paths are used, and wordpress_version/woocommerce_version are read.
+    monkeypatch.setenv("AZOM_USE_MOCK", "0")
+    probed_calls: list[list[str] | None] = []
+
+    class _FakeBridge:
+        def health(self) -> dict[str, object]:
+            return {
+                "ok": True,
+                "home_host": "mock-shop.example.test",
+                "wordpress_version": "7.1.5",
+                "woocommerce_version": "11.3.1",
+                "php_version": "8.3.6",
+            }
+
+        def canary_probe(self, *, canary_paths: list[str] | None = None) -> dict[str, object]:
+            probed_calls.append(canary_paths)
+            return {
+                "ok": True,
+                "http_status": 200,
+                "canary_results": [
+                    {"path": p, "status": 200, "ok": True, "fatal_detected": False}
+                    for p in (canary_paths or [])
+                ],
+            }
+
+    from ecom_ops.wp_ops import staging_promotion as sp_mod
+    from ecom_ops.wp_ops.registry import load_sites
+
+    orig_sites = load_sites(promo.registry_path, data_dir=tmp_path)  # type: ignore[arg-type]
+    patched_sites = tuple(
+        replace(s, canary_paths=("/", "/webshop/", "/cart/", "/checkout/"))
+        if s.id == "mock-shop"
+        else s
+        for s in orig_sites
+    )
+    monkeypatch.setattr(sp_mod, "load_sites", lambda *a, **kw: patched_sites)
+
+    res = promo.verify_deployment(
+        "mock-shop", plan_id, target="production", actor="oscar", bridge_client=_FakeBridge()
+    )
+    assert res.ok is True, res
+    assert res.data is not None
+    assert probed_calls == [["/", "/webshop/", "/cart/", "/checkout/"]]
+    assert res.data["canary_paths"] == ["/", "/webshop/", "/cart/", "/checkout/"]
+    assert res.data["wp_version"] == "7.1.5"
+    assert res.data["woo_version"] == "11.3.1"
+    assert res.data["page_check_status"] == "query_url_skipped"
+    rendered = "\n".join(_format_deploy_verification(res.data))
+    assert "WP 7.1.5 · Woo 11.3.1 · PHP 8.3.6" in rendered
+    assert "Kanarie (/, /webshop, /cart, /checkout): 4/4 OK" in rendered
+
+
+def test_wpreview_no_cancels_open_prod_promote_proposal(
+    tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_env(tmp_path, monkeypatch)  # type: ignore[arg-type]
+    monkeypatch.setenv("AZOM_WP_STAGING_DEPLOY_ENABLED", "1")
+    monkeypatch.setenv("AZOM_WP_LIVE_DEPLOY_ENABLED", "1")
+
+    _, plan_id, _, _ = _seed_prod_plan(tmp_path, with_page_draft=False)  # type: ignore[arg-type]
+    bot = BotHandler(
+        store=ConversationStore(tmp_path / "conv.sqlite3"),  # type: ignore[operator]
+        proposal_store=TelegramJobStore(tmp_path / "jobs.sqlite3"),  # type: ignore[operator]
+    )
+    bot.handle(100, f"/wp plan {plan_id}")
+    bot.handle_callback(100, f"wpreview:stg_push:{plan_id}")
+    bot.handle_callback(100, f"wpreview:stg_ok:{plan_id}")
+    prep = bot.handle_callback(100, f"wpreview:prod_prep:{plan_id}")
+    assert any(b.payload == f"wpreview:prod_promote:{plan_id}" for b in _extract_buttons(prep))
+
+    cancelled = bot.handle_callback(100, f"wpreview:no:{plan_id}")
+    assert "avbrutet" in cancelled.text.lower()
+
+    after = bot.handle_callback(100, f"wpreview:prod_promote:{plan_id}")
+    assert "redan" in after.text.lower() or "saknar" in after.text.lower() or "utgått" in after.text.lower()
+
+
+def test_prod_prep_fails_fast_when_live_deploy_disabled(
+    tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_env(tmp_path, monkeypatch)  # type: ignore[arg-type]
+    monkeypatch.setenv("AZOM_WP_STAGING_DEPLOY_ENABLED", "1")
+    _, plan_id, base_sha, work_sha = _seed_prod_plan(tmp_path, with_page_draft=False)  # type: ignore[arg-type]
+    promo = StagingPromotionService(data_dir=tmp_path, registry_path=MOCK_REGISTRY)  # type: ignore[arg-type]
+    assert promo.deploy_to_staging(
+        "mock-shop", plan_id, base_sha256=base_sha, work_sha256=work_sha, actor="oscar"
+    ).ok
+    assert promo.approve_staging_review(
+        "mock-shop", plan_id, work_sha256=work_sha, actor="jonatan", note="OK"
+    ).ok
+
+    monkeypatch.setenv("AZOM_USE_MOCK", "0")
+    monkeypatch.delenv("AZOM_WP_LIVE_DEPLOY_ENABLED", raising=False)
+    bot = BotHandler(
+        store=ConversationStore(tmp_path / "conv.sqlite3"),  # type: ignore[operator]
+        proposal_store=TelegramJobStore(tmp_path / "jobs.sqlite3"),  # type: ignore[operator]
+    )
+    reply = _handle_wpreview_prod_prep(bot, 100, "mock-shop", plan_id, actor="oscar")
+    assert "LiveDeployDisabled" in reply.text
+    assert reply.actions is None
+
+
+def test_wp_verify_and_promote_resolve_paired_prod_plan_when_sticky_staging(
+    tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_env(tmp_path, monkeypatch)  # type: ignore[arg-type]
+    monkeypatch.setenv("AZOM_WP_STAGING_DEPLOY_ENABLED", "1")
+    monkeypatch.setenv("AZOM_WP_LIVE_DEPLOY_ENABLED", "1")
+
+    _, plan_id, base_sha, work_sha = _seed_prod_plan(tmp_path, with_page_draft=False)  # type: ignore[arg-type]
+    promo = StagingPromotionService(data_dir=tmp_path, registry_path=MOCK_REGISTRY)  # type: ignore[arg-type]
+    assert promo.deploy_to_staging(
+        "mock-shop", plan_id, base_sha256=base_sha, work_sha256=work_sha, actor="oscar"
+    ).ok
+    assert promo.approve_staging_review(
+        "mock-shop", plan_id, work_sha256=work_sha, actor="jonatan", note="OK"
+    ).ok
+
+    cstore = ConversationStore(tmp_path / "conv.sqlite3")  # type: ignore[operator]
+    cstore.set(
+        "100",
+        {"messages": [], "session": {"wp_ops_context": {"site_id": "mock-staging"}}},
+    )
+    bot = BotHandler(store=cstore, proposal_store=TelegramJobStore(tmp_path / "jobs.sqlite3"))  # type: ignore[operator]
+
+    ver_reply = bot.handle(100, "/wp verify")
+    assert plan_id in ver_reply.text
+    assert "staging" in ver_reply.text.lower()
+
+    prom_reply = bot.handle(100, "/wp promote")
+    assert plan_id in prom_reply.text
+    assert any(b.payload == f"wpreview:prod_promote:{plan_id}" for b in _extract_buttons(prom_reply))
+
+
+def test_failed_verify_callback_records_action_outcome_false(
+    tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_env(tmp_path, monkeypatch)  # type: ignore[arg-type]
+    monkeypatch.setenv("AZOM_WP_STAGING_DEPLOY_ENABLED", "1")
+
+    _, plan_id, base_sha, work_sha = _seed_prod_plan(tmp_path, with_page_draft=False)  # type: ignore[arg-type]
+    promo = StagingPromotionService(data_dir=tmp_path, registry_path=MOCK_REGISTRY)  # type: ignore[arg-type]
+    assert promo.deploy_to_staging(
+        "mock-shop", plan_id, base_sha256=base_sha, work_sha256=work_sha, actor="oscar"
+    ).ok
+
+    monkeypatch.setattr(
+        "ecom_ops.wp_ops.staging_promotion.StagingPromotionService.verify_deployment",
+        lambda self, site_id, pid, **kw: type(
+            "Res",
+            (),
+            {
+                "ok": False,
+                "message": "Verifiering fel",
+                "data": {
+                    "verdict": "failed",
+                    "target": "staging",
+                    "target_site_id": "mock-staging",
+                    "site_id": "mock-shop",
+                    "plan_id": pid,
+                    "plan_status": "staging_deployed",
+                    "bridge_ok": False,
+                    "issues": ["Bridge /health svarade inte OK."],
+                },
+            },
+        )(),
+    )
+
+    cstore = ConversationStore(tmp_path / "conv.sqlite3")  # type: ignore[operator]
+    bot = BotHandler(store=cstore, proposal_store=TelegramJobStore(tmp_path / "jobs.sqlite3"))  # type: ignore[operator]
+    reply = bot.handle_callback(100, f"wpreview:verify:{plan_id}")
+    assert "❌ Fel" in reply.text
+    sess = (cstore.get(100) or {}).get("session") or {}
+    assert sess["last_action_outcome"]["action"] == "wpreview:verify"
+    assert sess["last_action_outcome"]["ok"] is False

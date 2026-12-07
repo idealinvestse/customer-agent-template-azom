@@ -49,7 +49,13 @@ from ecom_ops.wp_ops.deploy_orchestrator import DeployOrchestrator, live_deploy_
 from ecom_ops.wp_ops.file_policy import is_safe_pure_css_file
 from ecom_ops.wp_ops.html_sanitize import sanitize_page_draft_html
 from ecom_ops.wp_ops.locks import LockTimeout
-from ecom_ops.wp_ops.models import Site, WpOpsResult, fail_result, ok_result
+from ecom_ops.wp_ops.models import (
+    Site,
+    WpOpsResult,
+    fail_result,
+    ok_result,
+    resolve_site_canary_paths,
+)
 from ecom_ops.wp_ops.pii import contains_real_pii
 from ecom_ops.wp_ops.registry import (
     load_sites,
@@ -2743,6 +2749,8 @@ class StagingPromotionService:
         wp_version = str(target_site.wordpress_version or "")
         woo_version = str(target_site.woo_version or "")
         php_version = str(target_site.php_version or "")
+        resolved_canaries = resolve_site_canary_paths(target_site)
+        canary_paths_used: list[str] = list(resolved_canaries)
         canary_passed = 0
         canary_total = 0
         canary_failures: list[str] = []
@@ -2757,8 +2765,12 @@ class StagingPromotionService:
                 bridge_ok = bool(isinstance(h_res, dict) and h_res.get("ok") is True)
                 if isinstance(h_res, dict):
                     home_host = str(h_res.get("home_host") or urlparse(target_site.canonical_url).hostname or "")
-                    wp_version = str(h_res.get("wp_version") or wp_version)
-                    woo_version = str(h_res.get("woo_version") or woo_version)
+                    wp_version = str(
+                        h_res.get("wordpress_version") or h_res.get("wp_version") or wp_version
+                    )
+                    woo_version = str(
+                        h_res.get("woocommerce_version") or h_res.get("woo_version") or woo_version
+                    )
                     php_version = str(h_res.get("php_version") or php_version)
                 if bridge_ok is False:
                     issues.append("Bridge /health svarade inte OK.")
@@ -2769,7 +2781,7 @@ class StagingPromotionService:
 
             t1 = time.monotonic()
             try:
-                c_res = bc.canary_probe(canary_paths=["/", "/shop/", "/cart/", "/checkout/"])
+                c_res = bc.canary_probe(canary_paths=canary_paths_used)
                 rows = list(c_res.get("canary_results") or []) if isinstance(c_res, dict) else []
                 canary_total = len(rows)
                 for row in rows:
@@ -2823,44 +2835,57 @@ class StagingPromotionService:
                     raw_path = target_parsed.path or "/"
                     if not raw_path.startswith("/"):
                         raw_path = f"/{raw_path}"
-                    page_path = (
-                        f"{raw_path}?{target_parsed.query}" if target_parsed.query else raw_path
-                    )
-                    t2 = time.monotonic()
-                    try:
-                        p_res = bc.canary_probe(canary_paths=[page_path])
-                        p_rows = (
-                            list(p_res.get("canary_results") or [])
-                            if isinstance(p_res, dict)
-                            else []
-                        )
-                        p_row = p_rows[0] if p_rows and isinstance(p_rows[0], dict) else {}
-                        p_status = int(p_row.get("status") or 0)
-                        p_ok = bool(p_row.get("ok"))
-                        p_fatal = bool(p_row.get("fatal_detected"))
-                        page_http_status = p_status if p_status > 0 else None
-                        if p_fatal:
-                            page_check_status = "fatal_error"
-                            issues.append("PHP fatal error upptäcktes på publicerad sida.")
-                        elif p_ok and 200 <= p_status < 400:
-                            page_check_status = "ok"
+                    page_path: str | None = raw_path
+                    if target_parsed.query and raw_path == "/":
+                        pd_meta = plan.get("page_draft") if isinstance(plan.get("page_draft"), dict) else {}
+                        pd_slug = str(pd_meta.get("slug") or "").strip().strip("/")
+                        if pd_slug and re.fullmatch(r"[A-Za-z0-9._-]{1,80}", pd_slug):
+                            page_path = f"/{pd_slug}/"
                         else:
-                            page_check_status = f"http_{p_status}" if p_status else "fetch_error"
-                            target_msg = (
-                                f"Publicerad sida svarade HTTP {p_status}."
-                                if p_status
-                                else "Kunde inte verifiera sid-URL via Bridge."
+                            page_path = None
+                            page_check_status = "query_url_skipped"
+                    elif not re.fullmatch(
+                        r"/(?:[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*/?)?", raw_path
+                    ):
+                        page_path = None
+                        page_check_status = "unprobeable_path"
+
+                    if page_path is not None:
+                        t2 = time.monotonic()
+                        try:
+                            p_res = bc.canary_probe(canary_paths=[page_path])
+                            p_rows = (
+                                list(p_res.get("canary_results") or [])
+                                if isinstance(p_res, dict)
+                                else []
                             )
-                            if p_status >= 400 or p_status == 0:
-                                issues.append(target_msg)
+                            p_row = p_rows[0] if p_rows and isinstance(p_rows[0], dict) else {}
+                            p_status = int(p_row.get("status") or 0)
+                            p_ok = bool(p_row.get("ok"))
+                            p_fatal = bool(p_row.get("fatal_detected"))
+                            page_http_status = p_status if p_status > 0 else None
+                            if p_fatal:
+                                page_check_status = "fatal_error"
+                                issues.append("PHP fatal error upptäcktes på publicerad sida.")
+                            elif p_ok and 200 <= p_status < 400:
+                                page_check_status = "ok"
                             else:
-                                warnings.append(target_msg)
-                    except (BridgeError, BridgeHostMismatch, Exception) as exc:
-                        page_check_status = "fetch_error"
-                        warnings.append(
-                            f"Kunde inte verifiera sid-URL via Bridge: {type(exc).__name__}"
-                        )
-                    max_latency_ms = max(max_latency_ms, int((time.monotonic() - t2) * 1000))
+                                page_check_status = f"http_{p_status}" if p_status else "fetch_error"
+                                target_msg = (
+                                    f"Publicerad sida svarade HTTP {p_status}."
+                                    if p_status
+                                    else "Kunde inte verifiera sid-URL via Bridge."
+                                )
+                                if p_status >= 400 or p_status == 0:
+                                    issues.append(target_msg)
+                                else:
+                                    warnings.append(target_msg)
+                        except (BridgeError, BridgeHostMismatch, Exception) as exc:
+                            page_check_status = "fetch_error"
+                            warnings.append(
+                                f"Kunde inte verifiera sid-URL via Bridge: {type(exc).__name__}"
+                            )
+                        max_latency_ms = max(max_latency_ms, int((time.monotonic() - t2) * 1000))
 
         verdict = "failed" if issues else ("warn" if warnings else "passed")
         verified_at = self._now().isoformat()
@@ -2898,6 +2923,7 @@ class StagingPromotionService:
                 "plan_id": clean_pid,
                 "target": resolved_target,
                 "verdict": verdict,
+                "canary_paths": canary_paths_used,
                 "canary_passed": canary_passed,
                 "canary_total": canary_total,
                 "page_http_status": page_http_status,
@@ -2928,6 +2954,7 @@ class StagingPromotionService:
                 "wp_version": wp_version,
                 "woo_version": woo_version,
                 "php_version": php_version,
+                "canary_paths": canary_paths_used,
                 "canary_passed": canary_passed,
                 "canary_total": canary_total,
                 "canary_failures": canary_failures,

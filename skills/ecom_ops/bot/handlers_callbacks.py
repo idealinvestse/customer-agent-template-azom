@@ -104,6 +104,7 @@ _ACTION_FAIL_MARKERS = (
     "utgånget",
     "avbröts (",
     "stoppades",
+    "❌ fel",
 )
 
 _PENDING_PROGRESS_LABELS: dict[str, tuple[str, str, str]] = {

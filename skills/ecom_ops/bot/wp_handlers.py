@@ -51,6 +51,8 @@ _PREFLIGHT_REBINDABLE_ERRORS = frozenset(
         "DeployKillSwitchActive",
         "StagingMirrorNotConfigured",
         "BridgeHostMismatch",
+        "LiveDeployDisabled",
+        "BridgeUnavailable",
     }
 )
 
@@ -591,7 +593,13 @@ def _format_deploy_verification(ver_data: dict[str, Any]) -> list[str]:
         lat_txt = f" · max {lat} ms" if lat > 0 else ""
         c_fail = [str(x) for x in (ver_data.get("canary_failures") or []) if x]
         fail_txt = f" (avvikelse: {', '.join(c_fail[:3])})" if c_fail else ""
-        lines.append(f"Kanarie (/, /shop, /cart, /checkout): {c_pass}/{c_tot} OK{lat_txt}{fail_txt}")
+        c_paths = [
+            (str(p).rstrip("/") or "/")
+            for p in (ver_data.get("canary_paths") or [])
+            if str(p).strip()
+        ]
+        paths_label = ", ".join(c_paths[:6]) if c_paths else "/, /shop, /cart, /checkout"
+        lines.append(f"Kanarie ({paths_label}): {c_pass}/{c_tot} OK{lat_txt}{fail_txt}")
 
     p_url = str(ver_data.get("page_url") or "")
     p_st = str(ver_data.get("page_status") or "")
@@ -920,7 +928,21 @@ def _handle_wpreview_prod_prep(
     *,
     actor: str,
 ) -> BotReply:
+    from ecom_ops.runtime_env import env_flag
+    from ecom_ops.wp_ops.deploy_orchestrator import live_deploy_enabled
     from ecom_ops.wp_ops.review_plan import ReviewPlans
+
+    if env_flag("AZOM_WP_DEPLOY_KILL"):
+        return BotReply(
+            text="Produktionsdeploy blockerad (DeployKillSwitchActive): Nödstopp AZOM_WP_DEPLOY_KILL är aktivt."
+        )
+    if not is_mock_mode() and not live_deploy_enabled():
+        return BotReply(
+            text=(
+                "Produktionsdeploy blockerad (LiveDeployDisabled): "
+                "Live-deploy kräver AZOM_WP_LIVE_DEPLOY_ENABLED=1 i serverns miljö."
+            )
+        )
 
     plans = ReviewPlans()
     raw_plan = plans.get(plan_id, site_id=site_id) or plans.get(plan_id)
@@ -1006,6 +1028,12 @@ def _handle_wpreview_prod_promote(
         prod_url = str(data.get("prod_page_url") or "")
         prod_status = str(data.get("prod_page_status") or "")
         tracker.complete("promoverad till prod", "Produktionsdeploy: klar.")
+        _clear_staging_review_hash(handler, chat_id, plan_id)
+        if hasattr(handler, "_clear_review_tracking"):
+            store = getattr(handler, "store", None)
+            prev = (store.get(chat_id) or {}) if store is not None else {}
+            session = dict(prev.get("session") or {})
+            handler._clear_review_tracking(chat_id, session, plan_id)
         lines = [f"✅ Promoverad till produktion ({prod_site_id}) för {plan_id}."]
         if change_id:
             lines.append(f"Change Vault-ID: {change_id} · Återställ med /wp rollback {change_id}")
@@ -1036,11 +1064,34 @@ def _handle_wpreview_prod_promote(
 
     error = str(data.get("error_class") or "OperationUnavailable")
     tracker.fail(f"misslyckades ({error})", f"Produktionsdeploy: misslyckades ({error}).")
+    rebound = False
+    if error in _PREFLIGHT_REBINDABLE_ERRORS and data.get("executed") is not True:
+        bind_staging_callback_proposals(
+            handler,
+            chat_id,
+            plan={
+                "plan_id": plan_id,
+                "site_id": site_id,
+                "base_sha256": base_sha,
+                "work_sha256": work_sha,
+            },
+            actor=actor,
+            callbacks=(f"wpreview:prod_promote:{plan_id}",),
+            allow_human_reviewers=False,
+            ttl_seconds=_PROD_PROMOTE_TTL_SECONDS,
+        )
+        rebound = True
     detail = redact_secret_text(str(getattr(res, "message", "") or "").strip())
     msg = f"Produktionsdeploy misslyckades ({error})."
     if detail and detail != error:
         msg = f"{msg}\n{detail}"
     review_url = review_plan_url(site_id, plan_id)
+    if rebound:
+        msg = f"{msg}\nBekräftelsen har inte förbrukats — försök igen när spärren är åtgärdad."
+        return bot_reply(
+            msg + (f"\nGranskning: {review_url}" if review_url else ""),
+            actions=wp_prod_promote_confirm_actions(plan_id, review_url=review_url),
+        )
     return BotReply(text=msg + (f"\nGranskning: {review_url}" if review_url else ""))
 
 
@@ -1118,6 +1169,15 @@ def handle_wpreview_callback(
             session = dict(prev.get("session") or {})
             handler._clear_review_tracking(chat_id, session, plan_id)
             _clear_staging_review_hash(handler, chat_id, plan_id)
+            for cb_prefix in (
+                "wpreview:stg_push:",
+                "wpreview:stg_ok:",
+                "wpreview:stg_no:",
+                "wpreview:prod_promote:",
+            ):
+                _cancel_sibling_staging_proposal(
+                    handler, chat_id, f"{cb_prefix}{plan_id}", actor=actor
+                )
             return BotReply(
                 text=f"Avbrutet ({plan_id}). Ingen ändring skrevs till staging eller produktion."
             )
@@ -1554,7 +1614,9 @@ def handle_wp_plan_command(
         lines.append(f"Granskningslänk: {url} (kräver inloggning)")
     else:
         lines.append(f"Granskningssida: /wp/{site_id}/reviews/{plan_id} (kräver inloggning)")
-    lines.append("Produktion deployas aldrig från chatten.")
+    lines.append(
+        "Produktion kräver staging-godkännande och 2-stegs bekräftelse av Oscar (aldrig 1-klick i chatten)."
+    )
 
     # Stage 2 -> Stage 3: Waiting for human staging sign-off (Jonatan or Oscar)
     if plan_status == "staging_deployed":
@@ -2110,7 +2172,7 @@ def handle_wp_staging_command(
 
     if ready_promote:
         lines.append(
-            f"Godkända på staging — redo för Dashboard/CLI-promovering ({len(ready_promote)}):"
+            f"Godkända på staging — redo för /wp promote, Dashboard eller CLI ({len(ready_promote)}):"
         )
         for item in ready_promote[:8]:
             pid = str(item.get("plan_id") or "")
@@ -2136,6 +2198,7 @@ def _resolve_plan_id_for_command(
     chat_id: str | int,
     parts: list[str],
     *,
+    actor: str,
     preferred_statuses: tuple[str, ...],
 ) -> tuple[str | None, str | None]:
     """Resolve explicit ``wr-*`` argument or infer latest matching plan from chat/site."""
@@ -2145,6 +2208,7 @@ def _resolve_plan_id_for_command(
             return None, "Ange ett giltigt plan-id (wr-xxxxxxxxxxxx) eller utelämna för aktiv plan."
         return cand, None
 
+    from ecom_ops.wp_ops.registry import load_sites, site_by_id
     from ecom_ops.wp_ops.review_plan import ReviewPlans
 
     plans = ReviewPlans()
@@ -2160,15 +2224,52 @@ def _resolve_plan_id_for_command(
     except Exception as exc:
         log.debug("active_wp_review lookup skipped (%s)", type(exc).__name__)
 
+    def _plan_sort_ts(row: dict[str, Any]) -> str:
+        pp = row.get("production_promotion") if isinstance(row.get("production_promotion"), dict) else {}
+        sa = row.get("staging_approval") if isinstance(row.get("staging_approval"), dict) else {}
+        sd = row.get("staging_deploy") if isinstance(row.get("staging_deploy"), dict) else {}
+        return max(
+            str(pp.get("promoted_at") or ""),
+            str(sa.get("approved_at") or ""),
+            str(sd.get("deployed_at") or ""),
+            str(row.get("created_at") or ""),
+        )
+
+    def _pick_match(rows: list[dict[str, Any]]) -> str | None:
+        for st in preferred_statuses:
+            matches = [r for r in rows if str(r.get("status") or "") == st]
+            if matches:
+                matches.sort(key=_plan_sort_ts, reverse=True)
+                pid = str(matches[0].get("plan_id") or "")
+                if pid:
+                    return pid
+        return None
+
+    def _list_rows(site_filter: str | None = None) -> list[dict[str, Any]]:
+        res = plans.list_plans(site_id=site_filter, actor=actor)
+        data = getattr(res, "data", None)
+        if not getattr(res, "ok", False) or not isinstance(data, dict):
+            return []
+        return [r for r in (data.get("plans") or []) if isinstance(r, dict)]
+
     active_site = _active_wp_site_id(handler, chat_id, None)
-    all_rows = plans.list_plans(site_id=active_site) if active_site else plans.list_plans()
-    all_rows = [r for r in (all_rows or []) if isinstance(r, dict)]
-    for st in preferred_statuses:
-        matches = [r for r in all_rows if str(r.get("status") or "") == st]
-        if matches:
-            matches.sort(key=lambda r: str(r.get("updated_at") or r.get("created_at") or ""), reverse=True)
-            return str(matches[0].get("plan_id") or ""), None
-    return None, None
+    scoped_rows: list[dict[str, Any]] = []
+    if active_site:
+        scoped_sites = [active_site]
+        try:
+            s_obj = site_by_id(load_sites(), active_site)
+            prod_pair = str(getattr(s_obj, "production_site_id", "") or "").strip() if s_obj else ""
+            if prod_pair and prod_pair not in scoped_sites:
+                scoped_sites.append(prod_pair)
+        except Exception as exc:
+            log.debug("paired prod site lookup skipped for %s (%s)", active_site, type(exc).__name__)
+        for sid in scoped_sites:
+            scoped_rows.extend(_list_rows(sid))
+        found = _pick_match(scoped_rows)
+        if found:
+            return found, None
+
+    return _pick_match(_list_rows(None)), None
 
 
 def handle_wp_verify_command(
@@ -2188,6 +2289,7 @@ def handle_wp_verify_command(
         handler,
         chat_id,
         parts,
+        actor=actor_obj.name,
         preferred_statuses=("deployed", "staging_approved", "staging_deployed"),
     )
     if err:
@@ -2234,6 +2336,7 @@ def handle_wp_promote_command(
         handler,
         chat_id,
         parts,
+        actor=actor_obj.name,
         preferred_statuses=("staging_approved",),
     )
     if err:
