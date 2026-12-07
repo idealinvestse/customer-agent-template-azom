@@ -520,180 +520,115 @@ final class Azom_Ops_Bridge_Diagnostics {
             }
         }
 
-        $checkout_flow = self::build_checkout_flow_payload($gateways_out);
-
         return [
-            'ok'                 => true,
+            'ok' => true,
             'woocommerce_active' => true,
-            'settings_summary'   => $settings_summary,
-            'shipping_zones'     => $zones_out,
-            'payment_gateways'   => $gateways_out,
-            'checkout_flow'      => $checkout_flow,
-            'tax_classes'        => $tax_classes,
-            'webhooks'           => $webhooks_out,
-            'hpos'               => [
-                'enabled'             => $hpos_enabled,
-                'data_sync_enabled'   => $data_sync_enabled,
-                'wc_orders_count'     => $wc_orders_count,
+            'settings_summary' => $settings_summary,
+            'shipping_zones' => $zones_out,
+            'payment_gateways' => $gateways_out,
+            'checkout_flow' => self::build_checkout_flow_payload($gateways_out),
+            'tax_classes' => $tax_classes,
+            'webhooks' => $webhooks_out,
+            'hpos' => [
+                'enabled' => $hpos_enabled,
+                'data_sync_enabled' => $data_sync_enabled,
+                'wc_orders_count' => $wc_orders_count,
                 'legacy_orders_count' => $legacy_orders_count,
-                'pending_sync_count'  => $pending_sync_count,
+                'pending_sync_count' => $pending_sync_count,
             ],
-            'action_scheduler'   => [
-                'available'         => $as_available,
-                'counts'            => $as_counts,
+            'action_scheduler' => [
+                'available' => $as_available,
+                'counts' => $as_counts,
                 'top_failing_hooks' => $top_failing_hooks,
             ],
         ];
     }
 
-    /**
-     * Collect zero-PII WooCommerce checkout / thank-you / tracking wiring metadata.
-     *
-     * @param array<int, array<string, mixed>> $gateways_out
-     * @return array<string, mixed>
-     */
+    /** Zero-PII WooCommerce checkout, thank-you, and tracking wiring metadata. */
     private static function build_checkout_flow_payload(array $gateways_out): array {
         global $wpdb, $wp_filter;
-
-        $checkout_page_id = (int) get_option('woocommerce_checkout_page_id', 0);
-        $checkout_slug = '';
-        $checkout_template = '';
-        $checkout_has_blocks = false;
-        if ($checkout_page_id > 0 && function_exists('get_post')) {
-            $checkout_post = get_post($checkout_page_id);
-            if (is_object($checkout_post)) {
-                $checkout_slug = (string) ($checkout_post->post_name ?? '');
-                $content = (string) ($checkout_post->post_content ?? '');
-                if ($content !== '' && strpos($content, 'wp:woocommerce/checkout') !== false) {
-                    $checkout_has_blocks = true;
-                }
+        $cid = (int) get_option('woocommerce_checkout_page_id', 0);
+        $cslug = '';
+        $ctpl = '';
+        $cblocks = false;
+        if ($cid > 0) {
+            $post = function_exists('get_post') ? get_post($cid) : null;
+            if (is_object($post)) {
+                $cslug = (string) ($post->post_name ?? '');
+                $cblocks = strpos((string) ($post->post_content ?? ''), 'wp:woocommerce/checkout') !== false;
             }
             if (function_exists('get_page_template_slug')) {
-                $checkout_template = (string) get_page_template_slug($checkout_page_id);
+                $ctpl = (string) get_page_template_slug($cid);
             }
         }
-        $order_received_endpoint = (string) get_option('woocommerce_checkout_order_received_endpoint', 'order-received');
-
-        $enabled_gateway_ids = [];
-        foreach ($gateways_out as $gw) {
-            if (is_array($gw) && !empty($gw['enabled']) && !empty($gw['id'])) {
-                $enabled_gateway_ids[] = (string) $gw['id'];
-            }
-        }
-        $klarna_active = class_exists('KCO') || in_array('kco', $enabled_gateway_ids, true);
-
-        $funnel_builder_active = class_exists('WFFN_Core') || defined('WFFN_VERSION');
-        $funnel_thankyou_pages = [];
-        if (isset($wpdb) && isset($wpdb->posts) && method_exists($wpdb, 'get_results')) {
-            $ty_rows = (array) $wpdb->get_results(
-                "SELECT ID, post_name, post_title, post_status FROM `{$wpdb->posts}` "
-                . "WHERE post_type IN ('wffn_ty', 'wfty_thankyou') "
-                . "AND post_status IN ('publish', 'draft', 'private') "
-                . "ORDER BY ID DESC LIMIT 10",
+        $gw_ids = array_values(array_filter(array_map(
+            static function ($g): string {
+                return (is_array($g) && !empty($g['enabled']) && !empty($g['id'])) ? (string) $g['id'] : '';
+            },
+            $gateways_out
+        )));
+        $ty_pages = [];
+        if (isset($wpdb, $wpdb->posts) && method_exists($wpdb, 'get_results')) {
+            foreach ((array) $wpdb->get_results(
+                "SELECT ID, post_name, post_title, post_status FROM `{$wpdb->posts}` WHERE post_type IN ('wffn_ty', 'wfty_thankyou') AND post_status IN ('publish', 'draft', 'private') ORDER BY ID DESC LIMIT 10",
                 ARRAY_A
-            );
-            foreach ($ty_rows as $row) {
-                $funnel_thankyou_pages[] = [
-                    'id'     => (int) ($row['ID'] ?? 0),
-                    'slug'   => (string) ($row['post_name'] ?? ''),
-                    'title'  => (string) ($row['post_title'] ?? ''),
-                    'status' => (string) ($row['post_status'] ?? ''),
-                ];
+            ) as $r) {
+                $ty_pages[] = ['id' => (int) ($r['ID'] ?? 0), 'slug' => (string) ($r['post_name'] ?? ''), 'title' => (string) ($r['post_title'] ?? ''), 'status' => (string) ($r['post_status'] ?? '')];
             }
         }
-
-        $thankyou_hooks = [];
-        $hook_names = ['woocommerce_thankyou', 'woocommerce_thankyou_kco'];
+        $ty_hooks = [];
         if (is_array($wp_filter)) {
-            foreach ($hook_names as $hook_name) {
-                if (!isset($wp_filter[$hook_name])) {
+            foreach (['woocommerce_thankyou', 'woocommerce_thankyou_kco'] as $hn) {
+                if (!isset($wp_filter[$hn])) {
                     continue;
                 }
-                $hook_obj = $wp_filter[$hook_name];
-                $callbacks_by_prio = is_object($hook_obj) && isset($hook_obj->callbacks) && is_array($hook_obj->callbacks)
-                    ? $hook_obj->callbacks
-                    : (is_array($hook_obj) ? $hook_obj : []);
-                foreach ($callbacks_by_prio as $prio => $entries) {
-                    if (!is_array($entries)) {
-                        continue;
-                    }
-                    foreach ($entries as $entry) {
-                        if (count($thankyou_hooks) >= 25) {
+                $ho = $wp_filter[$hn];
+                $by_prio = is_object($ho) && isset($ho->callbacks) && is_array($ho->callbacks) ? $ho->callbacks : (is_array($ho) ? $ho : []);
+                foreach ($by_prio as $prio => $entries) {
+                    foreach ((array) $entries as $e) {
+                        if (count($ty_hooks) >= 25) {
                             break 3;
                         }
-                        if (!is_array($entry) || !isset($entry['function'])) {
+                        if (!is_array($e) || !isset($e['function'])) {
                             continue;
                         }
-                        $fn = $entry['function'];
-                        $cb_label = 'closure';
+                        $fn = $e['function'];
+                        $cb = 'closure';
                         if (is_string($fn)) {
-                            $cb_label = $fn;
+                            $cb = $fn;
                         } elseif (is_array($fn) && count($fn) >= 2) {
-                            $target = is_object($fn[0]) ? get_class($fn[0]) : (string) $fn[0];
-                            $method = (string) $fn[1];
-                            $cb_label = $target . '::' . $method;
+                            $cb = (is_object($fn[0]) ? get_class($fn[0]) : (string) $fn[0]) . '::' . (string) $fn[1];
                         } elseif (is_object($fn) && !($fn instanceof \Closure)) {
-                            $cb_label = get_class($fn) . '::__invoke';
+                            $cb = get_class($fn) . '::__invoke';
                         }
-                        $thankyou_hooks[] = [
-                            'hook'     => $hook_name,
-                            'priority' => (int) $prio,
-                            'callback' => substr($cb_label, 0, 120),
-                        ];
+                        $ty_hooks[] = ['hook' => $hn, 'priority' => (int) $prio, 'callback' => substr($cb, 0, 120)];
                     }
                 }
             }
         }
-
-        $known_tracking_slugs = [
-            'gtm4wp',
-            'duracelltomi-google-tag-manager',
-            'pixelyoursite',
-            'facebook-for-woocommerce',
-            'official-facebook-pixel',
-            'google-listings-and-ads',
-            'complianz',
-            'cookiebot',
-            'cookie-law-info',
-            'cookieyes',
-            'wp-consent-api',
-            'funnel-builder',
-            'klarna-checkout-for-woocommerce',
-        ];
-        $tracking_plugins = [];
-        $active_plugins = get_option('active_plugins', []);
-        if (is_array($active_plugins)) {
-            foreach ($active_plugins as $plugin_file) {
-                $pf = (string) $plugin_file;
-                $slug = strpos($pf, '/') !== false ? (string) strtok($pf, '/') : $pf;
-                $matched = false;
-                foreach ($known_tracking_slugs as $known) {
-                    if ($slug === $known || strpos($slug, $known) !== false) {
-                        $matched = true;
-                        break;
-                    }
-                }
-                if ($matched) {
-                    $tracking_plugins[] = [
-                        'slug'        => $slug,
-                        'plugin_file' => $pf,
-                        'active'      => true,
-                    ];
+        $known = ['gtm4wp', 'duracelltomi-google-tag-manager', 'pixelyoursite', 'facebook-for-woocommerce', 'official-facebook-pixel', 'google-listings-and-ads', 'complianz', 'cookiebot', 'cookie-law-info', 'cookieyes', 'wp-consent-api', 'funnel-builder', 'klarna-checkout-for-woocommerce'];
+        $tr_plugins = [];
+        foreach ((array) get_option('active_plugins', []) as $pf_raw) {
+            $pf = (string) $pf_raw;
+            $slug = strpos($pf, '/') !== false ? (string) strtok($pf, '/') : $pf;
+            foreach ($known as $k) {
+                if ($slug === $k || strpos($slug, $k) !== false) {
+                    $tr_plugins[] = ['slug' => $slug, 'plugin_file' => $pf, 'active' => true];
+                    break;
                 }
             }
         }
-
         return [
-            'checkout_page_id'            => $checkout_page_id,
-            'checkout_page_slug'          => $checkout_slug,
-            'checkout_page_template'      => $checkout_template,
-            'checkout_has_blocks'         => $checkout_has_blocks,
-            'order_received_endpoint'     => $order_received_endpoint,
-            'klarna_checkout_active'      => $klarna_active,
-            'funnel_builder_active'       => $funnel_builder_active,
-            'funnel_builder_thankyou_pages' => $funnel_thankyou_pages,
-            'thankyou_hooks'              => $thankyou_hooks,
-            'tracking_plugins'            => $tracking_plugins,
+            'checkout_page_id' => $cid,
+            'checkout_page_slug' => $cslug,
+            'checkout_page_template' => $ctpl,
+            'checkout_has_blocks' => $cblocks,
+            'order_received_endpoint' => (string) get_option('woocommerce_checkout_order_received_endpoint', 'order-received'),
+            'klarna_checkout_active' => class_exists('KCO') || in_array('kco', $gw_ids, true),
+            'funnel_builder_active' => class_exists('WFFN_Core') || defined('WFFN_VERSION'),
+            'funnel_builder_thankyou_pages' => $ty_pages,
+            'thankyou_hooks' => $ty_hooks,
+            'tracking_plugins' => $tr_plugins,
         ];
     }
 
