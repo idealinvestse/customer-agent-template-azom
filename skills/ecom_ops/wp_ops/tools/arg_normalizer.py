@@ -99,6 +99,16 @@ _TOOL_ALIASES: dict[str, dict[str, str]] = {
         "text": "focus_text",
         "section": "focus_section",
     },
+    "wp_list_component_tree": {
+        "dir": "path",
+        "subdir": "path",
+        "folder": "path",
+        "component_kind": "kind",
+        "type": "kind",
+        "theme": "slug",
+        "theme_slug": "slug",
+        "component_slug": "slug",
+    },
     "wp_search_component": {
         "pattern": "query",
         "search": "query",
@@ -198,13 +208,28 @@ _TOOL_ALIASES: dict[str, dict[str, str]] = {
         "dir": "path",
         "subdir": "path",
         "folder": "path",
+        "file": "path",
+        "file_path": "path",
+        "filename": "path",
+        "component_kind": "kind",
+        "type": "kind",
+        "theme": "slug",
+        "theme_slug": "slug",
+        "component_slug": "slug",
         "symbol": "symbols",
         "symbol_types": "symbols",
     },
     "wp_template_hierarchy": {
         "type": "context",
         "page_type": "context",
+        "template_type": "context",
+        "page": "slug",
+        "endpoint": "slug",
+        "path": "slug",
+        "url": "slug",
         "theme": "theme_slug",
+        "component_slug": "theme_slug",
+        "theme_name": "theme_slug",
     },
 }
 
@@ -293,6 +318,16 @@ _APPLY_OP_ALIASES: dict[str, str] = {
 }
 
 _CURATED_EXAMPLES: dict[str, dict[str, Any]] = {
+    "wp_list_component_tree": {
+        "dir": "path",
+        "subdir": "path",
+        "folder": "path",
+        "component_kind": "kind",
+        "type": "kind",
+        "theme": "slug",
+        "theme_slug": "slug",
+        "component_slug": "slug",
+    },
     "wp_search_component": {"kind": "theme", "slug": "child-theme", "query": "woocommerce_before_shop_loop"},
     "wp_inspect_element": {"path": "/product-category/volvo/", "selector": ".products"},
     "wp_preview_page": {"path": "/", "plan_id": "wr-abcdef012345", "focus_selector": ".hero"},
@@ -513,8 +548,11 @@ def normalize_tool_arguments(
     tool_alias_map = _TOOL_ALIASES.get(name)
     if tool_alias_map:
         for alias, target in tool_alias_map.items():
-            if alias in cleaned and target in allowed_keys and target not in cleaned:
-                cleaned[target] = cleaned.pop(alias)
+            if alias in cleaned and target in allowed_keys:
+                if target not in cleaned:
+                    cleaned[target] = cleaned.pop(alias)
+                elif cleaned[target] == cleaned[alias]:
+                    cleaned.pop(alias)
 
     # 4. Special structural conveniences
     if name == "wp_inspect_element" and isinstance(cleaned.get("selector"), list):
@@ -547,6 +585,28 @@ def normalize_tool_arguments(
             else:
                 cleaned.pop("kind", None)
                 cleaned.pop("slug", None)
+
+    if name == "wp_template_hierarchy":
+        raw_slug = cleaned.get("slug")
+        if isinstance(raw_slug, str) and "/" in raw_slug:
+            parts = [p for p in raw_slug.strip().split("/") if p]
+            if parts:
+                cleaned["slug"] = parts[-1]
+            else:
+                cleaned.pop("slug", None)
+                if not cleaned.get("context"):
+                    cleaned["context"] = "front_page"
+        raw_ctx = cleaned.get("context")
+        if isinstance(raw_ctx, str) and "/" in raw_ctx:
+            ctx_parts = [p for p in raw_ctx.strip().split("/") if p]
+            if ctx_parts:
+                cleaned["context"] = ctx_parts[-1]
+            else:
+                cleaned["context"] = "front_page"
+        if not cleaned.get("context") and isinstance(cleaned.get("slug"), str) and cleaned["slug"].strip():
+            norm_slug = cleaned["slug"].strip().lower().replace("-", "_").replace(" ", "_")
+            hier_syns = _ENUM_SYNONYMS.get(("wp_template_hierarchy", "context"), {})
+            cleaned["context"] = hier_syns.get(norm_slug, "page")
 
     # 4b. Safe enum synonym normalization
     for (tool_name, field_name), syn_map in _ENUM_SYNONYMS.items():

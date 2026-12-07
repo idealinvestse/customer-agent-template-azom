@@ -1639,7 +1639,7 @@ def handle_plugin_overview(tools: Any, ctx: ToolContext, arguments: dict[str, An
             "slug": {"type": "string", "description": "Komponentens slug (a-z, 0-9, -, _)."},
             "path": {"type": "string", "description": "Valfri relativ underkatalog att lista."},
         },
-        "required": ["kind", "slug"],
+        "required": [],
         "additionalProperties": False,
     },
     outcome=count_outcome("entries", "katalogposter", "katalog listad", truncated_suffix=True),
@@ -1653,6 +1653,16 @@ def handle_list_component_tree(tools: Any, ctx: ToolContext, arguments: dict[str
     kind = arguments.get("kind")
     slug = arguments.get("slug")
     relative = arguments.get("path", "")
+    if kind is None and not slug:
+        kind = "theme"
+    if kind == "theme" and not slug:
+        _ed_t, site_t, denied_t = authorize_editor_site(tools.service, site_id, ctx.actor, write=False)
+        if denied_t is not None:
+            return tools._file_result(denied_t, site_id)
+        if site_t is not None:
+            resolved_theme, _parent, _live = resolve_active_theme(tools, site_id, ctx.actor, site_t)
+            if resolved_theme:
+                slug = resolved_theme
     if (
         not isinstance(kind, str)
         or kind not in _COMPONENT_KINDS

@@ -318,6 +318,7 @@ class TelegramJobStore:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA busy_timeout=10000")
             conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA wal_autocheckpoint=200")
             yield conn
         except Exception:
             if conn.in_transaction:
@@ -435,6 +436,7 @@ class TelegramJobStore:
     def _initialize(self) -> None:
         with self._connection() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA wal_autocheckpoint=200")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS bot_meta (
@@ -2563,6 +2565,21 @@ class TelegramJobStore:
                 (self.owner,),
             )
 
+    def checkpoint_wal(self, mode: str = "PASSIVE") -> tuple[int, int, int]:
+        """Run a SQLite WAL checkpoint (``PASSIVE`` or ``TRUNCATE``) and return frame counts."""
+        clean_mode = str(mode or "PASSIVE").strip().upper()
+        if clean_mode not in {"PASSIVE", "TRUNCATE"}:
+            raise ValueError(f"Unsupported WAL checkpoint mode: {clean_mode}")
+        try:
+            with self._connection() as conn:
+                row = conn.execute(f"PRAGMA wal_checkpoint({clean_mode})").fetchone()
+            if row is not None and len(row) >= 3:
+                return (int(row[0]), int(row[1]), int(row[2]))
+            return (0, 0, 0)
+        except sqlite3.Error as exc:
+            log.debug("SQLite WAL checkpoint (%s) failed: %s", clean_mode, type(exc).__name__)
+            return (-1, 0, 0)
+
     def purge(self, *, retention_seconds: int = JOB_RETENTION_SECONDS) -> int:
         now = _now()
         cutoff = now - max(60, retention_seconds)
@@ -2596,4 +2613,5 @@ class TelegramJobStore:
             )
             deleted = int(cur.rowcount)
             conn.commit()
-            return deleted
+        self.checkpoint_wal("TRUNCATE")
+        return deleted

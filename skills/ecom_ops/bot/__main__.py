@@ -680,6 +680,24 @@ class _LiveTelegramTurn:
                 exc.status_code, exc.description
             ):
                 return {"ok": False, "missing_message": True}
+            if method in _IDEMPOTENT_TELEGRAM_METHODS and exc.status_code in {500, 502, 503, 504}:
+                try:
+                    time.sleep(0.5)
+                    retry_result = call_telegram_api(
+                        _api,
+                        self.token,
+                        method,
+                        _http_timeout=10,
+                        **params,
+                    )
+                    if isinstance(retry_result, dict) and retry_result.get("ok"):
+                        return retry_result
+                    return {}
+                except Exception as retry_exc:
+                    _record_poller_error(
+                        "telegram_live_turn", retry_exc, label=f"safe_api:{method}:retry"
+                    )
+                    return {}
             return {}
         except Exception as exc:
             if method in _IDEMPOTENT_TELEGRAM_METHODS and isinstance(exc, (TimeoutError, OSError)):
@@ -2883,6 +2901,7 @@ def main() -> int:
 
     signal.signal(signal.SIGTERM, request_shutdown)
     signal.signal(signal.SIGINT, request_shutdown)
+    consecutive_poll_errors = 0
     try:
         while not stopped.is_set():
             try:
@@ -2893,6 +2912,7 @@ def main() -> int:
                     timeout=50,
                     _http_timeout=65,
                 )
+                consecutive_poll_errors = 0
                 if stopped.is_set():
                     break
                 for update in payload.get("result") or []:
@@ -2914,15 +2934,27 @@ def main() -> int:
             except TimeoutError as exc:
                 print(_format_poll_error("Telegram poll timeout", exc), file=sys.stderr)
                 stopped.wait(0.5)
+            except TelegramApiError as exc:
+                consecutive_poll_errors += 1
+                print(_format_poll_error("Telegram poll API error", exc), file=sys.stderr)
+                _record_poller_error("telegram_poller", exc, label="poll_loop")
+                if exc.status_code == 429 and exc.retry_after:
+                    stopped.wait(min(60.0, float(exc.retry_after) + 0.5))
+                elif exc.status_code in {500, 502, 503, 504}:
+                    stopped.wait(min(30.0, float(2 ** min(consecutive_poll_errors, 4))))
+                else:
+                    stopped.wait(min(15.0, float(2 ** min(consecutive_poll_errors, 3))))
             except (urllib.error.URLError, ConnectionError) as exc:
+                consecutive_poll_errors += 1
                 print(_format_poll_error("Telegram network error", exc), file=sys.stderr)
                 _record_poller_error("telegram_poller", exc, label="network_error")
-                stopped.wait(3)
+                stopped.wait(min(30.0, float(2 ** min(consecutive_poll_errors, 4))))
             except KeyboardInterrupt:
                 shutdown_requested.set()
                 print("Telegram bot stopped")
                 return 0
             except Exception as exc:
+                consecutive_poll_errors += 1
                 print(_format_poll_error("Telegram poll loop error", exc), file=sys.stderr)
                 _record_poller_error("telegram_poller", exc, label="poll_loop")
                 stopped.wait(2)

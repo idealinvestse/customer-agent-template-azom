@@ -87,6 +87,11 @@ TURN_IMMUTABLE_READ_TOOLS: frozenset[str] = frozenset(
         "wp_playbook",
         "wp_site_status",
         "wp_staging_status",
+        "wp_bridge_health",
+        "wp_vps_health",
+        "wp_mu_plugins_and_dropins",
+        "wp_list_translations",
+        "wp_change_history",
         "wp_plugin_diagnostics",
         "wp_build_sample_data",
         "wp_woo_config",
@@ -652,59 +657,105 @@ def _truncate_text_preserving_untrusted_close(raw_val: str, cap: int) -> str:
     return raw_val[:cap] + "…"
 
 
+_PRESERVED_PAYLOAD_KEYS = frozenset({"ok", "site_id", "plan_id", "status", "error_class", "hint"})
+
+
+def _compact_nested_value(
+    val: Any,
+    *,
+    str_cap: int,
+    list_cap: int,
+    depth: int = 0,
+) -> Any:
+    """Recursively bound arbitrarily nested strings and lists so ok=True tool responses fit."""
+    if isinstance(val, str):
+        return _truncate_text_preserving_untrusted_close(val, str_cap)
+    if depth >= 6:
+        if isinstance(val, list):
+            return val[: min(2, list_cap)]
+        if isinstance(val, dict):
+            return {
+                k: (v if isinstance(v, (bool, int, float)) or v is None else str(v)[:80])
+                for k, v in list(val.items())[:8]
+            }
+        return val
+    if isinstance(val, list):
+        return [
+            _compact_nested_value(item, str_cap=str_cap, list_cap=list_cap, depth=depth + 1)
+            for item in val[:list_cap]
+        ]
+    if isinstance(val, dict):
+        return {
+            k: _compact_nested_value(v, str_cap=str_cap, list_cap=list_cap, depth=depth + 1)
+            for k, v in val.items()
+        }
+    return val
+
+
 def _compact_oversized_payload(
     data: dict[str, Any], max_allowed: int
 ) -> tuple[dict[str, Any], str, int] | None:
-    """Compact known bulky list/text fields when an ``ok=True`` payload exceeds ``max_allowed``."""
+    """Compact known bulky list/text fields (with recursive nested fallback) to fit ``max_allowed``."""
     if data.get("ok") is not True:
         return None
     present_text = [k for k in _BULKY_TEXT_FIELDS if isinstance(data.get(k), str) and data.get(k)]
     present_lists = [k for k in _BULKY_LIST_FIELDS if isinstance(data.get(k), list) and data.get(k)]
-    if not present_text and not present_lists:
-        return None
+    if present_text or present_lists:
+        compacted = dict(data)
+        compacted["truncated"] = True
 
-    compacted = dict(data)
-    compacted["truncated"] = True
-
-    for cap in (16000, 8000, 4000, 1500, 600, 200, 0):
-        if not present_text:
-            break
-        for field_name in present_text:
-            raw_val = str(data.get(field_name) or "")
-            compacted[field_name] = _truncate_text_preserving_untrusted_close(raw_val, cap)
-        encoded, size = _encode_json_bytes(compacted)
-        if size <= max_allowed:
-            return compacted, encoded, size
-
-    if present_lists:
-        for field_name in present_lists:
-            rows = []
-            for item in data[field_name]:
-                if isinstance(item, dict):
-                    row = dict(item)
-                    for tk in _BULKY_ITEM_TEXT_FIELDS:
-                        if isinstance(row.get(tk), str) and len(row[tk]) > 160:
-                            row[tk] = row[tk][:160] + "…"
-                    rows.append(row)
-                else:
-                    rows.append(item)
-            compacted[field_name] = rows
-        encoded, size = _encode_json_bytes(compacted)
-        if size <= max_allowed:
-            return compacted, encoded, size
-
-        max_len = max(len(compacted[f]) for f in present_lists)
-        keep = max_len
-        while keep > 0:
-            next_keep = max(1, keep // 2) if keep > 1 else 0
-            if next_keep == keep:
-                next_keep = 0
-            keep = next_keep
-            for field_name in present_lists:
-                compacted[field_name] = compacted[field_name][:keep]
+        for cap in (16000, 8000, 4000, 1500, 600, 200, 0):
+            if not present_text:
+                break
+            for field_name in present_text:
+                raw_val = str(data.get(field_name) or "")
+                compacted[field_name] = _truncate_text_preserving_untrusted_close(raw_val, cap)
             encoded, size = _encode_json_bytes(compacted)
             if size <= max_allowed:
                 return compacted, encoded, size
+
+        if present_lists:
+            for field_name in present_lists:
+                rows = []
+                for item in data[field_name]:
+                    if isinstance(item, dict):
+                        row = dict(item)
+                        for tk in _BULKY_ITEM_TEXT_FIELDS:
+                            if isinstance(row.get(tk), str) and len(row[tk]) > 160:
+                                row[tk] = row[tk][:160] + "…"
+                        rows.append(row)
+                    else:
+                        rows.append(item)
+                compacted[field_name] = rows
+            encoded, size = _encode_json_bytes(compacted)
+            if size <= max_allowed:
+                return compacted, encoded, size
+
+            max_len = max(len(compacted[f]) for f in present_lists)
+            keep = max_len
+            while keep > 0:
+                next_keep = max(1, keep // 2) if keep > 1 else 0
+                if next_keep == keep:
+                    next_keep = 0
+                keep = next_keep
+                for field_name in present_lists:
+                    compacted[field_name] = compacted[field_name][:keep]
+                encoded, size = _encode_json_bytes(compacted)
+                if size <= max_allowed:
+                    return compacted, encoded, size
+
+    # Generic recursive fallback for arbitrarily nested payloads (e.g. wp_inspect_element / Woo dumps).
+    for str_cap, list_cap in ((2000, 25), (800, 12), (300, 6), (120, 3), (60, 2)):
+        candidate: dict[str, Any] = {}
+        for k, v in data.items():
+            if k in _PRESERVED_PAYLOAD_KEYS:
+                candidate[k] = v
+            else:
+                candidate[k] = _compact_nested_value(v, str_cap=str_cap, list_cap=list_cap, depth=0)
+        candidate["truncated"] = True
+        encoded, size = _encode_json_bytes(candidate)
+        if size <= max_allowed:
+            return candidate, encoded, size
     return None
 
 
