@@ -146,7 +146,28 @@ def test_resolve_site_id_from_text_uses_aliases_and_rejects_ambiguity() -> None:
             "kolla https://azomdk.staging.intelliserve.se/ status",
             path=LIVE_REGISTRY,
         )
+        == "azom-dk"
+    )
+    assert (
+        resolve_site_id_from_text(
+            "kolla azom-dk-staging",
+            path=LIVE_REGISTRY,
+        )
         == "azom-dk-staging"
+    )
+    assert (
+        resolve_site_id_from_text(
+            "kolla staging.azom.dk",
+            path=LIVE_REGISTRY,
+        )
+        == "azom-dk-staging"
+    )
+    assert (
+        resolve_site_id_from_text(
+            "jämför azom-dk och azom-dk-staging",
+            path=LIVE_REGISTRY,
+        )
+        == ""
     )
     assert (
         resolve_site_id_from_text(
@@ -382,27 +403,20 @@ def test_rollback_service_wp_client_matches_resolved_market_not_se_tld(
     with pytest.raises(ValueError, match="WP_SECRET_AZOM_DK_STAGING"):
         ChangeRollbackService._wp_client(azom_dk_stg, domain="dk", use_mock=False)
 
-    # 3. Production azom-dk uses https://azom.dk with isolated WP_SECRET_AZOM_DK or DK env fallback,
-    #    and domain="se" never picks DK or intelliserve.se hosts
+    # 3. Production azom-dk uses https://azomdk.staging.intelliserve.se (pre-launch backup domain)
+    #    with isolated WP_SECRET_AZOM_DK or DK env fallback, and domain="se" never picks DK hosts
+    assert azom_dk.canonical_url == "https://azomdk.staging.intelliserve.se"
     client_prod = ChangeRollbackService._wp_client(azom_dk, domain="dk", use_mock=False)
-    assert client_prod.base_url == "https://azom.dk"
+    assert client_prod.base_url == "https://azomdk.staging.intelliserve.se"
     assert client_prod.username == "dk_prod_user"
 
     monkeypatch.delenv("WP_SECRET_AZOM_DK", raising=False)
     client_prod_fallback = ChangeRollbackService._wp_client(azom_dk, domain="dk", use_mock=False)
-    assert client_prod_fallback.base_url == "https://azom.dk"
+    assert client_prod_fallback.base_url == "https://azomdk.staging.intelliserve.se"
     assert client_prod_fallback.username == "dk_env_user"
     assert client_prod_fallback.domain == "dk"
 
-    dk_se_tld_prod = parse_site(
-        _site_dict(
-            "azom-dk",
-            "https://azomdk.staging.intelliserve.se",
-            secret_ref="WP_SECRET_AZOM_DK",
-            market="dk",
-        )
-    )
-    client_se = ChangeRollbackService._wp_client(dk_se_tld_prod, domain="se", use_mock=False)
+    client_se = ChangeRollbackService._wp_client(azom_dk, domain="se", use_mock=False)
     assert client_se.username == "se_env_user"
     assert client_se.base_url != "https://azomdk.staging.intelliserve.se"
 

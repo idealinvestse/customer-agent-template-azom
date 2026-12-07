@@ -184,6 +184,7 @@ def resolve_site_id_from_text(
     if not raw:
         return ""
     sites = load_sites(path=path, data_dir=data_dir, apply_overlay=False)
+    id_matches: list[Site] = []
     exact_matches: list[Site] = []
     alias_matches: list[Site] = []
     for site in sites:
@@ -223,12 +224,45 @@ def resolve_site_id_from_text(
                 re.I,
             ):
                 word_alias_hit = True
-        if id_hit or host_hit or dot_alias_hit:
+        if id_hit:
+            id_matches.append(site)
+        if host_hit or dot_alias_hit:
             exact_matches.append(site)
-        elif word_alias_hit:
+        elif not id_hit and word_alias_hit:
             alias_matches.append(site)
+    if id_matches:
+        if len(id_matches) > 1:
+            return ""
+        chosen = id_matches[0]
+        partner_id = chosen.staging_site_id or chosen.production_site_id
+        for other in exact_matches:
+            if other.id == chosen.id:
+                continue
+            same_host = (
+                other.id == partner_id
+                and (urlparse(other.canonical_url).hostname or "").lower()
+                == (urlparse(chosen.canonical_url).hostname or "").lower()
+            )
+            if not same_host:
+                return ""
+        return chosen.id
     if exact_matches:
-        return exact_matches[0].id if len(exact_matches) == 1 else ""
+        if len(exact_matches) == 1:
+            return exact_matches[0].id
+        if len(exact_matches) == 2:
+            a, b = exact_matches
+            prod = a if a.environment == "production" else (b if b.environment == "production" else None)
+            stg = b if prod is a else (a if prod is b else None)
+            if (
+                prod is not None
+                and stg is not None
+                and stg.environment == "staging"
+                and prod.staging_site_id == stg.id
+                and (urlparse(prod.canonical_url).hostname or "").lower()
+                == (urlparse(stg.canonical_url).hostname or "").lower()
+            ):
+                return prod.id
+        return ""
     if len(alias_matches) == 1:
         return alias_matches[0].id
     if len(alias_matches) > 1:

@@ -75,7 +75,7 @@ sites:
       security_scanner: unknown
   - id: azom-dk
     display_name: Azom Danmark (azom.dk)
-    canonical_url: https://azom.dk
+    canonical_url: https://azomdk.staging.intelliserve.se
     environment: production
     staging_site_id: azom-dk-staging
     market: dk
@@ -88,7 +88,7 @@ sites:
     php_version: ""
     woocommerce: true
     critical_urls:
-      - https://azom.dk/
+      - https://azomdk.staging.intelliserve.se/
     canary_paths:
       - /
       - /webshop/
@@ -116,7 +116,6 @@ sites:
     production_site_id: azom-dk
     market: dk
     aliases:
-      - azomdk.staging.intelliserve.se
       - staging.azom.dk
     business_owner: Azom
     hosting_provider: hetzner
