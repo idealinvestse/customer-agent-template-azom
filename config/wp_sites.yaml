@@ -75,7 +75,7 @@ sites:
       security_scanner: unknown
   - id: azom-dk
     display_name: Azom Danmark (azom.dk)
-    canonical_url: https://azomdk.staging.intelliserve.se
+    canonical_url: https://azom.dk
     environment: production
     staging_site_id: azom-dk-staging
     market: dk
@@ -88,7 +88,7 @@ sites:
     php_version: ""
     woocommerce: true
     critical_urls:
-      - https://azomdk.staging.intelliserve.se/
+      - https://azom.dk/
     canary_paths:
       - /
       - /webshop/
@@ -110,18 +110,21 @@ sites:
       uptime: unknown
       security_scanner: unknown
   - id: azom-dk-staging
-    display_name: Azom Danmark Staging (staging.azom.dk)
-    canonical_url: https://staging.azom.dk
+    display_name: Azom Danmark Staging (azomdk.staging.intelliserve.se)
+    canonical_url: https://azomdk.staging.intelliserve.se
     environment: staging
     production_site_id: azom-dk
     market: dk
+    aliases:
+      - azomdk.staging.intelliserve.se
+      - staging.azom.dk
     business_owner: Azom
     hosting_provider: hetzner
     wordpress_version: ""
     php_version: ""
     woocommerce: true
     critical_urls:
-      - https://staging.azom.dk/
+      - https://azomdk.staging.intelliserve.se/
     canary_paths:
       - /
       - /webshop/

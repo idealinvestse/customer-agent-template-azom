@@ -1200,3 +1200,60 @@ def test_bot_gates_stg_push_button_when_disabled_or_unprovisioned_and_preserves_
     # Case 2e: Replay AFTER successful deploy IS still rejected!
     replay = bot.handle_callback(100, f"wpreview:stg_push:{plan_id}")
     assert "redan använd" in replay.text.lower()
+
+
+def test_bot_live_staging_site_emits_stg_push_when_preflight_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Live environment=='staging' plans emit wpreview:stg_push when ready and block notice otherwise."""
+    from ecom_ops.bot import handlers as handlers_mod
+    from ecom_ops.bot.chat_agent import ChatResult
+
+    _setup_env(tmp_path, monkeypatch)
+    (tmp_path / "wp_sites.yaml").write_text(MOCK_REGISTRY.read_text(encoding="utf-8"), encoding="utf-8")
+    plans, plan_id, _base_sha, _work_sha = _seed_prod_plan(
+        tmp_path, site_id="mock-staging", with_page_draft=True
+    )
+    assert plans.get(plan_id, site_id="mock-staging") is not None
+
+    cstore = ConversationStore(tmp_path / "conv.json")
+    jstore = TelegramJobStore(tmp_path / "jobs.sqlite3")
+    bot = BotHandler(store=cstore, proposal_store=jstore)
+    bot.handle(100, "/wp use mock-staging")
+
+    monkeypatch.setattr(
+        handlers_mod,
+        "run_chat",
+        lambda *_a, **_k: ChatResult(
+            text="Sandlådan för mock-staging är klar.",
+            review_stage_plan_id=plan_id,
+            active_wp_review={
+                "site_id": "mock-staging",
+                "latest_plan_id": plan_id,
+                "page_draft": {"slug": "volvo-carplay-test"},
+            },
+        ),
+    )
+
+    monkeypatch.setenv("AZOM_USE_MOCK", "0")
+    monkeypatch.delenv("AZOM_WP_STAGING_DEPLOY_ENABLED", raising=False)
+    monkeypatch.delenv("WP_BRIDGE_SECRET_MOCK_STAGING", raising=False)
+
+    chat_blocked = bot.handle(100, "bygg landningssida")
+    assert not any((b.payload or "").startswith("wpreview:stg_push:") for b in _extract_buttons(chat_blocked))
+    assert "StagingDeployDisabled" in chat_blocked.text
+
+    plan_blocked = bot.handle(100, f"/wp plan {plan_id}")
+    assert not any((b.payload or "").startswith("wpreview:stg_push:") for b in _extract_buttons(plan_blocked))
+    assert "StagingDeployDisabled" in plan_blocked.text
+
+    monkeypatch.setenv("AZOM_WP_STAGING_DEPLOY_ENABLED", "1")
+    monkeypatch.setenv("AZOM_WP_BRIDGE_ENABLED", "1")
+    monkeypatch.setenv("WP_BRIDGE_SECRET_MOCK_STAGING", "s" * 40)
+
+    chat_ready = bot.handle(100, "bygg landningssida")
+    assert f"wpreview:stg_push:{plan_id}" in [b.payload for b in _extract_buttons(chat_ready) if b.payload]
+
+    plan_ready = bot.handle(100, f"/wp plan {plan_id}")
+    assert f"wpreview:stg_push:{plan_id}" in [b.payload for b in _extract_buttons(plan_ready) if b.payload]
+

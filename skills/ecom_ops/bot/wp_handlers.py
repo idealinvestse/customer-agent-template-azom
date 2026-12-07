@@ -33,6 +33,7 @@ from ecom_ops.bot.wp_session import (
 )
 from ecom_ops.rbac import Permission, require_permission, resolve_actor
 from ecom_ops.wp_ops.agent_tools import WpAgentTools, context_for_storage
+from ecom_ops.wp_ops.config import is_mock_mode
 from ecom_ops.wp_ops.credentials import redact_secret_text
 
 log = logging.getLogger(__name__)
@@ -1244,7 +1245,9 @@ def handle_wp_plan_command(
         lines.append("Redo för Oscars promovering till produktion via Dashboard eller CLI (wp promote).")
         return bot_reply("\n".join(lines), actions=wp_staging_promote_actions(url))
 
-    is_prod_site = str(view.get("environment") or "").lower() == "production"
+    plan_env = str(view.get("environment") or "").lower()
+    is_prod_site = plan_env == "production"
+    is_staging_site = plan_env == "staging"
     paired_staging_id = paired_staging_site_id_for(site_id) if is_prod_site else ""
     has_page_draft = isinstance(raw_plan.get("page_draft"), dict)
     has_product_edits = isinstance(raw_plan.get("product_edits"), dict) or any(
@@ -1254,8 +1257,12 @@ def handle_wp_plan_command(
     has_deployable = bool(changed_files or has_page_draft or has_product_edits)
     evidence_ok = plans._require_current_evidence(raw_plan) is None
 
-    # Production site with paired staging mirror: NEVER render direct-to-prod wpreview:push_draft!
-    if is_prod_site and paired_staging_id:
+    # Paired production site or live staging target: NEVER render direct-to-prod wpreview:push_draft!
+    use_staging_mirror_push = bool(
+        (is_prod_site and paired_staging_id)
+        or (is_staging_site and site_id and not is_mock_mode())
+    )
+    if use_staging_mirror_push:
         staging_push_ready = bool(
             plan_status in {"tests_passed", "staged"}
             and has_deployable

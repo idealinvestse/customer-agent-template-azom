@@ -171,7 +171,9 @@ def test_registry_pairing_live_and_mock_configs() -> None:
     assert azom_dk.staging_site_id == "azom-dk-staging"
     assert azom_dk.canary_paths == ("/", "/webshop/", "/cart/", "/checkout/")
     assert azom_dk_stg.production_site_id == "azom-dk"
-    assert azom_dk_stg.canonical_url == "https://staging.azom.dk"
+    assert azom_dk.canonical_url == "https://azom.dk"
+    assert azom_dk_stg.canonical_url == "https://azomdk.staging.intelliserve.se"
+    assert "azomdk.staging.intelliserve.se" in azom_dk_stg.aliases
     assert azom_dk_stg.secret_ref == "WP_SECRET_AZOM_DK_STAGING"
     assert azom_dk_stg.resolved_market() == "dk"
     assert azom_dk_stg.woocommerce is True

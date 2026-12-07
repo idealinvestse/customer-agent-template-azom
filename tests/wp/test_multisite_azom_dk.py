@@ -146,6 +146,13 @@ def test_resolve_site_id_from_text_uses_aliases_and_rejects_ambiguity() -> None:
             "kolla https://azomdk.staging.intelliserve.se/ status",
             path=LIVE_REGISTRY,
         )
+        == "azom-dk-staging"
+    )
+    assert (
+        resolve_site_id_from_text(
+            "kolla https://azom.dk/ status",
+            path=LIVE_REGISTRY,
+        )
         == "azom-dk"
     )
     assert resolve_site_id_from_text("kolla plugins på azom.dk", path=LIVE_REGISTRY) == "azom-dk"
@@ -284,11 +291,13 @@ def test_azom_dk_staging_mirror_pairing_and_alias_hygiene() -> None:
 def test_infer_site_currency_uses_resolved_market_before_se_tld() -> None:
     sites = load_sites(LIVE_REGISTRY, apply_overlay=False)
     azom_dk = site_by_id(sites, "azom-dk")
+    azom_dk_stg = site_by_id(sites, "azom-dk-staging")
     azom_no = site_by_id(sites, "azom-no")
-    assert azom_dk is not None and azom_no is not None
-    # azom-dk has canonical_url https://azomdk.staging.intelliserve.se (.se TLD)
+    assert azom_dk is not None and azom_dk_stg is not None and azom_no is not None
+    # azom-dk-staging has canonical_url https://azomdk.staging.intelliserve.se (.se TLD)
     assert infer_site_currency(azom_dk) == "DKK"
-    assert infer_site_currency(azom_dk, "1 490 kr") == "DKK"
+    assert infer_site_currency(azom_dk_stg) == "DKK"
+    assert infer_site_currency(azom_dk_stg, "1 490 kr") == "DKK"
     assert infer_site_currency(azom_no) == "NOK"
     # Explicit currency in price_text still wins
     assert infer_site_currency(azom_dk, "99 EUR") == "EUR"
@@ -351,7 +360,8 @@ def test_rollback_service_wp_client_matches_resolved_market_not_se_tld(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("AZOM_USE_MOCK", "0")
-    monkeypatch.setenv("WP_SECRET_AZOM_DK", "dk_site_user:dk_site_pass")
+    monkeypatch.setenv("WP_SECRET_AZOM_DK_STAGING", "dk_stg_user:dk_stg_pass")
+    monkeypatch.setenv("WP_SECRET_AZOM_DK", "dk_prod_user:dk_prod_pass")
     monkeypatch.setenv("WP_USERNAME_DK", "dk_env_user")
     monkeypatch.setenv("WP_APP_PASSWORD_DK", "dk_env_pass")
     monkeypatch.setenv("WP_USERNAME_SE", "se_env_user")
@@ -359,23 +369,40 @@ def test_rollback_service_wp_client_matches_resolved_market_not_se_tld(
 
     sites = load_sites(LIVE_REGISTRY, apply_overlay=False)
     azom_dk = site_by_id(sites, "azom-dk")
-    assert azom_dk is not None
+    azom_dk_stg = site_by_id(sites, "azom-dk-staging")
+    assert azom_dk is not None and azom_dk_stg is not None
 
-    # 1. Per-site WP_SECRET_AZOM_DK is chosen for domain="dk" despite .intelliserve.se host
-    client_per_site = ChangeRollbackService._wp_client(azom_dk, domain="dk", use_mock=False)
+    # 1. Per-site WP_SECRET_AZOM_DK_STAGING is chosen for domain="dk" despite .intelliserve.se host
+    client_per_site = ChangeRollbackService._wp_client(azom_dk_stg, domain="dk", use_mock=False)
     assert client_per_site.base_url == "https://azomdk.staging.intelliserve.se"
-    assert client_per_site.username == "dk_site_user"
+    assert client_per_site.username == "dk_stg_user"
 
-    # 2. When WP_SECRET_AZOM_DK is absent, fallback passes base_url=site.canonical_url + domain="dk"
+    # 2. Staging fails closed when WP_SECRET_AZOM_DK_STAGING is absent
+    monkeypatch.delenv("WP_SECRET_AZOM_DK_STAGING", raising=False)
+    with pytest.raises(ValueError, match="WP_SECRET_AZOM_DK_STAGING"):
+        ChangeRollbackService._wp_client(azom_dk_stg, domain="dk", use_mock=False)
+
+    # 3. Production azom-dk uses https://azom.dk with isolated WP_SECRET_AZOM_DK or DK env fallback,
+    #    and domain="se" never picks DK or intelliserve.se hosts
+    client_prod = ChangeRollbackService._wp_client(azom_dk, domain="dk", use_mock=False)
+    assert client_prod.base_url == "https://azom.dk"
+    assert client_prod.username == "dk_prod_user"
+
     monkeypatch.delenv("WP_SECRET_AZOM_DK", raising=False)
-    client_fallback = ChangeRollbackService._wp_client(azom_dk, domain="dk", use_mock=False)
-    assert client_fallback.base_url == "https://azomdk.staging.intelliserve.se"
-    assert client_fallback.username == "dk_env_user"
-    assert client_fallback.domain == "dk"
+    client_prod_fallback = ChangeRollbackService._wp_client(azom_dk, domain="dk", use_mock=False)
+    assert client_prod_fallback.base_url == "https://azom.dk"
+    assert client_prod_fallback.username == "dk_env_user"
+    assert client_prod_fallback.domain == "dk"
 
-    # 3. domain="se" must NOT falsely match azom-dk's .intelliserve.se host
-    monkeypatch.setenv("WP_SECRET_AZOM_DK", "dk_site_user:dk_site_pass")
-    client_se = ChangeRollbackService._wp_client(azom_dk, domain="se", use_mock=False)
+    dk_se_tld_prod = parse_site(
+        _site_dict(
+            "azom-dk",
+            "https://azomdk.staging.intelliserve.se",
+            secret_ref="WP_SECRET_AZOM_DK",
+            market="dk",
+        )
+    )
+    client_se = ChangeRollbackService._wp_client(dk_se_tld_prod, domain="se", use_mock=False)
     assert client_se.username == "se_env_user"
     assert client_se.base_url != "https://azomdk.staging.intelliserve.se"
 

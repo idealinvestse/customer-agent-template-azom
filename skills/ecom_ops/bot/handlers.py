@@ -222,6 +222,7 @@ from ecom_ops.research.sanitizer import (  # noqa: F401
 from ecom_ops.research.tools import _format_search_hits_text  # noqa: F401
 from ecom_ops.security import validate_order_id
 from ecom_ops.telemetry import default_telemetry  # noqa: F401
+from ecom_ops.wp_ops.config import is_mock_mode
 
 log = logging.getLogger(__name__)
 
@@ -1082,14 +1083,21 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
                 )
             except Exception:
                 can_push_draft = False
-            is_prod_site = (
-                isinstance(review_plan_row, dict)
-                and str(review_plan_row.get("environment") or "").lower() == "production"
+            plan_env = (
+                str(review_plan_row.get("environment") or "").lower()
+                if isinstance(review_plan_row, dict)
+                else ""
             )
+            is_prod_site = plan_env == "production"
+            is_staging_site = plan_env == "staging"
             paired_staging_id = (
                 paired_staging_site_id_for(site_id) if (is_prod_site and site_id) else ""
             )
-            if is_prod_site and paired_staging_id:
+            use_staging_mirror_push = bool(
+                (is_prod_site and paired_staging_id)
+                or (is_staging_site and site_id and not is_mock_mode())
+            )
+            if use_staging_mirror_push:
                 plan_status_val = (
                     str(review_plan_row.get("status") or "").strip().lower()
                     if isinstance(review_plan_row, dict)
