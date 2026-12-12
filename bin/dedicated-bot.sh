@@ -10,17 +10,39 @@ export AZOM_DATA_DIR="${AZOM_DATA_DIR:-$ROOT/.azom-data}"
 
 cd "$ROOT"
 
+load_env_file() {
+  local env_file="$1"
+  local line key val
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+    if [[ "$line" =~ ^[[:space:]]*export[[:space:]]+(.*)$ ]]; then
+      line="${BASH_REMATCH[1]}"
+    fi
+    [[ "$line" == *=* ]] || continue
+    key="${line%%=*}"
+    key="${key#"${key%%[![:space:]]*}"}"
+    key="${key%"${key##*[![:space:]]}"}"
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    val="${line#*=}"
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    if [[ ${#val} -ge 2 ]]; then
+      if [[ "${val:0:1}" == '"' && "${val: -1}" == '"' ]]; then
+        val="${val:1:${#val}-2}"
+      elif [[ "${val:0:1}" == "'" && "${val: -1}" == "'" ]]; then
+        val="${val:1:${#val}-2}"
+      fi
+    fi
+    export "${key}=${val}"
+  done < "$env_file"
+}
+
 SHARED_ENV="${AZOM_ENV_FILE:-/opt/azom-releases/shared/.env}"
 if [[ -f "$SHARED_ENV" ]]; then
-  set -a
-  # shellcheck source=/dev/null
-  source "$SHARED_ENV"
-  set +a
+  load_env_file "$SHARED_ENV"
 elif [[ -f "$ROOT/.env" ]]; then
-  set -a
-  # shellcheck source=/dev/null
-  source "$ROOT/.env"
-  set +a
+  load_env_file "$ROOT/.env"
 fi
 
 if [[ -z "${TELEGRAM_BOT_TOKEN:-}" ]]; then

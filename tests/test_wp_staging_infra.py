@@ -144,12 +144,13 @@ class TestWpStagingSyncScript:
         assert "config get table_prefix" in text
         assert "chmod 600" in text
         assert "trap cleanup EXIT" in text
-        # Step 2: DB hardening runs BEFORE MU-plugin install AND BEFORE rsync
-        idx_blog_public = text.index("option update blog_public 0")
+        # Guard MU-plugin MUST be installed BEFORE wp db import; DB hardening runs BEFORE rsync
         idx_guard_install = text.index('install -m 0644 "$STAGING_GUARD_SRC"')
+        idx_db_import = text.index("db import")
+        idx_blog_public = text.index("option update blog_public 0")
         idx_rsync = text.index("rsync -a --delete")
-        assert idx_blog_public < idx_guard_install, "blog_public must be updated BEFORE installing azom-staging-guard.php"
-        assert idx_blog_public < idx_rsync, "DB hardening must run BEFORE rsync"
+        assert idx_guard_install < idx_db_import, "azom-staging-guard.php must be installed BEFORE wp db import"
+        assert idx_db_import < idx_blog_public < idx_rsync, "DB hardening must run after import and BEFORE rsync"
         # Hardening covers SQL blog_public, _application_passwords, woocommerce_api_keys, nonces, webhooks, actionscheduler
         assert "UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s" in text
         assert "_application_passwords" in text

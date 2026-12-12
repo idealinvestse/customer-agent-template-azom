@@ -258,6 +258,11 @@ if [[ "$MODE" == "execute" ]]; then
   if [[ "$SYNC_MODE" == "ssh" ]]; then
     command -v ssh >/dev/null 2>&1 || die "ssh not found on PATH"
   fi
+  ACTUAL_ENV_TYPE="$("$WP_CLI_BIN" --path="$STAGING_WP_PATH" --skip-plugins --skip-themes eval 'echo function_exists("wp_get_environment_type") ? wp_get_environment_type() : "";')"
+  if [[ "$ACTUAL_ENV_TYPE" != "staging" ]]; then
+    die "Refusing sync: wp_get_environment_type() returned '${ACTUAL_ENV_TYPE}' (expected 'staging')"
+  fi
+
   ACTUAL_STAGING_DB="$("$WP_CLI_BIN" --path="$STAGING_WP_PATH" --skip-plugins --skip-themes config get DB_NAME)"
   if [[ "$ACTUAL_STAGING_DB" != "$STAGING_DB_NAME" ]]; then
     die "Refusing sync: staging wp-config DB_NAME ('${ACTUAL_STAGING_DB}') does not match STAGING_DB_NAME ('${STAGING_DB_NAME}')"
@@ -272,7 +277,7 @@ if [[ "$MODE" == "execute" ]]; then
     PROD_TABLE_PREFIX="$("$WP_CLI_BIN" --path="$PROD_WP_PATH" --skip-plugins --skip-themes config get table_prefix)"
   else
     # shellcheck disable=SC2029
-    PROD_TABLE_PREFIX="$(ssh -o BatchMode=yes "$PROD_SSH_TARGET" \
+    PROD_TABLE_PREFIX="$(ssh -o BatchMode=yes -- "$PROD_SSH_TARGET" \
       "wp --path=$(printf '%q' "$PROD_WP_PATH") --skip-plugins --skip-themes config get table_prefix")"
   fi
   if [[ -n "$PROD_TABLE_PREFIX" && -n "$STAGING_TABLE_PREFIX" && "$PROD_TABLE_PREFIX" != "$STAGING_TABLE_PREFIX" ]]; then
@@ -285,6 +290,23 @@ info "PROD_WP_PATH=${PROD_WP_PATH} -> STAGING_WP_PATH=${STAGING_WP_PATH}"
 info "PROD_DB_NAME=${PROD_DB_NAME} -> STAGING_DB_NAME=${STAGING_DB_NAME}"
 info "STAGING_GUARD_SRC=${STAGING_GUARD_SRC}"
 info "SKIP_UPLOADS=${SKIP_UPLOADS} ANONYMIZE_CUSTOMERS=${ANONYMIZE_CUSTOMERS}"
+
+# -----------------------------------------------------------------------------
+# Step 0: Install azom-staging-guard.php MU-plugin BEFORE DB import
+#         Ensures mail sink, webhook blocking, gateway allowlist, and noindex
+#         are already armed before production DB data touches staging.
+# -----------------------------------------------------------------------------
+log "Step 0: Install azom-staging-guard.php into staging mu-plugins (pre-import)"
+
+MU_PLUGINS_DIR="${STAGING_WP_PATH}/wp-content/mu-plugins"
+MU_GUARD_DST="${MU_PLUGINS_DIR}/azom-staging-guard.php"
+run_or_plan mkdir -p "$MU_PLUGINS_DIR"
+run_or_plan chmod 0755 "$MU_PLUGINS_DIR"
+if [[ "$MODE" == "execute" && -f "$MU_GUARD_DST" ]] && cmp -s "$STAGING_GUARD_SRC" "$MU_GUARD_DST"; then
+  info "azom-staging-guard.php is already identical at ${MU_GUARD_DST} (skipping overwrite)"
+else
+  run_or_plan install -m 0644 "$STAGING_GUARD_SRC" "$MU_GUARD_DST"
+fi
 
 # -----------------------------------------------------------------------------
 # Step 1: Consistent DB dump from production -> isolated staging DB
@@ -304,7 +326,7 @@ if [[ "$MODE" == "execute" ]]; then
     "$WP_CLI_BIN" --path="$PROD_WP_PATH" --skip-plugins --skip-themes db export "$DUMP_FILE" --single-transaction --quick
   else
     # shellcheck disable=SC2029
-    ssh -o BatchMode=yes "$PROD_SSH_TARGET" \
+    ssh -o BatchMode=yes -- "$PROD_SSH_TARGET" \
       "wp --path=$(printf '%q' "$PROD_WP_PATH") --skip-plugins --skip-themes db export - --single-transaction --quick" \
       > "$DUMP_FILE"
   fi
@@ -410,14 +432,17 @@ info "Pausing all rows in ${TABLE_PREFIX}wc_webhooks"
 WEBHOOKS_PHP="${WP_SQL_HELPERS_PHP}"'$t = $wpdb->prefix . "wc_webhooks"; if ($table_exists_or_fail($t, "wc_webhooks")) { $exec_or_fail($wpdb->prepare("UPDATE `{$t}` SET status = %s", "paused"), "wc_webhooks"); }'
 run_or_plan "$WP_CLI_BIN" --path="$STAGING_WP_PATH" --skip-plugins --skip-themes eval "$WEBHOOKS_PHP"
 
-# 2d. Clear pending/in-progress Action Scheduler jobs from production
-info "Clearing pending production actions in ${TABLE_PREFIX}actionscheduler_actions"
+# 2d. Clear ALL Action Scheduler jobs from production + clear WP cron and transients
+info "Clearing all production actions in ${TABLE_PREFIX}actionscheduler_actions and WP cron/transients"
 # shellcheck disable=SC2016
-AS_PHP="${WP_SQL_HELPERS_PHP}"'$t = $wpdb->prefix . "actionscheduler_actions"; if ($table_exists_or_fail($t, "actionscheduler_actions")) { $exec_or_fail($wpdb->prepare("DELETE FROM `{$t}` WHERE status IN (%s, %s)", "pending", "in-progress"), "actionscheduler_actions"); }'
+AS_PHP="${WP_SQL_HELPERS_PHP}"'$t = $wpdb->prefix . "actionscheduler_actions"; if ($table_exists_or_fail($t, "actionscheduler_actions")) { $exec_or_fail("DELETE FROM `{$t}`", "actionscheduler_actions"); }
+$lt = $wpdb->prefix . "actionscheduler_logs"; if ($table_exists_or_fail($lt, "actionscheduler_logs")) { $exec_or_fail("DELETE FROM `{$lt}`", "actionscheduler_logs"); }
+$exec_or_fail($wpdb->prepare("UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s", "a:0:{}", "cron"), "wp_cron_clear");
+$exec_or_fail($wpdb->prepare("DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s", "\\_transient\\_%", "\\_site\\_transient\\_%"), "wp_transients_clear");'
 run_or_plan "$WP_CLI_BIN" --path="$STAGING_WP_PATH" --skip-plugins --skip-themes eval "$AS_PHP"
 
 # 2e-pre. Fail-closed verification of post-import hardening operations
-info "Verifying post-import hardening operations (blog_public, keys, nonces, webhooks, pending actions)"
+info "Verifying post-import hardening operations (blog_public, keys, nonces, webhooks, action scheduler)"
 # shellcheck disable=SC2016
 VERIFY_HARDENING_PHP="${WP_SQL_HELPERS_PHP}"'
 $failures = array();
@@ -442,8 +467,8 @@ if ($table_exists_or_fail($wh_tbl, "verify_webhooks")) {
 }
 $as_tbl = $wpdb->prefix . "actionscheduler_actions";
 if ($table_exists_or_fail($as_tbl, "verify_actionscheduler")) {
-  $a_cnt = $count_or_fail($wpdb->prepare("SELECT COUNT(*) FROM `{$as_tbl}` WHERE status IN (%s, %s)", "pending", "in-progress"), "verify_actionscheduler");
-  if ($a_cnt > 0) { $failures[] = "actionscheduler_pending:{$a_cnt}"; }
+  $a_cnt = $count_or_fail("SELECT COUNT(*) FROM `{$as_tbl}`", "verify_actionscheduler");
+  if ($a_cnt > 0) { $failures[] = "actionscheduler_actions:{$a_cnt}"; }
 }
 if (!empty($failures)) {
   fwrite(STDERR, "HARDENING_VERIFICATION_FAILED: " . implode(", ", $failures) . "\n");
@@ -452,10 +477,11 @@ if (!empty($failures)) {
 '
 run_or_plan "$WP_CLI_BIN" --path="$STAGING_WP_PATH" --skip-plugins --skip-themes eval "$VERIFY_HARDENING_PHP"
 
-# 2e. Disarm all Nordic & WooCommerce payment gateways and scrub live credentials
+# 2e. Disarm all Nordic & WooCommerce payment gateways and recursively scrub live credentials
 info "Disarming payment gateways (testmode/sandbox/developermode=yes, enabled=no) and scrubbing live API secrets"
 # shellcheck disable=SC2016
 GATEWAYS_PHP='
+global $wpdb;
 $gateways = array(
   "woocommerce_stripe_settings",
   "woocommerce_kco_settings",
@@ -469,14 +495,59 @@ $gateways = array(
   "woocommerce_nets_easy_settings",
   "woocommerce_woocommerce_payments_settings",
 );
-$secret_key_re = "/(?:secret|password|passwd|private_key|api_key|subscription_key|access_token|bearer_token|client_secret|webhook_secret|shared_secret|checkout_key|live_.*key|live_.*secret|live_.*token|live_.*password|merchant_id)/i";
+$discovered_opts = $wpdb->get_col($wpdb->prepare(
+  "SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s",
+  "woocommerce\\_%\\_settings",
+  "woocommerce-%-settings"
+));
+if (is_array($discovered_opts)) {
+  foreach ($discovered_opts as $dopt) {
+    if (is_string($dopt) && $dopt !== "" && !in_array($dopt, $gateways, true)) {
+      $gateways[] = $dopt;
+    }
+  }
+}
+$safe_offline = array("woocommerce_cod_settings", "woocommerce_bacs_settings", "woocommerce_cheque_settings");
+$secret_key_re = "/(?:secret|password|passwd|private_key|api_key|subscription_key|access_token|bearer_token|client_secret|webhook_secret|shared_secret|checkout_key|live_.*key|live_.*secret|live_.*token|live_.*password|merchant_id|signing_key|auth_token)/i";
+$scrub_recursive = null;
+$scrub_recursive = function($data) use (&$scrub_recursive, $secret_key_re) {
+  if (!is_array($data)) {
+    return $data;
+  }
+  foreach ($data as $k => $v) {
+    if (is_array($v)) {
+      $data[$k] = $scrub_recursive($v);
+      continue;
+    }
+    if (is_string($k) && is_string($v) && $v !== "") {
+      if (preg_match("/^(?:test|sandbox|developer)/i", $k) === 1) {
+        continue;
+      }
+      if (preg_match($secret_key_re, $k) === 1) {
+        $data[$k] = "";
+      }
+    }
+  }
+  return $data;
+};
 foreach ($gateways as $opt) {
   $val = get_option($opt, null);
   if (!is_array($val)) {
     continue;
   }
-  $val["enabled"] = "no";
-  $val["testmode"] = "yes";
+  $is_offline = in_array($opt, $safe_offline, true);
+  $looks_like_gw = !$is_offline && (
+    preg_match("/^woocommerce_(?:stripe|kco|klarna|vipps|svea|paypal|ppcp|dibs|nets|woocommerce_payments|mobilepay|quickpay|pensopay|altapay|bambora|anyday|viabill|mollie|adyen|walley|swish|trustly|payson)/i", $opt) === 1
+    || strpos($opt, "-ppcp-") !== false
+    || array_key_exists("testmode", $val)
+    || array_key_exists("sandbox", $val)
+    || array_key_exists("sandbox_on", $val)
+    || array_key_exists("developermode", $val)
+  );
+  if ($looks_like_gw) {
+    $val["enabled"] = "no";
+    $val["testmode"] = "yes";
+  }
   if ($opt === "woocommerce_vipps_settings" || array_key_exists("developermode", $val)) {
     $val["developermode"] = "yes";
   }
@@ -491,44 +562,35 @@ foreach ($gateways as $opt) {
   if ($opt === "woocommerce-ppcp-settings" || $opt === "woocommerce_ppcp-gateway_settings" || array_key_exists("sandbox_on", $val)) {
     $val["sandbox_on"] = true;
   }
-  foreach ($val as $k => $v) {
-    if (!is_string($k) || !is_string($v) || $v === "") {
-      continue;
-    }
-    if (preg_match("/^(?:test|sandbox|developer)/i", $k) === 1) {
-      continue;
-    }
-    if (preg_match($secret_key_re, $k) === 1) {
-      $val[$k] = "";
-    }
-  }
+  $val = $scrub_recursive($val);
   update_option($opt, $val);
 }
 '
 run_or_plan "$WP_CLI_BIN" --path="$STAGING_WP_PATH" --skip-plugins --skip-themes eval "$GATEWAYS_PHP"
 
-# 2f. Serialized-safe URL rewrite (regular URL + Elementor JSON-escaped URL)
-PROD_URL_JSON="$(json_escape_url "$PROD_URL")"
-STAGING_URL_JSON="$(json_escape_url "$STAGING_URL")"
-
-run_or_plan "$WP_CLI_BIN" --path="$STAGING_WP_PATH" --skip-plugins --skip-themes search-replace \
-  "$PROD_URL" "$STAGING_URL" --all-tables --precise --skip-columns=guid
-
-run_or_plan "$WP_CLI_BIN" --path="$STAGING_WP_PATH" --skip-plugins --skip-themes search-replace \
-  "$PROD_URL_JSON" "$STAGING_URL_JSON" --all-tables --precise --skip-columns=guid
-
-# 2g. Fail-closed GDPR customer/order/comment PII anonymization on staging (default ON)
+# 2f. Fail-closed GDPR customer/order/comment/token PII anonymization on staging BEFORE search-replace (default ON)
 if [[ "$ANONYMIZE_CUSTOMERS" -eq 1 ]]; then
-  info "Anonymizing non-admin customer users, orders, metadata, sessions, lookup tables, and comments (default ON)"
+  info "Anonymizing non-admin customer users, orders, metadata, tokens, downloads, sessions, lookup tables, and comments (default ON)"
   # shellcheck disable=SC2016
   ANON_PHP="${WP_SQL_HELPERS_PHP}"'
 $cap_key = $wpdb->prefix . "capabilities";
-$raw_admins = $col_or_fail($wpdb->prepare(
-  "SELECT user_id FROM {$wpdb->usermeta} WHERE meta_key = %s AND meta_value LIKE %s",
-  $cap_key,
-  "%administrator%"
-), "admin_ids");
-$admin_ids = array_values(array_filter(array_map("intval", $raw_admins), function($uid) { return $uid > 0; }));
+$cap_rows = $wpdb->get_results($wpdb->prepare(
+  "SELECT user_id, meta_value FROM {$wpdb->usermeta} WHERE meta_key = %s",
+  $cap_key
+));
+$admin_ids = array();
+if (is_array($cap_rows)) {
+  foreach ($cap_rows as $cr) {
+    $uid = (int) ($cr->user_id ?? 0);
+    if ($uid <= 0) { continue; }
+    $mv = $cr->meta_value ?? "";
+    $caps = function_exists("maybe_unserialize") ? maybe_unserialize($mv) : @unserialize((string) $mv, array("allowed_classes" => false));
+    if (is_array($caps) && !empty($caps["administrator"])) {
+      $admin_ids[] = $uid;
+    }
+  }
+}
+$admin_ids = array_values(array_unique($admin_ids));
 $non_admin_user_where = empty($admin_ids) ? "1=1" : "ID NOT IN (" . implode(",", $admin_ids) . ")";
 $non_admin_uid_where = empty($admin_ids) ? "1=1" : "user_id NOT IN (" . implode(",", $admin_ids) . ")";
 $non_admin_lookup_where = empty($admin_ids) ? "1=1" : "(user_id IS NULL OR user_id = 0 OR user_id NOT IN (" . implode(",", $admin_ids) . "))";
@@ -596,6 +658,26 @@ $exec_or_fail($wpdb->prepare(
   "UPDATE {$wpdb->comments} SET comment_author = %s, comment_author_email = CONCAT(%s, comment_ID, %s), comment_author_url = %s, comment_author_IP = %s, comment_content = %s WHERE {$non_admin_comment_where}",
   "Staging Reviewer", "comment-", "@staging.invalid", "", "0.0.0.0", "REDACTED"
 ), "wp_comments");
+if (!empty($wpdb->commentmeta)) {
+  $exec_or_fail($wpdb->prepare(
+    "DELETE cm FROM {$wpdb->commentmeta} cm LEFT JOIN {$wpdb->comments} c ON c.comment_ID = cm.comment_id WHERE c.comment_ID IS NULL OR {$non_admin_comment_where}",
+    ""
+  ), "wp_commentmeta_purge");
+}
+$oim_tbl = $wpdb->prefix . "woocommerce_order_itemmeta";
+if ($table_exists_or_fail($oim_tbl, "woocommerce_order_itemmeta")) {
+  $exec_or_fail($wpdb->prepare(
+    "UPDATE `{$oim_tbl}` SET meta_value = %s WHERE meta_key LIKE %s OR meta_key LIKE %s OR meta_key LIKE %s OR meta_key LIKE %s OR meta_key LIKE %s",
+    "REDACTED", "%email%", "%phone%", "%address%", "%customer%", "%personal_id%"
+  ), "woocommerce_order_itemmeta");
+}
+$dl_tbl = $wpdb->prefix . "woocommerce_downloadable_product_permissions";
+if ($table_exists_or_fail($dl_tbl, "woocommerce_downloadable_product_permissions")) {
+  $exec_or_fail($wpdb->prepare(
+    "UPDATE `{$dl_tbl}` SET user_email = CONCAT(%s, permission_id, %s), user_id = 0",
+    "dl-", "@staging.invalid"
+  ), "woocommerce_downloadable_product_permissions");
+}
 $legacy_keys = array("_billing_first_name","_billing_last_name","_billing_email","_billing_phone","_billing_address_1","_billing_address_2","_billing_company","_billing_city","_billing_postcode","_billing_state","_shipping_first_name","_shipping_last_name","_shipping_address_1","_shipping_address_2","_shipping_company","_shipping_city","_shipping_postcode","_shipping_state","_customer_ip_address","_customer_user_agent");
 foreach ($legacy_keys as $lk) {
   $exec_or_fail($wpdb->prepare(
@@ -611,7 +693,7 @@ $sess_tbl = $wpdb->prefix . "woocommerce_sessions";
 if ($table_exists_or_fail($sess_tbl, "woocommerce_sessions")) {
   $exec_or_fail("TRUNCATE TABLE `{$sess_tbl}`", "woocommerce_sessions");
 }
-foreach (array("wpforms_entries", "wpforms_entry_fields", "gf_entry", "gf_entry_meta", "cf7dbplugin_submits", "woocommerce_log", "actionscheduler_logs") as $plugin_tbl_suffix) {
+foreach (array("woocommerce_payment_tokenmeta", "woocommerce_payment_tokens", "wpforms_entries", "wpforms_entry_fields", "gf_entry", "gf_entry_meta", "cf7dbplugin_submits", "woocommerce_log", "actionscheduler_logs") as $plugin_tbl_suffix) {
   $ptbl = $wpdb->prefix . $plugin_tbl_suffix;
   if ($table_exists_or_fail($ptbl, "plugin_" . $plugin_tbl_suffix)) {
     $exec_or_fail("DELETE FROM `{$ptbl}`", "plugin_" . $plugin_tbl_suffix);
@@ -625,12 +707,23 @@ foreach (array("wpforms_entries", "wpforms_entry_fields", "gf_entry", "gf_entry_
   # shellcheck disable=SC2016
   VERIFY_ANON_PHP="${WP_SQL_HELPERS_PHP}"'
 $cap_key = $wpdb->prefix . "capabilities";
-$raw_admins = $col_or_fail($wpdb->prepare(
-  "SELECT user_id FROM {$wpdb->usermeta} WHERE meta_key = %s AND meta_value LIKE %s",
-  $cap_key,
-  "%administrator%"
-), "verify_admin_ids");
-$admin_ids = array_values(array_filter(array_map("intval", $raw_admins), function($uid) { return $uid > 0; }));
+$cap_rows = $wpdb->get_results($wpdb->prepare(
+  "SELECT user_id, meta_value FROM {$wpdb->usermeta} WHERE meta_key = %s",
+  $cap_key
+));
+$admin_ids = array();
+if (is_array($cap_rows)) {
+  foreach ($cap_rows as $cr) {
+    $uid = (int) ($cr->user_id ?? 0);
+    if ($uid <= 0) { continue; }
+    $mv = $cr->meta_value ?? "";
+    $caps = function_exists("maybe_unserialize") ? maybe_unserialize($mv) : @unserialize((string) $mv, array("allowed_classes" => false));
+    if (is_array($caps) && !empty($caps["administrator"])) {
+      $admin_ids[] = $uid;
+    }
+  }
+}
+$admin_ids = array_values(array_unique($admin_ids));
 $non_admin_user_where = empty($admin_ids) ? "1=1" : "ID NOT IN (" . implode(",", $admin_ids) . ")";
 $non_admin_uid_where = empty($admin_ids) ? "1=1" : "user_id NOT IN (" . implode(",", $admin_ids) . ")";
 $non_admin_lookup_where = empty($admin_ids) ? "1=1" : "(user_id IS NULL OR user_id = 0 OR user_id NOT IN (" . implode(",", $admin_ids) . "))";
@@ -703,6 +796,19 @@ if ($table_exists_or_fail($sess_tbl, "verify_wc_sessions_exists")) {
   $cnt_sess = $count_or_fail("SELECT COUNT(*) FROM `{$sess_tbl}`", "verify_wc_sessions");
   if ($cnt_sess > 0) { $violations[] = "woocommerce_sessions:{$cnt_sess}"; }
 }
+$ptok_tbl = $wpdb->prefix . "woocommerce_payment_tokens";
+if ($table_exists_or_fail($ptok_tbl, "verify_wc_payment_tokens_exists")) {
+  $cnt_ptok = $count_or_fail("SELECT COUNT(*) FROM `{$ptok_tbl}`", "verify_wc_payment_tokens");
+  if ($cnt_ptok > 0) { $violations[] = "woocommerce_payment_tokens:{$cnt_ptok}"; }
+}
+$dl_tbl = $wpdb->prefix . "woocommerce_downloadable_product_permissions";
+if ($table_exists_or_fail($dl_tbl, "verify_wc_dl_perms_exists")) {
+  $cnt_dl = $count_or_fail($wpdb->prepare(
+    "SELECT COUNT(*) FROM `{$dl_tbl}` WHERE user_email IS NOT NULL AND user_email != %s AND user_email NOT LIKE %s",
+    "", "%@staging.invalid"
+  ), "verify_wc_dl_perms");
+  if ($cnt_dl > 0) { $violations[] = "woocommerce_downloadable_product_permissions:{$cnt_dl}"; }
+}
 if (!empty($wpdb->dbname)) {
   $extra_cols = $wpdb->get_results($wpdb->prepare(
     "SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = %s AND TABLE_NAME LIKE %s AND COLUMN_NAME IN (%s,%s,%s,%s)",
@@ -718,12 +824,17 @@ if (!empty($wpdb->dbname)) {
     $wpdb->prefix . "wc_order_addresses",
     $wpdb->prefix . "wc_customer_lookup",
     $wpdb->comments,
+    $wpdb->prefix . "woocommerce_downloadable_product_permissions",
   );
   if (is_array($extra_cols)) {
     foreach ($extra_cols as $col_info) {
       $et = (string) $col_info->TABLE_NAME;
       $ec = (string) $col_info->COLUMN_NAME;
       if (in_array($et, $known_tbls, true)) { continue; }
+      if (preg_match("/^[A-Za-z0-9_]+$/", $et) !== 1 || preg_match("/^[A-Za-z0-9_]+$/", $ec) !== 1) {
+        $violations[] = "invalid_identifier:" . preg_replace("/[^A-Za-z0-9_.-]/", "", $et . "." . $ec);
+        continue;
+      }
       $cnt_ext = $count_or_fail($wpdb->prepare(
         "SELECT COUNT(*) FROM `{$et}` WHERE `{$ec}` IS NOT NULL AND `{$ec}` != %s AND `{$ec}` NOT LIKE %s",
         "", "%@staging.invalid"
@@ -740,19 +851,25 @@ if (!empty($violations)) {
   run_or_plan "$WP_CLI_BIN" --path="$STAGING_WP_PATH" --skip-plugins --skip-themes eval "$VERIFY_ANON_PHP"
 fi
 
-# -----------------------------------------------------------------------------
-# Step 3: Install azom-staging-guard.php MU-plugin (umask 022, 0755 dir, 0644 file)
-# -----------------------------------------------------------------------------
-log "Step 3: Install azom-staging-guard.php into staging mu-plugins"
+# 2g. Serialized-safe URL rewrite (regular URL + Elementor JSON-escaped URL) AFTER anonymization
+PROD_URL_JSON="$(json_escape_url "$PROD_URL")"
+STAGING_URL_JSON="$(json_escape_url "$STAGING_URL")"
 
-MU_PLUGINS_DIR="${STAGING_WP_PATH}/wp-content/mu-plugins"
-MU_GUARD_DST="${MU_PLUGINS_DIR}/azom-staging-guard.php"
+run_or_plan "$WP_CLI_BIN" --path="$STAGING_WP_PATH" --skip-plugins --skip-themes search-replace \
+  "$PROD_URL" "$STAGING_URL" --all-tables --precise --skip-columns=guid
+
+run_or_plan "$WP_CLI_BIN" --path="$STAGING_WP_PATH" --skip-plugins --skip-themes search-replace \
+  "$PROD_URL_JSON" "$STAGING_URL_JSON" --all-tables --precise --skip-columns=guid
+
+# -----------------------------------------------------------------------------
+# Step 3: Verify azom-staging-guard.php MU-plugin integrity post-import
+# -----------------------------------------------------------------------------
+log "Step 3: Verify azom-staging-guard.php in staging mu-plugins"
+
 run_or_plan mkdir -p "$MU_PLUGINS_DIR"
 run_or_plan chmod 0755 "$MU_PLUGINS_DIR"
-if [[ "$MODE" == "execute" && -f "$MU_GUARD_DST" ]] && cmp -s "$STAGING_GUARD_SRC" "$MU_GUARD_DST"; then
-  info "azom-staging-guard.php is already identical at ${MU_GUARD_DST} (skipping overwrite)"
-else
-  run_or_plan install -m 0644 "$STAGING_GUARD_SRC" "$MU_GUARD_DST"
+if [[ "$MODE" == "execute" ]]; then
+  cmp -s "$STAGING_GUARD_SRC" "$MU_GUARD_DST" || install -m 0644 "$STAGING_GUARD_SRC" "$MU_GUARD_DST"
 fi
 
 # -----------------------------------------------------------------------------
@@ -760,15 +877,22 @@ fi
 # -----------------------------------------------------------------------------
 log "Step 4: Sync wp-content directories with strict exclusions"
 
-RSYNC_EXCLUDES=(
+CONTENT_RSYNC_EXCLUDES=(
   --exclude="/azom-ops-vault/"
   --exclude="/cache/"
   --exclude="/w3tc-config/"
   --exclude="/wflogs/"
-  --exclude="/uploads/woocommerce_uploads/"
-  --exclude="/uploads/wpo_wcpdf/"
-  --exclude="/uploads/wc-logs/"
-  --exclude="/uploads/wpforms/"
+  --exclude="debug.log"
+  --exclude="wp-config.php"
+  --exclude="azom-staging-guard.php"
+)
+
+UPLOAD_RSYNC_EXCLUDES=(
+  --exclude="/woocommerce_uploads/"
+  --exclude="/wpo_wcpdf/"
+  --exclude="/wc-logs/"
+  --exclude="/wpforms/"
+  --exclude="/azom-ops-vault/"
   --exclude="debug.log"
   --exclude="wp-config.php"
   --exclude="azom-staging-guard.php"
@@ -783,6 +907,10 @@ fi
 
 for subdir in "${SYNC_DIRS[@]}"; do
   DST_DIR="${STAGING_WP_PATH}/wp-content/${subdir}/"
+  EXCLUDES=("${CONTENT_RSYNC_EXCLUDES[@]}")
+  if [[ "$subdir" == "uploads" ]]; then
+    EXCLUDES=("${UPLOAD_RSYNC_EXCLUDES[@]}")
+  fi
   if [[ "$SYNC_MODE" == "local" ]]; then
     SRC_DIR="${PROD_WP_PATH}/wp-content/${subdir}/"
     if [[ "$MODE" == "execute" && ! -d "$SRC_DIR" ]]; then
@@ -791,12 +919,12 @@ for subdir in "${SYNC_DIRS[@]}"; do
     fi
     run_or_plan mkdir -p "$DST_DIR"
     run_or_plan chmod 0755 "$DST_DIR"
-    run_or_plan rsync -a --delete "${RSYNC_EXCLUDES[@]}" "$SRC_DIR" "$DST_DIR"
+    run_or_plan rsync -a --delete --protect-args "${EXCLUDES[@]}" "$SRC_DIR" "$DST_DIR"
   else
     REMOTE_SUBDIR="${PROD_WP_PATH}/wp-content/${subdir}"
     if [[ "$MODE" == "execute" ]]; then
       # shellcheck disable=SC2029
-      if ! ssh -o BatchMode=yes "$PROD_SSH_TARGET" "test -d $(printf '%q' "$REMOTE_SUBDIR")"; then
+      if ! ssh -o BatchMode=yes -- "$PROD_SSH_TARGET" "test -d $(printf '%q' "$REMOTE_SUBDIR")"; then
         warn "Remote source directory missing on prod, skipping: ${PROD_SSH_TARGET}:${REMOTE_SUBDIR}/"
         continue
       fi
@@ -804,7 +932,7 @@ for subdir in "${SYNC_DIRS[@]}"; do
     SRC_DIR="${PROD_SSH_TARGET}:${REMOTE_SUBDIR}/"
     run_or_plan mkdir -p "$DST_DIR"
     run_or_plan chmod 0755 "$DST_DIR"
-    run_or_plan rsync -a --delete -e "ssh -o BatchMode=yes" "${RSYNC_EXCLUDES[@]}" "$SRC_DIR" "$DST_DIR"
+    run_or_plan rsync -a --delete --protect-args -e "ssh -o BatchMode=yes" "${EXCLUDES[@]}" "$SRC_DIR" "$DST_DIR"
   fi
 done
 
@@ -813,7 +941,7 @@ if [[ -n "$BRIDGE_PLUGIN_SRC" ]]; then
   BRIDGE_DST="${STAGING_WP_PATH}/wp-content/plugins/azom-ops-bridge/"
   run_or_plan mkdir -p "$BRIDGE_DST"
   run_or_plan chmod 0755 "$BRIDGE_DST"
-  run_or_plan rsync -a --delete "${BRIDGE_PLUGIN_SRC%/}/" "$BRIDGE_DST"
+  run_or_plan rsync -a --delete --protect-args "${BRIDGE_PLUGIN_SRC%/}/" "$BRIDGE_DST"
 fi
 
 # -----------------------------------------------------------------------------

@@ -397,10 +397,15 @@ def _inspect_release_marker(
 def release_status(
     *,
     repo_root: Path | None = None,
-    require_telegram: bool = True,
+    require_telegram: bool | None = None,
     max_heartbeat_age_sec: float | None = None,
 ) -> dict[str, Any]:
     """Return active dashboard/bot release identifiers and fail-closed cross-service alignment."""
+    from ecom_ops.runtime_env import env_flag
+
+    telegram_disabled = env_flag("AZOM_TELEGRAM_BOT_DISABLED", default=False)
+    effective_require_telegram = (not telegram_disabled) if require_telegram is None else bool(require_telegram)
+
     raw_max_age = os.environ.get("AZOM_RELEASE_MARKER_MAX_AGE_SEC", "")
     if max_heartbeat_age_sec is not None:
         max_age = max(1.0, float(max_heartbeat_age_sec))
@@ -432,13 +437,16 @@ def release_status(
     elif dash_marker_sha is not None and code_sha != "unknown" and dash_marker_sha != code_sha:
         aligned = False
         reason = "dashboard_release_mismatch"
-    elif require_telegram and (bot_sha is None or bot_sha == "unknown"):
+    elif effective_require_telegram and (bot_sha is None or bot_sha == "unknown"):
         aligned = False
         reason = "telegram_release_missing"
-    elif bot_sha is not None and bot_sha != dash_sha:
+    elif effective_require_telegram and bot_sha is not None and bot_sha != dash_sha:
         aligned = False
         reason = "release_sha_mismatch"
-    elif require_telegram and not bot_alive:
+    elif (not effective_require_telegram) and (not telegram_disabled) and bot_sha is not None and bot_sha != dash_sha:
+        aligned = False
+        reason = "release_sha_mismatch"
+    elif effective_require_telegram and not bot_alive:
         aligned = False
         reason = "telegram_not_active"
     elif dash_marker is not None and not dash_alive:
@@ -459,6 +467,7 @@ def release_status(
         "telegram_started_at": bot_started_at,
         "telegram_heartbeat_at": bot_heartbeat_at,
         "telegram_alive": bool(bot_alive),
+        "telegram_disabled": telegram_disabled,
         "releases_aligned": bool(aligned),
         "alignment_reason": reason,
     }

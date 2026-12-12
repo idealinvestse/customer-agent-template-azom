@@ -31,6 +31,11 @@ if (!class_exists('Azom_Staging_Guard')) {
     final class Azom_Staging_Guard {
         public const MAIL_LOG_OPTION = 'azom_staging_mail_sink_log';
         public const MAIL_LOG_MAX_ENTRIES = 50;
+        public const SAFE_OFFLINE_GATEWAYS = [
+            'cod',
+            'bacs',
+            'cheque',
+        ];
         public const LIVE_PAYMENT_GATEWAYS = [
             'kco',
             'klarna_payments',
@@ -186,7 +191,11 @@ if (!class_exists('Azom_Staging_Guard')) {
             $allowed_override = self::allowed_gateways_override();
             foreach ($gateways as $key => $gw) {
                 $gw_id = strtolower(trim((string) ((is_object($gw) && isset($gw->id)) ? $gw->id : $key)));
-                if ($gw_id === '' || !in_array($gw_id, self::LIVE_PAYMENT_GATEWAYS, true)) {
+                if ($gw_id === '') {
+                    unset($gateways[$key]);
+                    continue;
+                }
+                if (in_array($gw_id, self::SAFE_OFFLINE_GATEWAYS, true)) {
                     continue;
                 }
                 if (in_array($gw_id, $allowed_override, true)) {

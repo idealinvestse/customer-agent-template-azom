@@ -34,6 +34,8 @@
 #   --allow-unlinked-app-dir   allow --app-link to be absent/non-symlink (not recommended)
 #   --allow-missing-env        allow missing shared .env (not recommended)
 #   --allow-untracked          allow deploying git checkout with untracked runtime files
+#   --allow-dirty              allow deploying git checkout with uncommitted tracked edits
+#   --allow-stale-mail-poll    do not fail /ready solely due to stale last_case_poll marker
 #   --skip-release-verify      do not require /ready to report strict release_sha alignment
 #   --execute                  actually deploy
 #
@@ -62,6 +64,8 @@ BUILD_VENV=1
 ALLOW_UNLINKED_APP_DIR=0
 ALLOW_MISSING_ENV=0
 ALLOW_UNTRACKED=0
+ALLOW_DIRTY=0
+ALLOW_STALE_MAIL_POLL=0
 EXECUTE=0
 VERIFY_RELEASE=1
 SERVICES=()
@@ -85,6 +89,8 @@ while [[ $# -gt 0 ]]; do
     --allow-unlinked-app-dir) ALLOW_UNLINKED_APP_DIR=1; shift ;;
     --allow-missing-env) ALLOW_MISSING_ENV=1; shift ;;
     --allow-untracked) ALLOW_UNTRACKED=1; shift ;;
+    --allow-dirty) ALLOW_DIRTY=1; shift ;;
+    --allow-stale-mail-poll) ALLOW_STALE_MAIL_POLL=1; shift ;;
     --skip-release-verify) VERIFY_RELEASE=0; shift ;;
     --execute) EXECUTE=1; shift ;;
     -h|--help) sed -n '2,42p' "$0" | sed 's/^# \?//'; exit 0 ;;
@@ -190,13 +196,17 @@ check_app_link_and_env() {
 }
 
 check_source_tracked() {
-  if [[ -e "${SOURCE}/.git" && "$ALLOW_UNTRACKED" != "1" ]]; then
-    local source_status untracked
+  if [[ -e "${SOURCE}/.git" ]]; then
+    local source_status untracked dirty
     source_status="$(git -C "$SOURCE" status --porcelain --untracked-files=all -- skills infrastructure bin config)" \
       || die "Kunde inte kontrollera Git-status för källkatalogen."
     untracked="$(printf '%s\n' "$source_status" | grep -E '^\?\?' || true)"
-    if [[ -n "$untracked" ]]; then
+    dirty="$(printf '%s\n' "$source_status" | grep -vE '^\?\?' | grep -v '^$' || true)"
+    if [[ -n "$untracked" && "$ALLOW_UNTRACKED" != "1" ]]; then
       die "Källkatalogen innehåller ospårade filer under skills/infrastructure/bin/config — kör git add innan release:"$'\n'"${untracked}"
+    fi
+    if [[ -n "$dirty" && "$ALLOW_DIRTY" != "1" ]]; then
+      die "Källkatalogen har ocommittade ändringar under skills/infrastructure/bin/config — committa eller kör med --allow-dirty:"$'\n'"${dirty}"
     fi
   fi
 }
@@ -204,8 +214,15 @@ check_source_tracked() {
 check_app_link_and_env
 check_source_tracked
 
-(umask 022; mkdir -p "$RELEASES")
-mkdir -p "${ROOT}/shared"
+(umask 022; mkdir -p "$ROOT" "$RELEASES" "${ROOT}/shared")
+chmod 0750 "${ROOT}/shared" 2>/dev/null || true
+if [[ "$(id -u)" -eq 0 ]]; then
+  SVC_GROUP="${AZOM_SERVICE_GROUP:-azom}"
+  if getent group "$SVC_GROUP" >/dev/null 2>&1; then
+    chgrp "$SVC_GROUP" "$ROOT" "$RELEASES" "${ROOT}/shared" 2>/dev/null || true
+    [[ -f "$SHARED_ENV" ]] && chmod 0640 "$SHARED_ENV" 2>/dev/null && chgrp "$SVC_GROUP" "$SHARED_ENV" 2>/dev/null || true
+  fi
+fi
 LOCK_DIR="${ROOT}/.deploy.lock"
 mkdir "$LOCK_DIR" 2>/dev/null || die "En annan deploy pågår (lås: ${LOCK_DIR}). Ta bort låset först om det är kvar efter en krasch."
 BUILDING_RELEASE=0
@@ -263,6 +280,13 @@ prepare_and_verify_venv() {
   fi
 }
 
+stop_services() {
+  local svc
+  for svc in "${SERVICES[@]}"; do
+    systemctl stop "$svc" 2>/dev/null || true
+  done
+}
+
 restart_services() {
   local svc
   for svc in "${SERVICES[@]}"; do
@@ -296,6 +320,7 @@ from datetime import UTC, datetime
 expected_sha = sys.argv[1]
 require_bot = sys.argv[2] == "1"
 restart_epoch = int(sys.argv[3])
+allow_stale_mail_poll = sys.argv[4] == "1"
 
 try:
     data = json.load(sys.stdin)
@@ -304,8 +329,13 @@ except Exception:
 
 if not isinstance(data, dict):
     sys.exit(1)
+if data.get("telegram_disabled") is True:
+    require_bot = False
 if data.get("ok") is not True:
-    sys.exit(1)
+    rd = data.get("readiness")
+    rd_ok = isinstance(rd, dict) and rd.get("ok") is True
+    if not (allow_stale_mail_poll and data.get("releases_aligned") is True and not rd_ok):
+        sys.exit(1)
 if data.get("release_sha") != expected_sha:
     sys.exit(1)
 if data.get("dashboard_release") != expected_sha:
@@ -338,13 +368,21 @@ if require_bot:
     bot_ts = parse_ts(data.get("telegram_started_at"))
     if bot_ts is None or bot_ts < (restart_epoch - 2):
         sys.exit(1)
-' "$SHA" "$REQUIRE_BOT" "$DEPLOY_RESTART_EPOCH"
+' "$SHA" "$REQUIRE_BOT" "$DEPLOY_RESTART_EPOCH" "$ALLOW_STALE_MAIL_POLL"
 }
 
 poll_endpoint() {
-  local path="$1" waited=0 body=""
+  local path="$1" waited=0 body="" curl_ok=0
   while true; do
-    if body="$(curl -fsS --max-time 5 "${HEALTH_URL}${path}" 2>/dev/null)"; then
+    curl_ok=0
+    if [[ "$path" == "/ready" && "$ALLOW_STALE_MAIL_POLL" == "1" ]]; then
+      if body="$(curl -sS --max-time 5 "${HEALTH_URL}${path}" 2>/dev/null)"; then
+        curl_ok=1
+      fi
+    elif body="$(curl -fsS --max-time 5 "${HEALTH_URL}${path}" 2>/dev/null)"; then
+      curl_ok=1
+    fi
+    if [[ "$curl_ok" == "1" ]]; then
       if [[ "$path" != "/ready" || "$VERIFY_RELEASE" != "1" ]]; then
         return 0
       fi
@@ -365,10 +403,12 @@ revert() {
   if [[ -n "$PREVIOUS" ]]; then
     swap_symlink "$PREVIOUS" || warn "Kunde inte återställa symlänken till ${PREVIOUS} — åtgärda manuellt!"
     restart_services || warn "Omstart efter återställning misslyckades — åtgärda manuellt!"
+    verify_services_active || warn "Tjänst ej aktiv efter återställning till ${PREVIOUS} — åtgärda manuellt!"
     die "Deploy misslyckades (${reason}); återställd till ${PREVIOUS}."
   fi
+  stop_services
   rm -f "$CURRENT"
-  die "Deploy misslyckades (${reason}); ingen tidigare release fanns — ${CURRENT} borttagen, åtgärda manuellt."
+  die "Deploy misslyckades (${reason}); ingen tidigare release fanns — ${CURRENT} borttagen, tjänster stoppade, åtgärda manuellt."
 }
 
 log "Backup före deploy"
@@ -394,7 +434,7 @@ PARTIAL_RELEASE=""
 BUILDING_RELEASE=1
 chmod a+rx "$RELEASE_DIR"
 # Existing systemd units require this mount path. Persistent data lives in AZOM_DATA_DIR.
-(umask 022; mkdir "${RELEASE_DIR}/.azom-data")
+(umask 022; mkdir -p "${RELEASE_DIR}/.azom-data"; chmod 0755 "${RELEASE_DIR}/.azom-data")
 if [[ "$BUILD_VENV" == "1" ]]; then
   # Venv scripts and editable package metadata reference the absolute build path.
   (umask 022; prepare_and_verify_venv "$RELEASE_DIR") || die "Python-miljön kunde inte förberedas."

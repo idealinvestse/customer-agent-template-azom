@@ -434,7 +434,7 @@ if [[ "$MODE" == "execute" ]]; then
     "$WP_CLI_BIN" --path="$SOURCE_WP_PATH" --skip-plugins --skip-themes db export "$DUMP_FILE" --single-transaction --quick
   else
     # shellcheck disable=SC2029
-    ssh -o BatchMode=yes "$SOURCE_SSH_TARGET" \
+    ssh -o BatchMode=yes -- "$SOURCE_SSH_TARGET" \
       "wp --path=$(printf '%q' "$SOURCE_WP_PATH") --skip-plugins --skip-themes db export - --single-transaction --quick" \
       > "$DUMP_FILE"
   fi
@@ -701,11 +701,22 @@ fi
 # -----------------------------------------------------------------------------
 log "Step 4: Sync wp-content directories with strict exclusions"
 
-RSYNC_EXCLUDES=(
+CONTENT_RSYNC_EXCLUDES=(
   --exclude="/azom-ops-vault/"
   --exclude="/cache/"
   --exclude="/w3tc-config/"
   --exclude="/wflogs/"
+  --exclude="debug.log"
+  --exclude="wp-config.php"
+  --exclude="azom-staging-guard.php"
+)
+
+UPLOAD_RSYNC_EXCLUDES=(
+  --exclude="/woocommerce_uploads/"
+  --exclude="/wpo_wcpdf/"
+  --exclude="/wc-logs/"
+  --exclude="/wpforms/"
+  --exclude="/azom-ops-vault/"
   --exclude="debug.log"
   --exclude="wp-config.php"
   --exclude="azom-staging-guard.php"
@@ -720,6 +731,10 @@ fi
 
 for subdir in "${SYNC_DIRS[@]}"; do
   DST_DIR="${TARGET_WP_PATH}/wp-content/${subdir}/"
+  EXCLUDES=("${CONTENT_RSYNC_EXCLUDES[@]}")
+  if [[ "$subdir" == "uploads" ]]; then
+    EXCLUDES=("${UPLOAD_RSYNC_EXCLUDES[@]}")
+  fi
   if [[ "$SYNC_MODE" == "local" ]]; then
     SRC_DIR="${SOURCE_WP_PATH}/wp-content/${subdir}/"
     if [[ "$MODE" == "execute" && ! -d "$SRC_DIR" ]]; then
@@ -728,12 +743,12 @@ for subdir in "${SYNC_DIRS[@]}"; do
     fi
     run_or_plan mkdir -p "$DST_DIR"
     run_or_plan chmod 0755 "$DST_DIR"
-    run_or_plan rsync -a --delete "${RSYNC_EXCLUDES[@]}" "$SRC_DIR" "$DST_DIR"
+    run_or_plan rsync -a --delete --protect-args "${EXCLUDES[@]}" "$SRC_DIR" "$DST_DIR"
   else
     REMOTE_SUBDIR="${SOURCE_WP_PATH}/wp-content/${subdir}"
     if [[ "$MODE" == "execute" ]]; then
       # shellcheck disable=SC2029
-      if ! ssh -o BatchMode=yes "$SOURCE_SSH_TARGET" "test -d $(printf '%q' "$REMOTE_SUBDIR")"; then
+      if ! ssh -o BatchMode=yes -- "$SOURCE_SSH_TARGET" "test -d $(printf '%q' "$REMOTE_SUBDIR")"; then
         warn "Remote source directory missing, skipping: ${SOURCE_SSH_TARGET}:${REMOTE_SUBDIR}/"
         continue
       fi
@@ -741,7 +756,7 @@ for subdir in "${SYNC_DIRS[@]}"; do
     SRC_DIR="${SOURCE_SSH_TARGET}:${REMOTE_SUBDIR}/"
     run_or_plan mkdir -p "$DST_DIR"
     run_or_plan chmod 0755 "$DST_DIR"
-    run_or_plan rsync -a --delete -e "ssh -o BatchMode=yes" "${RSYNC_EXCLUDES[@]}" "$SRC_DIR" "$DST_DIR"
+    run_or_plan rsync -a --delete --protect-args -e "ssh -o BatchMode=yes" "${EXCLUDES[@]}" "$SRC_DIR" "$DST_DIR"
   fi
 done
 
@@ -750,7 +765,7 @@ if [[ -n "$BRIDGE_PLUGIN_SRC" ]]; then
   BRIDGE_DST="${TARGET_WP_PATH}/wp-content/plugins/azom-ops-bridge/"
   run_or_plan mkdir -p "$BRIDGE_DST"
   run_or_plan chmod 0755 "$BRIDGE_DST"
-  run_or_plan rsync -a --delete "${BRIDGE_PLUGIN_SRC%/}/" "$BRIDGE_DST"
+  run_or_plan rsync -a --delete --protect-args "${BRIDGE_PLUGIN_SRC%/}/" "$BRIDGE_DST"
 fi
 
 # -----------------------------------------------------------------------------
