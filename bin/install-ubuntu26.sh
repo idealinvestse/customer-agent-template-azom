@@ -23,6 +23,7 @@
 #   --app-dir <path>            Install directory (default: /opt/azom-agent)
 #   --user <name>               Service user (default: azom)
 #   --ssh-port <port>           SSH port for UFW (default: 22)
+#   --release-layout            Use /opt/azom-releases/{releases/initial,current,shared/.env} with /opt/azom-agent symlink
 #   --mock                      Install in mock mode (AZOM_USE_MOCK=1)
 #   --no-docker                 Skip Docker Engine installation
 #   --no-ufw                    Skip UFW configuration
@@ -55,6 +56,7 @@ SKIP_UFW="${SKIP_UFW:-0}"
 START_SERVICES=1
 RUN_SMOKE=1
 INSTALL_DOCKER=1
+RELEASE_LAYOUT=0
 
 log()  { echo -e "\n\033[1;32m==>\033[0m $*"; }
 warn() { echo -e "\033[1;33mWARN:\033[0m $*" >&2; }
@@ -78,6 +80,7 @@ while [[ $# -gt 0 ]]; do
     --app-dir) [[ $# -ge 2 ]] || die "--app-dir requires a value"; APP_DIR="${2:-}"; shift 2 ;;
     --user) [[ $# -ge 2 ]] || die "--user requires a value"; APP_USER="${2:-}"; shift 2 ;;
     --ssh-port) [[ $# -ge 2 ]] || die "--ssh-port requires a value"; SSH_PORT="${2:-}"; shift 2 ;;
+    --release-layout) RELEASE_LAYOUT=1; shift ;;
     --mock) USE_MOCK=1; shift ;;
     --no-docker) INSTALL_DOCKER=0; SKIP_DOCKER=1; shift ;;
     --no-ufw) SKIP_UFW=1; shift ;;
@@ -234,10 +237,36 @@ if command -v docker >/dev/null 2>&1; then
   usermod -aG docker "$APP_USER" || true
 fi
 
-mkdir -p "$APP_DIR" "$DATA_DIR" "$LOG_DIR" \
-  "${DATA_DIR}/oauth" "${DATA_DIR}/model_oauth" "${APP_DIR}/logs" "${APP_DIR}/.azom-data"
-chown -R "${APP_USER}:${APP_USER}" "$APP_DIR" "$DATA_DIR" "$LOG_DIR"
-chmod 750 "$DATA_DIR" "$LOG_DIR"
+if [[ "$RELEASE_LAYOUT" == "1" ]]; then
+  RELEASES_ROOT="${AZOM_DEPLOY_ROOT:-/opt/azom-releases}"
+  CODE_DIR="${RELEASES_ROOT}/releases/initial"
+  SHARED_DIR="${RELEASES_ROOT}/shared"
+  if [[ -L "${RELEASES_ROOT}/current" && "$(readlink -f "${RELEASES_ROOT}/current")" != "$CODE_DIR" ]]; then
+    die "An active release already exists. Use bin/deploy.sh to update it."
+  fi
+  mkdir -p "${RELEASES_ROOT}/releases" "$SHARED_DIR" "$CODE_DIR" "$DATA_DIR" "$LOG_DIR" \
+    "${DATA_DIR}/oauth" "${DATA_DIR}/model_oauth" "${CODE_DIR}/logs" "${CODE_DIR}/.azom-data"
+  ln -sfn "$CODE_DIR" "${RELEASES_ROOT}/current"
+  if [[ -e "$APP_DIR" && ! -L "$APP_DIR" ]]; then
+    warn "${APP_DIR} exists as a regular path; preserving existing .env into ${SHARED_DIR}/.env before symlinking ${APP_DIR}"
+    if [[ -f "${APP_DIR}/.env" && ! -f "${SHARED_DIR}/.env" ]]; then
+      cp "${APP_DIR}/.env" "${SHARED_DIR}/.env"
+    fi
+    PREVIOUS_APP_DIR="${APP_DIR}.pre-release-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+    mv -T -- "$APP_DIR" "$PREVIOUS_APP_DIR"
+    warn "Previous installation preserved at ${PREVIOUS_APP_DIR}"
+  fi
+  ln -sfn "${RELEASES_ROOT}/current" "$APP_DIR"
+  chown -R "${APP_USER}:${APP_USER}" "$RELEASES_ROOT" "$DATA_DIR" "$LOG_DIR"
+  chmod 750 "$SHARED_DIR" "$DATA_DIR" "$LOG_DIR"
+  APP_WRITE_DIR="$CODE_DIR"
+else
+  mkdir -p "$APP_DIR" "$DATA_DIR" "$LOG_DIR" \
+    "${DATA_DIR}/oauth" "${DATA_DIR}/model_oauth" "${APP_DIR}/logs" "${APP_DIR}/.azom-data"
+  chown -R "${APP_USER}:${APP_USER}" "$APP_DIR" "$DATA_DIR" "$LOG_DIR"
+  chmod 750 "$DATA_DIR" "$LOG_DIR"
+  APP_WRITE_DIR="$APP_DIR"
+fi
 
 # ---------------------------------------------------------------------------
 # 4) Project code
@@ -256,40 +285,40 @@ deploy_from_checkout() {
     --exclude '*.pyc' \
     --exclude .env \
     --exclude logs \
-    "${src}/" "${APP_DIR}/"
+    "${src}/" "${APP_WRITE_DIR}/"
 }
 
 if [[ -n "$SCRIPT_ROOT" && -f "${SCRIPT_ROOT}/pyproject.toml" ]]; then
   deploy_from_checkout "$SCRIPT_ROOT"
-elif [[ -f "${APP_DIR}/pyproject.toml" && -d "${APP_DIR}/.git" ]]; then
+elif [[ -f "${APP_WRITE_DIR}/pyproject.toml" && -d "${APP_WRITE_DIR}/.git" ]]; then
   log "Updating existing git checkout"
-  sudo -u "$APP_USER" git -C "$APP_DIR" fetch --all --prune
-  sudo -u "$APP_USER" git -C "$APP_DIR" checkout "$REPO_BRANCH"
-  sudo -u "$APP_USER" git -C "$APP_DIR" pull --ff-only origin "$REPO_BRANCH" || true
+  sudo -u "$APP_USER" git -C "$APP_WRITE_DIR" fetch --all --prune
+  sudo -u "$APP_USER" git -C "$APP_WRITE_DIR" checkout "$REPO_BRANCH"
+  sudo -u "$APP_USER" git -C "$APP_WRITE_DIR" pull --ff-only origin "$REPO_BRANCH" || true
 elif [[ -n "$REPO_URL" ]]; then
-  if [[ -d "${APP_DIR}/.git" ]]; then
+  if [[ -d "${APP_WRITE_DIR}/.git" ]]; then
     log "Pulling ${REPO_URL} (${REPO_BRANCH})"
-    sudo -u "$APP_USER" git -C "$APP_DIR" remote set-url origin "$REPO_URL" || true
-    sudo -u "$APP_USER" git -C "$APP_DIR" fetch origin
-    sudo -u "$APP_USER" git -C "$APP_DIR" checkout "$REPO_BRANCH"
-    sudo -u "$APP_USER" git -C "$APP_DIR" pull --ff-only origin "$REPO_BRANCH" || true
+    sudo -u "$APP_USER" git -C "$APP_WRITE_DIR" remote set-url origin "$REPO_URL" || true
+    sudo -u "$APP_USER" git -C "$APP_WRITE_DIR" fetch origin
+    sudo -u "$APP_USER" git -C "$APP_WRITE_DIR" checkout "$REPO_BRANCH"
+    sudo -u "$APP_USER" git -C "$APP_WRITE_DIR" pull --ff-only origin "$REPO_BRANCH" || true
   else
     # Empty or non-git dir — re-clone cleanly
-    if [[ -n "$(ls -A "$APP_DIR" 2>/dev/null || true)" ]]; then
+    if [[ -n "$(ls -A "$APP_WRITE_DIR" 2>/dev/null || true)" ]]; then
       # Keep existing .env if present
-      if [[ -f "${APP_DIR}/.env" ]]; then
-        cp "${APP_DIR}/.env" /tmp/azom-env.backup
+      if [[ -f "${APP_WRITE_DIR}/.env" ]]; then
+        cp "${APP_WRITE_DIR}/.env" /tmp/azom-env.backup
       fi
-      find "$APP_DIR" -mindepth 1 -maxdepth 1 ! -name '.env' -exec rm -rf {} +
+      find "$APP_WRITE_DIR" -mindepth 1 -maxdepth 1 ! -name '.env' -exec rm -rf {} +
     fi
     log "Cloning ${REPO_URL} @ ${REPO_BRANCH}"
-    sudo -u "$APP_USER" git clone --branch "$REPO_BRANCH" --depth 1 "$REPO_URL" "$APP_DIR"
+    sudo -u "$APP_USER" git clone --branch "$REPO_BRANCH" --depth 1 "$REPO_URL" "$APP_WRITE_DIR"
 
     # --- Supply-chain: verify commit signature or pin (P6.4) ---
     PINNED_SHA="${AZOM_REPO_COMMIT_SHA:-}"
     if [[ -n "$PINNED_SHA" ]]; then
       log "Verifying commit pin: ${PINNED_SHA}"
-      ACTUAL_SHA="$(cd "$APP_DIR" && git rev-parse HEAD)"
+      ACTUAL_SHA="$(cd "$APP_WRITE_DIR" && git rev-parse HEAD)"
       if [[ "${ACTUAL_SHA}" != "${PINNED_SHA}"* ]]; then
         die "Commit SHA mismatch: expected ${PINNED_SHA}, got ${ACTUAL_SHA}"
       fi
@@ -297,27 +326,33 @@ elif [[ -n "$REPO_URL" ]]; then
     fi
     if [[ "${AZOM_REPO_VERIFY_GPG:-0}" == "1" ]]; then
       log "Verifying GPG signature on HEAD"
-      if ! (cd "$APP_DIR" && git log -1 --pretty='%GP' | grep -q .); then
+      if ! (cd "$APP_WRITE_DIR" && git log -1 --pretty='%GP' | grep -q .); then
         warn "HEAD commit has no GPG signature — continuing (set AZOM_REPO_VERIFY_GPG_STRICT=1 to fail)"
       fi
       if [[ "${AZOM_REPO_VERIFY_GPG_STRICT:-0}" == "1" ]]; then
-        (cd "$APP_DIR" && git verify-commit HEAD) || die "GPG signature verification failed"
+        (cd "$APP_WRITE_DIR" && git verify-commit HEAD) || die "GPG signature verification failed"
         ok "GPG signature verified"
       fi
     fi
 
     if [[ -f /tmp/azom-env.backup ]]; then
-      mv /tmp/azom-env.backup "${APP_DIR}/.env"
-      chown "${APP_USER}:${APP_USER}" "${APP_DIR}/.env"
+      mv /tmp/azom-env.backup "${APP_WRITE_DIR}/.env"
+      chown "${APP_USER}:${APP_USER}" "${APP_WRITE_DIR}/.env"
     fi
   fi
 else
   die "No source: set AZOM_REPO_URL or run from a project checkout"
 fi
 
-[[ -f "${APP_DIR}/pyproject.toml" ]] || die "pyproject.toml missing in ${APP_DIR}"
-chown -R "${APP_USER}:${APP_USER}" "$APP_DIR"
-chmod +x "${APP_DIR}/bin/"*.sh 2>/dev/null || true
+[[ -f "${APP_WRITE_DIR}/pyproject.toml" ]] || die "pyproject.toml missing in ${APP_WRITE_DIR}"
+# Both services must report the same release identity, including on fresh installs.
+release_identity="install-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+release_marker="$(mktemp "${APP_WRITE_DIR}/.release-sha.XXXXXX")"
+printf '%s\n' "$release_identity" > "$release_marker"
+chmod 644 "$release_marker"
+mv -Tf -- "$release_marker" "${APP_WRITE_DIR}/RELEASE_SHA"
+chown -R "${APP_USER}:${APP_USER}" "$APP_WRITE_DIR"
+chmod +x "${APP_WRITE_DIR}/bin/"*.sh 2>/dev/null || true
 
 # ---------------------------------------------------------------------------
 # 5) Python venv + package
@@ -325,7 +360,7 @@ chmod +x "${APP_DIR}/bin/"*.sh 2>/dev/null || true
 log "Creating venv and installing Python package"
 sudo -u "$APP_USER" bash <<EOF
 set -euo pipefail
-cd "$APP_DIR"
+cd "$APP_WRITE_DIR"
 python3 -m venv .venv
 .venv/bin/pip install -U pip wheel setuptools
 .venv/bin/pip install -r requirements.txt
@@ -340,6 +375,9 @@ ok "Package installed in ${APP_DIR}/.venv"
 log "Configuring environment (.env)"
 ENV_FILE="${APP_DIR}/.env"
 EXAMPLE="${APP_DIR}/.env.example"
+if [[ "$RELEASE_LAYOUT" == "1" ]]; then
+  ENV_FILE="${SHARED_DIR}/.env"
+fi
 
 gen_password() {
   openssl rand -base64 24 | tr -d '/+=' | head -c 24
@@ -446,6 +484,9 @@ done
 
 chown "${APP_USER}:${APP_USER}" "$ENV_FILE"
 chmod 600 "$ENV_FILE"
+if [[ "$RELEASE_LAYOUT" == "1" ]]; then
+  ln -sfn "$ENV_FILE" "${APP_WRITE_DIR}/.env"
+fi
 ok ".env ready at ${ENV_FILE}"
 
 # Save generated credentials and non-secret URLs for operator (root only)

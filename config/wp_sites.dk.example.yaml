@@ -30,9 +30,9 @@ sites:
       - https://azom.dk/
     canary_paths:
       - /
-      - /webshop/
-      - /cart/
-      - /checkout/
+      - /butik/
+      - /kurv/
+      - /kasse/
     maintenance_window: "not agreed"
     secret_ref: WP_SECRET_AZOM_DK
     alert_owner: unassigned
@@ -63,9 +63,9 @@ sites:
       - https://staging.azom.dk/
     canary_paths:
       - /
-      - /webshop/
-      - /cart/
-      - /checkout/
+      - /butik/
+      - /kurv/
+      - /kasse/
     maintenance_window: "not agreed"
     secret_ref: WP_SECRET_AZOM_DK_STAGING
     alert_owner: unassigned

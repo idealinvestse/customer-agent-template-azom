@@ -10,7 +10,13 @@ export AZOM_DATA_DIR="${AZOM_DATA_DIR:-$ROOT/.azom-data}"
 
 cd "$ROOT"
 
-if [[ -f "$ROOT/.env" ]]; then
+SHARED_ENV="${AZOM_ENV_FILE:-/opt/azom-releases/shared/.env}"
+if [[ -f "$SHARED_ENV" ]]; then
+  set -a
+  # shellcheck source=/dev/null
+  source "$SHARED_ENV"
+  set +a
+elif [[ -f "$ROOT/.env" ]]; then
   set -a
   # shellcheck source=/dev/null
   source "$ROOT/.env"

@@ -14,8 +14,9 @@
 # Usage:
 #   bash bin/wp-staging-sync.sh --config /etc/azom/staging-sync.env --dry-run
 #   bash bin/wp-staging-sync.sh --config /etc/azom/staging-sync.env --execute
-#   bash bin/wp-staging-sync.sh --config /etc/azom/staging-sync.env --execute --anonymize-customers
 #   bash bin/wp-staging-sync.sh --config /etc/azom/staging-sync.env --execute --skip-uploads
+#   (GDPR customer/order PII anonymization runs ON by default; to skip it explicitly,
+#    BOTH ALLOW_UNMASKED_STAGING_PII=1 and --allow-unmasked-customers are required.)
 #
 # Configurable env vars (via process env or --config <env-file>):
 #   PROD_WP_PATH              (required; e.g. /var/www/azom.no)
@@ -38,7 +39,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 MODE="dry-run"
-ANONYMIZE_CUSTOMERS=0
+ANONYMIZE_CUSTOMERS=1
+ALLOW_UNMASKED_CUSTOMERS_FLAG=0
 SKIP_UPLOADS=0
 CONFIG_FILE=""
 
@@ -65,6 +67,10 @@ while [[ $# -gt 0 ]]; do
       ANONYMIZE_CUSTOMERS=1
       shift
       ;;
+    --allow-unmasked-customers)
+      ALLOW_UNMASKED_CUSTOMERS_FLAG=1
+      shift
+      ;;
     --skip-uploads)
       SKIP_UPLOADS=1
       shift
@@ -88,6 +94,13 @@ if [[ -n "$CONFIG_FILE" ]]; then
   [[ -f "$CONFIG_FILE" ]] || die "Config file not found: $CONFIG_FILE"
   # shellcheck source=/dev/null
   source "$CONFIG_FILE"
+fi
+
+if [[ "$ALLOW_UNMASKED_CUSTOMERS_FLAG" -eq 1 ]]; then
+  if [[ "${ALLOW_UNMASKED_STAGING_PII:-0}" != "1" ]]; then
+    die "--allow-unmasked-customers requires ALLOW_UNMASKED_STAGING_PII=1 in environment (fail-closed GDPR protection)."
+  fi
+  ANONYMIZE_CUSTOMERS=0
 fi
 
 # -----------------------------------------------------------------------------
@@ -319,7 +332,52 @@ log "Step 2: Immediate DB hardening & serialized-safe URL rewrite (${PROD_URL} -
 
 # 2a. Discourage search engine indexing directly in wp_options + via WP-CLI
 # shellcheck disable=SC2016
-BLOG_PUBLIC_SQL_PHP='global $wpdb; $wpdb->query($wpdb->prepare("UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s", "0", "blog_public"));'
+# Shared fail-closed SQL helper closures embedded into every wp eval block
+# shellcheck disable=SC2016
+WP_SQL_HELPERS_PHP='
+global $wpdb;
+$exec_or_fail = function($sql, $label) use ($wpdb) {
+  $wpdb->last_error = "";
+  $res = $wpdb->query($sql);
+  if ($res === false || $wpdb->last_error !== "") {
+    fwrite(STDERR, "ANON_SQL_FAILED ({$label}): " . $wpdb->last_error . "\n");
+    exit(1);
+  }
+  return $res;
+};
+$table_exists_or_fail = function($table, $label) use ($wpdb) {
+  $wpdb->last_error = "";
+  $found = $wpdb->get_var($wpdb->prepare("SHOW TABLES LIKE %s", $table));
+  if ($wpdb->last_error !== "") {
+    fwrite(STDERR, "WP_TABLE_CHECK_FAILED ({$label}): " . $wpdb->last_error . "\n");
+    exit(1);
+  }
+  return $found === $table;
+};
+$count_or_fail = function($sql, $label) use ($wpdb) {
+  $wpdb->last_error = "";
+  $val = $wpdb->get_var($sql);
+  if ($val === null || $wpdb->last_error !== "" || !is_numeric($val)) {
+    fwrite(STDERR, "WP_VERIFY_SQL_FAILED ({$label}): " . ($wpdb->last_error !== "" ? $wpdb->last_error : "null_or_non_numeric") . "\n");
+    exit(1);
+  }
+  return (int) $val;
+};
+$col_or_fail = function($sql, $label) use ($wpdb) {
+  $wpdb->last_error = "";
+  $vals = $wpdb->get_col($sql);
+  if (!is_array($vals) || $wpdb->last_error !== "") {
+    fwrite(STDERR, "WP_COL_SQL_FAILED ({$label}): " . $wpdb->last_error . "\n");
+    exit(1);
+  }
+  return $vals;
+};
+'
+
+# 2a. Immediately disable search-engine indexing via SQL + option update (before MU-plugin is present)
+info "Setting blog_public=0 in staging database"
+# shellcheck disable=SC2016
+BLOG_PUBLIC_SQL_PHP="${WP_SQL_HELPERS_PHP}"'$exec_or_fail($wpdb->prepare("UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s", "0", "blog_public"), "blog_public");'
 run_or_plan "$WP_CLI_BIN" --path="$STAGING_WP_PATH" --skip-plugins --skip-themes eval "$BLOG_PUBLIC_SQL_PHP"
 run_or_plan "$WP_CLI_BIN" --path="$STAGING_WP_PATH" --skip-plugins --skip-themes option update blog_public 0
 
@@ -333,30 +391,66 @@ fi
 # 2b. Wipe copied production Application Passwords, WooCommerce REST API keys, and Bridge nonces
 info "Deleting copied production _application_passwords usermeta"
 # shellcheck disable=SC2016
-APP_PASS_PHP='global $wpdb; $wpdb->query($wpdb->prepare("DELETE FROM {$wpdb->usermeta} WHERE meta_key = %s", "_application_passwords"));'
+APP_PASS_PHP="${WP_SQL_HELPERS_PHP}"'$exec_or_fail($wpdb->prepare("DELETE FROM {$wpdb->usermeta} WHERE meta_key = %s", "_application_passwords"), "application_passwords");'
 run_or_plan "$WP_CLI_BIN" --path="$STAGING_WP_PATH" --skip-plugins --skip-themes eval "$APP_PASS_PHP"
 
 info "Wiping copied production WooCommerce REST keys in ${TABLE_PREFIX}woocommerce_api_keys if present"
 # shellcheck disable=SC2016
-WOO_API_KEYS_PHP='global $wpdb; $t = $wpdb->prefix . "woocommerce_api_keys"; if ($wpdb->get_var($wpdb->prepare("SHOW TABLES LIKE %s", $t)) === $t) { $wpdb->query("DELETE FROM `{$t}`"); }'
+WOO_API_KEYS_PHP="${WP_SQL_HELPERS_PHP}"'$t = $wpdb->prefix . "woocommerce_api_keys"; if ($table_exists_or_fail($t, "woocommerce_api_keys")) { $exec_or_fail("DELETE FROM `{$t}`", "woocommerce_api_keys"); }'
 run_or_plan "$WP_CLI_BIN" --path="$STAGING_WP_PATH" --skip-plugins --skip-themes eval "$WOO_API_KEYS_PHP"
 
 info "Truncating ${TABLE_PREFIX}azom_ops_nonces if present"
 # shellcheck disable=SC2016
-NONCES_PHP='global $wpdb; $t = $wpdb->prefix . "azom_ops_nonces"; if ($wpdb->get_var($wpdb->prepare("SHOW TABLES LIKE %s", $t)) === $t) { $wpdb->query("TRUNCATE TABLE `{$t}`"); }'
+NONCES_PHP="${WP_SQL_HELPERS_PHP}"'$t = $wpdb->prefix . "azom_ops_nonces"; if ($table_exists_or_fail($t, "azom_ops_nonces")) { $exec_or_fail("TRUNCATE TABLE `{$t}`", "azom_ops_nonces"); }'
 run_or_plan "$WP_CLI_BIN" --path="$STAGING_WP_PATH" --skip-plugins --skip-themes eval "$NONCES_PHP"
 
 # 2c. Pause all WooCommerce webhooks
 info "Pausing all rows in ${TABLE_PREFIX}wc_webhooks"
 # shellcheck disable=SC2016
-WEBHOOKS_PHP='global $wpdb; $t = $wpdb->prefix . "wc_webhooks"; if ($wpdb->get_var($wpdb->prepare("SHOW TABLES LIKE %s", $t)) === $t) { $wpdb->query($wpdb->prepare("UPDATE `{$t}` SET status = %s", "paused")); }'
+WEBHOOKS_PHP="${WP_SQL_HELPERS_PHP}"'$t = $wpdb->prefix . "wc_webhooks"; if ($table_exists_or_fail($t, "wc_webhooks")) { $exec_or_fail($wpdb->prepare("UPDATE `{$t}` SET status = %s", "paused"), "wc_webhooks"); }'
 run_or_plan "$WP_CLI_BIN" --path="$STAGING_WP_PATH" --skip-plugins --skip-themes eval "$WEBHOOKS_PHP"
 
 # 2d. Clear pending/in-progress Action Scheduler jobs from production
 info "Clearing pending production actions in ${TABLE_PREFIX}actionscheduler_actions"
 # shellcheck disable=SC2016
-AS_PHP='global $wpdb; $t = $wpdb->prefix . "actionscheduler_actions"; if ($wpdb->get_var($wpdb->prepare("SHOW TABLES LIKE %s", $t)) === $t) { $wpdb->query($wpdb->prepare("DELETE FROM `{$t}` WHERE status IN (%s, %s)", "pending", "in-progress")); }'
+AS_PHP="${WP_SQL_HELPERS_PHP}"'$t = $wpdb->prefix . "actionscheduler_actions"; if ($table_exists_or_fail($t, "actionscheduler_actions")) { $exec_or_fail($wpdb->prepare("DELETE FROM `{$t}` WHERE status IN (%s, %s)", "pending", "in-progress"), "actionscheduler_actions"); }'
 run_or_plan "$WP_CLI_BIN" --path="$STAGING_WP_PATH" --skip-plugins --skip-themes eval "$AS_PHP"
+
+# 2e-pre. Fail-closed verification of post-import hardening operations
+info "Verifying post-import hardening operations (blog_public, keys, nonces, webhooks, pending actions)"
+# shellcheck disable=SC2016
+VERIFY_HARDENING_PHP="${WP_SQL_HELPERS_PHP}"'
+$failures = array();
+$bp_ok = $count_or_fail($wpdb->prepare("SELECT COUNT(*) FROM {$wpdb->options} WHERE option_name = %s AND option_value = %s", "blog_public", "0"), "verify_blog_public");
+if ($bp_ok < 1) { $failures[] = "blog_public_not_zero"; }
+$app_cnt = $count_or_fail($wpdb->prepare("SELECT COUNT(*) FROM {$wpdb->usermeta} WHERE meta_key = %s", "_application_passwords"), "verify_application_passwords");
+if ($app_cnt > 0) { $failures[] = "_application_passwords:{$app_cnt}"; }
+$keys_tbl = $wpdb->prefix . "woocommerce_api_keys";
+if ($table_exists_or_fail($keys_tbl, "verify_woo_keys")) {
+  $k_cnt = $count_or_fail("SELECT COUNT(*) FROM `{$keys_tbl}`", "verify_woo_keys");
+  if ($k_cnt > 0) { $failures[] = "woocommerce_api_keys:{$k_cnt}"; }
+}
+$nonces_tbl = $wpdb->prefix . "azom_ops_nonces";
+if ($table_exists_or_fail($nonces_tbl, "verify_nonces")) {
+  $n_cnt = $count_or_fail("SELECT COUNT(*) FROM `{$nonces_tbl}`", "verify_nonces");
+  if ($n_cnt > 0) { $failures[] = "azom_ops_nonces:{$n_cnt}"; }
+}
+$wh_tbl = $wpdb->prefix . "wc_webhooks";
+if ($table_exists_or_fail($wh_tbl, "verify_webhooks")) {
+  $w_cnt = $count_or_fail($wpdb->prepare("SELECT COUNT(*) FROM `{$wh_tbl}` WHERE status != %s", "paused"), "verify_webhooks");
+  if ($w_cnt > 0) { $failures[] = "wc_webhooks_unpaused:{$w_cnt}"; }
+}
+$as_tbl = $wpdb->prefix . "actionscheduler_actions";
+if ($table_exists_or_fail($as_tbl, "verify_actionscheduler")) {
+  $a_cnt = $count_or_fail($wpdb->prepare("SELECT COUNT(*) FROM `{$as_tbl}` WHERE status IN (%s, %s)", "pending", "in-progress"), "verify_actionscheduler");
+  if ($a_cnt > 0) { $failures[] = "actionscheduler_pending:{$a_cnt}"; }
+}
+if (!empty($failures)) {
+  fwrite(STDERR, "HARDENING_VERIFICATION_FAILED: " . implode(", ", $failures) . "\n");
+  exit(1);
+}
+'
+run_or_plan "$WP_CLI_BIN" --path="$STAGING_WP_PATH" --skip-plugins --skip-themes eval "$VERIFY_HARDENING_PHP"
 
 # 2e. Disarm all Nordic & WooCommerce payment gateways and scrub live credentials
 info "Disarming payment gateways (testmode/sandbox/developermode=yes, enabled=no) and scrubbing live API secrets"
@@ -423,76 +517,227 @@ run_or_plan "$WP_CLI_BIN" --path="$STAGING_WP_PATH" --skip-plugins --skip-themes
 run_or_plan "$WP_CLI_BIN" --path="$STAGING_WP_PATH" --skip-plugins --skip-themes search-replace \
   "$PROD_URL_JSON" "$STAGING_URL_JSON" --all-tables --precise --skip-columns=guid
 
-# 2g. Optional GDPR customer/order/comment PII anonymization on staging
+# 2g. Fail-closed GDPR customer/order/comment PII anonymization on staging (default ON)
 if [[ "$ANONYMIZE_CUSTOMERS" -eq 1 ]]; then
-  info "Anonymizing non-admin customer users, orders, lookup tables, and comments (--anonymize-customers)"
+  info "Anonymizing non-admin customer users, orders, metadata, sessions, lookup tables, and comments (default ON)"
   # shellcheck disable=SC2016
-  ANON_PHP='
-global $wpdb;
+  ANON_PHP="${WP_SQL_HELPERS_PHP}"'
 $cap_key = $wpdb->prefix . "capabilities";
-$admin_ids = $wpdb->get_col($wpdb->prepare(
+$raw_admins = $col_or_fail($wpdb->prepare(
   "SELECT user_id FROM {$wpdb->usermeta} WHERE meta_key = %s AND meta_value LIKE %s",
   $cap_key,
   "%administrator%"
-));
-$admin_ids = array_map("intval", $admin_ids ?: array());
-$not_in = empty($admin_ids) ? "0" : implode(",", $admin_ids);
+), "admin_ids");
+$admin_ids = array_values(array_filter(array_map("intval", $raw_admins), function($uid) { return $uid > 0; }));
+$non_admin_user_where = empty($admin_ids) ? "1=1" : "ID NOT IN (" . implode(",", $admin_ids) . ")";
+$non_admin_uid_where = empty($admin_ids) ? "1=1" : "user_id NOT IN (" . implode(",", $admin_ids) . ")";
+$non_admin_lookup_where = empty($admin_ids) ? "1=1" : "(user_id IS NULL OR user_id = 0 OR user_id NOT IN (" . implode(",", $admin_ids) . "))";
+$non_admin_comment_where = empty($admin_ids) ? "1=1" : "(user_id IS NULL OR user_id = 0 OR user_id NOT IN (" . implode(",", $admin_ids) . ") OR comment_type = '\''order_note'\'')";
 $disabled_pass = "!DISABLED_STAGING_" . bin2hex(random_bytes(16));
-$wpdb->query($wpdb->prepare(
-  "UPDATE {$wpdb->users} SET user_login = CONCAT(%s, ID), user_pass = %s, user_email = CONCAT(%s, ID, %s), display_name = CONCAT(%s, ID), user_nicename = CONCAT(%s, ID), user_url = %s WHERE ID NOT IN ({$not_in})",
+$exec_or_fail($wpdb->prepare(
+  "UPDATE {$wpdb->users} SET user_login = CONCAT(%s, ID), user_pass = %s, user_email = CONCAT(%s, ID, %s), display_name = CONCAT(%s, ID), user_nicename = CONCAT(%s, ID), user_url = %s WHERE {$non_admin_user_where}",
   "staging-user-", $disabled_pass, "staging-user-", "@staging.invalid", "Staging User ", "staging-user-", ""
-));
-$pii_keys = array("first_name","last_name","nickname","billing_first_name","billing_last_name","billing_email","billing_phone","billing_address_1","billing_address_2","billing_company","shipping_first_name","shipping_last_name","shipping_address_1","shipping_address_2","shipping_company");
+), "wp_users");
+$exec_or_fail($wpdb->prepare(
+  "DELETE FROM {$wpdb->usermeta} WHERE meta_key = %s OR meta_key LIKE %s OR meta_key = %s",
+  "session_tokens", "_woocommerce_persistent_cart_%", "community-events-location"
+), "usermeta_sessions");
+$pii_keys = array("first_name","last_name","nickname","billing_first_name","billing_last_name","billing_email","billing_phone","billing_address_1","billing_address_2","billing_company","billing_city","billing_postcode","billing_state","shipping_first_name","shipping_last_name","shipping_address_1","shipping_address_2","shipping_company","shipping_city","shipping_postcode","shipping_state");
 foreach ($pii_keys as $k) {
-  $wpdb->query($wpdb->prepare(
-    "UPDATE {$wpdb->usermeta} SET meta_value = %s WHERE user_id NOT IN ({$not_in}) AND meta_key = %s",
+  $exec_or_fail($wpdb->prepare(
+    "UPDATE {$wpdb->usermeta} SET meta_value = %s WHERE {$non_admin_uid_where} AND meta_key = %s",
     "REDACTED", $k
-  ));
+  ), "usermeta_" . $k);
 }
+$exec_or_fail($wpdb->prepare(
+  "UPDATE {$wpdb->usermeta} SET meta_value = %s WHERE {$non_admin_uid_where} AND meta_key NOT IN (%s, %s) AND (meta_key LIKE %s OR meta_key LIKE %s OR meta_key LIKE %s OR meta_key LIKE %s OR meta_key LIKE %s OR meta_key LIKE %s OR meta_key LIKE %s OR meta_key = %s)",
+  "REDACTED", $cap_key, $wpdb->prefix . "user_level", "%billing%", "%shipping%", "%phone%", "%email%", "%address%", "%company%", "%token%", "description"
+), "usermeta_patterns");
 $lookup_tbl = $wpdb->prefix . "wc_customer_lookup";
-if ($wpdb->get_var($wpdb->prepare("SHOW TABLES LIKE %s", $lookup_tbl)) === $lookup_tbl) {
-  $wpdb->query($wpdb->prepare(
-    "UPDATE `{$lookup_tbl}` SET username = CONCAT(%s, customer_id), first_name = %s, last_name = %s, email = CONCAT(%s, customer_id, %s), city = %s, postcode = %s, state = %s WHERE user_id IS NULL OR user_id NOT IN ({$not_in})",
+if ($table_exists_or_fail($lookup_tbl, "wc_customer_lookup")) {
+  $exec_or_fail($wpdb->prepare(
+    "UPDATE `{$lookup_tbl}` SET username = CONCAT(%s, customer_id), first_name = %s, last_name = %s, email = CONCAT(%s, customer_id, %s), city = %s, postcode = %s, state = %s WHERE {$non_admin_lookup_where}",
     "staging-cust-", "Staging", "Customer", "cust-", "@staging.invalid", "REDACTED", "0000", ""
-  ));
+  ), "wc_customer_lookup");
 }
 $addr_tbl = $wpdb->prefix . "wc_order_addresses";
-if ($wpdb->get_var($wpdb->prepare("SHOW TABLES LIKE %s", $addr_tbl)) === $addr_tbl) {
-  $wpdb->query($wpdb->prepare(
-    "UPDATE `{$addr_tbl}` SET first_name = %s, last_name = %s, company = %s, address_1 = %s, address_2 = %s, email = CONCAT(%s, order_id, %s), phone = %s",
-    "Staging", "Customer", "", "REDACTED", "", "order-", "@staging.invalid", ""
-  ));
+if ($table_exists_or_fail($addr_tbl, "wc_order_addresses")) {
+  $exec_or_fail($wpdb->prepare(
+    "UPDATE `{$addr_tbl}` SET first_name = %s, last_name = %s, company = %s, address_1 = %s, address_2 = %s, city = %s, postcode = %s, state = %s, email = CONCAT(%s, order_id, %s), phone = %s",
+    "Staging", "Customer", "", "REDACTED", "", "REDACTED", "0000", "", "order-", "@staging.invalid", ""
+  ), "wc_order_addresses");
 }
 $ord_tbl = $wpdb->prefix . "wc_orders";
-if ($wpdb->get_var($wpdb->prepare("SHOW TABLES LIKE %s", $ord_tbl)) === $ord_tbl) {
-  $wpdb->query($wpdb->prepare(
+if ($table_exists_or_fail($ord_tbl, "wc_orders")) {
+  $exec_or_fail($wpdb->prepare(
     "UPDATE `{$ord_tbl}` SET billing_email = CONCAT(%s, id, %s), ip_address = %s, user_agent = %s, customer_note = %s",
     "order-", "@staging.invalid", "0.0.0.0", "REDACTED", ""
-  ));
+  ), "wc_orders");
 }
 $ord_meta_tbl = $wpdb->prefix . "wc_orders_meta";
-if ($wpdb->get_var($wpdb->prepare("SHOW TABLES LIKE %s", $ord_meta_tbl)) === $ord_meta_tbl) {
-  $ord_pii_keys = array("_billing_first_name","_billing_last_name","_billing_email","_billing_phone","_billing_address_1","_billing_address_2","_billing_company","_shipping_first_name","_shipping_last_name","_shipping_address_1","_shipping_address_2","_shipping_company","_customer_ip_address","_customer_user_agent");
+if ($table_exists_or_fail($ord_meta_tbl, "wc_orders_meta")) {
+  $ord_pii_keys = array("_billing_first_name","_billing_last_name","_billing_email","_billing_phone","_billing_address_1","_billing_address_2","_billing_company","_billing_city","_billing_postcode","_billing_state","_shipping_first_name","_shipping_last_name","_shipping_address_1","_shipping_address_2","_shipping_company","_shipping_city","_shipping_postcode","_shipping_state","_customer_ip_address","_customer_user_agent");
   foreach ($ord_pii_keys as $omk) {
-    $wpdb->query($wpdb->prepare(
+    $exec_or_fail($wpdb->prepare(
       "UPDATE `{$ord_meta_tbl}` SET meta_value = %s WHERE meta_key = %s",
       "REDACTED", $omk
-    ));
+    ), "wc_orders_meta_" . $omk);
   }
+  $exec_or_fail($wpdb->prepare(
+    "UPDATE `{$ord_meta_tbl}` SET meta_value = %s WHERE meta_key NOT IN (%s,%s,%s,%s) AND (meta_key LIKE %s OR meta_key LIKE %s OR meta_key LIKE %s OR meta_key LIKE %s OR meta_key LIKE %s OR meta_key LIKE %s OR meta_key LIKE %s OR meta_key LIKE %s)",
+    "REDACTED", "_billing_interval", "_billing_period", "_shipping_total", "_shipping_tax", "%billing%", "%shipping%", "%email%", "%phone%", "%address%", "%customer_ip%", "%user_agent%", "%personal_id%"
+  ), "wc_orders_meta_patterns");
 }
-$wpdb->query($wpdb->prepare(
-  "UPDATE {$wpdb->comments} SET comment_author = %s, comment_author_email = CONCAT(%s, comment_ID, %s), comment_author_url = %s, comment_author_IP = %s WHERE user_id NOT IN ({$not_in}) OR comment_type = %s",
-  "Staging Reviewer", "comment-", "@staging.invalid", "", "0.0.0.0", "order_note"
-));
-$legacy_keys = array("_billing_first_name","_billing_last_name","_billing_email","_billing_phone","_billing_address_1","_billing_address_2","_billing_company","_shipping_first_name","_shipping_last_name","_shipping_address_1","_shipping_address_2","_shipping_company","_customer_ip_address","_customer_user_agent");
+$exec_or_fail($wpdb->prepare(
+  "UPDATE {$wpdb->posts} SET post_excerpt = %s WHERE post_type IN (%s, %s, %s)",
+  "", "shop_order", "shop_order_refund", "shop_subscription"
+), "wp_posts_post_excerpt");
+$exec_or_fail($wpdb->prepare(
+  "UPDATE {$wpdb->comments} SET comment_author = %s, comment_author_email = CONCAT(%s, comment_ID, %s), comment_author_url = %s, comment_author_IP = %s, comment_content = %s WHERE {$non_admin_comment_where}",
+  "Staging Reviewer", "comment-", "@staging.invalid", "", "0.0.0.0", "REDACTED"
+), "wp_comments");
+$legacy_keys = array("_billing_first_name","_billing_last_name","_billing_email","_billing_phone","_billing_address_1","_billing_address_2","_billing_company","_billing_city","_billing_postcode","_billing_state","_shipping_first_name","_shipping_last_name","_shipping_address_1","_shipping_address_2","_shipping_company","_shipping_city","_shipping_postcode","_shipping_state","_customer_ip_address","_customer_user_agent");
 foreach ($legacy_keys as $lk) {
-  $wpdb->query($wpdb->prepare(
+  $exec_or_fail($wpdb->prepare(
     "UPDATE {$wpdb->postmeta} SET meta_value = %s WHERE meta_key = %s",
     "REDACTED", $lk
-  ));
+  ), "wp_postmeta_" . $lk);
+}
+$exec_or_fail($wpdb->prepare(
+  "UPDATE {$wpdb->postmeta} SET meta_value = %s WHERE meta_key NOT IN (%s,%s,%s,%s,%s,%s) AND (meta_key LIKE %s OR meta_key LIKE %s OR meta_key LIKE %s OR meta_key LIKE %s OR meta_key LIKE %s OR meta_key LIKE %s OR meta_key LIKE %s)",
+  "REDACTED", "_order_shipping", "_order_shipping_tax", "_cart_discount", "_cart_discount_tax", "_prices_include_tax", "_shipping_method", "%billing%", "%shipping%", "%email%", "%phone%", "%address%", "%customer_ip%", "%user_agent%"
+), "wp_postmeta_patterns");
+$sess_tbl = $wpdb->prefix . "woocommerce_sessions";
+if ($table_exists_or_fail($sess_tbl, "woocommerce_sessions")) {
+  $exec_or_fail("TRUNCATE TABLE `{$sess_tbl}`", "woocommerce_sessions");
+}
+foreach (array("wpforms_entries", "wpforms_entry_fields", "gf_entry", "gf_entry_meta", "cf7dbplugin_submits", "woocommerce_log", "actionscheduler_logs") as $plugin_tbl_suffix) {
+  $ptbl = $wpdb->prefix . $plugin_tbl_suffix;
+  if ($table_exists_or_fail($ptbl, "plugin_" . $plugin_tbl_suffix)) {
+    $exec_or_fail("DELETE FROM `{$ptbl}`", "plugin_" . $plugin_tbl_suffix);
+  }
 }
 '
   run_or_plan "$WP_CLI_BIN" --path="$STAGING_WP_PATH" --skip-plugins --skip-themes eval "$ANON_PHP"
+
+  # 2h. Mandatory post-anonymization PII verification (fail closed before sync proceeds)
+  info "Verifying staging PII anonymization after import"
+  # shellcheck disable=SC2016
+  VERIFY_ANON_PHP="${WP_SQL_HELPERS_PHP}"'
+$cap_key = $wpdb->prefix . "capabilities";
+$raw_admins = $col_or_fail($wpdb->prepare(
+  "SELECT user_id FROM {$wpdb->usermeta} WHERE meta_key = %s AND meta_value LIKE %s",
+  $cap_key,
+  "%administrator%"
+), "verify_admin_ids");
+$admin_ids = array_values(array_filter(array_map("intval", $raw_admins), function($uid) { return $uid > 0; }));
+$non_admin_user_where = empty($admin_ids) ? "1=1" : "ID NOT IN (" . implode(",", $admin_ids) . ")";
+$non_admin_uid_where = empty($admin_ids) ? "1=1" : "user_id NOT IN (" . implode(",", $admin_ids) . ")";
+$non_admin_lookup_where = empty($admin_ids) ? "1=1" : "(user_id IS NULL OR user_id = 0 OR user_id NOT IN (" . implode(",", $admin_ids) . "))";
+$non_admin_comment_where = empty($admin_ids) ? "1=1" : "(user_id IS NULL OR user_id = 0 OR user_id NOT IN (" . implode(",", $admin_ids) . ") OR comment_type = '\''order_note'\'')";
+$violations = array();
+$cnt_users = $count_or_fail($wpdb->prepare(
+  "SELECT COUNT(*) FROM {$wpdb->users} WHERE {$non_admin_user_where} AND user_email NOT LIKE %s",
+  "%@staging.invalid"
+), "verify_wp_users");
+if ($cnt_users > 0) { $violations[] = "wp_users:{$cnt_users}"; }
+$cnt_sess_tokens = $count_or_fail($wpdb->prepare(
+  "SELECT COUNT(*) FROM {$wpdb->usermeta} WHERE meta_key = %s OR meta_key LIKE %s",
+  "session_tokens", "_woocommerce_persistent_cart_%"
+), "verify_usermeta_sessions");
+if ($cnt_sess_tokens > 0) { $violations[] = "wp_usermeta_sessions:{$cnt_sess_tokens}"; }
+$cnt_umeta = $count_or_fail($wpdb->prepare(
+  "SELECT COUNT(*) FROM {$wpdb->usermeta} WHERE {$non_admin_uid_where} AND meta_key IN (%s,%s,%s,%s) AND meta_value IS NOT NULL AND meta_value != %s AND meta_value != %s",
+  "first_name", "last_name", "billing_email", "billing_phone", "", "REDACTED"
+), "verify_wp_usermeta");
+if ($cnt_umeta > 0) { $violations[] = "wp_usermeta_pii:{$cnt_umeta}"; }
+$cnt_excerpts = $count_or_fail($wpdb->prepare(
+  "SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_type IN (%s,%s,%s) AND post_excerpt IS NOT NULL AND post_excerpt != %s",
+  "shop_order", "shop_order_refund", "shop_subscription", ""
+), "verify_wp_posts_excerpt");
+if ($cnt_excerpts > 0) { $violations[] = "wp_posts_excerpt:{$cnt_excerpts}"; }
+$cnt_pm = $count_or_fail($wpdb->prepare(
+  "SELECT COUNT(*) FROM {$wpdb->postmeta} WHERE meta_key IN (%s,%s,%s,%s,%s) AND meta_value IS NOT NULL AND meta_value != %s AND meta_value != %s",
+  "_billing_email", "_billing_phone", "_billing_first_name", "_billing_last_name", "_customer_ip_address", "", "REDACTED"
+), "verify_wp_postmeta");
+if ($cnt_pm > 0) { $violations[] = "wp_postmeta:{$cnt_pm}"; }
+$ord_tbl = $wpdb->prefix . "wc_orders";
+if ($table_exists_or_fail($ord_tbl, "verify_wc_orders_exists")) {
+  $cnt_ord = $count_or_fail($wpdb->prepare(
+    "SELECT COUNT(*) FROM `{$ord_tbl}` WHERE (billing_email IS NOT NULL AND billing_email != %s AND billing_email NOT LIKE %s) OR (customer_note IS NOT NULL AND customer_note != %s) OR (ip_address IS NOT NULL AND ip_address != %s AND ip_address != %s)",
+    "", "%@staging.invalid", "", "", "0.0.0.0"
+  ), "verify_wc_orders");
+  if ($cnt_ord > 0) { $violations[] = "wc_orders:{$cnt_ord}"; }
+}
+$addr_tbl = $wpdb->prefix . "wc_order_addresses";
+if ($table_exists_or_fail($addr_tbl, "verify_wc_order_addresses_exists")) {
+  $cnt_addr = $count_or_fail($wpdb->prepare(
+    "SELECT COUNT(*) FROM `{$addr_tbl}` WHERE (email IS NOT NULL AND email != %s AND email NOT LIKE %s) OR (phone IS NOT NULL AND phone != %s AND phone != %s)",
+    "", "%@staging.invalid", "", "REDACTED"
+  ), "verify_wc_order_addresses");
+  if ($cnt_addr > 0) { $violations[] = "wc_order_addresses:{$cnt_addr}"; }
+}
+$ord_meta_tbl = $wpdb->prefix . "wc_orders_meta";
+if ($table_exists_or_fail($ord_meta_tbl, "verify_wc_orders_meta_exists")) {
+  $cnt_om = $count_or_fail($wpdb->prepare(
+    "SELECT COUNT(*) FROM `{$ord_meta_tbl}` WHERE meta_key IN (%s,%s,%s) AND meta_value IS NOT NULL AND meta_value != %s AND meta_value != %s",
+    "_billing_email", "_billing_phone", "_customer_ip_address", "", "REDACTED"
+  ), "verify_wc_orders_meta");
+  if ($cnt_om > 0) { $violations[] = "wc_orders_meta:{$cnt_om}"; }
+}
+$lookup_tbl = $wpdb->prefix . "wc_customer_lookup";
+if ($table_exists_or_fail($lookup_tbl, "verify_wc_customer_lookup_exists")) {
+  $cnt_lk = $count_or_fail($wpdb->prepare(
+    "SELECT COUNT(*) FROM `{$lookup_tbl}` WHERE ({$non_admin_lookup_where}) AND email IS NOT NULL AND email != %s AND email NOT LIKE %s",
+    "", "%@staging.invalid"
+  ), "verify_wc_customer_lookup");
+  if ($cnt_lk > 0) { $violations[] = "wc_customer_lookup:{$cnt_lk}"; }
+}
+$cnt_notes = $count_or_fail($wpdb->prepare(
+  "SELECT COUNT(*) FROM {$wpdb->comments} WHERE ({$non_admin_comment_where}) AND ((comment_content IS NOT NULL AND comment_content != %s AND comment_content != %s) OR (comment_author_email IS NOT NULL AND comment_author_email != %s AND comment_author_email NOT LIKE %s))",
+  "", "REDACTED", "", "%@staging.invalid"
+), "verify_wp_comments");
+if ($cnt_notes > 0) { $violations[] = "wp_comments:{$cnt_notes}"; }
+$sess_tbl = $wpdb->prefix . "woocommerce_sessions";
+if ($table_exists_or_fail($sess_tbl, "verify_wc_sessions_exists")) {
+  $cnt_sess = $count_or_fail("SELECT COUNT(*) FROM `{$sess_tbl}`", "verify_wc_sessions");
+  if ($cnt_sess > 0) { $violations[] = "woocommerce_sessions:{$cnt_sess}"; }
+}
+if (!empty($wpdb->dbname)) {
+  $extra_cols = $wpdb->get_results($wpdb->prepare(
+    "SELECT TABLE_NAME, COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = %s AND TABLE_NAME LIKE %s AND COLUMN_NAME IN (%s,%s,%s,%s)",
+    $wpdb->dbname, $wpdb->prefix . "%", "billing_email", "customer_email", "user_email", "guest_email"
+  ));
+  if ($wpdb->last_error !== "") {
+    fwrite(STDERR, "WP_SCHEMA_SCAN_FAILED: " . $wpdb->last_error . "\n");
+    exit(1);
+  }
+  $known_tbls = array(
+    $wpdb->users,
+    $wpdb->prefix . "wc_orders",
+    $wpdb->prefix . "wc_order_addresses",
+    $wpdb->prefix . "wc_customer_lookup",
+    $wpdb->comments,
+  );
+  if (is_array($extra_cols)) {
+    foreach ($extra_cols as $col_info) {
+      $et = (string) $col_info->TABLE_NAME;
+      $ec = (string) $col_info->COLUMN_NAME;
+      if (in_array($et, $known_tbls, true)) { continue; }
+      $cnt_ext = $count_or_fail($wpdb->prepare(
+        "SELECT COUNT(*) FROM `{$et}` WHERE `{$ec}` IS NOT NULL AND `{$ec}` != %s AND `{$ec}` NOT LIKE %s",
+        "", "%@staging.invalid"
+      ), "verify_plugin_table_" . $et . "_" . $ec);
+      if ($cnt_ext > 0) { $violations[] = "{$et}.{$ec}:{$cnt_ext}"; }
+    }
+  }
+}
+if (!empty($violations)) {
+  fwrite(STDERR, "PII_VERIFICATION_FAILED: " . implode(", ", $violations) . "\n");
+  exit(1);
+}
+'
+  run_or_plan "$WP_CLI_BIN" --path="$STAGING_WP_PATH" --skip-plugins --skip-themes eval "$VERIFY_ANON_PHP"
 fi
 
 # -----------------------------------------------------------------------------
@@ -520,6 +765,10 @@ RSYNC_EXCLUDES=(
   --exclude="/cache/"
   --exclude="/w3tc-config/"
   --exclude="/wflogs/"
+  --exclude="/uploads/woocommerce_uploads/"
+  --exclude="/uploads/wpo_wcpdf/"
+  --exclude="/uploads/wc-logs/"
+  --exclude="/uploads/wpforms/"
   --exclude="debug.log"
   --exclude="wp-config.php"
   --exclude="azom-staging-guard.php"
@@ -578,6 +827,10 @@ info "Recording staging sync metadata (azom_staging_synced_at=${SYNCED_AT}, sour
 run_or_plan "$WP_CLI_BIN" --path="$STAGING_WP_PATH" --skip-plugins --skip-themes option update azom_staging_synced_at "$SYNCED_AT"
 run_or_plan "$WP_CLI_BIN" --path="$STAGING_WP_PATH" --skip-plugins --skip-themes option update azom_staging_source_host "$PROD_HOST"
 run_or_plan "$WP_CLI_BIN" --path="$STAGING_WP_PATH" --skip-plugins --skip-themes option update azom_staging_sync_version "1"
+run_or_plan "$WP_CLI_BIN" --path="$STAGING_WP_PATH" --skip-plugins --skip-themes option update azom_staging_anonymized "$ANONYMIZE_CUSTOMERS"
+if [[ "$ANONYMIZE_CUSTOMERS" -eq 1 ]]; then
+  run_or_plan "$WP_CLI_BIN" --path="$STAGING_WP_PATH" --skip-plugins --skip-themes option update azom_staging_anonymized_at "$SYNCED_AT"
+fi
 
 # 5b. Flush rewrite rules, Elementor CSS (if installed), and object cache
 run_or_plan "$WP_CLI_BIN" --path="$STAGING_WP_PATH" rewrite flush --hard

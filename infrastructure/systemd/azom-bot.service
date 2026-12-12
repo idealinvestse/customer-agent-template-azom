@@ -7,12 +7,14 @@ Wants=network-online.target
 Type=simple
 User=azom
 Group=azom
+# Vid release-deploy med bin/deploy.sh ska /opt/azom-agent vara en symlänk till /opt/azom-releases/current.
 WorkingDirectory=/opt/azom-agent
 Environment=PYTHONPATH=/opt/azom-agent/skills
 Environment=AZOM_CONFIG_DIR=/opt/azom-agent/config
 Environment=AZOM_DATA_DIR=/var/lib/azom
 Environment=AZOM_USE_MOCK=0
 EnvironmentFile=-/opt/azom-agent/.env
+EnvironmentFile=-/opt/azom-releases/shared/.env
 ExecStart=/bin/bash /opt/azom-agent/bin/dedicated-bot.sh
 Restart=on-failure
 RestartSec=10

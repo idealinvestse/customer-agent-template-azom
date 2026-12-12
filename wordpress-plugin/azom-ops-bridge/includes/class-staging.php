@@ -381,6 +381,20 @@ final class Azom_Ops_Bridge_Staging {
             return self::error_response('invalid_status', 'status must be draft, publish, or private.', 400);
         }
 
+        $mode = array_key_exists('mode', $payload) && $payload['mode'] !== null
+            ? sanitize_key((string) $payload['mode'])
+            : 'upsert';
+        if ($mode === '') {
+            $mode = 'upsert';
+        }
+        if (!in_array($mode, ['upsert', 'create_only', 'update_only'], true)) {
+            return self::error_response('invalid_mode', 'mode must be upsert, create_only, or update_only.', 400);
+        }
+        $preserve_existing_status = !empty($payload['preserve_existing_status']);
+        $allow_status_downgrade = array_key_exists('allow_status_downgrade', $payload) && $payload['allow_status_downgrade'] !== null
+            ? !empty($payload['allow_status_downgrade'])
+            : true;
+
         $has_page_css = array_key_exists('page_css', $payload) && $payload['page_css'] !== null;
         $page_css = '';
         if ($has_page_css) {
@@ -464,6 +478,47 @@ final class Azom_Ops_Bridge_Staging {
         $effective_slug = $slug !== ''
             ? $slug
             : ($existing instanceof \WP_Post ? (string) $existing->post_name : sanitize_title($title));
+
+        if ($mode === 'create_only' && $action === 'update' && $existing instanceof \WP_Post) {
+            return self::error_response(
+                'page_slug_exists',
+                'A page with this slug already exists; create_only refuses overwriting existing pages.',
+                409,
+                false,
+                [
+                    'existing_page_id' => (int) $existing->ID,
+                    'existing_slug'    => (string) $existing->post_name,
+                    'existing_status'  => (string) $existing->post_status,
+                    'before_sha256'    => self::compute_page_sha256($existing),
+                ]
+            );
+        }
+        if ($mode === 'update_only' && $created) {
+            return self::error_response(
+                'page_not_found',
+                'Target page not found for update_only mode.',
+                404
+            );
+        }
+        if ($action === 'update' && $existing instanceof \WP_Post) {
+            $existing_status = (string) $existing->post_status;
+            if ($preserve_existing_status && $existing_status !== '') {
+                $status = $existing_status;
+            } elseif ($existing_status === 'publish' && $status !== 'publish' && !$allow_status_downgrade) {
+                return self::error_response(
+                    'page_status_downgrade_refused',
+                    'Refusing to downgrade an existing published page to non-publish status without explicit allow_status_downgrade=true.',
+                    409,
+                    false,
+                    [
+                        'page_id'          => (int) $existing->ID,
+                        'existing_status'  => $existing_status,
+                        'requested_status' => $status,
+                        'before_sha256'    => self::compute_page_sha256($existing),
+                    ]
+                );
+            }
+        }
 
         $parent_id = 0;
         if ($created && strpos($effective_slug, '/') !== false) {

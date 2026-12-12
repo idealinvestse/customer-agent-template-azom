@@ -7,6 +7,7 @@ Wants=network-online.target
 Type=simple
 User=azom
 Group=azom
+# Vid release-deploy med bin/deploy.sh ska /opt/azom-agent vara en symlänk till /opt/azom-releases/current.
 WorkingDirectory=/opt/azom-agent
 Environment=PYTHONPATH=/opt/azom-agent/skills
 Environment=AZOM_CONFIG_DIR=/opt/azom-agent/config
@@ -15,6 +16,7 @@ Environment=DASHBOARD_HOST=127.0.0.1
 Environment=DASHBOARD_PORT=8080
 Environment=AZOM_USE_MOCK=0
 EnvironmentFile=-/opt/azom-agent/.env
+EnvironmentFile=-/opt/azom-releases/shared/.env
 # waitress production server (live mode exits 1 if waitress is missing; no Flask fallback)
 ExecStart=/opt/azom-agent/.venv/bin/python infrastructure/dashboard/app.py
 KillSignal=SIGTERM

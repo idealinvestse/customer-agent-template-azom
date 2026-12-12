@@ -77,6 +77,8 @@ sites:
     display_name: Azom Danmark (azom.dk)
     canonical_url: https://azomdk.staging.intelliserve.se
     environment: production
+    # Delar temporärt staging-värdena före dansk lansering; byt canary_paths till /butik/, /kurv/, /kasse/ vid cutover till https://azom.dk.
+    production_ready: false
     staging_site_id: azom-dk-staging
     market: dk
     aliases:
