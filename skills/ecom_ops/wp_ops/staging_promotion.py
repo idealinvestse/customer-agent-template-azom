@@ -279,6 +279,29 @@ def _extract_woo_product_updates(raw_edits: dict[str, Any]) -> list[dict[str, An
     return rows
 
 
+def _resolve_plan_global_scope_components(
+    root: Path,
+    plan: dict[str, Any] | None = None,
+    *,
+    changed_paths: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Resolve global-scope components from ``staging_deploy`` or changed workspace files."""
+    if isinstance(plan, dict):
+        sd = plan.get("staging_deploy")
+        if isinstance(sd, dict) and sd.get("global_scope_components"):
+            return [dict(g) for g in sd["global_scope_components"] if isinstance(g, dict)]
+    from ecom_ops.wp_ops.woo_dev_engine import detect_global_scope_components
+
+    work_dir = root / "work"
+    workspace_code_files = _collect_workspace_code_files(work_dir)
+    diff_paths = (
+        changed_paths
+        if changed_paths is not None
+        else [e[1] for e in _diff_ops(root) if e[1] not in _SANDBOX_ONLY_FILES]
+    )
+    return detect_global_scope_components(workspace_code_files, changed_paths=diff_paths)
+
+
 def _collect_workspace_code_files(work_dir: Path) -> dict[str, str]:
     """Read non-sandbox code and template text files under ``work_dir`` for coverage verification."""
     out: dict[str, str] = {}
@@ -1453,8 +1476,16 @@ class StagingPromotionService:
                 "slug": str(res.get("slug") or draft_data["slug"]),
                 "title": str(res.get("title") or draft_data["title"]),
                 "content": draft_data["gutenberg_body_only"],
-                "page_css": draft_data["page_css"],
-                "page_template": draft_data["page_template"],
+                "page_css": str(
+                    res.get("page_css")
+                    if res.get("page_css") is not None
+                    else draft_data["page_css"]
+                ),
+                "page_template": str(
+                    res.get("page_template")
+                    if res.get("page_template") is not None
+                    else draft_data["page_template"]
+                ),
                 "status": str(res.get("status") or status),
                 "url": page_url,
                 "link": page_url,
@@ -2910,9 +2941,11 @@ class StagingPromotionService:
                 )
                 if acc_gate is not None:
                     return acc_gate
-                from ecom_ops.wp_ops.woo_dev_engine import detect_global_scope_components
-
-                global_scope_components = detect_global_scope_components(workspace_code_files)
+                global_scope_components = _resolve_plan_global_scope_components(
+                    root,
+                    None,
+                    changed_paths=[e[1] for e in code_ops],
+                )
 
                 existing_staging_page_id: int | None = None
                 prior_stg_page_sha = ""
@@ -3216,6 +3249,7 @@ class StagingPromotionService:
                     category_override="staging_deploy",
                     batch_id=batch_id,
                     update_plan_status=False,
+                    acquire_site_lock=False,
                     extra_metadata={
                         "source_site_id": site_id,
                         "staging_site_id": target_staging.id,
@@ -3598,7 +3632,11 @@ class StagingPromotionService:
                     executed=False,
                     plan_id=plan_id,
                 )
-            global_components = list(sd.get("global_scope_components") or [])
+            try:
+                app_root = workspace_root(self.data_dir, site_id, plan_id)
+                global_components = _resolve_plan_global_scope_components(app_root, plan)
+            except ReviewError:
+                global_components = list(sd.get("global_scope_components") or [])
             if global_components and not confirm_global_scope:
                 return fail_result(
                     "GlobalScopeApprovalRequired",
@@ -3643,6 +3681,7 @@ class StagingPromotionService:
                 "work_sha256": work_sha256,
                 "approved_by": human_actor,
                 "has_note": bool(clean_note),
+                "global_scope_confirmed": bool(confirm_global_scope),
             },
         )
         return ok_result(
@@ -3986,9 +4025,11 @@ class StagingPromotionService:
                 workspace_code_files = _collect_workspace_code_files(root / "work")
                 if not code_ops and page_draft is None and product_edits is None:
                     return fail_result("NoChange", "Inga deployerbara ändringar i planen.", executed=False)
-                from ecom_ops.wp_ops.woo_dev_engine import detect_global_scope_components
-
-                global_scope_components = list(sd.get("global_scope_components") or []) or detect_global_scope_components(workspace_code_files)
+                global_scope_components = _resolve_plan_global_scope_components(
+                    root,
+                    plan,
+                    changed_paths=[e[1] for e in code_ops],
+                )
                 if global_scope_components and not confirm_global_scope:
                     return fail_result(
                         "GlobalScopeApprovalRequired",
@@ -4197,6 +4238,9 @@ class StagingPromotionService:
                     parent_change_id=staging_change_id,
                     batch_id=batch_id,
                     update_plan_status=False,
+                    confirm_global_scope=bool(confirm_global_scope),
+                    allow_internal_promotion=True,
+                    acquire_site_lock=False,
                     extra_metadata={
                         "promoted_from_staging_site_id": staging_site.id,
                         "staging_change_id": staging_change_id,
@@ -4449,6 +4493,7 @@ class StagingPromotionService:
                 "prod_page_status": prod_page_status,
                 "commercial_price_changes": commercial_price_changes,
                 "global_scope_components": global_scope_components,
+                "global_scope_confirmed": bool(confirm_global_scope),
                 "readback_verification": prod_readback,
                 "high_risk_warning": is_high_risk,
                 "high_risk_backup_change_id": hr_prod_backup_id,
@@ -4542,6 +4587,7 @@ class StagingPromotionService:
                 "high_risk_warning": is_high_risk,
                 "high_risk_backup_change_id": hr_prod_backup_id,
                 "shared_backup_domain_warning": shared_backup_domain_warning,
+                "global_scope_confirmed": bool(confirm_global_scope),
             },
         )
         prod_msg = f"Promoverad till produktion {prod_site.id} ({', '.join(artifact_kinds)}, snapshot {primary_prod_change_id})."

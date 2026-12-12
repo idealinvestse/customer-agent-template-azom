@@ -13,7 +13,7 @@ import hashlib
 import html as html_lib
 import json
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from ecom_ops.wp_ops.html_sanitize import UNSAFE_PRODUCT_HTML_RE
@@ -60,11 +60,41 @@ _BADGE_HOOKS = frozenset(
     }
 )
 _PRICE_HOOKS = frozenset(
-    {"woocommerce_get_price_html", "woocommerce_get_price", "woocommerce_variable_price_html"}
+    {
+        "woocommerce_get_price_html",
+        "woocommerce_get_price",
+        "woocommerce_variable_price_html",
+        "woocommerce_product_get_price",
+        "woocommerce_product_get_regular_price",
+        "woocommerce_product_get_sale_price",
+    }
 )
 _TEXT_HOOKS = frozenset(
     {"the_content", "woocommerce_short_description", "gettext", "ngettext", "woocommerce_product_tabs"}
 )
+_GLOBAL_STORE_HOOKS = frozenset(
+    {
+        "woocommerce_before_add_to_cart_button",
+        "woocommerce_before_shop_loop_item",
+        "woocommerce_after_shop_loop_item",
+        "woocommerce_before_checkout_form",
+        "woocommerce_package_rates",
+        "wp_head",
+        "wp_footer",
+        "template_redirect",
+    }
+)
+_STOREWIDE_TEMPLATE_EXACT = frozenset(
+    {
+        "woocommerce/content-product.php",
+        "woocommerce/archive-product.php",
+        "header.php",
+        "footer.php",
+        "templates/single-product.html",
+        "templates/archive-product.html",
+    }
+)
+_STOREWIDE_TEMPLATE_PREFIXES = ("woocommerce/single-product/",)
 
 _TRACKING_PLUGIN_SLUGS: dict[str, str] = {
     "duracelltomi-google-tag-manager": "GTM4WP",
@@ -147,14 +177,20 @@ PRODUCT_SCOPED_PRESETS: frozenset[str] = frozenset(
         "conditional_upsells",
     }
 )
-_ALL_PRODUCT_HOOKS = _BUTTON_HOOKS | _BADGE_HOOKS | _PRICE_HOOKS | frozenset(
-    {"woocommerce_after_single_product_summary"}
+_ALL_PRODUCT_HOOKS = (
+    _BUTTON_HOOKS
+    | _BADGE_HOOKS
+    | _PRICE_HOOKS
+    | _TEXT_HOOKS
+    | _GLOBAL_STORE_HOOKS
+    | frozenset({"woocommerce_after_single_product_summary"})
 )
 _SCOPE_COMMENT_RE = re.compile(r"@azom-scope\s*:\s*([a-z0-9_]+)", re.I)
 _SCOPE_PID_GUARD_RE = re.compile(r"(?:->\s*get_id\s*\(\s*\)|\$product_id|\$pid)\s*===?\s*(\d+)\b")
 _SCOPE_VID_GUARD_RE = re.compile(r"(?:->\s*get_parent_id\s*\(\s*\)|\$variation_id)\s*===?\s*(\d+)\b")
 _SCOPE_PID_ARRAY_RE = re.compile(r"\$target_pids\s*=\s*array\s*\(([^)]+)\)", re.I)
 _SCOPE_CAT_ARRAY_RE = re.compile(r"\$target_cats\s*=\s*array\s*\(([^)]+)\)", re.I)
+_DYNAMIC_INC_GLOB_RE = re.compile(r"\bglob\s*\([^;\n]*inc/\*\.php", re.I)
 _REQUIRE_STMT_RE = re.compile(
     r"\b(?:require_once|require|include_once|include)\b([^;\n]*);",
     re.I,
@@ -270,15 +306,22 @@ def _resolve_wired_files(norm_files: Mapping[str, str]) -> tuple[set[str], list[
         for act in list(wired):
             if not act.endswith(".php"):
                 continue
-            refs = _extract_require_targets(norm_files.get(act, ""))
-            if not refs:
+            act_src = norm_files.get(act, "")
+            refs = _extract_require_targets(act_src)
+            stripped_act, act_in_str = extract_php_code_segments(act_src)
+            glob_m = _DYNAMIC_INC_GLOB_RE.search(stripped_act)
+            has_dynamic_inc_glob = bool(
+                glob_m is not None
+                and not (glob_m.start() < len(act_in_str) and act_in_str[glob_m.start()])
+            )
+            if not refs and not has_dynamic_inc_glob:
                 continue
             for rel in norm_files:
                 low = rel.lower()
                 if low in wired or not low.endswith(".php"):
                     continue
                 base = low.rsplit("/", 1)[-1]
-                if low in refs or base in refs:
+                if low in refs or base in refs or (has_dynamic_inc_glob and low.startswith("inc/")):
                     wired.add(low)
                     changed = True
     unwired_inc: list[str] = []
@@ -293,34 +336,164 @@ def _resolve_wired_files(norm_files: Mapping[str, str]) -> tuple[set[str], list[
     return wired, unwired_inc
 
 
+def _extract_brace_block(text: str, in_str: Sequence[bool], open_brace_idx: int) -> str:
+    n = len(text)
+    if open_brace_idx < 0 or open_brace_idx >= n or text[open_brace_idx] != "{":
+        return ""
+    depth = 0
+    i = open_brace_idx
+    while i < n:
+        if not (i < len(in_str) and in_str[i]):
+            if text[i] == "{":
+                depth += 1
+            elif text[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[open_brace_idx : i + 1]
+        i += 1
+    return text[open_brace_idx:]
+
+
+def _collect_scope_guards(
+    text: str,
+    *,
+    is_php: bool,
+    in_str: Sequence[bool] | None = None,
+) -> tuple[set[int], set[int], set[str]]:
+    if in_str is None:
+        text, in_str = extract_php_code_segments(text) if is_php else (text, [])
+
+    def _outside_str(pos: int) -> bool:
+        return not (is_php and 0 <= pos < len(in_str) and in_str[pos])
+
+    pids: set[int] = {
+        int(m.group(1))
+        for m in _SCOPE_PID_GUARD_RE.finditer(text)
+        if _outside_str(m.start()) and int(m.group(1)) > 0
+    }
+    for am in _SCOPE_PID_ARRAY_RE.finditer(text):
+        if not _outside_str(am.start()):
+            continue
+        for n in re.findall(r"\b(\d+)\b", am.group(1)):
+            if int(n) > 0:
+                pids.add(int(n))
+    vids: set[int] = {
+        int(m.group(1))
+        for m in _SCOPE_VID_GUARD_RE.finditer(text)
+        if _outside_str(m.start()) and int(m.group(1)) > 0
+    }
+    cats: set[str] = set()
+    for cm in _SCOPE_CAT_ARRAY_RE.finditer(text):
+        if not _outside_str(cm.start()):
+            continue
+        for s in re.findall(r"['\"]([a-z0-9_-]+)['\"]", cm.group(1), re.I):
+            cats.add(s.lower())
+    for ht in re.finditer(r"\bhas_term\s*\(\s*['\"]([a-z0-9_-]+)['\"]", text, re.I):
+        if _outside_str(ht.start()):
+            cats.add(ht.group(1).lower())
+    return pids, vids, cats
+
+
+def _has_unscoped_hook_callback(
+    stripped: str,
+    in_str: Sequence[bool],
+    parsed_hooks: Mapping[str, Any],
+) -> bool:
+    """Inspect every registered product/global hook callback individually (no whole-file guard bleed)."""
+    fn_defs: dict[str, tuple[str, int]] = {}
+    for fm in re.finditer(r"\bfunction\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", stripped):
+        if fm.start() < len(in_str) and in_str[fm.start()]:
+            continue
+        b_idx = stripped.find("{", fm.end())
+        if b_idx != -1:
+            fn_defs[fm.group(1)] = (_extract_brace_block(stripped, in_str, b_idx), fm.start())
+
+    line_offsets = [0]
+    for idx, ch in enumerate(stripped):
+        if ch == "\n":
+            line_offsets.append(idx + 1)
+
+    for call in (*parsed_hooks.get("add_action", ()), *parsed_hooks.get("add_filter", ())):
+        h_name = str(call.get("hook") or "").strip().lower()
+        if h_name not in _ALL_PRODUCT_HOOKS:
+            continue
+        line_no = int(call.get("line") or 1)
+        start_off = line_offsets[line_no - 1] if 1 <= line_no <= len(line_offsets) else 0
+        fn_name = re.escape(str(call.get("fn") or "add_action"))
+        call_m = re.search(rf"\b{fn_name}\s*\(", stripped[start_off:])
+        if call_m is None:
+            continue
+        call_start = start_off + call_m.start()
+        comma_idx = -1
+        p_depth = 0
+        pos = start_off + call_m.end() - 1
+        while pos < len(stripped):
+            if not (pos < len(in_str) and in_str[pos]):
+                ch = stripped[pos]
+                if ch == "(":
+                    p_depth += 1
+                elif ch == ")":
+                    p_depth -= 1
+                    if p_depth <= 0:
+                        break
+                elif ch == "," and p_depth == 1:
+                    comma_idx = pos
+                    break
+            pos += 1
+        if comma_idx == -1:
+            continue
+        cb_expr = stripped[comma_idx + 1 :].lstrip()
+        cb_body = ""
+        if re.match(r"^(?:static\s+)?function\b", cb_expr, re.I):
+            offset_rel = len(stripped[comma_idx + 1 :]) - len(cb_expr)
+            brace_idx = stripped.find("{", comma_idx + 1 + offset_rel)
+            if brace_idx != -1:
+                cb_body = _extract_brace_block(stripped, in_str, brace_idx)
+        elif re.match(r"^(?:static\s+)?fn\s*\(", cb_expr, re.I):
+            cb_body = str((call.get("args") or ["", ""])[1] if len(call.get("args") or ()) >= 2 else cb_expr[:600])
+        else:
+            cb_name = str(call.get("callback") or "").strip().split("::", 1)[-1]
+            if cb_name in fn_defs:
+                cb_body = fn_defs[cb_name][0]
+        # Expand one hop into local helper functions called inside the callback (e.g. azom_*_matches_scope)
+        expanded_body = cb_body
+        if cb_body:
+            for helper_m in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", cb_body):
+                h_fn = helper_m.group(1)
+                if h_fn in fn_defs:
+                    expanded_body += "\n" + fn_defs[h_fn][0]
+        # Also allow enclosing if-guards wrapping the add_action/add_filter line directly
+        enclosing_prefix = stripped[max(0, call_start - 320) : call_start]
+        if enclosing_prefix:
+            expanded_body = enclosing_prefix + "\n" + expanded_body
+        c_pids, c_vids, c_cats = _collect_scope_guards(expanded_body, is_php=False)
+        if not (c_pids or c_vids or c_cats):
+            return True
+    return False
+
+
 def _parse_module_scope_and_hooks(rel: str, content: str) -> dict[str, Any]:
     low = rel.lower()
     is_php = low.endswith((".php", ".phtml", ".inc"))
     hooks_reg: set[str] = set()
+    parsed: dict[str, Any] = {"add_action": [], "add_filter": []}
     if is_php:
         parsed = analyze_php_hooks(content)
         for call in (*parsed["add_action"], *parsed["add_filter"]):
             h_name = str(call.get("hook") or "").strip().lower()
             if h_name:
                 hooks_reg.add(h_name)
-    exec_text = _extract_noncomment_text(content, is_php=is_php)
+    stripped, in_str = extract_php_code_segments(content) if is_php else (content, [False] * len(content))
+    exec_text = stripped
     scope_m = _SCOPE_COMMENT_RE.search(content[:2048])
     declared_scope = scope_m.group(1).lower() if scope_m else ""
-    pids: set[int] = {int(m.group(1)) for m in _SCOPE_PID_GUARD_RE.finditer(exec_text) if int(m.group(1)) > 0}
-    for am in _SCOPE_PID_ARRAY_RE.finditer(exec_text):
-        for n in re.findall(r"\b(\d+)\b", am.group(1)):
-            if int(n) > 0:
-                pids.add(int(n))
-    vids: set[int] = {int(m.group(1)) for m in _SCOPE_VID_GUARD_RE.finditer(exec_text) if int(m.group(1)) > 0}
-    cats: set[str] = set()
-    for cm in _SCOPE_CAT_ARRAY_RE.finditer(exec_text):
-        for s in re.findall(r"['\"]([a-z0-9_-]+)['\"]", cm.group(1), re.I):
-            cats.add(s.lower())
-    for ht in re.findall(r"has_term\s*\(\s*['\"]([a-z0-9_-]+)['\"]", exec_text, re.I):
-        cats.add(ht.lower())
+    pids, vids, cats = _collect_scope_guards(stripped, is_php=is_php, in_str=in_str)
     prod_hooks = sorted(hooks_reg & _ALL_PRODUCT_HOOKS)
     inferred_scoped = bool(pids or vids or cats)
-    if declared_scope:
+    unscoped_hook = bool(is_php and prod_hooks and _has_unscoped_hook_callback(stripped, in_str, parsed))
+    if declared_scope == "global" or unscoped_hook:
+        eff_scope = "global"
+    elif declared_scope:
         eff_scope = declared_scope
     elif vids:
         eff_scope = "product_variation"
@@ -345,6 +518,7 @@ def _parse_module_scope_and_hooks(rel: str, content: str) -> dict[str, Any]:
         "variation_ids": sorted(vids),
         "category_slugs": sorted(cats),
         "inferred_scoped": inferred_scoped,
+        "unscoped_global_hook": unscoped_hook,
         "is_global": eff_scope == "global",
     }
 
@@ -378,8 +552,10 @@ def _collect_hook_names_and_raw(
 
 def detect_global_scope_components(
     workspace_files: Mapping[str, str] | None,
+    *,
+    changed_paths: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Return all workspace PHP files whose product hooks apply storewide / globally."""
+    """Return workspace files whose hooks or storewide template overrides apply storewide / globally."""
     if not workspace_files:
         return []
     norm_files = {
@@ -387,25 +563,61 @@ def detect_global_scope_components(
         for rel, txt in iter_source_files(workspace_files)
         if rel.strip().replace("\\", "/").lower() not in _SANDBOX_META_FILES
     }
+    changed_set: set[str] | None = None
+    if changed_paths is not None:
+        changed_set = {
+            str(p or "").strip().replace("\\", "/").lstrip("./").lower()
+            for p in changed_paths
+            if str(p or "").strip()
+        }
+        if not changed_set:
+            return []
     wired_set, _unwired = _resolve_wired_files(norm_files)
     globals_out: list[dict[str, Any]] = []
     for rel, content in sorted(norm_files.items()):
-        if not rel.endswith((".php", ".phtml", ".inc")):
+        if changed_set is not None and rel not in changed_set:
+            continue
+        is_storewide_tpl = rel in _STOREWIDE_TEMPLATE_EXACT or rel.startswith(_STOREWIDE_TEMPLATE_PREFIXES)
+        if not rel.endswith((".php", ".phtml", ".inc")) and not is_storewide_tpl:
             continue
         if rel.startswith("inc/") and rel not in wired_set:
             continue
         meta = _parse_module_scope_and_hooks(rel, content)
-        if meta["product_hooks"] and (meta["is_global"] or not meta["inferred_scoped"]):
+        has_explicit_global = bool(
+            _SCOPE_COMMENT_RE.search(content[:2048] or "") and meta["is_global"]
+        )
+        if has_explicit_global:
+            globals_out.append(
+                {
+                    "path": rel,
+                    "scope": "global",
+                    "hooks": meta["product_hooks"],
+                    "reason": "explicit_global_scope",
+                }
+            )
+        elif meta["product_hooks"] and (
+            meta["is_global"] or meta.get("unscoped_global_hook") or not meta["inferred_scoped"]
+        ):
+            reason = (
+                "unscoped_hook_callback"
+                if meta.get("unscoped_global_hook") and meta["inferred_scoped"]
+                else "missing_product_scope_guard"
+            )
             globals_out.append(
                 {
                     "path": rel,
                     "scope": meta["scope"] or "global",
                     "hooks": meta["product_hooks"],
-                    "reason": (
-                        "explicit_global_scope"
-                        if _SCOPE_COMMENT_RE.search(content[:2048] or "")
-                        else "missing_product_scope_guard"
-                    ),
+                    "reason": reason,
+                }
+            )
+        elif is_storewide_tpl and (not meta["inferred_scoped"] or meta["scope"] in {"", "global"}):
+            globals_out.append(
+                {
+                    "path": rel,
+                    "scope": "global",
+                    "hooks": meta["product_hooks"],
+                    "reason": "storewide_template_override",
                 }
             )
     return globals_out

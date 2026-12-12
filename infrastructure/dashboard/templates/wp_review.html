@@ -506,12 +506,13 @@
         >
           <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
           <input type="hidden" name="work_sha256" value="{{ plan.work_sha256 }}" />
-          {% if staging_deploy and staging_deploy.global_scope_components %}
+          {% set gs_list = global_scope_components or (staging_deploy.global_scope_components if staging_deploy else []) %}
+          {% if gs_list %}
           <div class="az-callout az-callout-warn text-xs" role="alert" data-global-scope-warning="true">
             <span class="mt-0.5 shrink-0">{{ icon('alert-triangle', 'sm') }}</span>
             <div>
               <strong>Global butiksändring:</strong> följande filer påverkar ALLA produkter:
-              {% for comp in staging_deploy.global_scope_components %}<code class="font-mono">{{ comp.path }}</code>{% if not loop.last %}, {% endif %}{% endfor %}.
+              {% for comp in gs_list %}<code class="font-mono">{{ comp.path }}</code>{% if not loop.last %}, {% endif %}{% endfor %}.
             </div>
           </div>
           <label class="flex items-center gap-2 text-xs text-mist-200 cursor-pointer" data-confirm-global-scope-opt="staging-approve">
@@ -690,10 +691,11 @@
             <div>Varning (hög risk): En extra förhandsbackup sparas automatiskt i Ändringsloggen före produktionsdeploy.</div>
           </div>
           {% endif %}
-          {% if staging_deploy and staging_deploy.global_scope_components %}
+          {% set gs_list = global_scope_components or (staging_deploy.global_scope_components if staging_deploy else []) %}
+          {% if gs_list %}
           <div class="az-callout az-callout-warn text-xs" role="alert" data-global-scope-warning="true">
             <span class="mt-0.5 shrink-0">{{ icon('alert-triangle', 'sm') }}</span>
-            <div><strong>Global butiksändring:</strong> påverkar ALLA produkter i produktion.</div>
+            <div><strong>Global butiksändring:</strong> påverkar ALLA produkter i produktion ({% for comp in gs_list %}<code class="font-mono">{{ comp.path }}</code>{% if not loop.last %}, {% endif %}{% endfor %}).</div>
           </div>
           <label class="flex items-center gap-2 text-xs text-mist-200 cursor-pointer" data-confirm-global-scope-opt="promote-prod">
             <input type="checkbox" name="confirm_global_scope" value="1" class="rounded border-ink-600 bg-ink-900" {% if not can_promote_to_prod %}disabled{% endif %} />
@@ -726,7 +728,7 @@
             {% elif last_post_deploy_verification.verdict == 'warn' %}
               {{ ui.status_badge('warn', 'Varning (' ~ (last_post_deploy_verification.target or 'auto') ~ ')') }}
             {% else %}
-              {{ ui.status_badge('err', 'Fel (' ~ (last_post_deploy_verification.target or 'auto') ~ ')') }}
+              {{ ui.status_badge('error', 'Fel (' ~ (last_post_deploy_verification.target or 'auto') ~ ')') }}
             {% endif %}
           {% else %}
             {{ ui.status_badge('neutral', 'Ej körd ännu') }}
@@ -874,7 +876,9 @@
         </div>
       </div>
 
-      {% set can_deploy_live = (staging_approved_exact and not superseded_by) if (is_production_site and staging_first_required) else (plan.status in ['tests_passed', 'staged', 'production_review'] and not superseded_by) %}
+      {% set deploy_live_blocked_by_meta = (is_production_site and (not production_ready or plan.get('promotion_partial') or has_non_code_artifacts)) %}
+      {% set can_deploy_live = ((staging_approved_exact and not superseded_by) if (is_production_site and staging_first_required) else (plan.status in ['tests_passed', 'staged', 'production_review'] and not superseded_by)) and not deploy_live_blocked_by_meta %}
+      {% set gs_list = global_scope_components or (staging_deploy.global_scope_components if staging_deploy else []) %}
       <div class="az-subcard space-y-2.5" data-deploy-live-panel="true">
         <h3 class="text-xs font-semibold uppercase tracking-wider text-oscar-300">2. Kontrollerad deploy med snapshot</h3>
         <p class="az-muted text-xs">Deploy via <strong>Azom Ops Bridge</strong> eller <strong>*-wp-deployer SFTP</strong> med automatiskt före-snapshot i <a class="text-steel-300 hover:underline" href="{{ url_for('wp_changes', site_id=plan.site_id) }}">Ändringsloggen</a>.</p>
@@ -887,25 +891,33 @@
         {% if is_production_site and staging_first_required and not staging_approved_exact %}
         <p class="text-xs text-warn" data-deploy-live-staging-gate="true">Produktionssajt med staging-först aktiv: slutför Steg 2 &amp; Steg 3 i 4-stegsflödet ovan innan produktionsdeploy.</p>
         {% endif %}
-        <form method="post" action="{{ url_for('wp_review_deploy_live', site_id=plan.site_id, plan_id=plan.plan_id) }}" class="flex flex-wrap items-center gap-2">
+        <form method="post" action="{{ url_for('wp_review_deploy_live', site_id=plan.site_id, plan_id=plan.plan_id) }}" class="space-y-2">
           <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
           <input type="hidden" name="base_sha256" value="{{ plan.base_sha256 }}" />
           <input type="hidden" name="work_sha256" value="{{ plan.work_sha256 }}" />
-          <select name="transport_mode" aria-label="Deploy-transport" class="az-select-auto text-xs">
-            <option value="auto" selected>Auto (Bridge / SFTP)</option>
-            <option value="bridge">Azom Ops Bridge</option>
-            <option value="sftp_deploy">*-wp-deployer SFTP</option>
-          </select>
-          <button
-            class="az-btn-oscar az-btn-sm shrink-0"
-            type="submit"
-            data-review-action="deploy-live"
-            {% if not can_deploy_live %}disabled aria-disabled="true"{% endif %}
-            data-confirm="{% if plan.risk == 'high' %}VARNING (hög risk): En extra förhandsbackup sparas automatiskt före deploy. Deploya {{ plan.plan_id }} med automatiskt före-snapshot och hälsokontroll?{% else %}Deploya {{ plan.plan_id }} med automatiskt före-snapshot och hälsokontroll?{% endif %}"
-            data-confirm-title="Deploya med snapshot"
-            data-confirm-ok="Deploya"
-            data-busy-label="Deployar..."
-          >Deploya med snapshot</button>
+          <div class="flex flex-wrap items-center gap-2">
+            <select name="transport_mode" aria-label="Deploy-transport" class="az-select-auto text-xs">
+              <option value="auto" selected>Auto (Bridge / SFTP)</option>
+              <option value="bridge">Azom Ops Bridge</option>
+              <option value="sftp_deploy">*-wp-deployer SFTP</option>
+            </select>
+            <button
+              class="az-btn-oscar az-btn-sm shrink-0"
+              type="submit"
+              data-review-action="deploy-live"
+              {% if not can_deploy_live %}disabled aria-disabled="true"{% endif %}
+              data-confirm="{% if plan.risk == 'high' %}VARNING (hög risk): En extra förhandsbackup sparas automatiskt före deploy. Deploya {{ plan.plan_id }} med automatiskt före-snapshot och hälsokontroll?{% else %}Deploya {{ plan.plan_id }} med automatiskt före-snapshot och hälsokontroll?{% endif %}"
+              data-confirm-title="Deploya med snapshot"
+              data-confirm-ok="Deploya"
+              data-busy-label="Deployar..."
+            >Deploya med snapshot</button>
+          </div>
+          {% if is_production_site and gs_list %}
+          <label class="flex items-center gap-2 text-xs text-mist-200 cursor-pointer" data-confirm-global-scope-opt="deploy-live">
+            <input type="checkbox" name="confirm_global_scope" value="1" class="rounded border-ink-600 bg-ink-900" {% if not can_deploy_live %}disabled{% endif %} />
+            <span>Jag godkänner globala butiksändringar</span>
+          </label>
+          {% endif %}
         </form>
         {% if not can_deploy_live %}
         <p class="text-xs text-warn">

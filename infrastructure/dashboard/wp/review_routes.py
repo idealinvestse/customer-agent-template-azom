@@ -56,6 +56,12 @@ _PROD_UNTOUCHED_ERRORS = frozenset(
         "LiveDeployDisabled",
         "DeployKillSwitchActive",
         "DigestMismatch",
+        "GlobalScopeApprovalRequired",
+        "AcceptanceCriteriaUnmet",
+        "PromotionPartialBlocked",
+        "ProductionNotIsolated",
+        "MultiArtifactPromotionRequired",
+        "NoChange",
     }
 )
 
@@ -149,6 +155,7 @@ def _sanitize_staging_approval(site_id: str, raw: object) -> dict[str, Any]:
         "approved_at": str(raw.get("approved_at") or "").strip()[:40],
         "approved_at_fmt": _fmt_dt(raw.get("approved_at")),
         "note": scrub_posted(site_id, str(raw.get("note") or "").strip())[:500],
+        "global_scope_confirmed": raw.get("global_scope_confirmed") is True,
     }
 
 
@@ -182,6 +189,7 @@ def _sanitize_production_promotion(site_id: str, raw: object) -> dict[str, Any]:
             if re.fullmatch(r"^chg-[a-f0-9]{12}$", str(raw.get("high_risk_backup_change_id") or "").strip())
             else ""
         ),
+        "global_scope_confirmed": raw.get("global_scope_confirmed") is True,
         "global_scope_components": [
             {
                 "path": scrub_posted(site_id, str(g.get("path") or ""))[:120],
@@ -191,36 +199,6 @@ def _sanitize_production_promotion(site_id: str, raw: object) -> dict[str, Any]:
             for g in list(raw.get("global_scope_components") or [])[:10]
             if isinstance(g, dict)
         ],
-    }
-
-
-def _sanitize_post_deploy_verification(site_id: str, raw: object) -> dict[str, Any]:
-    if not isinstance(raw, dict) or not raw:
-        return {}
-    verdict = str(raw.get("verdict") or "").strip().lower()
-    if verdict not in {"passed", "warn", "failed"}:
-        verdict = "warn"
-    raw_http = raw.get("page_http_status")
-    page_http = raw_http if isinstance(raw_http, int) else None
-    return {
-        "verdict": verdict,
-        "target": str(raw.get("target") or "").strip()[:24],
-        "target_site_id": str(raw.get("target_site_id") or "").strip()[:64],
-        "bridge_ok": raw.get("bridge_ok") if isinstance(raw.get("bridge_ok"), bool) else None,
-        "canary_passed": int(raw.get("canary_passed") or 0),
-        "canary_total": int(raw.get("canary_total") or 0),
-        "page_status": str(raw.get("page_status") or "").strip()[:24],
-        "page_http_status": page_http,
-        "page_check_status": str(raw.get("page_check_status") or "").strip()[:32],
-        "change_id": (
-            str(raw.get("change_id") or "").strip()
-            if re.fullmatch(r"^chg-[a-f0-9]{12}$", str(raw.get("change_id") or "").strip())
-            else ""
-        ),
-        "snapshot_recorded": bool(raw.get("snapshot_recorded")),
-        "verified_at": str(raw.get("verified_at") or "").strip()[:40],
-        "verified_at_fmt": _fmt_dt(raw.get("verified_at")),
-        "verified_by": scrub_posted(site_id, str(raw.get("verified_by") or "").strip())[:60],
     }
 
 
@@ -537,13 +515,42 @@ def render_review(
         and not superseded_by
     )
     from ecom_ops.runtime_env import allow_prod_page_publish, staging_first_required
-    from ecom_ops.wp_ops.staging_promotion import StagingPromotionService
+    from ecom_ops.wp_ops.review.workspace_io import ReviewError, workspace_root
+    from ecom_ops.wp_ops.staging_promotion import (
+        StagingPromotionService,
+        _resolve_plan_global_scope_components,
+    )
 
     staging_preflight = StagingPromotionService(
         data_dir=ops.data_dir,
         registry_path=ops.registry_path,
     ).staging_preflight(site_id)
     staging_env_ready = bool(staging_preflight.get("can_push"))
+
+    effective_global_scope_components = list(staging_deploy.get("global_scope_components") or [])
+    has_non_code_artifacts = False
+    if admin or is_human_reviewer:
+        try:
+            ws_root_obj = workspace_root(ops.data_dir, site_id, plan_id)
+            work_dir_obj = ws_root_obj / "work"
+            has_non_code_artifacts = (
+                (work_dir_obj / "page_draft.json").is_file()
+                or (work_dir_obj / "product_edits.json").is_file()
+            )
+            if not effective_global_scope_components:
+                raw_globals = _resolve_plan_global_scope_components(ws_root_obj, plan)
+                effective_global_scope_components = [
+                    {
+                        "path": scrub_posted(site_id, str(g.get("path") or ""))[:120],
+                        "scope": str(g.get("scope") or "global")[:40],
+                        "reason": str(g.get("reason") or "")[:60],
+                    }
+                    for g in raw_globals[:10]
+                    if isinstance(g, dict)
+                ]
+        except (ReviewError, OSError) as exc:
+            _log.debug("Global scope / artifact lookup skipped for %s (%s)", plan_id, type(exc).__name__)
+    production_ready = bool(getattr(reg_site, "production_ready", True) if reg_site is not None else True)
 
     can_deploy_to_staging = bool(
         is_oscar
@@ -617,6 +624,9 @@ def render_review(
             staging_deploy=staging_deploy,
             staging_approval=staging_approval,
             production_promotion=production_promotion,
+            global_scope_components=effective_global_scope_components,
+            has_non_code_artifacts=has_non_code_artifacts,
+            production_ready=production_ready,
             last_post_deploy_verification=_sanitize_post_deploy_verification(
                 site_id, plan.get("last_post_deploy_verification")
             ),
@@ -871,6 +881,10 @@ def register_review_routes(app: Flask) -> None:
             registry_path=ops.registry_path,
         )
 
+        confirm_global_scope = (
+            (request.form.get("confirm_global_scope") or "").strip().lower()
+            in {"1", "true", "yes", "on"}
+        )
         deploy_kwargs: dict[str, Any] = {
             "actor": g.actor["name"],
             "base_sha256": base,
@@ -879,10 +893,11 @@ def register_review_routes(app: Flask) -> None:
             "health_check_fn": _post_deploy_health,
         }
         sig = inspect.signature(orch.deploy_workspace)
-        if "canary_paths" in sig.parameters or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-        ):
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if "canary_paths" in sig.parameters or has_varkw:
             deploy_kwargs["canary_paths"] = canary_paths
+        if "confirm_global_scope" in sig.parameters or has_varkw:
+            deploy_kwargs["confirm_global_scope"] = confirm_global_scope
 
         result = orch.deploy_workspace(
             site_id,

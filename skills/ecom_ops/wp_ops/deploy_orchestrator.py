@@ -8,6 +8,7 @@ either ``azom-ops-bridge`` (``AZOM_WP_BRIDGE_ENABLED=1``) or ``SshDeployTranspor
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import logging
 from pathlib import Path
@@ -32,8 +33,9 @@ from ecom_ops.wp_ops.file_paths import (
     resolve_mu_root_file,
     sha256_digest,
 )
+from ecom_ops.wp_ops.locks import LockTimeout, hold_mutation_locks
 from ecom_ops.wp_ops.models import Site, WpOpsResult, fail_result, ok_result
-from ecom_ops.wp_ops.registry import paired_staging_site
+from ecom_ops.wp_ops.registry import check_production_isolation, paired_staging_site
 from ecom_ops.wp_ops.review.plans import ReviewPlans
 from ecom_ops.wp_ops.review.store import (
     _SANDBOX_ONLY_FILES,
@@ -136,6 +138,9 @@ class DeployOrchestrator:
         batch_id: str | None = None,
         update_plan_status: bool = True,
         extra_metadata: dict[str, Any] | None = None,
+        confirm_global_scope: bool = False,
+        allow_internal_promotion: bool = False,
+        acquire_site_lock: bool = True,
     ) -> WpOpsResult:
         if env_flag("AZOM_WP_DEPLOY_KILL"):
             return fail_result(
@@ -178,6 +183,76 @@ class DeployOrchestrator:
                     live_calls=False,
                 )
 
+        lock_site_id = (
+            resolved_target_site.id
+            if resolved_target_site is not None and resolved_target_site.id
+            else site_id
+        )
+        try:
+            lock_cm = (
+                hold_mutation_locks(
+                    f"site:{lock_site_id}",
+                    timeout=60.0,
+                    lock_dir=self.data_dir / "locks",
+                )
+                if acquire_site_lock
+                else contextlib.nullcontext()
+            )
+            with lock_cm:
+                return self._deploy_workspace_locked(
+                    site_id,
+                    plan_id,
+                    actor=actor,
+                    base_sha256=base_sha256,
+                    work_sha256=work_sha256,
+                    transport_mode=transport_mode,
+                    bridge_client=bridge_client,
+                    deploy_transport=deploy_transport,
+                    health_check_fn=health_check_fn,
+                    dry_run=dry_run,
+                    preflight_dry_run=preflight_dry_run,
+                    canary_paths=canary_paths,
+                    target_site_override=target_site_override,
+                    parent_change_id=parent_change_id,
+                    category_override=category_override,
+                    batch_id=batch_id,
+                    update_plan_status=update_plan_status,
+                    extra_metadata=extra_metadata,
+                    confirm_global_scope=confirm_global_scope,
+                    allow_internal_promotion=allow_internal_promotion,
+                )
+        except LockTimeout as exc:
+            return fail_result(
+                "LockTimeout",
+                exc.message,
+                executed=False,
+                error_kind=exc.error_class,
+            )
+
+    def _deploy_workspace_locked(
+        self,
+        site_id: str,
+        plan_id: str,
+        *,
+        actor: str,
+        base_sha256: str,
+        work_sha256: str,
+        transport_mode: str = "auto",
+        bridge_client: WpBridgeClient | None = None,
+        deploy_transport: SshDeployTransport | None = None,
+        health_check_fn: Any = None,
+        dry_run: bool = False,
+        preflight_dry_run: bool = True,
+        canary_paths: list[str] | None = None,
+        target_site_override: Site | None = None,
+        parent_change_id: str | None = None,
+        category_override: str | None = None,
+        batch_id: str | None = None,
+        update_plan_status: bool = True,
+        extra_metadata: dict[str, Any] | None = None,
+        confirm_global_scope: bool = False,
+        allow_internal_promotion: bool = False,
+    ) -> WpOpsResult:
         with self.plans._locks(site_id, plan_id):
             plan = self.plans._row(site_id, plan_id)
             if plan is None:
@@ -216,9 +291,24 @@ class DeployOrchestrator:
             if missing is not None or plan_site is None:
                 return missing or fail_result("UnknownSite", "Okänd webbplats.", executed=False)
             site = target_site_override if target_site_override is not None else plan_site
+            paired_stg = (
+                paired_staging_site(self.plans._sites(), site.id)
+                if site.environment == "production"
+                else None
+            )
+
+            if target_site_override is None and site.environment == "production":
+                isolated, iso_err, iso_msg = check_production_isolation(site, paired_stg)
+                if not isolated:
+                    return fail_result(
+                        iso_err,
+                        iso_msg,
+                        executed=False,
+                        plan_id=plan_id,
+                        site_id=site.id,
+                    )
 
             if site.environment == "production" and staging_first_required():
-                paired_stg = paired_staging_site(self.plans._sites(), site.id)
                 gate_err = check_staging_approval(
                     plan,
                     expected_staging_site_id=paired_stg.id if paired_stg is not None else "",
@@ -241,6 +331,50 @@ class DeployOrchestrator:
             ]
             if not diff_ops:
                 return fail_result("NoChange", "Inga deployerbara tema-/plugin-ändringar.", executed=False)
+
+            if target_site_override is None and site.environment == "production" and not allow_internal_promotion:
+                from ecom_ops.wp_ops.staging_promotion import (
+                    _check_acceptance_gate,
+                    _promotion_partial_block,
+                    _resolve_plan_global_scope_components,
+                )
+
+                partial_block = _promotion_partial_block(plan, plan_id=plan_id, site_id=site.id)
+                if partial_block is not None:
+                    return partial_block
+                work_dir = root / "work"
+                if (work_dir / "page_draft.json").is_file() or (work_dir / "product_edits.json").is_file():
+                    return fail_result(
+                        "MultiArtifactPromotionRequired",
+                        (
+                            "Arbetsytan innehåller sidutkast eller produktändringar utöver kodfiler. "
+                            "Använd 4-stegs promovering (wp promote eller Dashboard 'Promovera till produktion')."
+                        ),
+                        executed=False,
+                        plan_id=plan_id,
+                        site_id=site.id,
+                    )
+                acc_gate = _check_acceptance_gate(root, work_sha256)
+                if acc_gate is not None:
+                    return acc_gate
+                global_comps = _resolve_plan_global_scope_components(
+                    root,
+                    plan,
+                    changed_paths=[e[1] for e in diff_ops],
+                )
+                if global_comps and not confirm_global_scope:
+                    return fail_result(
+                        "GlobalScopeApprovalRequired",
+                        (
+                            "Arbetsytan innehåller globala butiksändringar som påverkar ALLA produkter. "
+                            "Bekräfta uttryckligen med kryssrutan 'Jag godkänner globala butiksändringar' "
+                            "eller --confirm-global-scope."
+                        ),
+                        executed=False,
+                        plan_id=plan_id,
+                        site_id=site.id,
+                        global_scope_components=global_comps,
+                    )
 
             # In mock mode with no explicit live transport injected, reuse staging LocalTree for staging,
             # or InMemory Bridge when transport_mode=="bridge".

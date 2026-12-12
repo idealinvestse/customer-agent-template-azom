@@ -736,6 +736,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_wp_deploy_live.add_argument(
         "--transport", default="auto", choices=("auto", "bridge", "sftp_deploy")
     )
+    p_wp_deploy_live.add_argument("--confirm-global-scope", action="store_true", dest="confirm_global_scope")
     p_wp_staging_status = wp_sub.add_parser(
         "staging-status",
         help="Inspect paired staging mirror safety, optional component parity, and staging queues",
@@ -2368,6 +2369,7 @@ def _run_cli_command(
                     base_sha256=args.base_sha256,
                     work_sha256=args.work_sha256,
                     transport_mode=args.transport,
+                    confirm_global_scope=bool(args.confirm_global_scope),
                 )
             )
         if cmd == "staging-status":
