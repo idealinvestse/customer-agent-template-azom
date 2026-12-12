@@ -629,6 +629,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Execute rollback (requires Oscar, AZOM_WP_RESTORE_ENABLED=1 in live, and --expected-sha256)",
     )
     p_wp_rollback.add_argument("--expected-sha256", dest="expected_sha256", default="")
+    p_wp_rollback.add_argument(
+        "--allow-drift-override",
+        action="store_true",
+        dest="allow_drift_override",
+        help="Allow Oscar to explicitly override PostChangeDriftDetected on rollback",
+    )
     p_wp_rb_batch = wp_sub.add_parser(
         "rollback-batch",
         help="Preview or execute verified rollback of all Change Vault entries in a batch_id",
@@ -641,6 +647,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="Execute batch rollback (requires Oscar WP_OPS_RESTORE + WP_OPS_ADMIN)",
     )
     p_wp_rb_batch.add_argument("--confirm-batch-id", dest="confirm_batch_id", default="")
+    p_wp_rb_batch.add_argument(
+        "--allow-drift-override",
+        action="store_true",
+        dest="allow_drift_override",
+        help="Allow Oscar to explicitly override PostChangeDriftDetected in batch rollback",
+    )
+    p_wp_reconcile = wp_sub.add_parser(
+        "reconcile",
+        help="Inspect or reconcile an unresolved prepared/write_outcome_unknown Change Vault entry",
+    )
+    p_wp_reconcile.add_argument("--id", default=None, dest="wp_site_id")
+    p_wp_reconcile.add_argument("--change", required=True, dest="change_id")
+    p_wp_reconcile.add_argument(
+        "--execute",
+        action="store_true",
+        help="Persist reconciled state to Change Vault (requires Oscar WP_OPS_ADMIN)",
+    )
+    p_wp_reconcile.add_argument(
+        "--manual-resolution",
+        default="",
+        dest="manual_resolution",
+        choices=("", "applied", "write_failed", "not_applied", "rolled_back"),
+        help="Explicit manual settlement (requires Oscar WP_OPS_RESTORE + WP_OPS_ADMIN)",
+    )
     p_wp_bridge_health = wp_sub.add_parser(
         "bridge-health",
         help="Read companion plugin (azom-ops-bridge) health and multilingual info",
@@ -740,6 +770,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_wp_staging_approve.add_argument("--plan", required=True, dest="plan_id")
     p_wp_staging_approve.add_argument("--work-sha256", required=True, dest="work_sha256")
     p_wp_staging_approve.add_argument("--note", default="")
+    p_wp_staging_approve.add_argument(
+        "--confirm-global-scope",
+        action="store_true",
+        dest="confirm_global_scope",
+        help="Explicitly approve storewide/unscoped product hooks (required when the plan contains global components)",
+    )
     p_wp_staging_reject = wp_sub.add_parser(
         "staging-reject",
         help="Reject a staging wr-* build and return it to sandbox iteration (optional Oscar rollback)",
@@ -761,6 +797,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_wp_promote.add_argument("--plan", required=True, dest="plan_id")
     p_wp_promote.add_argument("--base-sha256", required=True, dest="base_sha256")
     p_wp_promote.add_argument("--work-sha256", required=True, dest="work_sha256")
+    p_wp_promote.add_argument(
+        "--confirm-global-scope",
+        action="store_true",
+        dest="confirm_global_scope",
+        help="Explicitly approve storewide/unscoped product hooks (required when the plan contains global components)",
+    )
     p_wp_promote.add_argument(
         "--transport", default="auto", choices=("auto", "bridge", "sftp_deploy")
     )
@@ -2160,6 +2202,7 @@ def _run_cli_command(
                 wp.preview_change_rollback(site_arg, args.change_id, actor=args.actor)
             )
         if cmd == "rollback":
+            allow_override = bool(getattr(args, "allow_drift_override", False))
             if args.execute:
                 if not args.expected_sha256:
                     parser.error("wp rollback --execute requires --expected-sha256")
@@ -2170,14 +2213,21 @@ def _run_cli_command(
                         args.change_id,
                         actor=args.actor,
                         expected_before_sha256=args.expected_sha256,
+                        allow_drift_override=allow_override,
                     )
                 )
             return _print(
-                wp.preview_change_rollback(site_arg, args.change_id, actor=args.actor)
+                wp.preview_change_rollback(
+                    site_arg,
+                    args.change_id,
+                    actor=args.actor,
+                    allow_drift_override=allow_override,
+                )
             )
         if cmd == "rollback-batch":
             from ecom_ops.wp_ops.rollback_service import ChangeRollbackService
 
+            allow_override = bool(getattr(args, "allow_drift_override", False))
             rsvc = ChangeRollbackService(
                 data_dir=wp.data_dir, registry_path=wp.registry_path
             )
@@ -2188,20 +2238,58 @@ def _run_cli_command(
                         _WpCliError("NotImplemented", "Batch rollback is not available.")
                     )
                 confirm = (args.confirm_batch_id or args.batch_id).strip()
-                return _print(
-                    fn(
-                        site_arg,
-                        args.batch_id,
-                        actor=args.actor,
-                        confirm_batch_id=confirm,
-                    )
-                )
+                rb_kw: dict[str, Any] = {
+                    "actor": args.actor,
+                    "confirm_batch_id": confirm,
+                }
+                if allow_override:
+                    rb_kw["allow_drift_override"] = True
+                return _print(fn(site_arg, args.batch_id, **rb_kw))
             fn = getattr(rsvc, "preview_batch_rollback", None)
             if not callable(fn):
                 return _print(
                     _WpCliError("NotImplemented", "Batch rollback preview is not available.")
                 )
-            return _print(fn(site_arg, args.batch_id, actor=args.actor))
+            prev_kw: dict[str, Any] = {"actor": args.actor}
+            if allow_override:
+                prev_kw["allow_drift_override"] = True
+            return _print(fn(site_arg, args.batch_id, **prev_kw))
+        if cmd == "reconcile":
+            target_site = site_arg
+            if not target_site:
+                from ecom_ops.wp_ops.change_ledger import ChangeLedger
+
+                row = ChangeLedger(data_dir=wp.data_dir).get_change(None, args.change_id)
+                if row is not None:
+                    target_site = str(row.get("site_id") or "")
+            if not target_site:
+                return _print(
+                    _WpCliError("SiteRequired", "reconcile requires --id <site_id>")
+                )
+            manual_res = str(getattr(args, "manual_resolution", "") or "").strip()
+            if args.execute:
+                return _print(
+                    wp.reconcile_write_outcome(
+                        target_site,
+                        args.change_id,
+                        actor=args.actor,
+                        manual_resolution=manual_res,
+                    )
+                )
+            if manual_res:
+                return _print(
+                    _WpCliError(
+                        "InvalidInput",
+                        "--manual-resolution requires --execute.",
+                    )
+                )
+            return _print(
+                wp.inspect_write_outcome(
+                    target_site,
+                    args.change_id,
+                    actor=args.actor,
+                )
+            )
         if cmd == "bridge-health":
             return _print(wp.bridge_health(site_arg, actor=args.actor))
         if cmd == "bridge-capabilities":
@@ -2323,6 +2411,7 @@ def _run_cli_command(
                     work_sha256=args.work_sha256,
                     actor=args.actor,
                     note=args.note or "",
+                    confirm_global_scope=bool(args.confirm_global_scope),
                 )
             )
         if cmd == "staging-reject":
@@ -2352,6 +2441,7 @@ def _run_cli_command(
                     actor=args.actor,
                     transport_mode=args.transport,
                     publish_page=bool(args.publish_page),
+                    confirm_global_scope=bool(args.confirm_global_scope),
                 )
             )
         if cmd == "plugins-inventory":

@@ -685,13 +685,23 @@ class WpOpsService:
         return WpOpsResult(ok=True, message="changes", data={"changes": rows, "live_calls": False})
 
     def preview_change_rollback(
-        self, site_id: str, change_id: str, *, actor: str
+        self,
+        site_id: str,
+        change_id: str,
+        *,
+        actor: str,
+        allow_drift_override: bool = False,
     ) -> dict[str, Any]:
         from ecom_ops.wp_ops.rollback_service import ChangeRollbackService
 
         return ChangeRollbackService(
             data_dir=self.data_dir, registry_path=self.registry_path
-        ).preview_rollback(site_id, change_id, actor=actor)
+        ).preview_rollback(
+            site_id,
+            change_id,
+            actor=actor,
+            allow_drift_override=allow_drift_override,
+        )
 
     def execute_change_rollback(
         self,
@@ -701,6 +711,7 @@ class WpOpsService:
         actor: str,
         expected_before_sha256: str,
         dry_run: bool = False,
+        allow_drift_override: bool = False,
     ) -> WpOpsResult:
         from ecom_ops.wp_ops.rollback_service import ChangeRollbackService
 
@@ -712,6 +723,77 @@ class WpOpsService:
             actor=actor,
             expected_before_sha256=expected_before_sha256,
             dry_run=dry_run,
+            allow_drift_override=allow_drift_override,
+        )
+
+    def inspect_write_outcome(self, site_id: str, change_id: str, *, actor: str) -> dict[str, Any]:
+        """Read-only classification of an uncertain write / interrupted rollback (WP_OPS_READ)."""
+        from ecom_ops.wp_ops.rollback_service import ChangeRollbackService
+
+        return ChangeRollbackService(
+            data_dir=self.data_dir, registry_path=self.registry_path
+        ).inspect_write_outcome(site_id, change_id, actor=actor)
+
+    def reconcile_write_outcome(
+        self,
+        site_id: str,
+        change_id: str,
+        *,
+        actor: str,
+        manual_resolution: str = "",
+    ) -> dict[str, Any]:
+        """Persist reconciliation of an uncertain write / interrupted rollback (WP_OPS_ADMIN, locked)."""
+        from ecom_ops.wp_ops.rollback_service import ChangeRollbackService
+
+        return ChangeRollbackService(
+            data_dir=self.data_dir, registry_path=self.registry_path
+        ).reconcile_write_outcome(
+            site_id,
+            change_id,
+            actor=actor,
+            manual_resolution=manual_resolution,
+        )
+
+    def preview_batch_rollback(
+        self,
+        site_id: str,
+        batch_id: str,
+        *,
+        actor: str,
+        allow_drift_override: bool = False,
+    ) -> dict[str, Any]:
+        from ecom_ops.wp_ops.rollback_service import ChangeRollbackService
+
+        return ChangeRollbackService(
+            data_dir=self.data_dir, registry_path=self.registry_path
+        ).preview_batch_rollback(
+            site_id,
+            batch_id,
+            actor=actor,
+            allow_drift_override=allow_drift_override,
+        )
+
+    def execute_batch_rollback(
+        self,
+        site_id: str,
+        batch_id: str,
+        *,
+        actor: str,
+        confirm_batch_id: str,
+        dry_run: bool = False,
+        allow_drift_override: bool = False,
+    ) -> dict[str, Any]:
+        from ecom_ops.wp_ops.rollback_service import ChangeRollbackService
+
+        return ChangeRollbackService(
+            data_dir=self.data_dir, registry_path=self.registry_path
+        ).execute_batch_rollback(
+            site_id,
+            batch_id,
+            actor=actor,
+            confirm_batch_id=confirm_batch_id,
+            dry_run=dry_run,
+            allow_drift_override=allow_drift_override,
         )
 
     def deploy_ssh_settings(self, site_id: str, *, actor: str) -> WpOpsResult:
@@ -1943,6 +2025,8 @@ class WpOpsService:
         actor: str,
         transport_mode: str = "auto",
         page_status: str = "publish",
+        allow_status_downgrade: bool = False,
+        require_acceptance_criteria: bool = False,
         bridge_client: Any = None,
         deploy_transport: Any = None,
         wp_client: Any = None,
@@ -1958,6 +2042,8 @@ class WpOpsService:
             actor=actor,
             transport_mode=transport_mode,
             page_status=page_status,
+            allow_status_downgrade=allow_status_downgrade,
+            require_acceptance_criteria=require_acceptance_criteria,
             bridge_client=bridge_client,
             deploy_transport=deploy_transport,
             wp_client=wp_client,
@@ -1974,6 +2060,7 @@ class WpOpsService:
         work_sha256: str,
         actor: str,
         note: str = "",
+        confirm_global_scope: bool = False,
     ) -> WpOpsResult:
         return self._staging_promotion().approve_staging_review(
             site_id,
@@ -1981,6 +2068,7 @@ class WpOpsService:
             work_sha256=work_sha256,
             actor=actor,
             note=note,
+            confirm_global_scope=confirm_global_scope,
         )
 
     def reject_staging_review(
@@ -2020,6 +2108,8 @@ class WpOpsService:
         actor: str,
         transport_mode: str = "auto",
         publish_page: bool = False,
+        allow_status_downgrade: bool = False,
+        confirm_global_scope: bool = False,
         bridge_client: Any = None,
         deploy_transport: Any = None,
         wp_client: Any = None,
@@ -2035,6 +2125,8 @@ class WpOpsService:
             actor=actor,
             transport_mode=transport_mode,
             publish_page=publish_page,
+            allow_status_downgrade=allow_status_downgrade,
+            confirm_global_scope=confirm_global_scope,
             bridge_client=bridge_client,
             deploy_transport=deploy_transport,
             wp_client=wp_client,
@@ -2051,6 +2143,8 @@ class WpOpsService:
         target: str = "auto",
         actor: str,
         bridge_client: Any = None,
+        woo_client: Any = None,
+        allow_cache_flush: bool = True,
     ) -> WpOpsResult:
         return self._staging_promotion().verify_deployment(
             site_id,
@@ -2058,4 +2152,6 @@ class WpOpsService:
             target=target,
             actor=actor,
             bridge_client=bridge_client,
+            woo_client=woo_client,
+            allow_cache_flush=allow_cache_flush,
         )

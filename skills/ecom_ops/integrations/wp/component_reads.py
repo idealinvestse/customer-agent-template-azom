@@ -42,9 +42,22 @@ def wp_client_for_site(
     ``wp_client_from_env(use_mock=False)`` if ``fallback_to_env`` is True;
     otherwise returns ``None``.
     """
-    from ecom_ops.integrations.wordpress import WordPressClient, wp_client_from_env
+    from ecom_ops.integrations.wordpress import (
+        InMemoryWpTransport,
+        WordPressClient,
+        wp_client_from_env,
+    )
 
     if use_mock is True:
+        is_staging = (
+            site is not None
+            and str(getattr(site, "environment", "") or "").strip().lower() == "staging"
+        )
+        if (not fallback_to_env) or is_staging:
+            return WordPressClient(
+                base_url=str(site.canonical_url) if site and site.canonical_url else "https://mock.local",
+                transport=InMemoryWpTransport(),
+            )
         return wp_client_from_env(
             base_url=str(site.canonical_url) if site and site.canonical_url else None,
             use_mock=True,

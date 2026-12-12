@@ -10,11 +10,14 @@ WooCommerce REST). Staging mirrors use isolated credentials and safety verificat
 
 from __future__ import annotations
 
+import base64
+import binascii
 import contextlib
 import functools
+import hashlib
+import json
 import logging
 import re
-import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
@@ -46,9 +49,28 @@ from ecom_ops.security import transliterate_nordic_slug
 from ecom_ops.wp_ops.change_ledger import ChangeLedger, record_high_risk_pre_backup
 from ecom_ops.wp_ops.config import data_dir_path, is_mock_mode
 from ecom_ops.wp_ops.deploy_orchestrator import DeployOrchestrator, live_deploy_enabled
+from ecom_ops.wp_ops.direct_write_policy import (
+    DirectWritePolicyError,
+    SnapshotRequiredError,
+    _extract_client_base_url,
+    _is_monkeypatched,
+    accepts_kwarg,
+    build_verified_site_context,
+    extract_wp_item_snapshot_fields,
+    guard_unresolved_target_writes,
+    is_definitive_write_rejection,
+    reconcile_product_write_exception,
+    reconcile_wp_write_exception,
+    validate_required_snapshot,
+    validate_wp_item_snapshot,
+    verify_client_url_binding,
+    verify_independent_product_readback,
+    verify_independent_wp_readback,
+    verify_product_fields,
+)
 from ecom_ops.wp_ops.file_policy import is_safe_pure_css_file
 from ecom_ops.wp_ops.html_sanitize import sanitize_page_draft_html
-from ecom_ops.wp_ops.locks import LockTimeout
+from ecom_ops.wp_ops.locks import LockTimeout, hold_mutation_locks
 from ecom_ops.wp_ops.models import (
     Site,
     WpOpsResult,
@@ -58,6 +80,7 @@ from ecom_ops.wp_ops.models import (
 )
 from ecom_ops.wp_ops.pii import contains_real_pii
 from ecom_ops.wp_ops.registry import (
+    check_production_isolation,
     load_sites,
     paired_production_site,
     paired_staging_site,
@@ -82,35 +105,13 @@ _PROMOTION_LOCK_TIMEOUT_S = 120.0
 _PARTIAL_BLOCKED = "blocked"
 _LOG = logging.getLogger(__name__)
 _PARTIAL_RESOLVED = "resolved"
-_EXEC_LOCKS: dict[str, threading.Lock] = {}
-_EXEC_LOCK_GUARD = threading.Lock()
-
-
-def _exec_lock(key: str) -> threading.Lock:
-    with _EXEC_LOCK_GUARD:
-        lock = _EXEC_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _EXEC_LOCKS[key] = lock
-        return lock
 
 
 @contextlib.contextmanager
 def _hold_promotion_locks(*keys: str) -> Iterator[None]:
     """Acquire outer promotion execution locks in deterministic order (never nests inside PlanStore locks)."""
-    ordered = sorted({k for k in keys if k})
-    acquired: list[threading.Lock] = []
-    deadline = time.monotonic() + _PROMOTION_LOCK_TIMEOUT_S
-    try:
-        for key in ordered:
-            lock = _exec_lock(key)
-            if not lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
-                raise LockTimeout()
-            acquired.append(lock)
+    with hold_mutation_locks(*keys, timeout=_PROMOTION_LOCK_TIMEOUT_S):
         yield
-    finally:
-        for lock in reversed(acquired):
-            lock.release()
 
 
 def _lock_timeout_guard(fn: Callable[..., WpOpsResult]) -> Callable[..., WpOpsResult]:
@@ -131,15 +132,64 @@ def _attach_partial_state(
     applied_change_ids: list[str],
     *,
     live_calls: bool,
+    item_outcomes: list[dict[str, Any]] | None = None,
+    batch_id: str | None = None,
+    target_site_id: str | None = None,
 ) -> WpOpsResult:
     data = dict(res.data or {})
     data["partial_applied_change_ids"] = list(applied_change_ids)
     if applied_change_ids:
         data["executed"] = True
         data["applied_change_ids"] = list(applied_change_ids)
+    if item_outcomes is not None:
+        outcomes = [dict(row) for row in item_outcomes]
+        data["item_outcomes"] = outcomes
+        data["total_planned_count"] = len(outcomes)
+        data["applied_count"] = sum(1 for row in outcomes if row.get("status") == "applied")
+    if batch_id:
+        data["batch_id"] = str(batch_id)
+    if target_site_id:
+        data["target_site_id"] = str(target_site_id)
     if live_calls:
         data["live_calls"] = True
     return WpOpsResult(False, res.message, data)
+
+
+def _finalize_item_outcomes(
+    planned_items: list[dict[str, Any]],
+    recorded: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Expand recorded execution outcomes to cover every planned item in order."""
+    by_ref: dict[str, dict[str, Any]] = {}
+    extra: list[dict[str, Any]] = []
+    for row in recorded:
+        ref = str(row.get("target_ref") or "")
+        if ref and ref not in by_ref:
+            by_ref[ref] = dict(row)
+        else:
+            extra.append(dict(row))
+    out: list[dict[str, Any]] = []
+    for plan_item in planned_items:
+        ref = str(plan_item.get("target_ref") or "")
+        matched = by_ref.pop(ref, None)
+        if matched is not None:
+            out.append(matched)
+        else:
+            out.append(
+                {
+                    "kind": str(plan_item.get("kind") or ""),
+                    "target_ref": ref,
+                    "label": str(plan_item.get("label") or ref),
+                    "status": "not_attempted",
+                    "change_id": "",
+                    "error_class": "",
+                }
+            )
+    if by_ref:
+        out.extend(by_ref.values())
+    if extra:
+        out.extend(extra)
+    return out
 
 
 def _promotion_partial_block(plan: dict[str, Any], *, plan_id: str, site_id: str) -> WpOpsResult | None:
@@ -172,7 +222,7 @@ def _normalize_price(raw: Any) -> str:
 
 
 def _extract_woo_product_updates(raw_edits: dict[str, Any]) -> list[dict[str, Any]]:
-    """Normalize ``work/product_edits.json`` into a list of WooCommerce update specs."""
+    """Normalize ``work/product_edits.json`` into a list of WooCommerce REST update specs."""
     rows: list[dict[str, Any]] = []
     if isinstance(raw_edits.get("products"), list):
         candidates = [item for item in raw_edits["products"] if isinstance(item, dict)]
@@ -192,10 +242,13 @@ def _extract_woo_product_updates(raw_edits: dict[str, Any]) -> list[dict[str, An
             norm = _normalize_price(item["regular_price"])
             if norm:
                 fields["regular_price"] = norm
-        elif item.get("price") is not None:
-            norm = _normalize_price(item["price"])
-            if norm:
-                fields["regular_price"] = norm
+        if item.get("sale_price") is not None:
+            if str(item["sale_price"]).strip() == "":
+                fields["sale_price"] = ""
+            else:
+                norm_sale = _normalize_price(item["sale_price"])
+                if norm_sale:
+                    fields["sale_price"] = norm_sale
         if item.get("stock_quantity") is not None:
             raw_qty = item["stock_quantity"]
             if isinstance(raw_qty, bool):
@@ -216,16 +269,46 @@ def _extract_woo_product_updates(raw_edits: dict[str, Any]) -> list[dict[str, An
             {
                 "product_id": item.get("product_id"),
                 "product_path": str(item.get("product_path") or ""),
+                "sku": str(item.get("sku") or item.get("expected_sku") or "").strip(),
+                "expected_slug": str(item.get("expected_slug") or "").strip(),
+                "expected_name": str(item.get("expected_name") or "").strip(),
+                "expected_before_sha256": str(item.get("expected_before_sha256") or "").strip(),
                 "fields": fields,
             }
         )
     return rows
 
 
+def _collect_workspace_code_files(work_dir: Path) -> dict[str, str]:
+    """Read non-sandbox code and template text files under ``work_dir`` for coverage verification."""
+    out: dict[str, str] = {}
+    if not work_dir.is_dir():
+        return out
+    allowed_exts = (".php", ".phtml", ".inc", ".html", ".css", ".json")
+    for p in sorted(work_dir.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(work_dir).as_posix()
+        if rel in _SANDBOX_ONLY_FILES or not rel.lower().endswith(allowed_exts):
+            continue
+        try:
+            raw = p.read_bytes()
+        except OSError:
+            continue
+        if len(raw) > 256 * 1024 or b"\x00" in raw:
+            continue
+        out[rel] = raw.decode("utf-8", errors="replace")
+    return out
+
+
 def _validate_product_edits(
     raw_edits: dict[str, Any],
+    *,
+    workspace_files: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]] | None, WpOpsResult | None]:
-    """Validate PII and parse WooCommerce product updates before any remote mutation."""
+    """Validate PII, deploy-coverage, commercial price clarity, and Woo REST specs before mutation."""
+    from ecom_ops.wp_ops.woo_dev_engine import analyze_product_edits_coverage
+
     if contains_real_pii(raw_edits):
         return None, fail_result(
             "RealPiiRefused",
@@ -240,7 +323,33 @@ def _validate_product_edits(
             "product_edits.json innehåller ogiltiga fältvärden (t.ex. stock_quantity måste vara ett heltal).",
             executed=False,
         )
-    if not specs:
+    cov = analyze_product_edits_coverage(raw_edits, workspace_files=workspace_files)
+    ambiguous_prices = list(cov.get("ambiguous_price_fields") or [])
+    if ambiguous_prices:
+        return None, fail_result(
+            "AmbiguousDisplayPrice",
+            (
+                f"Fältet {', '.join(ambiguous_prices)} i product_edits.json är endast ett visuellt visningspris "
+                "och ändrar INTE WooCommerce regular_price. Använd 'regular_price'/'sale_price' för "
+                "kommersiell prisändring eller lägg till en woocommerce_get_price_html-hook i arbetsytan "
+                "med wp_workspace_hook_extension(preset='product_display_price')."
+            ),
+            executed=False,
+            ambiguous_fields=ambiguous_prices,
+        )
+    unmapped = list(cov.get("unmapped_preview_fields") or [])
+    if unmapped:
+        return None, fail_result(
+            "UnmappedPreviewEdits",
+            (
+                f"Visuella förhandsgranskningsfält i product_edits.json saknar deployerbar "
+                f"kodartifakt: {', '.join(unmapped)}. Generera deploybara hooks/mallar med "
+                "wp_workspace_hook_extension och verifiera med wp_verify_deploy_coverage före staging."
+            ),
+            executed=False,
+            unmapped_fields=unmapped,
+        )
+    if not specs and not cov.get("covered_visual_fields"):
         return None, fail_result(
             "InvalidProductEdits",
             "product_edits.json innehåller inga tillåtna WooCommerce-fält.",
@@ -249,9 +358,13 @@ def _validate_product_edits(
     return specs, None
 
 
+_PAGE_TARGET_MODES = frozenset({"auto", "create_new", "update_existing", "review_copy"})
+_PAGE_SHA_RE = re.compile(r"^[a-f0-9]{64}$")
+
+
 def _prepare_sanitized_page_draft(
     draft: dict[str, Any], target_site: Site
-) -> tuple[dict[str, str] | None, WpOpsResult | None]:
+) -> tuple[dict[str, Any] | None, WpOpsResult | None]:
     """Validate, sanitize HTML/CSS, and verify zero real PII for ``work/page_draft.json``."""
     from ecom_ops.integrations.wp_live_preview import _STATIC_ASSET_HOSTS, _allowed_site_hosts
 
@@ -265,6 +378,37 @@ def _prepare_sanitized_page_draft(
     raw_body = str(draft.get("body_html") or "")
     page_css = str(draft.get("page_css") or "")
     page_template = str(draft.get("page_template") or "").strip()[:120]
+    raw_mode = str(draft.get("target_mode") or "auto").strip().lower()
+    if raw_mode not in _PAGE_TARGET_MODES:
+        return None, fail_result(
+            "InvalidDraft",
+            f"Ogiltigt target_mode i page_draft.json: {raw_mode!r}",
+            executed=False,
+        )
+    target_page_id: int | None = None
+    raw_tpid = draft.get("target_page_id")
+    if raw_tpid is not None and str(raw_tpid).strip() != "":
+        if isinstance(raw_tpid, bool):
+            return None, fail_result("InvalidDraft", "target_page_id måste vara ett heltal.", executed=False)
+        try:
+            parsed_tpid = int(raw_tpid)
+        except (TypeError, ValueError):
+            return None, fail_result("InvalidDraft", "target_page_id måste vara ett heltal.", executed=False)
+        if parsed_tpid <= 0:
+            return None, fail_result("InvalidDraft", "target_page_id måste vara större än 0.", executed=False)
+        target_page_id = parsed_tpid
+
+    expected_before_sha = str(draft.get("expected_before_sha256") or "").strip().lower()
+    if expected_before_sha and _PAGE_SHA_RE.fullmatch(expected_before_sha) is None:
+        return None, fail_result(
+            "InvalidDraft",
+            "expected_before_sha256 i page_draft.json måste vara 64 hex-tecken.",
+            executed=False,
+        )
+    preserve_existing_meta = bool(draft.get("preserve_existing_meta", True))
+    clear_page_css = bool(draft.get("clear_page_css", False))
+    clear_page_template = bool(draft.get("clear_page_template", False))
+    allow_status_downgrade = bool(draft.get("allow_status_downgrade", False))
     synthetic_ctx = (
         draft.get("synthetic_context") if isinstance(draft.get("synthetic_context"), dict) else {}
     )
@@ -312,6 +456,13 @@ def _prepare_sanitized_page_draft(
         "slug": slug,
         "page_css": page_css.strip(),
         "page_template": page_template,
+        "target_mode": raw_mode,
+        "target_page_id": target_page_id,
+        "expected_before_sha256": expected_before_sha,
+        "preserve_existing_meta": preserve_existing_meta,
+        "clear_page_css": clear_page_css,
+        "clear_page_template": clear_page_template,
+        "allow_status_downgrade": allow_status_downgrade,
         "sanitized_body": sanitized_body,
         "gutenberg_html": gutenberg_html,
         "gutenberg_body_only": gutenberg_body_only,
@@ -339,6 +490,130 @@ def _compute_manifest_parity(
         "changed_files": changed,
         "truncated": bool(prod_manifest.get("truncated") or staging_manifest.get("truncated")),
     }
+
+
+def _collect_bridge_readback_verification(
+    target_site: Site,
+    bc: WpBridgeClient | None,
+    code_ops: list[tuple[str, str, bytes | None, bool]],
+    *,
+    component_kind: str,
+    component_slug: str,
+    page_after_sha256: str = "",
+    product_results: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Independently read back written code/page/product artifacts from ``target_site``."""
+    checked: list[dict[str, Any]] = []
+    if bc is not None and code_ops and component_kind and component_slug:
+        snap_kind = (
+            "theme_file"
+            if component_kind == "theme"
+            else ("mu_plugin_file" if component_kind == "mu_plugin" else "plugin_file")
+        )
+        for op, rel, new_bytes, _in_base in code_ops[:30]:
+            if op == "delete" or new_bytes is None:
+                continue
+            expected_sha = hashlib.sha256(new_bytes).hexdigest()
+            actual_sha = ""
+            matched = False
+            try:
+                if hasattr(bc, "get_snapshot"):
+                    rb = bc.get_snapshot(kind=snap_kind, slug=component_slug, path=rel)
+                    if isinstance(rb, dict) and rb.get("exists") is not False:
+                        raw_b64 = str(rb.get("content") or "")
+                        raw_b = base64.b64decode(raw_b64, validate=True)
+                        actual_sha = hashlib.sha256(raw_b).hexdigest()
+                        reported_sha = str(rb.get("sha256") or "")
+                        matched = (
+                            bool(rb.get("exists", True))
+                            and actual_sha == expected_sha
+                            and (not reported_sha or reported_sha == actual_sha)
+                        )
+                elif hasattr(bc, "read_file"):
+                    rb = bc.read_file(component_kind, component_slug, rel)
+                    raw_txt = rb.get("content") if isinstance(rb, dict) else ""
+                    if isinstance(raw_txt, str):
+                        actual_sha = hashlib.sha256(raw_txt.encode("utf-8")).hexdigest()
+                        matched = actual_sha == expected_sha
+            except (BridgeError, OSError, ValueError, binascii.Error):
+                actual_sha = ""
+                matched = False
+            checked.append(
+                {
+                    "path": rel,
+                    "expected_sha256": expected_sha,
+                    "actual_sha256": actual_sha,
+                    "matched": matched,
+                }
+            )
+
+    bundle_parts = [f"{r['path']}:{r['actual_sha256']}" for r in sorted(checked, key=lambda x: x["path"])]
+    if page_after_sha256:
+        bundle_parts.append(f"page:{page_after_sha256}")
+    for pr in list(product_results or ()):
+        if isinstance(pr, dict) and pr.get("product_id"):
+            bundle_parts.append(f"product:{pr.get('product_id')}:{pr.get('after_fields_sha256') or pr.get('verified')}")
+    bundle_sha256 = hashlib.sha256("\n".join(bundle_parts).encode("utf-8")).hexdigest() if bundle_parts else ""
+    files_ok = all(item["matched"] for item in checked) if checked else None
+    return {
+        "evidence_source": "bridge_readback",
+        "site_id": target_site.id,
+        "files_checked": len(checked),
+        "files_matched": files_ok,
+        "checked_files": checked,
+        "page_after_sha256": page_after_sha256,
+        "bundle_sha256": bundle_sha256,
+    }
+
+
+def _check_acceptance_gate(
+    root: Path,
+    work_sha256: str,
+    *,
+    require_acceptance_criteria: bool = False,
+) -> WpOpsResult | None:
+    """Enforce persisted acceptance verification when run or when explicitly required."""
+    acc_path = root / "artifacts" / "acceptance_verification.json"
+    if acc_path.is_symlink() or not acc_path.is_file():
+        if require_acceptance_criteria:
+            return fail_result(
+                "AcceptanceCriteriaUnmet",
+                "Acceptanskriterier har inte verifierats (kör wp_verify_acceptance_criteria före staging).",
+                executed=False,
+                blocking_reasons=["acceptance_not_verified"],
+            )
+        return None
+    try:
+        doc = json.loads(acc_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return fail_result(
+            "AcceptanceCriteriaUnmet",
+            "Acceptansverifiering i arbetsytan är korrupt eller oläsbar.",
+            executed=False,
+            blocking_reasons=["acceptance_unreadable"],
+        )
+    if not isinstance(doc, dict):
+        return fail_result(
+            "AcceptanceCriteriaUnmet",
+            "Acceptansverifiering saknar giltigt format.",
+            executed=False,
+            blocking_reasons=["acceptance_invalid"],
+        )
+    if str(doc.get("work_sha256") or "") != work_sha256:
+        return fail_result(
+            "AcceptanceCriteriaUnmet",
+            "Acceptansverifieringen gäller en äldre arbetsyterevision — kör om wp_verify_acceptance_criteria.",
+            executed=False,
+            blocking_reasons=["acceptance_stale_revision"],
+        )
+    if doc.get("ready_for_staging") is not True:
+        return fail_result(
+            "AcceptanceCriteriaUnmet",
+            "Alla acceptanskriterier är inte uppfyllda ännu.",
+            executed=False,
+            blocking_reasons=list(doc.get("blocking_reasons") or ["acceptance_criteria_failed"]),
+        )
+    return None
 
 
 def _staging_unprovisioned_details(
@@ -424,16 +699,31 @@ class StagingPromotionService:
         live_calls: bool,
         actor: str,
         locked_plan: dict[str, Any] | None = None,
+        item_outcomes: list[dict[str, Any]] | None = None,
+        batch_id: str | None = None,
+        target_site_id: str | None = None,
     ) -> WpOpsResult:
         """Fail a promotion; persist ``promotion_partial`` when production was already written."""
-        failed = _attach_partial_state(res, change_ids, live_calls=live_calls)
+        failed = _attach_partial_state(
+            res,
+            change_ids,
+            live_calls=live_calls,
+            item_outcomes=item_outcomes,
+            batch_id=batch_id,
+            target_site_id=target_site_id,
+        )
         data = dict(failed.data or {})
         if not (change_ids or data.get("executed") is True):
             return failed
-        marker = {
+        marker: dict[str, Any] = {
             "state": _PARTIAL_BLOCKED,
             "error_class": str(data.get("error_class") or "PromotionFailed"),
             "change_ids": list(change_ids),
+            "batch_id": str(batch_id or ""),
+            "target_site_id": str(target_site_id or ""),
+            "item_outcomes": list(data.get("item_outcomes") or []),
+            "applied_count": int(data.get("applied_count") or 0),
+            "total_planned_count": int(data.get("total_planned_count") or 0),
             "failed_at": self._now().isoformat(),
             "failed_by": actor,
         }
@@ -461,6 +751,7 @@ class StagingPromotionService:
                 "plan_id": plan_id,
                 "error_class": marker["error_class"],
                 "promotion_partial": True,
+                "batch_id": str(batch_id or ""),
                 "change_ids": list(change_ids),
             },
         )
@@ -644,36 +935,68 @@ class StagingPromotionService:
 
     def _wp_for(self, site: Site, override: Any = None) -> Any:
         if override is not None:
+            if _extract_client_base_url(override):
+                verify_client_url_binding(override, site)
             return override
         if self.wp_client_factory is not None:
-            return self.wp_client_factory(site)
+            client = self.wp_client_factory(site)
+            if client is not None and _extract_client_base_url(client):
+                verify_client_url_binding(client, site)
+            return client
+        ctx = build_verified_site_context(site)
         if is_mock_mode():
             from ecom_ops.integrations import wp_client_from_env
+            from ecom_ops.integrations.wp import component_reads as comp_mod
 
+            if _is_monkeypatched(
+                comp_mod.wp_client_for_site,
+                "ecom_ops.integrations.wp.component_reads",
+                "wp_client_for_site",
+            ):
+                return ctx.wp_client(use_mock=True)
             return wp_client_from_env(base_url=str(site.canonical_url), use_mock=True)
-        from ecom_ops.integrations.wp.component_reads import wp_client_for_site
-
-        return wp_client_for_site(site, fallback_to_env=(site.environment != "staging"))
+        return ctx.wp_client(use_mock=False)
 
     def _woo_for(self, site: Site, override: Any = None) -> Any:
         if override is not None:
+            if _extract_client_base_url(override):
+                verify_client_url_binding(override, site)
             return override
         if self.woo_client_factory is not None:
-            return self.woo_client_factory(site)
-        from ecom_ops.integrations.wp.component_reads import woo_client_for_site
-
-        return woo_client_for_site(
-            site,
-            use_mock=is_mock_mode(),
-            fallback_to_env=(site.environment != "staging"),
-        )
+            client = self.woo_client_factory(site)
+            if client is not None and _extract_client_base_url(client):
+                verify_client_url_binding(client, site)
+            return client
+        ctx = build_verified_site_context(site)
+        return ctx.woo_client(use_mock=is_mock_mode())
 
     def _resolve_product_id(self, woo: Any, spec: dict[str, Any]) -> str:
         pid = spec.get("product_id")
         if pid is not None and str(pid).strip():
             return str(pid).strip()
+        sku = str(spec.get("sku") or "").strip()
+        if sku:
+            candidates: list[dict[str, Any]] = []
+            try:
+                rows = woo.list_products(per_page=20, search=sku)
+                if isinstance(rows, list):
+                    candidates.extend(r for r in rows if isinstance(r, dict))
+            except Exception as exc:
+                _LOG.debug("Woo SKU search fallback (%s)", type(exc).__name__)
+            for prod in candidates:
+                if str(prod.get("sku") or "").strip().lower() == sku.lower():
+                    return str(prod.get("id") or "")
+            try:
+                all_rows = woo.list_products(per_page=100, status="any")
+            except TypeError:
+                all_rows = woo.list_products(per_page=100)
+            except Exception:
+                all_rows = []
+            for prod in all_rows or []:
+                if isinstance(prod, dict) and str(prod.get("sku") or "").strip().lower() == sku.lower():
+                    return str(prod.get("id") or "")
         path = str(spec.get("product_path") or "").strip().strip("/")
-        slug = path.rsplit("/", 1)[-1] if path else ""
+        slug = str(spec.get("expected_slug") or "").strip() or (path.rsplit("/", 1)[-1] if path else "")
         if slug:
             try:
                 rows = woo.list_products(per_page=20, slug=slug)
@@ -684,37 +1007,66 @@ class StagingPromotionService:
                     return str(prod.get("id") or "")
         return ""
 
-    def _apply_page_draft(
+    def _preflight_page_draft(
         self,
         *,
         target_site: Site,
         plan_id: str,
-        plan_site_id: str,
-        draft_data: dict[str, str],
+        draft_data: dict[str, Any],
         status: str,
-        actor: str,
         existing_page_id: int | None,
         allow_prod_publish_flag: bool,
-        category: str,
-        parent_change_id: str | None,
+        allow_status_downgrade: bool,
+        pinned_before_sha256: str,
         bridge_client: WpBridgeClient | None,
-        wp_client: Any,
     ) -> tuple[dict[str, Any] | None, WpOpsResult | None]:
-        req_id = f"pg-{uuid.uuid4().hex[:10]}"
-        if bridge_client is not None:
+        """Inspect target page via dry-run and enforce create/update/downgrade/drift locks."""
+        target_mode = str(draft_data.get("target_mode") or "create_new").strip().lower()
+        effective_slug = str(draft_data.get("slug") or "").strip()
+        target_pid = existing_page_id or draft_data.get("target_page_id")
+        effective_allow_downgrade = bool(
+            allow_status_downgrade or draft_data.get("allow_status_downgrade", False)
+        )
+        explicit_before_sha = str(
+            draft_data.get("expected_before_sha256") or pinned_before_sha256 or ""
+        ).strip().lower()
+        preserve_meta = bool(draft_data.get("preserve_existing_meta", True))
+        clear_css = bool(draft_data.get("clear_page_css", False))
+        clear_tpl = bool(draft_data.get("clear_page_template", False))
+
+        if bridge_client is None or not isinstance(bridge_client, WpBridgeClient):
+            send_css: str | None = (
+                draft_data["page_css"] if (draft_data.get("page_css") or clear_css or not preserve_meta) else None
+            )
+            send_tpl: str | None = (
+                draft_data["page_template"]
+                if (draft_data.get("page_template") or clear_tpl or not preserve_meta)
+                else None
+            )
+            return {
+                "effective_slug": effective_slug,
+                "target_page_id": target_pid,
+                "action": "update" if target_pid else "create",
+                "mode": "upsert",
+                "expected_before_sha256": explicit_before_sha,
+                "before_sha256": explicit_before_sha,
+                "page_css": send_css,
+                "page_template": send_tpl,
+                "allow_status_downgrade": effective_allow_downgrade,
+            }, None
+
+        def _probe(probe_slug: str, probe_pid: int | None) -> tuple[dict[str, Any] | None, WpOpsResult | None]:
             try:
-                res = bridge_client.pages_upsert(
-                    slug=draft_data["slug"],
+                dry_res = bridge_client.pages_upsert(
+                    slug=probe_slug,
                     title=draft_data["title"],
                     content=draft_data["gutenberg_body_only"],
-                    page_css=draft_data["page_css"],
                     status=status,
-                    page_id=existing_page_id,
-                    page_template=draft_data["page_template"],
+                    page_id=probe_pid,
                     allow_prod_publish=allow_prod_publish_flag,
-                    dry_run=False,
-                    change_id=req_id,
+                    dry_run=True,
                 )
+                return dry_res, None
             except BridgeHostMismatch as exc:
                 return None, fail_result(
                     "BridgeHostMismatch",
@@ -723,22 +1075,363 @@ class StagingPromotionService:
                     live_calls=bridge_client.is_live,
                 )
             except BridgeError as exc:
+                err_cls = str(exc.error_code or "BridgePagePreflightFailed")
                 return None, fail_result(
-                    exc.error_code or "BridgePageUpsertFailed",
+                    err_cls,
                     str(exc)[:180],
                     executed=False,
                     live_calls=bridge_client.is_live,
                 )
             except Exception as exc:
                 return None, fail_result(
-                    "BridgePageUpsertFailed",
-                    f"Kunde inte skapa/uppdatera sida via Bridge: {type(exc).__name__}",
+                    "BridgePagePreflightFailed",
+                    f"Kunde inte förkontrollera målsida '{probe_slug}': {type(exc).__name__}",
                     executed=False,
                     live_calls=bridge_client.is_live,
                 )
-            if not isinstance(res, dict) or not res.get("ok"):
+
+        dry_res, probe_err = _probe(effective_slug, target_pid)
+        if probe_err is not None or not isinstance(dry_res, dict):
+            return None, probe_err or fail_result(
+                "BridgePagePreflightFailed",
+                "Förkontroll av målsida misslyckades.",
+                executed=False,
+                live_calls=bridge_client.is_live,
+            )
+
+        action = str(dry_res.get("action") or ("create" if dry_res.get("created") else "update")).lower()
+        found_pid = int(dry_res.get("page_id") or target_pid or 0) or None
+        before_obj = dry_res.get("before") if isinstance(dry_res.get("before"), dict) else {}
+        before_status = str(before_obj.get("status") or before_obj.get("post_status") or "").strip().lower()
+        current_before_sha = str(dry_res.get("before_sha256") or "").strip().lower()
+
+        if target_mode == "review_copy" and existing_page_id is None and action == "update":
+            plan_suffix = re.sub(r"[^a-z0-9]", "", plan_id.lower())[-6:] or "copy"
+            base_slug = effective_slug[:60].strip("-") or "page"
+            effective_slug = f"{base_slug}-review-{plan_suffix}"
+            target_pid = None
+            dry_copy, copy_err = _probe(effective_slug, None)
+            if copy_err is not None or not isinstance(dry_copy, dict):
+                return None, copy_err or fail_result(
+                    "BridgePagePreflightFailed",
+                    "Förkontroll av separat granskningskopia misslyckades.",
+                    executed=False,
+                    live_calls=bridge_client.is_live,
+                )
+            dry_res = dry_copy
+            action = str(dry_res.get("action") or ("create" if dry_res.get("created") else "update")).lower()
+            found_pid = int(dry_res.get("page_id") or 0) or None
+            before_obj = dry_res.get("before") if isinstance(dry_res.get("before"), dict) else {}
+            before_status = str(before_obj.get("status") or before_obj.get("post_status") or "").strip().lower()
+            current_before_sha = str(dry_res.get("before_sha256") or "").strip().lower()
+
+        if (
+            target_mode == "create_new"
+            or (target_mode == "auto" and before_status == "publish")
+        ) and existing_page_id is None and action == "update":
+            return None, fail_result(
+                "PageSlugConflict",
+                (
+                    f"Sidan '/{effective_slug}/' finns redan på {target_site.id} "
+                    f"(ID #{found_pid or '?'}, status={before_status or 'okänd'}). "
+                    "Skapande av ny sida får inte skriva över en befintlig sida — använd "
+                    "target_mode='update_existing' med expected_before_sha256 eller target_mode='review_copy'."
+                ),
+                executed=False,
+                live_calls=bridge_client.is_live,
+                existing_page_id=found_pid,
+                existing_status=before_status,
+                before_sha256=current_before_sha,
+            )
+
+        if target_mode == "update_existing" and existing_page_id is None and action == "create" and target_pid:
+            return None, fail_result(
+                "PageNotFound",
+                f"Målsida #{target_pid} hittades inte på {target_site.id} för target_mode='update_existing'.",
+                executed=False,
+                live_calls=bridge_client.is_live,
+            )
+
+        if action == "update" and before_status == "publish" and status != "publish" and not effective_allow_downgrade:
+            return None, fail_result(
+                "PublishedPageDowngradeRefused",
+                (
+                    f"Publicerad sida '/{effective_slug}/' (ID #{found_pid or '?'}) på {target_site.id} "
+                    f"kan inte nedgraderas till '{status}' utan uttrycklig allow_status_downgrade=True "
+                    "(eller använd target_mode='review_copy' för ett separat utkast)."
+                ),
+                executed=False,
+                live_calls=bridge_client.is_live,
+                existing_page_id=found_pid,
+                existing_status=before_status,
+                requested_status=status,
+                before_sha256=current_before_sha,
+            )
+
+        if explicit_before_sha and current_before_sha and explicit_before_sha != current_before_sha:
+            return None, fail_result(
+                "page_drift_detected",
+                (
+                    f"Målsidan '/{effective_slug}/' på {target_site.id} har ändrats sedan granskning "
+                    "(expected_before_sha256 mismatch). Gör en ny granskning innan deploy."
+                ),
+                executed=False,
+                live_calls=bridge_client.is_live,
+                expected_before_sha256=explicit_before_sha,
+                before_sha256=current_before_sha,
+            )
+
+        pinned_sha = explicit_before_sha or current_before_sha
+        if action == "update" and preserve_meta:
+            send_css = draft_data["page_css"] if (draft_data.get("page_css") or clear_css) else None
+            send_tpl = (
+                draft_data["page_template"]
+                if (draft_data.get("page_template") or clear_tpl)
+                else None
+            )
+        elif action == "update":
+            send_css = draft_data.get("page_css", "")
+            send_tpl = draft_data.get("page_template", "")
+        else:
+            send_css = draft_data["page_css"] if draft_data.get("page_css") else None
+            send_tpl = draft_data["page_template"] if draft_data.get("page_template") else None
+
+        bridge_mode = "update_only" if action == "update" else "create_only"
+        return {
+            "effective_slug": effective_slug,
+            "target_page_id": found_pid if action == "update" else None,
+            "action": action,
+            "mode": bridge_mode,
+            "expected_before_sha256": pinned_sha,
+            "before_sha256": current_before_sha,
+            "before_status": before_status,
+            "page_css": send_css,
+            "page_template": send_tpl,
+            "allow_status_downgrade": effective_allow_downgrade,
+        }, None
+
+    def _apply_page_draft(
+        self,
+        *,
+        target_site: Site,
+        plan_id: str,
+        plan_site_id: str,
+        draft_data: dict[str, Any],
+        status: str,
+        actor: str,
+        existing_page_id: int | None,
+        allow_prod_publish_flag: bool,
+        category: str,
+        parent_change_id: str | None,
+        bridge_client: WpBridgeClient | None,
+        wp_client: Any,
+        batch_id: str | None = None,
+        allow_status_downgrade: bool = False,
+        pinned_before_sha256: str = "",
+        preflight_page: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any] | None, WpOpsResult | None]:
+        page_ctx = preflight_page
+        if page_ctx is None:
+            page_ctx, pre_err = self._preflight_page_draft(
+                target_site=target_site,
+                plan_id=plan_id,
+                draft_data=draft_data,
+                status=status,
+                existing_page_id=existing_page_id,
+                allow_prod_publish_flag=allow_prod_publish_flag,
+                allow_status_downgrade=allow_status_downgrade,
+                pinned_before_sha256=pinned_before_sha256,
+                bridge_client=bridge_client,
+            )
+            if pre_err is not None or page_ctx is None:
+                return None, pre_err
+
+        effective_slug = str(page_ctx.get("effective_slug") or draft_data["slug"])
+        effective_page_id = page_ctx.get("target_page_id")
+        if effective_page_id is None and existing_page_id and existing_page_id > 0:
+            effective_page_id = int(existing_page_id)
+        req_id = f"pg-{uuid.uuid4().hex[:10]}"
+        intended_page_after = {
+            "slug": effective_slug,
+            "title": draft_data["title"],
+            "status": status,
+        }
+        if bridge_client is not None:
+            check_ref = (
+                f"{category}:{effective_page_id}"
+                if effective_page_id and int(effective_page_id) > 0
+                else f"{category}:new:{effective_slug}"
+            )
+            unresolved = self.ledger.find_unresolved_writes(target_site.id, target_ref=check_ref)
+            if unresolved:
+                u_cid = str(unresolved[0].get("change_id") or "")
                 return None, fail_result(
-                    str((res or {}).get("error_code") or "BridgePageUpsertFailed"),
+                    "UnresolvedWriteOutcome",
+                    f"Tidigare skrivning ({u_cid}) mot {check_ref} har okänt utfall — automatisk omkörning spärrad.",
+                    executed=False,
+                    live_calls=bridge_client.is_live,
+                )
+            initial_before: dict[str, Any] = {
+                "exists": bool(effective_page_id and int(effective_page_id) > 0),
+                "id": int(effective_page_id or 0),
+            }
+            try:
+                prep_row = self.ledger.prepare_change(
+                    site_id=target_site.id,
+                    environment=target_site.environment,
+                    category=category,
+                    transport="bridge",
+                    actor=actor,
+                    summary=f"Sida '{draft_data['title']}' ({status}) på {target_site.id}",
+                    target_ref=check_ref,
+                    before_data=initial_before,
+                    parent_change_id=parent_change_id,
+                    batch_id=batch_id,
+                    metadata={
+                        "plan_id": plan_id,
+                        "plan_site_id": plan_site_id,
+                        "item_id": str(effective_page_id or 0),
+                        "slug": effective_slug,
+                        "status": status,
+                        "fields": ["title", "content", "status"],
+                        "intended_after": intended_page_after,
+                    },
+                )
+                prepared_change_id = str(prep_row.get("change_id") or "")
+            except Exception as exc:
+                return None, fail_result(
+                    "SnapshotFailed",
+                    f"Kunde inte spara WAL-post före Bridge-upsert: {type(exc).__name__}",
+                    executed=False,
+                    live_calls=bridge_client.is_live,
+                )
+            try:
+                upsert_kwargs: dict[str, Any] = {
+                    "slug": effective_slug,
+                    "title": draft_data["title"],
+                    "content": draft_data["gutenberg_body_only"],
+                    "page_css": page_ctx.get("page_css"),
+                    "status": status,
+                    "page_id": effective_page_id,
+                    "page_template": page_ctx.get("page_template"),
+                    "allow_prod_publish": allow_prod_publish_flag,
+                    "dry_run": False,
+                    "change_id": req_id,
+                }
+                pinned_sha = str(page_ctx.get("expected_before_sha256") or "").strip()
+                if pinned_sha and accepts_kwarg(bridge_client.pages_upsert, "expected_before_sha256"):
+                    upsert_kwargs["expected_before_sha256"] = pinned_sha
+                mode_val = str(page_ctx.get("mode") or "").strip()
+                if mode_val and accepts_kwarg(bridge_client.pages_upsert, "mode"):
+                    upsert_kwargs["mode"] = mode_val
+                if accepts_kwarg(bridge_client.pages_upsert, "allow_status_downgrade"):
+                    upsert_kwargs["allow_status_downgrade"] = bool(
+                        page_ctx.get("allow_status_downgrade", False)
+                    )
+                res = bridge_client.pages_upsert(**upsert_kwargs)
+            except BridgeHostMismatch as exc:
+                self.ledger.finalize_change(
+                    target_site.id,
+                    prepared_change_id,
+                    status="write_failed",
+                    verification_status="write_failed",
+                    metadata_updates={"write_accepted": False, "error_class": "BridgeHostMismatch"},
+                )
+                return None, fail_result(
+                    "BridgeHostMismatch",
+                    str(exc)[:180],
+                    executed=False,
+                    live_calls=bridge_client.is_live,
+                )
+            except BridgeError as exc:
+                err_cls = exc.error_code or "BridgePageUpsertFailed"
+                if is_definitive_write_rejection(exc):
+                    self.ledger.finalize_change(
+                        target_site.id,
+                        prepared_change_id,
+                        status="write_failed",
+                        verification_status="write_failed",
+                        metadata_updates={"write_accepted": False, "error_class": err_cls},
+                    )
+                    return None, fail_result(
+                        err_cls,
+                        str(exc)[:180],
+                        executed=False,
+                        live_calls=bridge_client.is_live,
+                    )
+                self.ledger.finalize_change(
+                    target_site.id,
+                    prepared_change_id,
+                    status="write_outcome_unknown",
+                    after_data={"slug": draft_data["slug"], "write_error": err_cls},
+                    verification_status="write_outcome_unknown",
+                    metadata_updates={
+                        "write_accepted": None,
+                        "write_outcome_unknown": True,
+                        "manual_review_required": True,
+                        "rollback_required": True,
+                        "error_class": err_cls,
+                    },
+                )
+                return None, fail_result(
+                    "WriteOutcomeUnknown",
+                    f"Skrivresultat för sida '{draft_data['slug']}' är okänt efter {err_cls}. Change Vault-ID: {prepared_change_id}.",
+                    executed=True,
+                    change_id=prepared_change_id,
+                    verification_status="write_outcome_unknown",
+                    rollback_required=True,
+                    live_calls=bridge_client.is_live,
+                )
+            except Exception as exc:
+                err_name = type(exc).__name__
+                if is_definitive_write_rejection(exc):
+                    self.ledger.finalize_change(
+                        target_site.id,
+                        prepared_change_id,
+                        status="write_failed",
+                        verification_status="write_failed",
+                        metadata_updates={"write_accepted": False, "error_class": err_name},
+                    )
+                    return None, fail_result(
+                        "BridgePageUpsertFailed",
+                        f"Kunde inte skapa/uppdatera sida via Bridge: {err_name}",
+                        executed=False,
+                        live_calls=bridge_client.is_live,
+                    )
+                self.ledger.finalize_change(
+                    target_site.id,
+                    prepared_change_id,
+                    status="write_outcome_unknown",
+                    after_data={"slug": draft_data["slug"], "write_error": err_name},
+                    verification_status="write_outcome_unknown",
+                    metadata_updates={
+                        "write_accepted": None,
+                        "write_outcome_unknown": True,
+                        "manual_review_required": True,
+                        "rollback_required": True,
+                        "error_class": err_name,
+                    },
+                )
+                return None, fail_result(
+                    "WriteOutcomeUnknown",
+                    f"Skrivresultat för sida '{draft_data['slug']}' är okänt efter {err_name}. Change Vault-ID: {prepared_change_id}.",
+                    executed=True,
+                    change_id=prepared_change_id,
+                    verification_status="write_outcome_unknown",
+                    rollback_required=True,
+                    live_calls=bridge_client.is_live,
+                )
+            if not isinstance(res, dict) or not res.get("ok"):
+                err_cls = str((res or {}).get("error_code") or "BridgePageUpsertFailed")
+                self.ledger.finalize_change(
+                    target_site.id,
+                    prepared_change_id,
+                    status="write_failed",
+                    verification_status="write_failed",
+                    metadata_updates={"write_accepted": False, "error_class": err_cls},
+                )
+                return None, fail_result(
+                    err_cls,
                     str((res or {}).get("error") or "Bridge page upsert misslyckades.")[:180],
                     executed=False,
                     live_calls=bridge_client.is_live,
@@ -754,6 +1447,7 @@ class StagingPromotionService:
                 res.get("edit_url")
                 or (f"{target_site.canonical_url.rstrip('/')}/wp-admin/post.php?post={page_id}&action=edit" if page_id else "")
             )
+            after_sha256 = str(res.get("after_sha256") or "")
             page_info = {
                 "id": page_id,
                 "slug": str(res.get("slug") or draft_data["slug"]),
@@ -768,6 +1462,7 @@ class StagingPromotionService:
                 "transport": "bridge",
                 "canary_ok": bool(res.get("canary_ok", True)),
                 "canary_results": list(res.get("canary_results") or []),
+                "after_sha256": after_sha256,
                 "live_calls": bool(bridge_client.is_live),
             }
             if created_flag:
@@ -804,30 +1499,43 @@ class StagingPromotionService:
                             "page_template": str(before_obj.get("page_template") or ""),
                         }
                     )
-            change_row = self.ledger.record_change(
-                site_id=target_site.id,
-                environment=target_site.environment,
-                category=category,
-                transport="bridge",
-                actor=actor,
-                summary=f"Sida '{page_info['title']}' ({page_info['status']}) på {target_site.id}",
-                target_ref=f"{category}:{page_id}",
+            self.ledger.update_prepared_before(
+                target_site.id,
+                prepared_change_id,
                 before_data=before_data,
-                after_data=dict(page_info),
-                parent_change_id=parent_change_id,
-                metadata={
-                    "plan_id": plan_id,
-                    "plan_site_id": plan_site_id,
+                target_ref=f"{category}:{page_id}",
+                metadata_updates={
                     "item_id": str(page_id),
                     "slug": page_info["slug"],
                     "status": page_info["status"],
                 },
             )
-            page_info["change_id"] = str(change_row["change_id"])
+            page_info["change_id"] = prepared_change_id
+            self.ledger.finalize_change(
+                target_site.id,
+                prepared_change_id,
+                status="applied",
+                after_data=dict(page_info),
+                verification_status="verified",
+                metadata_updates={
+                    "write_accepted": True,
+                    "after_sha256": after_sha256,
+                    "rollback_required": False,
+                    "error_class": "",
+                },
+            )
             return page_info, None
 
         # Fallback: WordPress REST client
-        wp = self._wp_for(target_site, override=wp_client)
+        try:
+            wp = self._wp_for(target_site, override=wp_client)
+        except DirectWritePolicyError as exc:
+            return None, fail_result(
+                "SiteClientMismatch",
+                str(exc),
+                executed=False,
+                site_id=target_site.id,
+            )
         if wp is None:
             return None, fail_result(
                 "WpClientUnavailable",
@@ -835,80 +1543,432 @@ class StagingPromotionService:
                 executed=False,
             )
         live_calls = not is_mock_mode()
-        rest_before: dict[str, Any] = {"exists": False}
-        try:
-            if existing_page_id and existing_page_id > 0:
-                prev_page: Any = None
-                if hasattr(wp, "get_page"):
-                    try:
-                        prev_page = wp.get_page(existing_page_id, context="edit")
-                    except TypeError:
-                        prev_page = wp.get_page(existing_page_id)
-                    except Exception:
-                        prev_page = None
-                if prev_page is not None:
-                    def _pget(obj: Any, attr: str, default: str = "") -> str:
-                        val = obj.get(attr, default) if isinstance(obj, dict) else getattr(obj, attr, default)
-                        if isinstance(val, dict):
-                            return str(val.get("raw") if val.get("raw") is not None else val.get("rendered", default))
-                        return str(val if val is not None else default)
+        rest_intended = {
+            "title": draft_data["title"],
+            "content": draft_data["gutenberg_html"],
+            "status": status,
+        }
+        prepared_change_id = ""
+        if existing_page_id and existing_page_id > 0:
+            try:
+                guard_unresolved_target_writes(
+                    self.ledger,
+                    site_id=target_site.id,
+                    target_ref=f"{category}:{existing_page_id}",
+                    fetch_current=(lambda: wp.get_page(existing_page_id, context="edit"))
+                    if hasattr(wp, "get_page")
+                    else None,
+                    kind="page",
+                )
+            except DirectWritePolicyError as exc:
+                return None, fail_result(
+                    "UnresolvedWriteOutcome",
+                    str(exc),
+                    executed=False,
+                    live_calls=live_calls,
+                )
+            prev_page: Any = None
+            if hasattr(wp, "get_page"):
+                try:
+                    prev_page = wp.get_page(existing_page_id, context="edit")
+                except TypeError:
+                    prev_page = wp.get_page(existing_page_id)
+                except Exception:
+                    prev_page = None
+            try:
+                snap_fields = validate_wp_item_snapshot(
+                    prev_page, ("title", "content", "status"), kind="page"
+                )
+            except SnapshotRequiredError as exc:
+                return None, fail_result(
+                    "SnapshotFailed",
+                    str(exc),
+                    executed=False,
+                    live_calls=live_calls,
+                )
 
-                    rest_before = {
-                        "exists": True,
-                        "id": existing_page_id,
-                        "slug": _pget(prev_page, "slug"),
-                        "title": _pget(prev_page, "title"),
-                        "content": _pget(prev_page, "content"),
-                        "status": _pget(prev_page, "status", "draft"),
-                        "page_template": _pget(prev_page, "template") or _pget(prev_page, "page_template"),
-                    }
-                else:
-                    rest_before = {"exists": True, "id": existing_page_id}
+            def _pget(obj: Any, attr: str, default: str = "") -> str:
+                val = obj.get(attr, default) if isinstance(obj, dict) else getattr(obj, attr, default)
+                if isinstance(val, dict):
+                    return str(val.get("raw") if val.get("raw") is not None else val.get("rendered", default))
+                return str(val if val is not None else default)
+
+            rest_before = {
+                "exists": True,
+                "id": existing_page_id,
+                "slug": _pget(prev_page, "slug"),
+                "title": snap_fields["title"],
+                "content": snap_fields["content"],
+                "status": snap_fields["status"],
+                "page_template": _pget(prev_page, "template") or _pget(prev_page, "page_template"),
+            }
+            if (
+                str(snap_fields["status"]).strip().lower() == "publish"
+                and status != "publish"
+                and not bool(page_ctx.get("allow_status_downgrade", False))
+            ):
+                return None, fail_result(
+                    "PublishedPageDowngradeRefused",
+                    f"Publicerad sida #{existing_page_id} får inte nedgraderas till '{status}' utan uttrycklig allow_status_downgrade=True.",
+                    executed=False,
+                    live_calls=live_calls,
+                )
+            prep_row = self.ledger.prepare_change(
+                site_id=target_site.id,
+                environment=target_site.environment,
+                category=category,
+                transport="wp_rest",
+                actor=actor,
+                summary=f"Sida '{draft_data['title']}' ({status}) på {target_site.id}",
+                target_ref=f"{category}:{existing_page_id}",
+                before_data=rest_before,
+                parent_change_id=parent_change_id,
+                batch_id=batch_id,
+                metadata={
+                    "plan_id": plan_id,
+                    "plan_site_id": plan_site_id,
+                    "item_id": str(existing_page_id),
+                    "slug": draft_data["slug"] or f"page-{existing_page_id}",
+                    "status": status,
+                    "fields": ["title", "content", "status"],
+                    "intended_after": rest_intended,
+                },
+            )
+            prepared_change_id = str(prep_row.get("change_id") or "")
+            reconciled_page: Any = None
+            reconciled_after_exc = False
+            updated: Any = None
+            try:
                 updated = wp.update_page(
                     existing_page_id,
                     title=draft_data["title"],
                     content=draft_data["gutenberg_html"],
-                    slug=draft_data["slug"] or None,
+                    slug=effective_slug or None,
                     status=status,
-                    page_template=draft_data["page_template"] or None,
+                    page_template=page_ctx.get("page_template") or None,
                     max_content_len=131_072,
                 )
-                page_id = int(updated.id)
-                res_slug = draft_data["slug"] or f"page-{page_id}"
-                page_url = str(updated.link or f"{target_site.canonical_url.rstrip('/')}/{res_slug}/")
-                edit_url = f"{target_site.canonical_url.rstrip('/')}/wp-admin/post.php?post={page_id}&action=edit"
-                created_flag = False
-            else:
-                created = wp.create_page(
-                    title=draft_data["title"],
-                    content=draft_data["gutenberg_html"],
-                    slug=draft_data["slug"],
-                    status="draft",
-                )
-                page_id = int(created.get("id") or 0)
-                res_slug = str(created.get("slug") or draft_data["slug"])
-                page_url = str(created.get("link") or f"{target_site.canonical_url.rstrip('/')}/{res_slug}/")
-                edit_url = str(
-                    created.get("edit_url")
-                    or f"{target_site.canonical_url.rstrip('/')}/wp-admin/post.php?post={page_id}&action=edit"
-                )
-                if (status != "draft" or draft_data["page_template"]) and page_id > 0:
-                    updated = wp.update_page(
-                        page_id,
-                        status=status if status != "draft" else None,
-                        page_template=draft_data["page_template"] or None,
+            except Exception as exc:
+                if hasattr(wp, "get_page"):
+                    outcome_kind, rec_res, rec_curr = reconcile_wp_write_exception(
+                        exc=exc,
+                        kind="page",
+                        expected_fields=rest_intended,
+                        before_snapshot=snap_fields,
+                        fetch_current=lambda: wp.get_page(existing_page_id, context="edit"),
                     )
-                    if getattr(updated, "link", ""):
-                        page_url = str(updated.link)
-                created_flag = True
-                rest_before = {"exists": False, "id": page_id}
-        except Exception as exc:
+                else:
+                    outcome_kind = (
+                        "confirmed_not_applied"
+                        if is_definitive_write_rejection(exc)
+                        else "write_outcome_unknown"
+                    )
+                    rec_curr = None
+                    rec_res = verify_independent_wp_readback(rest_intended, None, kind="page", readback_error=exc)
+                if outcome_kind == "reconciled_applied" and rec_curr is not None:
+                    reconciled_page = rec_curr
+                    updated = rec_curr
+                    reconciled_after_exc = True
+                elif outcome_kind == "write_outcome_unknown":
+                    if rec_curr is not None:
+                        obs_u, _ = extract_wp_item_snapshot_fields(rec_curr)
+                        unk_after: dict[str, Any] = {"id": existing_page_id, **obs_u}
+                    else:
+                        unk_after = {"id": existing_page_id, "write_error": type(exc).__name__}
+                    self.ledger.finalize_change(
+                        target_site.id,
+                        prepared_change_id,
+                        status="write_outcome_unknown",
+                        after_data=unk_after,
+                        verification_status="write_outcome_unknown",
+                        metadata_updates={
+                            "write_accepted": None,
+                            "write_outcome_unknown": True,
+                            "manual_review_required": True,
+                            "rollback_required": True,
+                            "error_class": "WriteOutcomeUnknown",
+                        },
+                    )
+                    return None, fail_result(
+                        "WriteOutcomeUnknown",
+                        f"{rec_res.detail} Change Vault-ID: {prepared_change_id}.",
+                        executed=True,
+                        change_id=prepared_change_id,
+                        verification_status="write_outcome_unknown",
+                        rollback_required=True,
+                        live_calls=live_calls,
+                    )
+                else:
+                    self.ledger.finalize_change(
+                        target_site.id,
+                        prepared_change_id,
+                        status="write_failed",
+                        verification_status="write_failed",
+                        metadata_updates={"write_accepted": False, "error_class": type(exc).__name__},
+                    )
+                    return None, fail_result(
+                        "PageUpsertFailed",
+                        f"Kunde inte skapa/uppdatera sida via WordPress REST: {type(exc).__name__}",
+                        executed=False,
+                        live_calls=live_calls,
+                    )
+            page_id = int(
+                getattr(updated, "id", None)
+                or (updated.get("id") if isinstance(updated, dict) else None)
+                or existing_page_id
+            )
+            res_slug = draft_data["slug"] or f"page-{page_id}"
+            raw_link = (
+                getattr(updated, "link", "")
+                if not isinstance(updated, dict)
+                else updated.get("link", "")
+            )
+            page_url = str(raw_link or f"{target_site.canonical_url.rstrip('/')}/{res_slug}/")
+            edit_url = f"{target_site.canonical_url.rstrip('/')}/wp-admin/post.php?post={page_id}&action=edit"
+            if not reconciled_after_exc:
+                rb_err: Exception | None = None
+                rb_page: Any = None
+                try:
+                    try:
+                        rb_page = wp.get_page(page_id, context="edit")
+                    except TypeError:
+                        rb_page = wp.get_page(page_id)
+                except Exception as exc:
+                    rb_err = exc
+                    rb_page = None
+                rb_res = verify_independent_wp_readback(
+                    rest_intended,
+                    rb_page,
+                    kind="page",
+                    readback_error=rb_err,
+                )
+            else:
+                rb_page = reconciled_page
+                rb_res = verify_independent_wp_readback(rest_intended, rb_page, kind="page")
+            page_info = {
+                "id": page_id,
+                "slug": res_slug,
+                "title": draft_data["title"],
+                "content": draft_data["gutenberg_html"],
+                "page_template": draft_data["page_template"],
+                "status": status,
+                "url": page_url,
+                "link": page_url,
+                "edit_url": edit_url,
+                "transport": "wp_rest",
+                "canary_ok": rb_res.verified,
+                "canary_results": [],
+                "change_id": prepared_change_id,
+                "live_calls": live_calls,
+            }
+            if prepared_change_id:
+                self.ledger.finalize_change(
+                    target_site.id,
+                    prepared_change_id,
+                    status="applied" if rb_res.verified else rb_res.status,
+                    after_data=dict(page_info),
+                    verification_status=rb_res.status,
+                    metadata_updates={
+                        "write_accepted": True,
+                        "mismatches": list(rb_res.mismatches),
+                        "rollback_required": not rb_res.verified,
+                        "error_class": rb_res.error_class or "",
+                    },
+                )
+            if not rb_res.verified:
+                return None, fail_result(
+                    rb_res.error_class or "PageVerificationFailed",
+                    f"{rb_res.detail} Status: {rb_res.status}. Change Vault-ID: {prepared_change_id}.",
+                    executed=True,
+                    change_id=prepared_change_id,
+                    verification_status=rb_res.status,
+                    rollback_required=True,
+                    live_calls=live_calls,
+                )
+            return page_info, None
+
+        # New page creation via WP REST (prepare WAL BEFORE create_page!)
+        new_ref = f"{category}:new:{draft_data['slug']}"
+        unresolved_new = self.ledger.find_unresolved_writes(target_site.id, target_ref=new_ref)
+        if unresolved_new:
+            u_cid = str(unresolved_new[0].get("change_id") or "")
             return None, fail_result(
-                "PageUpsertFailed",
-                f"Kunde inte skapa/uppdatera sida via WordPress REST: {type(exc).__name__}",
+                "UnresolvedWriteOutcome",
+                f"Tidigare skapande av sida '{draft_data['slug']}' ({u_cid}) har okänt utfall — automatisk omkörning spärrad.",
                 executed=False,
                 live_calls=live_calls,
             )
+        try:
+            prep_row = self.ledger.prepare_change(
+                site_id=target_site.id,
+                environment=target_site.environment,
+                category=category,
+                transport="wp_rest",
+                actor=actor,
+                summary=f"Sida '{draft_data['title']}' ({status}) på {target_site.id}",
+                target_ref=new_ref,
+                before_data={"exists": False, "id": 0},
+                parent_change_id=parent_change_id,
+                batch_id=batch_id,
+                metadata={
+                    "plan_id": plan_id,
+                    "plan_site_id": plan_site_id,
+                    "item_id": "0",
+                    "slug": draft_data["slug"],
+                    "status": status,
+                    "fields": ["title", "content", "status"],
+                    "intended_after": rest_intended,
+                },
+            )
+            prepared_change_id = str(prep_row.get("change_id") or "")
+        except Exception as exc:
+            return None, fail_result(
+                "SnapshotFailed",
+                f"Kunde inte spara WAL-post före WP REST create_page: {type(exc).__name__}",
+                executed=False,
+                live_calls=live_calls,
+            )
+
+        try:
+            created = wp.create_page(
+                title=draft_data["title"],
+                content=draft_data["gutenberg_html"],
+                slug=draft_data["slug"],
+                status="draft",
+            )
+        except Exception as exc:
+            err_name = type(exc).__name__
+            if is_definitive_write_rejection(exc):
+                self.ledger.finalize_change(
+                    target_site.id,
+                    prepared_change_id,
+                    status="write_failed",
+                    verification_status="write_failed",
+                    metadata_updates={"write_accepted": False, "error_class": err_name},
+                )
+                return None, fail_result(
+                    "PageUpsertFailed",
+                    f"Kunde inte skapa/uppdatera sida via WordPress REST: {err_name}",
+                    executed=False,
+                    live_calls=live_calls,
+                )
+            self.ledger.finalize_change(
+                target_site.id,
+                prepared_change_id,
+                status="write_outcome_unknown",
+                after_data={"slug": draft_data["slug"], "write_error": err_name},
+                verification_status="write_outcome_unknown",
+                metadata_updates={
+                    "write_accepted": None,
+                    "write_outcome_unknown": True,
+                    "manual_review_required": True,
+                    "rollback_required": True,
+                    "error_class": err_name,
+                },
+            )
+            return None, fail_result(
+                "WriteOutcomeUnknown",
+                f"Skrivresultat för ny sida '{draft_data['slug']}' är okänt efter {err_name}. Change Vault-ID: {prepared_change_id}.",
+                executed=True,
+                change_id=prepared_change_id,
+                verification_status="write_outcome_unknown",
+                rollback_required=True,
+                live_calls=live_calls,
+            )
+
+        page_id = int(created.get("id") or 0)
+        res_slug = str(created.get("slug") or draft_data["slug"])
+        page_url = str(created.get("link") or f"{target_site.canonical_url.rstrip('/')}/{res_slug}/")
+        edit_url = str(
+            created.get("edit_url")
+            or f"{target_site.canonical_url.rstrip('/')}/wp-admin/post.php?post={page_id}&action=edit"
+        )
+        self.ledger.update_prepared_before(
+            target_site.id,
+            prepared_change_id,
+            before_data={"exists": False, "id": page_id},
+            target_ref=f"{category}:{page_id}",
+            metadata_updates={"item_id": str(page_id), "slug": res_slug},
+        )
+        if (status != "draft" or draft_data["page_template"]) and page_id > 0:
+            try:
+                updated = wp.update_page(
+                    page_id,
+                    status=status if status != "draft" else None,
+                    page_template=draft_data["page_template"] or None,
+                )
+                if getattr(updated, "link", ""):
+                    page_url = str(updated.link)
+            except Exception as exc:
+                err_name = type(exc).__name__
+                if hasattr(wp, "get_page"):
+                    outcome_kind, rec_res, rec_curr = reconcile_wp_write_exception(
+                        exc=exc,
+                        kind="page",
+                        expected_fields=rest_intended,
+                        before_snapshot={"title": draft_data["title"], "content": draft_data["gutenberg_html"], "status": "draft"},
+                        fetch_current=lambda: wp.get_page(page_id, context="edit"),
+                    )
+                else:
+                    outcome_kind = (
+                        "confirmed_not_applied"
+                        if is_definitive_write_rejection(exc)
+                        else "write_outcome_unknown"
+                    )
+                    rec_curr = None
+                    rec_res = verify_independent_wp_readback(rest_intended, None, kind="page", readback_error=exc)
+                if outcome_kind != "reconciled_applied":
+                    self.ledger.finalize_change(
+                        target_site.id,
+                        prepared_change_id,
+                        status="write_outcome_unknown" if outcome_kind == "write_outcome_unknown" else "write_failed",
+                        after_data={"id": page_id, "slug": res_slug, "write_error": err_name},
+                        verification_status="write_outcome_unknown" if outcome_kind == "write_outcome_unknown" else "write_failed",
+                        metadata_updates={
+                            "write_accepted": None if outcome_kind == "write_outcome_unknown" else False,
+                            "write_outcome_unknown": outcome_kind == "write_outcome_unknown",
+                            "manual_review_required": outcome_kind == "write_outcome_unknown",
+                            "rollback_required": outcome_kind == "write_outcome_unknown",
+                            "error_class": err_name,
+                        },
+                    )
+                    return None, fail_result(
+                        "WriteOutcomeUnknown" if outcome_kind == "write_outcome_unknown" else "PageUpsertFailed",
+                        f"Kunde inte slutställa nyskapad sida #{page_id}: {err_name}",
+                        executed=True,
+                        change_id=prepared_change_id,
+                        verification_status="write_outcome_unknown" if outcome_kind == "write_outcome_unknown" else "write_failed",
+                        rollback_required=outcome_kind == "write_outcome_unknown",
+                        live_calls=live_calls,
+                    )
+
+        rb_ok = True
+        rb_status = "verified"
+        rb_detail = ""
+        rb_err_cls = ""
+        rb_mismatches: tuple[str, ...] = ()
+        if hasattr(wp, "get_page") and page_id > 0:
+            rb_err2: Exception | None = None
+            rb_page2: Any = None
+            try:
+                try:
+                    rb_page2 = wp.get_page(page_id, context="edit")
+                except TypeError:
+                    rb_page2 = wp.get_page(page_id)
+            except Exception as exc:
+                rb_err2 = exc
+                rb_page2 = None
+            rb_res2 = verify_independent_wp_readback(
+                rest_intended,
+                rb_page2,
+                kind="page",
+                readback_error=rb_err2,
+            )
+            rb_ok = rb_res2.verified
+            rb_status = rb_res2.status
+            rb_detail = rb_res2.detail
+            rb_err_cls = rb_res2.error_class
+            rb_mismatches = rb_res2.mismatches
 
         page_info = {
             "id": page_id,
@@ -921,31 +1981,214 @@ class StagingPromotionService:
             "link": page_url,
             "edit_url": edit_url,
             "transport": "wp_rest",
-            "canary_ok": True,
+            "canary_ok": rb_ok,
             "canary_results": [],
+            "change_id": prepared_change_id,
             "live_calls": live_calls,
         }
-        change_row = self.ledger.record_change(
-            site_id=target_site.id,
-            environment=target_site.environment,
-            category=category,
-            transport="wp_rest",
-            actor=actor,
-            summary=f"Sida '{page_info['title']}' ({status}) på {target_site.id}",
-            target_ref=f"{category}:{page_id}",
-            before_data=rest_before,
+        self.ledger.finalize_change(
+            target_site.id,
+            prepared_change_id,
+            status="applied" if rb_ok else rb_status,
             after_data=dict(page_info),
-            parent_change_id=parent_change_id,
-            metadata={
-                "plan_id": plan_id,
-                "plan_site_id": plan_site_id,
-                "item_id": str(page_id),
-                "slug": res_slug,
-                "status": status,
+            verification_status=rb_status,
+            metadata_updates={
+                "write_accepted": True,
+                "mismatches": list(rb_mismatches),
+                "rollback_required": not rb_ok,
+                "error_class": rb_err_cls,
             },
         )
-        page_info["change_id"] = str(change_row["change_id"])
+        if not rb_ok:
+            return None, fail_result(
+                rb_err_cls or "PageVerificationFailed",
+                f"{rb_detail} Status: {rb_status}. Change Vault-ID: {prepared_change_id}.",
+                executed=True,
+                change_id=prepared_change_id,
+                verification_status=rb_status,
+                rollback_required=True,
+                live_calls=live_calls,
+            )
         return page_info, None
+
+    def _preflight_product_edits(
+        self,
+        *,
+        target_site: Site,
+        specs: list[dict[str, Any]],
+        woo: Any,
+        require_staging_identity: bool = False,
+        staging_identities: list[dict[str, Any]] | None = None,
+        prior_baselines: dict[str, str] | None = None,
+    ) -> tuple[list[dict[str, Any]] | None, WpOpsResult | None]:
+        """Validate all products in a batch (resolution, complete snapshots, identity, drift) before writing."""
+        live_calls = not is_mock_mode()
+        ident_list = [row for row in (staging_identities or []) if isinstance(row, dict)]
+        prepared: list[dict[str, Any]] = []
+        for spec in specs:
+            pid = self._resolve_product_id(woo, spec)
+            if not pid:
+                return None, fail_result(
+                    "ProductNotFound",
+                    f"Kunde inte hitta produkt-ID för {spec.get('product_path') or spec.get('sku') or 'produktändring'}.",
+                    executed=False,
+                    live_calls=live_calls,
+                )
+            try:
+                guard_unresolved_target_writes(
+                    self.ledger,
+                    site_id=target_site.id,
+                    target_ref=f"product:{pid}",
+                    fetch_current=lambda pid=pid: woo.get_product(pid),
+                    kind="product",
+                )
+            except DirectWritePolicyError as exc:
+                return None, fail_result(
+                    "UnresolvedWriteOutcome",
+                    str(exc),
+                    executed=False,
+                    live_calls=live_calls,
+                )
+            try:
+                before_prod = woo.get_product(pid)
+            except Exception as exc:
+                return None, fail_result(
+                    "SnapshotFailed",
+                    f"Kunde inte läsa förhandssnapshot för produkt #{pid}: {type(exc).__name__}",
+                    executed=False,
+                    live_calls=live_calls,
+                )
+            field_keys = sorted(spec["fields"].keys())
+            try:
+                before_subset = validate_required_snapshot(before_prod, field_keys, kind="product")
+            except SnapshotRequiredError as exc:
+                return None, fail_result(
+                    "SnapshotFailed",
+                    str(exc),
+                    executed=False,
+                    live_calls=live_calls,
+                )
+
+            actual_slug = str(before_prod.get("slug") or "").strip().lower()
+            actual_sku = str(before_prod.get("sku") or "").strip().lower()
+            exp_sku = str(spec.get("sku") or "").strip().lower()
+            path_slug = str(spec.get("product_path") or "").strip().strip("/").rsplit("/", 1)[-1].lower()
+            exp_slug = str(spec.get("expected_slug") or "").strip().lower() or path_slug
+
+            if require_staging_identity:
+                matches: list[dict[str, Any]] = []
+                for row in ident_list:
+                    r_pid = str(row.get("product_id") or "").strip()
+                    r_sku = str(row.get("sku") or "").strip().lower()
+                    r_slug = str(row.get("slug") or "").strip().lower()
+                    if (
+                        r_pid == pid
+                        or (actual_sku and r_sku and r_sku == actual_sku)
+                        or (actual_slug and r_slug and r_slug == actual_slug)
+                    ):
+                        matches.append(row)
+                if not matches:
+                    return None, fail_result(
+                        "ProductIdentityMissing",
+                        f"Produkt #{pid} saknar kopplat godkänt staging-underlag — promotion nekas.",
+                        executed=False,
+                        live_calls=live_calls,
+                    )
+                if len(matches) > 1:
+                    return None, fail_result(
+                        "ProductIdentityAmbiguous",
+                        f"Produkt #{pid} matchar flera godkända staging-poster — promotion nekas.",
+                        executed=False,
+                        live_calls=live_calls,
+                    )
+                stg_row = matches[0]
+                stg_slug = str(stg_row.get("slug") or "").strip().lower()
+                stg_sku = str(stg_row.get("sku") or "").strip().lower()
+                if not (stg_slug or stg_sku) or not (actual_slug or actual_sku):
+                    return None, fail_result(
+                        "ProductIdentityMissing",
+                        f"Produkt #{pid} saknar obligatorisk produktidentitet (slug/SKU) i staging eller produktion — promotion nekas.",
+                        executed=False,
+                        live_calls=live_calls,
+                    )
+                if stg_slug and actual_slug != stg_slug:
+                    return None, fail_result(
+                        "ProductIdentityMismatch",
+                        f"Produkt #{pid} på {target_site.id} har slug '{actual_slug}' men staging hade '{stg_slug}'.",
+                        executed=False,
+                        live_calls=live_calls,
+                    )
+                if stg_sku and actual_sku != stg_sku:
+                    return None, fail_result(
+                        "ProductIdentityMismatch",
+                        f"Produkt #{pid} på {target_site.id} har SKU '{actual_sku}' men staging hade '{stg_sku}'.",
+                        executed=False,
+                        live_calls=live_calls,
+                    )
+
+            if exp_slug and actual_slug and actual_slug != exp_slug and str(spec["fields"].get("slug") or "").lower() != actual_slug:
+                return None, fail_result(
+                    "ProductIdentityMismatch",
+                    f"Produkt #{pid} ({actual_slug}) matchar inte förväntad produktsökväg ({exp_slug}).",
+                    executed=False,
+                    live_calls=live_calls,
+                )
+            if exp_sku and actual_sku != exp_sku:
+                return None, fail_result(
+                    "ProductIdentityMismatch",
+                    f"Produkt #{pid} SKU '{actual_sku}' matchar inte förväntat SKU '{exp_sku}'.",
+                    executed=False,
+                    live_calls=live_calls,
+                )
+
+            before_core = {k: before_prod.get(k) for k in field_keys}
+            before_fields_sha256 = hashlib.sha256(
+                json.dumps(before_core, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()
+
+            if require_staging_identity:
+                stg_base_sha = str(
+                    stg_row.get("baseline_before_fields_sha256")
+                    or stg_row.get("before_fields_sha256")
+                    or ""
+                ).strip()
+                if not stg_base_sha:
+                    return None, fail_result(
+                        "ProductIdentityMissing",
+                        f"Produkt #{pid} saknar baseline-hash från staging — promotion nekas.",
+                        executed=False,
+                        live_calls=live_calls,
+                    )
+                if before_fields_sha256 != stg_base_sha:
+                    return None, fail_result(
+                        "ProductDriftDetected",
+                        f"Produkt #{pid} på {target_site.id} har ändrats sedan staging-granskningen.",
+                        executed=False,
+                        live_calls=live_calls,
+                    )
+            exp_before_sha = str(spec.get("expected_before_sha256") or "").strip()
+            if exp_before_sha and before_fields_sha256 != exp_before_sha:
+                return None, fail_result(
+                    "ProductDriftDetected",
+                    f"Produkt #{pid} på {target_site.id} matchar inte förväntad förhandshash.",
+                    executed=False,
+                    live_calls=live_calls,
+                )
+
+            prepared.append(
+                {
+                    "spec": spec,
+                    "pid": pid,
+                    "before_prod": before_prod,
+                    "before_subset": before_subset,
+                    "field_keys": field_keys,
+                    "actual_slug": actual_slug,
+                    "actual_sku": actual_sku,
+                    "before_fields_sha256": before_fields_sha256,
+                    "baseline_sha": (prior_baselines or {}).get(pid) or before_fields_sha256,
+                }
+            )
+        return prepared, None
 
     def _apply_product_edits(
         self,
@@ -960,8 +2203,13 @@ class StagingPromotionService:
         woo_client: Any,
         specs: list[dict[str, Any]] | None = None,
         resolved_woo: Any = None,
+        batch_id: str | None = None,
+        staging_identities: list[dict[str, Any]] | None = None,
+        prior_baselines: dict[str, str] | None = None,
+        preflight_items: list[dict[str, Any]] | None = None,
+        require_staging_identity: bool = False,
     ) -> tuple[list[dict[str, Any]], WpOpsResult | None]:
-        if specs is None:
+        if specs is None and preflight_items is None:
             specs, val_err = _validate_product_edits(raw_edits)
             if val_err is not None or specs is None:
                 return [], val_err or fail_result(
@@ -969,7 +2217,15 @@ class StagingPromotionService:
                     "product_edits.json innehåller inga tillåtna WooCommerce-fält.",
                     executed=False,
                 )
-        woo = resolved_woo if resolved_woo is not None else self._woo_for(target_site, override=woo_client)
+        try:
+            woo = resolved_woo if resolved_woo is not None else self._woo_for(target_site, override=woo_client)
+        except DirectWritePolicyError as exc:
+            return [], fail_result(
+                "SiteClientMismatch",
+                str(exc),
+                executed=False,
+                site_id=target_site.id,
+            )
         if woo is None:
             return [], fail_result(
                 "StagingWooCredentialsMissing" if target_site.environment == "staging" else "WooCredentialsMissing",
@@ -977,59 +2233,241 @@ class StagingPromotionService:
                 executed=False,
                 site_id=target_site.id,
             )
+        items = preflight_items
+        if items is None:
+            items, pre_err = self._preflight_product_edits(
+                target_site=target_site,
+                specs=specs or [],
+                woo=woo,
+                require_staging_identity=require_staging_identity,
+                staging_identities=staging_identities,
+                prior_baselines=prior_baselines,
+            )
+            if pre_err is not None or items is None:
+                return [], pre_err
+
         live_calls = not is_mock_mode()
         applied_rows: list[dict[str, Any]] = []
-        for spec in specs:
-            pid = self._resolve_product_id(woo, spec)
-            if not pid:
-                return applied_rows, fail_result(
-                    "ProductNotFound",
-                    f"Kunde inte hitta produkt-ID för {spec.get('product_path') or 'produktändring'}.",
-                    executed=bool(applied_rows),
-                    live_calls=live_calls,
-                )
+        for item in items:
+            spec = item["spec"]
+            pid = str(item["pid"])
+            before_prod = item["before_prod"]
+            before_subset = dict(item["before_subset"])
+            field_keys = list(item["field_keys"])
+            actual_slug = str(item["actual_slug"])
+            actual_sku = str(item["actual_sku"])
+            before_fields_sha256 = str(item["before_fields_sha256"])
+            baseline_sha = str(item["baseline_sha"])
+
             try:
-                before_prod = woo.get_product(pid)
-                after_prod = woo.update_product(pid, spec["fields"])
+                prep_row = self.ledger.prepare_change(
+                    site_id=target_site.id,
+                    environment=target_site.environment,
+                    category=category,
+                    transport="woo_rest",
+                    actor=actor,
+                    summary=f"Produkt #{pid} uppdaterad på {target_site.id} ({', '.join(field_keys)})",
+                    target_ref=f"product:{pid}",
+                    before_data={"id": pid, **before_subset},
+                    parent_change_id=parent_change_id,
+                    batch_id=batch_id,
+                    metadata={
+                        "plan_id": plan_id,
+                        "plan_site_id": plan_site_id,
+                        "product_id": pid,
+                        "slug": actual_slug,
+                        "sku": actual_sku,
+                        "before_fields_sha256": before_fields_sha256,
+                        "fields": field_keys,
+                        "intended_after": dict(spec["fields"]),
+                    },
+                )
+                change_id = str(prep_row.get("change_id") or "")
             except Exception as exc:
                 return applied_rows, fail_result(
-                    "ProductUpdateFailed",
-                    f"WooCommerce-produktuppdatering misslyckades: {type(exc).__name__}",
+                    "SnapshotFailed",
+                    f"Kunde inte spara förhandssnapshot i Change Vault för produkt #{pid}: {type(exc).__name__}",
                     executed=bool(applied_rows),
+                    failed_product_id=pid,
                     live_calls=live_calls,
                 )
-            before_subset = {
-                k: before_prod.get(k) for k in spec["fields"] if isinstance(before_prod, dict)
-            }
-            after_subset = {
-                k: after_prod.get(k) for k in spec["fields"] if isinstance(after_prod, dict)
-            }
-            change_row = self.ledger.record_change(
-                site_id=target_site.id,
-                environment=target_site.environment,
-                category=category,
-                transport="woo_rest",
-                actor=actor,
-                summary=f"Produkt #{pid} uppdaterad på {target_site.id} ({', '.join(sorted(spec['fields']))})",
-                target_ref=f"product:{pid}",
-                before_data={"id": pid, **before_subset},
-                after_data={"id": pid, **after_subset},
-                parent_change_id=parent_change_id,
-                metadata={
-                    "plan_id": plan_id,
-                    "plan_site_id": plan_site_id,
-                    "product_id": pid,
-                    "fields": sorted(spec["fields"].keys()),
-                },
+
+            reconciled_after_exc = False
+            readback_prod: Any = None
+            rb_res = None
+            try:
+                write_kwargs: dict[str, Any] = {}
+                if "sale_price" in spec["fields"] and str(spec["fields"].get("sale_price") or "").strip():
+                    # Choose the call signature BEFORE writing: retrying a mutating call after
+                    # TypeError could double-write if the error was raised after the request was sent.
+                    if not accepts_kwarg(woo.update_product, "allow_sale_price_write"):
+                        return applied_rows, fail_result(
+                            "SalePriceWriteUnsupported",
+                            f"WooCommerce-klienten för {target_site.id} stöder inte uttrycklig kampanjprisskrivning "
+                            "(allow_sale_price_write) — ingen ändring utfördes.",
+                            executed=bool(applied_rows),
+                            live_calls=live_calls,
+                        )
+                    write_kwargs["allow_sale_price_write"] = True
+                woo.update_product(pid, spec["fields"], **write_kwargs)
+            except Exception as exc:
+                outcome_kind, rec_res, rec_curr = reconcile_product_write_exception(
+                    exc=exc,
+                    expected_fields=spec["fields"],
+                    before_snapshot=before_subset,
+                    fetch_current=lambda pid=pid: woo.get_product(pid),
+                )
+                if outcome_kind == "reconciled_applied" and isinstance(rec_curr, dict):
+                    readback_prod = rec_curr
+                    rb_res = rec_res
+                    reconciled_after_exc = True
+                    observed_rec = {k: rec_curr.get(k) for k in field_keys}
+                    if change_id:
+                        self.ledger.finalize_change(
+                            target_site.id,
+                            change_id,
+                            status="applied",
+                            after_data={"id": pid, **observed_rec},
+                            verification_status=rec_res.status,
+                            metadata_updates={
+                                "write_accepted": True,
+                                "reconciled_after_error": type(exc).__name__,
+                                "rollback_required": False,
+                                "error_class": "",
+                            },
+                        )
+                elif outcome_kind == "write_outcome_unknown":
+                    obs_u = (
+                        {k: rec_curr.get(k) for k in field_keys}
+                        if isinstance(rec_curr, dict) and rec_curr
+                        else {"write_error": type(exc).__name__}
+                    )
+                    if change_id:
+                        self.ledger.finalize_change(
+                            target_site.id,
+                            change_id,
+                            status="write_outcome_unknown",
+                            after_data={"id": pid, **obs_u},
+                            verification_status="write_outcome_unknown",
+                            metadata_updates={
+                                "write_accepted": None,
+                                "write_outcome_unknown": True,
+                                "manual_review_required": True,
+                                "rollback_required": True,
+                                "error_class": rec_res.error_class or type(exc).__name__,
+                            },
+                        )
+                    applied_rows.append(
+                        {
+                            "product_id": pid,
+                            "change_id": change_id,
+                            "batch_id": batch_id or "",
+                            "slug": actual_slug,
+                            "sku": actual_sku,
+                            "name": str(before_prod.get("name") or pid),
+                            "fields": field_keys,
+                            "before_subset": before_subset,
+                            "before_fields_sha256": before_fields_sha256,
+                            "baseline_before_fields_sha256": baseline_sha,
+                            "after_subset": {},
+                            "verified": False,
+                            "verification_status": "write_outcome_unknown",
+                            "rollback_required": True,
+                            "live_calls": live_calls,
+                        }
+                    )
+                    return applied_rows, fail_result(
+                        "WriteOutcomeUnknown",
+                        f"{rec_res.detail} Status: write_outcome_unknown. Change Vault-ID: {change_id}.",
+                        executed=True,
+                        change_id=change_id,
+                        failed_product_id=pid,
+                        failed_change_id=change_id,
+                        verification_status="write_outcome_unknown",
+                        rollback_required=True,
+                        live_calls=live_calls,
+                    )
+                else:
+                    if change_id:
+                        self.ledger.finalize_change(
+                            target_site.id,
+                            change_id,
+                            status="write_failed",
+                            verification_status="write_failed",
+                            metadata_updates={"write_accepted": False, "error_class": type(exc).__name__},
+                        )
+                    return applied_rows, fail_result(
+                        "ProductUpdateFailed",
+                        f"WooCommerce-produktuppdatering misslyckades: {type(exc).__name__}",
+                        executed=bool(applied_rows),
+                        failed_product_id=pid,
+                        failed_change_id=change_id,
+                        live_calls=live_calls,
+                    )
+
+            if not reconciled_after_exc:
+                rb_err: Exception | None = None
+                try:
+                    candidate_rb = woo.get_product(pid)
+                    if isinstance(candidate_rb, dict) and candidate_rb:
+                        readback_prod = candidate_rb
+                except Exception as exc:
+                    rb_err = exc
+                    readback_prod = None
+                rb_res = verify_independent_product_readback(
+                    spec["fields"], readback_prod, readback_error=rb_err
+                )
+            verified_src = readback_prod if isinstance(readback_prod, dict) and readback_prod else {}
+            observed_after = (
+                {k: verified_src.get(k) for k in field_keys}
+                if verified_src
+                else {"readback_error": "EmptyReadback" if reconciled_after_exc else (type(rb_err).__name__ if rb_err else "EmptyReadback")}
             )
-            applied_rows.append(
-                {
-                    "product_id": pid,
-                    "change_id": str(change_row["change_id"]),
-                    "fields": sorted(spec["fields"].keys()),
-                    "live_calls": live_calls,
-                }
-            )
+            if not reconciled_after_exc and change_id:
+                self.ledger.finalize_change(
+                    target_site.id,
+                    change_id,
+                    status="applied" if rb_res.verified else rb_res.status,
+                    after_data={"id": pid, **observed_after},
+                    verification_status=rb_res.status,
+                    metadata_updates={
+                        "write_accepted": True,
+                        "mismatches": list(rb_res.mismatches),
+                        "rollback_required": not rb_res.verified,
+                        "error_class": rb_res.error_class or "",
+                    },
+                )
+            assert rb_res is not None
+            row_entry = {
+                "product_id": pid,
+                "change_id": change_id,
+                "batch_id": batch_id or "",
+                "slug": actual_slug,
+                "sku": actual_sku,
+                "name": str(verified_src.get("name") or before_prod.get("name") or pid),
+                "fields": field_keys,
+                "before_subset": before_subset,
+                "before_fields_sha256": before_fields_sha256,
+                "baseline_before_fields_sha256": baseline_sha,
+                "after_subset": observed_after if verified_src else {},
+                "verified": rb_res.verified,
+                "verification_status": rb_res.status,
+                "rollback_required": not rb_res.verified,
+                "live_calls": live_calls,
+            }
+            applied_rows.append(row_entry)
+            if not rb_res.verified:
+                return applied_rows, fail_result(
+                    rb_res.error_class or "ProductVerificationFailed",
+                    f"{rb_res.detail} Status: {rb_res.status}. Change Vault-ID: {change_id}.",
+                    executed=True,
+                    change_id=change_id,
+                    failed_product_id=pid,
+                    failed_change_id=change_id,
+                    verification_status=rb_res.status,
+                    rollback_required=True,
+                    live_calls=live_calls,
+                )
         return applied_rows, None
 
     # ------------------------------------------------------------------ #
@@ -1255,6 +2693,12 @@ class StagingPromotionService:
             staging_mirror_state = "live_blocked"
 
         provenance = "mock" if mock_mode else ("live" if live_calls else "config")
+        prod_isolated = True
+        prod_iso_reason = ""
+        if prod_site is not None:
+            prod_isolated, _iso_err, prod_iso_reason = check_production_isolation(
+                prod_site, staging_site
+            )
 
         relevant_ids = {s.id for s in (site, prod_site, staging_site) if s is not None}
         all_plans = self.plans._load()
@@ -1291,6 +2735,9 @@ class StagingPromotionService:
             paired=paired,
             production_site_id=prod_site.id if prod_site is not None else "",
             production_url=prod_site.canonical_url if prod_site is not None else "",
+            production_ready=bool(prod_site.production_ready if prod_site is not None else True),
+            production_isolated=prod_isolated,
+            production_isolation_reason=prod_iso_reason,
             staging_site_id=staging_site.id if staging_site is not None else "",
             staging_url=staging_site.canonical_url if staging_site is not None else "",
             staging_bridge_configured=staging_bridge_configured,
@@ -1314,6 +2761,8 @@ class StagingPromotionService:
                 "live_deploy_enabled": live_deploy_enabled(),
                 "allow_prod_page_publish": allow_prod_page_publish(),
                 "deploy_kill_active": env_flag("AZOM_WP_DEPLOY_KILL"),
+                "production_ready": bool(prod_site.production_ready if prod_site is not None else True),
+                "production_isolated": prod_isolated,
             },
             live_calls=live_calls,
         )
@@ -1329,6 +2778,8 @@ class StagingPromotionService:
         actor: str,
         transport_mode: str = "auto",
         page_status: str = "publish",
+        allow_status_downgrade: bool = False,
+        require_acceptance_criteria: bool = False,
         bridge_client: WpBridgeClient | None = None,
         deploy_transport: Any = None,
         wp_client: Any = None,
@@ -1444,6 +2895,7 @@ class StagingPromotionService:
                 code_ops = [e for e in _diff_ops(root) if e[1] not in _SANDBOX_ONLY_FILES]
                 page_draft = _load_page_draft(root / "work")
                 product_edits = _load_product_edits(root / "work")
+                workspace_code_files = _collect_workspace_code_files(root / "work")
                 if not code_ops and page_draft is None and product_edits is None:
                     return fail_result(
                         "NoChange",
@@ -1451,20 +2903,58 @@ class StagingPromotionService:
                         executed=False,
                         plan_id=plan_id,
                     )
+                acc_gate = _check_acceptance_gate(
+                    root,
+                    work_sha256,
+                    require_acceptance_criteria=require_acceptance_criteria,
+                )
+                if acc_gate is not None:
+                    return acc_gate
+                from ecom_ops.wp_ops.woo_dev_engine import detect_global_scope_components
+
+                global_scope_components = detect_global_scope_components(workspace_code_files)
 
                 existing_staging_page_id: int | None = None
+                prior_stg_page_sha = ""
                 prev_sd = plan.get("staging_deploy")
                 if isinstance(prev_sd, dict) and prev_sd.get("staging_page_id"):
                     existing_staging_page_id = int(prev_sd["staging_page_id"])
+                    prior_stg_page_sha = str(prev_sd.get("staging_page_after_sha256") or "").strip().lower()
                 else:
                     for hist in reversed(list(plan.get("staging_history") or [])):
                         h_sd = hist.get("staging_deploy") if isinstance(hist, dict) else None
                         if isinstance(h_sd, dict) and h_sd.get("staging_page_id"):
                             existing_staging_page_id = int(h_sd["staging_page_id"])
                             break
+                existing_prod_page_id_hint: int | None = None
+                existing_dp_hint = plan.get("draft_page")
+                if isinstance(existing_dp_hint, dict) and existing_dp_hint.get("id"):
+                    existing_prod_page_id_hint = int(existing_dp_hint["id"])
+
+                prior_stg_product_baselines: dict[str, str] = {}
+                for src_sd in (
+                    *[
+                        h.get("staging_deploy")
+                        for h in list(plan.get("staging_history") or [])
+                        if isinstance(h, dict)
+                    ],
+                    prev_sd,
+                ):
+                    if not isinstance(src_sd, dict):
+                        continue
+                    for p_item in list(src_sd.get("product_results") or []):
+                        if isinstance(p_item, dict) and p_item.get("product_id"):
+                            p_key = str(p_item["product_id"])
+                            base_hash = str(
+                                p_item.get("baseline_before_fields_sha256")
+                                or p_item.get("before_fields_sha256")
+                                or ""
+                            ).strip()
+                            if base_hash and p_key not in prior_stg_product_baselines:
+                                prior_stg_product_baselines[p_key] = base_hash
 
             # Pre-validate ALL artifacts BEFORE mutating any remote system!
-            sanitized_page: dict[str, str] | None = None
+            sanitized_page: dict[str, Any] | None = None
             if page_draft is not None:
                 sanitized_page, draft_err = _prepare_sanitized_page_draft(page_draft, target_staging)
                 if draft_err is not None:
@@ -1472,18 +2962,36 @@ class StagingPromotionService:
 
             product_specs: list[dict[str, Any]] | None = None
             resolved_woo: Any = None
+            commercial_price_changes: list[dict[str, Any]] = []
             if product_edits is not None:
-                product_specs, prod_val_err = _validate_product_edits(product_edits)
+                from ecom_ops.wp_ops.woo_dev_engine import analyze_product_edits_coverage
+
+                product_specs, prod_val_err = _validate_product_edits(
+                    product_edits, workspace_files=workspace_code_files
+                )
                 if prod_val_err is not None:
                     return prod_val_err
-                resolved_woo = self._woo_for(target_staging, override=woo_client)
-                if resolved_woo is None:
-                    return fail_result(
-                        "StagingWooCredentialsMissing",
-                        f"WooCommerce-klient saknar isolerade nycklar för {target_staging.id} (WOO_SECRET_*).",
-                        executed=False,
-                        site_id=target_staging.id,
-                    )
+                prod_cov = analyze_product_edits_coverage(
+                    product_edits, workspace_files=workspace_code_files
+                )
+                commercial_price_changes = list(prod_cov.get("commercial_price_entries") or [])
+                if product_specs:
+                    try:
+                        resolved_woo = self._woo_for(target_staging, override=woo_client)
+                    except DirectWritePolicyError as exc:
+                        return fail_result(
+                            "SiteClientMismatch",
+                            str(exc),
+                            executed=False,
+                            site_id=target_staging.id,
+                        )
+                    if resolved_woo is None:
+                        return fail_result(
+                            "StagingWooCredentialsMissing",
+                            f"WooCommerce-klient saknar isolerade nycklar för {target_staging.id} (WOO_SECRET_*).",
+                            executed=False,
+                            site_id=target_staging.id,
+                        )
 
             # Validate staging safety gate BEFORE mutating staging!
             safety_verified = False
@@ -1564,6 +3072,79 @@ class StagingPromotionService:
                         )
                     safety_verified = True
 
+            # Preflight entire product batch BEFORE any page/bridge dry-run or high-risk backup!
+            preflight_products: list[dict[str, Any]] | None = None
+            if product_edits is not None and product_specs:
+                preflight_products, pf_err = self._preflight_product_edits(
+                    target_site=target_staging,
+                    specs=product_specs,
+                    woo=resolved_woo,
+                    require_staging_identity=False,
+                    prior_baselines=prior_stg_product_baselines,
+                )
+                if pf_err is not None or preflight_products is None:
+                    return pf_err
+
+            # Preflight page draft BEFORE any high-risk backup or mutation!
+            preflight_stg_page: dict[str, Any] | None = None
+            prod_page_before_sha256 = ""
+            prod_page_before_slug = ""
+            if sanitized_page is not None:
+                preflight_stg_page, pf_page_err = self._preflight_page_draft(
+                    target_site=target_staging,
+                    plan_id=plan_id,
+                    draft_data=sanitized_page,
+                    status=clean_page_status,
+                    existing_page_id=existing_staging_page_id,
+                    allow_prod_publish_flag=False,
+                    allow_status_downgrade=allow_status_downgrade,
+                    pinned_before_sha256=prior_stg_page_sha,
+                    bridge_client=stg_bc if wp_client is None else None,
+                )
+                if pf_page_err is not None or preflight_stg_page is None:
+                    return pf_page_err
+                if bridge_client is None and _prod_site is not None and _prod_site.id != target_staging.id:
+                    probe_prod_bc = self._bridge_for(_prod_site)
+                    if (
+                        probe_prod_bc is not None
+                        and isinstance(probe_prod_bc, WpBridgeClient)
+                        and probe_prod_bc is not stg_bc
+                    ):
+                        try:
+                            probe_slug = str(sanitized_page.get("slug") or "")
+                            probe_pid = existing_prod_page_id_hint or sanitized_page.get("target_page_id")
+                            prod_dry = probe_prod_bc.pages_upsert(
+                                slug=probe_slug,
+                                title=sanitized_page["title"],
+                                content=sanitized_page["gutenberg_body_only"],
+                                status="draft",
+                                page_id=probe_pid,
+                                allow_prod_publish=False,
+                                dry_run=True,
+                            )
+                            if (
+                                sanitized_page.get("target_mode") == "review_copy"
+                                and existing_prod_page_id_hint is None
+                                and isinstance(prod_dry, dict)
+                                and not bool(prod_dry.get("created", True))
+                            ):
+                                plan_suffix = re.sub(r"[^a-z0-9]", "", plan_id.lower())[-6:] or "copy"
+                                probe_slug = f"{probe_slug[:60].strip('-') or 'page'}-review-{plan_suffix}"
+                                prod_dry = probe_prod_bc.pages_upsert(
+                                    slug=probe_slug,
+                                    title=sanitized_page["title"],
+                                    content=sanitized_page["gutenberg_body_only"],
+                                    status="draft",
+                                    page_id=None,
+                                    allow_prod_publish=False,
+                                    dry_run=True,
+                                )
+                            if isinstance(prod_dry, dict) and prod_dry.get("before_sha256"):
+                                prod_page_before_sha256 = str(prod_dry["before_sha256"]).strip().lower()
+                                prod_page_before_slug = str(prod_dry.get("slug") or probe_slug)
+                        except Exception as exc:
+                            _LOG.debug("Prod page baseline probe skipped (%s)", type(exc).__name__)
+
             hr_backup_id = ""
             if is_high_risk:
                 hr_backup_id = self._record_high_risk_backup(
@@ -1585,8 +3166,29 @@ class StagingPromotionService:
                     },
                 )
 
+            batch_id = f"dep-stg-{uuid.uuid4().hex[:12]}"
             artifact_kinds: list[str] = []
             change_ids: list[str] = []
+            recorded_outcomes: list[dict[str, Any]] = []
+            planned_items: list[dict[str, Any]] = []
+            if code_ops:
+                planned_items.append(
+                    {"kind": "code", "target_ref": f"workspace:{plan_id}", "label": f"Kodfiler ({plan_id})"}
+                )
+            if sanitized_page is not None:
+                p_ref = f"staging_page_deploy:{existing_staging_page_id or sanitized_page['slug']}"
+                planned_items.append(
+                    {
+                        "kind": "page_draft",
+                        "target_ref": p_ref,
+                        "label": f"Sida {sanitized_page['title'] or sanitized_page['slug']}",
+                    }
+                )
+            for pf_item in (preflight_products or []):
+                p_pid = str(pf_item["pid"])
+                planned_items.append(
+                    {"kind": "product", "target_ref": f"product:{p_pid}", "label": f"Produkt #{p_pid}"}
+                )
             primary_transport = ""
             canary_ok = True
             canary_results: list[dict[str, Any]] = []
@@ -1594,6 +3196,7 @@ class StagingPromotionService:
             staging_page_id: int | None = existing_staging_page_id
             staging_page_url = ""
             staging_page_status = ""
+            staging_page_after_sha256 = ""
 
             # 1. Code files via DeployOrchestrator targeting target_staging
             if code_ops:
@@ -1611,6 +3214,7 @@ class StagingPromotionService:
                     canary_paths=canary_paths,
                     target_site_override=target_staging,
                     category_override="staging_deploy",
+                    batch_id=batch_id,
                     update_plan_status=False,
                     extra_metadata={
                         "source_site_id": site_id,
@@ -1621,11 +3225,42 @@ class StagingPromotionService:
                     },
                 )
                 if not code_res.ok:
-                    return _attach_partial_state(code_res, change_ids, live_calls=live_calls)
+                    cdata = dict(code_res.data or {})
+                    c_err_cls = str(cdata.get("error_class") or "CodeDeployFailed")
+                    recorded_outcomes.append(
+                        {
+                            "kind": "code",
+                            "target_ref": f"workspace:{plan_id}",
+                            "label": f"Kodfiler ({plan_id})",
+                            "status": "write_outcome_unknown"
+                            if c_err_cls == "WriteOutcomeUnknown"
+                            else "failed",
+                            "change_id": str(cdata.get("change_id") or ""),
+                            "error_class": c_err_cls,
+                        }
+                    )
+                    return _attach_partial_state(
+                        code_res,
+                        change_ids,
+                        live_calls=live_calls,
+                        item_outcomes=_finalize_item_outcomes(planned_items, recorded_outcomes),
+                        batch_id=batch_id,
+                        target_site_id=target_staging.id,
+                    )
                 cdata = code_res.data or {}
                 artifact_kinds.append("code")
                 if cdata.get("change_id"):
                     change_ids.append(str(cdata["change_id"]))
+                recorded_outcomes.append(
+                    {
+                        "kind": "code",
+                        "target_ref": f"workspace:{plan_id}",
+                        "label": f"Kodfiler ({plan_id})",
+                        "status": "applied",
+                        "change_id": str(cdata.get("change_id") or ""),
+                        "error_class": "",
+                    }
+                )
                 primary_transport = str(cdata.get("transport") or "bridge")
                 canary_results = list(cdata.get("canary_results") or [])
                 live_calls = live_calls or bool(cdata.get("live_calls"))
@@ -1645,20 +3280,55 @@ class StagingPromotionService:
                     parent_change_id=None,
                     bridge_client=stg_bc if wp_client is None else None,
                     wp_client=wp_client,
+                    batch_id=batch_id,
+                    allow_status_downgrade=allow_status_downgrade,
+                    pinned_before_sha256=prior_stg_page_sha,
+                    preflight_page=preflight_stg_page,
                 )
                 if page_err is not None or page_info is None:
+                    pdata = dict((page_err.data or {}) if page_err is not None else {})
+                    err_cid = str(pdata.get("change_id") or "").strip()
+                    p_err_cls = str(pdata.get("error_class") or "PageUpsertFailed")
+                    if err_cid and err_cid not in change_ids:
+                        change_ids.append(err_cid)
+                    recorded_outcomes.append(
+                        {
+                            "kind": "page_draft",
+                            "target_ref": f"staging_page_deploy:{existing_staging_page_id or sanitized_page['slug']}",
+                            "label": f"Sida {sanitized_page['title'] or sanitized_page['slug']}",
+                            "status": "write_outcome_unknown"
+                            if p_err_cls == "WriteOutcomeUnknown"
+                            else "failed",
+                            "change_id": err_cid,
+                            "error_class": p_err_cls,
+                        }
+                    )
                     return _attach_partial_state(
                         page_err or fail_result("PageUpsertFailed", "Kunde inte skicka sida till staging."),
                         change_ids,
                         live_calls=live_calls,
+                        item_outcomes=_finalize_item_outcomes(planned_items, recorded_outcomes),
+                        batch_id=batch_id,
+                        target_site_id=target_staging.id,
                     )
                 artifact_kinds.append("page_draft")
                 change_ids.append(str(page_info["change_id"]))
+                recorded_outcomes.append(
+                    {
+                        "kind": "page_draft",
+                        "target_ref": f"staging_page_deploy:{existing_staging_page_id or sanitized_page['slug']}",
+                        "label": f"Sida {page_info['title'] or page_info['slug']}",
+                        "status": "applied",
+                        "change_id": str(page_info["change_id"]),
+                        "error_class": "",
+                    }
+                )
                 if not primary_transport:
                     primary_transport = str(page_info["transport"])
                 staging_page_id = int(page_info["id"])
                 staging_page_url = str(page_info["url"])
                 staging_page_status = str(page_info["status"])
+                staging_page_after_sha256 = str(page_info.get("after_sha256") or "")
                 canary_ok = canary_ok and bool(page_info.get("canary_ok", True))
                 if page_info.get("canary_results"):
                     canary_results.extend(list(page_info["canary_results"]))
@@ -1666,7 +3336,7 @@ class StagingPromotionService:
 
             # 3. work/product_edits.json -> apply on staging via strictly isolated woo_client_for_site
             product_results: list[dict[str, Any]] = []
-            if product_edits is not None:
+            if product_edits is not None and product_specs:
                 prod_rows, prod_err = self._apply_product_edits(
                     target_site=target_staging,
                     plan_id=plan_id,
@@ -1678,12 +3348,58 @@ class StagingPromotionService:
                     woo_client=woo_client,
                     specs=product_specs,
                     resolved_woo=resolved_woo,
+                    batch_id=batch_id,
+                    prior_baselines=prior_stg_product_baselines,
+                    preflight_items=preflight_products,
                 )
+                seen_pids: set[str] = set()
                 for row in prod_rows:
-                    change_ids.append(str(row["change_id"]))
+                    r_pid = str(row.get("product_id") or "")
+                    seen_pids.add(r_pid)
                     live_calls = live_calls or bool(row.get("live_calls"))
+                    r_vstat = str(row.get("verification_status") or "")
+                    if r_vstat != "write_outcome_unknown":
+                        change_ids.append(str(row["change_id"]))
+                    recorded_outcomes.append(
+                        {
+                            "kind": "product",
+                            "target_ref": f"product:{r_pid}",
+                            "label": f"Produkt #{r_pid}",
+                            "status": (
+                                "applied"
+                                if row.get("verified")
+                                else ("write_outcome_unknown" if r_vstat == "write_outcome_unknown" else "failed")
+                            ),
+                            "change_id": str(row.get("change_id") or ""),
+                            "error_class": ""
+                            if row.get("verified")
+                            else (r_vstat or "ProductVerificationFailed"),
+                        }
+                    )
                 if prod_err is not None:
-                    return _attach_partial_state(prod_err, change_ids, live_calls=live_calls)
+                    ed = dict(prod_err.data or {})
+                    f_pid = str(ed.get("failed_product_id") or "").strip()
+                    if f_pid and f_pid not in seen_pids:
+                        recorded_outcomes.append(
+                            {
+                                "kind": "product",
+                                "target_ref": f"product:{f_pid}",
+                                "label": f"Produkt #{f_pid}",
+                                "status": "write_outcome_unknown"
+                                if ed.get("error_class") == "WriteOutcomeUnknown"
+                                else "failed",
+                                "change_id": str(ed.get("failed_change_id") or ""),
+                                "error_class": str(ed.get("error_class") or "ProductUpdateFailed"),
+                            }
+                        )
+                    return _attach_partial_state(
+                        prod_err,
+                        change_ids,
+                        live_calls=live_calls,
+                        item_outcomes=_finalize_item_outcomes(planned_items, recorded_outcomes),
+                        batch_id=batch_id,
+                        target_site_id=target_staging.id,
+                    )
                 artifact_kinds.append("product_edits")
                 product_results = prod_rows
                 if not primary_transport:
@@ -1691,13 +3407,24 @@ class StagingPromotionService:
 
             primary_change_id = change_ids[0] if change_ids else ""
             preview_url = staging_page_url or target_staging.canonical_url
+            stg_readback = _collect_bridge_readback_verification(
+                target_staging,
+                stg_bc,
+                code_ops,
+                component_kind=plan_kind,
+                component_slug=plan_slug,
+                page_after_sha256=staging_page_after_sha256,
+                product_results=product_results,
+            )
             now = self._now()
             staging_record = {
                 "staging_site_id": target_staging.id,
                 "work_sha256": work_sha256,
                 "base_sha256": base_sha256,
+                "batch_id": batch_id,
                 "change_id": primary_change_id,
                 "change_ids": change_ids,
+                "product_results": product_results,
                 "transport": primary_transport,
                 "deployed_by": actor,
                 "deployed_at": now.isoformat(),
@@ -1708,6 +3435,12 @@ class StagingPromotionService:
                 "staging_page_id": staging_page_id,
                 "staging_page_url": staging_page_url,
                 "staging_page_status": staging_page_status,
+                "staging_page_after_sha256": staging_page_after_sha256,
+                "prod_page_before_sha256": prod_page_before_sha256,
+                "prod_page_before_slug": prod_page_before_slug,
+                "commercial_price_changes": commercial_price_changes,
+                "global_scope_components": global_scope_components,
+                "readback_verification": stg_readback,
                 "safety_verified": safety_verified,
                 "high_risk_warning": is_high_risk,
                 "high_risk_backup_change_id": hr_backup_id,
@@ -1764,6 +3497,7 @@ class StagingPromotionService:
                 "source_site_id": site_id,
                 "staging_site_id": target_staging.id,
                 "plan_id": plan_id,
+                "batch_id": batch_id,
                 "change_id": primary_change_id,
                 "change_ids": change_ids,
                 "work_sha256": work_sha256,
@@ -1789,6 +3523,7 @@ class StagingPromotionService:
             staging_site_id=target_staging.id,
             status="staging_deployed",
             staging_deploy=staging_record,
+            batch_id=batch_id,
             change_id=primary_change_id,
             change_ids=change_ids,
             preview_url=preview_url,
@@ -1809,6 +3544,7 @@ class StagingPromotionService:
         work_sha256: str,
         actor: str,
         note: str = "",
+        confirm_global_scope: bool = False,
     ) -> WpOpsResult:
         """Record human sign-off (Jonatan or Oscar) after inspecting staging mirror."""
         human_actor, denied = self._require_human_reviewer(
@@ -1862,6 +3598,21 @@ class StagingPromotionService:
                     executed=False,
                     plan_id=plan_id,
                 )
+            global_components = list(sd.get("global_scope_components") or [])
+            if global_components and not confirm_global_scope:
+                return fail_result(
+                    "GlobalScopeApprovalRequired",
+                    (
+                        "Arbetsytan innehåller globala butiksändringar som påverkar ALLA produkter ("
+                        + ", ".join(str(g.get("path") or "") for g in global_components[:5])
+                        + "). Godkänn uttryckligen i Dashboard (kryssrutan 'Jag godkänner globala "
+                        "butiksändringar') eller med CLI-flaggan --confirm-global-scope. "
+                        "Chatten kan inte ge detta godkännande."
+                    ),
+                    executed=False,
+                    plan_id=plan_id,
+                    global_scope_components=global_components,
+                )
 
             now = self._now()
             approval_record = {
@@ -1871,6 +3622,7 @@ class StagingPromotionService:
                 "approved_by": human_actor,
                 "approved_at": now.isoformat(),
                 "note": clean_note,
+                "global_scope_confirmed": bool(confirm_global_scope),
             }
             plan["staging_approval"] = approval_record
             plan["status"] = "staging_approved"
@@ -2109,6 +3861,8 @@ class StagingPromotionService:
         actor: str,
         transport_mode: str = "auto",
         publish_page: bool = False,
+        allow_status_downgrade: bool = False,
+        confirm_global_scope: bool = False,
         bridge_client: WpBridgeClient | None = None,
         deploy_transport: Any = None,
         wp_client: Any = None,
@@ -2154,6 +3908,20 @@ class StagingPromotionService:
                 f"Produktionssajten {prod_site.id} saknar kopplad staging-kopia (staging_site_id).",
                 executed=False,
                 site_id=prod_site.id,
+            )
+        isolated, iso_err, iso_msg = check_production_isolation(
+            prod_site,
+            staging_site,
+            enforce_origin_separation=(not is_mock_mode()) or bool(publish_page),
+        )
+        if not isolated:
+            return fail_result(
+                iso_err,
+                iso_msg,
+                executed=False,
+                site_id=prod_site.id,
+                staging_site_id=staging_site.id,
+                production_ready=prod_site.production_ready,
             )
 
         target_page_status = "draft"
@@ -2207,6 +3975,7 @@ class StagingPromotionService:
                     )
                 sd = dict(plan["staging_deploy"])
                 sa = dict(plan["staging_approval"])
+                staging_product_identities = list(sd.get("product_results") or [])
                 try:
                     root = workspace_root(self.data_dir, site_id, plan_id)
                 except ReviewError as exc:
@@ -2214,15 +3983,33 @@ class StagingPromotionService:
                 code_ops = [e for e in _diff_ops(root) if e[1] not in _SANDBOX_ONLY_FILES]
                 page_draft = _load_page_draft(root / "work")
                 product_edits = _load_product_edits(root / "work")
+                workspace_code_files = _collect_workspace_code_files(root / "work")
                 if not code_ops and page_draft is None and product_edits is None:
                     return fail_result("NoChange", "Inga deployerbara ändringar i planen.", executed=False)
+                from ecom_ops.wp_ops.woo_dev_engine import detect_global_scope_components
+
+                global_scope_components = list(sd.get("global_scope_components") or []) or detect_global_scope_components(workspace_code_files)
+                if global_scope_components and not confirm_global_scope:
+                    return fail_result(
+                        "GlobalScopeApprovalRequired",
+                        (
+                            "Arbetsytan innehåller globala butiksändringar som påverkar ALLA produkter. "
+                            "Promovera uttryckligen i Dashboard (kryssrutan 'Jag godkänner globala "
+                            "butiksändringar') eller med CLI-flaggan --confirm-global-scope. "
+                            "Chatten kan inte ge detta godkännande."
+                        ),
+                        executed=False,
+                        plan_id=plan_id,
+                        site_id=prod_site.id,
+                        global_scope_components=global_scope_components,
+                    )
                 existing_prod_page_id: int | None = None
                 existing_dp = plan.get("draft_page")
                 if isinstance(existing_dp, dict) and existing_dp.get("id"):
                     existing_prod_page_id = int(existing_dp["id"])
 
             # Pre-validate ALL artifacts BEFORE mutating production!
-            sanitized_page: dict[str, str] | None = None
+            sanitized_page: dict[str, Any] | None = None
             if page_draft is not None:
                 sanitized_page, draft_err = _prepare_sanitized_page_draft(page_draft, prod_site)
                 if draft_err is not None:
@@ -2230,18 +4017,36 @@ class StagingPromotionService:
 
             product_specs: list[dict[str, Any]] | None = None
             resolved_woo: Any = None
+            commercial_price_changes: list[dict[str, Any]] = []
             if product_edits is not None:
-                product_specs, prod_val_err = _validate_product_edits(product_edits)
+                from ecom_ops.wp_ops.woo_dev_engine import analyze_product_edits_coverage
+
+                product_specs, prod_val_err = _validate_product_edits(
+                    product_edits, workspace_files=workspace_code_files
+                )
                 if prod_val_err is not None:
                     return prod_val_err
-                resolved_woo = self._woo_for(prod_site, override=woo_client)
-                if resolved_woo is None:
-                    return fail_result(
-                        "WooCredentialsMissing",
-                        f"WooCommerce-klient saknar nycklar för {prod_site.id} (WOO_SECRET_*).",
-                        executed=False,
-                        site_id=prod_site.id,
-                    )
+                prod_cov = analyze_product_edits_coverage(
+                    product_edits, workspace_files=workspace_code_files
+                )
+                commercial_price_changes = list(prod_cov.get("commercial_price_entries") or [])
+                if product_specs:
+                    try:
+                        resolved_woo = self._woo_for(prod_site, override=woo_client)
+                    except DirectWritePolicyError as exc:
+                        return fail_result(
+                            "SiteClientMismatch",
+                            str(exc),
+                            executed=False,
+                            site_id=prod_site.id,
+                        )
+                    if resolved_woo is None:
+                        return fail_result(
+                            "WooCredentialsMissing",
+                            f"WooCommerce-klient saknar nycklar för {prod_site.id} (WOO_SECRET_*).",
+                            executed=False,
+                            site_id=prod_site.id,
+                        )
 
             staging_change_id = str(sd["change_id"])
             approved_by = str(sa["approved_by"])
@@ -2252,10 +4057,12 @@ class StagingPromotionService:
             if not is_mock_mode() and prod_bc is not None and prod_bc.is_live:
                 health_live_called = True
                 try:
-                    try:
+                    if accepts_kwarg(prod_bc.health, "require_host"):
                         prod_bc.health(require_host=True)
-                    except TypeError:
-                        prod_bc.health()
+                    else:
+                        raise BridgeHostMismatch(
+                            "Bridge-klienten stöder inte värdpinning (require_host) — produktion skrivs inte."
+                        )
                 except BridgeHostMismatch as exc:
                     return fail_result(
                         "BridgeHostMismatch",
@@ -2282,8 +4089,11 @@ class StagingPromotionService:
                         live_calls=True,
                     )
 
+            batch_id = f"dep-prod-{uuid.uuid4().hex[:12]}"
             artifact_kinds: list[str] = []
             prod_change_ids: list[str] = []
+            recorded_prod_outcomes: list[dict[str, Any]] = []
+            planned_prod_items: list[dict[str, Any]] = []
             primary_transport = ""
             canary_ok = True
             canary_results: list[dict[str, Any]] = []
@@ -2294,6 +4104,61 @@ class StagingPromotionService:
             draft_page_record: dict[str, Any] | None = None
 
             hr_prod_backup_id = ""
+            # Preflight entire product batch (identity, complete snapshots, drift) BEFORE any page/bridge call or production mutation!
+            preflight_prod_items: list[dict[str, Any]] | None = None
+            if product_edits is not None and product_specs:
+                preflight_prod_items, pf_prod_err = self._preflight_product_edits(
+                    target_site=prod_site,
+                    specs=product_specs,
+                    woo=resolved_woo,
+                    require_staging_identity=True,
+                    staging_identities=staging_product_identities,
+                )
+                if pf_prod_err is not None or preflight_prod_items is None:
+                    return pf_prod_err
+
+            # Preflight prod page draft (slug collision, status downgrade, expected_before_sha256 drift) BEFORE any production mutation!
+            preflight_prod_page: dict[str, Any] | None = None
+            if sanitized_page is not None:
+                recorded_prod_sha = str(sd.get("prod_page_before_sha256") or "").strip().lower()
+                recorded_prod_slug = str(sd.get("prod_page_before_slug") or "").strip()
+                pinned_prod_sha = (
+                    recorded_prod_sha
+                    if (not recorded_prod_slug or recorded_prod_slug == sanitized_page["slug"] or sanitized_page.get("target_mode") == "review_copy")
+                    else ""
+                )
+                preflight_prod_page, pf_prod_page_err = self._preflight_page_draft(
+                    target_site=prod_site,
+                    plan_id=plan_id,
+                    draft_data=sanitized_page,
+                    status=target_page_status,
+                    existing_page_id=existing_prod_page_id,
+                    allow_prod_publish_flag=(target_page_status == "publish"),
+                    allow_status_downgrade=allow_status_downgrade,
+                    pinned_before_sha256=pinned_prod_sha,
+                    bridge_client=prod_bc if wp_client is None else None,
+                )
+                if pf_prod_page_err is not None or preflight_prod_page is None:
+                    return pf_prod_page_err
+
+            if code_ops:
+                planned_prod_items.append(
+                    {"kind": "code", "target_ref": f"workspace:{plan_id}", "label": f"Kodfiler ({plan_id})"}
+                )
+            if sanitized_page is not None:
+                planned_prod_items.append(
+                    {
+                        "kind": "page_draft",
+                        "target_ref": f"page_draft:{existing_prod_page_id or sanitized_page['slug']}",
+                        "label": f"Sida {sanitized_page['title'] or sanitized_page['slug']}",
+                    }
+                )
+            for pf_item in (preflight_prod_items or []):
+                p_pid = str(pf_item["pid"])
+                planned_prod_items.append(
+                    {"kind": "product", "target_ref": f"product:{p_pid}", "label": f"Produkt #{p_pid}"}
+                )
+
             if is_high_risk:
                 hr_prod_backup_id = self._record_high_risk_backup(
                     target_site=prod_site,
@@ -2330,6 +4195,7 @@ class StagingPromotionService:
                     health_check_fn=health_check_fn,
                     canary_paths=canary_paths,
                     parent_change_id=staging_change_id,
+                    batch_id=batch_id,
                     update_plan_status=False,
                     extra_metadata={
                         "promoted_from_staging_site_id": staging_site.id,
@@ -2341,13 +4207,45 @@ class StagingPromotionService:
                     },
                 )
                 if not code_res.ok:
+                    cdata = dict(code_res.data or {})
+                    c_err_cls = str(cdata.get("error_class") or "CodeDeployFailed")
+                    recorded_prod_outcomes.append(
+                        {
+                            "kind": "code",
+                            "target_ref": f"workspace:{plan_id}",
+                            "label": f"Kodfiler ({plan_id})",
+                            "status": "write_outcome_unknown"
+                            if c_err_cls == "WriteOutcomeUnknown"
+                            else "failed",
+                            "change_id": str(cdata.get("change_id") or ""),
+                            "error_class": c_err_cls,
+                        }
+                    )
                     return self._fail_partial(
-                        site_id, plan_id, code_res, prod_change_ids, live_calls=live_calls, actor=actor
+                        site_id,
+                        plan_id,
+                        code_res,
+                        prod_change_ids,
+                        live_calls=live_calls,
+                        actor=actor,
+                        item_outcomes=_finalize_item_outcomes(planned_prod_items, recorded_prod_outcomes),
+                        batch_id=batch_id,
+                        target_site_id=prod_site.id,
                     )
                 cdata = code_res.data or {}
                 artifact_kinds.append("code")
                 if cdata.get("change_id"):
                     prod_change_ids.append(str(cdata["change_id"]))
+                recorded_prod_outcomes.append(
+                    {
+                        "kind": "code",
+                        "target_ref": f"workspace:{plan_id}",
+                        "label": f"Kodfiler ({plan_id})",
+                        "status": "applied",
+                        "change_id": str(cdata.get("change_id") or ""),
+                        "error_class": "",
+                    }
+                )
                 primary_transport = str(cdata.get("transport") or "bridge")
                 canary_results = list(cdata.get("canary_results") or [])
                 live_calls = live_calls or bool(cdata.get("live_calls"))
@@ -2367,8 +4265,29 @@ class StagingPromotionService:
                     parent_change_id=staging_change_id,
                     bridge_client=prod_bc if wp_client is None else None,
                     wp_client=wp_client,
+                    batch_id=batch_id,
+                    allow_status_downgrade=allow_status_downgrade,
+                    pinned_before_sha256=str((preflight_prod_page or {}).get("expected_before_sha256") or ""),
+                    preflight_page=preflight_prod_page,
                 )
                 if page_err is not None or page_info is None:
+                    pdata = dict((page_err.data or {}) if page_err is not None else {})
+                    err_cid = str(pdata.get("change_id") or "").strip()
+                    p_err_cls = str(pdata.get("error_class") or "PageUpsertFailed")
+                    if err_cid and err_cid not in prod_change_ids:
+                        prod_change_ids.append(err_cid)
+                    recorded_prod_outcomes.append(
+                        {
+                            "kind": "page_draft",
+                            "target_ref": f"page_draft:{existing_prod_page_id or sanitized_page['slug']}",
+                            "label": f"Sida {sanitized_page['title'] or sanitized_page['slug']}",
+                            "status": "write_outcome_unknown"
+                            if p_err_cls == "WriteOutcomeUnknown"
+                            else "failed",
+                            "change_id": err_cid,
+                            "error_class": p_err_cls,
+                        }
+                    )
                     return self._fail_partial(
                         site_id,
                         plan_id,
@@ -2376,9 +4295,22 @@ class StagingPromotionService:
                         prod_change_ids,
                         live_calls=live_calls,
                         actor=actor,
+                        item_outcomes=_finalize_item_outcomes(planned_prod_items, recorded_prod_outcomes),
+                        batch_id=batch_id,
+                        target_site_id=prod_site.id,
                     )
                 artifact_kinds.append("page_draft")
                 prod_change_ids.append(str(page_info["change_id"]))
+                recorded_prod_outcomes.append(
+                    {
+                        "kind": "page_draft",
+                        "target_ref": f"page_draft:{existing_prod_page_id or sanitized_page['slug']}",
+                        "label": f"Sida {page_info['title'] or page_info['slug']}",
+                        "status": "applied",
+                        "change_id": str(page_info["change_id"]),
+                        "error_class": "",
+                    }
+                )
                 if not primary_transport:
                     primary_transport = str(page_info["transport"])
                 prod_page_id = int(page_info["id"])
@@ -2401,7 +4333,7 @@ class StagingPromotionService:
 
             # 3. work/product_edits.json -> prod WooCommerce update linked to staging_change_id
             product_results: list[dict[str, Any]] = []
-            if product_edits is not None:
+            if product_edits is not None and product_specs:
                 prod_rows, prod_err = self._apply_product_edits(
                     target_site=prod_site,
                     plan_id=plan_id,
@@ -2413,13 +4345,61 @@ class StagingPromotionService:
                     woo_client=woo_client,
                     specs=product_specs,
                     resolved_woo=resolved_woo,
+                    batch_id=batch_id,
+                    staging_identities=staging_product_identities,
+                    preflight_items=preflight_prod_items,
+                    require_staging_identity=True,
                 )
+                seen_prod_pids: set[str] = set()
                 for row in prod_rows:
-                    prod_change_ids.append(str(row["change_id"]))
+                    r_pid = str(row.get("product_id") or "")
+                    seen_prod_pids.add(r_pid)
                     live_calls = live_calls or bool(row.get("live_calls"))
+                    r_vstat = str(row.get("verification_status") or "")
+                    if r_vstat != "write_outcome_unknown":
+                        prod_change_ids.append(str(row["change_id"]))
+                    recorded_prod_outcomes.append(
+                        {
+                            "kind": "product",
+                            "target_ref": f"product:{r_pid}",
+                            "label": f"Produkt #{r_pid}",
+                            "status": (
+                                "applied"
+                                if row.get("verified")
+                                else ("write_outcome_unknown" if r_vstat == "write_outcome_unknown" else "failed")
+                            ),
+                            "change_id": str(row.get("change_id") or ""),
+                            "error_class": ""
+                            if row.get("verified")
+                            else (r_vstat or "ProductVerificationFailed"),
+                        }
+                    )
                 if prod_err is not None:
+                    ed = dict(prod_err.data or {})
+                    f_pid = str(ed.get("failed_product_id") or "").strip()
+                    if f_pid and f_pid not in seen_prod_pids:
+                        recorded_prod_outcomes.append(
+                            {
+                                "kind": "product",
+                                "target_ref": f"product:{f_pid}",
+                                "label": f"Produkt #{f_pid}",
+                                "status": "write_outcome_unknown"
+                                if ed.get("error_class") == "WriteOutcomeUnknown"
+                                else "failed",
+                                "change_id": str(ed.get("failed_change_id") or ""),
+                                "error_class": str(ed.get("error_class") or "ProductUpdateFailed"),
+                            }
+                        )
                     return self._fail_partial(
-                        site_id, plan_id, prod_err, prod_change_ids, live_calls=live_calls, actor=actor
+                        site_id,
+                        plan_id,
+                        prod_err,
+                        prod_change_ids,
+                        live_calls=live_calls,
+                        actor=actor,
+                        item_outcomes=_finalize_item_outcomes(planned_prod_items, recorded_prod_outcomes),
+                        batch_id=batch_id,
+                        target_site_id=prod_site.id,
                     )
                 artifact_kinds.append("product_edits")
                 product_results = prod_rows
@@ -2437,14 +4417,25 @@ class StagingPromotionService:
                 and target_page_status == "draft"
                 and str(sd.get("staging_page_status") or "").strip().lower() == "publish"
             )
+            prod_readback = _collect_bridge_readback_verification(
+                prod_site,
+                prod_bc,
+                code_ops,
+                component_kind=plan_kind,
+                component_slug=plan_slug,
+                page_after_sha256=str((draft_page_record or {}).get("after_sha256") or ""),
+                product_results=product_results,
+            )
             promotion_record = {
                 "production_site_id": prod_site.id,
                 "staging_site_id": staging_site.id,
                 "staging_change_id": staging_change_id,
                 "staging_approved_by": approved_by,
                 "staging_approved_at": str(sa.get("approved_at") or ""),
+                "batch_id": batch_id,
                 "change_id": primary_prod_change_id,
                 "change_ids": prod_change_ids,
+                "product_results": product_results,
                 "work_sha256": work_sha256,
                 "base_sha256": base_sha256,
                 "transport": primary_transport,
@@ -2456,6 +4447,9 @@ class StagingPromotionService:
                 "prod_page_id": prod_page_id,
                 "prod_page_url": prod_page_url,
                 "prod_page_status": prod_page_status,
+                "commercial_price_changes": commercial_price_changes,
+                "global_scope_components": global_scope_components,
+                "readback_verification": prod_readback,
                 "high_risk_warning": is_high_risk,
                 "high_risk_backup_change_id": hr_prod_backup_id,
                 "shared_backup_domain_warning": shared_backup_domain_warning,
@@ -2536,6 +4530,7 @@ class StagingPromotionService:
                 "staging_site_id": staging_site.id,
                 "plan_id": plan_id,
                 "staging_change_id": staging_change_id,
+                "batch_id": batch_id,
                 "change_id": primary_prod_change_id,
                 "change_ids": prod_change_ids,
                 "staging_approved_by": approved_by,
@@ -2564,6 +4559,7 @@ class StagingPromotionService:
             staging_site_id=staging_site.id,
             status="deployed",
             production_promotion=promotion_record,
+            batch_id=batch_id,
             change_id=primary_prod_change_id,
             change_ids=prod_change_ids,
             prod_page_url=prod_page_url,
@@ -2638,11 +4634,19 @@ class StagingPromotionService:
         target: str = "auto",
         actor: str,
         bridge_client: Any = None,
+        woo_client: Any = None,
+        allow_cache_flush: bool = True,
     ) -> WpOpsResult:
         """Read-only post-deploy verification (Bridge health, canary funnel, HTTP page check, ledger)."""
         denied = self._require(actor, Permission.WP_OPS_READ, action="wp_verify_deployment")
         if denied is not None:
             return denied
+        actor_obj = resolve_actor(actor)
+        can_auto_flush = bool(
+            allow_cache_flush
+            and actor_obj.has(Permission.WP_OPS_ADMIN)
+            and not env_flag("AZOM_WP_DEPLOY_KILL")
+        )
 
         clean_pid = str(plan_id or "").strip()
         plan = self.plans.get(clean_pid, site_id=site_id) or self.plans.get(clean_pid)
@@ -2722,21 +4726,33 @@ class StagingPromotionService:
             page_url = str(deploy_meta.get("staging_page_url") or deploy_meta.get("preview_url") or "")
             page_status = str(deploy_meta.get("staging_page_status") or "")
             shared_warn = False
+        batch_id = str(deploy_meta.get("batch_id") or "")
+        all_change_ids = [
+            str(cid).strip()
+            for cid in (deploy_meta.get("change_ids") or ([change_id] if change_id else []))
+            if str(cid).strip()
+        ]
+        if not change_id and all_change_ids:
+            change_id = all_change_ids[0]
         artifact_kinds = [str(k) for k in (deploy_meta.get("artifact_kinds") or []) if str(k).strip()]
 
         issues: list[str] = []
         warnings: list[str] = []
 
         snapshot_recorded = False
-        if change_id:
+        if all_change_ids:
             try:
-                ledger_row = self.ledger.get_change(target_site.id, change_id) or self.ledger.get_change(
-                    owner_site_id, change_id
+                snapshot_recorded = all(
+                    isinstance(
+                        self.ledger.get_change(target_site.id, cid)
+                        or self.ledger.get_change(owner_site_id, cid),
+                        dict,
+                    )
+                    for cid in all_change_ids
                 )
-                snapshot_recorded = isinstance(ledger_row, dict)
             except Exception as exc:
                 _LOG.debug("Ledger lookup failed during verify_deployment: %s", type(exc).__name__)
-        if not change_id or not snapshot_recorded:
+        if not all_change_ids or not snapshot_recorded:
             warnings.append("Ingen verifierad rollback-snapshot hittades i Change Vault.")
 
         is_standalone = False
@@ -2769,6 +4785,7 @@ class StagingPromotionService:
         canary_total = 0
         canary_failures: list[str] = []
         cache_flushed_and_retried = False
+        cache_flush_recommended = False
         max_latency_ms = 0
         live_calls = not is_mock_mode()
 
@@ -2801,10 +4818,13 @@ class StagingPromotionService:
                 failures: list[str] = []
                 c_issues: list[str] = []
                 c_warnings: list[str] = []
+                seen_norm_paths: set[str] = set()
                 for row in rows:
                     if not isinstance(row, dict):
                         continue
                     c_path = str(row.get("path") or "/")
+                    norm_path = c_path.strip().rstrip("/") or "/"
+                    seen_norm_paths.add(norm_path)
                     c_status = int(row.get("status") or 0)
                     c_ok = bool(row.get("ok"))
                     c_fatal = bool(row.get("fatal_detected"))
@@ -2817,26 +4837,38 @@ class StagingPromotionService:
                             c_issues.append(f"Kanarie fel på {label}.")
                         else:
                             c_warnings.append(f"Kanarie avvikelse på {label}.")
-                return passed, len(rows), failures, c_issues, c_warnings
+                for req_path in canary_paths_used:
+                    req_norm = str(req_path or "/").strip().rstrip("/") or "/"
+                    if req_norm not in seen_norm_paths:
+                        failures.append(f"{req_path} (saknas)")
+                        c_issues.append(f"Kanarie saknar svar för {req_path}.")
+                total_expected = max(len(canary_paths_used), len(rows))
+                return passed, total_expected, failures, c_issues, c_warnings
 
             t1 = time.monotonic()
             try:
                 canary_passed, canary_total, canary_failures, c_issues, c_warnings = _run_canaries()
-                if canary_total > 0 and canary_passed < canary_total and callable(getattr(bc, "flush_cache", None)):
-                    try:
-                        bc.flush_cache(scope="all")
-                        cache_flushed_and_retried = True
-                        r_pass, r_tot, r_fail, r_iss, r_warn = _run_canaries()
-                        canary_passed = r_pass
-                        canary_total = r_tot
-                        canary_failures = r_fail
-                        c_issues = r_iss
-                        c_warnings = r_warn
-                    except (BridgeError, BridgeHostMismatch, Exception) as flush_exc:
-                        _LOG.debug(
-                            "Post-deploy auto cache flush/reprobe skipped for %s: %s",
-                            target_site.id,
-                            type(flush_exc).__name__,
+                if canary_total > 0 and canary_passed < canary_total:
+                    if can_auto_flush and callable(getattr(bc, "flush_cache", None)):
+                        try:
+                            bc.flush_cache(scope="all")
+                            cache_flushed_and_retried = True
+                            r_pass, r_tot, r_fail, r_iss, r_warn = _run_canaries()
+                            canary_passed = r_pass
+                            canary_total = r_tot
+                            canary_failures = r_fail
+                            c_issues = r_iss
+                            c_warnings = r_warn
+                        except (BridgeError, BridgeHostMismatch, Exception) as flush_exc:
+                            _LOG.debug(
+                                "Post-deploy auto cache flush/reprobe skipped for %s: %s",
+                                target_site.id,
+                                type(flush_exc).__name__,
+                            )
+                    else:
+                        cache_flush_recommended = True
+                        warnings.append(
+                            "Cachetömning rekommenderas vid kanarieavvikelse (kräver separat WP_OPS_ADMIN-åtgärd)."
                         )
                 issues.extend(c_issues)
                 warnings.extend(c_warnings)
@@ -2927,8 +4959,75 @@ class StagingPromotionService:
                             )
                         max_latency_ms = max(max_latency_ms, int((time.monotonic() - t2) * 1000))
 
+        product_verification: dict[str, Any] | None = None
+        expected_prod_rows = [
+            r for r in (deploy_meta.get("product_results") or []) if isinstance(r, dict)
+        ]
+        if ("product_edits" in artifact_kinds or expected_prod_rows) and expected_prod_rows:
+            prod_mismatches: list[str] = []
+            checked_count = 0
+            should_readback_woo = (
+                woo_client is not None
+                or self.woo_client_factory is not None
+                or not is_mock_mode()
+            )
+            if should_readback_woo:
+                try:
+                    woo_ver = self._woo_for(target_site, override=woo_client)
+                except DirectWritePolicyError as exc:
+                    woo_ver = None
+                    warnings.append(str(exc))
+                if woo_ver is None:
+                    warnings.append("WooCommerce-klient saknas för oberoende produktverifiering.")
+                else:
+                    for erow in expected_prod_rows:
+                        pid = str(erow.get("product_id") or "").strip()
+                        expected_after = erow.get("after_subset")
+                        if not pid:
+                            continue
+                        if erow.get("verified") is False or not isinstance(expected_after, dict) or not expected_after:
+                            m_msg = f"Produkt #{pid} saknar slutförd verifiering efter skrivning."
+                            prod_mismatches.append(m_msg)
+                            issues.append(m_msg)
+                            checked_count += 1
+                            continue
+                        checked_count += 1
+                        try:
+                            actual_prod = woo_ver.get_product(pid)
+                        except Exception as exc:
+                            m_msg = f"Produkt #{pid} ej läsbar vid efterkontroll ({type(exc).__name__})."
+                            prod_mismatches.append(m_msg)
+                            issues.append(m_msg)
+                            continue
+                        bad_fields = verify_product_fields(expected_after, actual_prod)
+                        if bad_fields:
+                            m_msg = f"Produkt #{pid} avviker efter deploy ({', '.join(bad_fields)})."
+                            prod_mismatches.append(m_msg)
+                            issues.append(m_msg)
+            else:
+                for erow in expected_prod_rows:
+                    checked_count += 1
+                    if erow.get("verified") is False:
+                        pid = str(erow.get("product_id") or "").strip()
+                        m_msg = f"Produkt #{pid} saknar slutförd verifiering efter skrivning."
+                        prod_mismatches.append(m_msg)
+                        issues.append(m_msg)
+            product_verification = {
+                "checked_count": checked_count,
+                "ok": len(prod_mismatches) == 0,
+                "mismatches": prod_mismatches,
+            }
+
         verdict = "failed" if issues else ("warn" if warnings else "passed")
         verified_at = self._now().isoformat()
+        verification_stages = {
+            "write_accepted": bool(all_change_ids),
+            "change_persisted": bool(
+                snapshot_recorded
+                and (product_verification is None or product_verification.get("ok") is True)
+            ),
+            "result_verified": verdict == "passed",
+        }
         ver_summary = {
             "verdict": verdict,
             "target": resolved_target,
@@ -2937,11 +5036,16 @@ class StagingPromotionService:
             "canary_passed": canary_passed,
             "canary_total": canary_total,
             "cache_flushed_and_retried": cache_flushed_and_retried,
+            "cache_flush_recommended": cache_flush_recommended,
             "page_status": page_status,
             "page_http_status": page_http_status,
             "page_check_status": page_check_status,
+            "batch_id": batch_id,
             "change_id": change_id,
+            "change_ids": all_change_ids,
             "snapshot_recorded": snapshot_recorded,
+            "product_verification": product_verification,
+            "verification_stages": verification_stages,
             "verified_at": verified_at,
             "verified_by": str(actor or ""),
         }
@@ -2988,8 +5092,12 @@ class StagingPromotionService:
                 "plan_id": clean_pid,
                 "site_id": owner_site_id,
                 "plan_status": plan_status,
+                "batch_id": batch_id,
                 "change_id": change_id,
+                "change_ids": all_change_ids,
                 "snapshot_recorded": snapshot_recorded,
+                "product_verification": product_verification,
+                "verification_stages": verification_stages,
                 "artifact_kinds": artifact_kinds,
                 "bridge_ok": bridge_ok,
                 "home_host": home_host,
@@ -3001,6 +5109,7 @@ class StagingPromotionService:
                 "canary_total": canary_total,
                 "canary_failures": canary_failures,
                 "cache_flushed_and_retried": cache_flushed_and_retried,
+                "cache_flush_recommended": cache_flush_recommended,
                 "max_latency_ms": max_latency_ms,
                 "page_url": page_url,
                 "page_status": page_status,

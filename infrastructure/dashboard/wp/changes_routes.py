@@ -22,6 +22,7 @@ from .common import (
     can_drill,
     can_read_wp,
     can_restore,
+    can_save_ssh,
     file_admin,
     file_block,
     is_denied,
@@ -761,6 +762,7 @@ def register_changes_routes(app: Flask) -> None:
         if not (can_restore() and g.actor.get("is_oscar")):
             return Response("Saknar behörighet", 403)
         confirm_batch_id = (request.form.get("confirm_batch_id") or batch_id).strip()
+        allow_drift_override = (request.form.get("allow_drift_override") or "") in {"1", "true", "on"}
         from ecom_ops.wp_ops.rollback_service import ChangeRollbackService
 
         rsvc = ChangeRollbackService(data_dir=wp_service().data_dir)
@@ -772,11 +774,16 @@ def register_changes_routes(app: Flask) -> None:
                 message="Batch-återställning är inte tillgänglig i denna version.",
                 batch_id=batch_id,
             )
+        batch_kw: dict[str, Any] = {
+            "actor": g.actor["name"],
+            "confirm_batch_id": confirm_batch_id,
+        }
+        if allow_drift_override:
+            batch_kw["allow_drift_override"] = True
         res = fn(
             site_id,
             batch_id,
-            actor=g.actor["name"],
-            confirm_batch_id=confirm_batch_id,
+            **batch_kw,
         )
         if isinstance(res, dict):
             if res.get("error_class") == "AccessDenied":
@@ -821,13 +828,38 @@ def register_changes_routes(app: Flask) -> None:
             return Response("Okänd ändring", 404)
         change = dict(preview["change"])
         change["created_at_fmt"] = _fmt_dt(change.get("created_at"))
+        meta = change.get("metadata") if isinstance(change.get("metadata"), dict) else {}
+        needs_reconcile = bool(
+            change.get("status")
+            in {
+                "prepared",
+                "write_outcome_unknown",
+                "verification_pending",
+                "verification_failed",
+                "rollback_verification_failed",
+                "rollback_outcome_unknown",
+                "rollback_unverified",
+            }
+            or meta.get("reconciliation_pending")
+            or meta.get("rollback_status")
+            in {"rollback_verification_failed", "rollback_outcome_unknown", "rollback_unverified"}
+        )
+        inspect_info: dict[str, Any] | None = None
+        if needs_reconcile:
+            try:
+                inspect_info = svc.inspect_write_outcome(site_id, change_id, actor=actor)
+            except Exception:
+                inspect_info = None
         return render_template(
             "wp_change_detail.html",
             **_dashboard_context(
                 site=site,
                 change=change,
                 preview=preview,
+                inspect_info=inspect_info,
+                needs_reconcile=needs_reconcile,
                 can_restore=bool(can_restore() and g.actor.get("is_oscar")),
+                can_reconcile=bool(can_save_ssh() and g.actor.get("is_oscar")),
                 can_see_diff=bool(preview.get("can_see_diff")),
             ),
         )
@@ -860,16 +892,44 @@ def register_changes_routes(app: Flask) -> None:
             return Response("Saknar behörighet", 403)
         expected_before = (request.form.get("expected_before_sha256") or "").strip()
         dry_run = (request.form.get("dry_run") or "") in {"1", "true", "on"}
+        allow_drift_override = (request.form.get("allow_drift_override") or "") in {"1", "true", "on"}
+        rb_kw: dict[str, Any] = {
+            "actor": g.actor["name"],
+            "expected_before_sha256": expected_before,
+            "dry_run": dry_run,
+        }
+        if allow_drift_override:
+            rb_kw["allow_drift_override"] = True
         res = wp_service().execute_change_rollback(
             site_id,
             change_id,
-            actor=g.actor["name"],
-            expected_before_sha256=expected_before,
-            dry_run=dry_run,
+            **rb_kw,
         )
         if is_denied(res):
             return Response("Saknar behörighet", 403)
         return _redirect_change_detail(site_id, change_id, ok=res.ok, message=res.message)
+
+    @app.route("/wp/<site_id>/changes/<change_id>/reconcile", methods=["POST"])
+    @_auth_required
+    def wp_change_reconcile(site_id: str, change_id: str):
+        if not SITE_ID_RE.fullmatch(str(site_id or "")) or not CHANGE_ID_RE.fullmatch(str(change_id or "")):
+            return Response("Okänd ändring", 404)
+        if not (can_save_ssh() and g.actor.get("is_oscar")):
+            return Response("Saknar behörighet", 403)
+        manual_resolution = (request.form.get("manual_resolution") or "").strip()
+        if manual_resolution and not can_restore():
+            return Response("Saknar behörighet", 403)
+        res = wp_service().reconcile_write_outcome(
+            site_id,
+            change_id,
+            actor=g.actor["name"],
+            manual_resolution=manual_resolution,
+        )
+        if isinstance(res, dict) and res.get("error_class") == "AccessDenied":
+            return Response("Saknar behörighet", 403)
+        ok = bool(res.get("ok")) if isinstance(res, dict) else False
+        msg = str((res or {}).get("message") or ("Avstämning slutförd." if ok else "Avstämning misslyckades."))
+        return _redirect_change_detail(site_id, change_id, ok=ok, message=msg)
 
     @app.route("/wp/<site_id>/bridge/health", methods=["POST"])
     @_auth_required

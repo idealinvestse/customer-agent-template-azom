@@ -133,6 +133,7 @@ class DeployOrchestrator:
         target_site_override: Site | None = None,
         parent_change_id: str | None = None,
         category_override: str | None = None,
+        batch_id: str | None = None,
         update_plan_status: bool = True,
         extra_metadata: dict[str, Any] | None = None,
     ) -> WpOpsResult:
@@ -426,6 +427,7 @@ class DeployOrchestrator:
                         after_files=after_files,
                         status="pending",
                         parent_change_id=parent_change_id,
+                        batch_id=batch_id,
                         metadata={
                             "plan_id": plan_id,
                             "plan_site_id": site_id,
@@ -710,6 +712,7 @@ class DeployOrchestrator:
                     after_files=after_files,
                     status="applied",
                     parent_change_id=parent_change_id,
+                    batch_id=batch_id,
                     metadata={
                         "plan_id": plan_id,
                         "plan_site_id": site_id,

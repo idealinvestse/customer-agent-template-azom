@@ -291,6 +291,7 @@ class ProductDescService:
         features: str = "",
         language: str = "sv",
         site: str = "azom",
+        site_id: str | None = None,
         domain: str | None = None,
         publish: bool = False,
         actor: Actor | str | None = None,
@@ -375,36 +376,218 @@ class ProductDescService:
             )
 
             published = False
-            before_desc_snap: dict[str, Any] = {}
             if publish:
                 if pid is None:
                     raise SecurityError("publish=True requires product_id")
-                if isinstance(locals().get("product"), dict):
-                    before_desc_snap = {
-                        "description": product.get("description", ""),
-                        "short_description": product.get("short_description", ""),
-                    }
-                woo_client.update_product_description(
-                    pid, description=long_desc, short_description=short
-                )
-                from ecom_ops.wp_ops.change_ledger import resolve_ledger_site_id, safe_record_change
+                from ecom_ops.wp_ops.change_ledger import ChangeLedger
                 from ecom_ops.wp_ops.config import is_mock_mode
-
-                woo_domain = eff_domain or getattr(woo_client, "domain", None)
-                if not woo_domain and site in {"azom.no", "azom.se", "azom.dk", "no", "se", "dk"}:
-                    woo_domain = site.removeprefix("azom.")
-                safe_record_change(
-                    site_id=resolve_ledger_site_id(domain=woo_domain),
-                    environment="staging" if is_mock_mode() else "production",
-                    category="product",
-                    transport="woo_rest",
-                    actor=actor_obj.name,
-                    summary=f"Produktbeskrivning {pid} ({product_name})",
-                    target_ref=f"product:{pid}",
-                    before_data=before_desc_snap,
-                    after_data={"description": long_desc, "short_description": short},
-                    metadata={"product_id": pid, "language": lang},
+                from ecom_ops.wp_ops.direct_write_policy import (
+                    DirectWritePolicyError,
+                    SnapshotRequiredError,
+                    authorize_direct_write,
+                    bind_woo_client_for_target,
+                    guard_unresolved_target_writes,
+                    reconcile_product_write_exception,
+                    validate_required_snapshot,
+                    verify_client_url_binding,
+                    verify_independent_product_readback,
                 )
+                from ecom_ops.wp_ops.locks import hold_mutation_locks, hold_site
+
+                explicit_site = str(site_id or "").strip() or (
+                    site if site and site != "azom" else None
+                )
+                # When only generic market alias ("azom-no"/"azom-dk"/"azom") is passed as `site`
+                # and `domain` matches or isn't specified, resolve verified target properly.
+                if explicit_site:
+                    from ecom_ops.wp_ops.registry import load_sites, site_by_id
+
+                    reg_sites = load_sites()
+                    if site_by_id(reg_sites, explicit_site) is None and not site_id:
+                        explicit_site = None
+
+                publish_fields = {"description": long_desc, "short_description": short}
+                target = authorize_direct_write(
+                    kind="product_desc",
+                    actor=actor_obj.name,
+                    site_id=site_id or explicit_site,
+                    domain=eff_domain or getattr(woo_client, "domain", None),
+                    fields=publish_fields,
+                )
+                write_woo = self.woo if self._woo_injected else bind_woo_client_for_target(target)
+                if write_woo is None:
+                    raise DirectWritePolicyError(
+                        f"WooCommerce-klient saknas för {target.site_id} (SiteCredentialsMissing)."
+                    )
+                if self._woo_injected and not is_mock_mode() and target.site is not None:
+                    verify_client_url_binding(write_woo, target.site)
+
+                ledger = ChangeLedger()
+                with (
+                    hold_mutation_locks(
+                        f"site:{target.site_id}",
+                        f"resource:{target.site_id}:product:{pid}",
+                    ),
+                    hold_site(target.site_id),
+                ):
+                    guard_unresolved_target_writes(
+                        ledger,
+                        site_id=target.site_id,
+                        target_ref=f"product:{pid}",
+                        fetch_current=lambda: write_woo.get_product(pid),
+                        kind="product",
+                    )
+                    try:
+                        fresh_before = write_woo.get_product(pid)
+                    except Exception as exc:
+                        raise SnapshotRequiredError(
+                            "Kunde inte läsa förhandssnapshot för produktbeskrivning (SnapshotFailed) — ingen ändring utfördes."
+                        ) from exc
+                    before_desc_snap = validate_required_snapshot(
+                        fresh_before,
+                        ("description", "short_description"),
+                        kind="product",
+                    )
+                    try:
+                        prep_row = ledger.prepare_change(
+                            site_id=target.site_id,
+                            environment=target.environment,
+                            category="product",
+                            transport="woo_rest",
+                            actor=actor_obj.name,
+                            summary=f"Produktbeskrivning {pid} ({product_name})",
+                            target_ref=f"product:{pid}",
+                            before_data={"id": pid, **before_desc_snap},
+                            metadata={
+                                "product_id": pid,
+                                "language": lang,
+                                "fields": ["description", "short_description"],
+                                "intended_after": dict(publish_fields),
+                            },
+                        )
+                        change_id = str(prep_row.get("change_id") or "")
+                    except Exception as exc:
+                        raise SnapshotRequiredError(
+                            "Kunde inte spara förhandssnapshot i Change Vault (SnapshotFailed) — ingen ändring utfördes."
+                        ) from exc
+                    reconciled_after_exc = False
+                    try:
+                        write_woo.update_product_description(
+                            pid, description=long_desc, short_description=short
+                        )
+                    except Exception as exc:
+                        outcome_kind, rec_res, rec_curr = reconcile_product_write_exception(
+                            exc=exc,
+                            expected_fields=publish_fields,
+                            before_snapshot=before_desc_snap,
+                            fetch_current=lambda: write_woo.get_product(pid),
+                        )
+                        if outcome_kind == "reconciled_applied" and isinstance(rec_curr, dict):
+                            reconciled_after_exc = True
+                            if change_id:
+                                ledger.finalize_change(
+                                    target.site_id,
+                                    change_id,
+                                    status="applied",
+                                    after_data={
+                                        "id": pid,
+                                        "description": rec_curr.get("description", ""),
+                                        "short_description": rec_curr.get("short_description", ""),
+                                    },
+                                    verification_status=rec_res.status,
+                                    metadata_updates={
+                                        "write_accepted": True,
+                                        "reconciled_after_error": type(exc).__name__,
+                                        "rollback_required": False,
+                                        "error_class": "",
+                                    },
+                                )
+                        elif outcome_kind == "write_outcome_unknown":
+                            obs_u = (
+                                {
+                                    "id": pid,
+                                    "description": rec_curr.get("description", ""),
+                                    "short_description": rec_curr.get("short_description", ""),
+                                }
+                                if isinstance(rec_curr, dict) and rec_curr
+                                else {"id": pid, "write_error": type(exc).__name__}
+                            )
+                            if change_id:
+                                ledger.finalize_change(
+                                    target.site_id,
+                                    change_id,
+                                    status="write_outcome_unknown",
+                                    after_data=obs_u,
+                                    verification_status="write_outcome_unknown",
+                                    metadata_updates={
+                                        "write_accepted": None,
+                                        "write_outcome_unknown": True,
+                                        "manual_review_required": True,
+                                        "rollback_required": True,
+                                        "error_class": rec_res.error_class or type(exc).__name__,
+                                    },
+                                )
+                            return ProductDescResult(
+                                ok=False,
+                                product_id=pid,
+                                short_description=short,
+                                description=long_desc,
+                                message=f"{rec_res.detail} Status: write_outcome_unknown. Change Vault-ID: {change_id}.",
+                                published=False,
+                            )
+                        else:
+                            if change_id:
+                                ledger.finalize_change(
+                                    target.site_id,
+                                    change_id,
+                                    status="write_failed",
+                                    verification_status="write_failed",
+                                    metadata_updates={"write_accepted": False, "error_class": type(exc).__name__},
+                                )
+                            raise
+                    if not reconciled_after_exc:
+                        rb_err: Exception | None = None
+                        rb_prod: Any = None
+                        try:
+                            rb_prod = write_woo.get_product(pid)
+                        except Exception as exc:
+                            rb_err = exc
+                            rb_prod = None
+                        rb_res = verify_independent_product_readback(
+                            publish_fields, rb_prod, readback_error=rb_err
+                        )
+                        observed_after = (
+                            {
+                                "id": pid,
+                                "description": rb_prod.get("description", ""),
+                                "short_description": rb_prod.get("short_description", ""),
+                            }
+                            if isinstance(rb_prod, dict) and rb_prod
+                            else {"id": pid, "readback_error": type(rb_err).__name__ if rb_err else "EmptyReadback"}
+                        )
+                        if change_id:
+                            ledger.finalize_change(
+                                target.site_id,
+                                change_id,
+                                status="applied" if rb_res.verified else rb_res.status,
+                                after_data=observed_after,
+                                verification_status=rb_res.status,
+                                metadata_updates={
+                                    "write_accepted": True,
+                                    "mismatches": list(rb_res.mismatches),
+                                    "rollback_required": not rb_res.verified,
+                                    "error_class": rb_res.error_class or "",
+                                },
+                            )
+                        if not rb_res.verified:
+                            return ProductDescResult(
+                                ok=False,
+                                product_id=pid,
+                                short_description=short,
+                                description=long_desc,
+                                message=f"{rb_res.detail} Status: {rb_res.status}. Change Vault-ID: {change_id}.",
+                                published=False,
+                            )
                 published = True
 
             self.telemetry.record(
@@ -489,6 +672,7 @@ def generate_product_description(
     features: str = "",
     language: str = "sv",
     site: str = "azom",
+    site_id: str | None = None,
     publish: bool = False,
     actor: str | None = None,
     allow_llm: bool = True,
@@ -501,6 +685,7 @@ def generate_product_description(
         features=features,
         language=language,
         site=site,
+        site_id=site_id,
         publish=publish,
         actor=actor,
         allow_llm=allow_llm,

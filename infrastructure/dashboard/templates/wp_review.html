@@ -506,6 +506,19 @@
         >
           <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
           <input type="hidden" name="work_sha256" value="{{ plan.work_sha256 }}" />
+          {% if staging_deploy and staging_deploy.global_scope_components %}
+          <div class="az-callout az-callout-warn text-xs" role="alert" data-global-scope-warning="true">
+            <span class="mt-0.5 shrink-0">{{ icon('alert-triangle', 'sm') }}</span>
+            <div>
+              <strong>Global butiksändring:</strong> följande filer påverkar ALLA produkter:
+              {% for comp in staging_deploy.global_scope_components %}<code class="font-mono">{{ comp.path }}</code>{% if not loop.last %}, {% endif %}{% endfor %}.
+            </div>
+          </div>
+          <label class="flex items-center gap-2 text-xs text-mist-200 cursor-pointer" data-confirm-global-scope-opt="staging-approve">
+            <input type="checkbox" name="confirm_global_scope" value="1" class="rounded border-ink-600 bg-ink-900" />
+            <span>Jag godkänner globala butiksändringar</span>
+          </label>
+          {% endif %}
           <div>
             <label class="az-label" for="staging-approve-note">Granskningsnotering (valfri)</label>
             <input
@@ -676,6 +689,16 @@
             <span class="mt-0.5 shrink-0">{{ icon('alert-triangle', 'sm') }}</span>
             <div>Varning (hög risk): En extra förhandsbackup sparas automatiskt i Ändringsloggen före produktionsdeploy.</div>
           </div>
+          {% endif %}
+          {% if staging_deploy and staging_deploy.global_scope_components %}
+          <div class="az-callout az-callout-warn text-xs" role="alert" data-global-scope-warning="true">
+            <span class="mt-0.5 shrink-0">{{ icon('alert-triangle', 'sm') }}</span>
+            <div><strong>Global butiksändring:</strong> påverkar ALLA produkter i produktion.</div>
+          </div>
+          <label class="flex items-center gap-2 text-xs text-mist-200 cursor-pointer" data-confirm-global-scope-opt="promote-prod">
+            <input type="checkbox" name="confirm_global_scope" value="1" class="rounded border-ink-600 bg-ink-900" {% if not can_promote_to_prod %}disabled{% endif %} />
+            <span>Jag godkänner globala butiksändringar</span>
+          </label>
           {% endif %}
           {% if has_page_draft and prod_page_publish_allowed %}
           <label class="flex items-center gap-2 text-xs text-mist-200 cursor-pointer" data-prod-page-publish-opt="true">

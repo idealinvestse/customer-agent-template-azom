@@ -96,6 +96,15 @@ def _sanitize_staging_deploy(site_id: str, raw: object) -> dict[str, Any]:
             if re.fullmatch(r"^chg-[a-f0-9]{12}$", str(raw.get("high_risk_backup_change_id") or "").strip())
             else ""
         ),
+        "global_scope_components": [
+            {
+                "path": scrub_posted(site_id, str(g.get("path") or ""))[:120],
+                "scope": str(g.get("scope") or "global")[:40],
+                "reason": str(g.get("reason") or "")[:60],
+            }
+            for g in list(raw.get("global_scope_components") or [])[:10]
+            if isinstance(g, dict)
+        ],
     }
 
 
@@ -173,6 +182,15 @@ def _sanitize_production_promotion(site_id: str, raw: object) -> dict[str, Any]:
             if re.fullmatch(r"^chg-[a-f0-9]{12}$", str(raw.get("high_risk_backup_change_id") or "").strip())
             else ""
         ),
+        "global_scope_components": [
+            {
+                "path": scrub_posted(site_id, str(g.get("path") or ""))[:120],
+                "scope": str(g.get("scope") or "global")[:40],
+                "reason": str(g.get("reason") or "")[:60],
+            }
+            for g in list(raw.get("global_scope_components") or [])[:10]
+            if isinstance(g, dict)
+        ],
     }
 
 
@@ -953,12 +971,14 @@ def register_review_routes(app: Flask) -> None:
             return Response("Saknar behörighet", 403)
         work = (request.form.get("work_sha256") or "").strip()
         note = (request.form.get("note") or "").strip()
+        confirm_global = (request.form.get("confirm_global_scope") or "").strip().lower() in {"1", "true", "yes", "on"}
         result = wp_service().approve_staging_review(
             site_id,
             plan_id,
             work_sha256=work,
             actor=g.actor["name"],
             note=note,
+            confirm_global_scope=confirm_global,
         )
         blocked = review_http(result)
         if blocked is not None:
@@ -1016,6 +1036,7 @@ def register_review_routes(app: Flask) -> None:
         base, work = _posted_hashes()
         transport_mode = _posted_transport_mode()
         publish_page = (request.form.get("publish_page") or "").strip().lower() in {"1", "true", "yes", "on"}
+        confirm_global = (request.form.get("confirm_global_scope") or "").strip().lower() in {"1", "true", "yes", "on"}
         svc = wp_service()
         prod_site = None
         try:
@@ -1039,6 +1060,7 @@ def register_review_routes(app: Flask) -> None:
             actor=g.actor["name"],
             transport_mode=transport_mode,
             publish_page=publish_page,
+            confirm_global_scope=confirm_global,
             health_check_fn=health_fn,
         )
         blocked = review_http(result)

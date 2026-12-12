@@ -14,12 +14,35 @@
   ]) }}
   {% endif %}
 
-  {% set ch_lbl = 'Tillämpad' if change.status == 'applied' else ('Återställd' if change.status == 'rolled_back' else change.status) %}
+  {% set meta = change.metadata or {} %}
+  {% set rb_status = meta.get('rollback_status', '') %}
+  {% set ch_lbl = (
+    'Tillämpad' if change.status == 'applied' else (
+      'Återställd' if change.status == 'rolled_back' else (
+        'Påbörjad (ej bekräftad)' if change.status == 'prepared' else (
+          'Okänt skrivutfall' if change.status == 'write_outcome_unknown' else (
+            'Skrivning misslyckades' if change.status == 'write_failed' else (
+              'Verifiering misslyckades' if change.status == 'verification_failed' else (
+                'Väntar på verifiering' if change.status == 'verification_pending' else (
+                  'Återställning misslyckades' if change.status == 'rollback_verification_failed' else (
+                    'Återställning ej verifierbar' if change.status == 'rollback_unverified' else (
+                      'Okänt återställningsutfall' if change.status == 'rollback_outcome_unknown' else change.status
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  ) %}
+  {% set ch_tone = 'ok' if change.status in ['applied', 'rolled_back'] and rb_status not in ['rollback_verification_failed', 'rollback_outcome_unknown', 'rollback_unverified'] else ('error' if change.status in ['write_outcome_unknown', 'verification_failed', 'rollback_verification_failed', 'rollback_outcome_unknown', 'rollback_unverified'] or rb_status in ['rollback_verification_failed', 'rollback_outcome_unknown', 'rollback_unverified'] else 'warn') %}
   {% call ui.page_header(
     "Ändring " ~ change.change_id,
     change.summary,
     badge_text=ch_lbl,
-    badge_tone='ok' if change.status == 'applied' else 'warn'
+    badge_tone=ch_tone
   ) %}
     {% if site %}
     <form method="post" action="{{ url_for('wp_change_verify', site_id=site.id, change_id=change.change_id) }}">
@@ -43,6 +66,14 @@
 
   {% if preview.drift_detected %}
     {{ ui.flash_banner('warn', 'Drift upptäckt: ' ~ preview.drift_note, dismissible=False) }}
+  {% elif preview.drift_status == 'drift_unknown' %}
+    {{ ui.flash_banner('warn', 'Driftkontroll okänd (drift_unknown): ' ~ (preview.drift_note or 'Kunde inte läsa nuvarande läge på målsystemet.'), dismissible=False) }}
+  {% endif %}
+  {% if rb_status in ['rollback_verification_failed', 'rollback_outcome_unknown', 'rollback_unverified'] %}
+    {{ ui.flash_banner('error', ('Återställning ej verifierbar (rollback_unverified) — kontrollera målsystemet innan vidare åtgärd.' if rb_status == 'rollback_unverified' else 'Återställningens utfall är obekräftat (' ~ rb_status ~ '). Kontrollera målsystemet innan vidare åtgärd.'), dismissible=False) }}
+  {% endif %}
+  {% if meta.get('reconciliation_pending') or change.status in ['prepared', 'write_outcome_unknown', 'rollback_verification_failed', 'rollback_outcome_unknown', 'rollback_unverified'] %}
+    {{ ui.flash_banner('warn', (inspect_info.message if inspect_info and inspect_info.get('message') else 'Osäkert utfall i Change Vault — manuell eller automatisk avstämning rekommenderas.'), dismissible=False) }}
   {% endif %}
 
   <section class="az-card space-y-4">
@@ -71,6 +102,14 @@
         <dt class="font-semibold uppercase tracking-wider text-mist-400">Målreferens</dt>
         <dd class="mt-1 font-mono text-mist-100 break-all">{{ change.target_ref }}</dd>
       </div>
+      {% if change.verification_status or rb_status or meta.get('reconciliation_pending') %}
+      <div class="az-inset">
+        <dt class="font-semibold uppercase tracking-wider text-mist-400">Verifiering &amp; Avstämning</dt>
+        <dd class="mt-1 font-mono text-mist-100 break-all">
+          {{ change.verification_status or '-' }}{% if rb_status %} · rollback: {{ rb_status }}{% endif %}{% if meta.get('reconciliation_pending') %} · avstämning krävs{% endif %}
+        </dd>
+      </div>
+      {% endif %}
     </dl>
   </section>
 
@@ -121,10 +160,16 @@
       <form method="post" action="{{ url_for('wp_change_rollback', site_id=site.id, change_id=change.change_id) }}">
         <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
         <input type="hidden" name="expected_before_sha256" value="{{ change.before_sha256 }}" />
+        {% if preview.block_reason in ['PostChangeDriftDetected', 'DriftCheckUnknown'] %}
+        <label class="flex items-center gap-2 text-xs text-amber-200 mb-2">
+          <input type="checkbox" name="allow_drift_override" value="1" required />
+          <span>{{ 'Jag bekräftar att driftkontroll saknas i nuläget (Oscar drift_unknown override)' if preview.block_reason == 'DriftCheckUnknown' else 'Jag bekräftar att senare drift skrivs över (Oscar override)' }}</span>
+        </label>
+        {% endif %}
         <button
           class="az-btn-danger az-btn-sm"
           type="submit"
-          {% if not preview.can_rollback %}disabled aria-disabled="true"{% endif %}
+          {% if not preview.can_rollback and preview.block_reason not in ['PostChangeDriftDetected', 'DriftCheckUnknown'] %}disabled aria-disabled="true"{% endif %}
           data-confirm="Återställa {{ change.change_id }} till exakt före-snapshot? En ny återställningspost sparas så att även denna åtgärd kan ångras."
           data-confirm-title="Bekräfta återställning"
           data-confirm-ok="Återställ ändring"
@@ -132,6 +177,47 @@
           data-busy-label="Återställer..."
         >Återställ ändring</button>
       </form>
+    </div>
+  </section>
+  {% endif %}
+
+  {% if can_reconcile and site and needs_reconcile %}
+  <section class="az-card-oscar space-y-4">
+    <h2 class="font-display text-base font-semibold text-oscar-300">Avstämning av utfall (Oscar)</h2>
+    {% if inspect_info %}
+    <p class="text-xs text-mist-200">
+      Skrivskyddad avläsning: <code class="az-code font-mono">{{ inspect_info.get('classification') or inspect_info.get('status') }}</code>
+      — {{ inspect_info.get('message') }}
+    </p>
+    {% endif %}
+    <div class="flex flex-wrap gap-3">
+      <form method="post" action="{{ url_for('wp_change_reconcile', site_id=site.id, change_id=change.change_id) }}">
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
+        <button class="az-btn-secondary az-btn-sm" type="submit" data-busy-label="Stämmer av...">Stäm av utfall (Reconcile)</button>
+      </form>
+      {% if can_restore and (rb_status in ['rollback_unverified', 'rollback_outcome_unknown', 'rollback_verification_failed'] or change.status in ['rollback_unverified', 'rollback_outcome_unknown', 'rollback_verification_failed']) %}
+      <form method="post" action="{{ url_for('wp_change_reconcile', site_id=site.id, change_id=change.change_id) }}">
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
+        <input type="hidden" name="manual_resolution" value="rolled_back" />
+        <button class="az-btn-secondary az-btn-sm" type="submit" data-confirm="Bekräfta att återställningen av {{ change.change_id }} faktiskt slutförts efter manuell kontroll?" data-confirm-title="Manuell avstämning" data-confirm-ok="Markera rolled_back">Markera som återställd (rolled_back)</button>
+      </form>
+      <form method="post" action="{{ url_for('wp_change_reconcile', site_id=site.id, change_id=change.change_id) }}">
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
+        <input type="hidden" name="manual_resolution" value="not_applied" />
+        <button class="az-btn-secondary az-btn-sm" type="submit" data-confirm="Markera återställningsförsöket för {{ change.change_id }} som ej utfört (not_applied)?" data-confirm-title="Manuell avstämning" data-confirm-ok="Markera not_applied">Markera återställning ej utförd (not_applied)</button>
+      </form>
+      {% elif can_restore and change.status in ['prepared', 'write_outcome_unknown'] %}
+      <form method="post" action="{{ url_for('wp_change_reconcile', site_id=site.id, change_id=change.change_id) }}">
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
+        <input type="hidden" name="manual_resolution" value="applied" />
+        <button class="az-btn-secondary az-btn-sm" type="submit" data-confirm="Markera {{ change.change_id }} manuellt som applied efter kontroll?" data-confirm-title="Manuell avstämning" data-confirm-ok="Markera applied">Markera som tillämpad (applied)</button>
+      </form>
+      <form method="post" action="{{ url_for('wp_change_reconcile', site_id=site.id, change_id=change.change_id) }}">
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
+        <input type="hidden" name="manual_resolution" value="write_failed" />
+        <button class="az-btn-secondary az-btn-sm" type="submit" data-confirm="Markera {{ change.change_id }} manuellt som write_failed (ej skriven)?" data-confirm-title="Manuell avstämning" data-confirm-ok="Markera write_failed">Markera som ej skriven (write_failed)</button>
+      </form>
+      {% endif %}
     </div>
   </section>
   {% endif %}

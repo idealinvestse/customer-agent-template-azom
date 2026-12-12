@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+from datetime import UTC, datetime
 
 from flask import Flask, jsonify, request
 
@@ -66,13 +67,28 @@ def _health_details(is_mock: bool) -> dict:
     }
 
 
+def _safe_release_status(*, write_marker: bool = False, started_at: str | None = None) -> dict:
+    from ecom_ops.ops_status import release_status, write_service_release_marker
+
+    if write_marker:
+        try:
+            write_service_release_marker("azom-dashboard", started_at=started_at)
+        except Exception as exc:
+            _log.warning("Could not write azom-dashboard release marker: %s", type(exc).__name__)
+    return release_status()
+
+
 def register_health_routes(app: Flask) -> None:
+    dash_started_at = datetime.now(UTC).isoformat()
+    _safe_release_status(write_marker=True, started_at=dash_started_at)
+
     @app.route("/health")
     def health():
         from ecom_ops import __version__
         from ecom_ops.runtime_env import env_flag
 
         is_mock = env_flag("AZOM_USE_MOCK", default=True)
+        rel = _safe_release_status()
         try:
             from ecom_ops.ops_status import readiness_from_last_poll
 
@@ -87,6 +103,7 @@ def register_health_routes(app: Flask) -> None:
                         "liveness": True,
                         "error_class": "unavailable",
                         "message": "Beredskapskontrollen är tillfälligt otillgänglig.",
+                        **rel,
                     }
                 ),
                 503,
@@ -98,6 +115,7 @@ def register_health_routes(app: Flask) -> None:
             "mode": "mock" if is_mock else "live",
             "liveness": True,
             "readiness": readiness,
+            **rel,
         }
         if _health_caller_authenticated():
             payload.update(_health_details(is_mock))
@@ -105,16 +123,32 @@ def register_health_routes(app: Flask) -> None:
 
     @app.route("/live")
     def liveness():
-        return jsonify({"ok": True, "liveness": True}), 200
+        rel = _safe_release_status()
+        return jsonify({"ok": True, "liveness": True, "release_sha": rel["release_sha"]}), 200
 
     @app.route("/ready")
     def readiness():
         from ecom_ops.ops_status import readiness_from_last_poll
+        from ecom_ops.runtime_env import env_flag
 
+        is_mock = env_flag("AZOM_USE_MOCK", default=True)
+        rel = _safe_release_status(write_marker=True, started_at=dash_started_at)
         try:
             rd = readiness_from_last_poll()
         except Exception as exc:
             _log.error("readiness_from_last_poll failed: %s", type(exc).__name__)
-            return jsonify({"ok": False, "error_class": "unavailable"}), 503
-        ok = bool(rd.get("ok", False))
-        return jsonify({"ok": ok, "readiness": rd}), (200 if ok else 503)
+            return jsonify({"ok": False, "error_class": "unavailable", **rel}), 503
+        db_ready = bool(rd.get("ok", False))
+        ok = db_ready and (is_mock or bool(rel.get("releases_aligned", False)))
+        return (
+            jsonify(
+                {
+                    "ok": ok,
+                    "readiness": rd,
+                    "database_ready": db_ready,
+                    "configuration_valid": True,
+                    **rel,
+                }
+            ),
+            (200 if ok else 503),
+        )

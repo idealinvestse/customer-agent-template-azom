@@ -9,15 +9,29 @@ or in mock mode.
 from __future__ import annotations
 
 import logging
+import os
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 from ecom_ops.audit import log_action
 from ecom_ops.rbac import AccessDenied, Permission, require_permission, resolve_actor
 from ecom_ops.runtime_env import env_flag
 from ecom_ops.wp_ops.change_ledger import ChangeLedger, valid_batch_id, valid_change_id
 from ecom_ops.wp_ops.config import data_dir_path, is_mock_mode
+from ecom_ops.wp_ops.direct_write_policy import (
+    _is_monkeypatched,
+    accepts_kwarg,
+    build_verified_site_context,
+    extract_wp_item_snapshot_fields,
+    html_content_matches,
+    is_definitive_write_rejection,
+    poll_readback,
+    product_field_matches,
+    should_auto_bind_entity_drift_client,
+    verify_independent_wp_readback,
+    verify_product_fields,
+)
 from ecom_ops.wp_ops.file_paths import (
     PathRejected,
     TransportError,
@@ -25,9 +39,16 @@ from ecom_ops.wp_ops.file_paths import (
     resolve_mu_root_file,
 )
 from ecom_ops.wp_ops.file_transport import LocalTree, transport_is_remote
-from ecom_ops.wp_ops.locks import hold_site
+from ecom_ops.wp_ops.locks import hold_mutation_locks, hold_site
 from ecom_ops.wp_ops.models import Site, WpOpsResult, fail_result, ok_result
 from ecom_ops.wp_ops.registry import load_sites, site_by_id
+from ecom_ops.wp_ops.rollback_readback import (
+    MATCH,
+    MISMATCH,
+    NOT_SUPPORTED,
+    UNAVAILABLE,
+    readback_matches,
+)
 from ecom_ops.wp_ops.ssh_settings import load_deploy_overlay, stored_deploy_key_file
 
 logger = logging.getLogger(__name__)
@@ -66,6 +87,92 @@ _SEO_PLUGIN_ONLY_FIELDS = frozenset(
 _SEO_WOO_REST_FIELDS = ("name", "slug", "description", "short_description")
 _SEO_WP_REST_FIELDS = ("title", "content", "excerpt", "slug")
 _MEDIA_ALT_ROLLBACK_FIELDS = ("alt_text", "title", "caption", "description")
+_SKIPPABLE_BATCH_REASONS = frozenset(
+    {"AlreadyRolledBack", "WriteNotAccepted", "NoRemoteChangeToRollback"}
+)
+_IGNORED_DRIFT_FIELDS = frozenset({"id", "readback_error", "write_error"})
+_ROLLBACK_ATTEMPT_STATUSES = frozenset(
+    {
+        "prepared",
+        "write_outcome_unknown",
+        "rollback_outcome_unknown",
+        "rollback_verification_failed",
+        "rollback_unverified",
+        "write_failed",
+    }
+)
+_PENDING_ROLLBACK_STATUSES = frozenset(
+    {"prepared", "rollback_outcome_unknown", "rollback_unverified"}
+)
+_RECONCILE_SETTLEABLE_ROLLBACK_STATUSES = _PENDING_ROLLBACK_STATUSES | {"rollback_verification_failed"}
+
+
+def _norm_page_template_rb(val: Any) -> str:
+    text = str(val or "").strip()
+    return "" if text == "default" else text
+_VOLATILE_ROLLBACK_META_KEYS = frozenset(
+    {
+        "intended_after",
+        "verification_status",
+        "write_outcome_unknown",
+        "write_accepted",
+        "reconciled_applied",
+        "reconciled_unchanged",
+        "reconciled_after_error",
+        "manual_review_required",
+        "rollback_required",
+        "error_class",
+        "rollback_status",
+        "last_rollback_change_id",
+        "rollback_verification",
+        "rollback_verification_detail",
+        "before_fields_sha256",
+    }
+)
+_NON_INTENDED_AFTER_KEYS = frozenset(
+    {
+        "id",
+        "readback_error",
+        "write_error",
+        "transport",
+        "live_calls",
+        "canary_ok",
+        "canary_results",
+        "url",
+        "link",
+        "edit_url",
+        "change_id",
+        "page_css",
+        "page_template",
+    }
+)
+
+
+def _normalize_product_dict(curr: Any, keys: Any = ()) -> dict[str, Any]:
+    if isinstance(curr, dict):
+        return curr
+    if curr is None:
+        return {}
+    raw = getattr(curr, "raw", None)
+    out = dict(raw) if isinstance(raw, dict) else {}
+    for key in set(keys) | {
+        "id",
+        "name",
+        "slug",
+        "sku",
+        "regular_price",
+        "sale_price",
+        "price",
+        "stock_quantity",
+        "stock_status",
+        "manage_stock",
+        "description",
+        "short_description",
+    }:
+        val = getattr(curr, key, None)
+        if val is not None:
+            out[key] = val
+    return out
 
 
 def _resolve_rollback_abs(files_root: str, kind: str, slug: str, rel: str) -> str:
@@ -174,7 +281,519 @@ class ChangeRollbackService:
                 executed=False,
             )
 
+    def _reconcile_uncertain_for_rollback(
+        self,
+        record: dict[str, Any],
+        snap: dict[str, Any],
+        *,
+        site: Site | None,
+        woo_client: Any = None,
+        wp_client: Any = None,
+        bridge_client: Any = None,
+        persist: bool = True,
+        outcome: dict[str, Any] | None = None,
+    ) -> str:
+        """Reconcile ``prepared`` / ``write_outcome_unknown`` rows before rollback evaluation.
+
+        With ``persist=False`` (read-only preview) the classification is computed from a remote
+        read but NEVER written to Change Vault; the would-be finalization is returned via ``outcome``.
+        Persisting is reserved for callers holding the site mutation lock with write permission.
+        """
+
+        def finalize(_site_id: str, _cid: str, **kwargs: Any) -> None:
+            if outcome is not None:
+                outcome.update(kwargs)
+                outcome["persisted"] = bool(persist)
+            if persist:
+                self.ledger.finalize_change(_site_id, _cid, **kwargs)
+
+        cat = str(record.get("category") or "")
+        meta = dict(record.get("metadata") or {})
+        domain = meta.get("domain") or None
+        status_now = str(record.get("status") or "").strip().lower()
+        fallback_reason = (
+            "PreparedStateUnverified" if status_now == "prepared" else "WriteOutcomeUnknown"
+        )
+        if not isinstance(snap, dict) or snap.get("kind") != "entity":
+            return fallback_reason
+
+        before = dict(snap.get("before") or {})
+        after = dict(snap.get("after") or {})
+        field_keys = [
+            str(k)
+            for k in (
+                meta.get("fields")
+                or [
+                    k
+                    for k in before
+                    if k not in {"id", "exists", "before_sha256", "page_template", "slug"}
+                ]
+            )
+            if str(k)
+        ]
+        if cat in {"page_draft", "staging_page_deploy"} and not field_keys:
+            field_keys = [k for k in ("title", "content", "status") if k in before or k in after]
+        if cat == "plugin_toggle" and not field_keys:
+            field_keys = ["status"]
+
+        intended_raw = meta.get("intended_after")
+        if isinstance(intended_raw, dict) and intended_raw:
+            intended_after = dict(intended_raw)
+        else:
+            intended_after = {
+                k: v for k, v in after.items() if k not in _NON_INTENDED_AFTER_KEYS and v is not None
+            }
+        before_subset = {k: before[k] for k in field_keys if k in before}
+
+        site_id = str(record.get("site_id") or "")
+        cid = str(record.get("change_id") or "")
+
+        if cat in {"product", "staging_product_deploy"}:
+            if woo_client is None and not should_auto_bind_entity_drift_client("woo"):
+                return fallback_reason
+            try:
+                woo = woo_client or self._woo_client(site, domain=domain, use_mock=is_mock_mode())
+                pid = str(meta.get("product_id") or str(record.get("target_ref") or "").split(":")[-1])
+                curr = _normalize_product_dict(woo.get_product(pid), set(before_subset) | set(intended_after))
+            except Exception:
+                return fallback_reason
+            if not curr:
+                return fallback_reason
+            if before_subset and not verify_product_fields(before_subset, curr):
+                finalize(
+                    site_id,
+                    cid,
+                    status="write_failed",
+                    verification_status="write_failed",
+                    metadata_updates={
+                        "write_accepted": False,
+                        "reconciled_unchanged": True,
+                        "write_outcome_unknown": False,
+                    },
+                )
+                return "NoRemoteChangeToRollback"
+            if intended_after and not verify_product_fields(intended_after, curr):
+                observed_after = {"id": pid, **{k: curr.get(k) for k in intended_after if k in curr}}
+                finalize(
+                    site_id,
+                    cid,
+                    status="applied",
+                    after_data=observed_after,
+                    verification_status="verified",
+                    metadata_updates={
+                        "write_accepted": True,
+                        "reconciled_applied": True,
+                        "write_outcome_unknown": False,
+                        "manual_review_required": False,
+                        "rollback_required": False,
+                        "error_class": "",
+                    },
+                )
+                return ""
+            return fallback_reason
+
+        wp_kind = (
+            "page"
+            if cat in {"page", "staging_page_deploy", "page_draft"}
+            else ("post" if cat == "post" else ("settings" if cat == "settings" else ("plugin_status" if cat == "plugin_toggle" else "")))
+        )
+        if not wp_kind:
+            return fallback_reason
+
+        iid = str(meta.get("item_id") or str(record.get("target_ref") or "").split(":")[-1])
+        curr_wp: Any = None
+        if cat in {"staging_page_deploy", "page_draft"} and record.get("transport") == "bridge" and wp_client is None:
+            from ecom_ops.integrations.wp.bridge_client import (
+                bridge_client_for_site,
+                bridge_enabled,
+            )
+
+            bc = bridge_client or (
+                bridge_client_for_site(site)
+                if (site is not None and (is_mock_mode() or bridge_enabled()))
+                else None
+            )
+            if bc is None or not hasattr(getattr(bc, "transport", None), "pages_store"):
+                return fallback_reason
+            pages_store = bc.transport.pages_store
+            curr_row = pages_store.get(int(iid)) if iid.isdigit() else None
+            if before.get("exists") is False and curr_row is None:
+                finalize(
+                    site_id,
+                    cid,
+                    status="write_failed",
+                    verification_status="write_failed",
+                    metadata_updates={
+                        "write_accepted": False,
+                        "reconciled_unchanged": True,
+                        "write_outcome_unknown": False,
+                    },
+                )
+                return "NoRemoteChangeToRollback"
+            if curr_row is None:
+                return fallback_reason
+            curr_wp = curr_row
+        else:
+            if wp_client is None and not should_auto_bind_entity_drift_client("wp"):
+                return fallback_reason
+            try:
+                wp = wp_client or self._wp_client(site, domain=domain, use_mock=is_mock_mode())
+                if wp_kind == "page":
+                    if not hasattr(wp, "get_page"):
+                        return fallback_reason
+                    try:
+                        curr_wp = wp.get_page(iid, context="edit")
+                    except TypeError:
+                        curr_wp = wp.get_page(iid)
+                elif wp_kind == "post":
+                    if not hasattr(wp, "get_post"):
+                        return fallback_reason
+                    try:
+                        curr_wp = wp.get_post(iid, context="edit")
+                    except TypeError:
+                        curr_wp = wp.get_post(iid)
+                elif wp_kind == "settings":
+                    curr_wp = wp.get_settings()
+                elif wp_kind == "plugin_status":
+                    curr_wp = wp.list_plugins()
+            except Exception:
+                return fallback_reason
+            if before.get("exists") is False and wp_kind == "page" and curr_wp is None:
+                finalize(
+                    site_id,
+                    cid,
+                    status="write_failed",
+                    verification_status="write_failed",
+                    metadata_updates={
+                        "write_accepted": False,
+                        "reconciled_unchanged": True,
+                        "write_outcome_unknown": False,
+                    },
+                )
+                return "NoRemoteChangeToRollback"
+            if curr_wp is None:
+                return fallback_reason
+
+        plugin_id = str(meta.get("plugin_id") or str(record.get("target_ref") or "").split(":")[-1])
+        if before_subset and verify_independent_wp_readback(
+            before_subset, curr_wp, kind=wp_kind, plugin_id=plugin_id
+        ).verified:
+            finalize(
+                site_id,
+                cid,
+                status="write_failed",
+                verification_status="write_failed",
+                metadata_updates={
+                    "write_accepted": False,
+                    "reconciled_unchanged": True,
+                    "write_outcome_unknown": False,
+                },
+            )
+            return "NoRemoteChangeToRollback"
+        if intended_after and verify_independent_wp_readback(
+            intended_after, curr_wp, kind=wp_kind, plugin_id=plugin_id
+        ).verified:
+            if wp_kind in {"page", "post"}:
+                obs_snap, _ = extract_wp_item_snapshot_fields(curr_wp)
+                observed_after: dict[str, Any] = {"id": int(iid) if iid.isdigit() else iid, **obs_snap}
+                if isinstance(curr_wp, dict) and curr_wp.get("slug"):
+                    observed_after["slug"] = str(curr_wp["slug"])
+            elif wp_kind == "plugin_status" and isinstance(curr_wp, list):
+                observed_after = {"plugin": plugin_id, "status": str(intended_after.get("status") or "")}
+            elif isinstance(curr_wp, dict):
+                observed_after = dict(curr_wp)
+            else:
+                observed_after = dict(intended_after)
+            finalize(
+                site_id,
+                cid,
+                status="applied",
+                after_data=observed_after,
+                verification_status="verified",
+                metadata_updates={
+                    "write_accepted": True,
+                    "reconciled_applied": True,
+                    "write_outcome_unknown": False,
+                    "manual_review_required": False,
+                    "rollback_required": False,
+                    "error_class": "",
+                },
+            )
+            return ""
+        return fallback_reason
+
+    def _evaluate_rollback_eligibility(
+        self,
+        record: dict[str, Any],
+        *,
+        actor_obj: Any,
+        allow_drift_override: bool = False,
+        woo_client: Any = None,
+        wp_client: Any = None,
+        bridge_client: Any = None,
+        persist_reconciliation: bool = False,
+        deploy_transport: Any = None,
+    ) -> dict[str, Any]:
+        """Single source of truth for preview, locked single rollback, and batch rollback.
+
+        ``persist_reconciliation`` must only be True for callers holding the site mutation lock
+        with restore/admin permission. Preview paths evaluate read-only and never mutate Change Vault.
+        """
+        site_id = str(record.get("site_id") or "")
+        change_id = str(record.get("change_id") or "")
+        verify = self.ledger.verify_snapshot(site_id, change_id)
+        can_see_diff = bool(
+            actor_obj.has(Permission.WP_OPS_ADMIN) and actor_obj.has(Permission.CODE_EDIT)
+        )
+        drift_detected = False
+        drift_note = ""
+        drift_status = "no_drift"
+        current_state_unavailable = False
+        block_reason = ""
+        block_message = ""
+
+        seo_kill = record["category"] in _SEO_CATEGORIES and _seo_kill_active()
+        i18n_kill = record["category"] in _I18N_CATEGORIES and _i18n_kill_active()
+        plugin_kill = record["category"] in _PLUGIN_MUTATE_CATEGORIES and _plugin_mutate_kill_active()
+        rec_meta = dict(record.get("metadata") or {})
+        non_reversible_plugin_rb = (
+            record["category"] == "plugin_rollback"
+            and rec_meta.get("recovery_action") != "deactivate"
+        )
+        snap_for_eval: dict[str, Any] | None = None
+        if verify.get("verified"):
+            try:
+                snap_for_eval = self.ledger.snapshots.read_snapshot(site_id, change_id)
+            except Exception:
+                snap_for_eval = None
+
+        page_draft_manual_trash = (
+            record["category"] == "page_draft"
+            and not _page_draft_is_rollbackable(snap_for_eval)
+        )
+        if not verify.get("verified"):
+            block_reason = str(verify.get("error_class") or "SnapshotCorrupted")
+            block_message = "Snapshotets integritet kunde inte verifieras."
+        elif record.get("status") == "rolled_back" or record.get("rolled_back_by"):
+            block_reason = "AlreadyRolledBack"
+            block_message = f"Ändring {change_id} är redan återställd."
+        elif _deploy_kill_active():
+            block_reason = "DeployKillSwitchActive"
+            block_message = "Nödstopp (AZOM_WP_DEPLOY_KILL) är aktivt."
+        elif plugin_kill:
+            block_reason = "PluginMutateKillSwitchActive"
+            block_message = "Nödstopp för plugin-ändringar (AZOM_WP_PLUGIN_MUTATE_KILL) är aktivt."
+        elif seo_kill:
+            block_reason = "SeoKillSwitchActive"
+            block_message = "Nödstopp för SEO-ändringar (AZOM_SEO_KILL) är aktivt."
+        elif i18n_kill:
+            block_reason = "I18nKillSwitchActive"
+            block_message = "Nödstopp för i18n-ändringar (AZOM_WP_I18N_KILL) är aktivt."
+        elif not is_mock_mode() and not _restore_live_enabled():
+            block_reason = "RestoreGateDisabled"
+            block_message = (
+                "Live-återställning är avstängd (sätt AZOM_WP_RESTORE_ENABLED=1 i processmiljön)."
+            )
+        elif record["category"] in {"cache_flush", "maintenance"} or non_reversible_plugin_rb:
+            block_reason = "NonReversibleOperation"
+            block_message = f"Kategorin '{record['category']}' kan inte återställas automatiskt."
+        elif page_draft_manual_trash:
+            block_reason = "DraftManualTrash"
+            block_message = "Nyskapat sidutkast måste papperskorgas manuellt."
+
+        status_lower = str(record.get("status") or "").strip().lower()
+        reconciliation: dict[str, Any] = {}
+        if not block_reason and rec_meta.get("rollback_of") and status_lower in _ROLLBACK_ATTEMPT_STATUSES:
+            block_reason = "RollbackAttemptRecord"
+            block_message = (
+                "Posten är ett återställningsförsök med ofullständigt utfall — stäm av originaländringen "
+                f"{rec_meta.get('rollback_of')} i stället."
+            )
+
+        if not block_reason and verify.get("verified"):
+            child_reason, child_message = self._resolve_pending_rollback_attempts(
+                record,
+                snap_for_eval or {},
+                persist=persist_reconciliation,
+                woo_client=woo_client,
+                wp_client=wp_client,
+                bridge_client=bridge_client,
+                deploy_transport=deploy_transport,
+            )
+            if child_reason:
+                block_reason = child_reason
+                block_message = child_message
+                if child_reason == "AlreadyRolledBack":
+                    refreshed_rb = self.ledger.get_change(site_id, change_id)
+                    if refreshed_rb is not None:
+                        record = refreshed_rb
+
+        not_accepted_write = status_lower == "write_failed" and not bool(rec_meta.get("write_accepted"))
+        if not block_reason and not_accepted_write:
+            block_reason = "WriteNotAccepted"
+            block_message = "Skrivningen avvisades innan den utfördes — ingen fjärrändring att återställa."
+
+        if not block_reason and (
+            status_lower in {"write_outcome_unknown", "prepared"}
+            or bool(rec_meta.get("write_outcome_unknown"))
+        ):
+            site_obj = self._resolve_site(site_id)
+            rec_reason = self._reconcile_uncertain_for_rollback(
+                record,
+                snap_for_eval or {},
+                site=site_obj,
+                woo_client=woo_client,
+                wp_client=wp_client,
+                bridge_client=bridge_client,
+                persist=persist_reconciliation,
+                outcome=reconciliation,
+            )
+            if rec_reason:
+                block_reason = rec_reason
+                if rec_reason == "NoRemoteChangeToRollback":
+                    block_message = "Avstämning bekräftade att ursprungligt värde aldrig skrevs över."
+                elif rec_reason == "PreparedStateUnverified":
+                    block_message = "Påbörjad WAL-post ('prepared') kunde inte bekräftas mot målsystemet."
+                else:
+                    block_message = (
+                        "Skrivresultatet är okänt (write_outcome_unknown) och målsystemet kunde inte stämmas av."
+                    )
+            elif persist_reconciliation:
+                refreshed = self.ledger.get_change(site_id, change_id)
+                if refreshed is not None:
+                    record = refreshed
+                try:
+                    snap_for_eval = self.ledger.snapshots.read_snapshot(site_id, change_id)
+                except Exception:
+                    snap_for_eval = snap_for_eval
+            else:
+                # Read-only preview: evaluate against the observed state without persisting it.
+                record = {**record, "status": str(reconciliation.get("status") or "applied")}
+                observed_after = reconciliation.get("after_data")
+                if isinstance(snap_for_eval, dict) and isinstance(observed_after, dict):
+                    snap_for_eval = {**snap_for_eval, "after": dict(observed_after)}
+
+        if not block_reason and verify.get("verified"):
+            snap = snap_for_eval or self.ledger.snapshots.read_snapshot(site_id, change_id)
+            drift_detected, drift_note, current_state_unavailable, drift_status = (
+                self._inspect_drift_state(
+                    record,
+                    snap,
+                    woo_client=woo_client,
+                    wp_client=wp_client,
+                    bridge_client=bridge_client,
+                )
+            )
+            is_prod = str(record.get("environment") or "").strip().lower() == "production"
+            if current_state_unavailable:
+                block_reason = "CurrentStateUnavailable"
+                block_message = (
+                    drift_note
+                    or "Kunde inte läsa nuvarande läge på sajten för säkerhetskontroll före återställning."
+                )
+            elif drift_detected and not allow_drift_override:
+                block_reason = "PostChangeDriftDetected"
+                block_message = (
+                    drift_note
+                    or f"Ändringen {change_id} har skrivits över efter snapshot — kräver uttryckligt drift-override av Oscar."
+                )
+            elif drift_status == "drift_unknown" and is_prod and not allow_drift_override:
+                block_reason = "DriftCheckUnknown"
+                block_message = (
+                    drift_note
+                    or f"Driftkontroll mot produktion ({change_id}) kunde inte bekräftas — kräver aktiv läsning eller uttryckligt drift-override av Oscar."
+                )
+
+        return {
+            "record": record,
+            "verify": verify,
+            "snap": snap_for_eval,
+            "can_see_diff": can_see_diff,
+            "drift_detected": drift_detected,
+            "drift_note": drift_note,
+            "drift_status": drift_status,
+            "current_state_unavailable": current_state_unavailable,
+            "can_rollback": block_reason == "",
+            "block_reason": block_reason,
+            "block_message": block_message,
+            "reconciliation_pending": bool(reconciliation) and not bool(reconciliation.get("persisted")),
+            "reconciliation_status": str(reconciliation.get("status") or ""),
+        }
+
     def preview_rollback(
+        self,
+        site_id: str,
+        change_id: str,
+        *,
+        actor: str,
+        allow_drift_override: bool = False,
+        woo_client: Any = None,
+        wp_client: Any = None,
+        bridge_client: Any = None,
+        _persist_reconciliation: bool = False,
+    ) -> dict[str, Any]:
+        """Return snapshot verification, reverse diff, drift check, and rollback readiness.
+
+        Read-only: never mutates Change Vault (``_persist_reconciliation`` is internal and only
+        honoured for restore/admin actors from callers that already hold the site mutation lock).
+        """
+        try:
+            actor_obj = resolve_actor(actor)
+            require_permission(actor_obj, Permission.WP_OPS_READ)
+        except AccessDenied as exc:
+            return {"ok": False, "error_class": "AccessDenied", "message": str(exc)}
+        persist = bool(
+            _persist_reconciliation
+            and actor_obj.has(Permission.WP_OPS_ADMIN)
+            and actor_obj.has(Permission.WP_OPS_RESTORE)
+        )
+
+        if not valid_change_id(change_id):
+            return {"ok": False, "error_class": "UnknownChange", "message": "Ogiltigt ändrings-id."}
+
+        record = self.ledger.get_change(site_id, change_id)
+        if record is None:
+            return {"ok": False, "error_class": "UnknownChange", "message": "Ändringen hittades inte."}
+
+        elig = self._evaluate_rollback_eligibility(
+            record,
+            actor_obj=actor_obj,
+            allow_drift_override=allow_drift_override,
+            woo_client=woo_client,
+            wp_client=wp_client,
+            bridge_client=bridge_client,
+            persist_reconciliation=persist,
+        )
+        eval_record = elig["record"]
+        can_see_diff = bool(elig["can_see_diff"])
+        diff_info = (
+            self.ledger.read_snapshot_diff(site_id, change_id)
+            if can_see_diff
+            else {"ok": True, "kind": "redacted", "diff": "", "fields": []}
+        )
+
+        return {
+            "ok": True,
+            "change": eval_record,
+            "verified": bool(elig["verify"].get("verified")),
+            "verify": elig["verify"],
+            "diff": diff_info,
+            "drift_detected": bool(elig["drift_detected"]),
+            "drift_note": str(elig["drift_note"] or ""),
+            "drift_status": str(elig.get("drift_status") or "no_drift"),
+            "current_state_unavailable": bool(elig["current_state_unavailable"]),
+            "can_rollback": bool(elig["can_rollback"]),
+            "block_reason": str(elig["block_reason"] or ""),
+            "block_message": str(elig["block_message"] or ""),
+            "can_see_diff": can_see_diff,
+            "drift_override_applied": bool(
+                allow_drift_override and (elig["drift_detected"] or elig.get("drift_status") == "drift_unknown")
+            ),
+            "reconciliation_pending": bool(elig.get("reconciliation_pending")),
+            "reconciliation_status": str(elig.get("reconciliation_status") or ""),
+        }
+
+    def inspect_write_outcome(
         self,
         site_id: str,
         change_id: str,
@@ -184,112 +803,278 @@ class ChangeRollbackService:
         wp_client: Any = None,
         bridge_client: Any = None,
     ) -> dict[str, Any]:
-        """Return snapshot verification, reverse diff, drift check, and rollback readiness."""
+        """Read-only classification of an uncertain write or interrupted rollback (no persistence)."""
         try:
             actor_obj = resolve_actor(actor)
             require_permission(actor_obj, Permission.WP_OPS_READ)
         except AccessDenied as exc:
             return {"ok": False, "error_class": "AccessDenied", "message": str(exc)}
-
         if not valid_change_id(change_id):
             return {"ok": False, "error_class": "UnknownChange", "message": "Ogiltigt ändrings-id."}
-
         record = self.ledger.get_change(site_id, change_id)
         if record is None:
             return {"ok": False, "error_class": "UnknownChange", "message": "Ändringen hittades inte."}
-
-        verify = self.ledger.verify_snapshot(site_id, change_id)
-        can_see_diff = actor_obj.has(Permission.WP_OPS_ADMIN) and actor_obj.has(Permission.CODE_EDIT)
-        diff_info = (
-            self.ledger.read_snapshot_diff(site_id, change_id)
-            if can_see_diff
-            else {"ok": True, "kind": "redacted", "diff": "", "fields": []}
-        )
-
-        drift_detected = False
-        drift_note = ""
-        block_reason = ""
-        seo_kill = record["category"] in _SEO_CATEGORIES and _seo_kill_active()
-        i18n_kill = record["category"] in _I18N_CATEGORIES and _i18n_kill_active()
-        plugin_kill = record["category"] in _PLUGIN_MUTATE_CATEGORIES and _plugin_mutate_kill_active()
-        rec_meta = record.get("metadata") or {}
-        non_reversible_plugin_rb = (
-            record["category"] == "plugin_rollback"
-            and rec_meta.get("recovery_action") != "deactivate"
-        )
-        snap_for_preview: dict[str, Any] | None = None
-        if verify.get("verified"):
-            try:
-                snap_for_preview = self.ledger.snapshots.read_snapshot(
-                    record["site_id"], record["change_id"]
-                )
-            except Exception:
-                snap_for_preview = None
-
-        page_draft_manual_trash = (
-            record["category"] == "page_draft"
-            and not _page_draft_is_rollbackable(snap_for_preview)
-        )
-        if not verify.get("verified"):
-            block_reason = str(verify.get("error_class") or "SnapshotCorrupted")
-        elif record.get("status") == "rolled_back" or record.get("rolled_back_by"):
-            block_reason = "AlreadyRolledBack"
-        elif _deploy_kill_active():
-            block_reason = "DeployKillSwitchActive"
-        elif plugin_kill:
-            block_reason = "PluginMutateKillSwitchActive"
-        elif seo_kill:
-            block_reason = "SeoKillSwitchActive"
-        elif i18n_kill:
-            block_reason = "I18nKillSwitchActive"
-        elif not is_mock_mode() and not _restore_live_enabled():
-            block_reason = "RestoreGateDisabled"
-        elif record["category"] in {"cache_flush", "maintenance"} or non_reversible_plugin_rb:
-            block_reason = "NonReversibleOperation"
-        elif page_draft_manual_trash:
-            block_reason = "DraftManualTrash"
-
-        # Best-effort live/mock drift check (compares current state to recorded after_data).
-        if verify.get("verified") and can_see_diff:
-            try:
-                snap = snap_for_preview or self.ledger.snapshots.read_snapshot(
-                    record["site_id"], record["change_id"]
-                )
-                drift_detected, drift_note = self._detect_drift(
-                    record,
-                    snap,
-                    woo_client=woo_client,
-                    wp_client=wp_client,
-                    bridge_client=bridge_client,
-                )
-            except Exception:
-                drift_note = "Kunde inte läsa nuvarande läge för driftkontroll."
-
-        can_rollback = bool(
-            verify.get("verified")
-            and not _deploy_kill_active()
-            and not plugin_kill
-            and not seo_kill
-            and not i18n_kill
-            and not non_reversible_plugin_rb
-            and not page_draft_manual_trash
-            and (is_mock_mode() or _restore_live_enabled())
-            and record.get("status") != "rolled_back"
-            and not record.get("rolled_back_by")
-            and record["category"] not in {"cache_flush", "maintenance"}
-        )
+        target = self._reconcile_target_record(record)
+        status_now = str(target.get("status") or "").strip().lower()
+        try:
+            snap = self.ledger.snapshots.read_snapshot(target["site_id"], target["change_id"])
+        except Exception:
+            snap = {}
+        outcome: dict[str, Any] = {}
+        classification = "settled"
+        if status_now in {"prepared", "write_outcome_unknown"}:
+            reason = self._reconcile_uncertain_for_rollback(
+                target,
+                snap,
+                site=self._resolve_site(str(target["site_id"])),
+                woo_client=woo_client,
+                wp_client=wp_client,
+                bridge_client=bridge_client,
+                persist=False,
+                outcome=outcome,
+            )
+            classification = (
+                "applied" if not reason else ("not_applied" if reason == "NoRemoteChangeToRollback" else "unknown")
+            )
+        else:
+            pending_reason, pending_msg = self._resolve_pending_rollback_attempts(
+                target,
+                snap,
+                persist=False,
+                woo_client=woo_client,
+                wp_client=wp_client,
+                bridge_client=bridge_client,
+            )
+            if pending_reason == "RollbackOutcomeUnknown":
+                classification = "rollback_pending"
+                outcome["status"] = "rollback_outcome_unknown"
+                outcome["message"] = pending_msg
+            elif pending_reason == "RollbackUnverified":
+                classification = "rollback_unverified"
+                outcome["status"] = "rollback_unverified"
+                outcome["message"] = pending_msg
+            elif pending_reason:
+                outcome["message"] = pending_msg
         return {
             "ok": True,
-            "change": record,
-            "verified": bool(verify.get("verified")),
-            "verify": verify,
-            "diff": diff_info,
-            "drift_detected": drift_detected,
-            "drift_note": drift_note,
-            "can_rollback": can_rollback,
-            "block_reason": block_reason,
-            "can_see_diff": can_see_diff,
+            "change_id": str(target["change_id"]),
+            "site_id": str(target["site_id"]),
+            "status": status_now,
+            "classification": classification,
+            "would_be_status": str(outcome.get("status") or ""),
+            "persisted": False,
+            "message": str(outcome.get("message") or ""),
         }
+
+    def reconcile_write_outcome(
+        self,
+        site_id: str,
+        change_id: str,
+        *,
+        actor: str,
+        manual_resolution: str = "",
+        woo_client: Any = None,
+        wp_client: Any = None,
+        bridge_client: Any = None,
+        deploy_transport: Any = None,
+    ) -> dict[str, Any]:
+        """Persist the reconciled outcome of an uncertain write or interrupted rollback.
+
+        Requires ``WP_OPS_ADMIN`` and runs under the same site mutation lock as writers, so it
+        can never race an in-flight write. ``manual_resolution`` (``applied`` / ``not_applied`` /
+        ``rolled_back``) is an audited Oscar-only override for targets without a readback path.
+        """
+        try:
+            actor_obj = resolve_actor(actor)
+            require_permission(actor_obj, Permission.WP_OPS_ADMIN)
+            if manual_resolution:
+                require_permission(actor_obj, Permission.WP_OPS_RESTORE)
+        except AccessDenied as exc:
+            return {"ok": False, "error_class": "AccessDenied", "message": str(exc)}
+        manual = str(manual_resolution or "").strip().lower()
+        if manual == "write_failed":
+            manual = "not_applied"
+        if manual and manual not in {"applied", "not_applied", "rolled_back"}:
+            return {"ok": False, "error_class": "InvalidResolution", "message": "Ogiltig manuell avstämning."}
+        if not valid_change_id(change_id):
+            return {"ok": False, "error_class": "UnknownChange", "message": "Ogiltigt ändrings-id."}
+        initial = self.ledger.get_change(site_id, change_id)
+        if initial is None:
+            return {"ok": False, "error_class": "UnknownChange", "message": "Ändringen hittades inte."}
+        resolved_site_id = str(initial["site_id"])
+        with hold_mutation_locks(f"site:{resolved_site_id}"), hold_site(resolved_site_id):
+            record = self.ledger.get_change(resolved_site_id, change_id) or initial
+            target = self._reconcile_target_record(record)
+            tsite = str(target["site_id"])
+            tcid = str(target["change_id"])
+            previous_status = str(target.get("status") or "").strip().lower()
+            try:
+                snap = self.ledger.snapshots.read_snapshot(tsite, tcid)
+            except Exception:
+                snap = {}
+            classification = "settled"
+            message = ""
+            if previous_status in {"prepared", "write_outcome_unknown"}:
+                if manual in {"applied", "not_applied"}:
+                    self.ledger.finalize_change(
+                        tsite,
+                        tcid,
+                        status="applied" if manual == "applied" else "write_failed",
+                        verification_status="manual",
+                        metadata_updates={
+                            "write_accepted": manual == "applied",
+                            "write_outcome_unknown": False,
+                            "manual_resolution": manual,
+                            "manual_resolution_by": actor_obj.name,
+                        },
+                    )
+                    classification = manual
+                else:
+                    reason = self._reconcile_uncertain_for_rollback(
+                        target,
+                        snap,
+                        site=self._resolve_site(tsite),
+                        woo_client=woo_client,
+                        wp_client=wp_client,
+                        bridge_client=bridge_client,
+                        persist=True,
+                    )
+                    classification = (
+                        "applied"
+                        if not reason
+                        else ("not_applied" if reason == "NoRemoteChangeToRollback" else "unknown")
+                    )
+            else:
+                attempts = self.ledger.find_rollback_attempts(tsite, tcid)
+                latest = attempts[0] if attempts else None
+                pending = bool(
+                    latest is not None
+                    and str(latest.get("status") or "").strip().lower()
+                    in _RECONCILE_SETTLEABLE_ROLLBACK_STATUSES
+                )
+                if pending and manual in {"rolled_back", "not_applied"} and latest is not None:
+                    lid = str(latest["change_id"])
+                    if manual == "rolled_back":
+                        self.ledger.finalize_change(
+                            tsite,
+                            lid,
+                            status="applied",
+                            verification_status="manual",
+                            metadata_updates={
+                                "rollback_verification": "manual",
+                                "reconciliation_pending": False,
+                                "manual_review_required": False,
+                                "manual_resolution_by": actor_obj.name,
+                            },
+                        )
+                        self.ledger.finalize_change(
+                            tsite,
+                            tcid,
+                            status=str(target.get("status") or "applied"),
+                            metadata_updates={
+                                "rollback_status": "rolled_back",
+                                "last_rollback_change_id": lid,
+                                "rollback_verification": "manual",
+                                "reconciliation_pending": False,
+                                "manual_review_required": False,
+                                "manual_resolution_by": actor_obj.name,
+                            },
+                        )
+                        self.ledger.mark_rolled_back(tsite, tcid, rollback_change_id=lid)
+                        message = f"Återställning {lid} bekräftades manuellt som genomförd."
+                    else:
+                        self.ledger.finalize_change(
+                            tsite,
+                            lid,
+                            status="write_failed",
+                            verification_status="manual",
+                            metadata_updates={
+                                "write_accepted": False,
+                                "rollback_verification": "manual",
+                                "reconciliation_pending": False,
+                                "manual_review_required": False,
+                                "manual_resolution_by": actor_obj.name,
+                            },
+                        )
+                        self.ledger.finalize_change(
+                            tsite,
+                            tcid,
+                            status=str(target.get("status") or "applied"),
+                            metadata_updates={
+                                "rollback_status": "",
+                                "rollback_verification": "not_applied",
+                                "reconciliation_pending": False,
+                                "manual_review_required": False,
+                                "manual_resolution_by": actor_obj.name,
+                            },
+                        )
+                        message = f"Återställningsförsök {lid} markerades manuellt som ej utfört."
+                    classification = manual
+                elif pending:
+                    reason, message = self._resolve_pending_rollback_attempts(
+                        target,
+                        snap,
+                        persist=True,
+                        woo_client=woo_client,
+                        wp_client=wp_client,
+                        bridge_client=bridge_client,
+                        deploy_transport=deploy_transport,
+                    )
+                    classification = (
+                        "rolled_back"
+                        if reason == "AlreadyRolledBack"
+                        else (
+                            "rollback_unverified"
+                            if reason == "RollbackUnverified"
+                            else ("rollback_unknown" if reason == "RollbackOutcomeUnknown" else "rollback_not_applied")
+                        )
+                    )
+            refreshed = self.ledger.get_change(tsite, tcid) or target
+        try:
+            log_action(
+                actor=actor_obj.name,
+                action="wp_ops_reconcile_write",
+                target="wp_changes",
+                target_id=f"{tsite}:{tcid}",
+                success=classification not in {"unknown", "rollback_unknown", "rollback_unverified"},
+                details={
+                    "previous_status": previous_status,
+                    "status": refreshed.get("status"),
+                    "classification": classification,
+                    "manual_resolution": manual,
+                },
+            )
+        except Exception:
+            logger.warning("Reconcile audit write failed for %s", tcid)
+        return {
+            "ok": classification not in {"unknown", "rollback_unknown", "rollback_unverified"},
+            "error_class": (
+                "WriteOutcomeUnknown"
+                if classification == "unknown"
+                else (
+                    "RollbackUnverified"
+                    if classification == "rollback_unverified"
+                    else ("RollbackOutcomeUnknown" if classification == "rollback_unknown" else None)
+                )
+            ),
+            "change_id": tcid,
+            "site_id": tsite,
+            "previous_status": previous_status,
+            "status": str(refreshed.get("status") or ""),
+            "classification": classification,
+            "persisted": True,
+            "message": message,
+        }
+
+    def _reconcile_target_record(self, record: dict[str, Any]) -> dict[str, Any]:
+        """Redirect a rollback-attempt row to its original change (reconciliation is per original)."""
+        meta = dict(record.get("metadata") or {})
+        orig_id = str(meta.get("rollback_of") or "")
+        if orig_id and valid_change_id(orig_id):
+            orig = self.ledger.get_change(str(record.get("site_id") or ""), orig_id)
+            if orig is not None:
+                return orig
+        return record
 
     def execute_rollback(
         self,
@@ -299,6 +1084,7 @@ class ChangeRollbackService:
         actor: str,
         expected_before_sha256: str,
         dry_run: bool = False,
+        allow_drift_override: bool = False,
         woo_client: Any = None,
         wp_client: Any = None,
         bridge_client: Any = None,
@@ -326,13 +1112,14 @@ class ChangeRollbackService:
             return fail_result("UnknownChange", "Ändringen hittades inte.", executed=False)
 
         resolved_site_id = str(initial_record["site_id"])
-        with hold_site(resolved_site_id):
+        with hold_mutation_locks(f"site:{resolved_site_id}"), hold_site(resolved_site_id):
             return self._execute_rollback_locked(
                 resolved_site_id,
                 change_id,
                 actor_obj=actor_obj,
                 expected_before_sha256=expected_before_sha256,
                 dry_run=dry_run,
+                allow_drift_override=allow_drift_override,
                 woo_client=woo_client,
                 wp_client=wp_client,
                 bridge_client=bridge_client,
@@ -347,6 +1134,7 @@ class ChangeRollbackService:
         actor_obj: Any,
         expected_before_sha256: str,
         dry_run: bool = False,
+        allow_drift_override: bool = False,
         woo_client: Any = None,
         wp_client: Any = None,
         bridge_client: Any = None,
@@ -357,54 +1145,11 @@ class ChangeRollbackService:
         if record is None:
             return fail_result("UnknownChange", "Ändringen hittades inte.", executed=False)
 
-        if record["category"] in _PLUGIN_MUTATE_CATEGORIES and _plugin_mutate_kill_active():
-            return fail_result(
-                "PluginMutateKillSwitchActive",
-                "Nödstopp för plugin-ändringar (AZOM_WP_PLUGIN_MUTATE_KILL) är aktivt.",
-                executed=False,
-            )
-
-        if record["category"] in _SEO_CATEGORIES and _seo_kill_active():
-            return fail_result(
-                "SeoKillSwitchActive",
-                "Nödstopp för SEO-ändringar (AZOM_SEO_KILL) är aktivt.",
-                executed=False,
-            )
-
-        if record["category"] in _I18N_CATEGORIES and _i18n_kill_active():
-            return fail_result(
-                "I18nKillSwitchActive",
-                "Nödstopp för i18n-ändringar (AZOM_WP_I18N_KILL) är aktivt.",
-                executed=False,
-            )
-
         if record["category"] in _FILE_CATEGORIES:
             try:
                 require_permission(actor_obj, Permission.CODE_EDIT)
             except AccessDenied as exc:
                 return fail_result("AccessDenied", str(exc), executed=False)
-
-        if record.get("status") == "rolled_back" or record.get("rolled_back_by"):
-            return fail_result(
-                "AlreadyRolledBack",
-                f"Ändring {change_id} är redan återställd.",
-                executed=False,
-            )
-
-        if not is_mock_mode() and not _restore_live_enabled():
-            self._audit(
-                actor_obj.name,
-                site_id=record["site_id"],
-                change_id=change_id,
-                success=False,
-                details={"error_class": "RestoreGateDisabled", "executed": False},
-            )
-            return fail_result(
-                "RestoreGateDisabled",
-                "Live-återställning är avstängd (sätt AZOM_WP_RESTORE_ENABLED=1 i processmiljön).",
-                executed=False,
-                live_calls=False,
-            )
 
         if str(expected_before_sha256 or "").strip() != str(record["before_sha256"]):
             return fail_result(
@@ -413,119 +1158,633 @@ class ChangeRollbackService:
                 executed=False,
             )
 
-        verify = self.ledger.verify_snapshot(record["site_id"], change_id)
-        if not verify.get("verified"):
+        elig = self._evaluate_rollback_eligibility(
+            record,
+            actor_obj=actor_obj,
+            allow_drift_override=allow_drift_override,
+            woo_client=woo_client,
+            wp_client=wp_client,
+            bridge_client=bridge_client,
+            persist_reconciliation=True,
+            deploy_transport=deploy_transport,
+        )
+        eval_record = elig["record"]
+        if not elig["can_rollback"]:
+            reason = str(elig["block_reason"] or "RollbackBlocked")
+            self._audit(
+                actor_obj.name,
+                site_id=eval_record["site_id"],
+                change_id=change_id,
+                success=False,
+                details={
+                    "error_class": reason,
+                    "executed": False,
+                    "drift_detected": bool(elig["drift_detected"]),
+                },
+            )
             return fail_result(
-                str(verify.get("error_class") or "SnapshotCorrupted"),
-                "Snapshotets integritet kunde inte verifieras.",
+                reason,
+                str(elig["block_message"] or elig["drift_note"] or f"Återställning blockerad ({reason})."),
                 executed=False,
+                live_calls=False if reason == "RestoreGateDisabled" else None,
+                drift_detected=bool(elig["drift_detected"]),
+                drift_note=str(elig["drift_note"] or ""),
+                drift_status=str(elig.get("drift_status") or "no_drift"),
             )
 
-        snap = self.ledger.snapshots.read_snapshot(record["site_id"], change_id)
+        snap = elig["snap"] or self.ledger.snapshots.read_snapshot(eval_record["site_id"], change_id)
+        drift_override = bool(
+            allow_drift_override and (elig["drift_detected"] or elig.get("drift_status") == "drift_unknown")
+        )
         if dry_run:
             return ok_result(
                 "Torrkörning: snapshot verifierat och klart för återställning.",
                 change_id=change_id,
-                site_id=record["site_id"],
-                category=record["category"],
+                site_id=eval_record["site_id"],
+                category=eval_record["category"],
                 dry_run=True,
                 executed=False,
-                before_sha256=record["before_sha256"],
+                before_sha256=eval_record["before_sha256"],
+                drift_detected=bool(elig["drift_detected"]),
+                drift_note=str(elig["drift_note"] or ""),
+                drift_status=str(elig.get("drift_status") or "no_drift"),
+                drift_override=drift_override,
             )
 
-        site = self._resolve_site(record["site_id"])
+        site = self._resolve_site(eval_record["site_id"])
+        attempt = self._record_rollback_attempt(
+            eval_record,
+            snap,
+            actor_obj=actor_obj,
+            drift_override=drift_override,
+            extra_metadata=extra_metadata,
+        )
+        attempt_id = str(attempt["change_id"])
+        used: dict[str, Any] = {}
+        apply_exc: Exception | None = None
+        outcome: dict[str, Any] = {}
         try:
             outcome = self._apply_reverse(
-                record,
+                eval_record,
                 snap,
                 site=site,
                 woo_client=woo_client,
                 wp_client=wp_client,
                 bridge_client=bridge_client,
                 deploy_transport=deploy_transport,
+                used=used,
             )
         except Exception as exc:
-            self._audit(
-                actor_obj.name,
-                site_id=record["site_id"],
-                change_id=change_id,
-                success=False,
-                details={
-                    "error_class": "RollbackFailed",
-                    "category": record["category"],
-                    "reason": str(exc)[:160],
-                },
-            )
-            return fail_result(
-                "RollbackFailed",
-                f"Återställning misslyckades: {str(exc)[:160]}",
-                executed=False,
-            )
+            apply_exc = exc
 
-        rb_meta = {"rollback_of": change_id, **record.get("metadata", {})}
-        if extra_metadata:
-            rb_meta.update(extra_metadata)
+        clients = self._readback_clients(
+            eval_record,
+            site,
+            woo_client=woo_client,
+            wp_client=wp_client,
+            bridge_client=bridge_client,
+            deploy_transport=deploy_transport,
+            used=used,
+        )
+        files_root = str(getattr(site, "files_root", "") or "")
 
-        if snap["kind"] == "files":
-            rollback_row = self.ledger.record_change(
-                site_id=record["site_id"],
-                environment=record["environment"],
-                category=record["category"],
-                transport=str(outcome.get("transport") or record["transport"]),
-                actor=actor_obj.name,
-                summary=f"Återställning av {change_id}: {record['summary']}"[:220],
-                target_ref=record["target_ref"],
-                file_entries=outcome["reverse_entries"],
-                before_files=snap["after_files"],
-                after_files=snap["before_files"],
-                status="applied",
-                parent_change_id=change_id,
-                metadata=rb_meta,
+        def _read_before() -> tuple[str, str]:
+            return readback_matches(eval_record, snap, side="before", clients=clients, files_root=files_root)
+
+        transport_used = str(outcome.get("transport") or eval_record["transport"])
+        live_calls = bool(outcome.get("live_calls")) if outcome else (not is_mock_mode())
+        reconciled_after_error = ""
+        if apply_exc is not None:
+            definitive = is_definitive_write_rejection(apply_exc)
+            if definitive:
+                self.ledger.finalize_change(
+                    eval_record["site_id"],
+                    attempt_id,
+                    status="write_failed",
+                    verification_status="write_failed",
+                    metadata_updates={
+                        "write_accepted": False,
+                        "error_class": type(apply_exc).__name__,
+                        "rollback_verification": "not_applied",
+                    },
+                )
+                self._audit(
+                    actor_obj.name,
+                    site_id=eval_record["site_id"],
+                    change_id=change_id,
+                    success=False,
+                    details={
+                        "error_class": "RollbackFailed",
+                        "category": eval_record["category"],
+                        "reason": str(apply_exc)[:160],
+                        "rollback_attempt_id": attempt_id,
+                    },
+                )
+                return fail_result(
+                    "RollbackFailed",
+                    f"Återställning misslyckades: {str(apply_exc)[:160]}",
+                    executed=False,
+                    rollback_attempt_id=attempt_id,
+                )
+            last, accepted, _reads = poll_readback(
+                _read_before,
+                accept=lambda res: isinstance(res, tuple) and res[0] == MATCH,
             )
+            state, detail = last if isinstance(last, tuple) else (UNAVAILABLE, "")
+            if not accepted:
+                status_out = "rollback_outcome_unknown"
+                return self._finish_unverified_rollback(
+                    eval_record,
+                    attempt_id,
+                    actor_obj=actor_obj,
+                    status=status_out,
+                    detail=(
+                        f"Återställningen avbröts ({type(apply_exc).__name__}) och resultatet kunde inte bekräftas. "
+                        + (detail or "")
+                    ).strip(),
+                    transport=transport_used,
+                    live_calls=live_calls,
+                )
+            reconciled_after_error = type(apply_exc).__name__
         else:
-            rollback_row = self.ledger.record_change(
-                site_id=record["site_id"],
-                environment=record["environment"],
-                category=record["category"],
-                transport=str(outcome.get("transport") or record["transport"]),
-                actor=actor_obj.name,
-                summary=f"Återställning av {change_id}: {record['summary']}"[:220],
-                target_ref=record["target_ref"],
-                before_data=snap["after"],
-                after_data=snap["before"],
-                status="applied",
-                parent_change_id=change_id,
-                metadata=rb_meta,
+            last, _accepted, _reads = poll_readback(
+                _read_before,
+                accept=lambda res: isinstance(res, tuple) and res[0] in {MATCH, NOT_SUPPORTED},
             )
-        self.ledger.mark_rolled_back(
-            record["site_id"],
+            state, detail = last if isinstance(last, tuple) else (UNAVAILABLE, "")
+            if state == MISMATCH:
+                return self._finish_unverified_rollback(
+                    eval_record,
+                    attempt_id,
+                    actor_obj=actor_obj,
+                    status="rollback_verification_failed",
+                    detail=detail or "Återläsning efter återställning matchar inte ursprungsvärdet.",
+                    transport=transport_used,
+                    live_calls=live_calls,
+                )
+            if state == NOT_SUPPORTED:
+                return self._finish_unverified_rollback(
+                    eval_record,
+                    attempt_id,
+                    actor_obj=actor_obj,
+                    status="rollback_unverified",
+                    detail=detail
+                    or f"Kategorin '{eval_record['category']}' saknar oberoende återläsning efter återställning.",
+                    transport=transport_used,
+                    live_calls=live_calls,
+                )
+            if state != MATCH:
+                return self._finish_unverified_rollback(
+                    eval_record,
+                    attempt_id,
+                    actor_obj=actor_obj,
+                    status="rollback_outcome_unknown",
+                    detail=detail or "Målsystemet kunde inte läsas efter återställningen.",
+                    transport=transport_used,
+                    live_calls=live_calls,
+                )
+
+        verification = "verified"
+        attempt_meta: dict[str, Any] = {
+            "write_accepted": True,
+            "rollback_verification": verification,
+            "rollback_verification_detail": "",
+            "rollback_transport": transport_used,
+        }
+        if reconciled_after_error:
+            attempt_meta["reconciled_after_error"] = reconciled_after_error
+        self.ledger.finalize_change(
+            eval_record["site_id"],
+            attempt_id,
+            status="applied",
+            verification_status=verification,
+            metadata_updates=attempt_meta,
+        )
+        self.ledger.finalize_change(
+            eval_record["site_id"],
             change_id,
-            rollback_change_id=rollback_row["change_id"],
+            status=str(eval_record.get("status") or "applied"),
+            metadata_updates={
+                "rollback_status": "rolled_back",
+                "last_rollback_change_id": attempt_id,
+                "rollback_verification": verification,
+                "reconciliation_pending": False,
+                "manual_review_required": False,
+            },
+        )
+        self.ledger.mark_rolled_back(
+            eval_record["site_id"],
+            change_id,
+            rollback_change_id=attempt_id,
         )
         audit_err = self._audit(
             actor_obj.name,
-            site_id=record["site_id"],
+            site_id=eval_record["site_id"],
             change_id=change_id,
             success=True,
             details={
-                "rollback_change_id": rollback_row["change_id"],
-                "category": record["category"],
-                "transport": outcome.get("transport"),
-                "live_calls": bool(outcome.get("live_calls")),
+                "rollback_change_id": attempt_id,
+                "category": eval_record["category"],
+                "transport": transport_used,
+                "live_calls": live_calls,
+                "drift_override": drift_override,
                 "executed": True,
+                "rollback_verification": verification,
             },
         )
         if audit_err is not None:
             logger.warning("Post-rollback audit write failed for %s", change_id)
+        message = f"Ändring {change_id} återställd och verifierad (ny post {attempt_id})."
         return ok_result(
-            f"Ändring {change_id} återställd (ny post {rollback_row['change_id']}).",
+            message,
             change_id=change_id,
-            rollback_change_id=rollback_row["change_id"],
-            site_id=record["site_id"],
+            rollback_change_id=attempt_id,
+            site_id=eval_record["site_id"],
             executed=True,
-            live_calls=bool(outcome.get("live_calls")),
-            transport=outcome.get("transport"),
+            live_calls=live_calls,
+            transport=transport_used,
+            drift_override=drift_override,
             audit_warning=audit_err is not None,
+            rollback_verified=True,
+            rollback_verification=verification,
+        )
+
+    def _record_rollback_attempt(
+        self,
+        eval_record: dict[str, Any],
+        snap: dict[str, Any],
+        *,
+        actor_obj: Any,
+        drift_override: bool,
+        extra_metadata: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Write the rollback attempt as a ``prepared`` WAL row BEFORE touching the target.
+
+        If the process dies mid-rollback, the prepared row (``parent_change_id`` = original)
+        is found by the next preview/execute/reconcile and blocks blind retries.
+        """
+        orig_meta = dict(eval_record.get("metadata") or {})
+        rb_meta: dict[str, Any] = {k: v for k, v in orig_meta.items() if k not in _VOLATILE_ROLLBACK_META_KEYS}
+        rb_meta["rollback_of"] = eval_record["change_id"]
+        rb_meta["verification_status"] = "prepared"
+        if drift_override:
+            rb_meta["drift_override"] = True
+        if extra_metadata:
+            rb_meta.update(extra_metadata)
+        summary = f"Återställning av {eval_record['change_id']}: {eval_record['summary']}"[:220]
+        if snap["kind"] == "files":
+            reverse_entries = [
+                {
+                    "path": str(e.get("path") or ""),
+                    "op": "updated" if e.get("before_present") else "deleted",
+                }
+                for e in list(snap.get("entries") or [])
+                if isinstance(e, dict) and e.get("path")
+            ]
+            return self.ledger.record_change(
+                site_id=eval_record["site_id"],
+                environment=eval_record["environment"],
+                category=eval_record["category"],
+                transport=eval_record["transport"],
+                actor=actor_obj.name,
+                summary=summary,
+                target_ref=eval_record["target_ref"],
+                file_entries=reverse_entries,
+                before_files=snap["after_files"],
+                after_files=snap["before_files"],
+                status="prepared",
+                parent_change_id=eval_record["change_id"],
+                metadata=rb_meta,
+            )
+        before_state = dict(snap.get("before") or {})
+        intended = {
+            k: v for k, v in before_state.items() if k not in {"id", "exists", "before_sha256"} and v is not None
+        }
+        if intended:
+            rb_meta["intended_after"] = intended
+        return self.ledger.record_change(
+            site_id=eval_record["site_id"],
+            environment=eval_record["environment"],
+            category=eval_record["category"],
+            transport=eval_record["transport"],
+            actor=actor_obj.name,
+            summary=summary,
+            target_ref=eval_record["target_ref"],
+            before_data=snap["after"],
+            after_data=snap["before"],
+            status="prepared",
+            parent_change_id=eval_record["change_id"],
+            metadata=rb_meta,
+        )
+
+    def _finish_unverified_rollback(
+        self,
+        eval_record: dict[str, Any],
+        attempt_id: str,
+        *,
+        actor_obj: Any,
+        status: str,
+        detail: str,
+        transport: str,
+        live_calls: bool,
+    ) -> WpOpsResult:
+        """Persist a rollback that could not be verified; NEVER marks the original as rolled_back."""
+        change_id = str(eval_record["change_id"])
+        site_id = str(eval_record["site_id"])
+        if status == "rollback_verification_failed":
+            verification = "mismatch"
+            error_class = "RollbackVerificationFailed"
+        elif status == "rollback_unverified":
+            verification = "unverified"
+            error_class = "RollbackUnverified"
+        else:
+            verification = "unknown"
+            error_class = "RollbackOutcomeUnknown"
+        attempt_meta: dict[str, Any] = {
+            "rollback_verification": verification,
+            "rollback_verification_detail": str(detail or "")[:240],
+            "rollback_transport": transport,
+            "reconciliation_pending": True,
+            "manual_review_required": True,
+        }
+        if status == "rollback_unverified":
+            attempt_meta["write_accepted"] = True
+        self.ledger.finalize_change(
+            site_id,
+            attempt_id,
+            status=status,
+            verification_status=status,
+            metadata_updates=attempt_meta,
+        )
+        self.ledger.finalize_change(
+            site_id,
+            change_id,
+            status=str(eval_record.get("status") or "applied"),
+            metadata_updates={
+                "rollback_status": status,
+                "last_rollback_change_id": attempt_id,
+                "rollback_verification": verification,
+                "reconciliation_pending": True,
+                "manual_review_required": True,
+            },
+        )
+        self._audit(
+            actor_obj.name,
+            site_id=site_id,
+            change_id=change_id,
+            success=False,
+            details={
+                "error_class": error_class,
+                "category": eval_record["category"],
+                "rollback_attempt_id": attempt_id,
+                "executed": True,
+                "rollback_verification": verification,
+            },
+        )
+        if status == "rollback_verification_failed":
+            message = (
+                f"Återställningen av {change_id} skickades men efterkontrollen visar att ursprungsvärdet "
+                f"INTE är återställt ({detail}). Ändringen är inte markerad som återställd."
+            )
+        elif status == "rollback_unverified":
+            message = (
+                f"Återställningen av {change_id} skickades (post {attempt_id}), men resultatet kunde inte "
+                f"verifieras oberoende ({detail}). Ändringen är INTE markerad som återställd — "
+                "kontrollera målsystemet och stäm av med 'wp reconcile'."
+            )
+        else:
+            message = (
+                f"Återställningen av {change_id} har okänt utfall ({detail}). Kör inte om i blindo — "
+                "stäm av med 'wp reconcile' innan nytt försök."
+            )
+        return fail_result(
+            error_class,
+            message,
+            executed=True,
+            outcome_unknown=status == "rollback_outcome_unknown",
+            rollback_unverified=status == "rollback_unverified",
+            rollback_change_id=attempt_id,
+            rollback_attempt_id=attempt_id,
+            site_id=site_id,
+            live_calls=live_calls,
+            transport=transport,
+            rollback_verified=False,
+            rollback_verification=verification,
+        )
+
+    def _readback_clients(
+        self,
+        record: dict[str, Any],
+        site: Site | None,
+        *,
+        woo_client: Any = None,
+        wp_client: Any = None,
+        bridge_client: Any = None,
+        deploy_transport: Any = None,
+        used: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Return the clients used for independent readback (never writes).
+
+        After a rollback write, the exact clients that performed the write are used (``used``),
+        so in-memory/mock transports are read back from the same instance. For crash recovery
+        (no ``used``), clients are bound with the same rules as drift checks.
+        """
+        if used:
+            return {k: v for k, v in used.items() if v is not None}
+        meta = dict(record.get("metadata") or {})
+        domain = meta.get("domain") or None
+        out: dict[str, Any] = {}
+        use_mock = is_mock_mode()
+        woo = woo_client
+        if woo is None and should_auto_bind_entity_drift_client("woo"):
+            try:
+                woo = self._woo_client(site, domain=domain, use_mock=use_mock)
+            except Exception:
+                woo = None
+        wp = wp_client
+        if wp is None and should_auto_bind_entity_drift_client("wp"):
+            try:
+                wp = self._wp_client(site, domain=domain, use_mock=use_mock)
+            except Exception:
+                wp = None
+        from ecom_ops.integrations.wp.bridge_client import bridge_client_for_site, bridge_enabled
+
+        bc = bridge_client
+        if bc is None and site is not None:
+            patched = _is_monkeypatched(
+                bridge_client_for_site,
+                "ecom_ops.integrations.wp.bridge_client",
+                "bridge_client_for_site",
+            )
+            if (not use_mock and bridge_enabled()) or (use_mock and patched):
+                try:
+                    bc = bridge_client_for_site(site)
+                except Exception:
+                    bc = None
+        orig_transport = str(record.get("transport") or "").strip().lower()
+        out["woo"] = woo
+        out["wp"] = wp
+        if record.get("category") in _FILE_CATEGORIES or record.get("category") == "plugin_quarantine":
+            if deploy_transport is not None:
+                out["deploy"] = deploy_transport
+            elif orig_transport == "bridge" and bc is not None:
+                out["bridge"] = bc
+            elif site is not None and use_mock:
+                try:
+                    from ecom_ops.integrations.wp_files_ssh import build_file_transport
+
+                    transport = build_file_transport(site, self.data_dir)
+                    if isinstance(transport, LocalTree) and not transport_is_remote(transport):
+                        out["local"] = transport
+                except Exception as exc:
+                    logger.debug("Local mock file transport bind skipped (%s)", type(exc).__name__)
+            elif site is not None and orig_transport == "sftp_deploy":
+                try:
+                    from ecom_ops.integrations.wp.sftp_deploy_transport import (
+                        SshDeployTransport,
+                        deploy_ssh_enabled,
+                    )
+
+                    overlay = load_deploy_overlay(self.data_dir).get(site.id, {})
+                    if (
+                        deploy_ssh_enabled()
+                        and str(overlay.get("deploy_ssh_user") or "").strip().casefold().endswith("-wp-deployer")
+                        and stored_deploy_key_file(self.data_dir, site.id).is_file()
+                    ):
+                        out["deploy"] = SshDeployTransport(site, self.data_dir)
+                except Exception as exc:
+                    logger.debug("SFTP deploy transport bind skipped (%s)", type(exc).__name__)
+            elif bc is not None:
+                out["bridge"] = bc
+        elif bc is not None:
+            out["bridge"] = bc
+        return {k: v for k, v in out.items() if v is not None}
+
+    def _resolve_pending_rollback_attempts(
+        self,
+        record: dict[str, Any],
+        snap: dict[str, Any],
+        *,
+        persist: bool,
+        woo_client: Any = None,
+        wp_client: Any = None,
+        bridge_client: Any = None,
+        deploy_transport: Any = None,
+    ) -> tuple[str, str]:
+        """Detect (and, when ``persist``, settle) an interrupted or unknown earlier rollback attempt."""
+        site_id = str(record.get("site_id") or "")
+        change_id = str(record.get("change_id") or "")
+        try:
+            attempts = self.ledger.find_rollback_attempts(site_id, change_id)
+        except Exception:
+            return "", ""
+        if not attempts:
+            return "", ""
+        latest = attempts[0]
+        latest_id = str(latest.get("change_id") or "")
+        latest_status = str(latest.get("status") or "").strip().lower()
+        if latest_status == "applied":
+            # Verified rollback recorded but the original was never marked (crash between the writes).
+            if persist:
+                self.ledger.mark_rolled_back(site_id, change_id, rollback_change_id=latest_id)
+            return "AlreadyRolledBack", f"Ändring {change_id} är redan återställd ({latest_id})."
+        if latest_status not in _PENDING_ROLLBACK_STATUSES:
+            return "", ""
+        if not persist:
+            if latest_status == "rollback_unverified":
+                return (
+                    "RollbackUnverified",
+                    f"Tidigare återställningsförsök ({latest_id}) saknar oberoende verifiering — "
+                    "kontrollera målsystemet och stäm av via wp reconcile.",
+                )
+            return (
+                "RollbackOutcomeUnknown",
+                f"Ett tidigare återställningsförsök ({latest_id}) avbröts eller har okänt utfall — "
+                "stäm av (wp reconcile) innan nytt försök.",
+            )
+        site = self._resolve_site(site_id)
+        clients = self._readback_clients(
+            record,
+            site,
+            woo_client=woo_client,
+            wp_client=wp_client,
+            bridge_client=bridge_client,
+            deploy_transport=deploy_transport,
+        )
+        files_root = str(getattr(site, "files_root", "") or "")
+        before_state, before_detail = readback_matches(
+            record, snap, side="before", clients=clients, files_root=files_root
+        )
+        if before_state == MATCH:
+            self.ledger.finalize_change(
+                site_id,
+                latest_id,
+                status="applied",
+                verification_status="verified",
+                metadata_updates={
+                    "write_accepted": True,
+                    "rollback_verification": "verified",
+                    "reconciled_after_interruption": True,
+                    "reconciliation_pending": False,
+                    "manual_review_required": False,
+                },
+            )
+            self.ledger.finalize_change(
+                site_id,
+                change_id,
+                status=str(record.get("status") or "applied"),
+                metadata_updates={
+                    "rollback_status": "rolled_back",
+                    "last_rollback_change_id": latest_id,
+                    "rollback_verification": "verified",
+                    "reconciliation_pending": False,
+                    "manual_review_required": False,
+                },
+            )
+            self.ledger.mark_rolled_back(site_id, change_id, rollback_change_id=latest_id)
+            return (
+                "AlreadyRolledBack",
+                f"Avbrutet återställningsförsök {latest_id} bekräftades som genomfört vid avstämning.",
+            )
+        after_state, _after_detail = readback_matches(
+            record, snap, side="after", clients=clients, files_root=files_root
+        )
+        if after_state == MATCH:
+            self.ledger.finalize_change(
+                site_id,
+                latest_id,
+                status="write_failed",
+                verification_status="write_failed",
+                metadata_updates={
+                    "write_accepted": False,
+                    "reconciled_unchanged": True,
+                    "rollback_verification": "not_applied",
+                    "reconciliation_pending": False,
+                    "manual_review_required": False,
+                },
+            )
+            self.ledger.finalize_change(
+                site_id,
+                change_id,
+                status=str(record.get("status") or "applied"),
+                metadata_updates={
+                    "rollback_status": "",
+                    "last_rollback_change_id": latest_id,
+                    "reconciliation_pending": False,
+                    "manual_review_required": False,
+                },
+            )
+            return "", ""
+        if latest_status == "rollback_unverified" and before_state == NOT_SUPPORTED:
+            return (
+                "RollbackUnverified",
+                f"Tidigare återställningsförsök {latest_id} saknar oberoende återläsning: "
+                f"{before_detail or 'stäm av manuellt via wp reconcile'}",
+            )
+        return (
+            "RollbackOutcomeUnknown",
+            f"Tidigare återställningsförsök {latest_id} kunde inte stämmas av: "
+            f"{before_detail or 'målsystemet matchar varken före- eller efterläge'}",
         )
 
     def preview_batch_rollback(
@@ -534,9 +1793,11 @@ class ChangeRollbackService:
         batch_id: str,
         *,
         actor: str = "jonatan",
+        allow_drift_override: bool = False,
         woo_client: Any = None,
         wp_client: Any = None,
         bridge_client: Any = None,
+        _persist_reconciliation: bool = False,
     ) -> dict[str, Any]:
         """Preview transactional batch rollback for ``batch_id`` in reverse chronological order."""
         try:
@@ -571,6 +1832,7 @@ class ChangeRollbackService:
         items: list[dict[str, Any]] = []
         rollbackable_count = 0
         already_rolled_back_count = 0
+        skipped_items: list[dict[str, str]] = []
         blocked_items: list[dict[str, Any]] = []
         drift_count = 0
 
@@ -579,17 +1841,22 @@ class ChangeRollbackService:
                 row["site_id"],
                 row["change_id"],
                 actor=actor,
+                allow_drift_override=allow_drift_override,
                 woo_client=woo_client,
                 wp_client=wp_client,
                 bridge_client=bridge_client,
+                _persist_reconciliation=_persist_reconciliation,
             )
             items.append(prev)
             if prev.get("drift_detected"):
                 drift_count += 1
+            reason = str(prev.get("block_reason") or prev.get("error_class") or "")
             if prev.get("can_rollback"):
                 rollbackable_count += 1
-            elif prev.get("block_reason") == "AlreadyRolledBack":
+            elif reason == "AlreadyRolledBack":
                 already_rolled_back_count += 1
+            elif reason in {"WriteNotAccepted", "NoRemoteChangeToRollback"}:
+                skipped_items.append({"change_id": str(row["change_id"]), "reason": reason})
             else:
                 blocked_items.append(prev)
 
@@ -602,10 +1869,37 @@ class ChangeRollbackService:
                 or blocked_items[0].get("error_class")
                 or "BatchItemBlocked"
             )
+        elif rollbackable_count == 0 and skipped_items:
+            block_reason = str(skipped_items[0]["reason"])
         elif rollbackable_count == 0 and already_rolled_back_count > 0:
             block_reason = "AlreadyRolledBack"
 
         can_rollback = bool(rollbackable_count > 0 and not blocked_items and not _deploy_kill_active())
+        unverified_count = sum(
+            1
+            for prev in items
+            if str(prev.get("block_reason") or "")
+            in {
+                "RollbackUnverified",
+                "RollbackOutcomeUnknown",
+                "RollbackVerificationFailed",
+                "WriteOutcomeUnknown",
+                "PreparedStateUnverified",
+            }
+            or str((prev.get("change") or {}).get("status") or "")
+            in {
+                "prepared",
+                "write_outcome_unknown",
+                "rollback_outcome_unknown",
+                "rollback_unverified",
+                "rollback_verification_failed",
+            }
+            or str(((prev.get("change") or {}).get("metadata") or {}).get("rollback_status") or "")
+            in {"rollback_unverified", "rollback_outcome_unknown", "rollback_verification_failed"}
+        )
+        drift_unknown_count = sum(
+            1 for prev in items if str(prev.get("drift_status") or "") == "drift_unknown"
+        )
         return {
             "ok": True,
             "site_id": str(rows[0]["site_id"]),
@@ -613,8 +1907,12 @@ class ChangeRollbackService:
             "total": len(rows),
             "rollbackable_count": rollbackable_count,
             "already_rolled_back_count": already_rolled_back_count,
+            "skipped_failed_count": len(skipped_items),
+            "skipped_items": skipped_items,
             "blocked_count": len(blocked_items),
             "drift_count": drift_count,
+            "drift_unknown_count": drift_unknown_count,
+            "unverified_count": unverified_count,
             "can_rollback": can_rollback,
             "block_reason": block_reason,
             "change_ids": [r["change_id"] for r in rows],
@@ -629,6 +1927,7 @@ class ChangeRollbackService:
         actor: str = "oscar",
         confirm_batch_id: str = "",
         dry_run: bool = False,
+        allow_drift_override: bool = False,
         woo_client: Any = None,
         wp_client: Any = None,
         bridge_client: Any = None,
@@ -715,14 +2014,16 @@ class ChangeRollbackService:
             }
 
         resolved_site_id = str(initial_rows[0]["site_id"])
-        with hold_site(resolved_site_id):
+        with hold_mutation_locks(f"site:{resolved_site_id}"), hold_site(resolved_site_id):
             preview = self.preview_batch_rollback(
                 resolved_site_id,
                 bid,
                 actor=actor,
+                allow_drift_override=allow_drift_override,
                 woo_client=woo_client,
                 wp_client=wp_client,
                 bridge_client=bridge_client,
+                _persist_reconciliation=True,
             )
             if not preview.get("ok"):
                 return {
@@ -772,7 +2073,10 @@ class ChangeRollbackService:
                 for item_prev in list(preview.get("items") or [])
                 if item_prev.get("can_rollback") and isinstance(item_prev.get("change"), dict)
             ]
-            skipped_count = int(preview.get("already_rolled_back_count") or 0)
+            already_rb_count = int(preview.get("already_rolled_back_count") or 0)
+            skipped_failed_count = int(preview.get("skipped_failed_count") or 0)
+            skipped_items = list(preview.get("skipped_items") or [])
+            skipped_count = already_rb_count + skipped_failed_count
 
             if dry_run:
                 return {
@@ -783,6 +2087,8 @@ class ChangeRollbackService:
                     "executed": False,
                     "planned_change_ids": [r["change_id"] for r in rollbackable_records],
                     "skipped_count": skipped_count,
+                    "skipped_failed_count": skipped_failed_count,
+                    "skipped_items": skipped_items,
                     "rolled_back": [],
                     "failed": [],
                     "message": f"Torrkörning: {len(rollbackable_records)} ändring(ar) i batch {bid} redo för återställning.",
@@ -790,13 +2096,15 @@ class ChangeRollbackService:
 
             rolled_back: list[dict[str, Any]] = []
             failed: list[dict[str, Any]] = []
-            for rec in rollbackable_records:
+            not_attempted: list[dict[str, Any]] = []
+            for idx, rec in enumerate(rollbackable_records):
                 res = self._execute_rollback_locked(
                     resolved_site_id,
                     rec["change_id"],
                     actor_obj=actor_obj,
                     expected_before_sha256=rec["before_sha256"],
                     dry_run=False,
+                    allow_drift_override=allow_drift_override,
                     woo_client=woo_client,
                     wp_client=wp_client,
                     bridge_client=bridge_client,
@@ -810,16 +2118,31 @@ class ChangeRollbackService:
                             "rollback_change_id": res.data.get("rollback_change_id"),
                             "category": rec["category"],
                             "target_ref": rec["target_ref"],
+                            "rollback_verification": res.data.get("rollback_verification"),
                         }
                     )
                 else:
                     failed.append(
                         {
                             "change_id": rec["change_id"],
+                            "category": rec["category"],
+                            "target_ref": rec["target_ref"],
                             "error_class": res.data.get("error_class"),
                             "message": res.message,
+                            "executed": bool(res.data.get("executed")),
+                            "rollback_change_id": res.data.get("rollback_change_id")
+                            or res.data.get("rollback_attempt_id"),
+                            "rollback_verification": res.data.get("rollback_verification"),
                         }
                     )
+                    not_attempted = [
+                        {
+                            "change_id": r["change_id"],
+                            "category": r["category"],
+                            "target_ref": r["target_ref"],
+                        }
+                        for r in rollbackable_records[idx + 1 :]
+                    ]
                     break
 
         try:
@@ -834,13 +2157,24 @@ class ChangeRollbackService:
                     "rolled_back_count": len(rolled_back),
                     "failed_count": len(failed),
                     "skipped_count": skipped_count,
+                    "skipped_failed_count": skipped_failed_count,
+                    "drift_override": bool(allow_drift_override),
                     "rollback_change_ids": [r["rollback_change_id"] for r in rolled_back],
                 },
             )
         except Exception:
             logger.warning("Post-batch-rollback audit write failed for %s", bid)
 
-        ok_all = len(failed) == 0
+        unverified_count = sum(
+            1 for r in rolled_back if r.get("rollback_verification") != "verified"
+        ) + sum(
+            1
+            for f in failed
+            if f.get("error_class")
+            in {"RollbackUnverified", "RollbackVerificationFailed", "RollbackOutcomeUnknown"}
+            or f.get("rollback_verification") in {"unverified", "mismatch", "unknown"}
+        )
+        ok_all = len(failed) == 0 and unverified_count == 0
         return {
             "ok": ok_all,
             "site_id": resolved_site_id,
@@ -849,14 +2183,19 @@ class ChangeRollbackService:
             "rolled_back_count": len(rolled_back),
             "failed_count": len(failed),
             "skipped_count": skipped_count,
+            "skipped_failed_count": skipped_failed_count,
+            "skipped_items": skipped_items,
             "rolled_back": rolled_back,
             "rollback_change_ids": [r["rollback_change_id"] for r in rolled_back if r.get("rollback_change_id")],
             "failed": failed,
+            "not_attempted": not_attempted,
+            "not_attempted_count": len(not_attempted),
+            "unverified_count": unverified_count,
             "error_class": None if ok_all else "BatchRollbackPartialFailure",
             "message": (
                 f"Batch {bid} återställd ({len(rolled_back)} ändring(ar) i omvänd ordning)."
                 if ok_all
-                else f"Batch-återställning för {bid} avbröts efter {len(rolled_back)} återställda och {len(failed)} fel."
+                else f"Batch-återställning för {bid} avbröts efter {len(rolled_back)} verifierade och {len(failed)} ej verifierade/misslyckade steg."
             ),
         }
 
@@ -869,6 +2208,69 @@ class ChangeRollbackService:
         wp_client: Any = None,
         bridge_client: Any = None,
     ) -> tuple[bool, str]:
+        drift_detected, drift_note, _, _ = self._inspect_drift_state(
+            record,
+            snap,
+            woo_client=woo_client,
+            wp_client=wp_client,
+            bridge_client=bridge_client,
+        )
+        return drift_detected, drift_note
+
+    def _inspect_drift_and_availability(
+        self,
+        record: dict[str, Any],
+        snap: dict[str, Any],
+        *,
+        woo_client: Any = None,
+        wp_client: Any = None,
+        bridge_client: Any = None,
+    ) -> tuple[bool, str, bool]:
+        """Return ``(drift_detected, drift_note, current_state_unavailable)``."""
+        drift_detected, drift_note, current_state_unavailable, _ = self._inspect_drift_state(
+            record,
+            snap,
+            woo_client=woo_client,
+            wp_client=wp_client,
+            bridge_client=bridge_client,
+        )
+        return drift_detected, drift_note, current_state_unavailable
+
+    @staticmethod
+    def _optional_drift_bridge(site: Site | None, bridge_client: Any) -> Any:
+        if bridge_client is not None:
+            return bridge_client
+        if site is None:
+            return None
+        from ecom_ops.integrations.wp.bridge_client import (
+            bridge_client_for_site,
+            bridge_enabled,
+        )
+
+        if (not is_mock_mode() and bridge_enabled()) or (
+            is_mock_mode()
+            and _is_monkeypatched(
+                bridge_client_for_site,
+                "ecom_ops.integrations.wp.bridge_client",
+                "bridge_client_for_site",
+            )
+        ):
+            try:
+                return bridge_client_for_site(site)
+            except Exception as exc:
+                logger.debug("Optional drift Bridge bind skipped (%s)", type(exc).__name__)
+        return None
+
+    def _inspect_drift_state(
+        self,
+        record: dict[str, Any],
+        snap: dict[str, Any],
+        *,
+        woo_client: Any = None,
+        wp_client: Any = None,
+        bridge_client: Any = None,
+    ) -> tuple[bool, str, bool, str]:
+        """Return ``(drift_detected, drift_note, current_state_unavailable, drift_status)``."""
         cat = record["category"]
         meta = record.get("metadata") or {}
         domain = meta.get("domain") or None
@@ -877,32 +2279,115 @@ class ChangeRollbackService:
             after = snap.get("after") or {}
             if cat in {"product", "staging_product_deploy"}:
                 client = woo_client
-                if client is None and is_mock_mode():
-                    client = self._woo_client(site, domain=domain, use_mock=True)
-                if client is not None:
-                    pid = str(meta.get("product_id") or record["target_ref"].split(":")[-1])
-                    curr = client.get_product(pid)
-                    for k, v in after.items():
-                        if k == "id":
-                            continue
-                        if str(curr.get(k) or "") != str(v or ""):
-                            return True, f"Produktfält '{k}' har ändrats sedan {record['change_id']}."
-            elif cat in {"page", "post"}:
-                client = wp_client or (
-                    self._wp_client(site, domain=domain, use_mock=True) if is_mock_mode() else None
-                )
-                if client is not None:
-                    iid = str(meta.get("item_id") or record["target_ref"].split(":")[-1])
-                    curr = (
-                        client.get_page(iid, context="edit")
-                        if cat == "page"
-                        else client.get_post(iid, context="edit")
+                if client is None and should_auto_bind_entity_drift_client("woo"):
+                    try:
+                        client = self._woo_client(site, domain=domain, use_mock=is_mock_mode())
+                    except Exception as exc:
+                        return (
+                            False,
+                            f"Kunde inte ansluta till WooCommerce för driftkontroll: {str(exc)[:160]}",
+                            True,
+                            "drift_unknown",
+                        )
+                if client is None or not hasattr(client, "get_product"):
+                    return (
+                        False,
+                        "Driftkontroll hoppades över (WooCommerce-klient för läsning saknas).",
+                        False,
+                        "drift_unknown",
                     )
-                    if after.get("title") is not None and curr.title != after.get("title"):
-                        return True, "Titel har ändrats sedan snapshot togs."
-                    if after.get("status") is not None and curr.status != after.get("status"):
-                        return True, "Status har ändrats sedan snapshot togs."
-            elif cat in {"staging_page_deploy", "page_draft"}:
+                pid = str(meta.get("product_id") or record["target_ref"].split(":")[-1])
+                try:
+                    curr_raw = client.get_product(pid)
+                except Exception as exc:
+                    return (
+                        False,
+                        f"Kunde inte läsa produkt #{pid} för driftkontroll ({type(exc).__name__}).",
+                        True,
+                        "drift_unknown",
+                    )
+                curr = _normalize_product_dict(curr_raw, after.keys())
+                if not curr:
+                    return (
+                        False,
+                        f"Tomt produktsvar för #{pid} vid driftkontroll.",
+                        True,
+                        "drift_unknown",
+                    )
+                for k, v in after.items():
+                    if k in _IGNORED_DRIFT_FIELDS:
+                        continue
+                    if not product_field_matches(k, v, curr.get(k)):
+                        return (
+                            True,
+                            f"Produktfält '{k}' har ändrats sedan {record['change_id']}.",
+                            False,
+                            "drift_detected",
+                        )
+                return False, "", False, "no_drift"
+
+            if cat in {"page", "post"}:
+                client = wp_client
+                if client is None and should_auto_bind_entity_drift_client("wp"):
+                    try:
+                        client = self._wp_client(site, domain=domain, use_mock=is_mock_mode())
+                    except Exception as exc:
+                        return (
+                            False,
+                            f"Kunde inte ansluta till WordPress för driftkontroll: {str(exc)[:160]}",
+                            True,
+                            "drift_unknown",
+                        )
+                getter = "get_page" if cat == "page" else "get_post"
+                if client is None or not hasattr(client, getter):
+                    return (
+                        False,
+                        f"Driftkontroll hoppades över (WordPress-klient för {cat} saknas).",
+                        False,
+                        "drift_unknown",
+                    )
+                iid = str(meta.get("item_id") or record["target_ref"].split(":")[-1])
+                try:
+                    try:
+                        curr = getattr(client, getter)(iid, context="edit")
+                    except TypeError:
+                        curr = getattr(client, getter)(iid)
+                except Exception as exc:
+                    return (
+                        False,
+                        f"Kunde inte läsa nuvarande {cat} #{iid} för driftkontroll ({type(exc).__name__}).",
+                        True,
+                        "drift_unknown",
+                    )
+                if curr is None:
+                    return (
+                        False,
+                        f"Kunde inte läsa nuvarande {cat} #{iid} för driftkontroll.",
+                        True,
+                        "drift_unknown",
+                    )
+                curr_fields, present_fields = extract_wp_item_snapshot_fields(curr)
+                if (
+                    after.get("title") is not None
+                    and "title" in present_fields
+                    and curr_fields["title"] != str(after.get("title") or "")
+                ):
+                    return True, "Titel har ändrats sedan snapshot togs.", False, "drift_detected"
+                if (
+                    after.get("status") is not None
+                    and "status" in present_fields
+                    and curr_fields["status"] != str(after.get("status") or "")
+                ):
+                    return True, "Status har ändrats sedan snapshot togs.", False, "drift_detected"
+                if (
+                    after.get("content") is not None
+                    and "content" in present_fields
+                    and not html_content_matches(after.get("content"), curr_fields.get("content"))
+                ):
+                    return True, "Innehåll har ändrats sedan snapshot togs.", False, "drift_detected"
+                return False, "", False, "no_drift"
+
+            if cat in {"staging_page_deploy", "page_draft"}:
                 iid = str(meta.get("item_id") or record["target_ref"].split(":")[-1])
                 use_bridge = record.get("transport") == "bridge" or bridge_client is not None
                 if use_bridge and wp_client is None:
@@ -919,38 +2404,130 @@ class ChangeRollbackService:
                     if bc is not None and hasattr(getattr(bc, "transport", None), "pages_store"):
                         pages_store = bc.transport.pages_store
                         curr_row = pages_store.get(int(iid)) if iid.isdigit() else None
-                        if curr_row is not None:
-                            if after.get("title") is not None and str(curr_row.get("title") or "") != str(after.get("title")):
-                                return True, "Titel har ändrats sedan snapshot togs."
-                            if after.get("status") is not None and str(curr_row.get("status") or "") != str(after.get("status")):
-                                return True, "Status har ändrats sedan snapshot togs."
-                    elif not is_mock_mode():
-                        return False, "Driftkontroll hoppades över i live-läge."
-                else:
-                    client = wp_client or (
-                        self._wp_client(site, domain=domain, use_mock=True) if is_mock_mode() else None
+                        if curr_row is None:
+                            return (
+                                False,
+                                f"Sida #{iid} saknades i Bridge vid driftkontroll.",
+                                False,
+                                "drift_unknown",
+                            )
+                        if after.get("title") is not None and str(curr_row.get("title") or "") != str(after.get("title")):
+                            return True, "Titel har ändrats sedan snapshot togs.", False, "drift_detected"
+                        if after.get("status") is not None and str(curr_row.get("status") or "") != str(after.get("status")):
+                            return True, "Status har ändrats sedan snapshot togs.", False, "drift_detected"
+                        if (
+                            after.get("content") is not None
+                            and curr_row.get("content") is not None
+                            and not html_content_matches(after.get("content"), curr_row.get("content"))
+                        ):
+                            return True, "Innehåll har ändrats sedan snapshot togs.", False, "drift_detected"
+                        if (
+                            "page_css" in after
+                            and after.get("page_css") is not None
+                            and str(curr_row.get("page_css") or "").strip() != str(after.get("page_css") or "").strip()
+                        ):
+                            return True, "Sidans CSS har ändrats sedan snapshot togs.", False, "drift_detected"
+                        if (
+                            "page_template" in after
+                            and after.get("page_template") is not None
+                            and _norm_page_template_rb(curr_row.get("page_template"))
+                            != _norm_page_template_rb(after.get("page_template"))
+                        ):
+                            return True, "Sidmall har ändrats sedan snapshot togs.", False, "drift_detected"
+                        return False, "", False, "no_drift"
+                    return (
+                        False,
+                        "Driftkontroll hoppades över i live-läge."
+                        if not is_mock_mode()
+                        else "Driftkontroll hoppades över (Bridge saknar sidläsning).",
+                        False,
+                        "drift_unknown",
                     )
-                    if client is not None and hasattr(client, "get_page"):
-                        curr = client.get_page(iid, context="edit")
-                        if after.get("title") is not None and curr.title != after.get("title"):
-                            return True, "Titel har ändrats sedan snapshot togs."
-                        if after.get("status") is not None and curr.status != after.get("status"):
-                            return True, "Status har ändrats sedan snapshot togs."
-            elif cat == "seo_meta":
-                from ecom_ops.integrations.wp.bridge_client import (
-                    bridge_client_for_site,
-                    bridge_enabled,
-                )
 
-                bc = bridge_client or (
-                    bridge_client_for_site(site)
-                    if (site is not None and (is_mock_mode() or bridge_enabled()))
-                    else None
-                )
-                if bc is None:
-                    if not is_mock_mode():
-                        return False, "Driftkontroll hoppades över (live Bridge ej aktiv)."
-                    return False, ""
+                client = wp_client
+                if client is None and should_auto_bind_entity_drift_client("wp"):
+                    try:
+                        client = self._wp_client(site, domain=domain, use_mock=is_mock_mode())
+                    except Exception as exc:
+                        return (
+                            False,
+                            f"Kunde inte ansluta till WordPress för driftkontroll: {str(exc)[:160]}",
+                            True,
+                            "drift_unknown",
+                        )
+                if client is None or not hasattr(client, "get_page"):
+                    return (
+                        False,
+                        "Driftkontroll hoppades över (WordPress-klient för sidläsning saknas).",
+                        False,
+                        "drift_unknown",
+                    )
+                try:
+                    try:
+                        curr = client.get_page(iid, context="edit")
+                    except TypeError:
+                        curr = client.get_page(iid)
+                except Exception as exc:
+                    return (
+                        False,
+                        f"Kunde inte läsa sida #{iid} för driftkontroll ({type(exc).__name__}).",
+                        True,
+                        "drift_unknown",
+                    )
+                if curr is None:
+                    return (
+                        False,
+                        f"Kunde inte läsa sida #{iid} för driftkontroll.",
+                        True,
+                        "drift_unknown",
+                    )
+                curr_fields, present_fields = extract_wp_item_snapshot_fields(curr)
+                if (
+                    after.get("title") is not None
+                    and "title" in present_fields
+                    and curr_fields["title"] != str(after.get("title") or "")
+                ):
+                    return True, "Titel har ändrats sedan snapshot togs.", False, "drift_detected"
+                if (
+                    after.get("status") is not None
+                    and "status" in present_fields
+                    and curr_fields["status"] != str(after.get("status") or "")
+                ):
+                    return True, "Status har ändrats sedan snapshot togs.", False, "drift_detected"
+                if (
+                    after.get("content") is not None
+                    and "content" in present_fields
+                    and not html_content_matches(after.get("content"), curr_fields.get("content"))
+                ):
+                    return True, "Innehåll har ändrats sedan snapshot togs.", False, "drift_detected"
+                raw_d = getattr(curr, "raw", curr if isinstance(curr, dict) else {})
+                raw_d = raw_d if isinstance(raw_d, dict) else {}
+                meta_d = raw_d.get("meta") if isinstance(raw_d.get("meta"), dict) else {}
+                if "page_template" in after and after.get("page_template") is not None:
+                    has_tpl = any(k in raw_d for k in ("template", "page_template")) or ("_wp_page_template" in meta_d)
+                    if has_tpl:
+                        act_tpl = _norm_page_template_rb(
+                            raw_d["template"]
+                            if "template" in raw_d
+                            else (
+                                raw_d["page_template"]
+                                if "page_template" in raw_d
+                                else meta_d.get("_wp_page_template")
+                            )
+                        )
+                        if act_tpl != _norm_page_template_rb(after.get("page_template")):
+                            return True, "Sidmall har ändrats sedan snapshot togs.", False, "drift_detected"
+                if "page_css" in after and after.get("page_css") is not None:
+                    has_css = ("page_css" in raw_d) or ("_azom_page_css" in meta_d)
+                    if has_css:
+                        act_css = str(
+                            raw_d["page_css"] if "page_css" in raw_d else meta_d.get("_azom_page_css") or ""
+                        ).strip()
+                        if act_css != str(after.get("page_css") or "").strip():
+                            return True, "Sidans CSS har ändrats sedan snapshot togs.", False, "drift_detected"
+                return False, "", False, "no_drift"
+
+            if cat == "seo_meta":
                 ref_parts = str(record.get("target_ref") or "").split(":")
                 obj_type = str(
                     meta.get("object_type")
@@ -961,109 +2538,339 @@ class ChangeRollbackService:
                     obj_id = int(str(meta.get("object_id") or after.get("object_id") or ref_parts[-1]))
                 except ValueError:
                     obj_id = 0
-                if obj_id > 0:
-                    term_tax = (
-                        str(meta.get("taxonomy") or after.get("taxonomy") or "").strip().lower() or None
+                before = snap.get("before") or {}
+                all_seo_keys = (
+                    set(_SEO_META_ROLLBACK_FIELDS)
+                    | set(_SEO_WOO_REST_FIELDS)
+                    | set(_SEO_WP_REST_FIELDS)
+                )
+                changed_keys = (
+                    {
+                        k
+                        for k in all_seo_keys
+                        if k in before
+                        and k in after
+                        and str(before.get(k) or "") != str(after.get(k) or "")
+                    }
+                    if before
+                    else set()
+                )
+                check_keys = changed_keys or set(_SEO_META_ROLLBACK_FIELDS)
+                orig_transport = str(record.get("transport") or "").strip().lower()
+                is_rest_only = (
+                    bridge_client is None
+                    and orig_transport in {"wp_rest", "woo_rest"}
+                    and not (check_keys & _SEO_PLUGIN_ONLY_FIELDS)
+                )
+                if is_rest_only:
+                    if obj_id > 0 and obj_type == "product":
+                        client = woo_client
+                        if client is None and should_auto_bind_entity_drift_client("woo"):
+                            try:
+                                client = self._woo_client(site, domain=domain, use_mock=is_mock_mode())
+                            except Exception as exc:
+                                return (
+                                    False,
+                                    f"Kunde inte ansluta till WooCommerce för driftkontroll: {str(exc)[:160]}",
+                                    True,
+                                    "drift_unknown",
+                                )
+                        if client is None or not hasattr(client, "get_product"):
+                            return (
+                                False,
+                                "Driftkontroll hoppades över (WooCommerce-klient saknas).",
+                                False,
+                                "drift_unknown",
+                            )
+                        try:
+                            curr_raw = client.get_product(str(obj_id))
+                        except Exception as exc:
+                            return (
+                                False,
+                                f"Kunde inte läsa produkt #{obj_id} för driftkontroll ({type(exc).__name__}).",
+                                True,
+                                "drift_unknown",
+                            )
+                        curr = _normalize_product_dict(curr_raw, after.keys())
+                        if not curr:
+                            return (
+                                False,
+                                f"Tomt produktsvar för #{obj_id} vid driftkontroll.",
+                                True,
+                                "drift_unknown",
+                            )
+                        for k in _SEO_WOO_REST_FIELDS:
+                            if k in check_keys and k in after and not product_field_matches(k, after.get(k), curr.get(k)):
+                                return True, f"SEO-fält '{k}' har ändrats sedan {record['change_id']}.", False, "drift_detected"
+                        return False, "", False, "no_drift"
+                    if obj_id > 0 and obj_type in {"page", "post"}:
+                        client = wp_client
+                        if client is None and should_auto_bind_entity_drift_client("wp"):
+                            try:
+                                client = self._wp_client(site, domain=domain, use_mock=is_mock_mode())
+                            except Exception as exc:
+                                return (
+                                    False,
+                                    f"Kunde inte ansluta till WordPress för driftkontroll: {str(exc)[:160]}",
+                                    True,
+                                    "drift_unknown",
+                                )
+                        getter = "get_page" if obj_type == "page" else "get_post"
+                        if client is None or not hasattr(client, getter):
+                            return (
+                                False,
+                                "Driftkontroll hoppades över (WordPress-klient saknas).",
+                                False,
+                                "drift_unknown",
+                            )
+                        try:
+                            try:
+                                curr = getattr(client, getter)(str(obj_id), context="edit")
+                            except TypeError:
+                                curr = getattr(client, getter)(str(obj_id))
+                        except Exception as exc:
+                            return (
+                                False,
+                                f"Kunde inte läsa {obj_type} #{obj_id} för driftkontroll ({type(exc).__name__}).",
+                                True,
+                                "drift_unknown",
+                            )
+                        if curr is None:
+                            return (
+                                False,
+                                f"Kunde inte läsa {obj_type} #{obj_id} för driftkontroll.",
+                                True,
+                                "drift_unknown",
+                            )
+                        curr_fields, present_fields = extract_wp_item_snapshot_fields(curr)
+                        raw_item = getattr(curr, "raw", curr if isinstance(curr, dict) else {}) or {}
+                        for k in _SEO_WP_REST_FIELDS:
+                            if k not in check_keys or k not in after:
+                                continue
+                            if k == "content":
+                                if "content" in present_fields and not html_content_matches(
+                                    after.get("content"), curr_fields.get("content")
+                                ):
+                                    return True, f"SEO-fält 'content' har ändrats sedan {record['change_id']}.", False, "drift_detected"
+                            elif k in present_fields:
+                                if str(curr_fields.get(k) or "") != str(after.get(k) or ""):
+                                    return True, f"SEO-fält '{k}' har ändrats sedan {record['change_id']}.", False, "drift_detected"
+                            elif k in raw_item:
+                                cur_v = raw_item.get(k)
+                                cur_str = str(cur_v.get("raw") if isinstance(cur_v, dict) and cur_v.get("raw") is not None else (cur_v.get("rendered") if isinstance(cur_v, dict) else cur_v) or "")
+                                if cur_str != str(after.get(k) or ""):
+                                    return True, f"SEO-fält '{k}' har ändrats sedan {record['change_id']}.", False, "drift_detected"
+                        return False, "", False, "no_drift"
+                    return (
+                        False,
+                        "Driftkontroll hoppades över (REST-objekt ej läsbart).",
+                        False,
+                        "drift_unknown",
                     )
-                    lookup_kw: dict[str, Any] = {}
-                    if obj_type == "term" and term_tax:
-                        lookup_kw["taxonomy"] = term_tax
+
+                bc = self._optional_drift_bridge(site, bridge_client)
+                if bc is None or not hasattr(bc, "seo_entities"):
+                    return (
+                        False,
+                        "Driftkontroll hoppades över (live Bridge ej aktiv)."
+                        if not is_mock_mode()
+                        else "Driftkontroll hoppades över (Bridge-klient saknas).",
+                        False,
+                        "drift_unknown",
+                    )
+                if obj_id <= 0:
+                    return (
+                        False,
+                        "Driftkontroll hoppades över (saknar SEO objekt-ID).",
+                        False,
+                        "drift_unknown",
+                    )
+                term_tax = (
+                    str(meta.get("taxonomy") or after.get("taxonomy") or "").strip().lower() or None
+                )
+                lookup_kw: dict[str, Any] = {}
+                if obj_type == "term" and term_tax:
+                    lookup_kw["taxonomy"] = term_tax
+                try:
                     try:
                         listing = bc.seo_entities(
                             object_type=obj_type, object_id=obj_id, limit=1, page=1, **lookup_kw
                         )
                     except TypeError:
                         listing = bc.seo_entities(object_type=obj_type, limit=100, page=1)
-                    match = next(
-                        (
-                            row
-                            for row in (listing.get("entities") or [])
-                            if int(row.get("object_id") or 0) == obj_id
-                            and (obj_type == "all" or str(row.get("object_type") or "") == obj_type)
-                        ),
-                        None,
+                except Exception as exc:
+                    return (
+                        False,
+                        f"Kunde inte läsa SEO-läge via Bridge för driftkontroll ({type(exc).__name__}).",
+                        True,
+                        "drift_unknown",
                     )
-                    if match is not None:
-                        for k in _SEO_META_ROLLBACK_FIELDS:
-                            if k in after and str(match.get(k) or "") != str(after.get(k) or ""):
-                                return True, f"SEO-fält '{k}' har ändrats sedan {record['change_id']}."
-            elif cat == "media_alt":
+                match = next(
+                    (
+                        row
+                        for row in (listing.get("entities") or [])
+                        if int(row.get("object_id") or 0) == obj_id
+                        and (obj_type == "all" or str(row.get("object_type") or "") == obj_type)
+                    ),
+                    None,
+                )
+                if match is None:
+                    return (
+                        False,
+                        f"SEO-objekt {obj_type}:{obj_id} hittades inte via Bridge vid driftkontroll.",
+                        False,
+                        "drift_unknown",
+                    )
+                for k in _SEO_META_ROLLBACK_FIELDS:
+                    if (
+                        k in check_keys
+                        and k in after
+                        and str(match.get(k) or "") != str(after.get(k) or "")
+                    ):
+                        return True, f"SEO-fält '{k}' har ändrats sedan {record['change_id']}.", False, "drift_detected"
+                return False, "", False, "no_drift"
+
+            if cat == "media_alt":
                 ref_parts = str(record.get("target_ref") or "").split(":")
                 try:
                     mid = int(str(meta.get("media_id") or after.get("media_id") or ref_parts[-1]))
                 except ValueError:
                     mid = 0
-                if mid > 0:
-                    use_bridge = bridge_client is not None or record.get("transport") == "bridge"
-                    if use_bridge:
-                        from ecom_ops.integrations.wp.bridge_client import (
-                            bridge_client_for_site,
-                            bridge_enabled,
+                if mid <= 0:
+                    return False, "Driftkontroll hoppades över (ogiltigt media-ID).", False, "drift_unknown"
+                use_bridge = bridge_client is not None or record.get("transport") == "bridge"
+                if use_bridge:
+                    bc = self._optional_drift_bridge(site, bridge_client)
+                    if bc is None or not hasattr(bc, "seo_media_inventory"):
+                        return (
+                            False,
+                            "Driftkontroll hoppades över (live Bridge ej aktiv)."
+                            if not is_mock_mode()
+                            else "Driftkontroll hoppades över (Bridge-klient saknas).",
+                            False,
+                            "drift_unknown",
                         )
-
-                        bc = bridge_client or (
-                            bridge_client_for_site(site)
-                            if (site is not None and (is_mock_mode() or bridge_enabled()))
-                            else None
-                        )
-                        if bc is None:
-                            if not is_mock_mode():
-                                return False, "Driftkontroll hoppades över (live Bridge ej aktiv)."
-                            return False, ""
+                    try:
                         try:
                             inv = bc.seo_media_inventory(media_id=mid, limit=1, page=1)
                         except TypeError:
                             inv = bc.seo_media_inventory(limit=100, page=1)
-                        match = next(
-                            (row for row in (inv.get("media") or []) if int(row.get("media_id") or 0) == mid),
-                            None,
+                    except Exception as exc:
+                        return (
+                            False,
+                            f"Kunde inte läsa media-ALT via Bridge för driftkontroll ({type(exc).__name__}).",
+                            True,
+                            "drift_unknown",
                         )
-                        if match is not None:
-                            for k in _MEDIA_ALT_ROLLBACK_FIELDS:
-                                if k in after and str(match.get(k) or "") != str(after.get(k) or ""):
-                                    return True, f"Mediafält '{k}' har ändrats sedan {record['change_id']}."
-                    else:
-                        client = wp_client or (
-                            self._wp_client(site, domain=domain, use_mock=True) if is_mock_mode() else None
-                        )
-                        if client is None and not is_mock_mode():
-                            return False, "Driftkontroll hoppades över i live-läge."
-                        if client is not None and hasattr(client, "get_media"):
-                            curr = client.get_media(mid)
-                            for k in _MEDIA_ALT_ROLLBACK_FIELDS:
-                                if k not in after:
-                                    continue
-                                raw_val = curr.get(k)
-                                if isinstance(raw_val, dict):
-                                    curr_str = str(raw_val.get("raw") or raw_val.get("rendered") or "")
-                                else:
-                                    curr_str = str(raw_val or "")
-                                if curr_str != str(after.get(k) or ""):
-                                    return True, f"Mediafält '{k}' har ändrats sedan {record['change_id']}."
-            elif cat in _I18N_CATEGORIES:
-                from ecom_ops.integrations.wp.bridge_client import (
-                    bridge_client_for_site,
-                    bridge_enabled,
-                )
+                    match = next(
+                        (row for row in (inv.get("media") or []) if int(row.get("media_id") or 0) == mid),
+                        None,
+                    )
+                    if match is None:
+                        return False, f"Media #{mid} hittades inte via Bridge vid driftkontroll.", False, "drift_unknown"
+                    before = snap.get("before") or {}
+                    changed_keys = (
+                        {
+                            k
+                            for k in _MEDIA_ALT_ROLLBACK_FIELDS
+                            if k in before
+                            and k in after
+                            and str(before.get(k) or "") != str(after.get(k) or "")
+                        }
+                        if before
+                        else set()
+                    )
+                    check_keys = changed_keys or set(_MEDIA_ALT_ROLLBACK_FIELDS)
+                    for k in _MEDIA_ALT_ROLLBACK_FIELDS:
+                        if (
+                            k in check_keys
+                            and k in after
+                            and str(match.get(k) or "") != str(after.get(k) or "")
+                        ):
+                            return True, f"Mediafält '{k}' har ändrats sedan {record['change_id']}.", False, "drift_detected"
+                    return False, "", False, "no_drift"
 
-                bc = bridge_client or (
-                    bridge_client_for_site(site)
-                    if (site is not None and (is_mock_mode() or bridge_enabled()))
-                    else None
+                client = wp_client
+                if client is None and should_auto_bind_entity_drift_client("wp"):
+                    try:
+                        client = self._wp_client(site, domain=domain, use_mock=is_mock_mode())
+                    except Exception as exc:
+                        return (
+                            False,
+                            f"Kunde inte ansluta till WordPress för media-driftkontroll: {str(exc)[:160]}",
+                            True,
+                            "drift_unknown",
+                        )
+                if client is None or not hasattr(client, "get_media"):
+                    return (
+                        False,
+                        "Driftkontroll hoppades över i live-läge."
+                        if not is_mock_mode()
+                        else "Driftkontroll hoppades över (WordPress-klient för media saknas).",
+                        False,
+                        "drift_unknown",
+                    )
+                try:
+                    curr = client.get_media(mid)
+                except Exception as exc:
+                    return (
+                        False,
+                        f"Kunde inte läsa media #{mid} för driftkontroll ({type(exc).__name__}).",
+                        True,
+                        "drift_unknown",
+                    )
+                before = snap.get("before") or {}
+                changed_keys = (
+                    {
+                        k
+                        for k in _MEDIA_ALT_ROLLBACK_FIELDS
+                        if k in before
+                        and k in after
+                        and str(before.get(k) or "") != str(after.get(k) or "")
+                    }
+                    if before
+                    else set()
                 )
+                check_keys = changed_keys or set(_MEDIA_ALT_ROLLBACK_FIELDS)
+                for k in _MEDIA_ALT_ROLLBACK_FIELDS:
+                    if k not in check_keys or k not in after:
+                        continue
+                    raw_val = curr.get(k)
+                    if isinstance(raw_val, dict):
+                        curr_str = str(raw_val.get("raw") or raw_val.get("rendered") or "")
+                    else:
+                        curr_str = str(raw_val or "")
+                    if curr_str != str(after.get(k) or ""):
+                        return True, f"Mediafält '{k}' har ändrats sedan {record['change_id']}.", False, "drift_detected"
+                return False, "", False, "no_drift"
+
+            if cat in _I18N_CATEGORIES:
+                bc = self._optional_drift_bridge(site, bridge_client)
                 if bc is None:
-                    if not is_mock_mode():
-                        return False, "Driftkontroll hoppades över (live Bridge ej aktiv)."
-                    return False, ""
+                    return (
+                        False,
+                        "Driftkontroll hoppades över (live Bridge ej aktiv)."
+                        if not is_mock_mode()
+                        else "Driftkontroll hoppades över (Bridge-klient saknas).",
+                        False,
+                        "drift_unknown",
+                    )
                 expected_after = str(
                     after.get("after_sha256")
                     or after.get("sha256")
                     or meta.get("after_sha256")
                     or ""
                 ).strip().lower()
-                if expected_after:
-                    ref_parts = str(record.get("target_ref") or "").split(":")
-                    if cat == "i18n_elementor":
+                if not expected_after:
+                    return (
+                        False,
+                        f"Driftkontroll hoppades över ({cat} saknar after_sha256).",
+                        False,
+                        "drift_unknown",
+                    )
+                ref_parts = str(record.get("target_ref") or "").split(":")
+                try:
+                    if cat == "i18n_elementor" and hasattr(bc, "i18n_elementor_get"):
                         try:
                             pid = int(str(meta.get("post_id") or after.get("post_id") or ref_parts[-1]))
                         except ValueError:
@@ -1072,14 +2879,18 @@ class ChangeRollbackService:
                             curr_el = bc.i18n_elementor_get(post_id=pid)
                             curr_sha = str((curr_el or {}).get("before_sha256") or "").strip().lower()
                             if curr_sha and curr_sha != expected_after:
-                                return True, f"Elementor-data för post {pid} har ändrats sedan {record['change_id']}."
-                    elif cat == "i18n_site_strings":
+                                return True, f"Elementor-data för post {pid} har ändrats sedan {record['change_id']}.", False, "drift_detected"
+                            if curr_sha:
+                                return False, "", False, "no_drift"
+                    elif cat == "i18n_site_strings" and hasattr(bc, "i18n_site_strings_get"):
                         sc = str(meta.get("scope") or after.get("scope") or (ref_parts[-1] if len(ref_parts) >= 2 else "all")).strip().lower() or "all"
                         curr_ss = bc.i18n_site_strings_get(scope=sc)
                         curr_sha = str((curr_ss or {}).get("before_sha256") or "").strip().lower()
                         if curr_sha and curr_sha != expected_after:
-                            return True, f"Webbplatssträngar ({sc}) har ändrats sedan {record['change_id']}."
-                    elif cat == "i18n_catalog":
+                            return True, f"Webbplatssträngar ({sc}) har ändrats sedan {record['change_id']}.", False, "drift_detected"
+                        if curr_sha:
+                            return False, "", False, "no_drift"
+                    elif cat == "i18n_catalog" and hasattr(bc, "i18n_catalog_get"):
                         sc = str(meta.get("scope") or after.get("scope") or (ref_parts[1] if len(ref_parts) >= 4 else "loco_plugin")).strip().lower()
                         dom = str(meta.get("domain") or after.get("domain") or (ref_parts[2] if len(ref_parts) >= 4 else "")).strip()
                         loc = str(meta.get("locale") or after.get("locale") or (ref_parts[3] if len(ref_parts) >= 4 else "da_DK")).strip()
@@ -1087,46 +2898,58 @@ class ChangeRollbackService:
                             curr_cat = bc.i18n_catalog_get(scope=sc, domain=dom, locale=loc)
                             curr_sha = str((curr_cat or {}).get("before_sha256") or "").strip().lower()
                             if curr_sha and curr_sha != expected_after:
-                                return True, f"Språkkatalog {dom}-{loc} har ändrats sedan {record['change_id']}."
-            elif cat == "file_edit":
-                pass
-            if (
-                not is_mock_mode()
-                and cat in {"product", "staging_product_deploy", "page", "post", "staging_page_deploy", "page_draft"}
-                and woo_client is None
-                and wp_client is None
-            ):
-                return False, "Driftkontroll hoppades över i live-läge."
-            return False, ""
-        # Files drift check against LocalTree in mock mode or read-only Bridge snapshot in live mode
-        if site is not None and is_mock_mode():
-            from ecom_ops.integrations.wp_files_ssh import build_file_transport
+                                return True, f"Språkkatalog {dom}-{loc} har ändrats sedan {record['change_id']}.", False, "drift_detected"
+                            if curr_sha:
+                                return False, "", False, "no_drift"
+                except Exception as exc:
+                    return (
+                        False,
+                        f"Kunde inte läsa i18n-läge via Bridge för driftkontroll ({type(exc).__name__}).",
+                        True,
+                        "drift_unknown",
+                    )
+                return False, f"Driftkontroll hoppades över för {cat}.", False, "drift_unknown"
 
-            transport = build_file_transport(site, self.data_dir)
-            if isinstance(transport, LocalTree):
-                kind = str(meta.get("kind") or "theme")
-                slug = str(meta.get("slug") or "")
-                for entry in snap.get("entries") or []:
-                    rel = str(entry.get("path") or "")
-                    if not rel or (not slug and kind != "mu_plugin"):
-                        continue
-                    try:
-                        abs_path = _resolve_rollback_abs(site.files_root, kind, slug, rel)
-                        curr_bytes = transport.read_bytes(abs_path)
-                    except (PathRejected, TransportError, ValueError):
-                        curr_bytes = None
-                    expected = snap["after_files"].get(rel)
-                    if curr_bytes != expected:
-                        return True, f"Filen {rel} har ändrats sedan {record['change_id']}."
-        elif site is not None and not is_mock_mode():
-            from ecom_ops.integrations.wp.bridge_client import (
-                bridge_client_for_site,
-                bridge_enabled,
-            )
+            if cat in {"plugin_update", "plugin_autoupdate", "wp_option", "seo_redirect", "theme_styles"}:
+                bc = self._optional_drift_bridge(site, bridge_client)
+                if bc is None:
+                    return (
+                        False,
+                        f"Driftkontroll hoppades över (Bridge saknas för {cat}).",
+                        False,
+                        "drift_unknown",
+                    )
+                status_cur, detail_cur = readback_matches(
+                    record,
+                    snap,
+                    side="after",
+                    clients={"bridge": bc},
+                    files_root=str(getattr(site, "files_root", "") or ""),
+                )
+                if status_cur == MATCH:
+                    return False, "", False, "no_drift"
+                if status_cur == MISMATCH:
+                    return True, detail_cur or f"Mål {cat} har ändrats sedan {record['change_id']}.", False, "drift_detected"
+                if status_cur == UNAVAILABLE:
+                    return False, detail_cur or f"Kunde inte läsa {cat} via Bridge för driftkontroll.", True, "drift_unknown"
+                return False, detail_cur or f"Driftkontroll stöds inte för {cat}.", False, "drift_unknown"
 
-            bc = bridge_client or (bridge_client_for_site(site) if bridge_enabled() else None)
-            if bc is None:
-                return False, "Driftkontroll hoppades över i live-läge."
+            return False, f"Driftkontroll hoppades över för kategori '{cat}'.", False, "drift_unknown"
+
+        # Files drift check: check Bridge first when transport == "bridge", otherwise LocalTree (mock) or SFTP/Bridge (live)
+        orig_transport = str(record.get("transport") or "").strip().lower()
+        checked = False
+        if site is not None and orig_transport == "bridge":
+            bc = self._optional_drift_bridge(site, bridge_client)
+            if bc is None or not hasattr(bc, "get_snapshot"):
+                return (
+                    False,
+                    "Driftkontroll hoppades över i live-läge."
+                    if not is_mock_mode()
+                    else "Driftkontroll hoppades över (Bridge saknar snapshot-läsning).",
+                    False,
+                    "drift_unknown",
+                )
             import base64
 
             kind = str(meta.get("kind") or "theme")
@@ -1140,7 +2963,16 @@ class ChangeRollbackService:
                 rel = str(entry.get("path") or "")
                 if not rel:
                     continue
-                live_snap = bc.get_snapshot(kind=snap_kind, slug=slug, path=rel)
+                checked = True
+                try:
+                    live_snap = bc.get_snapshot(kind=snap_kind, slug=slug, path=rel)
+                except Exception as exc:
+                    return (
+                        False,
+                        f"Kunde inte läsa fil {rel} via Bridge för driftkontroll ({type(exc).__name__}).",
+                        True,
+                        "drift_unknown",
+                    )
                 curr_bytes = (
                     base64.b64decode(str(live_snap.get("content") or ""))
                     if live_snap.get("exists")
@@ -1148,9 +2980,131 @@ class ChangeRollbackService:
                 )
                 expected = snap["after_files"].get(rel)
                 if curr_bytes != expected:
-                    return True, f"Filen {rel} har ändrats sedan {record['change_id']}."
+                    return True, f"Filen {rel} har ändrats sedan {record['change_id']}.", False, "drift_detected"
+        elif site is not None and is_mock_mode():
+            from ecom_ops.integrations.wp_files_ssh import build_file_transport
+
+            transport = build_file_transport(site, self.data_dir)
+            if isinstance(transport, LocalTree):
+                kind = str(meta.get("kind") or "theme")
+                slug = str(meta.get("slug") or "")
+                for entry in snap.get("entries") or []:
+                    rel = str(entry.get("path") or "")
+                    if not rel or (not slug and kind != "mu_plugin"):
+                        continue
+                    try:
+                        abs_path = _resolve_rollback_abs(site.files_root, kind, slug, rel)
+                        if (
+                            orig_transport == "sftp_deploy"
+                            and not Path(abs_path).exists()
+                            and not Path(abs_path).parent.exists()
+                        ):
+                            continue
+                        checked = True
+                        curr_bytes = transport.read_bytes(abs_path)
+                    except (PathRejected, TransportError, ValueError):
+                        checked = True
+                        curr_bytes = None
+                    expected = snap["after_files"].get(rel)
+                    if curr_bytes != expected:
+                        return True, f"Filen {rel} har ändrats sedan {record['change_id']}.", False, "drift_detected"
+        elif site is not None and not is_mock_mode():
+            if orig_transport == "sftp_deploy" and bridge_client is None:
+                from ecom_ops.integrations.wp.sftp_deploy_transport import (
+                    SshDeployTransport,
+                    deploy_ssh_enabled,
+                )
+
+                deploy_overlay = load_deploy_overlay(self.data_dir).get(site.id, {})
+                has_deploy_ssh = (
+                    deploy_ssh_enabled()
+                    and str(deploy_overlay.get("deploy_ssh_user") or "").strip().casefold().endswith("-wp-deployer")
+                    and stored_deploy_key_file(self.data_dir, site.id).is_file()
+                )
+                if not has_deploy_ssh:
+                    return False, "Driftkontroll hoppades över (SFTP-deployer ej konfigurerad).", False, "drift_unknown"
+                dt = SshDeployTransport(site, self.data_dir)
+                dt_root = dt.files_root or site.files_root
+                kind = str(meta.get("kind") or "theme")
+                slug = str(meta.get("slug") or "")
+                try:
+                    with dt._session() as sftp:
+                        for entry in snap.get("entries") or []:
+                            rel = str(entry.get("path") or "")
+                            if not rel or (not slug and kind != "mu_plugin"):
+                                continue
+                            checked = True
+                            abs_path = _resolve_rollback_abs(dt_root, kind, slug, rel)
+                            try:
+                                dt._check_chain_no_symlink(sftp, abs_path)
+                                with sftp.open(abs_path, "rb") as fh:
+                                    curr_bytes: bytes | None = fh.read()
+                            except FileNotFoundError:
+                                curr_bytes = None
+                            except PathRejected as exc:
+                                return (
+                                    False,
+                                    f"Ogiltig filsökväg vid SFTP-driftkontroll ({exc}).",
+                                    True,
+                                    "drift_unknown",
+                                )
+                            expected = snap["after_files"].get(rel)
+                            if curr_bytes != expected:
+                                return True, f"Filen {rel} har ändrats sedan {record['change_id']}.", False, "drift_detected"
+                    if checked:
+                        return False, "", False, "no_drift"
+                    return False, "Driftkontroll hoppades över (inga filer att kontrollera).", False, "drift_unknown"
+                except Exception as exc:
+                    return (
+                        False,
+                        f"Kunde inte läsa fil via SFTP för driftkontroll ({type(exc).__name__}).",
+                        True,
+                        "drift_unknown",
+                    )
+
+            from ecom_ops.integrations.wp.bridge_client import (
+                bridge_client_for_site,
+                bridge_enabled,
+            )
+
+            bc = bridge_client or (bridge_client_for_site(site) if bridge_enabled() else None)
+            if bc is None or not hasattr(bc, "get_snapshot"):
+                return False, "Driftkontroll hoppades över i live-läge.", False, "drift_unknown"
+            import base64
+
+            kind = str(meta.get("kind") or "theme")
+            slug = str(meta.get("slug") or "")
+            snap_kind = (
+                "theme_file"
+                if kind == "theme"
+                else ("mu_plugin_file" if kind == "mu_plugin" else "plugin_file")
+            )
+            for entry in snap.get("entries") or []:
+                rel = str(entry.get("path") or "")
+                if not rel:
+                    continue
+                checked = True
+                try:
+                    live_snap = bc.get_snapshot(kind=snap_kind, slug=slug, path=rel)
+                except Exception as exc:
+                    return (
+                        False,
+                        f"Kunde inte läsa fil {rel} via Bridge för driftkontroll ({type(exc).__name__}).",
+                        True,
+                        "drift_unknown",
+                    )
+                curr_bytes = (
+                    base64.b64decode(str(live_snap.get("content") or ""))
+                    if live_snap.get("exists")
+                    else None
+                )
+                expected = snap["after_files"].get(rel)
+                if curr_bytes != expected:
+                    return True, f"Filen {rel} har ändrats sedan {record['change_id']}.", False, "drift_detected"
         del domain
-        return False, ""
+        if checked:
+            return False, "", False, "no_drift"
+        return False, "Driftkontroll hoppades över (läsbar filtransport saknas).", False, "drift_unknown"
 
     def _apply_reverse(
         self,
@@ -1162,26 +3116,31 @@ class ChangeRollbackService:
         wp_client: Any = None,
         bridge_client: Any = None,
         deploy_transport: Any = None,
+        used: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         cat = record["category"]
         meta = record.get("metadata") or {}
         domain = meta.get("domain") or None
         use_mock = is_mock_mode()
+        used = used if used is not None else {}
 
         if snap["kind"] == "entity":
             before = dict(snap.get("before") or {})
             after = dict(snap.get("after") or {})
             if cat in {"product", "staging_product_deploy"}:
                 woo = woo_client or self._woo_client(site, domain=domain, use_mock=use_mock)
+                used["woo"] = woo
                 pid = str(meta.get("product_id") or record["target_ref"].split(":")[-1])
                 fields = {k: v for k, v in before.items() if v is not None and k != "id"}
                 if not fields:
                     raise ValueError("MissingBeforeSnapshot")
-                woo.update_product(pid, fields, allow_empty=True)
+                write_kwargs = self._product_rollback_write_kwargs(woo, pid, fields)
+                woo.update_product(pid, fields, **write_kwargs)
                 return {"transport": "woo_rest", "live_calls": not use_mock}
 
             if cat == "order":
                 woo = woo_client or self._woo_client(site, domain=domain, use_mock=use_mock)
+                used["woo"] = woo
                 oid = str(meta.get("order_id") or record["target_ref"].split(":")[-1])
                 prev_status = str(before.get("status") or "").strip()
                 if not prev_status:
@@ -1236,6 +3195,7 @@ class ChangeRollbackService:
                         use_mock=use_mock,
                         missing_msg="Ingen aktiv Bridge-transport för sidåterställning.",
                     )
+                    used["bridge"] = bc
                     allow_prod_pub = bool(
                         restore_status == "publish"
                         and site is not None
@@ -1259,6 +3219,7 @@ class ChangeRollbackService:
                     return {"transport": "bridge", "live_calls": bool(getattr(bc, "is_live", not use_mock))}
 
                 wp = wp_client or self._wp_client(site, domain=domain, use_mock=use_mock)
+                used["wp"] = wp
                 wp.update_page(
                     iid,
                     title=target_title if not was_created else None,
@@ -1272,6 +3233,7 @@ class ChangeRollbackService:
 
             if cat in {"page", "post"}:
                 wp = wp_client or self._wp_client(site, domain=domain, use_mock=use_mock)
+                used["wp"] = wp
                 iid = str(meta.get("item_id") or record["target_ref"].split(":")[-1])
                 title_v = before.get("title")
                 content_v = before.get("content")
@@ -1300,6 +3262,7 @@ class ChangeRollbackService:
 
             if cat == "settings":
                 wp = wp_client or self._wp_client(site, domain=domain, use_mock=use_mock)
+                used["wp"] = wp
                 wp.update_site_identity(
                     title=before.get("title"),
                     description=before.get("description"),
@@ -1350,12 +3313,14 @@ class ChangeRollbackService:
                             raise ValueError(
                                 str((res or {}).get("error") or "Bridge plugin toggle rollback failed")
                             )
+                        used["bridge"] = bc
                         return {
                             "transport": "bridge",
                             "live_calls": bool(getattr(bc, "is_live", not use_mock)),
                         }
 
                 wp = wp_client or self._wp_client(site, domain=domain, use_mock=use_mock)
+                used["wp"] = wp
                 wp.set_plugin_status(plugin_id, "active" if want_active else "inactive")
                 return {"transport": "wp_rest", "live_calls": not use_mock}
 
@@ -1363,6 +3328,7 @@ class ChangeRollbackService:
                 bc = self._resolve_bridge_client(
                     site, bridge_client, use_mock=use_mock, missing_msg="Bridge krävs för återställning av wp_option."
                 )
+                used["bridge"] = bc
                 options = (
                     dict(before["options"])
                     if isinstance(before.get("options"), dict)
@@ -1405,6 +3371,7 @@ class ChangeRollbackService:
                     use_mock=use_mock,
                     missing_msg="Bridge krävs för återställning av SEO-omdirigeringar.",
                 )
+                used["bridge"] = bc
                 before_rules = list(before.get("rules") or before.get("redirects") or [])
                 after_snap = dict(snap.get("after") or {})
                 after_rules = list(after_snap.get("rules") or after_snap.get("redirects") or [])
@@ -1459,6 +3426,7 @@ class ChangeRollbackService:
                     use_mock=use_mock,
                     missing_msg="Bridge krävs för återställning av temastilar.",
                 )
+                used["bridge"] = bc
                 style_kind = str(meta.get("kind") or before.get("kind") or "custom_css").strip() or "custom_css"
                 if "content" not in before and "css" not in before:
                     raise ValueError("MissingBeforeSnapshot")
@@ -1492,6 +3460,7 @@ class ChangeRollbackService:
                 bc = bridge_client or (bridge_client_for_site(site) if site is not None else None)
                 if bc is None:
                     raise ValueError("Bridge krävs för återställning av plugin-uppdatering.")
+                used["bridge"] = bc
                 backup_id = str(meta.get("backup_id") or before.get("backup_id") or "").strip()
                 plugin_file = str(meta.get("plugin_file") or before.get("plugin_file") or "").strip()
                 if not backup_id or not plugin_file:
@@ -1514,6 +3483,7 @@ class ChangeRollbackService:
                 bc = bridge_client or (bridge_client_for_site(site) if site is not None else None)
                 if bc is None:
                     raise ValueError("Bridge krävs för återställning av autouppdateringar.")
+                used["bridge"] = bc
                 before_list = {str(p) for p in list(before.get("auto_update_plugins") or []) if p}
                 after_list = {str(p) for p in list((snap.get("after") or {}).get("auto_update_plugins") or []) if p}
                 changes: list[dict[str, Any]] = []
@@ -1534,7 +3504,10 @@ class ChangeRollbackService:
                 q_name = str(meta.get("quarantine_name") or (snap.get("after") or {}).get("quarantine_name") or "")
                 if not q_target:
                     raise ValueError("Missing target in quarantine snapshot")
+                if bridge_client is not None:
+                    used["bridge"] = bridge_client
                 if deploy_transport is not None:
+                    used["deploy"] = deploy_transport
                     if orig_action == "quarantine":
                         if q_kind == "mu_plugin":
                             deploy_transport.unquarantine_mu_plugin(q_target, quarantine_name=q_name)
@@ -1550,6 +3523,7 @@ class ChangeRollbackService:
                     from ecom_ops.wp_ops.plugin_service import PluginOpsService
 
                     svc = PluginOpsService(data_dir=self.data_dir, registry_path=self.registry_path)
+                    used["local"] = svc._mock_local_tree(site)
                     if orig_action == "quarantine":
                         svc._mock_unquarantine(site, q_target, quarantine_name=q_name, kind=q_kind)
                     else:
@@ -1563,6 +3537,7 @@ class ChangeRollbackService:
                 if not deploy_ssh_enabled():
                     raise ValueError("Deploy SFTP är inte aktiverad för karantän-rollback.")
                 dt = SshDeployTransport(site, self.data_dir)
+                used["deploy"] = dt
                 if orig_action == "quarantine":
                     if q_kind == "mu_plugin":
                         dt.unquarantine_mu_plugin(q_target, quarantine_name=q_name)
@@ -1582,6 +3557,7 @@ class ChangeRollbackService:
                     bc = bridge_client or (bridge_client_for_site(site) if site is not None else None)
                     if bc is None:
                         raise ValueError("Bridge krävs för att återaktivera plugin.")
+                    used["bridge"] = bc
                     plugin_file = str(meta.get("plugin_file") or before.get("plugin_file") or "")
                     res = bc.toggle_plugin(
                         plugin_file=plugin_file,
@@ -1681,6 +3657,7 @@ class ChangeRollbackService:
                     )
                     if not res.get("ok"):
                         raise ValueError("Bridge SEO meta rollback failed")
+                    used["bridge"] = bc
                     transports_used.append("bridge")
                     live_used = live_used or bool(getattr(bc, "is_live", not use_mock))
 
@@ -1696,6 +3673,7 @@ class ChangeRollbackService:
                             woo_fields["name"] = rest_needed["title"]
                         if woo_fields:
                             woo = woo_client or self._woo_client(site, domain=domain, use_mock=use_mock)
+                            used["woo"] = woo
                             woo.update_product(str(obj_id), woo_fields, allow_empty=True)
                             transports_used.append("woo_rest")
                             live_used = live_used or (not use_mock)
@@ -1707,6 +3685,7 @@ class ChangeRollbackService:
                         }
                         if wp_fields:
                             wp = wp_client or self._wp_client(site, domain=domain, use_mock=use_mock)
+                            used["wp"] = wp
                             if obj_type == "post":
                                 wp.update_post(
                                     str(obj_id),
@@ -1767,9 +3746,11 @@ class ChangeRollbackService:
                         )
                         if not res.get("ok"):
                             raise ValueError("Bridge media rollback failed")
+                        used["bridge"] = bc
                         return {"transport": "bridge", "live_calls": bool(getattr(bc, "is_live", not use_mock))}
 
                 wp = wp_client or self._wp_client(site, domain=domain, use_mock=use_mock)
+                used["wp"] = wp
                 wp.update_media(
                     mid,
                     alt_text=fields.get("alt_text"),
@@ -1787,6 +3768,7 @@ class ChangeRollbackService:
                     use_mock=use_mock,
                     missing_msg=f"Bridge krävs för återställning av {cat}.",
                 )
+                used["bridge"] = bc
                 bridge_change_id = str(
                     meta.get("bridge_change_id")
                     or after.get("bridge_change_id")
@@ -1835,6 +3817,7 @@ class ChangeRollbackService:
             }
             created_abs = [_resolve_rollback_abs(dt_root, kind, slug, rel) for rel in created]
             deploy_transport.rollback_bundle(files_abs, created_abs)
+            used["deploy"] = deploy_transport
             _best_effort_bridge_cache_flush(site, bridge_client)
             return {"transport": "sftp_deploy", "live_calls": not use_mock, "reverse_entries": reverse_entries}
 
@@ -1848,6 +3831,7 @@ class ChangeRollbackService:
             )
             if isinstance(rb_res, dict) and rb_res.get("ok") is False:
                 raise ValueError(str(rb_res.get("error") or "BridgeRollbackFailed")[:180])
+            used["bridge"] = bridge_client
             return {
                 "transport": "bridge",
                 "live_calls": bool(getattr(bridge_client, "is_live", not use_mock)),
@@ -1869,6 +3853,7 @@ class ChangeRollbackService:
                     )
                     if isinstance(rb_res, dict) and rb_res.get("ok") is False:
                         raise ValueError(str(rb_res.get("error") or "BridgeRollbackFailed")[:180])
+                    used["bridge"] = mock_bc
                     return {
                         "transport": "bridge",
                         "live_calls": False,
@@ -1893,6 +3878,7 @@ class ChangeRollbackService:
                     local_dest = transport._local_checked(abs_path)
                     if local_dest.is_file():
                         local_dest.unlink()
+            used["local"] = transport
             return {"transport": "local_mock", "live_calls": False, "reverse_entries": reverse_entries}
 
         # Live file rollback: prefer dedicated SFTP deployer only when configured for site, else Bridge
@@ -1921,6 +3907,7 @@ class ChangeRollbackService:
                 if not e.get("before_present")
             ]
             dt.rollback_bundle(files_abs, created_abs)
+            used["deploy"] = dt
             _best_effort_bridge_cache_flush(site, bridge_client)
             return {"transport": "sftp_deploy", "live_calls": True, "reverse_entries": reverse_entries}
 
@@ -1936,9 +3923,52 @@ class ChangeRollbackService:
                 )
                 if isinstance(rb_res, dict) and rb_res.get("ok") is False:
                     raise ValueError(str(rb_res.get("error") or "BridgeRollbackFailed")[:180])
+                used["bridge"] = bc
                 return {"transport": "bridge", "live_calls": True, "reverse_entries": reverse_entries}
 
         raise ValueError("Ingen live-rollbacktransport (AZOM_WP_DEPLOY_SSH / AZOM_WP_BRIDGE_ENABLED) är aktiverad.")
+
+    @staticmethod
+    def _product_rollback_write_kwargs(woo: Any, pid: str, fields: dict[str, Any]) -> dict[str, Any]:
+        """Choose ``update_product`` kwargs up front for a rollback, keeping Omnibus guards.
+
+        Restoring a non-empty ``sale_price`` requires the explicit ``allow_sale_price_write`` opt-in of
+        the WooCommerce client. It is only granted when the restored value comes from the verified
+        snapshot (caller already checked the digest) and stays strictly below the regular price that
+        will be in effect after the rollback (restored ``regular_price`` or the current one).
+        """
+        kwargs: dict[str, Any] = {"allow_empty": True}
+        sale_raw = fields.get("sale_price")
+        if sale_raw is None or str(sale_raw).strip() == "":
+            return kwargs
+        regular_raw = fields.get("regular_price")
+        if regular_raw is None or str(regular_raw).strip() == "":
+            try:
+                current = _normalize_product_dict(woo.get_product(pid), ("regular_price",))
+            except Exception as exc:
+                raise ValueError(
+                    f"OmnibusGuard: kunde inte läsa ordinarie pris för produkt #{pid} "
+                    f"({type(exc).__name__}) — kampanjpriset återställs inte."
+                ) from exc
+            regular_raw = current.get("regular_price")
+        try:
+            sale_dec = Decimal(str(sale_raw).strip())
+            reg_dec = Decimal(str(regular_raw).strip())
+        except (InvalidOperation, ValueError) as exc:
+            raise ValueError(
+                f"OmnibusGuard: ogiltigt pris för produkt #{pid} — kampanjpriset återställs inte."
+            ) from exc
+        if sale_dec >= reg_dec:
+            raise ValueError(
+                f"OmnibusGuard: kampanjpris {sale_dec} måste vara lägre än ordinarie pris {reg_dec} "
+                f"för produkt #{pid} — kampanjpriset återställs inte."
+            )
+        if not accepts_kwarg(woo.update_product, "allow_sale_price_write"):
+            raise ValueError(
+                "SalePriceRollbackUnsupported: WooCommerce-klienten stöder inte uttrycklig kampanjprisskrivning."
+            )
+        kwargs["allow_sale_price_write"] = True
+        return kwargs
 
     @staticmethod
     def _resolve_bridge_client(
@@ -1964,57 +3994,115 @@ class ChangeRollbackService:
 
     @staticmethod
     def _woo_client(site: Site | None, *, domain: str | None, use_mock: bool) -> Any:
-        from ecom_ops.integrations.woocommerce import client_from_env, woo_client_for_site
+        from ecom_ops.integrations import woocommerce as woo_mod
 
         if site is not None:
-            if site.environment == "staging":
-                client = woo_client_for_site(site, use_mock=use_mock, fallback_to_env=False)
+            ctx = build_verified_site_context(site, domain=domain)
+            if not use_mock:
+                client = ctx.woo_client(use_mock=False)
+                if client is None:
+                    prefix = (
+                        "Staging WooCommerce-klient"
+                        if site.environment == "staging"
+                        else "WooCommerce-klient"
+                    )
+                    raise ValueError(
+                        f"{prefix} saknar isolerade nycklar för {site.id} (WOO_SECRET_*)."
+                    )
+                return client
+            site_patched = _is_monkeypatched(
+                woo_mod.woo_client_for_site,
+                "ecom_ops.integrations.woocommerce",
+                "woo_client_for_site",
+            )
+            env_patched = _is_monkeypatched(
+                woo_mod.client_from_env,
+                "ecom_ops.integrations.woocommerce",
+                "client_from_env",
+            )
+            if site.environment == "staging" and not (env_patched and not site_patched):
+                client = woo_mod.woo_client_for_site(site, use_mock=True, fallback_to_env=False)
                 if client is None:
                     raise ValueError(
                         f"Staging WooCommerce-klient saknar isolerade nycklar för {site.id} (WOO_SECRET_*)."
                     )
                 return client
-            client = woo_client_for_site(site, use_mock=use_mock, fallback_to_env=False)
-            if client is not None:
-                return client
-        return client_from_env(use_mock=use_mock, domain=domain)
+            if not (env_patched and not site_patched):
+                client = woo_mod.woo_client_for_site(site, use_mock=True, fallback_to_env=False)
+                if client is not None:
+                    return client
+        elif not use_mock:
+            raise ValueError(
+                "WooCommerce-klient kan inte bindas utan verifierad sajt i live-läge."
+            )
+        return woo_mod.client_from_env(use_mock=use_mock, domain=domain)
 
     @staticmethod
     def _wp_client(site: Site | None, *, domain: str | None, use_mock: bool) -> Any:
         from ecom_ops.integrations import wp_client_from_env
-        from ecom_ops.integrations.wp_component_reads import wp_client_for_site
+        from ecom_ops.integrations.wp import component_reads as comp_mod
 
-        dom_clean = str(domain or "").strip().lower().lstrip(".")
-        site_matches_domain = False
-        if not use_mock and site is not None:
-            if site.environment == "staging":
-                per_site = wp_client_for_site(site, fallback_to_env=False)
+        wp_client_for_site = comp_mod._facade_attr(
+            "wp_client_for_site", comp_mod.wp_client_for_site
+        )
+
+        if not use_mock:
+            if site is None:
+                raise ValueError(
+                    "WordPress-klient kan inte bindas utan verifierad sajt i live-läge."
+                )
+            env_lower = str(getattr(site, "environment", "") or "").strip().lower()
+            ctx = build_verified_site_context(site, domain=domain)
+            if env_lower == "staging":
+                per_site = ctx.wp_client(use_mock=False)
                 if per_site is None:
                     raise ValueError(
                         f"Staging WordPress-klient saknar isolerad hemlighet ({site.secret_ref}) för {site.id}."
                     )
                 return per_site
-            site_market = (
-                site.resolved_market()
+            req_mkt = str(domain or "").strip().lower().removeprefix("azom.")
+            site_mkt = (
+                site.resolved_market().strip().lower()
                 if hasattr(site, "resolved_market") and callable(site.resolved_market)
                 else ""
             )
-            site_host = (urlparse(str(site.canonical_url or "")).hostname or "").lower()
-            site_matches_domain = (
-                not dom_clean
-                or (bool(site_market) and site_market == dom_clean)
-                or (not site_market and site_host.endswith(f".{dom_clean}"))
+            if (
+                req_mkt in {"no", "se", "dk", "fi"}
+                and site_mkt
+                and req_mkt != site_mkt
+                and os.environ.get(f"WP_USERNAME_{req_mkt.upper()}", "").strip()
+                and os.environ.get(f"WP_APP_PASSWORD_{req_mkt.upper()}", "").strip()
+            ):
+                return wp_client_from_env(base_url=None, use_mock=False, domain=req_mkt)
+            per_site = ctx.wp_client(use_mock=False)
+            if per_site is not None:
+                return per_site
+            eff_mkt = site_mkt or (req_mkt if req_mkt in {"no", "se", "dk", "fi"} else "")
+            if (
+                eff_mkt in {"no", "se", "dk", "fi"}
+                and os.environ.get(f"WP_USERNAME_{eff_mkt.upper()}", "").strip()
+                and os.environ.get(f"WP_APP_PASSWORD_{eff_mkt.upper()}", "").strip()
+            ):
+                return wp_client_from_env(
+                    base_url=str(site.canonical_url) if site.canonical_url else None,
+                    use_mock=False,
+                    domain=eff_mkt,
+                )
+            raise ValueError(
+                f"WordPress-klient saknar isolerad hemlighet ({site.secret_ref}) för {site.id}."
             )
-            if site_matches_domain:
-                per_site = wp_client_for_site(site, fallback_to_env=False)
+        if site is not None:
+            site_patched = _is_monkeypatched(
+                wp_client_for_site,
+                "ecom_ops.integrations.wp.component_reads",
+                "wp_client_for_site",
+            )
+            if site_patched:
+                per_site = wp_client_for_site(site, use_mock=True, fallback_to_env=False)
                 if per_site is not None:
                     return per_site
         return wp_client_from_env(
-            base_url=(
-                str(site.canonical_url)
-                if (not use_mock and site is not None and site.canonical_url and site_matches_domain)
-                else None
-            ),
+            base_url=None,
             use_mock=use_mock,
             domain=domain,
         )

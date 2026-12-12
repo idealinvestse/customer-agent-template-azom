@@ -424,14 +424,35 @@ class BridgeError(SecurityError):
             if details is not None
             else (dict(bridge_response) if isinstance(bridge_response, dict) else {})
         )
+        uncertain_codes = {"transport_error", "invalid_json_response", "unexpected_response_shape"}
+        definitive_codes = {"invalid_timeout", "invalid_job_id", "invalid_change_id"}
+        if self.error_code in definitive_codes:
+            self.definitive_rejection = True
+        elif self.status in {400, 401, 403, 404, 405, 409, 410, 412, 413, 415, 422} and (
+            self.error_code not in uncertain_codes
+        ):
+            self.definitive_rejection = True
+        else:
+            self.definitive_rejection = False
+        self.outcome = "rejected" if self.definitive_rejection else "unknown"
 
 
 class BridgeHostMismatch(BridgeError):
     """Raised when live Bridge ``home_host`` does not match the registered site host."""
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.definitive_rejection = True
+        self.outcome = "rejected"
+
 
 class BridgeEnvironmentMismatch(BridgeError):
     """Raised when a live staging Bridge unexpectedly reports a production WP environment."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.definitive_rejection = True
+        self.outcome = "rejected"
 
 
 def _canonical_seo_sha256(snapshot: dict[str, Any]) -> str:
@@ -3449,6 +3470,14 @@ class InMemoryWpBridgeTransport:
             status = str(body.get("status") or "draft").strip().lower()
             if status not in {"draft", "publish", "private"}:
                 raise _bridge_error(400, f"Invalid page status: {status}", error_code="invalid_status")
+            mode = str(body.get("mode") or "upsert").strip().lower()
+            if mode not in {"upsert", "create_only", "update_only"}:
+                raise _bridge_error(400, f"Invalid page mode: {mode}", error_code="invalid_mode")
+            preserve_existing_status = bool(body.get("preserve_existing_status", False))
+            if "allow_status_downgrade" in body and body.get("allow_status_downgrade") is not None:
+                allow_status_downgrade = bool(body.get("allow_status_downgrade"))
+            else:
+                allow_status_downgrade = True
             if not title or not content.strip():
                 raise _bridge_error(400, "Page title and content are required.", error_code="invalid_page_payload")
             allow_prod_publish = bool(body.get("allow_prod_publish", False))
@@ -3525,6 +3554,30 @@ class InMemoryWpBridgeTransport:
             dry_run = bool(body.get("dry_run", False))
             created = existing is None
             action = "create" if created else "update"
+            if mode == "create_only" and existing is not None:
+                raise _bridge_error(
+                    409,
+                    "A page with this slug already exists; create_only refuses overwriting existing pages.",
+                    error_code="page_slug_exists",
+                )
+            if mode == "update_only" and existing is None:
+                raise _bridge_error(
+                    404,
+                    "Target page not found for update_only mode.",
+                    error_code="page_not_found",
+                )
+            if existing is not None:
+                existing_status = str(existing.get("status") or "draft").strip().lower()
+                if preserve_existing_status and existing_status:
+                    status = existing_status
+                    after_str = f"{title}\n{content}\n{status}\n{new_css}\n{new_tpl}"
+                    after_sha = hashlib.sha256(after_str.encode("utf-8")).hexdigest()
+                elif existing_status == "publish" and status != "publish" and not allow_status_downgrade:
+                    raise _bridge_error(
+                        409,
+                        "Refusing to downgrade an existing published page to non-publish status without explicit allow_status_downgrade=true.",
+                        error_code="page_status_downgrade_refused",
+                    )
             change_id_val = str(body.get("change_id") or "")
             pid = int(existing["page_id"]) if existing is not None else self._next_page_id
             if not slug and created:
@@ -4528,7 +4581,7 @@ class PinnedBridgeHttpTransport:
             from ecom_ops.wp_ops.credentials import redact_secret_text
 
             raise BridgeError(
-                redact_secret_text(f"Bridge transport error: {exc}"),
+                redact_secret_text(f"Bridge transport error ({type(exc).__name__})"),
                 status=0,
                 error_code="transport_error",
                 retryable=True,
@@ -4653,14 +4706,13 @@ class WpBridgeClient:
         if timeout is None and etag is None:
             return self.transport.call(method, route, params=params, payload=payload)
         kwargs: dict[str, Any] = {"params": params, "payload": payload}
-        if timeout is not None:
+        from ecom_ops.wp_ops.direct_write_policy import accepts_kwarg
+
+        if timeout is not None and accepts_kwarg(self.transport.call, "timeout"):
             kwargs["timeout"] = timeout
-        if etag is not None:
+        if etag is not None and accepts_kwarg(self.transport.call, "etag"):
             kwargs["etag"] = etag
-        try:
-            return self.transport.call(method, route, **kwargs)
-        except TypeError:
-            return self.transport.call(method, route, params=params, payload=payload)
+        return self.transport.call(method, route, **kwargs)
 
     def _call_read_retry(
         self,
@@ -4771,6 +4823,9 @@ class WpBridgeClient:
         page_id: int | None = None,
         page_template: str | None = None,
         expected_before_sha256: str = "",
+        mode: str = "",
+        preserve_existing_status: bool = False,
+        allow_status_downgrade: bool | None = None,
         allow_prod_publish: bool = False,
         dry_run: bool = False,
         change_id: str = "",
@@ -4790,6 +4845,12 @@ class WpBridgeClient:
             payload["page_template"] = str(page_template)
         if expected_before_sha256:
             payload["expected_before_sha256"] = str(expected_before_sha256).strip()
+        if mode:
+            payload["mode"] = str(mode).strip()
+        if preserve_existing_status:
+            payload["preserve_existing_status"] = True
+        if allow_status_downgrade is not None:
+            payload["allow_status_downgrade"] = bool(allow_status_downgrade)
         if allow_prod_publish:
             payload["allow_prod_publish"] = True
         if dry_run:

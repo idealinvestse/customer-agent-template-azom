@@ -113,23 +113,36 @@ def _safe_rel(rel_path: str) -> str:
     return "/".join(parts)
 
 
-def resolve_ledger_site_id(
+def resolve_ledger_site_and_environment(
     *,
     site_id: str | None = None,
     domain: str | None = None,
-) -> str:
-    """Resolve a canonical site_id for ledger recording without failing on missing registry."""
-    if site_id and _SAFE_SITE_RE.fullmatch(site_id.strip().lower()):
-        return site_id.strip().lower()
+) -> tuple[str, str]:
+    """Resolve canonical ``(site_id, environment)`` from the WP site registry.
+
+    Mock mode never overrides a site's registered environment (P2.1).
+    """
+    clean_sid = str(site_id or "").strip().lower()
+    has_valid_sid = bool(clean_sid and _SAFE_SITE_RE.fullmatch(clean_sid))
     dom = str(domain or "").strip().lower().lstrip(".")
     try:
-        from ecom_ops.wp_ops.registry import load_sites, site_for_market
+        from ecom_ops.wp_ops.registry import load_sites, site_by_id, site_for_market
 
         sites = load_sites()
+        if has_valid_sid:
+            matched_sid = site_by_id(sites, clean_sid)
+            if matched_sid is not None:
+                env_val = str(matched_sid.environment or "production").strip().lower() or "production"
+                return matched_sid.id, env_val
+            fallback_env = (
+                "staging" if (is_mock_mode() and clean_sid.endswith("staging")) else "production"
+            )
+            return clean_sid, fallback_env
         if dom:
             matched = site_for_market(sites, dom, prefer_production=True)
             if matched is not None:
-                return matched.id
+                env_val = str(matched.environment or "production").strip().lower() or "production"
+                return matched.id, env_val
             matches = [
                 s
                 for s in sites
@@ -138,20 +151,36 @@ def resolve_ledger_site_id(
             ]
             for s in matches:
                 if s.environment == "production":
-                    return s.id
+                    return s.id, "production"
             if matches:
-                return matches[0].id
-            return f"azom-{dom}"
+                env_val = str(matches[0].environment or "production").strip().lower() or "production"
+                return matches[0].id, env_val
+            return f"azom-{dom}", "production"
         if sites:
             for s in sites:
                 if s.environment == "production":
-                    return s.id
-            return sites[0].id
+                    return s.id, "production"
+            env_val = str(sites[0].environment or "production").strip().lower() or "production"
+            return sites[0].id, env_val
     except Exception as exc:
-        logger.debug("resolve_ledger_site_id registry lookup failed: %s", type(exc).__name__)
+        logger.debug("resolve_ledger_site_and_environment registry lookup failed: %s", type(exc).__name__)
+    if has_valid_sid:
+        fallback_env = (
+            "staging" if (is_mock_mode() and clean_sid.endswith("staging")) else "production"
+        )
+        return clean_sid, fallback_env
     if dom:
-        return f"azom-{dom}"
-    return "mock-shop" if is_mock_mode() else "azom-no"
+        return f"azom-{dom}", "production"
+    return ("mock-shop", "production") if is_mock_mode() else ("azom-no", "production")
+
+
+def resolve_ledger_site_id(
+    *,
+    site_id: str | None = None,
+    domain: str | None = None,
+) -> str:
+    """Resolve a canonical site_id for ledger recording without failing on missing registry."""
+    return resolve_ledger_site_and_environment(site_id=site_id, domain=domain)[0]
 
 
 class SnapshotStore:
@@ -194,6 +223,59 @@ class SnapshotStore:
         }
         _atomic_write_bytes(cdir / "snapshot_meta.json", _canonical_json_bytes(meta))
         return meta["before_sha256"], meta["after_sha256"]
+
+    def update_entity_after_snapshot(
+        self,
+        site_id: str,
+        change_id: str,
+        *,
+        after: dict[str, Any],
+    ) -> tuple[str, str]:
+        """Update only ``after.json`` and ``snapshot_meta.json`` while preserving ``before.json``."""
+        cdir = self.change_dir(site_id, change_id)
+        before_path = cdir / "before.json"
+        if not before_path.is_file():
+            raise FileNotFoundError("before.json missing for prepared snapshot")
+        before_sha = _sha256_bytes(before_path.read_bytes())
+        clean_after = redact_secrets(after or {})
+        after_bytes = _canonical_json_bytes(clean_after)
+        _atomic_write_bytes(cdir / "after.json", after_bytes)
+        after_sha = _sha256_bytes(after_bytes)
+        meta = {
+            "kind": "entity",
+            "before_sha256": before_sha,
+            "after_sha256": after_sha,
+        }
+        _atomic_write_bytes(cdir / "snapshot_meta.json", _canonical_json_bytes(meta))
+        return before_sha, after_sha
+
+    def update_entity_before_snapshot(
+        self,
+        site_id: str,
+        change_id: str,
+        *,
+        before: dict[str, Any],
+    ) -> tuple[str, str]:
+        """Update only ``before.json`` and ``snapshot_meta.json`` while preserving ``after.json``."""
+        cdir = self.change_dir(site_id, change_id)
+        clean_before = redact_secrets(before or {})
+        before_bytes = _canonical_json_bytes(clean_before)
+        _atomic_write_bytes(cdir / "before.json", before_bytes)
+        before_sha = _sha256_bytes(before_bytes)
+        after_path = cdir / "after.json"
+        if after_path.is_file():
+            after_sha = _sha256_bytes(after_path.read_bytes())
+        else:
+            empty_bytes = _canonical_json_bytes({})
+            _atomic_write_bytes(after_path, empty_bytes)
+            after_sha = _sha256_bytes(empty_bytes)
+        meta = {
+            "kind": "entity",
+            "before_sha256": before_sha,
+            "after_sha256": after_sha,
+        }
+        _atomic_write_bytes(cdir / "snapshot_meta.json", _canonical_json_bytes(meta))
+        return before_sha, after_sha
 
     def write_file_snapshot(
         self,
@@ -446,6 +528,154 @@ class ChangeLedger:
         row = self.get_change(sid, change_id)
         assert row is not None
         return row
+
+    def prepare_change(
+        self,
+        *,
+        site_id: str,
+        environment: str,
+        category: str,
+        transport: str,
+        actor: str,
+        summary: str,
+        target_ref: str,
+        before_data: dict[str, Any],
+        parent_change_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        batch_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist immutable pre-write snapshot and WAL entry BEFORE mutating external state."""
+        meta = {**dict(metadata or {}), "verification_status": "prepared"}
+        return self.record_change(
+            site_id=site_id,
+            environment=environment,
+            category=category,
+            transport=transport,
+            actor=actor,
+            summary=summary,
+            target_ref=target_ref,
+            before_data=before_data,
+            after_data={},
+            status="prepared",
+            parent_change_id=parent_change_id,
+            metadata=meta,
+            batch_id=batch_id,
+        )
+
+    def update_prepared_before(
+        self,
+        site_id: str,
+        change_id: str,
+        *,
+        before_data: dict[str, Any],
+        target_ref: str | None = None,
+        metadata_updates: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Update ``before_data``/``target_ref`` on a ``prepared`` WAL entry before finalizing."""
+        row = self.get_change(site_id, change_id)
+        if row is None:
+            return None
+        if row["status"] != "prepared":
+            raise ValueError(f"Only prepared changes can update before snapshot (got {row['status']!r})")
+        resolved_sid = str(row["site_id"])
+        before_sha, _ = self.snapshots.update_entity_before_snapshot(
+            resolved_sid,
+            str(row["change_id"]),
+            before=before_data,
+        )
+        new_ref = str(target_ref) if target_ref is not None else str(row["target_ref"])
+        merged_meta = dict(row.get("metadata") or {})
+        if metadata_updates:
+            merged_meta.update(metadata_updates)
+        meta_json = json.dumps(redact_secrets(merged_meta), ensure_ascii=False, sort_keys=True)
+        with _PROCESS_LOCK:
+            with contextlib.closing(self._connect()) as conn, conn:
+                conn.execute(
+                    "UPDATE wp_changes SET before_sha256 = ?, target_ref = ?, metadata_json = ? "
+                    "WHERE site_id = ? AND change_id = ?",
+                    (before_sha, new_ref, meta_json, resolved_sid, str(row["change_id"])),
+                )
+        return self.get_change(resolved_sid, str(row["change_id"]))
+
+    def find_unresolved_writes(
+        self,
+        site_id: str,
+        *,
+        target_ref: str | None = None,
+        plan_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return unresolved WAL rows (``prepared``, uncertain writes, and unverified/unknown rollbacks) on ``site_id``."""
+        clauses = [
+            "site_id = ?",
+            "status IN ('write_outcome_unknown', 'prepared', 'rollback_outcome_unknown', 'rollback_unverified', 'rollback_verification_failed')",
+        ]
+        args: list[Any] = [str(site_id or "").strip().lower()]
+        if target_ref:
+            clauses.append("target_ref = ?")
+            args.append(str(target_ref))
+        where = " AND ".join(clauses)
+        with contextlib.closing(self._connect()) as conn, conn:
+            rows = conn.execute(
+                f"SELECT * FROM wp_changes WHERE {where} ORDER BY created_at DESC, rowid DESC LIMIT 100",
+                args,
+            ).fetchall()
+        out = [self._row_to_dict(r) for r in rows]
+        if plan_id:
+            clean_pid = str(plan_id).strip().lower()
+            out = [
+                row
+                for row in out
+                if str((row.get("metadata") or {}).get("plan_id") or "").strip().lower() == clean_pid
+            ]
+        return out
+
+    def find_rollback_attempts(self, site_id: str, change_id: str) -> list[dict[str, Any]]:
+        """Return rollback attempt rows (``metadata.rollback_of == change_id``), newest first."""
+        with contextlib.closing(self._connect()) as conn, conn:
+            rows = conn.execute(
+                "SELECT * FROM wp_changes WHERE site_id = ? AND parent_change_id = ? "
+                "ORDER BY created_at DESC, rowid DESC LIMIT 25",
+                (str(site_id or "").strip().lower(), str(change_id)),
+            ).fetchall()
+        out = [self._row_to_dict(r) for r in rows]
+        return [r for r in out if str((r.get("metadata") or {}).get("rollback_of") or "") == str(change_id)]
+
+    def finalize_change(
+        self,
+        site_id: str,
+        change_id: str,
+        *,
+        status: str,
+        after_data: dict[str, Any] | None = None,
+        verification_status: str | None = None,
+        metadata_updates: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Finalize a prepared Change Vault entry after write + independent readback."""
+        row = self.get_change(site_id, change_id)
+        if row is None:
+            return None
+        resolved_sid = str(row["site_id"])
+        after_sha = str(row["after_sha256"])
+        if after_data is not None:
+            _, after_sha = self.snapshots.update_entity_after_snapshot(
+                resolved_sid,
+                change_id,
+                after=after_data,
+            )
+        merged_meta = dict(row.get("metadata") or {})
+        if metadata_updates:
+            merged_meta.update(metadata_updates)
+        if verification_status is not None:
+            merged_meta["verification_status"] = str(verification_status)
+        meta_json = json.dumps(redact_secrets(merged_meta), ensure_ascii=False, sort_keys=True)
+        with _PROCESS_LOCK:
+            with contextlib.closing(self._connect()) as conn, conn:
+                conn.execute(
+                    "UPDATE wp_changes SET status = ?, after_sha256 = ?, metadata_json = ? "
+                    "WHERE site_id = ? AND change_id = ?",
+                    (str(status), after_sha, meta_json, resolved_sid, str(row["change_id"])),
+                )
+        return self.get_change(resolved_sid, str(row["change_id"]))
 
     @staticmethod
     def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -766,6 +996,7 @@ __all__ = [
     "HIGH_RISK_WARNING_SV",
     "SnapshotStore",
     "record_high_risk_pre_backup",
+    "resolve_ledger_site_and_environment",
     "resolve_ledger_site_id",
     "safe_record_change",
     "valid_batch_id",

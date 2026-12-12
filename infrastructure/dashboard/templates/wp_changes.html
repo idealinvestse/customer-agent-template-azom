@@ -413,9 +413,29 @@
               {% endif %}
             </td>
             <td class="whitespace-nowrap">
+              {% set item_meta = item.metadata if item.metadata is mapping else {} %}
+              {% set item_rb_status = item_meta.get('rollback_status', '') %}
               <div class="flex flex-wrap gap-1.5">
-                {% set ch_lbl = 'Tillämpad' if item.status == 'applied' else ('Återställd' if item.status == 'rolled_back' else item.status) %}
-                {{ ui.status_badge('ok' if item.status == 'applied' else ('warn' if item.status == 'rolled_back' else 'neutral'), ch_lbl) }}
+                {% set ch_lbl = (
+                  'Tillämpad' if item.status == 'applied' else (
+                    'Återställd' if item.status == 'rolled_back' else (
+                      'Återställning ej verifierbar' if item.status == 'rollback_unverified' else (
+                        'Okänt skrivutfall' if item.status == 'write_outcome_unknown' else (
+                          'Okänt återställningsutfall' if item.status == 'rollback_outcome_unknown' else (
+                            'Återställning misslyckades' if item.status == 'rollback_verification_failed' else (
+                              'Påbörjad (ej bekräftad)' if item.status == 'prepared' else item.status
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                ) %}
+                {% set ch_tone = 'ok' if item.status in ['applied', 'rolled_back'] and item_rb_status not in ['rollback_verification_failed', 'rollback_outcome_unknown', 'rollback_unverified'] else ('error' if item.status in ['write_outcome_unknown', 'verification_failed', 'rollback_verification_failed', 'rollback_outcome_unknown', 'rollback_unverified'] or item_rb_status in ['rollback_verification_failed', 'rollback_outcome_unknown', 'rollback_unverified'] else 'neutral') %}
+                {{ ui.status_badge(ch_tone, ch_lbl) }}
+                {% if item_rb_status in ['rollback_unverified', 'rollback_outcome_unknown', 'rollback_verification_failed'] %}
+                {{ ui.status_badge('error', 'Återställning ej verifierbar' if item_rb_status == 'rollback_unverified' else ('Återställning misslyckades' if item_rb_status == 'rollback_verification_failed' else 'Okänt återställningsutfall')) }}
+                {% endif %}
                 {{ ui.status_badge('ok' if item.snapshot_verified else 'error', 'SHA-256 ok' if item.snapshot_verified else 'ej verifierad') }}
               </div>
               {% if item.rolled_back_by %}
