@@ -241,9 +241,9 @@ def test_wp_template_hierarchy_accepts_order_received_and_woo_aliases(
     tools = WpAgentTools(svc)
 
     for alias, expected_ctx in (
-        ("order-received", "woo_checkout"),
-        ("order_received", "woo_checkout"),
-        ("thankyou", "woo_checkout"),
+        ("order-received", "woo_order_confirmation"),
+        ("order_received", "woo_order_confirmation"),
+        ("thankyou", "woo_order_confirmation"),
         ("checkout", "woo_checkout"),
         ("cart", "woo_cart"),
         ("shop", "woo_shop"),

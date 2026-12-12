@@ -261,7 +261,7 @@ def test_ledger_multi_market_and_entity_edge_cases_and_bridge_kill_switch(
         dry_run=False,
     )
     assert draft_rb.ok is False
-    assert draft_rb.data["error_class"] in {"RollbackUnsupported", "NotRollbackable", "RollbackFailed"}
+    assert draft_rb.data["error_class"] in {"RollbackUnsupported", "NotRollbackable", "RollbackFailed", "DraftManualTrash"}
 
     # V-23: entity rollback supports empty string, >8 KiB content, and explicit manage_stock=False
     big_content = "<p>" + ("a" * 9000) + "</p>"
@@ -279,11 +279,19 @@ def test_ledger_multi_market_and_entity_edge_cases_and_bridge_kill_switch(
     updated_calls: list[dict[str, Any]] = []
 
     class _FakeWp:
+        """Stateful fake: rollback is verified by independent readback, so updates must persist."""
+
+        def __init__(self) -> None:
+            self.state: dict[str, Any] = {"title": "After", "content": "short"}
+
         def get_page(self, page_id: int, **_kw: Any) -> Any:
-            return SimpleNamespace(id=page_id, title="After", content="short")
+            return SimpleNamespace(id=page_id, **self.state)
 
         def update_page(self, page_id: int, **kw: Any) -> Any:
             updated_calls.append({"id": page_id, **kw})
+            for key in ("title", "content", "status"):
+                if kw.get(key) is not None:
+                    self.state[key] = kw[key]
             return SimpleNamespace(id=page_id)
 
     rb_ok = ChangeRollbackService(data_dir=tmp_path).execute_rollback(
@@ -313,13 +321,30 @@ def test_ledger_multi_market_and_entity_edge_cases_and_bridge_kill_switch(
     # V-23: Woo product rollback preserves manage_stock=False explicitly
     prod_calls: list[dict[str, Any]] = []
 
+    woo_state: dict[str, Any] = {
+        "name": "New",
+        "regular_price": "200",
+        "raw": {"manage_stock": True},
+    }
+
     class _FakeWoo:
         def get_product(self, product_id: int) -> Any:
-            return SimpleNamespace(id=product_id, name="New", regular_price="200", raw={"manage_stock": True})
+            return SimpleNamespace(
+                id=product_id,
+                name=woo_state["name"],
+                regular_price=woo_state["regular_price"],
+                raw=dict(woo_state["raw"]),
+            )
 
         def update_product(self, product_id: int, fields: dict[str, Any], **_kw: Any) -> Any:
             prod_calls.append({"id": product_id, "fields": dict(fields)})
-            return SimpleNamespace(id=product_id)
+            if "name" in fields:
+                woo_state["name"] = fields["name"]
+            if "regular_price" in fields:
+                woo_state["regular_price"] = str(fields["regular_price"])
+            if "manage_stock" in fields:
+                woo_state["raw"]["manage_stock"] = fields["manage_stock"]
+            return self.get_product(product_id)
 
     prod_chg = ledger.record_change(
         site_id="mock-shop",
@@ -457,13 +482,45 @@ def test_b1_07_b1_12_b1_14_b1_15_toggle_fail_woo_redaction_preview_mu_root_and_p
         metadata={"kind": "mu_plugin", "slug": "_root"},
     )
     sftp_rb_calls: list[tuple[dict[str, bytes], list[str]]] = []
+    sftp_files: dict[str, bytes] = {}
+
+    class _FakeSftpHandle:
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+
+        def __enter__(self) -> _FakeSftpHandle:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return self._data
+
+    class _FakeSftpSession:
+        def __enter__(self) -> _FakeSftpSession:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+        def open(self, path: str, _mode: str = "rb") -> _FakeSftpHandle:
+            if path not in sftp_files:
+                raise FileNotFoundError(path)
+            return _FakeSftpHandle(sftp_files[path])
 
     class _FakeDeployTransport:
         files_root = "/var/www/staging"
 
         def rollback_bundle(self, before_files: dict[str, bytes], created_paths: list[str]) -> dict[str, object]:
             sftp_rb_calls.append((dict(before_files), list(created_paths)))
+            sftp_files.update(before_files)
+            for gone in created_paths:
+                sftp_files.pop(gone, None)
             return {"ok": True, "restored": len(before_files), "removed": len(created_paths)}
+
+        def _session(self) -> _FakeSftpSession:
+            return _FakeSftpSession()
 
     flushes_before = tr.cache_flushes
     rb_mu = svc.execute_rollback(
@@ -758,12 +815,23 @@ def test_page_draft_and_staging_page_full_snapshot_rollback_and_mock_bridge_file
     )
     svc = ChangeRollbackService(data_dir=tmp_path)
 
-    # Drift detection detects external title change on staging_page_deploy
+    # Drift detection detects external title change and blocks default rollback until override
     tr_stg.pages_store[pid]["title"] = "Externally Edited"
     prev_drift = svc.preview_rollback("mock-staging", chg_stg["change_id"], actor="oscar", bridge_client=bc_stg)
     assert prev_drift["ok"] is True
     assert prev_drift["drift_detected"] is True
-    assert prev_drift["can_rollback"] is True
+    assert prev_drift["can_rollback"] is False
+    assert prev_drift["block_reason"] == "PostChangeDriftDetected"
+
+    blocked_rb = svc.execute_rollback(
+        "mock-staging",
+        chg_stg["change_id"],
+        actor="oscar",
+        expected_before_sha256=chg_stg["before_sha256"],
+        bridge_client=bc_stg,
+    )
+    assert blocked_rb.ok is False
+    assert blocked_rb.data["error_class"] == "PostChangeDriftDetected"
 
     # Failing Bridge rollback response (ok=False) must fail execute_rollback instead of silent success
     class _FailingBridge:
@@ -777,16 +845,18 @@ def test_page_draft_and_staging_page_full_snapshot_rollback_and_mock_bridge_file
         chg_stg["change_id"],
         actor="oscar",
         expected_before_sha256=chg_stg["before_sha256"],
+        allow_drift_override=True,
         bridge_client=_FailingBridge(),
     )
     assert fail_rb.ok is False
 
-    # Real Bridge rollback restores exact original title, content, status, CSS, and template (never <p></p>)
+    # Real Bridge rollback with explicit Oscar drift override restores exact original title, content, status, CSS, and template
     ok_rb = svc.execute_rollback(
         "mock-staging",
         chg_stg["change_id"],
         actor="oscar",
         expected_before_sha256=chg_stg["before_sha256"],
+        allow_drift_override=True,
         bridge_client=bc_stg,
     )
     assert ok_rb.ok is True, ok_rb
@@ -860,7 +930,7 @@ def test_page_draft_and_staging_page_full_snapshot_rollback_and_mock_bridge_file
     assert file_rb.ok is True, file_rb
     assert file_rb.data["transport"] == "bridge"
 
-    # Live-mode drift note for staging_product_deploy when woo_client is None
+    # Live-mode drift check for staging_product_deploy when woo_client is None fails closed when unverified
     prod_chg = ledger.record_change(
         site_id="mock-staging",
         environment="staging",
@@ -876,4 +946,6 @@ def test_page_draft_and_staging_page_full_snapshot_rollback_and_mock_bridge_file
     monkeypatch.setenv("AZOM_USE_MOCK", "0")
     monkeypatch.setenv("AZOM_WP_RESTORE_ENABLED", "1")
     live_prev = svc.preview_rollback("mock-staging", prod_chg["change_id"], actor="oscar")
-    assert "hoppades över" in live_prev["drift_note"]
+    assert live_prev["can_rollback"] is False
+    assert live_prev["block_reason"] == "CurrentStateUnavailable"
+    assert "WooCommerce" in live_prev["drift_note"]

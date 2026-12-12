@@ -29,6 +29,8 @@ def find_working_bash() -> str | None:
                 [candidate, "-c", "echo ok"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=15,
                 check=False,
             )
@@ -82,6 +84,8 @@ def run_script(
         [BASH, "-c", prefix + 'exec bash "$0" "$@"', script_path, *args],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         env=full_env,
         timeout=timeout,
         check=False,

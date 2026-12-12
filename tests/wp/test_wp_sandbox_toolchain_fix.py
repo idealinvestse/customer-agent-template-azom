@@ -85,9 +85,19 @@ def test_build_sample_data_invalid_scenario_returns_actionable_hint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     tools = _tools(tmp_path, monkeypatch)
-    out = tools._execute_file(
+    # Valid synonym normalizes cleanly
+    syn = tools._execute_file(
         "wp_build_sample_data",
         {"site_id": "mock-shop", "scenario": "order_confirmation"},
+        actor="oscar",
+        sticky_site_id=None,
+    )
+    assert syn.data["ok"] is True
+    assert syn.data["scenario"] == "thankyou"
+
+    out = tools._execute_file(
+        "wp_build_sample_data",
+        {"site_id": "mock-shop", "scenario": "unknown_scenario_xyz"},
         actor="oscar",
         sticky_site_id=None,
     )

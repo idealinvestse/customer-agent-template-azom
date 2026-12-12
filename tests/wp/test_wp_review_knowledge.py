@@ -39,7 +39,7 @@ from ecom_ops.wp_ops.wporg_intel import (
 
 
 def test_review_knowledge_template_candidates_contexts_and_traversal() -> None:
-    assert len(TEMPLATE_CONTEXTS) == 21
+    assert len(TEMPLATE_CONTEXTS) == 22
 
     front = template_candidates("front_page", slug="hem", theme_slug="azom-child")
     assert front["context"] == "front_page"
@@ -470,7 +470,7 @@ def test_theme_json_operations_v3_and_rejections() -> None:
 
 
 def test_playbooks_topics_selection_and_formatting() -> None:
-    assert len(PLAYBOOK_TOPICS) == 25
+    assert len(PLAYBOOK_TOPICS) == 27
     assert "i18n_market_localization" in PLAYBOOK_TOPICS
     assert "i18n_staging_verification" in PLAYBOOK_TOPICS
     for topic in PLAYBOOK_TOPICS:

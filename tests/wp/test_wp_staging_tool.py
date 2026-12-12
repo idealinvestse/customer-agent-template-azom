@@ -55,7 +55,13 @@ def test_wp_staging_status_registered_and_zero_execution_tools() -> None:
     assert spec.parallel_safe is True
     assert spec.expose_to_llm is True
     assert spec.schema.get("additionalProperties") is False
-    assert set(spec.schema["properties"]) == {"site_id", "component_kind", "component_slug"}
+    assert set(spec.schema["properties"]) == {
+        "site_id",
+        "component_kind",
+        "component_slug",
+        "verify_plan_id",
+        "verify_target",
+    }
 
     # Zero LLM-callable deploy/promote/staging-approve execution tools exist in TOOL_REGISTRY.
     forbidden_exact = {
@@ -73,7 +79,13 @@ def test_wp_staging_status_registered_and_zero_execution_tools() -> None:
     }
     assert forbidden_exact.isdisjoint(TOOL_REGISTRY)
     forbidden_re = re.compile(r"(?:deploy|promote|staging_approve|staging_reject|push_draft)")
+    read_only_verify_allowlist = {"wp_verify_deploy_coverage"}
     for tool_name in TOOL_REGISTRY:
+        if tool_name in read_only_verify_allowlist:
+            spec = TOOL_REGISTRY[tool_name]
+            assert spec.read_only is True
+            assert spec.mutates_workspace is False
+            continue
         assert not forbidden_re.search(tool_name), f"Unexpected execution tool in TOOL_REGISTRY: {tool_name}"
 
 
@@ -306,7 +318,7 @@ def test_unpaired_prod_site_reports_not_paired_and_suppresses_stage_button(
 
 def test_staging_mirror_and_promotion_playbook() -> None:
     assert "staging_mirror_and_promotion" in PLAYBOOK_TOPICS
-    assert len(PLAYBOOK_TOPICS) == 25
+    assert len(PLAYBOOK_TOPICS) == 27
     pb = get_playbook("staging_mirror_and_promotion")
     assert pb["ok"] is True
     assert len(pb["steps"]) == 4
@@ -514,3 +526,131 @@ def test_page_draft_and_product_edit_guidance_and_loop_nudge_unlock_staging(
         for m in prompts_seen[2]
         if m.get("role") == "user"
     )
+
+
+def test_wp_staging_status_never_flushes_cache_and_flags_recommendation(
+    tmp_path, monkeypatch
+) -> None:
+    """Read-only tool wp_staging_status and non-admin actors must never call flush_cache()."""
+    from _helpers import MOCK_REGISTRY, REPO_ROOT, passing_catalog, seed_mock_child_theme
+
+    from ecom_ops.wp_ops.review.plans import ReviewPlans
+    from ecom_ops.wp_ops.review.workspace_io import VerifiedTheme
+    from ecom_ops.wp_ops.staging_promotion import StagingPromotionService
+
+    monkeypatch.setenv("AZOM_USE_MOCK", "1")
+    monkeypatch.setenv("AZOM_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("AZOM_CONFIG_DIR", str(REPO_ROOT / "config"))
+    monkeypatch.setenv("AZOM_AUDIT_PATH", str(tmp_path / "audit.jsonl"))
+    monkeypatch.setenv("AZOM_WP_SANDBOX", "0")
+    monkeypatch.setenv("AZOM_WP_FILES_SSH", "0")
+    monkeypatch.setenv("AZOM_WP_STAGING_DEPLOY_ENABLED", "1")
+    monkeypatch.setenv("AZOM_WP_LIVE_DEPLOY_ENABLED", "1")
+    monkeypatch.setenv("WP_SECRET_MOCK_SHOP", "shop-user:shop-pass")
+    monkeypatch.setenv("WP_SECRET_MOCK_STAGING", "stg-user:stg-pass")
+    monkeypatch.setattr("ecom_ops.wp_ops.review_plan.run_catalog", passing_catalog)
+
+    seed_mock_child_theme(tmp_path, site_id="mock-shop")
+    seed_mock_child_theme(tmp_path, site_id="mock-staging")
+    plans = ReviewPlans(data_dir=tmp_path, registry_path=MOCK_REGISTRY)
+    opened = plans.open(
+        "mock-shop",
+        "theme",
+        "azom-child",
+        actor="oscar",
+        summary="Read guard test",
+        verified_theme=VerifiedTheme("azom-child", "parent-base"),
+    )
+    assert opened.ok is True
+    plan_id = str(opened.data["plan_id"])
+    assert plans.patch_file(
+        "mock-shop",
+        plan_id,
+        "style.css",
+        ".btn { background: #111; color: #fff; }",
+        ".btn { background: #0a7; color: #fff; }",
+        actor="oscar",
+    ).ok
+    assert plans.run_checks("mock-shop", plan_id, actor="oscar").ok
+    row = plans.get(plan_id, site_id="mock-shop")
+    assert row is not None
+    base_sha = str(row["base_sha256"])
+    work_sha = str(row["work_sha256"])
+
+    promo = StagingPromotionService(data_dir=tmp_path, registry_path=MOCK_REGISTRY)
+    assert promo.deploy_to_staging(
+        "mock-shop", plan_id, base_sha256=base_sha, work_sha256=work_sha, actor="oscar"
+    ).ok
+    assert promo.approve_staging_review(
+        "mock-shop", plan_id, work_sha256=work_sha, actor="jonatan", note="OK"
+    ).ok
+    assert promo.promote_to_production(
+        "mock-shop", plan_id, base_sha256=base_sha, work_sha256=work_sha, actor="oscar"
+    ).ok
+
+    class _NoFlushBridge:
+        is_live: bool = False
+
+        def __init__(self) -> None:
+            self.flush_calls = 0
+
+        def health(self) -> dict[str, object]:
+            return {
+                "ok": True,
+                "home_host": "mock-shop.example.test",
+                "wordpress_version": "7.1.5",
+                "woocommerce_version": "11.3.1",
+                "php_version": "8.3.6",
+            }
+
+        def flush_cache(self, *, scope: str = "all", targets: object = None) -> dict[str, object]:
+            del scope, targets
+            self.flush_calls += 1
+            return {"ok": True}
+
+        def canary_probe(self, *, canary_paths: list[str] | None = None) -> dict[str, object]:
+            return {
+                "ok": False,
+                "http_status": 500,
+                "canary_results": [
+                    {"path": p, "status": 500, "ok": False, "fatal_detected": False}
+                    for p in (canary_paths or ["/"])
+                ],
+            }
+
+    from ecom_ops.wp_ops import staging_promotion as _stg_prom
+
+    orig_bridge_for_site = _stg_prom.bridge_client_for_site
+    bc = _NoFlushBridge()
+    monkeypatch.setattr(
+        "ecom_ops.wp_ops.staging_promotion.bridge_client_for_site",
+        lambda site: bc if site.id == "mock-shop" else orig_bridge_for_site(site),
+    )
+
+    # 1. Read-only actor calling verify_deployment must never trigger flush_cache.
+    jonatan_ver = promo.verify_deployment(
+        "mock-shop", plan_id, target="production", actor="jonatan", bridge_client=bc
+    )
+    assert jonatan_ver.ok is False
+    assert jonatan_ver.data is not None
+    assert jonatan_ver.data["verdict"] == "failed"
+    assert jonatan_ver.data["cache_flushed_and_retried"] is False
+    assert jonatan_ver.data["cache_flush_recommended"] is True
+    assert bc.flush_calls == 0
+
+    # 2. Even Oscar calling the read-only wp_staging_status tool must never trigger flush_cache.
+    svc = WpOpsService(data_dir=tmp_path, registry_path=MOCK_REGISTRY)
+    tools = WpAgentTools(service=svc)
+    status_out = tools.execute(
+        "wp_staging_status",
+        {"site_id": "mock-shop", "verify_plan_id": plan_id, "verify_target": "production"},
+        actor="oscar",
+        sticky_site_id="mock-shop",
+        channel="telegram",
+        conversation_id="telegram:100",
+    )
+    assert status_out.data["ok"] is True
+    ver_block = (status_out.data or {}).get("deployment_verification") or {}
+    assert ver_block.get("verdict") == "failed"
+    assert ver_block.get("cache_flush_recommended") is True
+    assert bc.flush_calls == 0

@@ -221,7 +221,7 @@ def test_prompt_sync_and_budget_invariants(monkeypatch: pytest.MonkeyPatch) -> N
     assert "wp_seo_link_package" in full_wp_prompt
     assert "wp_seo_autopilot" in full_wp_prompt
     assert "vendors" in full_wp_prompt
-    assert len(PLAYBOOK_TOPICS) == 25
+    assert len(PLAYBOOK_TOPICS) == 27
     assert select_playbooks("länkpaket ankartext")[0]["topic"] == "seo_link_packages"
 
 

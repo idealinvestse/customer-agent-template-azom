@@ -890,4 +890,4 @@ def test_seo_safe_service_call_does_not_swallow_access_denied(rebuild_env, monke
 def test_dashboard_route_count_preserved(rebuild_env):
     app = rebuild_env["app"]
     rules = [r for r in app.url_map.iter_rules() if r.endpoint != "static"]
-    assert len(rules) == 166
+    assert len(rules) == 168

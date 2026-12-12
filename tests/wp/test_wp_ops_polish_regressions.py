@@ -66,13 +66,13 @@ def _setup_mock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> WpOpsService
 
 
 def test_tool_registry_invariant_counts_preserved() -> None:
-    assert len(TOOL_REGISTRY) == 88
-    assert sum(1 for spec in TOOL_REGISTRY.values() if spec.expose_to_llm) == 88
-    assert len(ALL_FILE_TOOLS) == 81
+    assert len(TOOL_REGISTRY) == 112
+    assert sum(1 for spec in TOOL_REGISTRY.values() if spec.expose_to_llm) == 112
+    assert len(ALL_FILE_TOOLS) == 105
     assert len(WP_TOOL_NAMES) == 18
-    assert len(PARALLEL_SAFE_TOOLS) == 53
-    assert len(READ_ONLY_TOOLS) == 53
-    assert len(PLAYBOOK_TOPICS) == 25
+    assert len(PARALLEL_SAFE_TOOLS) == 73
+    assert len(READ_ONLY_TOOLS) == 73
+    assert len(PLAYBOOK_TOPICS) == 27
     assert not any(name.startswith("fe-") for name in TOOL_REGISTRY)
 
 
@@ -391,13 +391,20 @@ def test_rollback_service_seo_meta_uses_site_woo_client_and_live_bridge_failure_
     svc = ChangeRollbackService(data_dir=tmp_path, registry_path=MOCK_REGISTRY)
     seen_sites: list[str] = []
 
+    woo_state = {"name": "New Name"}
+
     class _FakeWoo:
+        def get_product(self, pid: Any) -> dict[str, Any]:
+            assert int(pid) == 42
+            return {"id": int(pid), **woo_state}
+
         def update_product(
             self, pid: Any, payload: dict[str, Any], *, allow_empty: bool = False
         ) -> dict[str, Any]:
             assert int(pid) == 42
             assert allow_empty is True
-            return {"id": int(pid), **payload}
+            woo_state.update({k: str(v) for k, v in payload.items()})
+            return {"id": int(pid), **woo_state}
 
     def _fake_woo_client(site: Any, *, domain: str | None = None, use_mock: bool = False) -> _FakeWoo:
         del domain, use_mock

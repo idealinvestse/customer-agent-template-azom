@@ -6,11 +6,19 @@ from dataclasses import replace
 
 import pytest
 from _helpers import MOCK_REGISTRY
-from tests.wp.test_wp_staging_bot_and_cli import (
-    _extract_buttons,
-    _seed_prod_plan,
-    _setup_env,
-)
+
+try:
+    from test_wp_staging_bot_and_cli import (
+        _extract_buttons,
+        _seed_prod_plan,
+        _setup_env,
+    )
+except ImportError:
+    from tests.wp.test_wp_staging_bot_and_cli import (
+        _extract_buttons,
+        _seed_prod_plan,
+        _setup_env,
+    )
 
 from ecom_ops.bot import __main__ as bot_main
 from ecom_ops.bot.handlers import BotHandler

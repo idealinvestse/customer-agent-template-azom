@@ -105,7 +105,7 @@ def test_release_gate_100_percent_parameter_descriptions() -> None:
     """P2 gate: every property across TOOL_REGISTRY, _FAST_READ_TOOL_SCHEMAS, and RESEARCH_TOOL_SCHEMAS has a non-empty description."""
     missing: list[str] = []
 
-    assert len(TOOL_REGISTRY) == 88
+    assert len(TOOL_REGISTRY) == 112
     for name, spec in sorted(TOOL_REGISTRY.items()):
         missing.extend(_walk_schema_properties(spec.schema, f"TOOL_REGISTRY.{name}"))
 
@@ -179,7 +179,7 @@ def test_release_gate_p5_safety_invariants_and_llm_exposure() -> None:
         assert spec.expose_to_llm is True
 
     all_exported = export_openai_tools()
-    assert len(all_exported) == 88
+    assert len(all_exported) == 112
     all_exported_names = {entry["name"] for entry in all_exported}
     assert _REMOVED_LEGACY_FE_TOOLS.isdisjoint(all_exported_names)
     assert _REMOVED_LEGACY_FE_TOOLS.isdisjoint(ro_names)

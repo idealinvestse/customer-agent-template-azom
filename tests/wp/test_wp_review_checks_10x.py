@@ -347,14 +347,14 @@ def test_arg_normalizer_aliases_synonyms_and_argument_types_enrichment() -> None
     )
     assert norm_ci == {"kind": "theme", "slug": "azom-child"}
 
-    # 5. wp_template_hierarchy normalizes thank-you / order_received -> checkout
+    # 5. wp_template_hierarchy normalizes thank-you / order_received -> woo_order_confirmation
     th_spec = TOOL_REGISTRY["wp_template_hierarchy"]
     norm_th = normalize_tool_arguments(
         "wp_template_hierarchy",
         {"page_type": "order-received", "theme": "azom-child"},
         th_spec.schema,
     )
-    assert norm_th == {"context": "checkout", "theme_slug": "azom-child"}
+    assert norm_th == {"context": "woo_order_confirmation", "theme_slug": "azom-child"}
 
     # 6. enrich_invalid_tool_arguments attaches argument_types
     bad_out = ToolOutput(error_payload("InvalidToolArguments"), site_id="azom-dk")

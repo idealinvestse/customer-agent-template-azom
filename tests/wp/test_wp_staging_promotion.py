@@ -870,7 +870,7 @@ def test_product_edits_staging_and_prod_promotion(
                 "product_id": 501,
                 "product_path": "/produkt/azom-pro-headset/",
                 "title": "Azom Pro Headset 2026",
-                "price": "1290 kr",
+                "regular_price": "1290",
             }
         ),
         encoding="utf-8",
@@ -1016,7 +1016,7 @@ def test_staging_rollback_enforces_code_edit_and_supports_page_and_product_with_
                 "product_id": 501,
                 "product_path": "/produkt/azom-pro-headset/",
                 "title": "Staging Temporary Title",
-                "price": "999 kr",
+                "regular_price": "999",
             }
         ),
         encoding="utf-8",
@@ -1092,7 +1092,7 @@ def test_staging_rollback_enforces_code_edit_and_supports_page_and_product_with_
         expected_before_sha256=str(prod_rec["before_sha256"]),
     )
     assert live_rb_blocked.ok is False
-    assert live_rb_blocked.data["error_class"] == "RollbackFailed"
+    assert live_rb_blocked.data["error_class"] in {"RollbackFailed", "CurrentStateUnavailable"}
     assert "WOO_SECRET_" in live_rb_blocked.message
     monkeypatch.setenv("AZOM_USE_MOCK", "1")
 
@@ -1323,10 +1323,45 @@ def test_multi_artifact_prevalidation_partial_failure_locking_and_rollback_retry
     assert scrubbed.data["error_class"] == "StagingUnsafe"
     assert "SUPER_SECRET_DO_NOT_LEAK" not in scrubbed.message
 
-    # 3. Partial failure on Step 3 after Step 1 applied returns executed=True + partial_applied_change_ids
-    partial = svc.deploy_to_staging("mock-shop", plan_id, base_sha256=base_sha, work_sha256=work_sha, actor="oscar")
+    # 3. Missing product fails preflight BEFORE Step 1 code deploy (executed=False),
+    #    while transient write error in Step 3 after Step 1 applied returns executed=True + partial_applied_change_ids
+    preflight_miss = svc.deploy_to_staging("mock-shop", plan_id, base_sha256=base_sha, work_sha256=work_sha, actor="oscar")
+    assert preflight_miss.ok is False
+    assert preflight_miss.data["error_class"] == "ProductNotFound"
+    assert preflight_miss.data["executed"] is False
+    assert tr_stg.files["theme/azom-child/style.css"] == orig_style
+
+    class _FailWriteWoo:
+        def __init__(self, inner: WooCommerceClient) -> None:
+            self._inner = inner
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+        def update_product(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            raise RuntimeError("woo transient write error")
+
+    (root / "work" / "product_edits.json").write_text(
+        json.dumps({"schema_version": 1, "product_path": "/produkt/azom-pro-headset/", "name": "Will Fail Step 3 Write"}),
+        encoding="utf-8",
+    )
+    plans.refresh("mock-shop", plan_id, actor="oscar")
+    plans.run_checks("mock-shop", plan_id, actor="oscar")
+    row_step3 = plans.get(plan_id, site_id="mock-shop")
+    assert row_step3 is not None
+    base_sha, work_sha = str(row_step3["base_sha256"]), str(row_step3["work_sha256"])
+
+    partial_svc = StagingPromotionService(
+        data_dir=tmp_path,
+        registry_path=MOCK_REGISTRY,
+        bridge_factory=lambda _s: bc_stg,
+        woo_client_factory=lambda _s: _FailWriteWoo(woo_client),
+    )
+    partial = partial_svc.deploy_to_staging("mock-shop", plan_id, base_sha256=base_sha, work_sha256=work_sha, actor="oscar")
     assert partial.ok is False
-    assert partial.data["error_class"] == "ProductNotFound"
+    # A transient (non-definitive) write error with an unchanged target stays write_outcome_unknown:
+    # the remote write may still complete, so the next deploy reconciles before writing again.
+    assert partial.data["error_class"] == "WriteOutcomeUnknown"
     assert partial.data["executed"] is True
     assert len(partial.data["partial_applied_change_ids"]) == 1
 

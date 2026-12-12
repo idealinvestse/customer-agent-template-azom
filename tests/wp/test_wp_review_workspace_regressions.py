@@ -222,6 +222,13 @@ def test_bug3_workspace_run_checks_summary_findings_no_artifact_path_and_stage_i
     service = _service(tmp_path, monkeypatch)
     tools = _tools(service)
 
+    write_plugin_file(
+        tmp_path,
+        "mock-staging",
+        "azom-plugin",
+        "azom-plugin.php",
+        "<?php\n/*\nPlugin Name: Azom Plugin\n*/\n",
+    )
     write_theme_file(
         tmp_path,
         "mock-staging",
@@ -231,7 +238,7 @@ def test_bug3_workspace_run_checks_summary_findings_no_artifact_path_and_stage_i
     )
     opened = tools.execute(
         "wp_open_review_workspace",
-        {"site_id": "mock-staging", "kind": "theme", "slug": "azom-child"},
+        {"site_id": "mock-staging", "kind": "plugin", "slug": "azom-plugin"},
         actor="oscar",
     )
     plan_id = opened.data["plan_id"]
@@ -500,85 +507,117 @@ def test_bug6_file_tool_loop_caps_budget_complete_drift_reads_and_16000_clip(
     )
     assert len([m["content"] for m in huge_seen[0] if m["role"] == "assistant"][0]) == 16000
 
+    from ecom_ops.wp_ops import agent_tools
+    from ecom_ops.wp_ops.playbooks import PLAYBOOK_TOPICS
+
     budget_calls = {"n": 0}
+    locked_calls = 15
 
     def complete_calls(msgs: list[dict[str, str]]) -> tuple[str, float]:
         budget_calls["n"] += 1
-        if budget_calls["n"] <= FILE_LOOP_MAX_CALLS:
-            return tool_call("wp_playbook", {"topic": "child_theme_edit"}), 0.0
+        if budget_calls["n"] <= locked_calls:
+            topic = PLAYBOOK_TOPICS[budget_calls["n"] % len(PLAYBOOK_TOPICS)]
+            return tool_call("wp_playbook", {"topic": topic}), 0.0
         assert any(
             "Verktygsbudgeten är nådd" in m["content"] for m in msgs if m["role"] == "system"
         )
-        return "Sammanfattning av alla 16 anrop.", 0.0
+        return "Sammanfattning av alla 15 anrop.", 0.0
 
-    cap_res = run_bounded_file_tool_loop(
-        tool_call("wp_playbook", {"topic": "child_theme_edit"}),
-        [],
-        complete=complete_calls,
-        actor="jonatan",
-        channel="telegram",
-        conversation_id="telegram:42",
-        tools=tools,
-    )
+    with monkeypatch.context() as mp:
+        mp.setattr(agent_tools, "FILE_LOOP_MAX_CALLS", locked_calls)
+        cap_res = run_bounded_file_tool_loop(
+            tool_call("wp_playbook", {"topic": PLAYBOOK_TOPICS[0]}),
+            [],
+            complete=complete_calls,
+            actor="jonatan",
+            channel="telegram",
+            conversation_id="telegram:42",
+            tools=tools,
+        )
     assert cap_res.handled is True
-    assert cap_res.calls == FILE_LOOP_MAX_CALLS
-    assert len(cap_res.results) == FILE_LOOP_MAX_CALLS
-    assert budget_calls["n"] == FILE_LOOP_MAX_CALLS + 1
-    assert "Sammanfattning av alla 16 anrop." in cap_res.content
+    assert cap_res.calls == locked_calls
+    assert len(cap_res.results) == locked_calls
+    assert budget_calls["n"] == locked_calls + 1
+    assert "Sammanfattning av alla 15 anrop." in cap_res.content
+
+    for idx in range(5):
+        write_theme_file(
+            tmp_path,
+            "mock-staging",
+            "azom-child",
+            f"r{idx}.php",
+            f"<?php // r{idx}\n",
+        )
 
     read_calls = {"n": 0}
-    read_call = tool_call(
-        "wp_read_theme_plugin_file",
-        {
-            "site_id": "mock-staging",
-            "kind": "theme",
-            "slug": "azom-child",
-            "path": "functions.php",
-        },
-    )
+    locked_reads = 3
+
+    def _read(idx: int) -> str:
+        return tool_call(
+            "wp_read_theme_plugin_file",
+            {
+                "site_id": "mock-staging",
+                "kind": "theme",
+                "slug": "azom-child",
+                "path": f"r{idx}.php",
+            },
+        )
 
     def complete_reads(_msgs: list[dict[str, str]]) -> tuple[str, float]:
         read_calls["n"] += 1
-        if read_calls["n"] <= FILE_LOOP_MAX_READS:
-            return read_call, 0.0
+        if read_calls["n"] <= locked_reads + 1:
+            return _read(read_calls["n"]), 0.0
         return "Sammanfattning efter läsgräns.", 0.0
 
-    read_res = run_bounded_file_tool_loop(
-        read_call,
-        [],
-        complete=complete_reads,
-        actor="oscar",
-        channel="telegram",
-        conversation_id="telegram:42",
-        tools=tools,
-    )
-    assert read_res.calls == FILE_LOOP_MAX_READS
-    assert read_calls["n"] == FILE_LOOP_MAX_READS + 1
+    with monkeypatch.context() as mp:
+        mp.setattr(agent_tools, "FILE_LOOP_MAX_READS", locked_reads)
+        read_res = run_bounded_file_tool_loop(
+            _read(0),
+            [],
+            complete=complete_reads,
+            actor="oscar",
+            channel="telegram",
+            conversation_id="telegram:42",
+            tools=tools,
+        )
+    assert read_res.calls == locked_reads
+    assert any(r.get("error_class") == "ReadBudgetExceeded" for r in read_res.results)
+    assert read_calls["n"] == locked_reads + 2
     assert "läsgräns" in read_res.content
 
     search_calls = {"n": 0}
-    search_call = tool_call(
-        "wp_search_component",
-        {"site_id": "mock-staging", "kind": "theme", "slug": "azom-child", "query": "azom_func"},
-    )
+    locked_searches = 3
+
+    def _search(idx: int) -> str:
+        return tool_call(
+            "wp_search_component",
+            {
+                "site_id": "mock-staging",
+                "kind": "theme",
+                "slug": "azom-child",
+                "query": f"azom_func_{idx}",
+            },
+        )
 
     def complete_searches(_msgs: list[dict[str, str]]) -> tuple[str, float]:
         search_calls["n"] += 1
-        if search_calls["n"] <= FILE_LOOP_MAX_SEARCHES:
-            return search_call, 0.0
+        if search_calls["n"] <= locked_searches:
+            return _search(search_calls["n"]), 0.0
         return "Sammanfattning efter sökgräns.", 0.0
 
-    search_res = run_bounded_file_tool_loop(
-        search_call,
-        [],
-        complete=complete_searches,
-        actor="oscar",
-        channel="telegram",
-        conversation_id="telegram:42",
-        tools=tools,
-    )
-    assert search_res.calls == FILE_LOOP_MAX_SEARCHES
-    assert search_calls["n"] == FILE_LOOP_MAX_SEARCHES + 1
+    with monkeypatch.context() as mp:
+        mp.setattr(agent_tools, "FILE_LOOP_MAX_SEARCHES", locked_searches)
+        search_res = run_bounded_file_tool_loop(
+            _search(0),
+            [],
+            complete=complete_searches,
+            actor="oscar",
+            channel="telegram",
+            conversation_id="telegram:42",
+            tools=tools,
+        )
+    assert search_res.calls == locked_searches
+    assert search_calls["n"] == locked_searches + 1
     assert "sökgräns" in search_res.content
 
 

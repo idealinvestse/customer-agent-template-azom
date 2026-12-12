@@ -178,23 +178,25 @@ def test_guardrails_and_ecom_ops_match_exact_tool_registry_counts() -> None:
         len(READ_ONLY_TOOLS),
         len(PARALLEL_SAFE_TOOLS),
         shared_count,
-    ) == (88, 81, 18, 53, 53, 11)
+    ) == (112, 105, 18, 73, 73, 11)
 
     guardrails = GUARDRAILS_DOC.read_text(encoding="utf-8")
     ecom_skill = (ROOT / "skills" / "ecom-ops" / "SKILL.md").read_text(encoding="utf-8")
 
     for text, label in ((guardrails, "WP_SKILL_GUARDRAILS.md"), (ecom_skill, "ecom-ops/SKILL.md")):
-        assert "88" in text, f"{label} missing total TOOL_REGISTRY count 88"
-        assert "81" in text, f"{label} missing ALL_FILE_TOOLS count 81"
+        assert "112" in text, f"{label} missing total TOOL_REGISTRY count 112"
+        assert "105" in text, f"{label} missing ALL_FILE_TOOLS count 105"
         assert "18" in text, f"{label} missing WP_TOOL_NAMES count 18"
-        assert "53" in text, f"{label} missing READ_ONLY/PARALLEL_SAFE count 53"
+        assert "73" in text, f"{label} missing READ_ONLY/PARALLEL_SAFE count 73"
         assert "wp_staging_status" in text, f"{label} missing wp_staging_status"
         assert "wp_vps_health" in text, f"{label} missing wp_vps_health"
         assert "wp_i18n_discover" in text, f"{label} missing wp_i18n_discover"
+        assert "wp_verify_acceptance_criteria" in text, f"{label} missing wp_verify_acceptance_criteria"
         assert "79`" not in text and "(**79**" not in text, f"{label} still has stale 79 tool count"
         assert "(**81**" not in text and "TOOL_REGISTRY=81" not in text, f"{label} still has stale 81 tool count"
         assert "84`" not in text and "(**84**" not in text, f"{label} still has stale 84 tool count"
         assert "77`" not in text and "**77**" not in text, f"{label} still has stale 77 tool count"
+        assert "(**100**" not in text and "TOOL_REGISTRY=100" not in text, f"{label} still has stale 100 tool count"
         for removed_tool in (
             "wp_apply_staging",
             "wp_request_production",
@@ -203,7 +205,9 @@ def test_guardrails_and_ecom_ops_match_exact_tool_registry_counts() -> None:
             "wp_rollback_file",
             "expose_to_llm=False",
         ):
-            assert removed_tool not in text, f"{label} still references removed {removed_tool}"
+            assert re.search(rf"(?<!\w){re.escape(removed_tool)}(?!\w)", text) is None, (
+                f"{label} still references removed {removed_tool}"
+            )
         for seo_tool in (
             "wp_seo_batch_plan",
             "wp_seo_drift_digest",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -370,14 +371,14 @@ def test_v1_5_removed_fe_tools_absent_from_registry_and_openai_export(
     assert _REMOVED_FE_TOOLS.isdisjoint(FILE_TOOL_SCHEMAS)
     assert _REMOVED_FE_TOOLS.isdisjoint(exported_all)
     assert _REMOVED_FE_TOOLS.isdisjoint(exported_named)
-    assert len(TOOL_REGISTRY) == 88
-    assert len(exported_all) == 88
+    assert len(TOOL_REGISTRY) == 112
+    assert len(exported_all) == 112
     assert exported_all == set(TOOL_REGISTRY)
     assert exported_named == set(TOOL_REGISTRY)
     assert all(spec.expose_to_llm for spec in TOOL_REGISTRY.values())
 
     for removed_name in _REMOVED_FE_TOOLS:
-        assert removed_name not in WP_TOOL_GUIDE
+        assert re.search(rf"(?<!\w){re.escape(removed_name)}(?!\w)", WP_TOOL_GUIDE) is None
 
     for new_seo_name in (
         "wp_seo_list_vendors",

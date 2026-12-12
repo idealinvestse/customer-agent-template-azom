@@ -791,13 +791,25 @@ def test_rollback_service_live_nested_drift_sftp_bridge_toggle_and_new_categorie
     assert prev_drift["ok"] is True
     assert prev_drift["drift_detected"] is True
     assert "inc/foo.php" in prev_drift["drift_note"]
+    assert prev_drift["can_rollback"] is False
+    assert prev_drift["block_reason"] == "PostChangeDriftDetected"
 
-    # Live file rollback via Bridge (no deploy SSH configured)
+    blocked_live = svc.execute_rollback(
+        "mock-staging",
+        nested_row["change_id"],
+        actor="oscar",
+        expected_before_sha256=nested_row["before_sha256"],
+    )
+    assert blocked_live.ok is False
+    assert blocked_live.data["error_class"] == "PostChangeDriftDetected"
+
+    # Live file rollback via Bridge (no deploy SSH configured) succeeds with explicit Oscar drift override
     rb_live_bridge = svc.execute_rollback(
         "mock-staging",
         nested_row["change_id"],
         actor="oscar",
         expected_before_sha256=nested_row["before_sha256"],
+        allow_drift_override=True,
     )
     assert rb_live_bridge.ok is True
     assert rb_live_bridge.data["transport"] == "bridge"
@@ -1008,6 +1020,9 @@ def test_rollback_service_live_nested_drift_sftp_bridge_toggle_and_new_categorie
         after_data={"object_type": "product", "object_id": 501, "meta_title": "B"},
         batch_id=batch_id,
     )
+    tr.seo_entities_store.setdefault(
+        ("product", 501), {"object_type": "product", "object_id": 501}
+    )["meta_title"] = "B"
     r2 = ledger.record_change(
         site_id="mock-staging",
         environment="staging",

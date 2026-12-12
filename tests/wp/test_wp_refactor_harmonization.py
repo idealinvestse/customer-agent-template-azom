@@ -206,7 +206,7 @@ def test_wp_module_graph_acyclic_and_all_exports_resolve() -> None:
 
 def test_cross_surface_single_source_of_truth_and_packaging() -> None:
     expected_all = set(tools_registry.WP_TOOL_NAMES) | set(tools_registry.ALL_FILE_TOOLS)
-    assert len(expected_all) == 88
+    assert len(expected_all) == 112
     assert file_changes.FILE_TOOL_NAMES == file_paths.FILE_TOOL_NAMES
     assert set(file_changes.FILE_TOOL_NAMES) == set(tools_registry.FILE_TOOL_NAMES)
     assert agent_tools.WP_TOOL_SCHEMAS == tools_registry.WP_TOOL_SCHEMAS
@@ -226,6 +226,7 @@ def test_cross_surface_single_source_of_truth_and_packaging() -> None:
         "synthetic_theme/functions.php",
         "synthetic_theme/index.php",
         "synthetic_theme/style.css",
+        "woo_runtime_harness.php",
         "wp_config.php.tmpl",
     }
     pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
@@ -366,7 +367,7 @@ def test_end_to_end_wp_ops_harmonized_workflow(
     one_view = plans.describe_plan("mock-staging", plan_id, actor="oscar", include_diff=True)
     assert one_view.ok is True and one_view.data["plan"]["is_standalone"] is True
     ready, _reason = plans.staging_readiness(one_view.data["plan"], changed_count=1)
-    assert ready is False  # tests_incomplete in mock mode
+    assert ready is True  # page_draft-only workspace passes via page_draft_validate in mock mode
 
     guard_tag = build_sandbox_guard_script(nonce="n-test", focus_text="Tack")
     hardened = html_sanitize.harden_preview_html(
@@ -400,6 +401,29 @@ def test_end_to_end_wp_ops_harmonized_workflow(
     )
     assert prod_resp.status_code == 200
     assert "BackupNotVerified" in prod_resp.get_data(as_text=True)
+
+    # Check readiness on a fresh PHP workspace after section 4 (opening same slug supersedes plan_id)
+    php_open = tools.execute(
+        "wp_open_review_workspace",
+        {"site_id": "mock-staging", "kind": "theme", "slug": "azom-child", "summary": "PHP check readiness"},
+        actor="oscar",
+    )
+    assert php_open.data["ok"] is True
+    php_pid = php_open.data["plan_id"]
+    tools.execute(
+        "wp_workspace_create_file",
+        {"site_id": "mock-staging", "plan_id": php_pid, "path": "inc/demo.php", "content": "<?php\nreturn 1;\n"},
+        actor="oscar",
+    )
+    tools.execute(
+        "wp_workspace_run_checks",
+        {"site_id": "mock-staging", "plan_id": php_pid},
+        actor="oscar",
+    )
+    php_view = plans.describe_plan("mock-staging", php_pid, actor="oscar", include_diff=False)
+    assert php_view.ok is True
+    php_ready, _php_reason = plans.staging_readiness(php_view.data["plan"], changed_count=1)
+    assert php_ready is False  # checks_incomplete / tests_incomplete on PHP code in mock mode without passing_catalog
 
     # 5. Bot layer: intents, 3-key session pruning, and turn capability formatting
     assert wp_intents.WP_CODE_INTENT_RE.search("ändra färgen på knappen")

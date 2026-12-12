@@ -70,7 +70,7 @@ def _run_cli(
 
 
 def test_i18n_tools_registry_metadata_and_capabilities() -> None:
-    assert len(TOOL_REGISTRY) == 88
+    assert len(TOOL_REGISTRY) == 112
     assert I18N_ALL_TOOLS.issubset(TOOL_REGISTRY)
     assert set(TOOL_CAPABILITIES["i18n"]) == I18N_ALL_TOOLS
     assert I18N_ALL_TOOLS.issubset(ALL_FILE_TOOLS)
@@ -110,7 +110,7 @@ def test_nordic_localization_skill_and_playbooks_wired() -> None:
     assert "staging.azom.dk" in sk["content"]
     assert "Omnibus" in sk["content"]
 
-    assert len(PLAYBOOK_TOPICS) == 25
+    assert len(PLAYBOOK_TOPICS) == 27
     pb_loc = get_playbook("i18n_market_localization")
     pb_ver = get_playbook("i18n_staging_verification")
     assert pb_loc["ok"] is True

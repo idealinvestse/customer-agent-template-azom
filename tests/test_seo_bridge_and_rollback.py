@@ -305,11 +305,23 @@ def test_rollback_service_seo_meta_and_media_alt_and_kill_switch(
     assert prev["can_rollback"] is True
     assert prev["drift_detected"] is False
 
-    # Simulate drift then confirm preview detects it
+    # Simulate drift then confirm preview detects it and blocks default rollback until override
     tr.seo_entities_store[("product", 501)]["meta_title"] = "Manuellt ändrad i wp-admin"
     prev_drift = svc.preview_rollback("mock-staging", seo_row["change_id"], actor="oscar", bridge_client=bc)
     assert prev_drift["drift_detected"] is True
     assert "meta_title" in prev_drift["drift_note"]
+    assert prev_drift["can_rollback"] is False
+    assert prev_drift["block_reason"] == "PostChangeDriftDetected"
+
+    blocked_drift = svc.execute_rollback(
+        "mock-staging",
+        seo_row["change_id"],
+        actor="oscar",
+        expected_before_sha256=seo_row["before_sha256"],
+        bridge_client=bc,
+    )
+    assert blocked_drift.ok is False
+    assert blocked_drift.data["error_class"] == "PostChangeDriftDetected"
 
     # AZOM_SEO_KILL blocks preview and execute_rollback
     monkeypatch.setenv("AZOM_SEO_KILL", "1")
@@ -327,12 +339,13 @@ def test_rollback_service_seo_meta_and_media_alt_and_kill_switch(
     assert rb_killed.data["error_class"] == "SeoKillSwitchActive"
     monkeypatch.delenv("AZOM_SEO_KILL", raising=False)
 
-    # Execute seo_meta rollback -> restores original values on bridge
+    # Execute seo_meta rollback with explicit Oscar drift override -> restores original values on bridge
     rb_seo = svc.execute_rollback(
         "mock-staging",
         seo_row["change_id"],
         actor="oscar",
         expected_before_sha256=seo_row["before_sha256"],
+        allow_drift_override=True,
         bridge_client=bc,
     )
     assert rb_seo.ok is True

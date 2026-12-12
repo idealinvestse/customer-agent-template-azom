@@ -117,13 +117,13 @@ def test_arg_normalizer_and_active_theme_tree_fallback(tmp_path: Path, monkeypat
     (theme_dir / "style.css").write_text("/* Theme Name: Azom Child\nTemplate: parent-base\n*/\n", encoding="utf-8")
     (theme_dir / "woocommerce" / "checkout" / "thankyou.php").write_text("<?php\n", encoding="utf-8")
 
-    # 1. wp_template_hierarchy path -> woo_checkout + order-received
+    # 1. wp_template_hierarchy path -> woo_order_confirmation + order-received
     hier_args = normalize_tool_arguments(
         "wp_template_hierarchy",
         {"path": "/checkout/order-received/"},
         TOOL_REGISTRY["wp_template_hierarchy"].schema,
     )
-    assert hier_args == {"slug": "order-received", "context": "woo_checkout"}
+    assert hier_args == {"slug": "order-received", "context": "woo_order_confirmation"}
 
     # 2. wp_list_component_tree alias dir -> path + omitting kind/slug uses active theme
     tree_args = normalize_tool_arguments(

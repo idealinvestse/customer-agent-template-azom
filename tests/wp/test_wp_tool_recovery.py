@@ -455,14 +455,19 @@ def test_file_loop_allows_bounded_recovery_retries_without_burning_main_budget(
     svc = _service(tmp_path, monkeypatch)
     tools = WpAgentTools(svc)
 
-    # 4 recoverable errors (SiteRequired x2, InvalidToolArguments x2) + 16 successful calls
+    from ecom_ops.wp_ops.playbooks import PLAYBOOK_TOPICS
+
+    # 4 recoverable errors (SiteRequired x2, InvalidToolArguments x2) + 16 distinct successful calls
     seq: list[str] = [
         _call("wp_fetch_page_html", {}),  # SiteRequired (retry 1)
         _call("wp_fetch_page_html", {}),  # SiteRequired (retry 2)
         _call("wp_playbook", {"topic": "child_theme_edit", "bogus": 1}),  # InvalidToolArguments (retry 3)
         _call("wp_playbook", {"topic": "child_theme_edit", "bogus": 2}),  # InvalidToolArguments (retry 4)
     ]
-    seq.extend(_call("wp_playbook", {"topic": "child_theme_edit"}) for _ in range(FILE_LOOP_MAX_CALLS))
+    seq.extend(
+        _call("wp_playbook", {"topic": PLAYBOOK_TOPICS[i % len(PLAYBOOK_TOPICS)]})
+        for i in range(FILE_LOOP_MAX_CALLS)
+    )
     seq.append("Alla 16 lyckade anrop hann köras trots 4 återhämtningar.")
     responses = iter(seq[1:])
 

@@ -95,7 +95,7 @@ def test_systemd_backup_and_retention_and_dashboard_hardening() -> None:
     assert daily.index("Environment=AZOM_USE_MOCK=0") < daily.index("EnvironmentFile=-/opt/azom-agent/.env")
 
     shop_intel = (sdir / "azom-shop-intel.service").read_text(encoding="utf-8")
-    assert "ExecStart=/opt/azom-agent/bin/shop-intel.sh" in shop_intel
+    assert "ExecStart=/bin/bash /opt/azom-agent/bin/shop-intel.sh" in shop_intel
     assert "EnvironmentFile=-/opt/azom-agent/.env" in shop_intel
     assert shop_intel.index("Environment=AZOM_USE_MOCK=0") < shop_intel.index("EnvironmentFile=-/opt/azom-agent/.env")
 

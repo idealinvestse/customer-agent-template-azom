@@ -559,10 +559,11 @@ def test_sanitize_tool_timings_ms_enforces_zero_pii_and_cap() -> None:
             "url": "https://secret.example.com/token=abc",
             "args": {"email": "customer@example.com"},
         }
-        for _ in range(30)
+        for _ in range(50)
     ]
     cleaned = _sanitize_tool_timings_ms(raw)
-    assert len(cleaned) == 20
+    assert len(cleaned) == 40
+    assert len(_sanitize_tool_timings_ms(raw, max_items=20)) == 20
     assert set(cleaned[0].keys()) == {"tool", "ms", "ok", "error_class", "cached"}
     assert cleaned[0]["ms"] == 313
     assert cleaned[0]["cached"] is True

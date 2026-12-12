@@ -347,7 +347,7 @@ def test_woo_thankyou_audit_passes_when_hook_present() -> None:
 
 
 def test_playbooks_cover_funnelkit_and_conversion_tracking_without_topic_drift() -> None:
-    assert len(PLAYBOOK_TOPICS) == 25
+    assert len(PLAYBOOK_TOPICS) == 27
     matched = select_playbooks(
         "Bygg en ny WooCommerce tacksida på azom-dk med FunnelKit och koppla GA4, Google Ads och Meta Pixel"
     )

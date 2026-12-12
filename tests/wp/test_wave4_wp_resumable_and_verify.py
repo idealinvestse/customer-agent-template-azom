@@ -503,7 +503,7 @@ def test_budget_stops_populate_stop_reason_completed_tools_and_resume_cue(
     monkeypatch.setattr(agent_tools, "FILE_LOOP_MAX_CALLS", 2)
     calls_iter = iter(
         [
-            (_call("wp_list_products", {"site_id": "mock-shop", "limit": 1}), 0.0),
+            (_call("wp_list_products", {"site_id": "mock-shop", "limit": 2}), 0.0),
             (_call("wp_list_pages", {"site_id": "mock-shop", "per_page": 1}), 0.0),
             ("Sammanfattning efter anropsgräns.", 0.0),
         ]
@@ -547,9 +547,9 @@ def test_budget_stops_populate_stop_reason_completed_tools_and_resume_cue(
 def test_locked_contracts_preserved(monkeypatch: pytest.MonkeyPatch) -> None:
     assert FILE_LOOP_MAX_SECONDS == 60.0
     assert len(WP_TOOL_SCHEMAS) == 18
-    assert len(TOOL_REGISTRY) == 88
-    assert len(PARALLEL_SAFE_TOOLS) == 53
-    assert len(READ_ONLY_TOOLS) == 53
+    assert len(TOOL_REGISTRY) == 112
+    assert len(PARALLEL_SAFE_TOOLS) == 73
+    assert len(READ_ONLY_TOOLS) == 73
     assert len(WP_TOOL_GUIDE) <= 7000
 
     monkeypatch.setenv("AZOM_USE_MOCK", "1")
