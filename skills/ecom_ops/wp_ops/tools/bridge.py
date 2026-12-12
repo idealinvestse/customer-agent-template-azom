@@ -620,7 +620,11 @@ def handle_staging_status(
     verify_live_calls = False
     if verify_plan_id:
         ver_res = tools.service.verify_deployment(
-            site_id, verify_plan_id, target=verify_target, actor=ctx.actor
+            site_id,
+            verify_plan_id,
+            target=verify_target,
+            actor=ctx.actor,
+            allow_cache_flush=False,
         )
         v_raw = dict(ver_res.data or {})
         verify_live_calls = bool(v_raw.get("live_calls"))
@@ -651,6 +655,7 @@ def handle_staging_status(
                 "canary_failures": [
                     short_text(x, 64) for x in (v_raw.get("canary_failures") or [])[:6] if x
                 ],
+                "cache_flush_recommended": bool(v_raw.get("cache_flush_recommended")),
                 "page_status": short_text(v_raw.get("page_status"), 24),
                 "page_http_status": v_raw.get("page_http_status"),
                 "page_check_status": short_text(v_raw.get("page_check_status"), 32),
@@ -708,9 +713,127 @@ def handle_staging_status(
     )
 
 
+def staging_push_readiness(
+    service: Any,
+    site_obj: Any,
+    *,
+    site_lookup: Any = None,
+) -> dict[str, Any]:
+    """Return zero-network staging push readiness truth for ``site_obj``."""
+    from ecom_ops.integrations.wp.bridge_client import (
+        bridge_client_for_site,
+        bridge_enabled,
+        bridge_secret_env_name,
+    )
+    from ecom_ops.runtime_env import staging_deploy_enabled
+    from ecom_ops.wp_ops.config import is_mock_mode
+    from ecom_ops.wp_ops.registry import load_sites, site_by_id
+
+    if site_obj is None:
+        return {
+            "staging_ready": False,
+            "staging_deploy_enabled": staging_deploy_enabled(),
+            "staging_mirror_state": "unknown",
+            "staging_site_id": "",
+            "staging_url": "",
+            "missing_reason": "unknown_site",
+        }
+    mock_mode = is_mock_mode()
+    env = str(getattr(site_obj, "environment", "") or "").strip().lower()
+    stg_obj: Any = None
+    if env == "staging":
+        stg_obj = site_obj
+    elif env == "production" and getattr(site_obj, "staging_site_id", ""):
+        stg_id_ref = str(site_obj.staging_site_id)
+        if callable(site_lookup):
+            try:
+                cand = site_lookup(stg_id_ref)
+                if cand is not None and str(getattr(cand, "environment", "") or "").strip().lower() == "staging":
+                    stg_obj = cand
+            except Exception:
+                stg_obj = None
+        if stg_obj is None:
+            try:
+                sites = load_sites(
+                    getattr(service, "registry_path", None),
+                    data_dir=getattr(service, "data_dir", None),
+                )
+                cand = site_by_id(sites, stg_id_ref)
+                if cand is not None and str(cand.environment or "").strip().lower() == "staging":
+                    stg_obj = cand
+            except Exception:
+                stg_obj = None
+
+    stg_id = stg_obj.id if stg_obj is not None else ""
+    stg_url = str(stg_obj.canonical_url or "") if stg_obj is not None else ""
+    deploy_flag = True if mock_mode else staging_deploy_enabled()
+
+    if mock_mode:
+        paired = stg_obj is not None
+        return {
+            "staging_ready": paired,
+            "staging_deploy_enabled": True,
+            "staging_mirror_state": "mock" if paired else "unpaired",
+            "staging_site_id": stg_id,
+            "staging_url": stg_url,
+            "missing_reason": "" if paired else "unpaired",
+        }
+
+    if stg_obj is None:
+        return {
+            "staging_ready": False,
+            "staging_deploy_enabled": deploy_flag,
+            "staging_mirror_state": "unpaired",
+            "staging_site_id": "",
+            "staging_url": "",
+            "missing_reason": "unpaired",
+        }
+
+    if not bridge_enabled():
+        return {
+            "staging_ready": False,
+            "staging_deploy_enabled": deploy_flag,
+            "staging_mirror_state": "unprovisioned",
+            "staging_site_id": stg_id,
+            "staging_url": stg_url,
+            "missing_reason": "bridge_disabled",
+        }
+
+    stg_bc = bridge_client_for_site(stg_obj)
+    if stg_bc is None:
+        return {
+            "staging_ready": False,
+            "staging_deploy_enabled": deploy_flag,
+            "staging_mirror_state": "unprovisioned",
+            "staging_site_id": stg_id,
+            "staging_url": stg_url,
+            "missing_reason": f"missing_staging_bridge_secret:{bridge_secret_env_name(stg_obj.id)}",
+        }
+
+    if not deploy_flag:
+        return {
+            "staging_ready": False,
+            "staging_deploy_enabled": False,
+            "staging_mirror_state": "configured",
+            "staging_site_id": stg_id,
+            "staging_url": stg_url,
+            "missing_reason": "staging_deploy_disabled",
+        }
+
+    return {
+        "staging_ready": True,
+        "staging_deploy_enabled": True,
+        "staging_mirror_state": "configured",
+        "staging_site_id": stg_id,
+        "staging_url": stg_url,
+        "missing_reason": "",
+    }
+
+
 __all__ = [
     "handle_bridge_health",
     "handle_change_history",
     "handle_list_translations",
     "handle_staging_status",
+    "staging_push_readiness",
 ]

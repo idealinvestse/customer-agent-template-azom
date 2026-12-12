@@ -126,6 +126,7 @@ PRODUCT_EDIT_LIMITS: dict[str, int] = {
     "title": 200,
     "short_description": 2000,
     "description": 8000,
+    "display_price_text": 64,
     "price": 64,
     "regular_price": 64,
     "sale_price": 64,

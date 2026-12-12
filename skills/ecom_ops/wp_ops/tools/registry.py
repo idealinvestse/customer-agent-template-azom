@@ -1,4 +1,4 @@
-"""Declarative WordPress agent tool registry (single source of truth for all 88 tools).
+"""Declarative WordPress agent tool registry (single source of truth for all 100 tools).
 
 Every WordPress tool registers a frozen :class:`ToolSpec` via :func:`register_tool`.
 Schemas, tool-name sets, labels, capability groups, and outcome formatters are all
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import importlib
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal
@@ -230,6 +231,8 @@ _DOMAIN_MODULES = (
     "ecom_ops.wp_ops.tools.seo",
     "ecom_ops.wp_ops.tools.shop_intel",
     "ecom_ops.wp_ops.tools.i18n",
+    "ecom_ops.wp_ops.tools.woo_dev",
+    "ecom_ops.wp_ops.tools.woo_runtime_tools",
 )
 
 
@@ -295,6 +298,16 @@ _PARALLEL_SAFE_TOOL_NAMES: frozenset[str] = frozenset(
         "wp_i18n_status",
         "wp_i18n_verify_staging",
         "wp_i18n_scan_assets",
+        "wp_resolve_render_context",
+        "wp_inspect_page_builder",
+        "wc_inspect_checkout_flow",
+        "wc_inspect_product_layout",
+        "wc_inspect_active_hooks",
+        "wc_build_order_fixture",
+        "wc_render_order_confirmation",
+        "wc_test_purchase_flow",
+        "wp_compare_rendered_changes",
+        "wp_verify_deploy_coverage",
     }
 )
 for _ps_name in _PARALLEL_SAFE_TOOL_NAMES:
@@ -406,6 +419,165 @@ def export_openai_tools(
     ]
 
 
+_TOOL_SEARCH_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "produkt": ("product", "catalog", "woo", "pris", "price"),
+    "product": ("produkt", "woo", "catalog", "price", "stock"),
+    "pris": ("price", "regular_price", "sale_price", "product"),
+    "lager": ("stock", "stock_quantity", "stock_status", "product"),
+    "tema": ("theme", "template", "css", "style", "child"),
+    "theme": ("tema", "template", "css", "style", "child"),
+    "mobil": ("viewport", "mobile", "preview", "css", "inspect"),
+    "sida": ("page", "landing", "template", "draft", "preview"),
+    "page": ("sida", "landing", "template", "draft", "preview"),
+    "plugin": ("tillägg", "mu_plugin", "inventory", "diagnostics", "autoupdate"),
+    "tillägg": ("plugin", "mu_plugin", "inventory", "diagnostics"),
+    "seo": ("meta", "redirect", "schema", "media", "alt", "vendor", "link"),
+    "staging": ("mirror", "safety", "verify", "parity", "promotion"),
+    "kassa": ("checkout", "cart", "canary", "woo", "order"),
+    "översättning": ("i18n", "translate", "dansk", "danish", "lokalisering"),
+    "lokalisering": ("i18n", "translate", "danish", "dansk"),
+    "thankyou": ("order", "confirmation", "tacksida", "hook", "checkout"),
+    "tacksida": ("thankyou", "order", "confirmation", "hook", "fixture"),
+    "takkeside": ("thankyou", "order", "confirmation", "hook"),
+    "hook": ("hooks", "action", "filter", "extension", "thankyou"),
+    "hooks": ("hook", "action", "filter", "extension"),
+    "fixture": ("sample", "order", "synthetic", "test"),
+    "coverage": ("deploy", "verify", "preview", "product"),
+    "block": ("template", "gutenberg", "fse", "order-confirmation"),
+}
+
+
+def list_tool_capabilities(*, read_only_only: bool = False) -> list[dict[str, Any]]:
+    """Return structured capability groups and available registered tools."""
+    out: list[dict[str, Any]] = []
+    for cap, names in TOOL_CAPABILITIES.items():
+        tools_meta: list[dict[str, Any]] = []
+        ro_count = 0
+        for name in names:
+            spec = TOOL_REGISTRY.get(name)
+            if spec is None or not spec.expose_to_llm:
+                continue
+            if spec.read_only:
+                ro_count += 1
+            if read_only_only and not spec.read_only:
+                continue
+            tools_meta.append(
+                {
+                    "name": spec.name,
+                    "label": spec.label,
+                    "read_only": spec.read_only,
+                    "parallel_safe": spec.parallel_safe,
+                }
+            )
+        out.append(
+            {
+                "capability": cap,
+                "tool_count": len(tools_meta),
+                "read_only_count": ro_count,
+                "tools": tools_meta,
+            }
+        )
+    return out
+
+
+def find_registered_tools(
+    query: str,
+    *,
+    capability: str | None = None,
+    read_only_only: bool = False,
+    limit: int = 12,
+) -> list[dict[str, Any]]:
+    """Rank registered WP/Woo/SEO/i18n tools matching a free-text subproblem query."""
+    clean_cap = str(capability or "").strip().lower()
+    raw_tokens = [
+        tok
+        for tok in re.findall(r"[a-zåäö0-9_]{2,}", str(query or "").lower())
+        if tok
+    ]
+    expanded_tokens: set[str] = set(raw_tokens)
+    for tok in raw_tokens:
+        expanded_tokens.update(_TOOL_SEARCH_SYNONYMS.get(tok, ()))
+
+    scored: list[tuple[int, str, dict[str, Any]]] = []
+    for spec in TOOL_REGISTRY.values():
+        if not spec.expose_to_llm:
+            continue
+        if read_only_only and not spec.read_only:
+            continue
+        if clean_cap and spec.capability_group != clean_cap:
+            continue
+        props = spec.schema.get("properties") if isinstance(spec.schema, dict) else {}
+        prop_text = " ".join(
+            f"{k} {str((v or {}).get('description') or '')}"
+            for k, v in (props.items() if isinstance(props, dict) else ())
+        )
+        haystack = f"{spec.name} {spec.capability_group} {spec.label} {spec.short_label} {prop_text}".lower()
+        score = 0
+        for tok in raw_tokens:
+            if tok in spec.name.lower():
+                score += 5
+            elif tok in spec.label.lower() or tok in spec.capability_group.lower():
+                score += 3
+            elif tok in haystack:
+                score += 2
+        for syn in expanded_tokens - set(raw_tokens):
+            if syn in spec.name.lower():
+                score += 2
+            elif syn in haystack:
+                score += 1
+        if score <= 0 and raw_tokens:
+            continue
+        req = list(spec.schema.get("required") or []) if isinstance(spec.schema, dict) else []
+        scored.append(
+            (
+                score,
+                spec.name,
+                {
+                    "name": spec.name,
+                    "capability_group": spec.capability_group,
+                    "label": spec.label,
+                    "read_only": spec.read_only,
+                    "parallel_safe": spec.parallel_safe,
+                    "mutates_workspace": spec.mutates_workspace,
+                    "required_args": req,
+                },
+            )
+        )
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    capped = max(1, min(int(limit), 30))
+    return [row for _, _, row in scored[:capped]]
+
+
+def get_registered_tool_schema(tool_name: str) -> dict[str, Any] | None:
+    """Return full schema, capability, flags, and example (when available) for ``tool_name``."""
+    clean_name = str(tool_name or "").strip()
+    spec = TOOL_REGISTRY.get(clean_name)
+    if spec is None or not spec.expose_to_llm:
+        return None
+    example: dict[str, Any] | None = None
+    try:
+        from ecom_ops.wp_ops.tools.arg_normalizer import _CURATED_EXAMPLES
+
+        raw_ex = _CURATED_EXAMPLES.get(clean_name)
+        if isinstance(raw_ex, dict):
+            example = copy.deepcopy(raw_ex)
+    except Exception:
+        example = None
+    return {
+        "name": spec.name,
+        "group": spec.group,
+        "capability_group": spec.capability_group,
+        "label": spec.label,
+        "short_label": spec.short_label,
+        "read_only": spec.read_only,
+        "parallel_safe": spec.parallel_safe,
+        "mutates_workspace": spec.mutates_workspace,
+        "requires_site": spec.requires_site,
+        "parameters": copy.deepcopy(spec.schema),
+        "example_arguments": example,
+    }
+
+
 __all__ = [
     "ALL_FILE_TOOLS",
     "DEEP_PHASE_TOOLS",
@@ -433,6 +605,9 @@ __all__ = [
     "count_outcome",
     "default_outcome",
     "export_openai_tools",
+    "find_registered_tools",
+    "get_registered_tool_schema",
+    "list_tool_capabilities",
     "plan_id_outcome",
     "read_budget_outcome",
     "register_tool",

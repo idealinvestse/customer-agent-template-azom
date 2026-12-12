@@ -1111,6 +1111,7 @@ def _execute_file_tool_step(
     timeout_s: float | None = None,
     cache_hit_out: list[bool] | None = None,
     timed_out_out: list[bool] | None = None,
+    on_tool_executed: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> tuple[ToolOutput, float]:
     """Authorize, optionally serve from within-turn cache, execute with bounded timeout, and account for one file tool."""
     if name != "wp_playbook":
@@ -1233,6 +1234,11 @@ def _execute_file_tool_step(
         counted_as_recovery=counted_as_recovery,
         skip_read_charge=skip_read_charge,
     )
+    if on_tool_executed is not None and raw_ok and isinstance(output.data, dict):
+        try:
+            on_tool_executed(name, dict(output.data))
+        except Exception as exc:
+            logger.debug("on_tool_executed callback failed (%s)", type(exc).__name__)
     return output, elapsed
 
 
@@ -1299,6 +1305,7 @@ def run_bounded_file_tool_loop(
     loop_profile: str | None = None,
     task_scratchpad: dict[str, Any] | None = None,
     vision_capable: bool = False,
+    on_tool_executed: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> ToolLoopResult:
     """Run file, workspace, and WP read tools (with parallel batching) in one bounded turn."""
     content = initial_content or ""
@@ -1682,6 +1689,11 @@ def run_bounded_file_tool_loop(
         ok_flag = output.data.get("ok") is True
         if ok_flag:
             loop_state.record_completed(cname)
+            if on_tool_executed is not None and isinstance(output.data, dict):
+                try:
+                    on_tool_executed(cname, dict(output.data))
+                except Exception as exc:
+                    logger.debug("on_tool_executed callback failed (%s)", type(exc).__name__)
             if cname in {"wp_read_theme_plugin_file", "wp_workspace_read_file"}:
                 rel_read = output.data.get("path") or cargs.get("path")
                 if isinstance(rel_read, str) and rel_read.strip():

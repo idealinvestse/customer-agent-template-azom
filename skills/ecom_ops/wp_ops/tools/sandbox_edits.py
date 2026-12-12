@@ -10,9 +10,11 @@ from ecom_ops.rbac import AccessDenied, Permission, require_permission, resolve_
 from ecom_ops.wp_ops.file_policy import is_safe_pure_css_file
 from ecom_ops.wp_ops.html_sanitize import UNSAFE_PRODUCT_HTML_RE, sanitize_page_draft_html
 from ecom_ops.wp_ops.review_workspace import ReviewError
+from ecom_ops.wp_ops.tools.bridge import staging_push_readiness
 from ecom_ops.wp_ops.tools.registry import register_tool
 from ecom_ops.wp_ops.tools.types import (
     FILE_PATH_RE,
+    FILE_SHA_RE,
     PAGE_DRAFT_FILE,
     PAGE_DRAFT_MAX_CSS_BYTES,
     PAGE_DRAFT_MAX_HTML_BYTES,
@@ -26,7 +28,6 @@ from ecom_ops.wp_ops.tools.types import (
 from ecom_ops.wp_ops.tools.validation import error_payload, short_text
 from ecom_ops.wp_ops.tools.workspace_io import (
     read_workspace_json,
-    staging_push_readiness,
     upsert_workspace_json,
 )
 
@@ -56,14 +57,45 @@ def _page_draft_outcome(data: dict[str, Any], _reads: int | None) -> str:
             "plan_id": {"type": "string", "description": "Arbetsyte-ID på formatet 'wr-<12 hextecken>'."},
             "product_path": {"type": "string", "description": "Publik produktsökväg (t.ex. '/produkt/carplay-adapter/')."},
             "product_id": {"type": ["integer", "string"], "description": "Valfritt WooCommerce produkt-ID (positivt heltal)."},
-            "title": {"type": "string", "description": "Ny produkttitel (max 200 tecken)."},
-            "short_description": {"type": "string", "description": "Ny kort beskrivning/HTML (max 2000 tecken)."},
-            "description": {"type": "string", "description": "Ny fullständig produktbeskrivning/HTML (max 8000 tecken)."},
-            "price": {"type": "string", "description": "Nytt visningspris i textform (max 64 tecken)."},
-            "regular_price": {"type": "string", "description": "Nytt ordinarie pris i textform (max 64 tecken)."},
-            "sale_price": {"type": "string", "description": "Nytt kampanjpris i textform (max 64 tecken)."},
-            "button_text": {"type": "string", "description": "Ny köpknappstext (max 120 tecken)."},
-            "badge_text": {"type": "string", "description": "Ny badge-/etikettext (max 120 tecken)."},
+            "title": {"type": "string", "description": "Ny produkttitel (Produktdata i WooCommerce, max 200 tecken)."},
+            "short_description": {"type": "string", "description": "Ny kort beskrivning/HTML (Produktdata i WooCommerce, max 2000 tecken)."},
+            "description": {"type": "string", "description": "Ny fullständig produktbeskrivning/HTML (Produktdata i WooCommerce, max 8000 tecken)."},
+            "display_price_text": {
+                "type": "string",
+                "description": (
+                    "Endast visuellt visningspris i förhandsvisning (max 64 tecken). "
+                    "Ändrar ALDRIG WooCommerce regular_price — kräver woocommerce_get_price_html-hook via wp_workspace_hook_extension för deploy."
+                ),
+            },
+            "price": {
+                "type": "string",
+                "description": (
+                    "Äldre alias för visuellt visningspris i sandbox-förhandsvisning (max 64 tecken). "
+                    "Ändrar ALDRIG WooCommerce regular_price vid deploy; använd regular_price/sale_price för verklig prisändring."
+                ),
+            },
+            "regular_price": {
+                "type": "string",
+                "description": "KOMMERSIELL PRISÄNDRING: Nytt verkligt ordinarie pris i WooCommerce (max 64 tecken).",
+            },
+            "sale_price": {
+                "type": "string",
+                "description": "KOMMERSIELL KAMPANJPRISÄNDRING: Nytt verkligt kampanjpris i WooCommerce (max 64 tecken).",
+            },
+            "button_text": {
+                "type": "string",
+                "description": (
+                    "Design-/UI-overlay för köpknappstext i förhandsvisning (max 120 tecken). "
+                    "Kräver deploybar hook/mall (t.ex. wp_workspace_hook_extension preset='product_button_text') före staging/prod."
+                ),
+            },
+            "badge_text": {
+                "type": "string",
+                "description": (
+                    "Design-/UI-overlay för badge-/etikettext i förhandsvisning (max 120 tecken). "
+                    "Kräver deploybar hook/mall (t.ex. wp_workspace_hook_extension preset='product_badge') före staging/prod."
+                ),
+            },
             "replacements": {
                 "type": "array",
                 "minItems": 1,
@@ -180,8 +212,8 @@ def handle_workspace_product_edit(
     if not updates:
         err = error_payload("InvalidToolArguments")
         err["hint"] = (
-            "Ange minst ett ändringsfält (title, short_description, description, price, "
-            "regular_price, sale_price, button_text, badge_text eller replacements)."
+            "Ange minst ett ändringsfält (title, short_description, description, regular_price, "
+            "sale_price, display_price_text, price, button_text, badge_text eller replacements)."
         )
         return ToolOutput(err, site_id)
 
@@ -254,6 +286,22 @@ def handle_workspace_product_edit(
 
     wdata = dict(write_res.data or {})
     updated_fields = sorted(updates.keys())
+    from ecom_ops.wp_ops.woo_dev_engine import classify_product_edit_layers
+
+    edit_layers = classify_product_edit_layers(merged)
+    preview_only_fields = list(edit_layers["display_price_only"]) + list(edit_layers["design_preview_only"])
+    deploy_coverage_warning = (
+        f"OBS: Fälten {', '.join(preview_only_fields)} är enbart visuella förhandsgranskningsfält i product_edits.json "
+        "och deployas INTE automatiskt till WooCommerce REST. Lägg till motsvarande kod i arbetsytan med "
+        "wp_workspace_hook_extension och verifiera med wp_verify_deploy_coverage före staging."
+        if preview_only_fields
+        else ""
+    )
+    commercial_price_warning = (
+        f"💰 KOMMERSIELL PRISÄNDRING: {', '.join(edit_layers['commercial_price'])} kommer att ändra riktigt WooCommerce-pris vid deploy."
+        if edit_layers["commercial_price_change"]
+        else ""
+    )
     site_model = tools._site_model(site_id)
     readiness = staging_push_readiness(
         tools.service,
@@ -271,35 +319,42 @@ def handle_workspace_product_edit(
             "påstå inte att 'Skicka till staging' är tillgänglig)."
         )
     )
-    return ToolOutput(
-        {
-            "ok": True,
-            "status": wdata.get("status") or "validated",
-            "plan_id": plan_id,
-            "site_id": site_id,
-            "path": PRODUCT_EDITS_FILE,
-            "product_path": clean_product_path,
-            "product_id": merged.get("product_id"),
-            "updated_fields": updated_fields,
-            "work_sha256": wdata.get("work_sha256"),
-            "base_sha256": wdata.get("base_sha256"),
-            "risk": wdata.get("risk"),
-            "staging_ready": bool(readiness.get("staging_ready")),
-            "staging_deploy_enabled": bool(readiness.get("staging_deploy_enabled")),
-            "staging_mirror_state": str(readiness.get("staging_mirror_state") or ""),
-            "review_path": f"/wp/{site_id}/reviews/{plan_id}",
-            "login_required": True,
-            "executed": False,
-            "live_calls": False,
-            "hint": (
-                f"Produktändringen är sparad i sandlådan ({plan_id}) utan skrivning till live WooCommerce. "
-                f"Kör wp_preview_page(site_id='{site_id}', plan_id='{plan_id}', path='{clean_product_path}', focus_text=...) "
-                "för att ta skärmdumpar och skapa klickbar sandbox-URL (preview_url), "
-                f"{staging_step_note}"
-            ),
-        },
-        site_id=site_id,
-    )
+    out_payload: dict[str, Any] = {
+        "ok": True,
+        "status": wdata.get("status") or "validated",
+        "plan_id": plan_id,
+        "site_id": site_id,
+        "path": PRODUCT_EDITS_FILE,
+        "product_path": clean_product_path,
+        "product_id": merged.get("product_id"),
+        "updated_fields": updated_fields,
+        "edit_layers": edit_layers,
+        "commercial_price_change": bool(edit_layers["commercial_price_change"]),
+        "preview_only_fields": preview_only_fields,
+        "work_sha256": wdata.get("work_sha256"),
+        "base_sha256": wdata.get("base_sha256"),
+        "risk": wdata.get("risk"),
+        "staging_ready": bool(readiness.get("staging_ready")),
+        "staging_deploy_enabled": bool(readiness.get("staging_deploy_enabled")),
+        "staging_mirror_state": str(readiness.get("staging_mirror_state") or ""),
+        "review_path": f"/wp/{site_id}/reviews/{plan_id}",
+        "login_required": True,
+        "executed": False,
+        "live_calls": False,
+        "hint": (
+            f"Produktändringen är sparad i sandlådan ({plan_id}) utan skrivning till live WooCommerce. "
+            f"Kör wp_preview_page(site_id='{site_id}', plan_id='{plan_id}', path='{clean_product_path}', focus_text=...) "
+            "för att ta skärmdumpar och skapa klickbar sandbox-URL (preview_url), "
+            f"{staging_step_note}"
+            + (f" {deploy_coverage_warning}" if deploy_coverage_warning else "")
+            + (f" {commercial_price_warning}" if commercial_price_warning else "")
+        ),
+    }
+    if deploy_coverage_warning:
+        out_payload["deploy_coverage_warning"] = deploy_coverage_warning
+    if commercial_price_warning:
+        out_payload["commercial_price_warning"] = commercial_price_warning
+    return ToolOutput(out_payload, site_id=site_id)
 
 
 @register_tool(
@@ -325,6 +380,39 @@ def handle_workspace_product_edit(
             "template_file": {"type": "string", "description": "Valfri relativ mallfilsökväg i temat."},
             "focus_selector": {"type": "string", "description": "Valfri CSS-selektor att fokusera vid skärmdump/inspektion."},
             "synthetic_context": {"type": "object", "description": "Valfri syntetisk noll-PII exempeldata (aldrig riktig kunddata)."},
+            "target_mode": {
+                "type": "string",
+                "enum": ["create_new", "update_existing", "review_copy"],
+                "description": (
+                    "Målläge vid deploy: 'create_new' (standard, nekar slug-kollision mot befintlig publicerad sida), "
+                    "'update_existing' (uppdaterar angivet target_page_id/befintlig sida med bevarad status/CSS) "
+                    "eller 'review_copy' (skapar separat icke-krockande utkastkopia utan att röra publicerad live-sida)."
+                ),
+            },
+            "target_page_id": {
+                "type": ["integer", "string"],
+                "description": "Befintligt WordPress-sid-ID vid target_mode='update_existing'.",
+            },
+            "expected_before_sha256": {
+                "type": "string",
+                "description": "Valfri låst 64-teckens SHA-256-hash för målsidans innehåll före uppdatering (driftlås).",
+            },
+            "preserve_existing_meta": {
+                "type": "boolean",
+                "description": "Bevara befintlig sid-CSS och sidmall vid uppdatering när fälten lämnas tomma (standard true).",
+            },
+            "clear_page_css": {
+                "type": "boolean",
+                "description": "Rensa befintlig _azom_page_css explicit vid uppdatering (standard false).",
+            },
+            "clear_page_template": {
+                "type": "boolean",
+                "description": "Rensa befintlig _wp_page_template explicit vid uppdatering (standard false).",
+            },
+            "allow_status_downgrade": {
+                "type": "boolean",
+                "description": "Tillåt uttrycklig nedgradering från publish till draft vid uppdatering (standard false).",
+            },
         },
         "required": ["plan_id", "slug", "title", "body_html"],
         "additionalProperties": False,
@@ -390,6 +478,40 @@ def handle_workspace_page_draft(
     raw_template = arguments.get("template_file", "")
     raw_focus = arguments.get("focus_selector")
     raw_ctx = arguments.get("synthetic_context")
+    raw_target_mode = arguments.get("target_mode", "create_new")
+    raw_target_page_id = arguments.get("target_page_id")
+    raw_expected_sha = arguments.get("expected_before_sha256", "")
+    preserve_existing_meta = bool(arguments.get("preserve_existing_meta", True))
+    clear_page_css = bool(arguments.get("clear_page_css", False))
+    clear_page_template = bool(arguments.get("clear_page_template", False))
+    allow_status_downgrade = bool(arguments.get("allow_status_downgrade", False))
+
+    target_mode = str(raw_target_mode or "create_new").strip().lower()
+    if target_mode not in {"create_new", "update_existing", "review_copy"}:
+        err = error_payload("InvalidToolArguments")
+        err["hint"] = "target_mode måste vara 'create_new', 'update_existing' eller 'review_copy'."
+        return ToolOutput(err, site_id)
+
+    target_page_id: int | None = None
+    if raw_target_page_id is not None and str(raw_target_page_id).strip() != "":
+        if isinstance(raw_target_page_id, bool):
+            return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+        try:
+            parsed_tid = int(raw_target_page_id)
+        except (TypeError, ValueError):
+            return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+        if parsed_tid <= 0:
+            return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+        target_page_id = parsed_tid
+
+    expected_before_sha256 = ""
+    if raw_expected_sha is not None and str(raw_expected_sha).strip() != "":
+        cand_sha = str(raw_expected_sha).strip().lower()
+        if FILE_SHA_RE.fullmatch(cand_sha) is None:
+            err = error_payload("InvalidToolArguments")
+            err["hint"] = "expected_before_sha256 måste vara en giltig 64-teckens SHA-256-hexsträng."
+            return ToolOutput(err, site_id)
+        expected_before_sha256 = cand_sha
 
     if not isinstance(raw_slug, str) or PAGE_SLUG_RE.fullmatch(raw_slug.strip().strip("/").lower()) is None:
         err = error_payload("InvalidToolArguments")
@@ -522,10 +644,19 @@ def handle_workspace_page_draft(
         "focus_selector": clean_focus or "",
         "body_html": sanitized_html,
         "page_css": page_css,
+        "target_mode": target_mode,
+        "preserve_existing_meta": preserve_existing_meta,
+        "clear_page_css": clear_page_css,
+        "clear_page_template": clear_page_template,
+        "allow_status_downgrade": allow_status_downgrade,
         "synthetic_context": synthetic_ctx,
         "synthetic_data": True,
         "contains_real_pii": False,
     }
+    if target_page_id is not None:
+        draft_obj["target_page_id"] = target_page_id
+    if expected_before_sha256:
+        draft_obj["expected_before_sha256"] = expected_before_sha256
     new_json = json.dumps(draft_obj, ensure_ascii=False, indent=2) + "\n"
     if len(new_json.encode("utf-8")) > 65536:
         err = error_payload("FileTooLarge")
@@ -551,8 +682,11 @@ def handle_workspace_page_draft(
         "page_type": raw_type,
         "shell_path": shell_path,
         "template_file": template_file,
+        "target_mode": target_mode,
         "synthetic_data": True,
     }
+    if target_page_id is not None:
+        draft_summary["target_page_id"] = target_page_id
     readiness = staging_push_readiness(
         tools.service,
         site_model,
@@ -573,9 +707,10 @@ def handle_workspace_page_draft(
     )
     thankyou_warning = (
         "OBS: page_draft.json skapar bara en fristående WP-utkast-/prototypsida — den ändrar INTE "
-        "WooCommerces live checkout/order-received-mall (t.ex. wc-order-confirmation.php) eller "
-        "GA4/Google Ads/Meta purchase-spårning. För riktig kassa-/tacksida eller spårning: "
-        "inspektera och patcha det aktiva temat med kind='theme'."
+        "WooCommerces live checkout/order-received-mall (t.ex. templates/order-confirmation.html, "
+        "wc-order-confirmation.php eller woocommerce/checkout/thankyou.php) eller GA4/Google Ads/Meta purchase-spårning. "
+        "För riktig dynamisk WooCommerce-tacksida: kör wc_inspect_checkout_flow + wp_resolve_render_context "
+        "och använd wp_workspace_block_template / wp_workspace_hook_extension + wc_test_purchase_flow."
         if is_thankyou_draft
         else ""
     )
@@ -586,6 +721,7 @@ def handle_workspace_page_draft(
         "site_id": site_id,
         "path": PAGE_DRAFT_FILE,
         "page_draft": draft_summary,
+        "target_mode": target_mode,
         "focus_selector": clean_focus,
         "work_sha256": wdata.get("work_sha256"),
         "base_sha256": wdata.get("base_sha256"),
@@ -608,6 +744,13 @@ def handle_workspace_page_draft(
     }
     if thankyou_warning:
         draft_payload["checkout_template_warning"] = thankyou_warning
+        draft_payload["recommended_dynamic_tools"] = [
+            "wc_inspect_checkout_flow",
+            "wp_resolve_render_context",
+            "wp_workspace_block_template",
+            "wp_workspace_hook_extension",
+            "wc_test_purchase_flow",
+        ]
     return ToolOutput(draft_payload, site_id=site_id)
 
 

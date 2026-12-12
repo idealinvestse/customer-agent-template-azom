@@ -31,6 +31,7 @@ from ecom_ops.wp_ops.review_workspace import (
     workspace_root,
 )
 from ecom_ops.wp_ops.static_checks import run_static_checks
+from ecom_ops.wp_ops.tools.bridge import staging_push_readiness
 from ecom_ops.wp_ops.tools.components import (
     _call_component_rest_source,
     _call_load_live_plugin_rows,
@@ -70,7 +71,6 @@ from ecom_ops.wp_ops.tools.validation import (
 from ecom_ops.wp_ops.tools.workspace_io import (
     authorize_editor_site,
     resolve_sandbox_preview_meta,
-    staging_push_readiness,
 )
 
 _SHIM_CODE_EXTS = (".php", ".phtml", ".inc", ".js", ".jsx", ".ts", ".tsx", ".mjs")

@@ -36,6 +36,8 @@ PLAYBOOK_TOPICS: tuple[str, ...] = (
     "shop_intel_security_drift",
     "i18n_market_localization",
     "i18n_staging_verification",
+    "woo_order_confirmation_dev",
+    "woo_product_page_layers",
 )
 
 PLAYBOOKS: dict[str, dict[str, Any]] = {
@@ -143,7 +145,12 @@ PLAYBOOKS: dict[str, dict[str, Any]] = {
             "wp_theme_overview",
             "wp_open_review_workspace",
             "wp_workspace_copy_woo_template",
+            "wp_workspace_block_template",
+            "wp_workspace_hook_extension",
             "wp_workspace_patch_file",
+            "wc_inspect_checkout_flow",
+            "wc_inspect_active_hooks",
+            "wc_test_purchase_flow",
             "wp_workspace_static_checks",
             "wp_workspace_run_checks",
         ],
@@ -354,7 +361,7 @@ PLAYBOOKS: dict[str, dict[str, Any]] = {
             "Vid behov av extern designinspiration i samma svar: kör web_search och hämta 1–2 topp-URL:er med web_fetch_extract (inte bara snippets — web_research_start är asynkron i bakgrunden och används i stället för djupare flerstegs-research, inte för synkrona svar i samma vända).",
             "Om uppgiften gäller en WooCommerce-tacksida eller konverteringsspårning (GA4 / Google Ads / Meta Pixel): inventera först aktiva funnel-/spårnings-/consent-plugins (t.ex. FunnelKit/funnel-builder, GTM4WP, PixelYourSite, Site Kit) via wp_shop_intel_query(domain='plugins_ecosystem') eller wp_list_components och läs även guiden woo_template_overrides innan produktionskoppling så inga köp dubbelräknas.",
             "Hämta befintliga guider och syntetisk order-/produktdata via wp_list_pages och wp_build_sample_data (noll kund-PII).",
-            "Öppna en wr-*-arbetsyta med wp_open_review_workspace(site_id=..., kind='theme', summary=...) (lämna slug tom för aktivt tema — använd aldrig kind='page' och lägg inte sidsluggen i slug) och spara sidutkastet via wp_workspace_page_draft med riktiga produktkort (<img src=\"...\">, namn, antal, pris) från line_items i wp_build_sample_data när image_url finns.",
+            "Öppna en wr-*-arbetsyta med wp_open_review_workspace(site_id=..., kind='theme', summary=...) (lämna slug tom för aktivt tema — använd aldrig kind='page' och lägg inte sidsluggen i slug) och spara fristående sidutkast via wp_workspace_page_draft (target_mode='create_new' som standard, eller 'review_copy'/'update_existing' — aldrig överskriva befintlig publicerad sida av misstag) med riktiga produktkort (<img src=\"...\">, namn, antal, pris) från line_items i wp_build_sample_data när image_url finns.",
             "Rendera fristående förhandsvisning genom att anropa wp_preview_page(plan_id=...) och utelämna path (eller använd publik shell_path som '/').",
             "Kör wp_workspace_run_checks(site_id=..., plan_id=...) efter förhandsvisningen så att status blir tests_passed och knappen 'Skicka till staging' låses upp.",
             "Presentera skärmbilder och interaktiv sandbox-länk innan planen skickas till staging-kopian för mänsklig granskning.",
@@ -719,6 +726,85 @@ PLAYBOOKS: dict[str, dict[str, Any]] = {
             "Ta aldrig bort staging-guard eller Basic Auth innan Oscar och Jonatan verifierat staging manuellt.",
         ],
     },
+    "woo_order_confirmation_dev": {
+        "topic": "woo_order_confirmation_dev",
+        "title": "Dynamisk WooCommerce-tacksida (FSE-blockmall, hooks & 10-scenariers köpflödestest)",
+        "summary": (
+            "Bygg och verifiera dynamiska WooCommerce orderbekräftelse-/tacksidor (order-received) med "
+            "rätt render-motor (FSE templates/order-confirmation.html, klassisk woocommerce/checkout/thankyou.php "
+            "eller WP hook-tillägg) och 10 isolerade köpflödesscenarier utan betalnings-, e-post- eller spårningsbiverkningar."
+        ),
+        "steps": [
+            "Anropa wp_resolve_render_context(path='/checkout/order-received/'), wp_inspect_page_builder, wp_runtime_inspect, wc_inspect_checkout_flow samt wc_inspect_active_hooks för att se om sajten kör klassiskt PHP-tema, FSE-blockmall eller FunnelKit (och vilka konverteringshooks som faktisk körs).",
+            "Bygg aldrig live-tacksidan som statisk page_draft.json — använd wp_workspace_block_template(template_name='order-confirmation') i blockteman, wp_workspace_copy_woo_template('woocommerce/checkout/thankyou.php') med bevarad do_action('woocommerce_thankyou', $order->get_id()) i klassiska teman, och wp_workspace_hook_extension(preset='thankyou_sections') för mutationsfria dynamiska sektioner (köpta produkter, dynamisk leveranstid, produktbundna monteringsguider, tillbehör i lager, support).",
+            "Skapa syntetiska ordrar via wc_build_order_fixture / wc_runtime_create_order och verifiera riktig PHP-rendering med wp_runtime_trace_hooks, wc_runtime_render_confirmation och hela 10-scenariersmatrisen wc_test_purchase_flow (betald, väntande, misslyckad, ogiltig nyckel m.fl.).",
+            "Kör Chrome CDP responsivitet-/interaktionstest (wp_browser_interact över 360..1920 px, wp_browser_console, wp_visual_regression), wp_verify_deploy_coverage, wp_verify_acceptance_criteria, wp_workspace_static_checks och wp_workspace_run_checks innan staging-push (använd wp_runtime_diagnose vid fel och wp_runtime_reset vid omstart); jämför oberoende underlag via wp_compare_rendered_changes genom staging och produktionspromovering.",
+        ],
+        "tools": [
+            "wp_resolve_render_context",
+            "wp_inspect_page_builder",
+            "wc_inspect_checkout_flow",
+            "wc_inspect_active_hooks",
+            "wp_runtime_inspect",
+            "wp_runtime_trace_hooks",
+            "wp_workspace_block_template",
+            "wp_workspace_hook_extension",
+            "wc_build_order_fixture",
+            "wc_runtime_create_order",
+            "wc_runtime_render_confirmation",
+            "wc_render_order_confirmation",
+            "wc_test_purchase_flow",
+            "wp_browser_interact",
+            "wp_browser_console",
+            "wp_visual_regression",
+            "wp_verify_deploy_coverage",
+            "wp_verify_acceptance_criteria",
+            "wp_runtime_diagnose",
+            "wp_runtime_reset",
+            "wp_compare_rendered_changes",
+            "wp_workspace_static_checks",
+            "wp_workspace_run_checks",
+        ],
+        "anti_patterns": [
+            "Ersätt aldrig /checkout/order-received/ med en statisk page_draft.json — det visar statiska exempelordrar till riktiga kunder eller påverkar aldrig live WooCommerce.",
+            "Kommentera aldrig bort eller utelämna do_action('woocommerce_thankyou', $order->get_id()) och mutera aldrig orderdata ($order->save()/update_meta_data()) under tacksidans rendering.",
+            "Använd aldrig riktig kund-PII i testfixturer och rapportera aldrig statisk textkontroll som exekverad PHP-verifiering eller kopierad förhandsvisning som oberoende produktionsjämförelse.",
+        ],
+    },
+    "woo_product_page_layers": {
+        "topic": "woo_product_page_layers",
+        "title": "WooCommerce produktsida: strikt 3-lagersseparation, obligatoriskt scope & 100 % deploy-täckning",
+        "summary": (
+            "Separera alltid produktsidor i tre tydliga lager: (1) WooCommerce produktdata & kommersiellt pris "
+            "(regular_price/sale_price), (2) tema-/hook-baserad layout & visuell UI-text (köpknapp, badge, visningspris), "
+            "och (3) villkorlig affärslogik (kompatibilitetsruta, relaterat tillbehör) med obligatorisk produktavgränsning (scope)."
+        ),
+        "steps": [
+            "Inspektera produktsidan och aktiva produkt-hooks med wc_inspect_product_layout och wc_inspect_active_hooks(hook_filter='product').",
+            "Separera ändringar tydligt: lägg namn/beskrivning/lager samt kommersiella prisändringar (regular_price/sale_price) i wp_workspace_product_edit — blanda aldrig ihop med visuellt visningspris (display_price_text).",
+            "Ange alltid explicit scope (single_product, product_variation, selected_products, product_category eller global) när du skapar produktkomponenter via wp_workspace_hook_extension(preset='product_button_text'|'product_badge'|'product_display_price'|'product_compatibility_box'|'conditional_upsells') — globala hooks kräver separat uttryckligt godkännande.",
+            "Verifiera i PHP-sandlåda mot både målprodukt och opåverkad kontrollprodukt med wc_runtime_test_product, kör wp_verify_change_scope, wp_browser_interact, wp_verify_deploy_coverage (100 % kopplad kod/värde) och wp_verify_acceptance_criteria innan staging.",
+        ],
+        "tools": [
+            "wc_inspect_product_layout",
+            "wc_inspect_active_hooks",
+            "wp_workspace_product_edit",
+            "wp_workspace_hook_extension",
+            "wp_workspace_block_template",
+            "wc_runtime_test_product",
+            "wp_browser_interact",
+            "wp_verify_change_scope",
+            "wp_verify_deploy_coverage",
+            "wp_verify_acceptance_criteria",
+            "wp_runtime_diagnose",
+            "wp_compare_rendered_changes",
+            "wp_workspace_run_checks",
+        ],
+        "anti_patterns": [
+            "Skicka aldrig ett visuellt visningspris (price/display_price_text) i tro att det ändrar eller ska ändra WooCommerce regular_price i kassan.",
+            "Skicka aldrig button_text, badge_text eller replacements i product_edits.json till staging utan motsvarande hook- eller temafil — då tappar produktionssajten ändringar som syntes i förhandsgranskningen.",
+        ],
+    },
 }
 
 _MIN_MATCH_SCORE = 2
@@ -870,6 +956,18 @@ _TOPIC_RULES: dict[str, tuple[tuple[re.Pattern[str], int], ...]] = {
         (re.compile(r"\b(?:bokm[åa]lsl[äa]ck\w*|norsk\w*\s+l[äa]ck\w*|parity_norwegian_leak|restl[äa]ck\w*|readiness_score|media_localization_manifest)\b", re.I), 5),
         (re.compile(r"\b(?:(?:verifiera|kontrollera|granska)\s+(?:dansk\w*|staging\.azom\.dk|lokalisering\w*)|retranslate_flagged|scan-assets)\b", re.I), 6),
         (re.compile(r"\b(?:kvarvarande\s+(?:nok|azom\.no|norsk\w*)|ol[öo]sta\s+(?:k[äa]ll)?l[äa]nkar|unresolved_source_links|lanseringsklar\w*\s+dk|dk\s+readiness)\b", re.I), 5),
+    ),
+    "woo_order_confirmation_dev": (
+        (re.compile(r"wc_inspect_checkout_flow|wc_render_order_confirmation|wc_test_purchase_flow|wp_workspace_block_template|order-confirmation\.html|woocommerce/checkout/thankyou\.php", re.I), 6),
+        (re.compile(r"\b(?:dynamisk[a]?\s+(?:woocommerce[\s_-]+)?(?:tacksid\w*|orderbekr[äa]ftelse\w*)|live\s+order-?received|wffn_ty|block[\s_-]?mall\w*)\b", re.I), 6),
+        (re.compile(r"\b(?:k[öo]pfl[öo]destest|10[\s_-]*scenarier\w*|checkout/thankyou|wc_build_order_fixture)\b", re.I), 5),
+        (re.compile(r"\b(?:invalid[\s_-]?order[\s_-]?key|reload[\s_-]?idempotency|fse[\s_-]?tacksid\w*)\b", re.I), 4),
+    ),
+    "woo_product_page_layers": (
+        (re.compile(r"wc_inspect_product_layout|wp_verify_deploy_coverage|wp_workspace_hook_extension|wp_workspace_product_edit", re.I), 5),
+        (re.compile(r"\b(?:display_price_text|regular_price|sale_price|kommersiell(?:t)?\s+pris|visningspris)\b", re.I), 5),
+        (re.compile(r"\b(?:produkt(?:sid(?:a|an)|layout)|single-?product|3[\s_-]?lager|three[\s_-]?layer|deploy-?t[äa]ckning)\b", re.I), 4),
+        (re.compile(r"\b(?:k[öo]pknappstext|button_text|badge_text|kompatibilitetsruta|villkorlig\s+merf[öo]rs[äa]ljning)\b", re.I), 4),
     ),
 }
 

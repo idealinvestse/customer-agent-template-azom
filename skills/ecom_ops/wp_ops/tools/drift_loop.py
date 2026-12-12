@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import logging
 import secrets
 import sys
 import threading
@@ -57,6 +58,8 @@ from ecom_ops.wp_ops.tools.validation import (
     format_results_sv,
     parse_tool_calls,
 )
+
+_LOG = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from ecom_ops.bot.progress_events import ProgressCallback
@@ -309,6 +312,7 @@ def run_bounded_wp_tool_loop(
     before_tool: Callable[[], list[str]] | None = None,
     read_only_only: bool = False,
     loop_profile: str | None = None,
+    on_tool_executed: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> ToolLoopResult:
     """Execute bounded WordPress drift tool calls (or parallel read batches) with dynamic scaling."""
     loops_mod = _loops_mod()
@@ -832,6 +836,15 @@ def run_bounded_wp_tool_loop(
             for idx, (cname, _cargs) in enumerate(parallel_batch):
                 out_item, encoded_item, _elapsed_item, dec_item = completed_items[idx]
                 builder.update_from_output(cname, out_item, track_stage_plans=False)
+                if (
+                    out_item.data.get("ok") is True
+                    and on_tool_executed is not None
+                    and isinstance(out_item.data, dict)
+                ):
+                    try:
+                        on_tool_executed(cname, dict(out_item.data))
+                    except Exception as exc:
+                        _LOG.debug("on_tool_executed callback failed (%s)", type(exc).__name__)
                 messages.append(wp_msg_fn(cname, encoded_item))
                 if dec_item is not None:
                     if dec_item.strategy_hint and dec_item.strategy_hint not in batch_hints:
@@ -975,6 +988,11 @@ def run_bounded_wp_tool_loop(
             output, encoded = builder.budget.enforce_result_size(output, fallback_site_id=builder.site_id)
             builder.update_from_output(name, output, track_stage_plans=False)
             ok = output.data.get("ok") is True
+            if ok and on_tool_executed is not None and isinstance(output.data, dict):
+                try:
+                    on_tool_executed(name, dict(output.data))
+                except Exception as exc:
+                    _LOG.debug("on_tool_executed callback failed (%s)", type(exc).__name__)
             err_cls = None if ok else (error_class_token(output.data.get("error_class")) or "ToolFailed")
             builder.record_timing(
                 tool=name,

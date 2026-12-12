@@ -689,6 +689,28 @@ class WpAgentTools:
         site_canonical_url: str | None = None,
         site_aliases: tuple[str, ...] = (),
     ) -> tuple[dict[str, Any] | None, ToolOutput | None]:
+        raw_kind = str(arguments.get("kind") or "").strip().lower() if isinstance(arguments, dict) else ""
+        raw_slug = str(arguments.get("slug") or "").strip() if isinstance(arguments, dict) else ""
+        preserve_target_conflict = False
+        if (
+            name == "wp_search_component"
+            and isinstance(arguments, dict)
+            and arguments.get("plan_id") is not None
+            and ("kind" in arguments or "slug" in arguments)
+            and raw_kind != "plugin"
+            and "." not in raw_slug
+            and "/" not in raw_slug
+        ):
+            try:
+                plan_row = self._review_plans().get(str(arguments["plan_id"]))
+            except (OSError, KeyError, TypeError, ValueError):
+                plan_row = None
+            if (
+                plan_row is None
+                or (raw_kind and raw_kind != str(plan_row.get("kind") or ""))
+                or (raw_slug and raw_slug != str(plan_row.get("slug") or ""))
+            ):
+                preserve_target_conflict = True
         cleaned_args = _normalize_tool_arguments(
             arguments,
             name=name,
@@ -696,6 +718,11 @@ class WpAgentTools:
             site_canonical_url=site_canonical_url,
             site_aliases=site_aliases,
         )
+        if preserve_target_conflict:
+            if "kind" in arguments and arguments.get("kind") is not None:
+                cleaned_args["kind"] = raw_kind or str(arguments["kind"])
+            if "slug" in arguments and arguments.get("slug") is not None:
+                cleaned_args["slug"] = raw_slug or str(arguments["slug"])
         allowed_keys = set(schema.get("properties", {}))
         unexpected = sorted(set(cleaned_args) - allowed_keys)
         required_list = list(schema.get("required", []))

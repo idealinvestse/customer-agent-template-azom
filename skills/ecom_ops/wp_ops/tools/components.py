@@ -771,6 +771,13 @@ def _playbook_outcome(data: dict[str, Any], _reads: int | None) -> str:
     skill = short_text(data.get("skill"), 32)
     if skill:
         return "skill-katalog" if skill == "list" else f"skill: {skill}"
+    cap = short_text(data.get("capability"), 32)
+    if cap:
+        return "kapabilitetslista" if cap == "list" else f"kapabilitet: {cap}"
+    if data.get("query"):
+        return f"verktygssök: {data.get('count', 0)} träffar"
+    if data.get("name") and data.get("parameters"):
+        return f"schema: {short_text(data.get('name'), 32)}"
     return "åtgärdsguide hämtad"
 
 
@@ -2076,7 +2083,7 @@ def handle_code_index(tools: Any, ctx: ToolContext, arguments: dict[str, Any]) -
                 "type": "string",
                 "enum": list(TEMPLATE_CONTEXTS),
                 "description": (
-                    "WordPress/WooCommerce-sidkontext (t.ex. 'woo_checkout', 'woo_cart', "
+                    "WordPress/WooCommerce-sidkontext (t.ex. 'woo_order_confirmation', 'woo_checkout', 'woo_cart', "
                     "'woo_product', 'woo_shop', 'woo_category', 'page', 'single', 'front_page'). "
                     "Alias som 'order-received', 'thankyou', 'checkout', 'cart' normaliseras automatiskt."
                 ),
@@ -2108,7 +2115,7 @@ def handle_template_hierarchy(tools: Any, ctx: ToolContext, arguments: dict[str,
         err["allowed_contexts"] = list(TEMPLATE_CONTEXTS)
         err["hint"] = (
             "Ange ett giltigt context för wp_template_hierarchy "
-            "(t.ex. 'woo_checkout' för checkout/order-received/thankyou, 'woo_cart', 'woo_product', "
+            "(t.ex. 'woo_order_confirmation' för order-received/thankyou, 'woo_checkout', 'woo_cart', 'woo_product', "
             "'woo_shop', 'woo_category', 'page', 'single', 'front_page', 'archive', 'search', '404')."
         )
         return ToolOutput(err, site_id)
@@ -2405,10 +2412,78 @@ def handle_component_intel(_tools: Any, ctx: ToolContext, arguments: dict[str, A
     )
 
 
+_PLAYBOOK_TOPIC_CAPABILITIES: dict[str, tuple[str, ...]] = {
+    "child_theme_edit": ("workspace", "preview_catalog"),
+    "theme_json_design": ("workspace", "preview_catalog"),
+    "template_hierarchy_debug": ("workspace", "drift_analysis", "preview_catalog"),
+    "woo_template_overrides": ("workspace", "preview_catalog", "drift_analysis"),
+    "plugin_hooks_and_compat": ("workspace", "drift_analysis"),
+    "site_plugin_scaffold": ("workspace", "drift_analysis"),
+    "bulk_refactor": ("workspace", "fe_plan"),
+    "static_and_sandbox_qa": ("workspace", "drift_analysis"),
+    "staging_and_hitl": ("workspace", "fe_plan", "preview_catalog"),
+    "staging_mirror_and_promotion": ("workspace", "drift_analysis", "preview_catalog"),
+    "component_intel_and_audit": ("preview_catalog", "drift_analysis"),
+    "new_page_and_sample_data": ("preview_catalog", "workspace"),
+    "live_overlay_ui_iteration": ("preview_catalog", "workspace", "fe_plan"),
+    "plugin_safe_updates": ("drift_analysis",),
+    "plugin_autoupdate_policy": ("drift_analysis",),
+    "plugin_emergency_recovery": ("drift_analysis",),
+    "mu_plugins_and_dropins": ("drift_analysis", "workspace"),
+    "seo_technical_and_onpage": ("seo", "preview_catalog"),
+    "seo_product_and_media": ("seo", "preview_catalog"),
+    "seo_strategy_and_campaigns": ("seo", "web_research"),
+    "seo_link_packages": ("seo",),
+    "shop_intel_learning": ("shop_intel",),
+    "shop_intel_security_drift": ("shop_intel", "drift_analysis"),
+    "i18n_market_localization": ("i18n",),
+    "i18n_staging_verification": ("i18n", "preview_catalog"),
+    "woo_order_confirmation_dev": ("preview_catalog", "workspace", "drift_analysis"),
+    "woo_product_page_layers": ("preview_catalog", "workspace"),
+}
+
+_SKILL_CAPABILITY_GROUPS: dict[str, tuple[str, ...]] = {
+    "wordpress-seo": ("seo", "preview_catalog"),
+    "wordpress-plugin-ops": ("drift_analysis",),
+    "wordpress-plugin-dev": ("workspace", "drift_analysis"),
+    "wordpress-theme-dev": ("workspace", "preview_catalog"),
+    "wordpress-ui-iteration": ("preview_catalog", "workspace"),
+    "wordpress-page-builder": ("preview_catalog", "workspace"),
+    "wordpress-review": ("workspace", "drift_analysis"),
+    "webshop-intelligence": ("shop_intel",),
+    "nordic-localization": ("i18n",),
+    "web-research": ("web_research",),
+    "research-profiles": ("web_research",),
+}
+
+
+def _valid_capabilities(*names: str) -> list[str]:
+    from ecom_ops.wp_ops.tools.registry import TOOL_CAPABILITIES
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in names:
+        clean = str(raw or "").strip().lower()
+        if clean and clean in TOOL_CAPABILITIES and clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    return sorted(out)
+
+
+def _skill_capabilities(skill: str) -> list[str]:
+    clean = str(skill or "").strip().lower()
+    return _valid_capabilities(*_SKILL_CAPABILITY_GROUPS.get(clean, ()))
+
+
+def _topic_capabilities(topic: str) -> list[str]:
+    clean = str(topic or "").strip().lower()
+    return _valid_capabilities(*_PLAYBOOK_TOPIC_CAPABILITIES.get(clean, ()))
+
+
 @register_tool(
     name="wp_playbook",
     group="file",
-    label="Hämta åtgärdsguide",
+    label="Hämta åtgärdsguide och verktygskatalog",
     short_label="WP/Woo-playbook",
     schema={
         "type": "object",
@@ -2420,6 +2495,27 @@ def handle_component_intel(_tools: Any, ctx: ToolContext, arguments: dict[str, A
                     "Valfritt skill-namn att ladda progressivt från skills/*/SKILL.md "
                     "(t.ex. 'wordpress-seo', 'web-research') eller 'list' för att lista "
                     "tillgängliga skills. Gör 'topic' valfri när 'skill' anges."
+                ),
+            },
+            "capability": {
+                "type": "string",
+                "description": (
+                    "Valfri kapabilitetsgrupp att lista verktyg för ('list' för alla kapabiliteter, "
+                    "eller t.ex. 'preview_catalog', 'workspace', 'drift_analysis', 'seo', 'shop_intel', 'i18n', 'web_research')."
+                ),
+            },
+            "find_tools": {
+                "type": "string",
+                "description": (
+                    "Valfri sökfråga för att hitta relevanta WordPress-/WooCommerce-verktyg "
+                    "för ett delproblem (t.ex. 'produkt pris', 'mobil css', 'seo', 'plugin')."
+                ),
+            },
+            "tool_schema": {
+                "type": "string",
+                "description": (
+                    "Valfritt verktygsnamn för att hämta fullständigt JSON-schema, argument, "
+                    "begränsningar och exempel (t.ex. 'wp_workspace_product_edit')."
                 ),
             },
             "max_chars": {
@@ -2440,12 +2536,22 @@ def handle_component_intel(_tools: Any, ctx: ToolContext, arguments: dict[str, A
     capability_group="drift_analysis",
 )
 def handle_playbook(_tools: Any, _ctx: ToolContext, arguments: dict[str, Any]) -> ToolOutput:
-    has_topic = "topic" in arguments
-    has_skill = "skill" in arguments
-    if has_topic == has_skill:
+    selector_keys = [
+        key
+        for key in ("topic", "skill", "capability", "find_tools", "tool_schema")
+        if key in arguments
+    ]
+    if len(selector_keys) != 1:
         err = error_payload("InvalidToolArguments")
-        err["hint"] = "Ange antingen 'topic' eller 'skill' ('list' eller skill-namn), inte båda."
+        err["hint"] = (
+            "Ange exakt en av 'topic', 'skill', 'capability', 'find_tools' eller 'tool_schema'."
+        )
         return ToolOutput(err)
+
+    has_skill = "skill" in arguments
+    has_capability = "capability" in arguments
+    has_find_tools = "find_tools" in arguments
+    has_tool_schema = "tool_schema" in arguments
 
     max_chars: int = _SKILL_DEFAULT_MAX_CHARS
     if "max_chars" in arguments:
@@ -2453,6 +2559,87 @@ def handle_playbook(_tools: Any, _ctx: ToolContext, arguments: dict[str, Any]) -
         if isinstance(raw_max, bool) or not isinstance(raw_max, int) or not (200 <= raw_max <= 20000):
             return ToolOutput(error_payload("InvalidToolArguments"))
         max_chars = raw_max
+
+    if has_capability:
+        from ecom_ops.wp_ops.tools.registry import TOOL_CAPABILITIES, list_tool_capabilities
+
+        raw_cap = arguments.get("capability")
+        if not isinstance(raw_cap, str) or not raw_cap.strip() or len(raw_cap) > 64:
+            return ToolOutput(error_payload("InvalidToolArguments"))
+        clean_cap = raw_cap.strip().lower()
+        caps = list_tool_capabilities()
+        if clean_cap == "list":
+            return ToolOutput(
+                {
+                    "ok": True,
+                    "status": "ok",
+                    "live_calls": False,
+                    "capability": "list",
+                    "capabilities": caps,
+                    "count": len(caps),
+                    "unlocked_capabilities": [],
+                }
+            )
+        if clean_cap not in TOOL_CAPABILITIES:
+            err = error_payload("UnknownCapability")
+            err["hint"] = f"Tillgängliga kapabiliteter: {', '.join(sorted(TOOL_CAPABILITIES))}."
+            return ToolOutput(err)
+        matched = [c for c in caps if c["capability"] == clean_cap]
+        return ToolOutput(
+            {
+                "ok": True,
+                "status": "ok",
+                "live_calls": False,
+                "capability": clean_cap,
+                "tools": matched[0]["tools"] if matched else [],
+                "count": matched[0]["tool_count"] if matched else 0,
+                "unlocked_capabilities": [clean_cap],
+            }
+        )
+
+    if has_find_tools:
+        from ecom_ops.wp_ops.tools.registry import find_registered_tools
+
+        raw_q = arguments.get("find_tools")
+        if not isinstance(raw_q, str) or not raw_q.strip() or len(raw_q) > 200:
+            return ToolOutput(error_payload("InvalidToolArguments"))
+        matches = find_registered_tools(raw_q.strip(), limit=12)
+        return ToolOutput(
+            {
+                "ok": True,
+                "status": "ok",
+                "live_calls": False,
+                "query": raw_q.strip(),
+                "matches": matches,
+                "count": len(matches),
+                "unlocked_capabilities": _valid_capabilities(
+                    *(str(m.get("capability_group") or "") for m in matches if isinstance(m, dict))
+                ),
+            }
+        )
+
+    if has_tool_schema:
+        from ecom_ops.wp_ops.tools.registry import get_registered_tool_schema
+
+        raw_name = arguments.get("tool_schema")
+        if not isinstance(raw_name, str) or not raw_name.strip() or len(raw_name) > 80:
+            return ToolOutput(error_payload("InvalidToolArguments"))
+        schema_info = get_registered_tool_schema(raw_name.strip())
+        if schema_info is None:
+            err = error_payload("UnknownTool")
+            err["hint"] = "Använd find_tools='...' eller capability='list' för att hitta giltiga verktygsnamn."
+            return ToolOutput(err)
+        return ToolOutput(
+            {
+                "ok": True,
+                "status": "ok",
+                "live_calls": False,
+                **schema_info,
+                "unlocked_capabilities": _valid_capabilities(
+                    str(schema_info.get("capability_group") or "")
+                ),
+            }
+        )
 
     if has_skill:
         skill = arguments.get("skill")
@@ -2469,6 +2656,7 @@ def handle_playbook(_tools: Any, _ctx: ToolContext, arguments: dict[str, Any]) -
                     "skill": "list",
                     "skills": skills,
                     "count": len(skills),
+                    "unlocked_capabilities": [],
                 }
             )
         loaded = get_skill(clean_skill, max_chars=max_chars)
@@ -2487,6 +2675,7 @@ def handle_playbook(_tools: Any, _ctx: ToolContext, arguments: dict[str, Any]) -
                 "status": "ok",
                 "live_calls": False,
                 **loaded,
+                "unlocked_capabilities": _skill_capabilities(clean_skill),
             }
         )
 
@@ -2510,6 +2699,7 @@ def handle_playbook(_tools: Any, _ctx: ToolContext, arguments: dict[str, Any]) -
             "status": "ok",
             "live_calls": False,
             **playbook,
+            "unlocked_capabilities": _topic_capabilities(topic),
         }
     )
 

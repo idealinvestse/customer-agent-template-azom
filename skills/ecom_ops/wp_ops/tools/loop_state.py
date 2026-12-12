@@ -703,6 +703,7 @@ def _compact_oversized_payload(
     if present_text or present_lists:
         compacted = dict(data)
         compacted["truncated"] = True
+        compacted["truncated_fields"] = sorted({*present_text, *present_lists})
 
         for cap in (16000, 8000, 4000, 1500, 600, 200, 0):
             if not present_text:
@@ -745,14 +746,25 @@ def _compact_oversized_payload(
                     return compacted, encoded, size
 
     # Generic recursive fallback for arbitrarily nested payloads (e.g. wp_inspect_element / Woo dumps).
+    # Contract: only nested containers (lists/dicts) may be bounded here. A top-level scalar string in an
+    # unknown field is opaque (e.g. a token, a full file or a serialized blob); cutting it would hand the agent
+    # a silently corrupted value marked ok=True, so such payloads fail closed with ToolResultTooLarge instead.
+    container_keys = [
+        k
+        for k, v in data.items()
+        if k not in _PRESERVED_PAYLOAD_KEYS and isinstance(v, (list, dict)) and v
+    ]
+    if not container_keys:
+        return None
     for str_cap, list_cap in ((2000, 25), (800, 12), (300, 6), (120, 3), (60, 2)):
         candidate: dict[str, Any] = {}
         for k, v in data.items():
-            if k in _PRESERVED_PAYLOAD_KEYS:
-                candidate[k] = v
-            else:
+            if k in container_keys:
                 candidate[k] = _compact_nested_value(v, str_cap=str_cap, list_cap=list_cap, depth=0)
+            else:
+                candidate[k] = v
         candidate["truncated"] = True
+        candidate["truncated_fields"] = sorted(container_keys)
         encoded, size = _encode_json_bytes(candidate)
         if size <= max_allowed:
             return candidate, encoded, size
@@ -1378,7 +1390,8 @@ class ReviewMetaTracker:
                 "page_type": str(raw_draft.get("page_type") or "custom"),
                 "preview_kind": str(data.get("preview_kind") or "standalone_page"),
             }
-            if slug:
+            explicit_path = str(data.get("path") or "").strip()
+            if slug and (not explicit_path or explicit_path == "/" or not self.preview_path):
                 self.preview_path = f"/{slug}/"
             draft_focus = raw_draft.get("focus_selector")
             if isinstance(draft_focus, str) and draft_focus.strip() and len(draft_focus.strip()) <= 200:
