@@ -204,6 +204,8 @@ Token byts under `/oscar/secrets`. Allowlist och actor map sätts i processmilj�
 | `/ops` | Oscar-only (`full_admin`): visar poller-lease, jobbköer, circuit breakers, ChatGPT OAuth TTL, `.azom-data`-diskanvändning och senaste sanerade driftfel (`runtime_health.py`). Viewer/operator nekas |
 | `/oauth [chatgpt\|xai\|test\|status]` | Oscar-only: länka, testa och hantera ChatGPT Plus OAuth och xAI Grok Build direkt i Telegram (knappar + efemär callback-URL utan SQLite-lagring) |
 
+En konkret produktändring med produkt-ID kan skapa ett separat katalogförslag även när chatten har en aktiv sidgranskning. Förslaget binds till vald webbplats och kräver en bekräftelseknapp. Vid produktionspromovering verifierar boten arbetsytans revision och staginggodkännandet innan den visar den slutliga bekräftelseknappen.
+
 ### `/cases` subcommands
 
 ```text

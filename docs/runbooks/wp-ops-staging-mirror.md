@@ -182,10 +182,10 @@ bash bin/wp-staging-sync.sh --config /etc/azom/staging-sync.env --dry-run
 ```bash
 # cwd: repo root (dev) eller /opt/azom-agent (prod)
 # env: konfiguration laddas via --config /etc/azom/staging-sync.env (körs på staging-värden)
-# Standard (inkl. GDPR-anonymisering av kunddata/ordrar på staging):
-bash bin/wp-staging-sync.sh --config /etc/azom/staging-sync.env --execute --anonymize-customers
+# Standard (GDPR-anonymisering av kunddata/ordrar på staging samt efterverifiering körs alltid som standard):
+bash bin/wp-staging-sync.sh --config /etc/azom/staging-sync.env --execute
 
-# Valfritt om wp-content/uploads proxas skrivskyddat från azom.no för att spara disk:
+# Bakåtkompatibel flagga (--anonymize-customers) eller utan uploads:
 bash bin/wp-staging-sync.sh --config /etc/azom/staging-sync.env --execute --anonymize-customers --skip-uploads
 # expect: "Staging sync and safety hardening complete (https://staging.azom.no, synced_at=...)"
 ```
@@ -194,11 +194,10 @@ bash bin/wp-staging-sync.sh --config /etc/azom/staging-sync.env --execute --anon
 1. **Konsekvent DB-dump:** `wp db export --skip-plugins --skip-themes --single-transaction --quick` under isolerad `umask 077` till temporär fil (`chmod 600`, rensas automatiskt via `trap`), verifierar `table_prefix`-paritet och importerar till den isolerade staging-databasen.
 2. **Omedelbar DB-härdning & URL-omskrivning (före `rsync` och MU-plugin):**
    - Sätter `blog_public = 0` direkt via SQL + `wp option update blog_public 0 --skip-plugins --skip-themes` (innan `azom-staging-guard.php` laddas så att `pre_option_blog_public` inte döljer SQL-uppdateringen)
-   - Raderar kopierade `_application_passwords`, tömmer `<prefix>woocommerce_api_keys` och `<prefix>azom_ops_nonces`
-   - Pausar alla rader i `<prefix>wc_webhooks` (`status = 'paused'`) och rensar väntande produktionsjobb i `<prefix>actionscheduler_actions`
+   - Raderar kopierade `_application_passwords`, tömmer `<prefix>woocommerce_api_keys` och `<prefix>azom_ops_nonces`, pausar `<prefix>wc_webhooks`, rensar väntande produktionsjobb i `<prefix>actionscheduler_actions` samt verifierar alla härdningssteg efteråt med fail-closed SQL-kontroller (`HARDENING_VERIFICATION_FAILED` vid fel eller `null`-svar)
    - Avväpnar nordiska och WooCommerce-betalgateways (`stripe`, `kco`, `klarna_payments`, `vipps` inkl. `developermode`, `svea_checkout` inkl. `testmode_no/se/fi/dk`, `paypal`, `ppcp-gateway`/`woocommerce-ppcp-settings` med `sandbox_on`, `dibs_easy`, `nets_easy`, `woocommerce_payments`) till testläge/`enabled=no` och rensar live-API-nycklar
    - Kör serialiseringssäker `wp search-replace --skip-plugins --skip-themes --all-tables --precise --skip-columns=guid` för både vanlig URL och JSON-escapad Elementor-URL (`https:\/\/azom.no` → `https:\/\/staging.azom.no`)
-   - Med `--anonymize-customers`: anonymiserar icke-admin-användare (`user_login`, `user_pass`, e-post, namn), `wc_customer_lookup`, `wc_order_addresses`, `wc_orders` (inkl. `ip_address`, `user_agent`, `customer_note`), `wc_orders_meta`, `wp_comments` och legacy `postmeta`
+   - **Automatisk GDPR-anonymisering (standard ON) + fail-closed efterverifiering:** Anonymiserar icke-admin-användare (`user_login`, `user_pass`, e-post, namn), bred `usermeta`-PII samt `session_tokens` och sparade kundvagnar, `wc_customer_lookup`, `wc_order_addresses` (inkl. stad/postnummer/telefon), `wc_orders` (inkl. `ip_address`, `user_agent`, `customer_note`), `wc_orders_meta`, äldre WooCommerce `wp_posts.post_excerpt` och `postmeta`, `wp_comments` (inkl. gästkommentarer även när adminlistan är tom och `order_note`), tömmer `woocommerce_sessions` samt eventuella formulär-/loggtabeller, och verifierar med strikta fail-closed SQL-frågor (inkl. `last_error` och typkontroll så misslyckade frågor aldrig tolkas som `0` samt schema-skanning efter anpassade e-postkolumner) att ingen PII återstår (kräver både `ALLOW_UNMASKED_STAGING_PII=1` och `--allow-unmasked-customers` för att hoppas över). `--anonymize-customers` accepteras fortsatt som explicit flagga.
 3. **Installerar staging-guard:** Kopierar `wordpress-plugin/azom-staging-guard/azom-staging-guard.php` till `wp-content/mu-plugins/azom-staging-guard.php` (`0755`/`0644` under `umask 022`; blockerar utgående e-post, injicerar `noindex`, visar staging-banner).
 4. **Filsynk (`rsync -a --delete`):** Synkar `wp-content/{themes,plugins,mu-plugins,languages}` (+ `uploads` utan `--skip-uploads`, med SSH-kontroll av fjärrkataloger i `SYNC_MODE=ssh`) med förankrade exkluderingar (`/azom-ops-vault/`, `/cache/`, `/w3tc-config/`, `/wflogs/`, `debug.log`, `wp-config.php`, `azom-staging-guard.php`).
 5. **Synk-metadata och cache-rensning:** Skriver synk-metadata (`azom_staging_synced_at`, `azom_staging_source_host`, `azom_staging_sync_version=1`) som läses av `azom-ops-bridge` `GET /staging/safety`, och tömmer omskrivningsregler (`rewrite flush --hard`), Elementor CSS (om aktivt) och cache.

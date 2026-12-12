@@ -49,7 +49,27 @@ sudo bash bin/deploy.sh --source /srv/build/azom-agent --sha abc1234 --execute
 # expect: "Deploy klar: <root>/releases/abc1234 (föregående: ...)"
 ```
 
-Flöde med `--execute`: lås (`<root>/.deploy.lock`) → backup → kopiera till `releases/<sha>.partial` och döp om → atomiskt `current`-byte → `systemctl restart` (standard `azom-dashboard`, flera med `--service`) → poll av `<health-url>/live` och `/ready` (standard `http://127.0.0.1:8080`, `--health-timeout 60`) → auto-revert vid fel.
+Flöde med `--execute`: förkontroll (`--app-link` symlänkad till `current`, permanent `shared/.env`, inga ospårade runtime-filer i källrepot) → lås (`<root>/.deploy.lock`) → backup → kopiera till `releases/<sha>.partial.*` (`rsync --exclude=.env/.git/.venv`) → länka `shared/.env` till releasen & skriv `RELEASE_SHA` → döp om till slutlig sökväg → bygg och verifiera `<release>/.venv` där (`pip install` + `import ecom_ops`) → atomiskt `current`-byte → `systemctl restart` (standard `azom-dashboard` och `azom-bot`, anpassas med `--service`) + `systemctl is-active` → strikt JSON-poll av `<health-url>/live` och `/ready` (`release_sha`, `dashboard_release`, `telegram_release`, `telegram_alive: true`, `releases_aligned: true` och tidsstämplar efter omstart; standard `http://127.0.0.1:8080`, `--health-timeout 60`) → auto-revert vid fel.
+
+> **Symlänk & katalogstruktur för produktionsreleaser:**
+> ```text
+> /opt/azom-releases/
+> ├── current -> /opt/azom-releases/releases/<sha>
+> ├── releases/
+> │   └── <sha>/
+> │       ├── .venv/          # byggs och importeras före symlink-swap
+> │       ├── .env -> /opt/azom-releases/shared/.env
+> │       └── RELEASE_SHA
+> └── shared/
+>     └── .env                # permanent miljöfil som överlever releaser
+>
+> /opt/azom-agent -> /opt/azom-releases/current
+> ```
+> Båda systemd-enheterna använder `WorkingDirectory=/opt/azom-agent` samt `EnvironmentFile=-/opt/azom-agent/.env` och `EnvironmentFile=-/opt/azom-releases/shared/.env`. Med `bin/install-ubuntu26.sh --release-layout` initieras strukturen automatiskt.
+
+Installationen skriver ett gemensamt release-ID för dashboarden och Telegramboten. Vid övergång från en vanlig installationskatalog sparas den föregående katalogen under `<app-dir>.pre-release-<tid>-<pid>`. Använd `bin/deploy.sh` för uppdateringar när `current` pekar på en senare release.
+
+Lokala data och loggar kopieras inte in i releasen. Skriptet skapar en tom `.azom-data` för befintliga systemd-enheter. Deras beständiga driftdata ligger i `/var/lib/azom`.
 
 Exempel på bra körning: `--sha` är en git-sha, källan är en färdigbyggd utcheckning. Dåligt: `--sha ../x` (nekas), en `--sha` som redan finns som release (nekas).
 
@@ -83,7 +103,7 @@ Skriptet nekar om `manifest.txt` saknas, checksumman inte stämmer, `tar -tzf` e
 
 ## 5. Verifiering
 
-1. `curl -fsS http://127.0.0.1:8080/live` och `/ready` → 200.
+1. `curl -fsS http://127.0.0.1:8080/live` och `/ready` → 200 med förväntad `release_sha` och `"releases_aligned": true`.
 2. `sudo -u azom /opt/azom-agent/.venv/bin/python -m ecom_ops ops status` → poller och köer friska.
 3. Kontrollera Telegram, Messenger och dashboard enligt [`openclaw-upgrade.md`](openclaw-upgrade.md).
 
@@ -91,6 +111,6 @@ Skriptet nekar om `manifest.txt` saknas, checksumman inte stämmer, `tar -tzf` e
 
 | Beslut | Standard i skripten |
 |--------|---------------------|
-| Deploy-rot och `WorkingDirectory` i systemd (`current`-layout) | `AZOM_DEPLOY_ROOT=/opt/azom-releases`; ingen enhet ändrad |
+| Deploy-rot och `WorkingDirectory` i systemd (`current`-layout) | `AZOM_DEPLOY_ROOT=/opt/azom-releases`; enheterna pekar på `/opt/azom-agent` (länkas till `/opt/azom-releases/current`) |
 | Extern backupdestination | Beslutat: inget rsync-steg; arkiv + `.sha256` i lokal outbox |
 | Ägare och körrättigheter för skripten | Beslutat: körs av Oscar; dry-run som standard, agenter kör aldrig `--execute` |
