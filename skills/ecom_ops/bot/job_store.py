@@ -17,6 +17,23 @@ from pathlib import Path
 from typing import Any
 
 from ecom_ops.bot.actors import channel_peer_allowed, resolve_channel_actor
+from ecom_ops.bot.callback_registry import (
+    ACTION_CALLBACK_RE as _ACTION_CALLBACK,  # noqa: F401
+)
+from ecom_ops.bot.callback_registry import (
+    PROPOSAL_YES_CALLBACK_RE as _PROPOSAL_YES_CALLBACK,
+)
+from ecom_ops.bot.callback_registry import (
+    SINGLE_USE_CALLBACK_RE as _SINGLE_USE_CB_RE,
+)
+from ecom_ops.bot.callback_registry import (
+    callback_queue_kind,
+    callback_restart_policy,
+    format_wp_callback_title,
+)
+from ecom_ops.bot.callback_registry import (
+    requires_approval_snapshot as _cb_requires_approval_snapshot,
+)
 from ecom_ops.bot.progress_events import sanitize_status_fragment
 from ecom_ops.bot.steer_router import decide_message_routing
 from ecom_ops.bot.telegram_oauth import is_ephemeral_oauth_message
@@ -66,27 +83,10 @@ _RESEARCH_ACTIVE_STATUSES = (
     "synthesizing",
     "running",
 )
+
 _ACTION_COMMAND = re.compile(
     r"^/cases\s+(?:approve|send|close|regenerate|regen|redraft)\b", re.I
 )
-_ACTION_CALLBACK = re.compile(
-    r"^(?:cases:approve:|cases:regen:|order:set:|product:desc:|action:yes$|"
-    r"escalate:yes$|wpfile:stage:fe-[a-f0-9]{12}$|"
-    r"wpreview:(?:stage|push_draft|stg_push|stg_ok|stg_no):wr-[a-f0-9]{12}$|"
-    r"proposal:yes:pr-[0-9a-f]{12}$)",
-    re.I,
-)
-_PROPOSAL_YES_CALLBACK = re.compile(r"^proposal:yes:(pr-[0-9a-f]{12})$", re.I)
-_SINGLE_USE_CB_RE = re.compile(
-    r"^(?:clarify:(go|pick|other|cancel):(cl-[0-9a-f]{12})(?::([a-z0-9_-]{1,32}))?|"
-    r"qr:(qr-[0-9a-f]{12}):([12]))$",
-    re.I,
-)
-_WPREVIEW_CB_RE = re.compile(
-    r"^wpreview:(stage|push_draft|stg_push|stg_ok|stg_no):(wr-[a-f0-9]{12})$",
-    re.I,
-)
-_WPFILE_CB_RE = re.compile(r"^wpfile:stage:(fe-[a-f0-9]{12})$", re.I)
 _SINGLE_USE_RECENT_COMPLETION_SECONDS = 15.0
 
 
@@ -846,22 +846,9 @@ class TelegramJobStore:
                         return cleaned
                 return "Snabbval"
 
-        wp_match = _WPREVIEW_CB_RE.fullmatch(raw)
-        if wp_match:
-            action = wp_match.group(1).lower()
-            plan_id = wp_match.group(2).lower()
-            labels = {
-                "stg_push": f"Staging {plan_id}",
-                "stg_ok": f"Godkänn staging {plan_id}",
-                "stg_no": f"Avvisa staging {plan_id}",
-                "stage": f"WordPress-ändring {plan_id}",
-                "push_draft": f"Utkast {plan_id}",
-            }
-            return labels.get(action, f"WordPress {plan_id}")
-
-        wf_match = _WPFILE_CB_RE.fullmatch(raw)
-        if wf_match:
-            return f"Filändring {wf_match.group(1).lower()}"
+        wp_title = format_wp_callback_title(raw)
+        if wp_title:
+            return wp_title
 
         prop_match = _PROPOSAL_YES_CALLBACK.fullmatch(raw)
         if prop_match:
@@ -1242,7 +1229,7 @@ class TelegramJobStore:
                     is not None
                 )
                 parallel = has_running
-                kind = "action" if _ACTION_CALLBACK.match(data) else "callback"
+                kind = callback_queue_kind(data)
                 payload = {
                     "type": "callback",
                     "chat_id": chat_id,
@@ -1256,9 +1243,7 @@ class TelegramJobStore:
                 proposal_match = _PROPOSAL_YES_CALLBACK.fullmatch(data)
                 if proposal_match:
                     payload["proposal_id"] = proposal_match.group(1).lower()
-                elif data in {"action:yes", "escalate:yes"} or data.startswith(
-                    ("wpfile:stage:", "wpreview:stage:", "wpreview:push_draft:")
-                ):
+                elif _cb_requires_approval_snapshot(data):
                     state_row = conn.execute(
                         "SELECT state_json FROM telegram_conversations WHERE chat_id=?",
                         (chat_id,),
@@ -1586,11 +1571,18 @@ class TelegramJobStore:
         with self._connection() as conn:
             self._begin(conn)
             rows = conn.execute(
-                f"SELECT job_id,kind,side_effect_started FROM bot_jobs WHERE {where_sql}",
+                f"SELECT job_id,kind,side_effect_started,payload_json FROM bot_jobs WHERE {where_sql}",
                 (now,),
             ).fetchall()
             for row in rows:
-                if row["kind"] == "action" and row["side_effect_started"]:
+                payload_obj = _decode_json(row["payload_json"], {})
+                cb_data = str(
+                    (payload_obj.get("data") or payload_obj.get("callback_data") or "")
+                    if isinstance(payload_obj, dict)
+                    else ""
+                )
+                reconcile_policy = callback_restart_policy(cb_data) == "reconcile_if_started" if cb_data else False
+                if row["side_effect_started"] and (row["kind"] == "action" or reconcile_policy):
                     state = "needs_reconciliation"
                     event = recon_msg
                     counts["reconciliation"] += 1
@@ -2382,6 +2374,38 @@ class TelegramJobStore:
             ).rowcount
             conn.commit()
         return int(changed or 0)
+
+    def invalidate_chat_approvals(
+        self,
+        chat_id: str | int,
+        *,
+        kinds: tuple[str, ...] | list[str] | frozenset[str] | None = None,
+    ) -> int:
+        """Cancel open proposals (optionally scoped by ``kinds``) and clear review pins for ``chat_id``."""
+        now = _now()
+        cid = str(chat_id)
+        clean_kinds = tuple(str(k).strip() for k in (kinds or ()) if str(k).strip())
+        with self._connection() as conn:
+            self._begin(conn)
+            if clean_kinds:
+                placeholders = ",".join("?" for _ in clean_kinds)
+                changed = conn.execute(
+                    f"UPDATE bot_proposals SET state='cancelled',consumed_at=? "
+                    f"WHERE chat_id=? AND state='open' AND kind IN ({placeholders})",
+                    (now, cid, *clean_kinds),
+                ).rowcount
+            else:
+                changed = conn.execute(
+                    "UPDATE bot_proposals SET state='cancelled',consumed_at=? "
+                    "WHERE chat_id=? AND state='open'",
+                    (now, cid),
+                ).rowcount
+            pins_deleted = conn.execute(
+                "DELETE FROM wp_review_pins WHERE chat_id=?",
+                (cid,),
+            ).rowcount
+            conn.commit()
+        return int(changed or 0) + int(pins_deleted or 0)
 
     def acquire_resource_lock(
         self,

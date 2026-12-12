@@ -55,6 +55,31 @@ PENDING_WP_TASK_TTL_SECONDS = 2 * 60 * 60
 ACTION_OUTCOME_TTL_SECONDS = 45 * 60
 _SAFE_ACTION_NAME_RE = re.compile(r"^[a-z0-9:_-]{1,48}$")
 _SAFE_ERROR_CLASS_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+_SAFE_BATCH_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{3,63}$")
+
+
+def _normalize_unlocked_capabilities(raw: Any) -> list[str]:
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        clean = item.strip().lower()
+        if clean and SAFE_TOOL_NAME_RE.fullmatch(clean) and clean not in out:
+            out.append(clean)
+        if len(out) >= 12:
+            break
+    return out
+
+
+def _normalize_batch_id(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    clean = raw.strip().lower()
+    if clean and _SAFE_BATCH_ID_RE.fullmatch(clean):
+        return clean
+    return None
 
 
 def _normalize_completed_tools(tools: Any) -> list[str]:
@@ -243,6 +268,8 @@ def build_pending_wp_task(
     read_files: Sequence[str] | None = None,
     discovery_notes: Sequence[str] | None = None,
     non_retryable_blocker: str | None = None,
+    unlocked_capabilities: Sequence[str] = (),
+    partial_batch_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Build a bounded ``pending_wp_task`` dict for ``wp_ops_context`` storage."""
     clean_site = str(site_id or "").strip()
@@ -266,6 +293,8 @@ def build_pending_wp_task(
         "theme_slug": _normalize_theme_slug(theme_slug),
         "read_files": _normalize_read_files(read_files),
         "discovery_notes": _normalize_discovery_notes(discovery_notes),
+        "unlocked_capabilities": _normalize_unlocked_capabilities(list(unlocked_capabilities)),
+        "partial_batch_id": _normalize_batch_id(partial_batch_id),
         "updated_at": datetime.now(UTC).isoformat(),
     }
     clean_blocker = _normalize_non_retryable_blocker(non_retryable_blocker)
@@ -309,6 +338,8 @@ def valid_pending_wp_task(
         "theme_slug": _normalize_theme_slug(task.get("theme_slug")),
         "read_files": _normalize_read_files(task.get("read_files")),
         "discovery_notes": _normalize_discovery_notes(task.get("discovery_notes")),
+        "unlocked_capabilities": _normalize_unlocked_capabilities(task.get("unlocked_capabilities")),
+        "partial_batch_id": _normalize_batch_id(task.get("partial_batch_id")),
         "updated_at": updated_raw,
     }
     clean_blocker = _normalize_non_retryable_blocker(task.get("non_retryable_blocker"))
@@ -943,6 +974,7 @@ def valid_action_outcome(
         "action": action,
         "plan_id": raw_pid,
         "site_id": raw_site,
+        "batch_id": _normalize_batch_id(raw.get("batch_id")) or "",
         "ok": bool(raw.get("ok")),
         "error_class": err_cls,
         "message": msg,

@@ -1582,6 +1582,8 @@ def gather_tool_results(
     on_progress: ProgressCallback | None = None,
     has_wp_site_context: bool = False,
     has_vision_wp_intent: bool = False,
+    wp_site_id: str | None = None,
+    text_only_review_followup: bool = False,
     actor: str | None = None,
 ) -> ToolPrefetch:
     """Tool prefetch with sticky multi-turn context (OpenClaw-like follow-ups)."""
@@ -1598,20 +1600,23 @@ def gather_tool_results(
     pref.sticky_market = woo_domain
     compound_or_analytical = _is_compound_or_analytical_query(text)
 
-    if has_vision_wp_intent:
-        return pref
-
     is_seo_intent = bool(SEO_INTENT_RE.search(text))
     is_seo_meta_edit = bool(SEO_META_EDIT_RE.search(text))
+    catalog_write = parse_catalog_write(
+        text, sticky_product_id=sticky_product_id, sticky_page_id=sticky_page_id
+    )
+    concrete_product_write = bool(
+        catalog_write
+        and catalog_write.kind == "product_update"
+        and catalog_write.target_id
+        and not catalog_write.error
+    )
+    if has_vision_wp_intent and not (text_only_review_followup and concrete_product_write):
+        return pref
     explicit_store_write = bool(
         (
             _EXPLICIT_STORE_WRITE_RE.search(text)
-            or parse_catalog_write(
-                text,
-                sticky_product_id=sticky_product_id,
-                sticky_page_id=sticky_page_id,
-            )
-            is not None
+            or catalog_write is not None
         )
         and not is_seo_meta_edit
     )
@@ -1738,20 +1743,16 @@ def gather_tool_results(
         pref.digest = _make_digest(pref.results)
         return pref
 
-    if not wp_code_bypass and not is_research_or_web:
-        write_hint = (
-            parse_catalog_write(
-                text,
-                sticky_product_id=sticky_product_id,
-                sticky_page_id=sticky_page_id,
-            )
-            is not None
-        )
+    if not is_research_or_web and (
+        not wp_code_bypass or (concrete_product_write and not is_seo_intent and not is_seo_meta_edit)
+    ):
+        write_hint = catalog_write is not None
 
         def write_action() -> Any:
             return catalog_write_turn(
                 text,
                 domain=woo_domain,
+                site_id=wp_site_id,
                 sticky_product_id=sticky_product_id,
                 sticky_page_id=sticky_page_id,
             )
@@ -4050,6 +4051,8 @@ def run_chat(
         on_progress=on_progress,
         has_wp_site_context=has_wp_site_context or bool(wp_state.explicit_site_id),
         has_vision_wp_intent=wp_state.has_vision_wp_intent,
+        wp_site_id=wp_state.site_id,
+        text_only_review_followup=wp_state.active_review_followup and not wp_state.inbound_images,
         actor=actor,
     )
     phase_started = time.monotonic()
@@ -4445,6 +4448,18 @@ def run_chat(
     )
     fast_native_tools = wp_turn.resolve_fast_read_native_tools()
     non_wp_native_tools = wp_turn.resolve_non_wp_read_native_tools(include_fast_reads=True)
+    discovered_capabilities: list[str] = []
+    executed_tools: list[str] = []
+
+    def _on_tool_executed(tool_name: str, tool_data: dict[str, Any] | None) -> None:
+        clean_name = str(tool_name or "").strip()
+        if clean_name and clean_name not in executed_tools:
+            executed_tools.append(clean_name)
+        extractor = getattr(wp_turn, "extract_trusted_capabilities", None)
+        if callable(extractor) and isinstance(tool_data, dict):
+            for cap in extractor(clean_name, tool_data):
+                if cap not in discovered_capabilities:
+                    discovered_capabilities.append(cap)
     last_cb = getattr(wp_state, "last_action_outcome", None)
     is_failed_staging_cb_retry = bool(
         isinstance(last_cb, dict)
@@ -4505,11 +4520,41 @@ def run_chat(
         eff = reasoning_effort if reasoning_effort is not None else _think_effort(session)
         extra_eff = {"reasoning_effort": eff} if eff and _accepts_kwarg(chat_completion, "reasoning_effort") else {}
         extra_ht = {"hard_timeout": hard_timeout} if hard_timeout and _accepts_kwarg(chat_completion, "hard_timeout") else {}
-        resolved_tools = (
-            tools
-            if tools is not None
-            else (wp_native_tools if wp_native_tools is not None else non_wp_native_tools)
-        )
+        resolved_tools = tools
+        dynamic_messages = prompt_messages
+        if resolved_tools is None:
+            if focus_caps and hasattr(wp_turn, "expand_focus_capabilities"):
+                if _accepts_kwarg(wp_turn.expand_focus_capabilities, "trusted_capabilities"):
+                    expanded_caps = wp_turn.expand_focus_capabilities(
+                        focus_caps,
+                        trusted_capabilities=discovered_capabilities,
+                        completed_tools=executed_tools,
+                    )
+                else:
+                    expanded_caps = wp_turn.expand_focus_capabilities(
+                        focus_caps,
+                        completed_tools=executed_tools,
+                    )
+            else:
+                expanded_caps = focus_caps
+            if expanded_caps != focus_caps and hasattr(wp_turn, "format_expanded_capabilities_hint"):
+                hint = wp_turn.format_expanded_capabilities_hint(
+                    focus_caps, expanded_caps, read_only_only=pre_clarify_pending
+                )
+                if hint:
+                    dynamic_messages = [*prompt_messages, {"role": "system", "content": hint}]
+            if wp_native_tools is not None:
+                if expanded_caps != focus_caps:
+                    exp_kwargs = dict(native_tool_kwargs)
+                    if expanded_caps:
+                        exp_kwargs["focus_capabilities"] = expanded_caps
+                    else:
+                        exp_kwargs.pop("focus_capabilities", None)
+                    resolved_tools = wp_turn.resolve_native_tools(wp_state, **exp_kwargs) or wp_native_tools
+                else:
+                    resolved_tools = wp_native_tools
+            else:
+                resolved_tools = non_wp_native_tools
         extra_tools = (
             {"tools": resolved_tools}
             if resolved_tools and _accepts_kwarg(chat_completion, "tools")
@@ -4519,7 +4564,7 @@ def run_chat(
         stream = _SafeTextStream(on_text_delta, on_text_reset, clear_stream) if use_stream else None
         prev_res = get_last_result()
         content, cost = chat_completion(
-            prompt_messages,
+            dynamic_messages,
             model=model,
             route_id=route_id,
             max_tokens=chosen_max,
@@ -4854,6 +4899,8 @@ def run_chat(
             )
         if _accepts_kwarg(dispatch_wp_tool_loop, "vision_capable"):
             extra_wp_dispatch["vision_capable"] = wp_turn.route_supports_vision(router, route_id)
+        if _accepts_kwarg(dispatch_wp_tool_loop, "on_tool_executed"):
+            extra_wp_dispatch["on_tool_executed"] = _on_tool_executed
         wp_loop = dispatch_wp_tool_loop(
             content=content,
             messages=messages,
@@ -4882,6 +4929,22 @@ def run_chat(
             content = wp_loop.content
             cost += wp_loop.added_cost_usd
             wp_ops_context = wp_loop.wp_ops_context
+            if isinstance(wp_ops_context, dict) and discovered_capabilities:
+                wp_ops_context = dict(wp_ops_context)
+                merged_caps = list(
+                    dict.fromkeys(
+                        [
+                            *(wp_ops_context.get("unlocked_capabilities") or ()),
+                            *discovered_capabilities,
+                        ]
+                    )
+                )[:12]
+                if merged_caps:
+                    wp_ops_context["unlocked_capabilities"] = merged_caps
+                    if isinstance(wp_ops_context.get("pending_wp_task"), dict):
+                        ptask = dict(wp_ops_context["pending_wp_task"])
+                        ptask["unlocked_capabilities"] = merged_caps
+                        wp_ops_context["pending_wp_task"] = ptask
             active_wp_review_out = wp_loop.active_wp_review_out
             attachments = wp_loop.attachments
             wp_res_id = getattr(wp_loop, "last_research_id", None)

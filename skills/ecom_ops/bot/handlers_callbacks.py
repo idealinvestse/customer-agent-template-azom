@@ -13,6 +13,15 @@ from datetime import UTC, datetime
 from typing import Any
 
 from ecom_ops.bot.actors import ChannelActorDenied, TelegramActorDenied
+from ecom_ops.bot.callback_registry import (
+    ACTION_CALLBACK_PREFIXES as _ACTION_CALLBACK_PREFIXES,
+)
+from ecom_ops.bot.callback_registry import (
+    WPREVIEW_HANDLER_PREFIXES as _WPREVIEW_HANDLER_PREFIXES,
+)
+from ecom_ops.bot.callback_registry import (
+    is_cancel_callback as _is_cancel_callback,
+)
 from ecom_ops.bot.catalog import execute_page_update, execute_product_update
 from ecom_ops.bot.chat_agent import _accepts_kwarg, _provenance
 from ecom_ops.bot.dialog_actions import (
@@ -54,6 +63,7 @@ from ecom_ops.research import get_research_service
 from ecom_ops.research.models import RESEARCH_ID_RE
 from ecom_ops.research.sanitizer import sanitize_untrusted_text
 from ecom_ops.wp_ops.credentials import redact_secret_text
+from ecom_ops.wp_ops.direct_write_policy import COMMERCIAL_PRODUCT_FIELDS
 from ecom_ops.wp_ops.pii import contains_real_pii
 
 log = logging.getLogger(__name__)
@@ -69,20 +79,7 @@ _PROPOSAL_NO_RE = re.compile(r"^proposal:no:(pr-[0-9a-f]{12})$", re.I)
 _QUICK_REPLY_ID_RE = re.compile(r"^qr-[0-9a-f]{12}$", re.I)
 _QUICK_REPLY_CB_RE = re.compile(r"^qr:(qr-[0-9a-f]{12}):([12])$", re.I)
 _MAX_QUICK_REPLY_SESSION_CACHE = 4
-_ACTION_CALLBACK_PREFIXES = (
-    "wpreview:",
-    "wpfile:",
-    "proposal:",
-    "action:yes",
-    "action:no",
-    "escalate:",
-    "order:set:",
-    "order:cancel",
-    "product:desc:",
-    "product:cancel",
-    "cases:approve:",
-    "cases:regen:",
-)
+
 _ACTION_PLAN_RE = re.compile(r"\b((?:wr|fe)-[a-f0-9]{12})\b", re.I)
 _ACTION_ERR_CLASS_RE = re.compile(r"\(([A-Z][A-Za-z0-9_]{2,48})\)")
 _ACTION_FAIL_MARKERS = (
@@ -174,8 +171,15 @@ class CallbacksMixin:
     def _pending_allowed(self, actor: Actor, pending: PendingAction) -> bool:
         if pending.kind == "order_status":
             return actor.has(Permission.ORDER_STATUS_UPDATE)
-        if pending.kind in {"product_desc", "product_update"}:
+        if pending.kind == "product_desc":
             return actor.has(Permission.PRODUCT_DESC_WRITE)
+        if pending.kind == "product_update":
+            if not actor.has(Permission.PRODUCT_DESC_WRITE):
+                return False
+            fields = pending.payload.get("fields")
+            if isinstance(fields, dict) and (set(fields.keys()) & COMMERCIAL_PRODUCT_FIELDS):
+                return actor.has(Permission.ORDER_STATUS_UPDATE)
+            return True
         if pending.kind == "page_update":
             return actor.has(Permission.WP_OPS_OPERATE)
         if pending.kind in {"post_update", "site_update"}:
@@ -523,9 +527,7 @@ class CallbacksMixin:
 
         explicit_ok = getattr(reply, "action_ok", None)
         low_text = raw_text.lower()
-        is_cancel_btn = low_raw in {"wpreview:no", "wpfile:no", "action:no", "order:cancel", "product:cancel", "escalate:no"} or low_raw.startswith(
-            ("wpreview:no:", "wpfile:no:", "proposal:no:")
-        )
+        is_cancel_btn = _is_cancel_callback(raw)
         if isinstance(explicit_ok, bool):
             is_ok = explicit_ok
         elif error_class or any(marker in low_text for marker in _ACTION_FAIL_MARKERS):
@@ -543,10 +545,12 @@ class CallbacksMixin:
         if not safe_text:
             safe_text = f"{action_name} ({error_class or ('ok' if is_ok else 'failed')})"
 
+        batch_id = str(getattr(reply, "partial_batch_id", "") or "").strip()[:64]
         outcome = {
             "action": action_name[:48],
             "plan_id": plan_id,
             "site_id": site_id,
+            "batch_id": batch_id,
             "ok": bool(is_ok),
             "error_class": error_class[:64],
             "message": safe_text[:240],
@@ -793,6 +797,14 @@ class CallbacksMixin:
                     else ""
                 )
                 resolved_pid = pinned_target or (pid if pid != "0" else "")
+                wp_ctx = ((self.store.get(chat_id) or {}).get("session") or {}).get(
+                    "wp_ops_context"
+                )
+                ctx_site_id = (
+                    str(wp_ctx.get("site_id") or "").strip()
+                    if isinstance(wp_ctx, dict) and wp_ctx.get("site_id")
+                    else None
+                )
                 return self._exec_pending(
                     chat_id,
                     pending_cls(
@@ -802,6 +814,7 @@ class CallbacksMixin:
                             "publish": flag == "1",
                             "language": "sv",
                             "domain": self._session_market(chat_id),
+                            "site_id": ctx_site_id,
                         },
                     ),
                     on_progress=on_progress,
@@ -820,19 +833,7 @@ class CallbacksMixin:
                 _ORIG_HANDLE_WPFILE_CALLBACK,
             )
             return wpfile_cb(actor, raw, on_progress=on_progress)
-        if raw == "wpreview:no" or raw.startswith(
-            (
-                "wpreview:no:",
-                "wpreview:stage:",
-                "wpreview:push_draft:",
-                "wpreview:stg_push:",
-                "wpreview:stg_ok:",
-                "wpreview:stg_no:",
-                "wpreview:prod_prep:",
-                "wpreview:prod_promote:",
-                "wpreview:verify:",
-            )
-        ):
+        if raw == "wpreview:no" or raw.startswith(_WPREVIEW_HANDLER_PREFIXES):
             return self._handle_wpreview_callback(
                 chat_id, actor, raw, on_progress=on_progress
             )
@@ -1137,21 +1138,26 @@ class CallbacksMixin:
         if pending.kind == "post_update" and pending.payload.get("post_id"):
             session["last_post_id"] = str(pending.payload["post_id"])
 
+        prev_wp_ctx = session.get("wp_ops_context")
+        origin_market = str(self._session_market(chat_id) or "").strip().lower()
+        origin_site = (
+            str(prev_wp_ctx.get("site_id") or "").strip().lower()
+            if isinstance(prev_wp_ctx, dict) and prev_wp_ctx.get("site_id")
+            else ""
+        )
+        raw_domain = pending.payload.get("domain") or self._session_market(chat_id)
+        domain = str(raw_domain).strip() if raw_domain else None
+        site_id = origin_site or None
+        frozen_payload = dict(pending.payload)
+        if domain and not frozen_payload.get("domain"):
+            frozen_payload["domain"] = domain
+        if site_id and not frozen_payload.get("site_id"):
+            frozen_payload["site_id"] = site_id
+        frozen_payload["_origin_market"] = origin_market
+        frozen_payload["_origin_site_id"] = origin_site
+        frozen_pending = pending_cls(kind=pending.kind, payload=frozen_payload)
+
         if self.proposal_store is not None:
-            raw_domain = pending.payload.get("domain") or self._session_market(chat_id)
-            domain = str(raw_domain).strip() if raw_domain else None
-            wp_ctx = session.get("wp_ops_context")
-            site_id = (
-                str(wp_ctx.get("site_id")).strip()
-                if isinstance(wp_ctx, dict) and wp_ctx.get("site_id")
-                else None
-            )
-            frozen_payload = dict(pending.payload)
-            if domain and not frozen_payload.get("domain"):
-                frozen_payload["domain"] = domain
-            if site_id and not frozen_payload.get("site_id"):
-                frozen_payload["site_id"] = site_id
-            frozen_pending = pending_cls(kind=pending.kind, payload=frozen_payload)
             prop = self.proposal_store.create_proposal(
                 chat_id,
                 kind=pending.kind,
@@ -1185,7 +1191,7 @@ class CallbacksMixin:
             chat_id,
             flow="pending_action",
             step="confirm",
-            slots={"pending": pending.to_dict(), "prompt": text[:500]},
+            slots={"pending": frozen_pending.to_dict(), "prompt": text[:500]},
             session=session,
             messages=prev.get("messages"),
             tool_digest=prev.get("tool_digest"),
@@ -1194,11 +1200,12 @@ class CallbacksMixin:
             chat_id,
             make_reply(
                 text,
-                actions=self._actions_for_pending(pending, actor=actor),
+                actions=self._actions_for_pending(frozen_pending, actor=actor),
                 needs_typing=True,
                 **attachment_kwargs,
             ),
             actor=actor.name,
+            domain=domain,
         )
 
     def _confirm_pending_text(
@@ -1215,10 +1222,39 @@ class CallbacksMixin:
         state = self.store.get(chat_id) or {}
         slots = dict(state.get("slots") or {})
         pending = pending_cls.from_dict(slots.get("pending"))
-        if not yes or not pending:
+        stored_pid = str(slots.get("proposal_id") or "").strip()
+        if not yes:
+            if (
+                stored_pid
+                and self.proposal_store is not None
+                and hasattr(self.proposal_store, "cancel_proposal")
+            ):
+                self.proposal_store.cancel_proposal(stored_pid, chat_id=chat_id)
             self._clear_pending(chat_id)
             return reply_cls(text="Avbrutet — ingen ändring utförd.")
-        return self._exec_pending(chat_id, pending, on_progress=on_progress)
+        if not pending:
+            self._clear_pending(chat_id)
+            return reply_cls(
+                text="Förslaget är redan hanterat eller saknas — ingen ändring utförd."
+            )
+        if (
+            stored_pid
+            and self.proposal_store is not None
+            and hasattr(self.proposal_store, "consume_proposal")
+        ):
+            prop = self.proposal_store.consume_proposal(stored_pid, chat_id=chat_id)
+            if prop is None:
+                self._clear_pending(chat_id, proposal_id=stored_pid)
+                return reply_cls(
+                    text="Förslaget är redan hanterat eller utgånget. Ingen ändring utfördes."
+                )
+        self._clear_pending(chat_id)
+        return self._exec_pending(
+            chat_id,
+            pending,
+            on_progress=on_progress,
+            proposal_id=stored_pid or None,
+        )
 
     def _exec_pending(
         self,
@@ -1253,6 +1289,47 @@ class CallbacksMixin:
         if not self._pending_allowed(actor_obj, pending):
             self._clear_pending(chat_id, proposal_id=proposal_id)
             return reply_cls(text=self._deny_pending_reply(pending))
+        active_domain = str(self._session_market(chat_id) or "").strip().lower()
+        pending_domain = str(pending.payload.get("domain") or "").strip().lower()
+        origin_market = str(pending.payload.get("_origin_market") or "").strip().lower()
+        cur_state = self.store.get(chat_id) or {}
+        cur_session = dict(cur_state.get("session") or {})
+        cur_wp_ctx = cur_session.get("wp_ops_context")
+        active_site_id = (
+            str(cur_wp_ctx.get("site_id") or "").strip().lower()
+            if isinstance(cur_wp_ctx, dict)
+            else ""
+        )
+        pending_site_id = str(pending.payload.get("site_id") or "").strip().lower()
+        origin_site_id = str(pending.payload.get("_origin_site_id") or "").strip().lower()
+        _WP_SITE_SCOPED_PENDING_KINDS = frozenset(
+            {
+                "product_update",
+                "product_desc",
+                "page_update",
+                "post_update",
+                "site_update",
+                "plugin_status",
+            }
+        )
+        market_switched = (
+            bool(origin_market and active_domain != origin_market)
+            if origin_market
+            else bool(pending_domain and active_domain and pending_domain != active_domain)
+        )
+        site_switched = (
+            bool(origin_site_id and active_site_id != origin_site_id)
+            if origin_site_id
+            else bool(pending_site_id and active_site_id and pending_site_id != active_site_id)
+        )
+        if pending.kind in _WP_SITE_SCOPED_PENDING_KINDS and (market_switched or site_switched):
+            self._clear_pending(chat_id, proposal_id=proposal_id)
+            return reply_cls(
+                text=(
+                    "Förslaget har ogiltigförklarats eftersom aktiv sajt eller marknad "
+                    "har ändrats. Skapa ett nytt förslag."
+                )
+            )
         if pending.kind in {
             "order_status",
             "product_desc",
@@ -1324,6 +1401,11 @@ class CallbacksMixin:
                     accepts_domain = False
                 if domain and accepts_domain:
                     pd_kwargs["domain"] = str(domain)
+                target_sid = pending.payload.get("site_id") or (
+                    ((self.store.get(chat_id) or {}).get("session") or {}).get("wp_ops_context") or {}
+                ).get("site_id")
+                if target_sid and _accepts_kwarg(exec_prod_desc, "site_id"):
+                    pd_kwargs["site_id"] = str(target_sid)
                 ok, msg = exec_prod_desc(**pd_kwargs)
             elif pending.kind == "product_update":
                 exec_prod_upd = _resolve_handler_attr(
@@ -1332,11 +1414,18 @@ class CallbacksMixin:
                     _ORIG_EXECUTE_PRODUCT_UPDATE,
                 )
                 domain = pending.payload.get("domain") or self._session_market(chat_id)
+                site_kw: dict[str, Any] = {}
+                target_sid = pending.payload.get("site_id") or (
+                    ((self.store.get(chat_id) or {}).get("session") or {}).get("wp_ops_context") or {}
+                ).get("site_id")
+                if target_sid and _accepts_kwarg(exec_prod_upd, "site_id"):
+                    site_kw["site_id"] = str(target_sid)
                 ok, msg = exec_prod_upd(
                     product_id=str(pending.payload.get("product_id") or ""),
                     fields=dict(pending.payload.get("fields") or {}),
                     actor=actor,
                     domain=str(domain) if domain else None,
+                    **site_kw,
                 )
             elif pending.kind == "page_update":
                 exec_page_upd = _resolve_handler_attr(
@@ -1345,11 +1434,18 @@ class CallbacksMixin:
                     _ORIG_EXECUTE_PAGE_UPDATE,
                 )
                 domain = pending.payload.get("domain") or self._session_market(chat_id)
+                site_kw = {}
+                target_sid = pending.payload.get("site_id") or (
+                    ((self.store.get(chat_id) or {}).get("session") or {}).get("wp_ops_context") or {}
+                ).get("site_id")
+                if target_sid and _accepts_kwarg(exec_page_upd, "site_id"):
+                    site_kw["site_id"] = str(target_sid)
                 ok, msg = exec_page_upd(
                     page_id=str(pending.payload.get("page_id") or ""),
                     fields=dict(pending.payload.get("fields") or {}),
                     actor=actor,
                     domain=str(domain) if domain else None,
+                    **site_kw,
                 )
             elif pending.kind == "post_update":
                 exec_post_upd = _resolve_handler_attr(
@@ -1358,11 +1454,18 @@ class CallbacksMixin:
                     _ORIG_EXECUTE_POST_UPDATE,
                 )
                 domain = pending.payload.get("domain") or self._session_market(chat_id)
+                site_kw = {}
+                target_sid = pending.payload.get("site_id") or (
+                    ((self.store.get(chat_id) or {}).get("session") or {}).get("wp_ops_context") or {}
+                ).get("site_id")
+                if target_sid and _accepts_kwarg(exec_post_upd, "site_id"):
+                    site_kw["site_id"] = str(target_sid)
                 ok, msg = exec_post_upd(
                     post_id=str(pending.payload.get("post_id") or ""),
                     fields=dict(pending.payload.get("fields") or {}),
                     actor=actor,
                     domain=str(domain) if domain else None,
+                    **site_kw,
                 )
             elif pending.kind == "site_update":
                 exec_site_upd = _resolve_handler_attr(
@@ -1371,10 +1474,17 @@ class CallbacksMixin:
                     _ORIG_EXECUTE_SITE_UPDATE,
                 )
                 domain = pending.payload.get("domain") or self._session_market(chat_id)
+                site_kw = {}
+                target_sid = pending.payload.get("site_id") or (
+                    ((self.store.get(chat_id) or {}).get("session") or {}).get("wp_ops_context") or {}
+                ).get("site_id")
+                if target_sid and _accepts_kwarg(exec_site_upd, "site_id"):
+                    site_kw["site_id"] = str(target_sid)
                 ok, msg = exec_site_upd(
                     fields=dict(pending.payload.get("fields") or {}),
                     actor=actor,
                     domain=str(domain) if domain else None,
+                    **site_kw,
                 )
             elif pending.kind == "plugin_status":
                 exec_plugin_st = _resolve_handler_attr(
@@ -1383,11 +1493,18 @@ class CallbacksMixin:
                     _ORIG_EXECUTE_PLUGIN_STATUS,
                 )
                 domain = pending.payload.get("domain") or self._session_market(chat_id)
+                site_kw = {}
+                target_sid = pending.payload.get("site_id") or (
+                    ((self.store.get(chat_id) or {}).get("session") or {}).get("wp_ops_context") or {}
+                ).get("site_id")
+                if target_sid and _accepts_kwarg(exec_plugin_st, "site_id"):
+                    site_kw["site_id"] = str(target_sid)
                 ok, msg = exec_plugin_st(
                     plugin=str(pending.payload.get("plugin") or ""),
                     status=str(pending.payload.get("status") or ""),
                     actor=actor,
                     domain=str(domain) if domain else None,
+                    **site_kw,
                 )
             elif pending.kind == "case_regenerate":
                 exec_case_regen = _resolve_handler_attr(

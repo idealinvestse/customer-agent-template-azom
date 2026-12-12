@@ -16,7 +16,7 @@ import inspect
 import json
 import logging
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -363,6 +363,29 @@ CANONICAL_FAST_READ_WP_TOOLS: tuple[str, ...] = (
     "wp_plugin_inventory",
 )
 
+_PLUGIN_CAPABILITY_RE = re.compile(
+    r"\b(?:plugin\w*|tillägg\w*|mu-?plugin\w*|bridge|cache\w*|häls\w*|backup\w*|diagnostik\w*)\b",
+    re.I,
+)
+_SHOP_INTEL_CUE_RE = re.compile(
+    r"\b(?:shop[-_ ]?intel|butiksinlärning\w*|returpolic\w*|fraktvillkor\w*|köpvillkor\w*)\b",
+    re.I,
+)
+_SKILL_TO_CAPABILITIES: dict[str, tuple[str, ...]] = {
+    "wordpress-seo": ("seo", "preview_catalog"),
+    "wordpress-plugin-ops": ("drift_analysis",),
+    "wordpress-plugin-dev": ("workspace", "drift_analysis"),
+    "wordpress-theme-dev": ("workspace", "preview_catalog"),
+    "wordpress-ui-iteration": ("preview_catalog", "workspace"),
+    "wordpress-page-builder": ("preview_catalog", "workspace"),
+    "wordpress-review": ("workspace", "drift_analysis"),
+    "webshop-intelligence": ("shop_intel",),
+    "nordic-localization": ("i18n",),
+    "web-research": ("web_research",),
+    "research-profiles": ("web_research",),
+}
+
+
 def resolve_focus_capabilities(
     state: WpTurnState,
     *,
@@ -377,17 +400,161 @@ def resolve_focus_capabilities(
         if read_only_only
         else ["preview_catalog", "workspace", "fe_plan"]
     )
-    if state.has_wp_drift_intent and "drift_analysis" not in caps:
+    msg = user_message or ""
+    if (state.has_wp_drift_intent or _PLUGIN_CAPABILITY_RE.search(msg)) and "drift_analysis" not in caps:
         caps.append("drift_analysis")
-    if state.has_shop_intel_intent and "shop_intel" not in caps:
+    if (state.has_shop_intel_intent or _SHOP_INTEL_CUE_RE.search(msg)) and "shop_intel" not in caps:
         caps.append("shop_intel")
-    if SEO_INTENT_RE.search(user_message or "") and "seo" not in caps:
+    if SEO_INTENT_RE.search(msg) and "seo" not in caps:
         caps.append("seo")
-    if (state.has_i18n_intent or WP_I18N_INTENT_RE.search(user_message or "")) and "i18n" not in caps:
+    if (state.has_i18n_intent or WP_I18N_INTENT_RE.search(msg)) and "i18n" not in caps:
         caps.append("i18n")
     if web_search_available() and "web_research" not in caps:
         caps.append("web_research")
+    raw_pending = getattr(state, "pending_wp_task", None)
+    raw_ctx = getattr(state, "wp_ops_context", None)
+    prior_sources = (
+        raw_pending if isinstance(raw_pending, dict) else None,
+        raw_ctx if isinstance(raw_ctx, dict) else None,
+    )
+    for src in prior_sources:
+        if not src:
+            continue
+        raw_unlocked = src.get("unlocked_capabilities")
+        if isinstance(raw_unlocked, (list, tuple, set)):
+            for cap_item in raw_unlocked:
+                clean_cap = str(cap_item or "").strip().lower()
+                if clean_cap and clean_cap in TOOL_CAPABILITIES and clean_cap not in caps:
+                    caps.append(clean_cap)
     return tuple(caps)
+
+
+def extract_trusted_capabilities(
+    tool_name: str,
+    tool_data: Mapping[str, Any] | None,
+) -> tuple[str, ...]:
+    """Extract valid capability groups from a server-executed tool result."""
+    if not isinstance(tool_data, Mapping) or tool_data.get("ok") is not True:
+        return ()
+
+    caps: list[str] = []
+
+    def _add(raw_cap: Any) -> None:
+        clean = str(raw_cap or "").strip().lower()
+        if clean and clean in TOOL_CAPABILITIES and clean not in caps:
+            caps.append(clean)
+
+    def _add_tool(raw_tool: Any) -> None:
+        spec = TOOL_REGISTRY.get(str(raw_tool or "").strip())
+        if spec is not None:
+            _add(spec.capability_group)
+
+    clean_name = str(tool_name or "").strip()
+    _add_tool(clean_name)
+
+    if clean_name == "wp_playbook":
+        unlocked = tool_data.get("unlocked_capabilities")
+        if isinstance(unlocked, (list, tuple, set)):
+            for item in unlocked:
+                _add(item)
+        cap_val = tool_data.get("capability")
+        if isinstance(cap_val, str) and cap_val.strip().lower() != "list":
+            _add(cap_val)
+        cap_group = tool_data.get("capability_group")
+        if isinstance(cap_group, str):
+            _add(cap_group)
+        matches = tool_data.get("matches")
+        if isinstance(matches, (list, tuple)):
+            for row in matches:
+                if isinstance(row, Mapping):
+                    _add(row.get("capability_group"))
+                    _add_tool(row.get("name"))
+        skill_val = tool_data.get("skill")
+        if isinstance(skill_val, str) and skill_val.strip().lower() != "list":
+            for mapped in _SKILL_TO_CAPABILITIES.get(skill_val.strip().lower(), ()):
+                _add(mapped)
+        topic_val = tool_data.get("topic")
+        if isinstance(topic_val, str) and topic_val.strip():
+            from ecom_ops.wp_ops.tools.components import _topic_capabilities
+
+            for mapped in _topic_capabilities(topic_val):
+                _add(mapped)
+
+    return tuple(caps)
+
+
+def expand_focus_capabilities(
+    current_caps: Sequence[str] | None,
+    *,
+    messages: Sequence[dict[str, Any]] | None = None,
+    completed_tools: Sequence[str] | None = None,
+    trusted_capabilities: Sequence[str] | None = None,
+    tool_results: Sequence[tuple[str, Mapping[str, Any] | None]] | None = None,
+) -> tuple[str, ...] | None:
+    """Dynamically expand active WP capability groups ONLY from trusted server tool execution.
+
+    ``messages`` is accepted for signature compatibility and intentionally ignored so
+    untrusted text or model-generated prose cannot unlock native tool schemas.
+    """
+    _ = messages
+    if current_caps is None:
+        return None
+    caps: list[str] = []
+    for item in current_caps:
+        clean = str(item or "").strip().lower()
+        if clean and clean not in caps:
+            caps.append(clean)
+
+    def _add(cap_name: Any) -> None:
+        c = str(cap_name or "").strip().lower()
+        if c and c in TOOL_CAPABILITIES and c not in caps:
+            caps.append(c)
+
+    def _add_tool(tool_name: Any) -> None:
+        spec = TOOL_REGISTRY.get(str(tool_name or "").strip())
+        if spec is not None:
+            _add(spec.capability_group)
+
+    for cap_name in trusted_capabilities or ():
+        _add(cap_name)
+
+    for tool_name in completed_tools or ():
+        _add_tool(tool_name)
+
+    for entry in tool_results or ():
+        if isinstance(entry, (tuple, list)) and len(entry) >= 2:
+            tname, tdata = entry[0], entry[1]
+            for cap_name in extract_trusted_capabilities(str(tname or ""), tdata):
+                _add(cap_name)
+
+    return tuple(caps)
+
+
+def format_expanded_capabilities_hint(
+    base_caps: Sequence[str] | None,
+    expanded_caps: Sequence[str] | None,
+    *,
+    read_only_only: bool = False,
+) -> str:
+    """Return a concise transient system hint listing newly unlocked tools."""
+    if not expanded_caps:
+        return ""
+    base_set = {str(c).strip().lower() for c in (base_caps or ())}
+    added = [c for c in expanded_caps if str(c).strip().lower() not in base_set]
+    if not added:
+        return ""
+    lines: list[str] = ["Upplåsta verktygsgrupper i detta uppdrag:"]
+    for cap in added:
+        names = [
+            name
+            for name in TOOL_CAPABILITIES.get(cap, ())
+            if (spec := TOOL_REGISTRY.get(name)) is not None
+            and spec.expose_to_llm
+            and (not read_only_only or spec.read_only)
+        ]
+        if names:
+            lines.append(f"- {cap}: {', '.join(names[:20])}")
+    return "\n".join(lines) if len(lines) > 1 else ""
 
 
 _CORE_WP_NATIVE_TOOLS: frozenset[str] = frozenset({"wp_list_sites", "wp_playbook"})
@@ -771,6 +938,8 @@ def format_active_wp_review_block(review: dict[str, Any] | None) -> str:
         bits.append("changed_files=" + ",".join(review["changed_files"]))
     if review.get("research_ids"):
         bits.append("research_ids=" + ",".join(review["research_ids"]))
+    if review.get("partial_batch_id"):
+        bits.append(f"partial_batch_id={review['partial_batch_id']}")
     page_draft = review.get("page_draft")
     if isinstance(page_draft, dict):
         if page_draft.get("slug"):
@@ -1018,7 +1187,11 @@ def prepare_wp_turn(
             wp_ops_context.get("pending_wp_task"),
             site_id=site_id,
         )
-        if pending_wp_task is not None and is_review_plan_staging_locked(pending_wp_task):
+        if (
+            pending_wp_task is not None
+            and is_review_plan_staging_locked(pending_wp_task)
+            and not pending_wp_task.get("partial_batch_id")
+        ):
             pending_wp_task = None
         if non_wp_override or pending_wp_task is None:
             if "pending_wp_task" in wp_ops_context:
@@ -1468,6 +1641,13 @@ def append_wp_context_blocks(tool_block: str, state: WpTurnState) -> str:
                     ckpt_bits.append("completed_tools=" + ",".join(clean_done))
             if ptask.get("stop_reason"):
                 ckpt_bits.append(f"stop_reason={ptask['stop_reason']}")
+            raw_unlocked = ptask.get("unlocked_capabilities")
+            if isinstance(raw_unlocked, (list, tuple, set)) and raw_unlocked:
+                clean_caps = [str(c).strip() for c in raw_unlocked if str(c).strip()][:12]
+                if clean_caps:
+                    ckpt_bits.append("unlocked_capabilities=" + ",".join(clean_caps))
+            if ptask.get("partial_batch_id"):
+                ckpt_bits.append(f"partial_batch_id={ptask['partial_batch_id']}")
         elif state.site_id:
             cont_bits.append(f"site_id={state.site_id}")
         cont_ctx = f" ({', '.join(cont_bits)})" if cont_bits else ""
@@ -1487,6 +1667,8 @@ def append_wp_context_blocks(tool_block: str, state: WpTurnState) -> str:
                     "theme_slug=",
                     "read_files=",
                     "discovery_notes=",
+                    "unlocked_capabilities=",
+                    "partial_batch_id=",
                 )
             )
             for k in ckpt_bits
@@ -1632,9 +1814,17 @@ def append_wp_context_blocks(tool_block: str, state: WpTurnState) -> str:
                 l_risk = str(live_row.get("risk") or "")
                 l_parts = [f"Aktuell sparad planstatus för {live_plan_id} (site_id={l_site}): status={l_status}, risk={l_risk}."]
                 prod_prom = live_row.get("production_promotion")
+                promo_partial = live_row.get("promotion_partial")
                 stg_dep = live_row.get("staging_deploy")
                 stg_app = live_row.get("staging_approval")
                 last_ver = live_row.get("last_post_deploy_verification")
+                if isinstance(promo_partial, dict) and promo_partial.get("state") == "blocked":
+                    l_parts.append(
+                        f"DELVIS PROD-DEPLOY SPÄRRAD (batch_id={promo_partial.get('batch_id') or '—'}, "
+                        f"genomfört={promo_partial.get('applied_count') or 0}/{promo_partial.get('total_planned_count') or 0}, "
+                        f"fel={promo_partial.get('error_class') or '—'}): "
+                        "Kör INTE om i blindo — granska eller förhandsvisa återställning."
+                    )
                 if isinstance(prod_prom, dict) and prod_prom.get("change_id"):
                     l_parts.append(
                         f"Promoverad till produktion av {prod_prom.get('promoted_by') or '—'} "
@@ -1681,7 +1871,7 @@ def append_wp_context_blocks(tool_block: str, state: WpTurnState) -> str:
     if state.site_id and state.prompt_mode in {"chat_wp_file", "chat_wp_drift"}:
         try:
             from ecom_ops.wp_ops.registry import load_sites, site_by_id
-            from ecom_ops.wp_ops.tools.workspace_io import staging_push_readiness
+            from ecom_ops.wp_ops.tools.bridge import staging_push_readiness
 
             sites = load_sites(apply_overlay=False)
             site_obj = site_by_id(sites, state.site_id)
@@ -2090,6 +2280,27 @@ def _extract_wp_discovery_state(
     if not stop_reason and getattr(wp_loop, "model_error", False):
         stop_reason = "model_error"
 
+    unlocked_caps: list[str] = []
+    raw_unlocked = getattr(wp_loop, "unlocked_capabilities", None)
+    if isinstance(raw_unlocked, (list, tuple, set)):
+        for cap_item in raw_unlocked:
+            clean_c = str(cap_item or "").strip().lower()
+            if clean_c and clean_c in TOOL_CAPABILITIES and clean_c not in unlocked_caps:
+                unlocked_caps.append(clean_c)
+    partial_batch_id = ""
+    raw_pbatch = getattr(wp_loop, "partial_batch_id", None)
+    if isinstance(raw_pbatch, str) and raw_pbatch.strip():
+        partial_batch_id = raw_pbatch.strip().lower()
+    for row in getattr(wp_loop, "results", ()) or ():
+        if not isinstance(row, dict):
+            continue
+        r_tool = str(row.get("tool") or row.get("name") or "").strip()
+        for cap_c in extract_trusted_capabilities(r_tool, row):
+            if cap_c not in unlocked_caps:
+                unlocked_caps.append(cap_c)
+        if not partial_batch_id and row.get("executed") is True and row.get("ok") is False and row.get("batch_id"):
+            partial_batch_id = str(row.get("batch_id") or "").strip().lower()
+
     return {
         "completed_tools": completed_tools[:20],
         "stop_reason": stop_reason,
@@ -2102,6 +2313,8 @@ def _extract_wp_discovery_state(
         "theme_slug": theme_slug,
         "read_files": read_files[-12:],
         "discovery_notes": discovery_notes[-8:],
+        "unlocked_capabilities": unlocked_caps[:12],
+        "partial_batch_id": partial_batch_id,
     }
 
 
@@ -2129,6 +2342,7 @@ def dispatch_wp_tool_loop(
     require_action: bool = False,
     allow_clarification: bool = True,
     vision_capable: bool = False,
+    on_tool_executed: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> WpLoopOutcome:
     """Dispatch initial model output through the bounded WP or file tool loop.
 
@@ -2325,6 +2539,8 @@ def dispatch_wp_tool_loop(
             file_loop_kwargs["on_tool_status"] = lambda name, status: report_wp_tool_status(
                 on_progress, name, status, provenance=provenance
             )
+        if on_tool_executed is not None and accepts_kwarg(run_file_loop_fn, "on_tool_executed"):
+            file_loop_kwargs["on_tool_executed"] = on_tool_executed
         wp_loop = run_file_loop_fn(loop_initial_content, messages, **file_loop_kwargs)
         if wp_loop.stage_plan_id:
             file_stage_plan_id = wp_loop.stage_plan_id
@@ -2370,6 +2586,8 @@ def dispatch_wp_tool_loop(
             wp_loop_kwargs["on_tool_status"] = lambda name, status: report_wp_tool_status(
                 on_progress, name, status, provenance=provenance
             )
+        if on_tool_executed is not None and accepts_kwarg(run_wp_loop_fn, "on_tool_executed"):
+            wp_loop_kwargs["on_tool_executed"] = on_tool_executed
         wp_loop = run_wp_loop_fn(loop_initial_content, messages, **wp_loop_kwargs)
 
     if not wp_loop.handled:
@@ -2437,9 +2655,19 @@ def dispatch_wp_tool_loop(
             discovered["discovery_notes"] = list(dict.fromkeys([
                 *(prior_src.get("discovery_notes") or []), *discovered["discovery_notes"],
             ]))[-8:]
-            for key in ("plan_id", "product_id", "preview_path", "focus_selector", "theme_slug"):
+            discovered["unlocked_capabilities"] = list(dict.fromkeys([
+                *(prior_src.get("unlocked_capabilities") or []), *discovered["unlocked_capabilities"],
+            ]))[-12:]
+            for key in ("plan_id", "product_id", "preview_path", "focus_selector", "theme_slug", "partial_batch_id"):
                 if not discovered.get(key) and prior_src.get(key):
                     discovered[key] = prior_src.get(key)
+        if isinstance(state.wp_ops_context, dict) and isinstance(state.wp_ops_context.get("unlocked_capabilities"), list):
+            discovered["unlocked_capabilities"] = list(dict.fromkeys([
+                *(state.wp_ops_context.get("unlocked_capabilities") or ()),
+                *discovered["unlocked_capabilities"],
+            ]))[-12:]
+        if discovered["unlocked_capabilities"]:
+            stored_context["unlocked_capabilities"] = list(discovered["unlocked_capabilities"])
         if (
             (state.prompt_mode == "chat_wp_file" or (use_file_loop and bool(discovered["stop_reason"])))
             and (wp_loop.calls >= 1 or (require_action and bool(discovered["stop_reason"])))
@@ -2485,6 +2713,8 @@ def dispatch_wp_tool_loop(
                 "theme_slug",
                 "read_files",
                 "discovery_notes",
+                "unlocked_capabilities",
+                "partial_batch_id",
             ):
                 opt_val = discovered.get(opt_key)
                 if opt_val and accepts_kwarg(build_pending_fn, opt_key):
@@ -2760,7 +2990,10 @@ __all__ = [
     "append_wp_guidance_blocks",
     "build_system_prompt",
     "dispatch_wp_tool_loop",
+    "expand_focus_capabilities",
+    "extract_trusted_capabilities",
     "format_active_wp_review_block",
+    "format_expanded_capabilities_hint",
     "format_wp_capabilities_lines",
     "initial_wp_max_tokens",
     "maybe_run_page_review",

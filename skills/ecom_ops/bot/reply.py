@@ -144,26 +144,22 @@ def yes_no_actions(*, yes_data: str, no_data: str) -> ActionMarkup:
 
 def proposal_confirm_actions(proposal_id: str) -> ActionMarkup:
     """Build Ja/Nej buttons bound to a durable proposal id."""
+    from ecom_ops.bot.callback_registry import build_callback
+
     pid = str(proposal_id or "").strip()
     return yes_no_actions(
-        yes_data=f"proposal:yes:{pid}",
-        no_data=f"proposal:no:{pid}",
+        yes_data=build_callback("proposal_yes", pid),
+        no_data=build_callback("proposal_no", pid),
     )
 
 
 def _validate_wp_plan_id(plan_id: str) -> str:
+    from ecom_ops.bot.callback_registry import wpreview_payload_prefixes
+
     pid = str(plan_id or "").strip().lower()
     if _WP_PLAN_TOKEN_RE.fullmatch(pid) is None:
         raise ValueError(f"Invalid plan_id: {plan_id!r}")
-    for prefix in (
-        "wpreview:push_draft:",
-        "wpreview:stg_push:",
-        "wpreview:stg_ok:",
-        "wpreview:stg_no:",
-        "wpreview:prod_prep:",
-        "wpreview:prod_promote:",
-        "wpreview:verify:",
-    ):
+    for prefix in wpreview_payload_prefixes():
         if len(f"{prefix}{pid}".encode()) > 64:
             raise ValueError(f"plan_id exceeds callback limit: {plan_id!r}")
     return pid
@@ -175,11 +171,13 @@ def wp_staging_push_actions(
     review_url: str | None = None,
 ) -> ActionMarkup:
     """Build Messenger/Telegram-safe actions (<=3 buttons, <=20 chars) for staging deploy."""
+    from ecom_ops.bot.callback_registry import build_callback
+
     pid = _validate_wp_plan_id(plan_id)
     rows: list[list[ActionButton]] = [
         [
-            ActionButton(label="Skicka till staging", payload=f"wpreview:stg_push:{pid}"),
-            ActionButton(label="Avbryt", payload=f"wpreview:no:{pid}"),
+            ActionButton(label="Skicka till staging", payload=build_callback("wpreview_stg_push", pid)),
+            ActionButton(label="Avbryt", payload=build_callback("wpreview_no", pid)),
         ]
     ]
     if review_url:
@@ -194,11 +192,13 @@ def wp_staging_review_actions(
     staging_url: str | None = None,
 ) -> ActionMarkup:
     """Build Messenger/Telegram-safe actions (<=3 buttons, <=20 chars) for staging sign-off."""
+    from ecom_ops.bot.callback_registry import build_callback
+
     pid = _validate_wp_plan_id(plan_id)
     rows: list[list[ActionButton]] = [
         [
-            ActionButton(label="Godkänn staging", payload=f"wpreview:stg_ok:{pid}"),
-            ActionButton(label="Begär ändring", payload=f"wpreview:stg_no:{pid}"),
+            ActionButton(label="Godkänn staging", payload=build_callback("wpreview_stg_ok", pid)),
+            ActionButton(label="Begär ändring", payload=build_callback("wpreview_stg_no", pid)),
         ]
     ]
     if review_url:
@@ -216,12 +216,14 @@ def wp_staging_promote_actions(
     include_verify: bool = False,
 ) -> ActionMarkup | None:
     """Build Dashboard URL button and optional Oscar 2-step prod-prep / verify actions (<=3 btns, <=20 chars)."""
+    from ecom_ops.bot.callback_registry import build_callback
+
     if plan_id and allow_chat_promote_prep:
         pid = _validate_wp_plan_id(plan_id)
         rows: list[list[ActionButton]] = [
             [
-                ActionButton(label="Förbered prod", payload=f"wpreview:prod_prep:{pid}"),
-                ActionButton(label="Validera staging", payload=f"wpreview:verify:{pid}"),
+                ActionButton(label="Förbered prod", payload=build_callback("wpreview_prod_prep", pid)),
+                ActionButton(label="Validera staging", payload=build_callback("wpreview_verify", pid)),
             ]
         ]
         if review_url:
@@ -230,7 +232,7 @@ def wp_staging_promote_actions(
     if plan_id and include_verify:
         pid = _validate_wp_plan_id(plan_id)
         row: list[ActionButton] = [
-            ActionButton(label="Validera deploy", payload=f"wpreview:verify:{pid}")
+            ActionButton(label="Validera deploy", payload=build_callback("wpreview_verify", pid))
         ]
         if review_url:
             row.append(ActionButton(label="Promovera Dashboard", url=review_url))
@@ -246,11 +248,13 @@ def wp_prod_promote_confirm_actions(
     review_url: str | None = None,
 ) -> ActionMarkup:
     """Build explicit 2nd-step SHA-pinned production promote confirmation buttons (<=3 btns, <=20 chars)."""
+    from ecom_ops.bot.callback_registry import build_callback
+
     pid = _validate_wp_plan_id(plan_id)
     rows: list[list[ActionButton]] = [
         [
-            ActionButton(label="Bekräfta prod", payload=f"wpreview:prod_promote:{pid}"),
-            ActionButton(label="Avbryt", payload=f"wpreview:no:{pid}"),
+            ActionButton(label="Bekräfta prod", payload=build_callback("wpreview_prod_promote", pid)),
+            ActionButton(label="Avbryt", payload=build_callback("wpreview_no", pid)),
         ]
     ]
     if review_url:
@@ -267,13 +271,15 @@ def wp_post_deploy_verify_actions(
     rollback_url: str | None = None,
 ) -> ActionMarkup:
     """Build post-deploy verification action menu (<=3 btns, <=20 chars)."""
+    from ecom_ops.bot.callback_registry import build_callback
+
     pid = _validate_wp_plan_id(plan_id)
     verify_label = "Validera prod" if target == "production" else "Validera staging"
     row1: list[ActionButton] = [
-        ActionButton(label=verify_label, payload=f"wpreview:verify:{pid}")
+        ActionButton(label=verify_label, payload=build_callback("wpreview_verify", pid))
     ]
     if allow_chat_promote_prep:
-        row1.append(ActionButton(label="Förbered prod", payload=f"wpreview:prod_prep:{pid}"))
+        row1.append(ActionButton(label="Förbered prod", payload=build_callback("wpreview_prod_prep", pid)))
     rows: list[list[ActionButton]] = [row1]
     row2: list[ActionButton] = []
     if rollback_url:
@@ -292,17 +298,40 @@ def wp_staging_blocked_actions(review_url: str | None) -> ActionMarkup | None:
     return ActionMarkup(rows=[[ActionButton(label="Öppna granskning", url=review_url)]])
 
 
+def wp_partial_deploy_actions(
+    plan_id: str,
+    *,
+    has_batch: bool = True,
+) -> ActionMarkup:
+    """Build bounded (<=3 btns, <=20 chars) partial-deploy recovery buttons."""
+    from ecom_ops.bot.callback_registry import build_callback
+
+    pid = _validate_wp_plan_id(plan_id)
+    row1: list[ActionButton] = [
+        ActionButton(label="Granska ändringar", payload=build_callback("wpreview_changes", pid)),
+        ActionButton(label="Verifiera läge", payload=build_callback("wpreview_verify", pid)),
+    ]
+    rows: list[list[ActionButton]] = [row1]
+    if has_batch:
+        rows.append(
+            [ActionButton(label="Förhandsvisa återst.", payload=build_callback("wpreview_rb_prev", pid))]
+        )
+    return ActionMarkup(rows=rows)
+
+
 def wp_push_draft_actions(plan_id: str) -> ActionMarkup:
     """Build HITL button pair for pushing a verified page draft to WP status=draft."""
+    from ecom_ops.bot.callback_registry import build_callback
+
     pid = _validate_wp_plan_id(plan_id)
     return ActionMarkup(
         rows=[
             [
                 ActionButton(
                     label="📝 Skicka WP-utkast",
-                    payload=f"wpreview:push_draft:{pid}",
+                    payload=build_callback("wpreview_push_draft", pid),
                 ),
-                ActionButton(label="❌ Avbryt", payload=f"wpreview:no:{pid}"),
+                ActionButton(label="❌ Avbryt", payload=build_callback("wpreview_no", pid)),
             ]
         ]
     )
@@ -317,6 +346,8 @@ def wp_review_actions(
     include_staging_push: bool = False,
 ) -> ActionMarkup:
     """Build channel-neutral WP review actions (staging, optional draft push, dashboard URL)."""
+    from ecom_ops.bot.callback_registry import build_callback
+
     if include_staging_push:
         return wp_staging_push_actions(plan_id, review_url=review_url)
     pid = _validate_wp_plan_id(plan_id)
@@ -326,9 +357,9 @@ def wp_review_actions(
             [
                 ActionButton(
                     label="Stagea till staging",
-                    payload=f"wpreview:stage:{pid}",
+                    payload=build_callback("wpreview_stage", pid),
                 ),
-                ActionButton(label="Avbryt", payload=f"wpreview:no:{pid}"),
+                ActionButton(label="Avbryt", payload=build_callback("wpreview_no", pid)),
             ]
         )
         if include_push_draft:
@@ -336,7 +367,7 @@ def wp_review_actions(
                 [
                     ActionButton(
                         label="📝 Skicka WP-utkast",
-                        payload=f"wpreview:push_draft:{pid}",
+                        payload=build_callback("wpreview_push_draft", pid),
                     )
                 ]
             )
@@ -345,13 +376,13 @@ def wp_review_actions(
             [
                 ActionButton(
                     label="📝 Skicka WP-utkast",
-                    payload=f"wpreview:push_draft:{pid}",
+                    payload=build_callback("wpreview_push_draft", pid),
                 ),
-                ActionButton(label="Avbryt", payload=f"wpreview:no:{pid}"),
+                ActionButton(label="Avbryt", payload=build_callback("wpreview_no", pid)),
             ]
         )
     else:
-        rows.append([ActionButton(label="Avbryt", payload=f"wpreview:no:{pid}")])
+        rows.append([ActionButton(label="Avbryt", payload=build_callback("wpreview_no", pid))])
 
     if review_url:
         rows.append([ActionButton(label="Öppna granskning", url=review_url)])

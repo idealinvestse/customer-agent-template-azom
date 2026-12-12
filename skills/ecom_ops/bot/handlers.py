@@ -792,6 +792,7 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
     ) -> BotReply:
         prev = self.store.get(chat_id) or {}
         session = dict(prev.get("session") or {})
+        raw_prev_wp_ctx = session.get("wp_ops_context")
         actor = self._resolve_actor(chat_id)
         conversation_id = f"{self.channel}:{chat_id}"
         session_updates, pop_session_keys = prune_mismatched_wp_session(
@@ -856,6 +857,77 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
             if "pending_image_paths" not in pop_session_keys:
                 pop_session_keys.append("pending_image_paths")
 
+        prev_market = str(session.get("last_market") or "").strip().lower()
+        prev_wp_ctx = raw_prev_wp_ctx if isinstance(raw_prev_wp_ctx, dict) else session.get("wp_ops_context")
+        prev_ctx_sid = (
+            str(prev_wp_ctx.get("site_id") or "").strip().lower()
+            if isinstance(prev_wp_ctx, dict)
+            else ""
+        )
+        next_wp_ctx = getattr(result, "wp_ops_context", None)
+        next_ctx_sid = (
+            str(next_wp_ctx.get("site_id") or "").strip().lower()
+            if isinstance(next_wp_ctx, dict)
+            else ""
+        )
+        _WP_SITE_SCOPED_PENDING_KINDS = frozenset(
+            {
+                "product_update",
+                "product_desc",
+                "page_update",
+                "post_update",
+                "site_update",
+                "plugin_status",
+            }
+        )
+        next_res_mkt = str(getattr(result, "sticky_market", None) or "").strip().lower()
+        ctx_site_changed = bool(prev_ctx_sid and next_ctx_sid and next_ctx_sid != prev_ctx_sid)
+        next_site_changed = bool(next_ctx_sid and next_ctx_sid != prev_ctx_sid)
+        explicit_mkt_changed = bool(next_res_mkt and next_res_mkt != prev_market)
+        ctx_market_lookup = ""
+        if next_ctx_sid and (not next_res_mkt or (next_site_changed and not explicit_mkt_changed)):
+            try:
+                from ecom_ops.wp_ops.registry import load_sites, site_by_id
+
+                ctx_site_obj = site_by_id(load_sites(apply_overlay=False), next_ctx_sid)
+                ctx_market_lookup = ctx_site_obj.resolved_market() if ctx_site_obj is not None else ""
+            except Exception as exc:
+                log.debug("wp_ops_context market sync skipped (%s)", type(exc).__name__)
+        effective_next_mkt = (
+            ctx_market_lookup
+            if (next_site_changed and not explicit_mkt_changed and ctx_market_lookup)
+            else (next_res_mkt or ctx_market_lookup)
+        )
+        mkt_changed = bool(prev_market and effective_next_mkt and effective_next_mkt != prev_market)
+        if ctx_site_changed or mkt_changed:
+            pending_kind = ""
+            cur_slots = (self.store.get(chat_id) or {}).get("slots") if getattr(self, "store", None) else None
+            if isinstance(cur_slots, dict) and isinstance(cur_slots.get("pending"), dict):
+                pending_kind = str(cur_slots["pending"].get("kind") or "").strip().lower()
+            if hasattr(self, "_clear_pending") and pending_kind in _WP_SITE_SCOPED_PENDING_KINDS:
+                self._clear_pending(chat_id)
+            if self.proposal_store is not None and hasattr(self.proposal_store, "invalidate_chat_approvals"):
+                if _accepts_kwarg(self.proposal_store.invalidate_chat_approvals, "kinds"):
+                    self.proposal_store.invalidate_chat_approvals(
+                        chat_id, kinds=_WP_SITE_SCOPED_PENDING_KINDS
+                    )
+                else:
+                    self.proposal_store.invalidate_chat_approvals(chat_id)
+            for stale_key in (
+                "wp_review_hashes",
+                "wp_staging_review_hashes",
+                "active_wp_review",
+                "task_scratchpad",
+                "last_order_id",
+                "last_product_id",
+                "last_page_id",
+                "last_post_id",
+                "order_list_shown",
+            ):
+                session.pop(stale_key, None)
+                if stale_key not in pop_session_keys:
+                    pop_session_keys.append(stale_key)
+
         review_plan_id = getattr(result, "review_stage_plan_id", None)
         review_plan_row: dict[str, Any] | None = None
         if review_plan_id and _REVIEW_PLAN_ID.fullmatch(review_plan_id):
@@ -874,13 +946,6 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
             except Exception:
                 review_plan_row = None
 
-        prev_market = str(session.get("last_market") or "").strip().lower()
-        prev_wp_ctx = session.get("wp_ops_context")
-        prev_ctx_sid = (
-            str(prev_wp_ctx.get("site_id") or "").strip().lower()
-            if isinstance(prev_wp_ctx, dict)
-            else ""
-        )
         if result.sticky_order_id:
             session_updates["last_order_id"] = str(result.sticky_order_id)
         if result.sticky_case_id8:
@@ -915,15 +980,8 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
                 res_mkt = str(result.sticky_market or "").strip().lower()
                 explicit_market_changed = bool(res_mkt and res_mkt != prev_market)
                 if ctx_sid and (not res_mkt or (site_changed and not explicit_market_changed)):
-                    try:
-                        from ecom_ops.wp_ops.registry import load_sites, site_by_id
-
-                        ctx_site_obj = site_by_id(load_sites(apply_overlay=False), ctx_sid)
-                        ctx_mkt = ctx_site_obj.resolved_market() if ctx_site_obj is not None else ""
-                        if ctx_mkt:
-                            session_updates["last_market"] = ctx_mkt
-                    except Exception as exc:
-                        log.debug("wp_ops_context market sync skipped (%s)", type(exc).__name__)
+                    if ctx_market_lookup:
+                        session_updates["last_market"] = ctx_market_lookup
         merged_active_review = getattr(result, "active_wp_review", None)
         if review_plan_id and isinstance(review_plan_row, dict):
             merged_active_review = _merge_active_wp_review(
@@ -976,6 +1034,9 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
             session.pop("task_scratchpad", None)
             if "task_scratchpad" not in pop_session_keys:
                 pop_session_keys.append("task_scratchpad")
+        for updated_key in session_updates:
+            if updated_key in pop_session_keys:
+                pop_session_keys.remove(updated_key)
         session.update(session_updates)
 
         if hasattr(self.store, "append_turn_atomic"):

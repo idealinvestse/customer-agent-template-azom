@@ -285,25 +285,42 @@ def _run_wp_read(
 
 def _execute_wp_write(
     *,
+    kind: str,
     actor: str,
-    permission: Any,
+    site_id: str | None = None,
     domain: str | None,
     action: str,
     target: str,
-    perform: Callable[[Any], tuple[str, dict[str, Any], str]],
+    resource_key: str,
+    perform: Callable[[Any, Any], tuple[str, dict[str, Any], str]],
 ) -> tuple[bool, str]:
     from ecom_ops.audit import log_action
-    from ecom_ops.rbac import require_permission, resolve_actor
+    from ecom_ops.wp_ops.direct_write_policy import (
+        authorize_direct_write,
+        bind_wp_client_for_target,
+    )
+    from ecom_ops.wp_ops.locks import hold_mutation_locks, hold_site
 
     try:
-        actor_obj = resolve_actor(actor)
-        require_permission(actor_obj, permission)
-        wp = _wp_client(domain)
-        target_id, details, message = perform(wp)
+        verified_target = authorize_direct_write(
+            kind=kind,
+            actor=actor,
+            site_id=site_id,
+            domain=domain,
+        )
+        wp = bind_wp_client_for_target(verified_target)
+        with (
+            hold_mutation_locks(
+                f"site:{verified_target.site_id}",
+                f"resource:{verified_target.site_id}:{resource_key}",
+            ),
+            hold_site(verified_target.site_id),
+        ):
+            target_id, details, message = perform(wp, verified_target)
     except Exception as exc:
         return False, _fail_text(exc)
     log_action(
-        actor=actor_obj.name,
+        actor=verified_target.actor_obj.name,
         action=action,
         target=target,
         target_id=target_id,
@@ -318,64 +335,206 @@ def execute_post_update(
     fields: dict[str, Any],
     actor: str,
     domain: str | None = None,
+    site_id: str | None = None,
 ) -> tuple[bool, str]:
-    from ecom_ops.rbac import Permission, resolve_actor
     from ecom_ops.security import validate_order_id
-    from ecom_ops.wp_ops.change_ledger import resolve_ledger_site_id, safe_record_change
-    from ecom_ops.wp_ops.config import is_mock_mode
+    from ecom_ops.wp_ops.change_ledger import ChangeLedger
+    from ecom_ops.wp_ops.direct_write_policy import (
+        DirectWritePolicyError,
+        SnapshotRequiredError,
+        extract_wp_item_snapshot_fields,
+        guard_unresolved_target_writes,
+        reconcile_wp_write_exception,
+        validate_wp_item_snapshot,
+        verify_independent_wp_readback,
+    )
 
-    actor_name = resolve_actor(actor).name
+    pid = validate_order_id(post_id) if str(post_id or "").strip().isdigit() else str(post_id or "")
 
-    def _perform(wp: Any) -> tuple[str, dict[str, Any], str]:
-        pid = validate_order_id(post_id)
+    def _perform(wp: Any, verified_target: Any) -> tuple[str, dict[str, Any], str]:
+        valid_pid = validate_order_id(post_id)
         clean = _revalidate_post_fields(fields)
-        before_snap: dict[str, Any] = {}
+        ledger = ChangeLedger()
+        guard_unresolved_target_writes(
+            ledger,
+            site_id=verified_target.site_id,
+            target_ref=f"post:{valid_pid}",
+            fetch_current=lambda: wp.get_post(valid_pid, context="edit"),
+            kind="post",
+        )
         try:
-            cur = wp.get_post(pid, context="edit")
-            raw_c = cur.raw or {}
-            c_obj = raw_c.get("content") if isinstance(raw_c.get("content"), dict) else {}
-            before_snap = {
-                "title": cur.title,
-                "content": str(c_obj.get("raw") or c_obj.get("rendered") or raw_c.get("content") or ""),
-                "status": cur.status,
-            }
-        except Exception:
-            before_snap = {}
-        updated = wp.update_post(
-            pid,
-            title=clean.get("title"),
-            content=clean.get("content"),
-            status=clean.get("status"),
-        )
-        safe_record_change(
-            site_id=resolve_ledger_site_id(domain=domain),
-            environment="staging" if is_mock_mode() else "production",
-            category="post",
-            transport="wp_rest",
-            actor=actor_name,
-            summary=f"Inlägg {updated.id} ({_plain(updated.title)}): {', '.join(sorted(clean))}",
-            target_ref=f"post:{updated.id}",
-            before_data=before_snap,
-            after_data={
-                "title": updated.title,
-                "content": clean.get("content", before_snap.get("content", "")),
-                "status": updated.status,
-            },
-            metadata={"item_id": str(updated.id), "domain": domain or "", "fields": sorted(clean)},
-        )
+            cur = wp.get_post(valid_pid, context="edit")
+        except Exception as exc:
+            raise SnapshotRequiredError(
+                "Kunde inte läsa förhandssnapshot för inlägget (SnapshotFailed) — ingen ändring utfördes."
+            ) from exc
+        before_snap = validate_wp_item_snapshot(cur, clean.keys(), kind="post")
+        try:
+            prep_row = ledger.prepare_change(
+                site_id=verified_target.site_id,
+                environment=verified_target.environment,
+                category="post",
+                transport="wp_rest",
+                actor=verified_target.actor_obj.name,
+                summary=f"Inlägg {valid_pid}: {', '.join(sorted(clean))}",
+                target_ref=f"post:{valid_pid}",
+                before_data={"id": valid_pid, **before_snap},
+                metadata={
+                    "item_id": str(valid_pid),
+                    "domain": domain or "",
+                    "fields": sorted(clean),
+                    "intended_after": dict(clean),
+                },
+            )
+            change_id = str(prep_row.get("change_id") or "")
+        except Exception as exc:
+            raise SnapshotRequiredError(
+                "Kunde inte spara förhandssnapshot i Change Vault (SnapshotFailed) — ingen ändring utfördes."
+            ) from exc
+        reconciled_after_exc = False
+        rb_post: Any = None
+        updated: Any = None
+        try:
+            updated = wp.update_post(
+                valid_pid,
+                title=clean.get("title"),
+                content=clean.get("content"),
+                status=clean.get("status"),
+            )
+        except Exception as exc:
+            outcome_kind, rec_res, rec_curr = reconcile_wp_write_exception(
+                exc=exc,
+                kind="post",
+                expected_fields=clean,
+                before_snapshot=before_snap,
+                fetch_current=lambda: wp.get_post(valid_pid, context="edit"),
+            )
+            if outcome_kind == "reconciled_applied" and rec_curr is not None:
+                rb_post = rec_curr
+                updated = rec_curr
+                reconciled_after_exc = True
+                obs_snap, _ = extract_wp_item_snapshot_fields(rec_curr)
+                if change_id:
+                    ledger.finalize_change(
+                        verified_target.site_id,
+                        change_id,
+                        status="applied",
+                        after_data={"id": valid_pid, **obs_snap},
+                        verification_status=rec_res.status,
+                        metadata_updates={
+                            "write_accepted": True,
+                            "reconciled_after_error": type(exc).__name__,
+                            "rollback_required": False,
+                            "error_class": "",
+                        },
+                    )
+            elif outcome_kind == "write_outcome_unknown":
+                if rec_curr is not None:
+                    obs_u, _ = extract_wp_item_snapshot_fields(rec_curr)
+                    unknown_after: dict[str, Any] = {"id": valid_pid, **obs_u}
+                else:
+                    unknown_after = {"id": valid_pid, "write_error": type(exc).__name__}
+                if change_id:
+                    ledger.finalize_change(
+                        verified_target.site_id,
+                        change_id,
+                        status="write_outcome_unknown",
+                        after_data=unknown_after,
+                        verification_status="write_outcome_unknown",
+                        metadata_updates={
+                            "write_accepted": None,
+                            "write_outcome_unknown": True,
+                            "manual_review_required": True,
+                            "rollback_required": True,
+                            "error_class": rec_res.error_class or type(exc).__name__,
+                        },
+                    )
+                raise DirectWritePolicyError(
+                    f"{rec_res.detail} Status: write_outcome_unknown. Change Vault-ID: {change_id}."
+                ) from exc
+            else:
+                if change_id:
+                    ledger.finalize_change(
+                        verified_target.site_id,
+                        change_id,
+                        status="write_failed",
+                        verification_status="write_failed",
+                        metadata_updates={"write_accepted": False, "error_class": type(exc).__name__},
+                    )
+                raise
+        if not reconciled_after_exc:
+            rb_err: Exception | None = None
+            try:
+                rb_post = wp.get_post(valid_pid, context="edit")
+            except Exception as exc:
+                rb_err = exc
+                rb_post = None
+            rb_res = verify_independent_wp_readback(
+                clean, rb_post, kind="post", readback_error=rb_err
+            )
+            if rb_post is not None:
+                obs_snap, _ = extract_wp_item_snapshot_fields(rb_post)
+                after_snap: dict[str, Any] = {"id": valid_pid, **obs_snap}
+            else:
+                after_snap = {
+                    "id": valid_pid,
+                    "readback_error": type(rb_err).__name__ if rb_err else "EmptyReadback",
+                }
+            if change_id:
+                ledger.finalize_change(
+                    verified_target.site_id,
+                    change_id,
+                    status="applied" if rb_res.verified else rb_res.status,
+                    after_data=after_snap,
+                    verification_status=rb_res.status,
+                    metadata_updates={
+                        "write_accepted": True,
+                        "mismatches": list(rb_res.mismatches),
+                        "rollback_required": not rb_res.verified,
+                        "error_class": rb_res.error_class or "",
+                    },
+                )
+            if not rb_res.verified:
+                raise DirectWritePolicyError(
+                    f"{rb_res.detail} Status: {rb_res.status}. Change Vault-ID: {change_id}."
+                )
+        def _post_field(obj: Any, attr: str, default: Any = "") -> Any:
+            if obj is None:
+                return default
+            if isinstance(obj, dict):
+                val = obj.get(attr, default)
+                if attr == "title" and isinstance(val, dict):
+                    raw = val.get("raw")
+                    return raw if raw is not None else val.get("rendered", default)
+                return val
+            return getattr(obj, attr, default)
+
         shown = ", ".join(sorted(clean))
+        final_id = _post_field(updated, "id", None)
+        if final_id in (None, ""):
+            final_id = _post_field(rb_post, "id", "")
+        final_title = _post_field(rb_post, "title", "")
+        if not final_title:
+            final_title = _post_field(updated, "title", "")
         return (
-            str(updated.id),
-            {"fields": sorted(clean), "domain": domain or ""},
-            f"Inlägg {updated.id} ({_plain(updated.title)}) är uppdaterat. Fält: {shown}.",
+            str(final_id),
+            {
+                "fields": sorted(clean),
+                "domain": domain or "",
+                "site_id": verified_target.site_id,
+                "change_id": change_id,
+            },
+            f"Inlägg {final_id} ({_plain(final_title)}) är uppdaterat. Fält: {shown}.",
         )
 
     return _execute_wp_write(
+        kind="post_update",
         actor=actor,
-        permission=Permission.WP_OPS_OPERATE,
+        site_id=site_id,
         domain=domain,
         action="telegram_post_update",
         target="post",
+        resource_key=f"post:{pid}",
         perform=_perform,
     )
 
@@ -385,52 +544,182 @@ def execute_site_update(
     fields: dict[str, Any],
     actor: str,
     domain: str | None = None,
+    site_id: str | None = None,
 ) -> tuple[bool, str]:
-    from ecom_ops.rbac import Permission, resolve_actor
-    from ecom_ops.wp_ops.change_ledger import resolve_ledger_site_id, safe_record_change
-    from ecom_ops.wp_ops.config import is_mock_mode
+    from ecom_ops.wp_ops.change_ledger import ChangeLedger
+    from ecom_ops.wp_ops.direct_write_policy import (
+        DirectWritePolicyError,
+        SnapshotRequiredError,
+        guard_unresolved_target_writes,
+        reconcile_wp_write_exception,
+        validate_required_snapshot,
+        verify_independent_wp_readback,
+    )
 
-    actor_name = resolve_actor(actor).name
-
-    def _perform(wp: Any) -> tuple[str, dict[str, Any], str]:
+    def _perform(wp: Any, verified_target: Any) -> tuple[str, dict[str, Any], str]:
         clean = _revalidate_site_fields(fields)
-        before_snap: dict[str, Any] = {}
+        ledger = ChangeLedger()
+        guard_unresolved_target_writes(
+            ledger,
+            site_id=verified_target.site_id,
+            target_ref="settings:site",
+            fetch_current=lambda: wp.get_settings(),
+            kind="settings",
+        )
         try:
             cur_s = wp.get_settings()
-            if isinstance(cur_s, dict):
-                before_snap = {k: cur_s.get(k) for k in ("title", "description")}
-        except Exception:
-            before_snap = {}
-        updated = wp.update_site_identity(
-            title=clean.get("title"),
-            description=clean.get("description"),
-        )
-        safe_record_change(
-            site_id=resolve_ledger_site_id(domain=domain),
-            environment="staging" if is_mock_mode() else "production",
-            category="settings",
-            transport="wp_rest",
-            actor=actor_name,
-            summary=f"Sajtinställningar: {', '.join(sorted(clean))}",
-            target_ref="settings:site",
-            before_data=before_snap,
-            after_data={k: updated.get(k) for k in ("title", "description")},
-            metadata={"domain": domain or "", "fields": sorted(clean)},
-        )
+        except Exception as exc:
+            raise SnapshotRequiredError(
+                "Kunde inte läsa förhandssnapshot för sajtinställningar (SnapshotFailed) — ingen ändring utfördes."
+            ) from exc
+        before_snap = validate_required_snapshot(cur_s, clean.keys(), kind="settings")
+        for opt_k in ("title", "description"):
+            if opt_k not in before_snap and isinstance(cur_s, dict) and opt_k in cur_s:
+                before_snap[opt_k] = cur_s.get(opt_k)
+        try:
+            prep_row = ledger.prepare_change(
+                site_id=verified_target.site_id,
+                environment=verified_target.environment,
+                category="settings",
+                transport="wp_rest",
+                actor=verified_target.actor_obj.name,
+                summary=f"Sajtinställningar: {', '.join(sorted(clean))}",
+                target_ref="settings:site",
+                before_data=before_snap,
+                metadata={
+                    "domain": domain or "",
+                    "fields": sorted(clean),
+                    "intended_after": dict(clean),
+                },
+            )
+            change_id = str(prep_row.get("change_id") or "")
+        except Exception as exc:
+            raise SnapshotRequiredError(
+                "Kunde inte spara förhandssnapshot i Change Vault (SnapshotFailed) — ingen ändring utfördes."
+            ) from exc
+        reconciled_after_exc = False
+        rb_settings: Any = None
+        updated: Any = {}
+        try:
+            updated = wp.update_site_identity(
+                title=clean.get("title"),
+                description=clean.get("description"),
+            )
+        except Exception as exc:
+            outcome_kind, rec_res, rec_curr = reconcile_wp_write_exception(
+                exc=exc,
+                kind="settings",
+                expected_fields=clean,
+                before_snapshot=before_snap,
+                fetch_current=lambda: wp.get_settings(),
+            )
+            if outcome_kind == "reconciled_applied" and isinstance(rec_curr, dict):
+                rb_settings = rec_curr
+                updated = rec_curr
+                reconciled_after_exc = True
+                obs_after = {k: rec_curr.get(k) for k in ("title", "description") if k in rec_curr}
+                if change_id:
+                    ledger.finalize_change(
+                        verified_target.site_id,
+                        change_id,
+                        status="applied",
+                        after_data=obs_after,
+                        verification_status=rec_res.status,
+                        metadata_updates={
+                            "write_accepted": True,
+                            "reconciled_after_error": type(exc).__name__,
+                            "rollback_required": False,
+                            "error_class": "",
+                        },
+                    )
+            elif outcome_kind == "write_outcome_unknown":
+                unknown_after = (
+                    {k: rec_curr.get(k) for k in ("title", "description") if k in rec_curr}
+                    if isinstance(rec_curr, dict) and rec_curr
+                    else {"write_error": type(exc).__name__}
+                )
+                if change_id:
+                    ledger.finalize_change(
+                        verified_target.site_id,
+                        change_id,
+                        status="write_outcome_unknown",
+                        after_data=unknown_after,
+                        verification_status="write_outcome_unknown",
+                        metadata_updates={
+                            "write_accepted": None,
+                            "write_outcome_unknown": True,
+                            "manual_review_required": True,
+                            "rollback_required": True,
+                            "error_class": rec_res.error_class or type(exc).__name__,
+                        },
+                    )
+                raise DirectWritePolicyError(
+                    f"{rec_res.detail} Status: write_outcome_unknown. Change Vault-ID: {change_id}."
+                ) from exc
+            else:
+                if change_id:
+                    ledger.finalize_change(
+                        verified_target.site_id,
+                        change_id,
+                        status="write_failed",
+                        verification_status="write_failed",
+                        metadata_updates={"write_accepted": False, "error_class": type(exc).__name__},
+                    )
+                raise
+        if not reconciled_after_exc:
+            rb_err: Exception | None = None
+            try:
+                rb_settings = wp.get_settings()
+            except Exception as exc:
+                rb_err = exc
+                rb_settings = None
+            rb_res = verify_independent_wp_readback(
+                clean, rb_settings, kind="settings", readback_error=rb_err
+            )
+            after_snap = (
+                {k: rb_settings.get(k) for k in ("title", "description") if k in rb_settings}
+                if isinstance(rb_settings, dict) and rb_settings
+                else {"readback_error": type(rb_err).__name__ if rb_err else "EmptyReadback"}
+            )
+            if change_id:
+                ledger.finalize_change(
+                    verified_target.site_id,
+                    change_id,
+                    status="applied" if rb_res.verified else rb_res.status,
+                    after_data=after_snap,
+                    verification_status=rb_res.status,
+                    metadata_updates={
+                        "write_accepted": True,
+                        "mismatches": list(rb_res.mismatches),
+                        "rollback_required": not rb_res.verified,
+                        "error_class": rb_res.error_class or "",
+                    },
+                )
+            if not rb_res.verified:
+                raise DirectWritePolicyError(
+                    f"{rb_res.detail} Status: {rb_res.status}. Change Vault-ID: {change_id}."
+                )
         shown = ", ".join(sorted(clean))
-        title = _plain(updated.get("title") or "")
+        title = _plain(rb_settings.get("title") or updated.get("title") or "")
         return (
             "site",
-            {"fields": sorted(clean), "domain": domain or ""},
+            {
+                "fields": sorted(clean),
+                "domain": domain or "",
+                "site_id": verified_target.site_id,
+                "change_id": change_id,
+            },
             f"Sajten ({title}) är uppdaterad. Fält: {shown}.",
         )
 
     return _execute_wp_write(
+        kind="site_update",
         actor=actor,
-        permission=Permission.WP_OPS_OPERATE,
+        site_id=site_id,
         domain=domain,
         action="telegram_site_update",
         target="settings",
+        resource_key="settings:site",
         perform=_perform,
     )
 
@@ -441,59 +730,243 @@ def execute_plugin_status(
     status: str,
     actor: str,
     domain: str | None = None,
+    site_id: str | None = None,
 ) -> tuple[bool, str]:
     from ecom_ops.integrations.wordpress import _validate_plugin_id
-    from ecom_ops.rbac import Permission, resolve_actor
-    from ecom_ops.wp_ops.change_ledger import resolve_ledger_site_id, safe_record_change
-    from ecom_ops.wp_ops.config import is_mock_mode
+    from ecom_ops.wp_ops.change_ledger import ChangeLedger
+    from ecom_ops.wp_ops.direct_write_policy import (
+        DirectWritePolicyError,
+        SnapshotRequiredError,
+        guard_unresolved_target_writes,
+        reconcile_wp_write_exception,
+        verify_independent_wp_readback,
+    )
 
     if str(status).strip().lower() == "inactive" and is_bridge_plugin(plugin):
         return False, _REFUSE_BRIDGE_DEACTIVATE
 
-    actor_name = resolve_actor(actor).name
-
-    def _perform(wp: Any) -> tuple[str, dict[str, Any], str]:
+    def _perform(wp: Any, verified_target: Any) -> tuple[str, dict[str, Any], str]:
         plugin_id = _validate_plugin_id(plugin)
         normalized = str(status).strip().lower()
         if normalized not in _PLUGIN_STATUS_SV:
             raise SecurityError("Invalid plugin status")
         if normalized == "inactive" and is_bridge_plugin(plugin_id):
             raise SecurityError(_REFUSE_BRIDGE_DEACTIVATE)
-        prev_status = "inactive" if normalized == "active" else "active"
-        try:
-            for row in wp.list_plugins():
-                if str(row.get("plugin") or "").strip().lower() == plugin_id:
-                    prev_status = str(row.get("status") or prev_status).strip().lower()
-                    break
-        except Exception as exc:
-            log.debug("Pre-toggle plugin list lookup skipped (%s)", type(exc).__name__)
-        updated = wp.set_plugin_status(plugin_id, normalized)
-        safe_record_change(
-            site_id=resolve_ledger_site_id(domain=domain),
-            environment="staging" if is_mock_mode() else "production",
-            category="plugin_toggle",
-            transport="wp_rest",
-            actor=actor_name,
-            summary=f"Plugin {plugin_id}: {prev_status} → {normalized}",
+        ledger = ChangeLedger()
+        guard_unresolved_target_writes(
+            ledger,
+            site_id=verified_target.site_id,
             target_ref=f"plugin:{plugin_id}",
-            before_data={"plugin": plugin_id, "status": prev_status},
-            after_data={"plugin": plugin_id, "status": normalized},
-            metadata={"plugin": plugin_id, "domain": domain or ""},
+            fetch_current=lambda: wp.list_plugins(),
+            kind="plugin_status",
+            plugin_id=plugin_id,
         )
-        name = _plain(updated.get("name") or plugin_id)
+        try:
+            plugin_rows = wp.list_plugins()
+        except Exception as exc:
+            raise SnapshotRequiredError(
+                "Kunde inte läsa förhandssnapshot för pluginstatus (SnapshotFailed) — ingen ändring utfördes."
+            ) from exc
+        if not isinstance(plugin_rows, list):
+            raise SnapshotRequiredError(
+                "Kunde inte läsa förhandssnapshot för pluginstatus (SnapshotFailed) — ingen ändring utfördes."
+            )
+        prev_status: str | None = None
+        for row in plugin_rows:
+            if isinstance(row, dict) and str(row.get("plugin") or "").strip().lower() == plugin_id:
+                prev_status = str(row.get("status") or "").strip().lower() or None
+                break
+        if prev_status is None:
+            raise SnapshotRequiredError(
+                f"Kunde inte verifiera aktuell status för plugin {plugin_id} (SnapshotFailed) — ingen ändring utfördes."
+            )
+        try:
+            prep_row = ledger.prepare_change(
+                site_id=verified_target.site_id,
+                environment=verified_target.environment,
+                category="plugin_toggle",
+                transport="wp_rest",
+                actor=verified_target.actor_obj.name,
+                summary=f"Plugin {plugin_id}: {prev_status} → {normalized}",
+                target_ref=f"plugin:{plugin_id}",
+                before_data={"plugin": plugin_id, "status": prev_status},
+                metadata={
+                    "plugin_id": plugin_id,
+                    "domain": domain or "",
+                    "fields": ["status"],
+                    "intended_after": {"status": normalized},
+                },
+            )
+            change_id = str(prep_row.get("change_id") or "")
+        except Exception as exc:
+            raise SnapshotRequiredError(
+                "Kunde inte spara förhandssnapshot i Change Vault (SnapshotFailed) — ingen ändring utfördes."
+            ) from exc
+        reconciled_after_exc = False
+        observed_row: dict[str, Any] | None = None
+        updated: dict[str, Any] = {}
+        try:
+            updated = wp.set_plugin_status(plugin_id, normalized)
+        except Exception as exc:
+            outcome_kind, rec_res, rec_curr = reconcile_wp_write_exception(
+                exc=exc,
+                kind="plugin_status",
+                expected_fields={"status": normalized},
+                before_snapshot={"status": prev_status},
+                fetch_current=lambda: wp.list_plugins(),
+                plugin_id=plugin_id,
+            )
+            if outcome_kind == "reconciled_applied":
+                observed_row = (
+                    next(
+                        (
+                            r
+                            for r in rec_curr
+                            if isinstance(r, dict)
+                            and str(r.get("plugin") or "").strip().lower() == plugin_id
+                        ),
+                        None,
+                    )
+                    if isinstance(rec_curr, list)
+                    else None
+                )
+                updated = dict(observed_row or {"name": plugin_id})
+                reconciled_after_exc = True
+                if change_id:
+                    ledger.finalize_change(
+                        verified_target.site_id,
+                        change_id,
+                        status="applied",
+                        after_data={
+                            "plugin": plugin_id,
+                            "status": str((observed_row or {}).get("status") or normalized).lower(),
+                        },
+                        verification_status=rec_res.status,
+                        metadata_updates={
+                            "write_accepted": True,
+                            "reconciled_after_error": type(exc).__name__,
+                            "rollback_required": False,
+                            "error_class": "",
+                        },
+                    )
+            elif outcome_kind == "write_outcome_unknown":
+                obs_u_row = (
+                    next(
+                        (
+                            r
+                            for r in rec_curr
+                            if isinstance(r, dict)
+                            and str(r.get("plugin") or "").strip().lower() == plugin_id
+                        ),
+                        None,
+                    )
+                    if isinstance(rec_curr, list)
+                    else None
+                )
+                unknown_after = (
+                    {"plugin": plugin_id, "status": str(obs_u_row.get("status") or "").lower()}
+                    if isinstance(obs_u_row, dict)
+                    else {"plugin": plugin_id, "write_error": type(exc).__name__}
+                )
+                if change_id:
+                    ledger.finalize_change(
+                        verified_target.site_id,
+                        change_id,
+                        status="write_outcome_unknown",
+                        after_data=unknown_after,
+                        verification_status="write_outcome_unknown",
+                        metadata_updates={
+                            "write_accepted": None,
+                            "write_outcome_unknown": True,
+                            "manual_review_required": True,
+                            "rollback_required": True,
+                            "error_class": rec_res.error_class or type(exc).__name__,
+                        },
+                    )
+                raise DirectWritePolicyError(
+                    f"{rec_res.detail} Status: write_outcome_unknown. Change Vault-ID: {change_id}."
+                ) from exc
+            else:
+                if change_id:
+                    ledger.finalize_change(
+                        verified_target.site_id,
+                        change_id,
+                        status="write_failed",
+                        verification_status="write_failed",
+                        metadata_updates={"write_accepted": False, "error_class": type(exc).__name__},
+                    )
+                raise
+        if not reconciled_after_exc:
+            rb_err: Exception | None = None
+            rb_rows: Any = None
+            try:
+                rb_rows = wp.list_plugins()
+            except Exception as exc:
+                rb_err = exc
+                rb_rows = None
+            rb_res = verify_independent_wp_readback(
+                {"status": normalized},
+                rb_rows,
+                kind="plugin_status",
+                plugin_id=plugin_id,
+                readback_error=rb_err,
+            )
+            observed_row = (
+                next(
+                    (
+                        r
+                        for r in rb_rows
+                        if isinstance(r, dict) and str(r.get("plugin") or "").strip().lower() == plugin_id
+                    ),
+                    None,
+                )
+                if isinstance(rb_rows, list)
+                else None
+            )
+            after_snap = (
+                {"plugin": plugin_id, "status": str(observed_row.get("status") or "").lower()}
+                if isinstance(observed_row, dict)
+                else {"plugin": plugin_id, "readback_error": type(rb_err).__name__ if rb_err else "EmptyReadback"}
+            )
+            if change_id:
+                ledger.finalize_change(
+                    verified_target.site_id,
+                    change_id,
+                    status="applied" if rb_res.verified else rb_res.status,
+                    after_data=after_snap,
+                    verification_status=rb_res.status,
+                    metadata_updates={
+                        "write_accepted": True,
+                        "mismatches": list(rb_res.mismatches),
+                        "rollback_required": not rb_res.verified,
+                        "error_class": rb_res.error_class or "",
+                    },
+                )
+            if not rb_res.verified:
+                raise DirectWritePolicyError(
+                    f"{rb_res.detail} Status: {rb_res.status}. Change Vault-ID: {change_id}."
+                )
+        name = _plain((observed_row or {}).get("name") or updated.get("name") or plugin_id)
         label = _PLUGIN_STATUS_SV[normalized]
         return (
             plugin_id,
-            {"status": normalized, "domain": domain or ""},
+            {
+                "status": normalized,
+                "domain": domain or "",
+                "site_id": verified_target.site_id,
+                "change_id": change_id,
+            },
             f"Plugin {name} ({plugin_id}) är {label}.",
         )
 
     return _execute_wp_write(
+        kind="plugin_status",
         actor=actor,
-        permission=Permission.WP_OPS_ADMIN,
+        site_id=site_id,
         domain=domain,
         action="telegram_plugin_status",
         target="plugin",
+        resource_key=f"plugin:{str(plugin or '').strip().lower()}",
         perform=_perform,
     )
 
@@ -1034,8 +1507,12 @@ def _public_failure(exc: Exception) -> str:
 
 def _fail_text(exc: Exception) -> str:
     from ecom_ops.rbac import AccessDenied
+    from ecom_ops.wp_ops.direct_write_policy import (
+        DirectWritePolicyError,
+        SnapshotRequiredError,
+    )
 
-    if isinstance(exc, AccessDenied):
+    if isinstance(exc, (AccessDenied, DirectWritePolicyError, SnapshotRequiredError)):
         return str(exc)
     public = _public_failure(exc)
     if public.startswith("HTTP") or public == "nätverksfel":

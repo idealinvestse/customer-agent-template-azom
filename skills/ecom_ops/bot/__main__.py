@@ -18,6 +18,21 @@ from pathlib import Path
 from typing import Any
 
 from ecom_ops.bot import dashboard_links
+from ecom_ops.bot.callback_registry import (
+    ACTION_CALLBACK_RE as _ACTION_CALLBACK,  # noqa: F401
+)
+from ecom_ops.bot.callback_registry import (
+    PROPOSAL_YES_CALLBACK_RE as _PROPOSAL_CALLBACK,
+)
+from ecom_ops.bot.callback_registry import (
+    WP_MUTATING_ACTION_PREFIXES as _WP_MUTATING_ACTION_PREFIXES,
+)
+from ecom_ops.bot.callback_registry import (
+    is_action_callback as _is_registered_action_callback,
+)
+from ecom_ops.bot.callback_registry import (
+    requires_approval_snapshot as _cb_requires_approval_snapshot,
+)
 from ecom_ops.bot.chat_agent import ChatCancelled
 from ecom_ops.bot.handlers import BotHandler
 from ecom_ops.bot.job_store import (
@@ -75,18 +90,6 @@ _SAFE_CHAT_DIR_RE = re.compile(r"[^A-Za-z0-9_-]")
 _ACTION_MESSAGE = re.compile(
     r"^/cases\s+(?:approve|send|close|regenerate|regen|redraft)\b", re.I
 )
-_ACTION_CALLBACK = re.compile(
-    r"^(?:cases:approve:[0-9a-f]{8}|cases:regen:[0-9a-f]{8}|"
-    r"order:set:\d{1,12}:[a-z][a-z-]{0,31}|"
-    r"product:desc:(?:0|[1-9]\d{0,11}):[01]|action:yes|escalate:yes|"
-    r"wpfile:stage:fe-[a-f0-9]{12}|wpreview:stage:wr-[a-f0-9]{12}|"
-    r"wpreview:push_draft:wr-[a-f0-9]{12}|"
-    r"wpreview:stg_(?:push|ok|no):wr-[a-f0-9]{12}|"
-    r"wpreview:prod_promote:wr-[a-f0-9]{12}|"
-    r"proposal:yes:pr-[0-9a-f]{12})$",
-    re.I,
-)
-_PROPOSAL_CALLBACK = re.compile(r"^proposal:yes:(pr-[0-9a-f]{12})$", re.I)
 _SINGLE_USE_CB_PREFIXES = ("clarify:", "qr:")
 _ACTIVE_LIVE_BOARDS_LOCK = threading.Lock()
 _ACTIVE_LIVE_BOARDS: dict[str, LiveStatusBoard] = {}
@@ -1213,22 +1216,33 @@ _ACTION_LOCKS_GUARD = threading.Lock()
 def _action_lock_key(job: dict, handler: BotHandler) -> str:
     payload = job.get("payload") or {}
     data = str(payload.get("data") or "")
-    if data.startswith(
-        (
-            "wpfile:stage:",
-            "wpreview:stage:",
-            "wpreview:stg_push:",
-            "wpreview:stg_ok:",
-            "wpreview:stg_no:",
-            "wpreview:prod_promote:",
-        )
-    ):
+    if data.startswith(_WP_MUTATING_ACTION_PREFIXES):
         return "wp-file-edits"
-    if data == "action:yes":
+    if data == "action:yes" or data.startswith("proposal:yes:"):
         state = handler.store.get(job.get("chat_id")) or {}
         pending = (state.get("slots") or {}).get("pending") or {}
-        if pending.get("kind") in {"page_update", "post_update", "site_update", "plugin_status"}:
-            site = ((state.get("session") or {}).get("wp_ops_context") or {}).get("site_id")
+        prop_site = ""
+        if data.startswith("proposal:yes:") and getattr(handler, "proposal_store", None) is not None:
+            pid = data.split(":", 2)[-1]
+            pstore = handler.proposal_store
+            prop = pstore.get_proposal(pid) if hasattr(pstore, "get_proposal") else None
+            if isinstance(prop, dict):
+                if not pending:
+                    pending = prop.get("payload") or {}
+                prop_site = str(prop.get("site_id") or "")
+        if pending.get("kind") in {
+            "product_desc",
+            "product_update",
+            "page_update",
+            "post_update",
+            "site_update",
+            "plugin_status",
+        }:
+            site = (
+                (pending.get("payload") or {}).get("site_id")
+                or prop_site
+                or ((state.get("session") or {}).get("wp_ops_context") or {}).get("site_id")
+            )
             if site:
                 return f"wp-site:{site}"
     return "approved-actions"
@@ -1432,15 +1446,13 @@ def _preflight_action_job(
     proposal_id: str | None = None
     if payload_type == "callback":
         data = str(payload.get("data") or "").strip()
-        if not _ACTION_CALLBACK.fullmatch(data):
+        if not _is_registered_action_callback(data):
             return "Åtgärdsknappen kunde inte valideras. Ingen ändring utfördes."
         prop_match = _PROPOSAL_CALLBACK.fullmatch(data)
         if prop_match:
             proposal_id = prop_match.group(1).lower()
         else:
-            requires_snapshot = data in {"action:yes", "escalate:yes"} or data.startswith(
-                ("wpfile:stage:", "wpreview:stage:", "wpreview:push_draft:")
-            )
+            requires_snapshot = _cb_requires_approval_snapshot(data)
     elif payload_type == "message":
         if not _ACTION_MESSAGE.match(str(payload.get("text") or "").strip()):
             return "Åtgärdskommandot kunde inte valideras. Ingen ändring utfördes."
@@ -2665,8 +2677,11 @@ def _lease_heartbeat_loop(
     *,
     interval_seconds: float | None = None,
     lease_seconds: int = JOB_LEASE_SECONDS,
+    started_at: str | None = None,
 ) -> None:
     """Keep poller and active worker leases fresh even while getUpdates blocks or fails."""
+    from ecom_ops.ops_status import write_service_release_marker
+
     wait_s = max(
         0.05,
         float(
@@ -2686,6 +2701,13 @@ def _lease_heartbeat_loop(
             if not ok:
                 stopped.set()
                 return
+            try:
+                write_service_release_marker("azom-bot", started_at=started_at)
+            except Exception as hb_exc:
+                log.debug(
+                    "Could not refresh azom-bot release marker: %s",
+                    type(hb_exc).__name__,
+                )
         except Exception as exc:
             print(_format_poll_error("Telegram lease heartbeat error", exc), file=sys.stderr)
             _record_poller_error("telegram_poller", exc, label="lease_heartbeat")
@@ -2827,9 +2849,15 @@ def _handle_accepted_update_feedback(
 
 
 def main() -> int:
+    from ecom_ops.ops_status import write_service_release_marker
     from ecom_ops.runtime_env import bootstrap_runtime
 
     bootstrap_runtime()
+    bot_started_at = datetime.now(UTC).isoformat()
+    try:
+        write_service_release_marker("azom-bot", started_at=bot_started_at)
+    except Exception as exc:
+        log.warning("Could not write azom-bot release marker: %s", type(exc).__name__)
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     if not token:
         print("TELEGRAM_BOT_TOKEN missing; dry-run exit.")
@@ -2881,6 +2909,7 @@ def main() -> int:
     heartbeat = threading.Thread(
         target=_lease_heartbeat_loop,
         args=(store, stopped, lease_lost),
+        kwargs={"started_at": bot_started_at},
         daemon=True,
     )
     heartbeat.start()

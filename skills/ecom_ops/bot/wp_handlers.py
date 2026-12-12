@@ -7,8 +7,10 @@ for hash-pinning and actor/channel-scoped session tracking.
 from __future__ import annotations
 
 import logging
+import os
 import re
 import time
+from pathlib import Path
 from typing import Any
 
 from ecom_ops.bot.actors import ChannelActorDenied, TelegramActorDenied
@@ -20,6 +22,7 @@ from ecom_ops.bot.reply import (
     ActionMarkup,
     BotReply,
     bot_reply,
+    wp_partial_deploy_actions,
     wp_post_deploy_verify_actions,
     wp_prod_promote_confirm_actions,
     wp_review_actions,
@@ -603,6 +606,8 @@ def _format_deploy_verification(ver_data: dict[str, Any]) -> list[str]:
 
     if ver_data.get("cache_flushed_and_retried"):
         lines.append("Självhelning: cache rensad + kanarie omprovad.")
+    elif ver_data.get("cache_flush_recommended"):
+        lines.append("💡 Tips: cachetömning rekommenderas vid kanarieavvikelse (separat WP_OPS_ADMIN-åtgärd).")
 
     p_url = str(ver_data.get("page_url") or "")
     p_st = str(ver_data.get("page_status") or "")
@@ -611,10 +616,16 @@ def _format_deploy_verification(ver_data: dict[str, Any]) -> list[str]:
         http_txt = f" · HTTP {p_http}" if p_http is not None else (" · utkast (kräver inloggning)" if p_st == "draft" else "")
         lines.append(f"Sida ({p_st or '-'}): {p_url}{http_txt}")
 
+    batch_id = str(ver_data.get("batch_id") or "")
+    change_ids = [str(c) for c in (ver_data.get("change_ids") or []) if str(c).strip()]
     cid = str(ver_data.get("change_id") or "")
     if cid:
         snap = "verifierad" if ver_data.get("snapshot_recorded") else "okänd"
         lines.append(f"Rollback-snapshot: {cid} ({snap}) · /wp rollback {cid}")
+    if batch_id and len(change_ids) > 1:
+        lines.append(
+            f"Leveranspaket: {batch_id} ({len(change_ids)} ändringar: {', '.join(change_ids)}) · /wp rollback {batch_id}"
+        )
 
     if ver_data.get("is_standalone_page_draft"):
         lines.append("Typ: fristående sidutkast (page_draft.json) — ändrar inte WooCommerces aktiva kassa-/tacksidemall.")
@@ -648,6 +659,313 @@ def _compact_verify_summary_line(ver_data: dict[str, Any]) -> str:
     if ver_data.get("cache_flushed_and_retried"):
         out += " (cache rensad)"
     return out
+
+
+def _persist_partial_wp_task(
+    handler: Any,
+    chat_id: str | int,
+    *,
+    site_id: str,
+    plan_id: str,
+    partial_batch_id: str,
+    actor: str = "oscar",
+) -> None:
+    """Persist ``partial_batch_id`` in ``wp_ops_context['pending_wp_task']`` across restarts."""
+    if not partial_batch_id:
+        return
+    store = getattr(handler, "store", None)
+    if store is None or not hasattr(handler, "_update_session_atomic"):
+        return
+    try:
+        from ecom_ops.bot.wp_session import build_pending_wp_task
+        from ecom_ops.wp_ops.agent_tools import context_for_storage
+
+        prev = store.get(chat_id) or {}
+        session = dict(prev.get("session") or {})
+        raw_ctx = session.get("wp_ops_context")
+        ctx = dict(raw_ctx) if isinstance(raw_ctx, dict) else {}
+        chan = str(getattr(handler, "channel", "telegram") or "telegram").strip() or "telegram"
+        if not ctx:
+            seeded = context_for_storage(
+                actor=str(actor or "oscar").strip() or "oscar",
+                channel=chan,
+                conversation_id=f"{chan}:{chat_id}",
+                site_id=site_id,
+                operation_ids=(),
+            )
+            if isinstance(seeded, dict):
+                ctx = seeded
+        old_pending = ctx.get("pending_wp_task") if isinstance(ctx.get("pending_wp_task"), dict) else {}
+        new_pending = build_pending_wp_task(
+            site_id=str(old_pending.get("site_id") or site_id),
+            prompt_mode="chat_wp_file",
+            needs_sandbox=bool(old_pending.get("needs_sandbox")),
+            last_tool=str(old_pending.get("last_tool") or ""),
+            completed_tools=list(old_pending.get("completed_tools") or ()),
+            plan_id=plan_id,
+            product_id=old_pending.get("product_id"),
+            preview_path=old_pending.get("preview_path"),
+            focus_selector=old_pending.get("focus_selector"),
+            stop_reason="incomplete",
+            theme_slug=old_pending.get("theme_slug"),
+            read_files=list(old_pending.get("read_files") or ()),
+            discovery_notes=list(old_pending.get("discovery_notes") or ()),
+            unlocked_capabilities=list(
+                ctx.get("unlocked_capabilities") or old_pending.get("unlocked_capabilities") or ()
+            ),
+            partial_batch_id=partial_batch_id,
+        )
+        if new_pending is not None:
+            ctx["pending_wp_task"] = new_pending
+            handler._update_session_atomic(chat_id, session_updates={"wp_ops_context": ctx})
+    except Exception as exc:
+        log.debug("Could not persist partial_batch_id (%s)", type(exc).__name__)
+
+
+def _format_partial_deploy_failure_sv(
+    res: Any,
+    *,
+    stage_label: str,
+    site_id: str,
+    plan_id: str,
+) -> str:
+    """Format a structured Swedish partial-deployment report without false all-rolled-back claims."""
+    data = getattr(res, "data", None) if not isinstance(res, dict) else res
+    data = dict(data or {})
+    error = redact_secret_text(str(data.get("error_class") or "OperationUnavailable"))
+    batch_id = str(data.get("batch_id") or "").strip()
+    target_site = str(data.get("target_site_id") or site_id or "").strip()
+    item_outcomes = list(data.get("item_outcomes") or [])
+    applied_count = int(data.get("applied_count") or 0)
+    total_count = int(data.get("total_planned_count") or len(item_outcomes) or 0)
+    partial_cids = [
+        str(c).strip() for c in list(data.get("partial_applied_change_ids") or []) if str(c).strip()
+    ]
+    lines = [
+        f"{stage_label} delvis utförd på {target_site} — avbröts vid fel ({error}).",
+    ]
+    if total_count > 0:
+        lines.append(f"Utfall: {applied_count} av {total_count} objekt genomförda ({plan_id}).")
+    if batch_id:
+        lines.append(f"Batch-ID: {batch_id}")
+    if partial_cids:
+        shown = ", ".join(partial_cids[:6])
+        if len(partial_cids) > 6:
+            shown += f" (+{len(partial_cids) - 6})"
+        lines.append(f"Change Vault-ID: {shown}")
+    icon_map = {
+        "applied": "✓",
+        "write_outcome_unknown": "?",
+        "prepared": "?",
+        "rollback_outcome_unknown": "?",
+        "failed": "✗",
+        "write_failed": "✗",
+        "rollback_verification_failed": "✗",
+        "not_attempted": "○",
+    }
+    for row in item_outcomes[:12]:
+        if not isinstance(row, dict):
+            continue
+        st = str(row.get("status") or "not_attempted")
+        icon = icon_map.get(st, "○")
+        lbl = redact_secret_text(str(row.get("label") or row.get("target_ref") or "objekt"))
+        cid = str(row.get("change_id") or "").strip()
+        err_c = redact_secret_text(str(row.get("error_class") or "").strip())
+        line = f"{icon} {lbl}: {st}"
+        if cid:
+            line += f" [{cid}]"
+        if err_c:
+            line += f" ({err_c})"
+        lines.append(line)
+    detail = redact_secret_text(str(getattr(res, "message", "") or "").strip())
+    if detail and detail != error:
+        lines.append(detail[:260])
+    lines.append("Kör INTE om i blindo — granska eller förhandsvisa återställning först.")
+    return "\n".join(lines)
+
+
+def _resolve_plan_batch_and_changes(
+    handler: Any,
+    chat_id: str | int,
+    plan_id: str,
+) -> tuple[str, str, list[dict[str, Any]]]:
+    """Resolve ``(resolved_site_id, batch_id, changes)`` for a ``wr-*`` plan."""
+    from ecom_ops.wp_ops.change_ledger import ChangeLedger, valid_batch_id
+    from ecom_ops.wp_ops.review_plan import ReviewPlans
+    from ecom_ops.wp_ops.service import WpOpsService
+
+    svc = WpOpsService()
+    ledger = ChangeLedger(data_dir=svc.data_dir)
+    plan = ReviewPlans(data_dir=svc.data_dir).get(plan_id) or {}
+
+    prev = handler.store.get(chat_id) or {} if getattr(handler, "store", None) is not None else {}
+    session = dict(prev.get("session") or {})
+    wp_ctx = session.get("wp_ops_context") if isinstance(session.get("wp_ops_context"), dict) else {}
+    ptask = wp_ctx.get("pending_wp_task") if isinstance(wp_ctx.get("pending_wp_task"), dict) else {}
+    last_out = session.get("last_action_outcome") if isinstance(session.get("last_action_outcome"), dict) else {}
+
+    promo = plan.get("production_promotion") if isinstance(plan.get("production_promotion"), dict) else {}
+    promo_part = plan.get("promotion_partial") if isinstance(plan.get("promotion_partial"), dict) else {}
+    stg_dep = plan.get("staging_deploy") if isinstance(plan.get("staging_deploy"), dict) else {}
+
+    batch_id = (
+        str(promo.get("batch_id") or "")
+        or str(promo_part.get("batch_id") or "")
+        or str(stg_dep.get("batch_id") or "")
+        or str(ptask.get("partial_batch_id") or "")
+        or (str(last_out.get("batch_id") or "") if last_out.get("plan_id") == plan_id else "")
+    ).strip()
+
+    target_site = (
+        str(promo_part.get("target_site_id") or "")
+        or str(promo.get("production_site_id") or "")
+        or str(stg_dep.get("staging_site_id") or "")
+        or (str(ptask.get("site_id") or "") if ptask.get("plan_id") in {None, "", plan_id} else "")
+        or str(plan.get("site_id") or "")
+    ).strip()
+
+    rows: list[dict[str, Any]] = []
+    if batch_id and valid_batch_id(batch_id):
+        rows = ledger.list_batch_changes(batch_id, site_id=target_site or None)
+        if not rows and target_site:
+            rows = ledger.list_batch_changes(batch_id, site_id=None)
+    if not rows:
+        candidates = ledger.list_changes(target_site or None, limit=50)
+        rows = [
+            r
+            for r in candidates
+            if str((r.get("metadata") or {}).get("plan_id") or "") == plan_id
+        ]
+        if rows and not batch_id:
+            batch_id = str(rows[0].get("batch_id") or "").strip()
+    if rows:
+        target_site = str(rows[0].get("site_id") or target_site)
+    return target_site, batch_id, rows
+
+
+def _format_change_status_tag_sv(row: dict[str, Any] | None) -> str:
+    """Format a compact status tag including uncertain write and rollback verification states."""
+    data = row if isinstance(row, dict) else {}
+    status = str(data.get("status") or "-").strip() or "-"
+    meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+    rb_status = str(meta.get("rollback_status") or "").strip()
+    rec_pending = bool(meta.get("reconciliation_pending"))
+    parts: list[str] = [status]
+    if rb_status and rb_status != status:
+        parts.append(rb_status)
+    labels = {
+        "prepared": "påbörjad, ej bekräftad",
+        "write_outcome_unknown": "okänt skrivutfall",
+        "write_failed": "ej skriven",
+        "verification_failed": "verifiering misslyckades",
+        "verification_pending": "väntar på verifiering",
+        "rollback_verification_failed": "återställning ej verifierad",
+        "rollback_outcome_unknown": "okänt återställningsutfall",
+        "rollback_unverified": "återställning ej verifierbar",
+    }
+    note = labels.get(rb_status) or labels.get(status) or ""
+    if rec_pending and status not in {"write_outcome_unknown", "rollback_outcome_unknown", "prepared"}:
+        note = f"{note}; avstämning krävs" if note else "avstämning krävs"
+    if len(parts) > 1 or note:
+        prefix = " / ".join(parts)
+        return f"{prefix} ({note})" if note else prefix
+    return status
+
+
+def _handle_wpreview_changes(
+    handler: Any,
+    chat_id: str | int,
+    plan_id: str,
+    *,
+    actor: str,
+) -> BotReply:
+    target_site, batch_id, rows = _resolve_plan_batch_and_changes(handler, chat_id, plan_id)
+    if not rows:
+        return BotReply(text=f"Inga registrerade Change Vault-poster hittades för {plan_id}.")
+    lines = [
+        f"Change Vault för {plan_id} (sajt {target_site}"
+        + (f", batch {batch_id}" if batch_id else "")
+        + f", {len(rows)} post(er)):"
+    ]
+    for r in rows[:12]:
+        lines.append(
+            f"- {r.get('change_id')} | {_format_change_status_tag_sv(r)} | {r.get('target_ref')} | {r.get('summary')}"
+        )
+    url = changes_url(target_site)
+    if url:
+        lines.append(f"Webbpanel: {url}")
+    if batch_id:
+        lines.append(f"Förhandsvisa återställning: /wp rollback {batch_id}")
+    lines.append("Skrivskyddad avstämning vid osäkert utfall: /wp reconcile <change-id>")
+    _ = actor
+    return BotReply(text="\n".join(lines))
+
+
+def _handle_wpreview_rb_prev(
+    handler: Any,
+    chat_id: str | int,
+    plan_id: str,
+    *,
+    actor: str,
+) -> BotReply:
+    from ecom_ops.wp_ops.service import WpOpsService
+
+    target_site, batch_id, rows = _resolve_plan_batch_and_changes(handler, chat_id, plan_id)
+    if batch_id and target_site:
+        batch_prev = WpOpsService().preview_batch_rollback(target_site, batch_id, actor=actor)
+        if not batch_prev.get("ok"):
+            err = str(batch_prev.get("error_class") or "PreviewFailed")
+            return BotReply(text=f"Kunde inte förhandsvisa batch {batch_id} ({err}).")
+        lines = [
+            f"Samlad återställningsförhandsvisning {batch_id} (skrivskyddad)",
+            (
+                f"Sajt: {target_site} · Ändringar: {batch_prev.get('total', 0)} · "
+                f"Återställningsbara: {batch_prev.get('rollbackable_count', 0)}"
+                + (
+                    f" · Överhoppade (ej skrivna): {batch_prev.get('skipped_failed_count', 0)}"
+                    if batch_prev.get("skipped_failed_count")
+                    else ""
+                )
+                + (
+                    f" · Osäkert utfall: {batch_prev.get('unverified_count', 0)}"
+                    if batch_prev.get("unverified_count")
+                    else ""
+                )
+            ),
+        ]
+        for item in list(batch_prev.get("items") or [])[:12]:
+            chg = item.get("change") if isinstance(item.get("change"), dict) else {}
+            reason = str(item.get("block_reason") or "").strip()
+            lines.append(
+                f"- {chg.get('change_id') or '-'} | {_format_change_status_tag_sv(chg)} | "
+                f"{chg.get('target_ref') or '-'}"
+                + (f" [{reason}]" if reason else "")
+            )
+        reason_all = str(batch_prev.get("block_reason") or "blockerad")
+        if batch_prev.get("drift_unknown_count"):
+            lines.append(
+                f"Obs: driftkontroll okänd (drift_unknown) för {batch_prev.get('drift_unknown_count')} post(er)."
+            )
+        if batch_prev.get("can_rollback"):
+            lines.append("Hela paketet är redo för återställning i webbpanelen för Oscar.")
+        else:
+            lines.append(f"Ej återställningsbar som helhet nu: {reason_all}.")
+            if reason_all in {"PostChangeDriftDetected", "DriftCheckUnknown"}:
+                lines.append(
+                    f"Obs: driftkontroll ({reason_all}) — kräver aktiv läsning eller uttryckligt drift-override av Oscar i webbpanelen eller CLI (--allow-drift-override)."
+                )
+        url = changes_url(target_site)
+        lines.append(
+            f"Öppna återställning i webbpanelen: {url}"
+            if url
+            else f"Webbpanel: /wp/{target_site}/changes (kräver inloggning)"
+        )
+        lines.append("Återställning körs aldrig direkt från textchatt.")
+        return BotReply(text="\n".join(lines))
+    if rows:
+        cid = str(rows[0].get("change_id") or "")
+        return handle_wp_rollback_command(handler, chat_id, actor, ["rollback", cid])
+    return BotReply(text=f"Ingen batch eller ändring hittades för {plan_id}.")
 
 
 def _handle_wpreview_stg_push(
@@ -687,6 +1005,9 @@ def _handle_wpreview_stg_push(
     if res.ok and data.get("executed") is True:
         staging_site_id = str(data.get("staging_site_id") or "")
         staging_change_id = str(data.get("change_id") or "")
+        staging_batch_id = str(data.get("batch_id") or "")
+        staging_change_ids = [str(c) for c in (data.get("change_ids") or []) if str(c).strip()]
+        staging_products = [r for r in (data.get("product_results") or []) if isinstance(r, dict)]
         staging_page_url = str(data.get("staging_page_url") or "")
         preview_url = staging_page_url or str(data.get("preview_url") or "")
         staging_deploy = dict(data.get("staging_deploy") or {})
@@ -719,10 +1040,28 @@ def _handle_wpreview_stg_push(
             )
         if staging_change_id:
             lines.append(f"Change Vault-ID (staging): {staging_change_id}")
+        if staging_batch_id and len(staging_change_ids) > 1:
+            lines.append(
+                f"Leveranspaket (staging): {staging_batch_id} ({len(staging_change_ids)} ändringar: {', '.join(staging_change_ids)})"
+            )
+        if staging_products:
+            prod_desc = ", ".join(
+                f"#{r.get('product_id')} ({', '.join(r.get('fields') or [])})"
+                for r in staging_products
+            )
+            lines.append(f"Uppdaterade produkter ({len(staging_products)}): {prod_desc}")
         if artifact_kinds:
             lines.append(f"Artifakter: {', '.join(str(k) for k in artifact_kinds)}")
+        ops_svc = WpOpsService()
+        lines.extend(
+            _workspace_product_callout_lines(
+                site_id,
+                plan_id,
+                data_dir=getattr(ops_svc, "data_dir", None),
+            )
+        )
         try:
-            ver_res = WpOpsService().verify_deployment(
+            ver_res = ops_svc.verify_deployment(
                 site_id, plan_id, target="staging", actor=actor
             )
             if isinstance(ver_res.data, dict):
@@ -743,6 +1082,36 @@ def _handle_wpreview_stg_push(
         )
 
     error = str(data.get("error_class") or "OperationUnavailable")
+    is_partial = bool(
+        data.get("executed") is True or data.get("partial_applied_change_ids")
+    )
+    if is_partial:
+        tracker.fail(
+            f"delvis utförd ({error})",
+            f"Staging-kopia deploy: delvis utförd ({error}).",
+        )
+        partial_batch_id = str(data.get("batch_id") or "").strip()
+        target_stg = str(data.get("target_site_id") or site_id).strip()
+        _persist_partial_wp_task(
+            handler,
+            chat_id,
+            site_id=target_stg,
+            plan_id=plan_id,
+            partial_batch_id=partial_batch_id,
+            actor=actor,
+        )
+        msg = _format_partial_deploy_failure_sv(
+            res, stage_label="Staging-deploy", site_id=target_stg, plan_id=plan_id
+        )
+        review_url = review_plan_url(site_id, plan_id)
+        if review_url:
+            msg = f"{msg}\nGranskning: {review_url} (kräver inloggning)"
+        rep = bot_reply(
+            msg,
+            actions=wp_partial_deploy_actions(plan_id, has_batch=bool(partial_batch_id)),
+        )
+        rep.partial_batch_id = partial_batch_id
+        return rep
     tracker.fail(f"skickades inte ({error})", f"Staging-kopia deploy: misslyckades ({error}).")
     rebound = False
     if error in _PREFLIGHT_REBINDABLE_ERRORS and data.get("executed") is not True:
@@ -928,6 +1297,72 @@ def _handle_wpreview_stg_no(
     return BotReply(text=msg)
 
 
+def _workspace_product_callout_lines(
+    site_id: str,
+    plan_id: str,
+    *,
+    data_dir: Path | None = None,
+) -> list[str]:
+    """Build explicit commercial-price, global-scope, and deploy-coverage warning lines for Telegram."""
+    try:
+        from ecom_ops.wp_ops.review.preview_coordinator import _load_product_edits
+        from ecom_ops.wp_ops.review.workspace_io import workspace_root
+        from ecom_ops.wp_ops.staging_promotion import _collect_workspace_code_files
+        from ecom_ops.wp_ops.woo_dev_engine import (
+            analyze_product_edits_coverage,
+            detect_global_scope_components,
+        )
+
+        resolved_data_dir = (
+            Path(data_dir)
+            if data_dir is not None
+            else Path(os.environ.get("AZOM_DATA_DIR") or ".azom-data")
+        )
+        root = workspace_root(resolved_data_dir, site_id, plan_id)
+        work_dir = root / "work"
+        code_files = _collect_workspace_code_files(work_dir)
+        global_comps = detect_global_scope_components(code_files)
+        product_edits = _load_product_edits(work_dir)
+        cov = (
+            analyze_product_edits_coverage(product_edits, workspace_files=code_files)
+            if isinstance(product_edits, dict)
+            else {}
+        )
+    except Exception:
+        return []
+
+    out: list[str] = []
+    if global_comps:
+        paths = ", ".join(str(c.get("path") or "") for c in global_comps[:4])
+        out.append(
+            f"🌍 GLOBAL BUTIKSÄNDRING ({paths}): påverkar alla produkter i butiken och kräver uttryckligt globalt godkännande!"
+        )
+    comm_entries = [e for e in (cov.get("commercial_price_entries") or []) if isinstance(e, dict)]
+    if comm_entries:
+        parts = []
+        for entry in comm_entries[:5]:
+            p_bits = []
+            if entry.get("regular_price") is not None:
+                p_bits.append(f"ordinarie={entry['regular_price']}")
+            if entry.get("sale_price") is not None:
+                p_bits.append(f"kampanj={entry['sale_price'] or '<rensad>'}")
+            if p_bits:
+                parts.append(f"{entry.get('target') or 'produkt'} ({', '.join(p_bits)})")
+        if parts:
+            out.append(
+                f"💰 KOMMERSIELL PRISÄNDRING: {', '.join(parts)} — ändrar verkligt WooCommerce-pris!"
+            )
+    unmapped = [str(f) for f in (cov.get("unmapped_preview_fields") or []) if f]
+    ambiguous = [str(f) for f in (cov.get("ambiguous_price_fields") or []) if f]
+    missing_cov = [*ambiguous, *unmapped]
+    if missing_cov:
+        out.append(
+            f"⚠️ Ej deployerbara förhandsgranskningsfält: {', '.join(missing_cov)} "
+            "(kräver bunden kod/hook i arbetsytan före deploy)."
+        )
+    return out
+
+
 def _handle_wpreview_prod_prep(
     handler: Any,
     chat_id: str | int,
@@ -938,6 +1373,7 @@ def _handle_wpreview_prod_prep(
 ) -> BotReply:
     from ecom_ops.runtime_env import env_flag
     from ecom_ops.wp_ops.deploy_orchestrator import live_deploy_enabled
+    from ecom_ops.wp_ops.review.store import check_staging_approval
     from ecom_ops.wp_ops.review_plan import ReviewPlans
 
     if env_flag("AZOM_WP_DEPLOY_KILL"):
@@ -965,6 +1401,18 @@ def _handle_wpreview_prod_prep(
             )
         )
     owner_site = str(raw_plan.get("site_id") or site_id)
+    base_hash = str(raw_plan.get("base_sha256") or "")
+    work_hash = str(raw_plan.get("work_sha256") or "")
+    blocked = plans.store.gate_guard(raw_plan, base_hash, work_hash)
+    if blocked is not None:
+        error_class = (blocked.data or {}).get("error_class", "ReviewBlocked")
+        return BotReply(text=f"Produktionsunderlaget är ogiltigt ({error_class}). Kör /wp plan {plan_id}.")
+    approval_error = check_staging_approval(
+        raw_plan, expected_staging_site_id=paired_staging_site_id_for(owner_site), work_sha256=work_hash
+    )
+    if approval_error:
+        error_class, message = approval_error
+        return BotReply(text=f"Produktion förbereddes inte ({error_class}). {message}")
     stg_app = raw_plan.get("staging_approval") if isinstance(raw_plan.get("staging_approval"), dict) else {}
     stg_dep = raw_plan.get("staging_deploy") if isinstance(raw_plan.get("staging_deploy"), dict) else {}
     app_by = str(stg_app.get("approved_by") or "-")
@@ -987,6 +1435,13 @@ def _handle_wpreview_prod_prep(
     ]
     if artifacts:
         lines.append(f"Artifakter: {', '.join(artifacts)}")
+    lines.extend(
+        _workspace_product_callout_lines(
+            owner_site,
+            plan_id,
+            data_dir=getattr(plans, "data_dir", None) or getattr(getattr(plans, "store", None), "data_dir", None),
+        )
+    )
     if is_high_risk:
         lines.append("⚠️ Hög risk: extra förhandsbackup tas automatiskt i Ändringsloggen före deploy.")
     lines.append("Klicka 'Bekräfta prod' för att deploya till produktion och automatiskt validera resultatet.")
@@ -1033,6 +1488,9 @@ def _handle_wpreview_prod_promote(
     if res.ok and data.get("executed") is True:
         prod_site_id = str(data.get("site_id") or site_id)
         change_id = str(data.get("change_id") or "")
+        batch_id = str(data.get("batch_id") or "")
+        change_ids = [str(c) for c in (data.get("change_ids") or []) if str(c).strip()]
+        product_results = [r for r in (data.get("product_results") or []) if isinstance(r, dict)]
         prod_url = str(data.get("prod_page_url") or "")
         prod_status = str(data.get("prod_page_status") or "")
         tracker.complete("promoverad till prod", "Produktionsdeploy: klar.")
@@ -1045,6 +1503,17 @@ def _handle_wpreview_prod_promote(
         lines = [f"✅ Promoverad till produktion ({prod_site_id}) för {plan_id}."]
         if change_id:
             lines.append(f"Change Vault-ID: {change_id} · Återställ med /wp rollback {change_id}")
+        if batch_id and len(change_ids) > 1:
+            lines.append(
+                f"Leveranspaket: {batch_id} ({len(change_ids)} ändringar: {', '.join(change_ids)})"
+            )
+            lines.append(f"Återställ hela paketet: /wp rollback {batch_id}")
+        if product_results:
+            prod_desc = ", ".join(
+                f"#{r.get('product_id')} ({', '.join(r.get('fields') or [])})"
+                for r in product_results
+            )
+            lines.append(f"Uppdaterade produkter ({len(product_results)}): {prod_desc}")
         if prod_url:
             lines.append(f"Produktionssida ({prod_status or '-'}): {prod_url}")
         if data.get("high_risk_warning") and data.get("high_risk_backup_change_id"):
@@ -1082,6 +1551,38 @@ def _handle_wpreview_prod_promote(
         )
 
     error = str(data.get("error_class") or "OperationUnavailable")
+    is_partial = bool(
+        data.get("executed") is True
+        or data.get("partial_applied_change_ids")
+        or data.get("promotion_partial")
+    )
+    if is_partial:
+        tracker.fail(
+            f"delvis utförd ({error})",
+            f"Produktionsdeploy: delvis utförd ({error}).",
+        )
+        partial_batch_id = str(data.get("batch_id") or "").strip()
+        target_prod = str(data.get("target_site_id") or site_id).strip()
+        _persist_partial_wp_task(
+            handler,
+            chat_id,
+            site_id=target_prod,
+            plan_id=plan_id,
+            partial_batch_id=partial_batch_id,
+            actor=actor,
+        )
+        msg = _format_partial_deploy_failure_sv(
+            res, stage_label="Produktionsdeploy", site_id=target_prod, plan_id=plan_id
+        )
+        review_url = review_plan_url(site_id, plan_id)
+        if review_url:
+            msg = f"{msg}\nGranskning: {review_url} (kräver inloggning)"
+        rep = bot_reply(
+            msg,
+            actions=wp_partial_deploy_actions(plan_id, has_batch=bool(partial_batch_id)),
+        )
+        rep.partial_batch_id = partial_batch_id
+        return rep
     tracker.fail(f"misslyckades ({error})", f"Produktionsdeploy: misslyckades ({error}).")
     rebound = False
     if error in _PREFLIGHT_REBINDABLE_ERRORS and data.get("executed") is not True:
@@ -1133,7 +1634,9 @@ def _handle_wpreview_verify(
         legacy_start="Validerar deployad sida och sajt...",
     )
     try:
-        res = WpOpsService().verify_deployment(site_id, plan_id, target=target, actor=actor)
+        res = WpOpsService().verify_deployment(
+            site_id, plan_id, target=target, actor=actor, allow_cache_flush=False
+        )
     except Exception:
         tracker.fail("misslyckades", "Deploy-validering: misslyckades.")
         raise
@@ -1186,22 +1689,27 @@ def handle_wpreview_callback(
     *,
     on_progress: ProgressCallback | None = None,
 ) -> BotReply:
-    """Handle ``wpreview:{no,stage,push_draft,stg_push,stg_ok,stg_no,prod_prep,prod_promote,verify}:*`` callbacks."""
-    if raw == "wpreview:no" or raw.startswith("wpreview:no:"):
-        plan_id = raw.split(":", 2)[2] if raw.startswith("wpreview:no:") else ""
+    """Handle ``wpreview:*`` callbacks through the centralized callback registry."""
+    from ecom_ops.bot.callback_registry import (
+        parse_callback,
+        wpreview_cancel_sibling_prefixes,
+    )
+
+    parsed = parse_callback(raw)
+    if parsed is None or not parsed.spec.name.startswith("wpreview_"):
+        return BotReply(text=with_recovery("Okänd knapp.", footer=FOOTER_UNKNOWN_CALLBACK))
+
+    action = parsed.action
+    plan_id = parsed.target_id
+    spec = parsed.spec
+
+    if action == "no":
         if plan_id:
-            if not REVIEW_PLAN_ID_RE.fullmatch(plan_id):
-                return BotReply(text=with_recovery("Okänd knapp.", footer=FOOTER_UNKNOWN_CALLBACK))
             prev = handler.store.get(chat_id) or {}
             session = dict(prev.get("session") or {})
             handler._clear_review_tracking(chat_id, session, plan_id)
             _clear_staging_review_hash(handler, chat_id, plan_id)
-            for cb_prefix in (
-                "wpreview:stg_push:",
-                "wpreview:stg_ok:",
-                "wpreview:stg_no:",
-                "wpreview:prod_promote:",
-            ):
+            for cb_prefix in wpreview_cancel_sibling_prefixes():
                 _cancel_sibling_staging_proposal(
                     handler, chat_id, f"{cb_prefix}{plan_id}", actor=actor
                 )
@@ -1213,42 +1721,43 @@ def handle_wpreview_callback(
             handler._update_session_atomic(chat_id, pop_session_keys=("active_wp_review",))
         return BotReply(text="Avbrutet. Ingen ändring skrevs till staging eller produktion.")
 
-    is_push_draft = raw.startswith("wpreview:push_draft:")
-    is_stg_push = raw.startswith("wpreview:stg_push:")
-    is_stg_ok = raw.startswith("wpreview:stg_ok:")
-    is_stg_no = raw.startswith("wpreview:stg_no:")
-    is_prod_prep = raw.startswith("wpreview:prod_prep:")
-    is_prod_promote = raw.startswith("wpreview:prod_promote:")
-    is_verify = raw.startswith("wpreview:verify:")
-    plan_id = raw.split(":", 2)[2]
-    if not REVIEW_PLAN_ID_RE.fullmatch(plan_id):
-        return BotReply(text=with_recovery("Okänd knapp.", footer=FOOTER_UNKNOWN_CALLBACK))
-
-    if is_verify:
+    if spec.operation_type == "read":
         try:
             actor_obj = resolve_actor(actor)
-            require_permission(actor_obj, Permission.WP_OPS_READ)
+            for perm_name in spec.required_permissions:
+                require_permission(actor_obj, getattr(Permission, perm_name))
             actor = actor_obj.name
         except Exception:
-            return BotReply(text="Deploy-validering kräver WP_OPS_READ.")
-        from ecom_ops.wp_ops.review_plan import ReviewPlans
+            if action == "verify":
+                return BotReply(text="Deploy-validering kräver WP_OPS_READ.")
+            if action != "prod_prep":
+                return BotReply(text="Granskning av ändringar kräver WP_OPS_READ.")
+            return BotReply(
+                text="Produktionspromovering kräver Oscar (WP_OPS_ADMIN och CODE_EDIT). Ingen ändring utfördes."
+            )
+        if action == "verify":
+            from ecom_ops.wp_ops.review_plan import ReviewPlans
 
-        plan = ReviewPlans().get(plan_id)
-        if plan is None:
-            return BotReply(text=f"Okänd granskningsplan: {plan_id}.")
-        return _handle_wpreview_verify(
-            str(plan.get("site_id") or ""),
-            plan_id,
-            actor=actor,
-            target="auto",
-            on_progress=on_progress,
-        )
+            plan = ReviewPlans().get(plan_id)
+            if plan is None:
+                return BotReply(text=f"Okänd granskningsplan: {plan_id}.")
+            return _handle_wpreview_verify(
+                str(plan.get("site_id") or ""),
+                plan_id,
+                actor=actor,
+                target="auto",
+                on_progress=on_progress,
+            )
+        if action == "changes":
+            return _handle_wpreview_changes(handler, chat_id, plan_id, actor=actor)
+        if action == "rb_prev":
+            return _handle_wpreview_rb_prev(handler, chat_id, plan_id, actor=actor)
 
     blocked = handler._mutations_blocked_reply()
     if blocked:
         return blocked
 
-    if is_stg_ok or is_stg_no:
+    if action in {"stg_ok", "stg_no"}:
         clean_actor = str(actor or "").strip().lower()
         if not clean_actor or clean_actor == "agent":
             return BotReply(
@@ -1269,7 +1778,8 @@ def handle_wpreview_callback(
                         "(AgentCannotSelfApproveStaging) — Jonatan eller Oscar måste granska manuellt."
                     )
                 )
-            require_permission(actor_obj, Permission.WP_OPS_READ)
+            for perm_name in spec.required_permissions:
+                require_permission(actor_obj, getattr(Permission, perm_name))
             actor = actor_obj.name
         except Exception:
             return BotReply(
@@ -1278,17 +1788,10 @@ def handle_wpreview_callback(
     else:
         try:
             actor_obj = resolve_actor(actor)
-            require_permission(actor_obj, Permission.WP_OPS_ADMIN)
-            require_permission(actor_obj, Permission.CODE_EDIT)
+            for perm_name in spec.required_permissions:
+                require_permission(actor_obj, getattr(Permission, perm_name))
         except Exception:
-            if is_push_draft:
-                action_name = "Skicka WP-utkast"
-            elif is_stg_push:
-                action_name = "Deploy till staging-kopia"
-            elif is_prod_prep or is_prod_promote:
-                action_name = "Produktionspromovering"
-            else:
-                action_name = "Staging av granskningsplan"
+            action_name = spec.action_label or "Staging av granskningsplan"
             return BotReply(
                 text=f"{action_name} kräver Oscar (WP_OPS_ADMIN och CODE_EDIT). Ingen ändring utfördes."
             )
@@ -1305,12 +1808,12 @@ def handle_wpreview_callback(
     prev = handler.store.get(chat_id) or {}
     session = dict(prev.get("session") or {})
 
-    if is_prod_prep:
+    if action == "prod_prep":
         return _handle_wpreview_prod_prep(
             handler, chat_id, site_id, plan_id, actor=actor
         )
 
-    if is_stg_push or is_stg_ok or is_stg_no or is_prod_promote:
+    if action in {"stg_push", "stg_ok", "stg_no", "prod_promote"}:
         resolved, err_reply = _resolve_staging_callback_hashes(
             handler,
             chat_id,
@@ -1319,14 +1822,14 @@ def handle_wpreview_callback(
             actor=actor,
             site_id=site_id,
             plan_id=plan_id,
-            allow_human_reviewers=(is_stg_ok or is_stg_no),
+            allow_human_reviewers=(action in {"stg_ok", "stg_no"}),
         )
         if err_reply is not None or resolved is None:
             return err_reply or BotReply(
                 text=f"Åtgärden avbröts (MissingApprovalHash) för {plan_id}."
             )
         base_sha, work_sha = resolved
-        if is_prod_promote:
+        if action == "prod_promote":
             return _handle_wpreview_prod_promote(
                 handler,
                 chat_id,
@@ -1337,7 +1840,7 @@ def handle_wpreview_callback(
                 work_sha=work_sha,
                 on_progress=on_progress,
             )
-        if is_stg_push:
+        if action == "stg_push":
             return _handle_wpreview_stg_push(
                 handler,
                 chat_id,
@@ -1348,7 +1851,7 @@ def handle_wpreview_callback(
                 work_sha=work_sha,
                 on_progress=on_progress,
             )
-        if is_stg_ok:
+        if action == "stg_ok":
             return _handle_wpreview_stg_ok(
                 handler,
                 chat_id,
@@ -1385,7 +1888,7 @@ def handle_wpreview_callback(
         )
     base_sha, work_sha = pinned
 
-    if is_push_draft:
+    if action == "push_draft":
         reply = _handle_wpreview_push_draft(
             site_id,
             plan_id,
@@ -1395,10 +1898,13 @@ def handle_wpreview_callback(
             on_progress=on_progress,
         )
         if reply.text.startswith("WordPress-utkast skapat"):
-            hashes = session.get("wp_review_hashes")
-            if isinstance(hashes, dict):
-                hashes.pop(plan_id, None)
-                handler._persist_review_hashes(chat_id, session)
+            if hasattr(handler, "_clear_review_tracking"):
+                handler._clear_review_tracking(chat_id, session, plan_id)
+            else:
+                hashes = session.get("wp_review_hashes")
+                if isinstance(hashes, dict):
+                    hashes.pop(plan_id, None)
+                    handler._persist_review_hashes(chat_id, session)
         return reply
 
     tracker = _ProgressTracker(
@@ -1620,6 +2126,13 @@ def handle_wp_plan_command(
         lines.extend(format_changed_files(changed_files))
     else:
         lines.append("Ändrade filer: inga ännu.")
+    lines.extend(
+        _workspace_product_callout_lines(
+            site_id,
+            plan_id,
+            data_dir=getattr(plans, "data_dir", None) or getattr(getattr(plans, "store", None), "data_dir", None),
+        )
+    )
 
     check_lines = format_check_rows(list(view.get("checks") or []))
     if check_lines:
@@ -1848,7 +2361,7 @@ def handle_wp_changes_command(
         cid = str(row.get("change_id") or "")
         sid = str(row.get("site_id") or "")
         cat = str(row.get("category") or "")
-        st = str(row.get("status") or "")
+        st = _format_change_status_tag_sv(row)
         sm = " ".join(str(row.get("summary") or "").split())[:60]
         lines.append(f"- {cid} | {sid} | {cat} | {st} | {sm}")
     link_site = site_id or str(rows[0].get("site_id") or "")
@@ -1857,7 +2370,7 @@ def handle_wp_changes_command(
         lines.append(f"Webbpanelet: {url} (kräver inloggning)")
     elif link_site:
         lines.append(f"Webbpanel: /wp/{link_site}/changes (kräver inloggning)")
-    lines.append("Förhandsvisa återställning: /wp rollback <change-id>")
+    lines.append("Förhandsvisa återställning: /wp rollback <change-id> · Avstämning: /wp reconcile <change-id>")
     return BotReply(text="\n".join(lines))
 
 
@@ -1865,45 +2378,232 @@ def handle_wp_rollback_command(
     handler: Any, chat_id: str | int, actor: str, parts: list[str]
 ) -> BotReply:
     from ecom_ops.wp_ops import WpOpsService
-    from ecom_ops.wp_ops.change_ledger import ChangeLedger, valid_change_id
+    from ecom_ops.wp_ops.change_ledger import ChangeLedger, valid_batch_id, valid_change_id
 
-    change_id = parts[1].strip().lower()
-    if not valid_change_id(change_id):
-        return BotReply(text="Ange ett giltigt change-id (chg-xxxxxxxxxxxx).")
+    raw_ref = parts[1].strip()
+    ref_low = raw_ref.lower()
     svc = WpOpsService()
+    ledger = ChangeLedger(data_dir=svc.data_dir)
     site_id = _active_wp_site_id(handler, chat_id)
-    row = ChangeLedger(data_dir=svc.data_dir).get_change(site_id, change_id)
-    if row is None and site_id is not None:
-        row = ChangeLedger(data_dir=svc.data_dir).get_change(None, change_id)
-    if row is None:
-        return BotReply(text=f"Okänd ändring: {change_id}.")
-    resolved_site = str(row.get("site_id") or "")
-    preview = svc.preview_change_rollback(resolved_site, change_id, actor=actor)
-    if not preview.get("ok"):
-        err = str(preview.get("error_class") or "PreviewFailed")
+
+    batch_id_to_preview = ""
+    batch_site = ""
+    if REVIEW_PLAN_ID_RE.fullmatch(ref_low):
+        from ecom_ops.wp_ops.review_plan import ReviewPlans
+
+        plan_row = ReviewPlans(data_dir=svc.data_dir).get(ref_low)
+        if plan_row is None:
+            return BotReply(text=f"Okänd granskningsplan: {ref_low}.")
+        prod_prom = plan_row.get("production_promotion") if isinstance(plan_row.get("production_promotion"), dict) else {}
+        promo_part = plan_row.get("promotion_partial") if isinstance(plan_row.get("promotion_partial"), dict) else {}
+        stg_dep = plan_row.get("staging_deploy") if isinstance(plan_row.get("staging_deploy"), dict) else {}
+        if prod_prom.get("batch_id"):
+            batch_id_to_preview = str(prod_prom["batch_id"])
+            batch_site = str(prod_prom.get("production_site_id") or plan_row.get("site_id") or "")
+        elif promo_part.get("batch_id"):
+            batch_id_to_preview = str(promo_part["batch_id"])
+            batch_site = str(promo_part.get("target_site_id") or plan_row.get("site_id") or "")
+        elif stg_dep.get("batch_id"):
+            batch_id_to_preview = str(stg_dep["batch_id"])
+            batch_site = str(stg_dep.get("staging_site_id") or plan_row.get("site_id") or "")
+        elif prod_prom.get("change_id") or stg_dep.get("change_id"):
+            ref_low = str(prod_prom.get("change_id") or stg_dep.get("change_id"))
+        else:
+            return BotReply(text=f"Planen {ref_low} har inga deployade ändringar att återställa.")
+
+    if valid_change_id(ref_low) and not batch_id_to_preview:
+        change_id = ref_low
+        row = ledger.get_change(site_id, change_id)
+        if row is None and site_id is not None:
+            row = ledger.get_change(None, change_id)
+        if row is None:
+            return BotReply(text=f"Okänd ändring: {change_id}.")
+        resolved_site = str(row.get("site_id") or "")
+        preview = svc.preview_change_rollback(resolved_site, change_id, actor=actor)
+        if not preview.get("ok"):
+            err = str(preview.get("error_class") or "PreviewFailed")
+            if err == "AccessDenied":
+                return BotReply(text="Du saknar rättighet att läsa ändringsdetaljer.")
+            return BotReply(text=f"Kunde inte förhandsvisa {change_id} ({err}).")
+        change_row = preview.get("change") if isinstance(preview.get("change"), dict) else row
+        before_sha = str((change_row or {}).get("before_sha256") or "")
+        lines = [
+            f"Återställningsförhandsvisning {change_id} (skrivskyddad)",
+            f"Sajt: {resolved_site} ({row.get('environment')}) · Kategori: {row.get('category')} · Status: {_format_change_status_tag_sv(change_row or row)}",
+            f"Mål: {row.get('target_ref')} · Transport: {row.get('transport')}",
+            f"Sammanfattning: {row.get('summary')}",
+            f"Snapshot före (SHA-256): {before_sha[:16]}…" if before_sha else "Snapshot före (SHA-256): saknas",
+        ]
+        row_batch = str(row.get("batch_id") or "").strip()
+        if row_batch:
+            batch_rows = ledger.list_batch_changes(row_batch, site_id=resolved_site)
+            if len(batch_rows) > 1:
+                lines.append(
+                    f"Leveranspaket: {row_batch} ({len(batch_rows)} ändringar: {', '.join(str(r['change_id']) for r in batch_rows)})"
+                )
+                lines.append(f"Förhandsvisa hela paketet: /wp rollback {row_batch}")
+        can_exec = bool(preview.get("can_rollback"))
+        reason = str(preview.get("block_reason") or "blockerad")
+        drift_status = str(preview.get("drift_status") or "").strip()
+        if drift_status == "drift_unknown":
+            drift_note = str(preview.get("drift_note") or "").strip()
+            lines.append(
+                "Driftkontroll: okänd (drift_unknown)"
+                + (f" — {drift_note}" if drift_note else " — kunde inte läsa nuvarande läge på sajten.")
+            )
+        lines.append(
+            "Redo i webbpanelen för Oscar." if can_exec else f"Ej återställningsbar nu: {reason}."
+        )
+        if not can_exec and reason in {"PostChangeDriftDetected", "DriftCheckUnknown"}:
+            lines.append(
+                f"Obs: driftkontroll ({reason}) — kräver aktiv läsning eller uttryckligt drift-override i webbpanelen eller CLI (--allow-drift-override)."
+            )
+        if not can_exec and reason in {
+            "WriteOutcomeUnknown",
+            "PreparedStateUnverified",
+            "RollbackVerificationFailed",
+            "RollbackOutcomeUnknown",
+            "RollbackUnverified",
+        }:
+            lines.append(f"Kontrollera osäkert utfall (skrivskyddat): /wp reconcile {change_id}")
+        url = changes_url(resolved_site, change_id)
+        if url:
+            lines.append(f"Öppna återställning i webbpanelen: {url}")
+        else:
+            lines.append(f"Webbpanel: /wp/{resolved_site}/changes/{change_id} (kräver inloggning)")
+        lines.append("Återställning körs aldrig direkt från textchatt.")
+        return BotReply(text="\n".join(lines))
+
+    target_batch = batch_id_to_preview or raw_ref
+    if not valid_batch_id(target_batch):
+        return BotReply(
+            text="Ange ett giltigt change-id (chg-xxxxxxxxxxxx), batch-id eller plan-id (wr-xxxxxxxxxxxx)."
+        )
+    batch_rows = ledger.list_batch_changes(target_batch, site_id=batch_site or site_id)
+    if not batch_rows and (batch_site or site_id):
+        batch_rows = ledger.list_batch_changes(target_batch, site_id=None)
+    if not batch_rows:
+        return BotReply(text=f"Okänd ändring eller batch: {target_batch}.")
+    resolved_site = str(batch_rows[0].get("site_id") or batch_site or site_id or "")
+    batch_preview = svc.preview_batch_rollback(resolved_site, target_batch, actor=actor)
+    if not batch_preview.get("ok"):
+        err = str(batch_preview.get("error_class") or "PreviewFailed")
         if err == "AccessDenied":
             return BotReply(text="Du saknar rättighet att läsa ändringsdetaljer.")
-        return BotReply(text=f"Kunde inte förhandsvisa {change_id} ({err}).")
-    change_row = preview.get("change") if isinstance(preview.get("change"), dict) else row
-    before_sha = str((change_row or {}).get("before_sha256") or "")
+        return BotReply(text=f"Kunde inte förhandsvisa batch {target_batch} ({err}).")
     lines = [
-        f"Återställningsförhandsvisning {change_id} (skrivskyddad)",
-        f"Sajt: {resolved_site} ({row.get('environment')}) · Kategori: {row.get('category')} · Status: {row.get('status')}",
-        f"Mål: {row.get('target_ref')} · Transport: {row.get('transport')}",
-        f"Sammanfattning: {row.get('summary')}",
-        f"Snapshot före (SHA-256): {before_sha[:16]}…" if before_sha else "Snapshot före (SHA-256): saknas",
+        f"Samlad återställningsförhandsvisning {target_batch} (skrivskyddad)",
+        (
+            f"Sajt: {resolved_site} · Ändringar: {batch_preview.get('total', 0)} · "
+            f"Återställningsbara: {batch_preview.get('rollbackable_count', 0)}"
+            + (
+                f" · Överhoppade (ej skrivna): {batch_preview.get('skipped_failed_count', 0)}"
+                if batch_preview.get("skipped_failed_count")
+                else ""
+            )
+            + (
+                f" · Osäkert utfall: {batch_preview.get('unverified_count', 0)}"
+                if batch_preview.get("unverified_count")
+                else ""
+            )
+        ),
     ]
-    can_exec = bool(preview.get("can_rollback"))
-    reason = str(preview.get("block_reason") or "blockerad")
+    for item in list(batch_preview.get("items") or [])[:12]:
+        chg = item.get("change") if isinstance(item.get("change"), dict) else {}
+        cid = str(chg.get("change_id") or "-")
+        cat = str(chg.get("category") or "-")
+        tref = str(chg.get("target_ref") or "-")
+        summ = " ".join(str(chg.get("summary") or "").split())[:70]
+        item_reason = str(item.get("block_reason") or "").strip()
+        lines.append(
+            f"- {cid} | {_format_change_status_tag_sv(chg)} | {cat} | {tref} | {summ}"
+            + (f" [{item_reason}]" if item_reason else "")
+        )
+    can_exec = bool(batch_preview.get("can_rollback"))
+    reason = str(batch_preview.get("block_reason") or "blockerad")
+    if batch_preview.get("drift_unknown_count"):
+        lines.append(
+            f"Obs: driftkontroll okänd (drift_unknown) för {batch_preview.get('drift_unknown_count')} post(er)."
+        )
     lines.append(
-        "Redo i webbpanelen för Oscar." if can_exec else f"Ej återställningsbar nu: {reason}."
+        "Hela paketet är redo för återställning i webbpanelen för Oscar."
+        if can_exec
+        else f"Ej återställningsbar som helhet nu: {reason}."
     )
-    url = changes_url(resolved_site, change_id)
+    if not can_exec and reason in {"PostChangeDriftDetected", "DriftCheckUnknown"}:
+        lines.append(
+            f"Obs: driftkontroll ({reason}) — kräver aktiv läsning eller uttryckligt drift-override i webbpanelen eller CLI (--allow-drift-override)."
+        )
+    url = changes_url(resolved_site)
     if url:
         lines.append(f"Öppna återställning i webbpanelen: {url}")
     else:
-        lines.append(f"Webbpanel: /wp/{resolved_site}/changes/{change_id} (kräver inloggning)")
+        lines.append(f"Webbpanel: /wp/{resolved_site}/changes (kräver inloggning)")
     lines.append("Återställning körs aldrig direkt från textchatt.")
+    return BotReply(text="\n".join(lines))
+
+
+def handle_wp_reconcile_command(
+    handler: Any, chat_id: str | int, actor: str, parts: list[str]
+) -> BotReply:
+    """Strictly read-only inspection of a prepared / write_outcome_unknown Change Vault entry."""
+    from ecom_ops.wp_ops import WpOpsService
+    from ecom_ops.wp_ops.change_ledger import ChangeLedger, valid_change_id
+
+    if len(parts) == 2:
+        explicit_site = None
+        raw_change = parts[1].strip().lower()
+    elif len(parts) == 3:
+        explicit_site = _resolve_explicit_wp_site_arg(parts[1])
+        raw_change = parts[2].strip().lower()
+    else:
+        return BotReply(text="Använd /wp reconcile <change-id> eller /wp reconcile <site-id> <change-id>.")
+
+    if not valid_change_id(raw_change):
+        return BotReply(text="Ange ett giltigt change-id (chg-xxxxxxxxxxxx).")
+
+    svc = WpOpsService()
+    ledger = ChangeLedger(data_dir=svc.data_dir)
+    site_id = explicit_site or _active_wp_site_id(handler, chat_id)
+    row = ledger.get_change(site_id, raw_change)
+    if row is None and site_id is not None and explicit_site is None:
+        row = ledger.get_change(None, raw_change)
+    if row is None:
+        return BotReply(text=f"Okänd ändring: {raw_change}.")
+
+    resolved_site = str(row.get("site_id") or site_id or "")
+    res = svc.inspect_write_outcome(resolved_site, raw_change, actor=actor)
+    if not res.get("ok"):
+        err = str(res.get("error_class") or "InspectFailed")
+        if err == "AccessDenied":
+            return BotReply(text="Du saknar rättighet att inspektera ändringsutfall.")
+        detail = redact_secret_text(str(res.get("message") or "").strip())
+        msg = f"Kunde inte inspektera {raw_change} ({err})."
+        return BotReply(text=f"{msg}\n{detail}" if detail and detail != err else msg)
+
+    classification = str(res.get("classification") or "-")
+    would_be = str(res.get("would_be_status") or "-")
+    current_status = _format_change_status_tag_sv(row)
+    detail = redact_secret_text(str(res.get("message") or "").strip())
+    lines = [
+        f"Avstämning (skrivskyddad) för {raw_change}",
+        f"Sajt: {resolved_site} · Nuvarande status: {current_status}",
+        f"Observerat utfall: {classification} → föreslagen status: {would_be}",
+    ]
+    if detail:
+        lines.append(detail)
+    if classification == "rollback_unverified":
+        lines.append(
+            "Obs: återställning saknar oberoende verifiering — efter manuell kontroll i WP/Bridge kan Oscar bekräfta via webbpanelen eller CLI (--execute --manual-resolution rolled_back|not_applied)."
+        )
+    url = changes_url(resolved_site, raw_change)
+    if url:
+        lines.append(f"Webbpanel för eventuell permanent avstämning: {url}")
+    else:
+        lines.append(f"Webbpanel: /wp/{resolved_site}/changes/{raw_change} (kräver inloggning)")
+    lines.append(
+        "Kommandot i chatt är strikt skrivskyddat — permanent ändring i Change Vault körs av Oscar i webbpanelen eller CLI (--execute)."
+    )
     return BotReply(text="\n".join(lines))
 
 
@@ -2400,6 +3100,11 @@ def handle_wp_context_command(
     parts = (match.group(1) or "").strip().split()
     action = parts[0].lower() if parts else "help"
     if action == "clear" and len(parts) == 1:
+        if hasattr(handler, "_clear_pending"):
+            handler._clear_pending(chat_id)
+        pstore = getattr(handler, "proposal_store", None)
+        if pstore is not None and hasattr(pstore, "invalidate_chat_approvals"):
+            pstore.invalidate_chat_approvals(chat_id)
         handler._update_session_atomic(
             chat_id,
             pop_session_keys=(
@@ -2423,7 +3128,7 @@ def handle_wp_context_command(
                 "/wp sites · /wp use <site-id> · /wp staging [site-id] · "
                 "/wp plugins [site-id] · /wp mu-plugins [site-id] · /wp plans [site-id] · "
                 "/wp plan <plan-id> · /wp promote [plan-id] · /wp verify [plan-id] · "
-                "/wp changes [site-id] · /wp rollback <change-id> · /wp bridge [site-id] · /wp clear"
+                "/wp changes [site-id] · /wp rollback <change-id> · /wp reconcile <change-id> · /wp bridge [site-id] · /wp clear"
             )
         )
     try:
@@ -2455,6 +3160,8 @@ def handle_wp_context_command(
         return handle_wp_changes_command(handler, chat_id, actor, parts)
     if action == "rollback" and len(parts) == 2:
         return handle_wp_rollback_command(handler, chat_id, actor, parts)
+    if action == "reconcile" and len(parts) in {2, 3}:
+        return handle_wp_reconcile_command(handler, chat_id, actor, parts)
     if action == "bridge" and len(parts) in {1, 2}:
         return handle_wp_bridge_command(handler, chat_id, actor, parts)
 
@@ -2561,6 +3268,12 @@ def handle_wp_context_command(
         session_updates: dict[str, Any] = {"wp_ops_context": context}
         if site_market:
             session_updates["last_market"] = site_market
+        if pop_keys:
+            if hasattr(handler, "_clear_pending"):
+                handler._clear_pending(chat_id)
+            pstore = getattr(handler, "proposal_store", None)
+            if pstore is not None and hasattr(pstore, "invalidate_chat_approvals"):
+                pstore.invalidate_chat_approvals(chat_id)
         handler._update_session_atomic(
             chat_id,
             session_updates=session_updates,
@@ -2578,7 +3291,7 @@ def handle_wp_context_command(
             "Använd /wp sites, /wp use <site-id>, /wp staging [site-id], "
             "/wp plugins [site-id], /wp mu-plugins [site-id], "
             "/wp plans [site-id], /wp plan <plan-id>, /wp promote [plan-id], /wp verify [plan-id], "
-            "/wp changes [site-id], /wp rollback <change-id>, /wp bridge [site-id] eller /wp clear."
+            "/wp changes [site-id], /wp rollback <change-id>, /wp reconcile <change-id>, /wp bridge [site-id] eller /wp clear."
         )
     )
 
@@ -2595,6 +3308,7 @@ __all__ = [
     "handle_wp_plans_command",
     "handle_wp_plugins_command",
     "handle_wp_promote_command",
+    "handle_wp_reconcile_command",
     "handle_wp_rollback_command",
     "handle_wp_staging_command",
     "handle_wp_verify_command",

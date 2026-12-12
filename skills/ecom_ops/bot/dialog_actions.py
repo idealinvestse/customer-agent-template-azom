@@ -361,6 +361,7 @@ def execute_product_desc(
     publish: bool = False,
     actor: str,
     domain: str | None = None,
+    site_id: str | None = None,
 ) -> tuple[bool, str]:
     from ecom_ops.actions.product_desc import ProductDescService
 
@@ -368,6 +369,7 @@ def execute_product_desc(
     result = ProductDescService().generate(
         product_id=product_id or None,
         language=resolved_language,
+        site_id=site_id,
         domain=domain,
         publish=publish,
         actor=actor,
