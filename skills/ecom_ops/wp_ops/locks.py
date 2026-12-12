@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import hashlib
 import os
+import re
 import threading
 import time
 from collections.abc import Iterator
@@ -12,6 +14,9 @@ from pathlib import Path
 
 _LOCKS: dict[str, threading.Lock] = {}
 _LOCK_GUARD = threading.Lock()
+_MUTATION_LOCKS: dict[str, threading.Lock] = {}
+_MUTATION_LOCK_GUARD = threading.Lock()
+_SAFE_LOCK_PREFIX_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
 # errno values that mean "another holder has the lock" (never a real I/O fault).
 _BUSY_ERRNOS = frozenset(
@@ -165,3 +170,67 @@ def advisory_file_lock(
                 pass
         with contextlib.suppress(OSError):
             fh.close()
+
+
+def _mutation_lock_path(key: str, *, lock_dir: Path | None = None) -> Path:
+    """Return a path-safe cross-process lock file path for ``key``."""
+    if lock_dir is None:
+        from ecom_ops.wp_ops.config import data_dir_path
+
+        base = data_dir_path() / "locks"
+    else:
+        base = Path(lock_dir)
+    clean = str(key or "").strip() or "_default"
+    prefix = _SAFE_LOCK_PREFIX_RE.sub("_", clean).strip("_")[:32] or "lock"
+    digest = hashlib.sha256(clean.encode("utf-8")).hexdigest()[:16]
+    return base / f"{prefix}_{digest}.lock"
+
+
+def mutation_lock(key: str) -> threading.Lock:
+    """Return the process-local mutation lock for ``key`` (separate from ``site_lock``)."""
+    clean_key = str(key or "").strip() or "_default"
+    with _MUTATION_LOCK_GUARD:
+        lock = _MUTATION_LOCKS.get(clean_key)
+        if lock is None:
+            lock = threading.Lock()
+            _MUTATION_LOCKS[clean_key] = lock
+        return lock
+
+
+@contextlib.contextmanager
+def hold_mutation_locks(
+    *keys: str, timeout: float = 120.0, lock_dir: Path | None = None
+) -> Iterator[None]:
+    """Acquire shared in-process and cross-process mutation locks in sorted order.
+
+    Must always be acquired outermost (before ``site_lock`` / ``ReviewPlans._locks``).
+    Raises :class:`LockTimeout` if any lock cannot be acquired before ``timeout``.
+    """
+    ordered = sorted({str(k).strip() for k in keys if str(k or "").strip()})
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    with contextlib.ExitStack() as stack:
+        for key in ordered:
+            lock = mutation_lock(key)
+            remaining = max(0.0, deadline - time.monotonic())
+            if not lock.acquire(timeout=remaining):
+                raise LockTimeout()
+            stack.callback(lock.release)
+            file_remaining = max(0.0, deadline - time.monotonic())
+            stack.enter_context(
+                advisory_file_lock(
+                    _mutation_lock_path(key, lock_dir=lock_dir),
+                    timeout_s=file_remaining,
+                    raise_on_timeout=True,
+                )
+            )
+        yield
+
+
+__all__ = [
+    "LockTimeout",
+    "advisory_file_lock",
+    "hold_mutation_locks",
+    "hold_site",
+    "mutation_lock",
+    "site_lock",
+]

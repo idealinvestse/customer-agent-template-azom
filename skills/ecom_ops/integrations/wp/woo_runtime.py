@@ -1,0 +1,760 @@
+"""Demand-driven isolated WooCommerce PHP execution & 6-viewport Chrome CDP runtime.
+
+Hetzner 4 GB RAM safe: bounds concurrent sandboxes with a global semaphore
+(default ``1``, cap ``2``), executes PHP strictly on loopback/zero-secret child
+environments via ``AZOM_WP_SANDBOX=1``, renders sanitized synthetic HTML on a
+temporary ``127.0.0.1`` HTTP server inspected by headless Chrome with
+``--host-resolver-rules`` blocking every non-loopback host, and cleans up all
+ephemeral runtime state automatically or via ``reset_plan_runtime``.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import http.server
+import json
+import logging
+import os
+import re
+import shutil
+import socketserver
+import subprocess
+import tempfile
+import threading
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from functools import partial
+from pathlib import Path
+from typing import Any
+
+from ecom_ops.integrations.wp.cdp_browser import (
+    PNG_MAGIC,
+    SANDBOX_CHROME_FLAGS,
+    HeadlessBrowserSession,
+    assert_loopback_http_url,
+    collect_cdp_diagnostics,
+    find_browser_binary,
+)
+from ecom_ops.integrations.wp.local_runtime import resolve_local_runtime, runtime_dir_from_env
+from ecom_ops.integrations.wp.png_composite import _decode_png_rgb, png_dimensions
+from ecom_ops.integrations.wp.preview_scripts import (
+    resize_and_raf_script,
+    responsive_audit_script,
+    two_raf_script,
+)
+from ecom_ops.integrations.wp.process_env import (
+    build_php_child_env,
+    pick_loopback_port,
+    probe_subprocess_env,
+    utc_now_iso,
+)
+from ecom_ops.wp_ops.pii import contains_real_pii
+from ecom_ops.wp_ops.review.runner import sandbox_enabled
+from ecom_ops.wp_ops.review.workspace_io import ReviewError
+from ecom_ops.wp_ops.store import atomic_write_text
+from ecom_ops.wp_ops.woo_templates import extract_php_code_segments
+
+_LOG = logging.getLogger(__name__)
+_HARNESS_PATH = (Path(__file__).resolve().parent / "templates" / "woo_runtime_harness.php").resolve()
+_CONCURRENCY_LOCK = threading.Lock()
+_SEMAPHORE_CAP: int = 1
+_SEMAPHORE: threading.Semaphore = threading.Semaphore(1)
+
+# PHP functions that must never run inside the isolated Woo runtime. Enforced twice:
+# statically (``scan_php_sandbox_violations``) and by the PHP engine (``disable_functions``).
+_PHP_DISABLED_FUNCTIONS: tuple[str, ...] = (
+    "exec",
+    "system",
+    "passthru",
+    "shell_exec",
+    "proc_open",
+    "popen",
+    "pcntl_exec",
+    "curl_init",
+    "curl_exec",
+    "curl_multi_exec",
+    "fsockopen",
+    "pfsockopen",
+    "stream_socket_client",
+    "stream_socket_server",
+    "stream_socket_pair",
+    "socket_create",
+    "socket_connect",
+    "mail",
+    "dl",
+    "symlink",
+    "link",
+    "putenv",
+)
+_SANDBOX_FORBIDDEN_CALL_RE = re.compile(
+    r"(?<![A-Za-z0-9_>$:\-])("
+    r"exec|system|passthru|shell_exec|proc_open|popen|pcntl_exec|"
+    r"curl_[a-z_]+|fsockopen|pfsockopen|stream_socket_[a-z_]+|socket_[a-z_]+|"
+    r"file_put_contents|fopen|fwrite|fputs|unlink|rename|copy|mkdir|rmdir|chmod|chown|touch|"
+    r"tempnam|tmpfile|symlink|link|mail|dl|putenv|eval|create_function"
+    r")\s*\(",
+    re.I,
+)
+_SANDBOX_SCANNED_SUFFIXES = (".php", ".phtml", ".inc")
+
+RESPONSIVE_VIEWPORTS: tuple[tuple[str, int, int, bool], ...] = (
+    ("mobile_small", 360, 740, True),
+    ("mobile_normal", 390, 844, True),
+    ("mobile_large", 430, 932, True),
+    ("tablet", 768, 1024, True),
+    ("laptop", 1366, 768, False),
+    ("desktop", 1920, 1080, False),
+)
+_VIEWPORT_LOOKUP: dict[str, tuple[str, int, int, bool]] = {vp[0]: vp for vp in RESPONSIVE_VIEWPORTS}
+
+
+def _runtime_semaphore() -> threading.Semaphore:
+    global _SEMAPHORE_CAP, _SEMAPHORE
+    raw = str(os.environ.get("AZOM_WP_RUNTIME_MAX_CONCURRENT") or "1").strip()
+    try:
+        cap = max(1, min(2, int(raw)))
+    except ValueError:
+        cap = 1
+    with _CONCURRENCY_LOCK:
+        if cap != _SEMAPHORE_CAP:
+            _SEMAPHORE_CAP = cap
+            _SEMAPHORE = threading.Semaphore(cap)
+        return _SEMAPHORE
+
+
+def resolve_php_binary() -> str | None:
+    """Resolve an executable PHP CLI binary without raising if absent."""
+    try:
+        manifest = resolve_local_runtime(runtime_dir_from_env())
+        php_path = str(manifest.get("php_path") or "").strip()
+        if php_path and Path(php_path).is_file():
+            return php_path
+    except (OSError, ValueError, KeyError, ReviewError) as exc:
+        _LOG.debug("Local PHP runtime manifest unavailable (%s)", type(exc).__name__)
+        php_path = ""
+    which_php = shutil.which("php")
+    if not which_php:
+        return None
+    try:
+        proc = subprocess.run(
+            [which_php, "-v"],
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            env=probe_subprocess_env(),
+        )
+        if proc.returncode == 0 and "PHP " in f"{proc.stdout or ''}{proc.stderr or ''}":
+            return which_php
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def scan_php_sandbox_violations(workspace_files: Mapping[str, str]) -> list[dict[str, Any]]:
+    """Return forbidden-call findings in executable PHP (strings and comments are ignored).
+
+    This is defence in depth: the PHP engine also enforces ``disable_functions`` and
+    ``open_basedir``. Any finding blocks execution so untrusted code is never run.
+    """
+    findings: list[dict[str, Any]] = []
+    for rel, content in sorted(workspace_files.items()):
+        clean_rel = str(rel or "").replace("\\", "/")
+        if not clean_rel.lower().endswith(_SANDBOX_SCANNED_SUFFIXES):
+            continue
+        stripped, in_string = extract_php_code_segments(str(content or ""))
+        for match in _SANDBOX_FORBIDDEN_CALL_RE.finditer(stripped):
+            pos = match.start(1)
+            if pos < len(in_string) and in_string[pos]:
+                continue
+            findings.append(
+                {
+                    "rule": "sandbox_forbidden_function",
+                    "path": clean_rel,
+                    "line": stripped.count("\n", 0, pos) + 1,
+                    "symbol": match.group(1).lower(),
+                }
+            )
+        for idx, ch in enumerate(stripped):
+            if ch == "`" and not (idx < len(in_string) and in_string[idx]):
+                findings.append(
+                    {
+                        "rule": "sandbox_backtick_shell_operator",
+                        "path": clean_rel,
+                        "line": stripped.count("\n", 0, idx) + 1,
+                        "symbol": "`",
+                    }
+                )
+                break
+        if len(findings) >= 40:
+            break
+    return findings[:40]
+
+
+def _php_hardening_args(tmp_dir: Path) -> list[str]:
+    """PHP CLI flags that jail untrusted workspace code (no ini, no network, no shell)."""
+    allowed_dirs = os.pathsep.join((str(tmp_dir), str(_HARNESS_PATH.parent)))
+    return [
+        "-n",
+        "-d",
+        "display_errors=0",
+        "-d",
+        "allow_url_fopen=0",
+        "-d",
+        "allow_url_include=0",
+        "-d",
+        f"open_basedir={allowed_dirs}",
+        "-d",
+        f"disable_functions={','.join(_PHP_DISABLED_FUNCTIONS)}",
+    ]
+
+
+def _safe_copy_rel_files(base_dir: Path, files: Mapping[str, str]) -> Path:
+    dest_root = base_dir.resolve()
+    dest_root.mkdir(parents=True, exist_ok=True)
+    for rel, content in files.items():
+        clean_rel = str(rel or "").replace("\\", "/").strip().lstrip("/")
+        if not clean_rel or ".." in Path(clean_rel).parts or "\x00" in clean_rel:
+            continue
+        target = (dest_root / clean_rel).resolve()
+        if dest_root not in target.parents or target.is_symlink():
+            raise ReviewError("PathRejected")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(str(content or "").encode("utf-8", errors="replace"))
+    return dest_root
+
+
+def execute_woo_php_runtime(
+    workspace_files: Mapping[str, str],
+    *,
+    mode: str,
+    component_kind: str = "theme",
+    component_slug: str = "azom-child",
+    payload: Mapping[str, Any] | None = None,
+    runtime_executor: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    timeout_s: float = 15.0,
+) -> dict[str, Any]:
+    """Execute workspace PHP/WooCommerce code inside the isolated runtime harness."""
+    started = utc_now_iso()
+    full_payload: dict[str, Any] = {
+        "mode": str(mode or "inspect"),
+        "component_kind": str(component_kind or "theme"),
+        "component_slug": str(component_slug or "azom-child"),
+    }
+    if payload:
+        for k, v in payload.items():
+            if k != "workspace_dir":
+                full_payload[k] = v
+
+    if callable(runtime_executor):
+        sem = _runtime_semaphore()
+        sem.acquire()
+        try:
+            res = runtime_executor(
+                {
+                    "payload": full_payload,
+                    "workspace_files": dict(workspace_files),
+                }
+            )
+        finally:
+            sem.release()
+        out = dict(res) if isinstance(res, Mapping) else {"ok": False, "runtime_executed": False, "reason": "invalid_executor_result"}
+        out.setdefault("started_at", started)
+        out.setdefault("finished_at", utc_now_iso())
+        out.setdefault("evidence_class", "runtime_execution" if out.get("runtime_executed") else "static_precheck")
+        return out
+
+    if not sandbox_enabled():
+        return {
+            "ok": False,
+            "runtime_executed": False,
+            "availability": "unavailable",
+            "reason": "sandbox_disabled",
+            "evidence_class": "static_precheck",
+            "hint": "Isolerad PHP-sandlåda kräver AZOM_WP_SANDBOX=1.",
+            "started_at": started,
+            "finished_at": utc_now_iso(),
+        }
+
+    php_bin = resolve_php_binary()
+    if not php_bin or not _HARNESS_PATH.is_file():
+        return {
+            "ok": False,
+            "runtime_executed": False,
+            "availability": "unavailable",
+            "reason": "php_runtime_unavailable",
+            "evidence_class": "static_precheck",
+            "hint": "PHP CLI-binär saknas i miljön — kan inte exekvera riktig WooCommerce-PHP.",
+            "started_at": started,
+            "finished_at": utc_now_iso(),
+        }
+
+    violations = scan_php_sandbox_violations(workspace_files)
+    if violations:
+        return {
+            "ok": False,
+            "runtime_executed": False,
+            "availability": "refused",
+            "reason": "sandbox_policy_violation",
+            "violations": violations[:20],
+            "evidence_class": "static_precheck",
+            "hint": "Arbetsytans PHP anropar funktioner som är förbjudna i sandlådan (shell, nätverk, filskrivning, eval).",
+            "started_at": started,
+            "finished_at": utc_now_iso(),
+        }
+
+    sem = _runtime_semaphore()
+    sem.acquire()
+    tmp_dir = Path(tempfile.mkdtemp(prefix="azom-woo-rt-")).resolve()
+    try:
+        ws_copy = _safe_copy_rel_files(tmp_dir / "ws", workspace_files)
+        full_payload["workspace_dir"] = str(ws_copy)
+        payload_path = tmp_dir / "payload.json"
+        payload_path.write_bytes(json.dumps(full_payload, ensure_ascii=False).encode("utf-8"))
+        proc = subprocess.run(
+            [php_bin, *_php_hardening_args(tmp_dir), str(_HARNESS_PATH), str(payload_path)],
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=max(3.0, min(60.0, float(timeout_s))),
+            env=build_php_child_env(),
+            cwd=str(tmp_dir),
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {
+            "ok": False,
+            "runtime_executed": False,
+            "availability": "error",
+            "reason": f"php_exec_error:{type(exc).__name__}",
+            "evidence_class": "static_precheck",
+            "started_at": started,
+            "finished_at": utc_now_iso(),
+        }
+    finally:
+        sem.release()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    raw_out = (proc.stdout or "").strip()
+    if proc.returncode != 0 or not raw_out:
+        return {
+            "ok": False,
+            "runtime_executed": False,
+            "availability": "error",
+            "reason": f"php_exit_{proc.returncode}",
+            "stderr_excerpt": (proc.stderr or "")[:240],
+            "evidence_class": "static_precheck",
+            "started_at": started,
+            "finished_at": utc_now_iso(),
+        }
+    try:
+        parsed = json.loads(raw_out)
+    except json.JSONDecodeError:
+        return {
+            "ok": False,
+            "runtime_executed": False,
+            "availability": "error",
+            "reason": "invalid_runtime_json",
+            "evidence_class": "static_precheck",
+            "started_at": started,
+            "finished_at": utc_now_iso(),
+        }
+    if not isinstance(parsed, dict):
+        return {
+            "ok": False,
+            "runtime_executed": False,
+            "availability": "error",
+            "reason": "invalid_runtime_payload",
+            "evidence_class": "static_precheck",
+            "started_at": started,
+            "finished_at": utc_now_iso(),
+        }
+    parsed.setdefault("runtime_executed", True)
+    parsed["availability"] = "available"
+    parsed["evidence_class"] = "runtime_execution"
+    parsed["started_at"] = started
+    parsed["finished_at"] = utc_now_iso()
+    return parsed
+
+
+def _wrap_sandbox_html(html_content: str, *, css_text: str = "") -> str:
+    body = str(html_content or "")
+    css_block = f"<style id='azom-sandbox-css'>\n{css_text}\n</style>" if css_text.strip() else ""
+    icon_link = "<link rel='icon' href='data:,'>"
+    csp = (
+        "<meta http-equiv='Content-Security-Policy' "
+        "content=\"default-src 'self' http://127.0.0.1:* data: 'unsafe-inline'; "
+        "connect-src 'self' http://127.0.0.1:*; img-src 'self' http://127.0.0.1:* data:;\">"
+    )
+    if "<html" in body.lower():
+        inject = f"<meta name='viewport' content='width=device-width, initial-scale=1'>\n{icon_link}\n{csp}\n{css_block}"
+        if "</head>" in body.lower():
+            idx = body.lower().index("</head>")
+            return body[:idx] + inject + body[idx:]
+        return inject + "\n" + body
+    return (
+        "<!DOCTYPE html><html lang='nb'><head>"
+        "<meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+        f"{icon_link}{csp}"
+        "<style>html,body{margin:0;padding:0;font-family:system-ui,-apple-system,sans-serif;font-size:16px;background:#fff;color:#111;}"
+        "main{padding:16px;box-sizing:border-box;max-width:100%;}</style>"
+        f"{css_block}"
+        "</head><body>"
+        f"{body}"
+        "</body></html>"
+    )
+
+
+class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def do_GET(self) -> None:
+        if self.path.split("?", 1)[0] == "/favicon.ico":
+            self.send_response(204)
+            self.end_headers()
+            return
+        super().do_GET()
+
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        del format, args
+
+
+class _LoopbackHttpServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def handle_error(self, request: object, client_address: object) -> None:
+        del request, client_address
+
+
+def _resolve_requested_viewports(
+    viewports: Sequence[str] | None,
+) -> list[tuple[str, int, int, bool]]:
+    if not viewports:
+        return list(RESPONSIVE_VIEWPORTS)
+    aliases = {
+        "mobile": ("mobile_normal",),
+        "desktop": ("desktop",),
+        "both": ("desktop", "mobile_normal"),
+        "all": tuple(vp[0] for vp in RESPONSIVE_VIEWPORTS),
+    }
+    chosen: list[tuple[str, int, int, bool]] = []
+    seen: set[str] = set()
+    for raw in viewports:
+        key = str(raw or "").strip().lower()
+        if key in aliases:
+            for a_name in aliases[key]:
+                if a_name not in seen:
+                    seen.add(a_name)
+                    chosen.append(_VIEWPORT_LOOKUP[a_name])
+        elif key in _VIEWPORT_LOOKUP and key not in seen:
+            seen.add(key)
+            chosen.append(_VIEWPORT_LOOKUP[key])
+    return chosen or list(RESPONSIVE_VIEWPORTS)
+
+
+def run_sandbox_browser_audit(
+    html_content: str,
+    artifact_dir: Path,
+    *,
+    label: str = "sandbox",
+    viewports: Sequence[str] | None = None,
+    interactions: Sequence[dict[str, str]] | None = None,
+    css_text: str = "",
+    browser_binary: str | None = None,
+    timeout_s: float = 30.0,
+) -> dict[str, Any]:
+    """Render synthetic sandbox HTML in loopback Chrome across responsive viewports."""
+    if contains_real_pii(html_content):
+        raise ReviewError("RealPiiRefused")
+
+    binary = browser_binary or find_browser_binary()
+    if not binary:
+        return {
+            "ok": False,
+            "browser_verified": False,
+            "executed": False,
+            "availability": "unavailable",
+            "reason": "browser_binary_missing",
+            "viewports": {},
+        }
+
+    vp_list = _resolve_requested_viewports(viewports)
+    art_dir = Path(artifact_dir).resolve()
+    art_dir.mkdir(parents=True, exist_ok=True)
+    started = utc_now_iso()
+    serve_dir = Path(tempfile.mkdtemp(prefix="azom-woo-web-")).resolve()
+    full_doc = _wrap_sandbox_html(html_content, css_text=css_text)
+    (serve_dir / "index.html").write_bytes(full_doc.encode("utf-8"))
+
+    port = pick_loopback_port()
+    handler = partial(_QuietHandler, directory=str(serve_dir))
+    server = _LoopbackHttpServer(("127.0.0.1", port), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{port}/index.html"
+    assert_loopback_http_url(url)
+
+    viewports_out: dict[str, Any] = {}
+    console_errors: list[str] = []
+    js_exceptions: list[str] = []
+    network_errors: list[dict[str, Any]] = []
+    egress_attempts: list[dict[str, str]] = []
+    screenshots: list[str] = []
+
+    try:
+        with HeadlessBrowserSession(
+            binary,
+            extra_flags=SANDBOX_CHROME_FLAGS,
+            profile_prefix="azom-woo-audit-",
+            timeout_s=timeout_s,
+            cdp_timeout_s=timeout_s,
+        ) as session:
+            cdp = session.cdp
+            cdp.events.clear()
+            cdp.call("Network.setCacheDisabled", {"cacheDisabled": True})
+            nav = cdp.call("Page.navigate", {"url": url})
+            frame_id = str(nav.get("frameId") or "")
+            loaded = cdp.wait_for_event("Page.loadEventFired", timeout_s=min(15.0, timeout_s))
+            cdp.drain_events(duration_s=0.25)
+
+            diag = collect_cdp_diagnostics(
+                cdp.events,
+                frame_id=frame_id,
+                ignore_blocked_by_client=False,
+                track_egress_source="browser_sandbox",
+                max_msg_len=280,
+                max_url_len=220,
+            )
+            console_errors.extend(diag["console_errors"])
+            js_exceptions.extend(diag["js_exceptions"])
+            network_errors.extend(diag["network_errors"])
+            egress_attempts.extend(diag["egress_attempts"])
+
+            for vp_name, width, height, is_mobile in vp_list:
+                cdp.events.clear()
+                cdp.call(
+                    "Emulation.setDeviceMetricsOverride",
+                    {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": is_mobile},
+                )
+                cdp.eval_json(resize_and_raf_script())
+                audit_raw = cdp.eval_json(
+                    responsive_audit_script(
+                        interactions=interactions if vp_name == vp_list[0][0] else None,
+                        expected_width=width,
+                    )
+                )
+                cdp.eval_json(two_raf_script())
+
+                shot = cdp.call("Page.captureScreenshot", {"format": "png"})
+                png_bytes = base64.b64decode(str(shot.get("data") or ""))
+                shot_name = f"{label}-{vp_name}.png"
+                shot_path = art_dir / shot_name
+                shot_path.write_bytes(png_bytes)
+                dims = png_dimensions(png_bytes)
+
+                vp_diag = collect_cdp_diagnostics(
+                    cdp.events,
+                    frame_id=frame_id,
+                    ignore_blocked_by_client=False,
+                    track_egress_source=f"browser_{vp_name}",
+                    max_msg_len=280,
+                    max_url_len=220,
+                )
+                console_errors.extend(vp_diag["console_errors"])
+                js_exceptions.extend(vp_diag["js_exceptions"])
+                network_errors.extend(vp_diag["network_errors"])
+                egress_attempts.extend(vp_diag["egress_attempts"])
+
+                layout_ok = bool(audit_raw.get("ok"))
+                vp_ok = (
+                    loaded
+                    and (diag["doc_status"] == 200)
+                    and (dims == (width, height))
+                    and layout_ok
+                    and not console_errors
+                    and not js_exceptions
+                    and not network_errors
+                )
+                screenshots.append(str(shot_path))
+                viewports_out[vp_name] = {
+                    "ok": vp_ok,
+                    "width": width,
+                    "height": height,
+                    "mobile": is_mobile,
+                    "horizontal_overflow": bool(audit_raw.get("horizontal_overflow")),
+                    "overflow_selectors": list(audit_raw.get("overflow_selectors") or []),
+                    "overlapping_elements": list(audit_raw.get("overlapping_elements") or []),
+                    "small_buttons": list(audit_raw.get("small_buttons") or []),
+                    "body_font_size_px": audit_raw.get("body_font_size_px"),
+                    "readability_ok": bool(audit_raw.get("readability_ok", True)),
+                    "broken_or_oversized_images": list(audit_raw.get("broken_or_oversized_images") or []),
+                    "interaction_results": list(audit_raw.get("interaction_results") or []),
+                    "screenshot_path": str(shot_path),
+                    "screenshot_sha256": hashlib.sha256(png_bytes).hexdigest(),
+                    "screenshot_dimensions": list(dims) if dims else None,
+                }
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+        shutil.rmtree(serve_dir, ignore_errors=True)
+
+    all_ok = bool(viewports_out) and all(v.get("ok") is True for v in viewports_out.values())
+    result = {
+        "ok": all_ok,
+        "browser_verified": True,
+        "executed": True,
+        "availability": "available",
+        "doc_status": diag["doc_status"] if viewports_out else None,
+        "viewports": viewports_out,
+        "screenshots": screenshots,
+        "console_errors": list(dict.fromkeys(console_errors)),
+        "js_exceptions": list(dict.fromkeys(js_exceptions)),
+        "network_errors": network_errors[:12],
+        "egress_attempts": egress_attempts[:12],
+        "started_at": started,
+        "finished_at": utc_now_iso(),
+    }
+    atomic_write_text(
+        art_dir / f"{label}-browser-audit.json",
+        json.dumps(result, ensure_ascii=False, indent=2),
+    )
+    return result
+
+
+def compare_png_visual_regression(
+    baseline_path: Path,
+    candidate_path: Path,
+    *,
+    allowed_dir: Path | None = None,
+    max_diff_ratio: float = 0.01,
+    channel_tolerance: int = 12,
+) -> dict[str, Any]:
+    """Compare two PNG files pixel-by-pixel without fabricating a match."""
+    b_path = Path(baseline_path)
+    c_path = Path(candidate_path)
+    if b_path.is_symlink() or c_path.is_symlink():
+        raise ReviewError("PathRejected")
+    b_res = b_path.resolve()
+    c_res = c_path.resolve()
+    if allowed_dir is not None:
+        base_root = Path(allowed_dir).resolve()
+        if base_root not in b_res.parents or base_root not in c_res.parents:
+            raise ReviewError("PathRejected")
+    if not b_res.is_file() or not c_res.is_file():
+        return {
+            "ok": False,
+            "verified": False,
+            "status": "unverified",
+            "reason": "screenshot_missing",
+        }
+    if b_res == c_res:
+        return {
+            "ok": False,
+            "verified": False,
+            "status": "unverified",
+            "reason": "same_file_comparison_refused",
+        }
+    raw_b = b_res.read_bytes()
+    raw_c = c_res.read_bytes()
+    if not raw_b.startswith(PNG_MAGIC) or not raw_c.startswith(PNG_MAGIC):
+        return {
+            "ok": False,
+            "verified": False,
+            "status": "unverified",
+            "reason": "invalid_png",
+        }
+    dec_b = _decode_png_rgb(raw_b)
+    dec_c = _decode_png_rgb(raw_c)
+    if dec_b is None or dec_c is None:
+        return {
+            "ok": False,
+            "verified": False,
+            "status": "unverified",
+            "reason": "png_decode_failed",
+        }
+    bw, bh, brgb = dec_b
+    cw, ch, crgb = dec_c
+    if (bw, bh) != (cw, ch):
+        return {
+            "ok": False,
+            "verified": True,
+            "dimensions_match": False,
+            "baseline_dimensions": [bw, bh],
+            "candidate_dimensions": [cw, ch],
+            "diff_ratio": 1.0,
+            "status": "dimension_mismatch",
+        }
+    total_pixels = bw * bh
+    changed_pixels = 0
+    tol = max(0, int(channel_tolerance))
+    for i in range(0, len(brgb), 3):
+        if (
+            abs(brgb[i] - crgb[i]) + abs(brgb[i + 1] - crgb[i + 1]) + abs(brgb[i + 2] - crgb[i + 2])
+            > tol
+        ):
+            changed_pixels += 1
+    diff_ratio = round(changed_pixels / max(1, total_pixels), 6)
+    threshold = max(0.0, float(max_diff_ratio))
+    within = diff_ratio <= threshold
+    status = "identical" if changed_pixels == 0 else ("within_threshold" if within else "regression_detected")
+    return {
+        "ok": within,
+        "verified": True,
+        "dimensions_match": True,
+        "dimensions": [bw, bh],
+        "total_pixels": total_pixels,
+        "changed_pixels": changed_pixels,
+        "diff_ratio": diff_ratio,
+        "max_diff_ratio": threshold,
+        "baseline_sha256": hashlib.sha256(raw_b).hexdigest(),
+        "candidate_sha256": hashlib.sha256(raw_c).hexdigest(),
+        "status": status,
+    }
+
+
+def reset_plan_runtime(ws_root: Path, *, clear_artifacts: bool = False) -> dict[str, Any]:
+    """Clean temporary runtime files inside one review workspace (preserving base/work)."""
+    root = Path(ws_root).resolve()
+    art_dir = root / "artifacts"
+    removed: list[str] = []
+    patterns = ("runtime_*.json", "stage_evidence_*.json", "*-browser-audit.json", "browser-console*.json")
+    if art_dir.is_dir() and not art_dir.is_symlink():
+        if clear_artifacts:
+            for child in list(art_dir.iterdir()):
+                if child.is_symlink():
+                    continue
+                if child.is_dir():
+                    shutil.rmtree(child, ignore_errors=True)
+                    removed.append(child.name)
+                elif child.is_file():
+                    child.unlink(missing_ok=True)
+                    removed.append(child.name)
+        else:
+            for pat in patterns:
+                for p in list(art_dir.glob(pat)):
+                    if p.is_file() and not p.is_symlink():
+                        p.unlink(missing_ok=True)
+                        removed.append(p.name)
+    rt_dir = root / "runtime"
+    if rt_dir.is_dir() and not rt_dir.is_symlink():
+        shutil.rmtree(rt_dir, ignore_errors=True)
+        removed.append("runtime/")
+    return {"ok": True, "removed": sorted(set(removed)), "state": "reset"}
+
+
+def all_viewport_names(viewports: Iterable[tuple[str, int, int, bool]] = RESPONSIVE_VIEWPORTS) -> tuple[str, ...]:
+    return tuple(vp[0] for vp in viewports)
+
+
+__all__ = [
+    "RESPONSIVE_VIEWPORTS",
+    "all_viewport_names",
+    "compare_png_visual_regression",
+    "execute_woo_php_runtime",
+    "reset_plan_runtime",
+    "resolve_php_binary",
+    "run_sandbox_browser_audit",
+    "scan_php_sandbox_violations",
+]

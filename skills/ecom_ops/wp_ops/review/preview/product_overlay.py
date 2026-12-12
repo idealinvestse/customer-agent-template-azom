@@ -221,9 +221,10 @@ def _apply_price_edit(
     record_applied: Callable[[str, str, str, str, str], None],
     hunks: list[OverlayHunk],
 ) -> str:
+    raw_display_price = edits.get("display_price_text") if isinstance(edits.get("display_price_text"), str) and edits["display_price_text"].strip() else edits.get("price")
     price_str = (
-        " ".join(str(edits["price"]).split()).strip()
-        if isinstance(edits.get("price"), str) and edits["price"].strip()
+        " ".join(str(raw_display_price).split()).strip()
+        if isinstance(raw_display_price, str) and raw_display_price.strip()
         else ""
     )
     reg_str = (

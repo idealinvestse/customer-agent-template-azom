@@ -330,7 +330,7 @@ def public_plan(plan: dict[str, Any]) -> dict[str, Any]:
         checks.append(item)
     clean["checks"] = checks
     raw_run = plan.get("check_run") if isinstance(plan.get("check_run"), dict) else {}
-    clean["check_run"] = {
+    clean_run: dict[str, Any] = {
         "run_id": str(raw_run.get("run_id") or "")[:32],
         "site_id": str(raw_run.get("site_id") or "")[:80],
         "plan_id": str(raw_run.get("plan_id") or "")[:32],
@@ -343,6 +343,9 @@ def public_plan(plan: dict[str, Any]) -> dict[str, Any]:
         "finished_at": str(raw_run.get("finished_at") or "")[:40],
         "published": raw_run.get("published") is True,
     }
+    if "sandbox_enabled" in raw_run:
+        clean_run["sandbox_enabled"] = raw_run.get("sandbox_enabled") is True
+    clean["check_run"] = clean_run
     clean["check_generation"] = _generation(plan)
     sandbox = dict(plan.get("sandbox") or {})
     clean["sandbox"] = {

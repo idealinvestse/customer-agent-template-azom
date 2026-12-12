@@ -153,6 +153,48 @@ def paired_production_site(sites: Sequence[Site], staging_site_id: str) -> Site 
     return None
 
 
+def _normalized_origin_tuple(raw_url: str) -> tuple[str, str, int, str]:
+    parsed = urlparse(str(raw_url or "").strip())
+    scheme = (parsed.scheme or "").strip().lower()
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    port = parsed.port or (443 if scheme == "https" else 80)
+    path = (parsed.path or "").strip().rstrip("/")
+    return scheme, host, port, path
+
+
+def check_production_isolation(
+    prod_site: Site,
+    staging_site: Site | None,
+    *,
+    enforce_origin_separation: bool = True,
+) -> tuple[bool, str, str]:
+    """Verify ``prod_site`` is marked ready and physically isolated from its paired staging mirror."""
+    if getattr(prod_site, "production_ready", True) is False:
+        return (
+            False,
+            "ProductionNotIsolated",
+            f"Produktionssajten {prod_site.id} är markerad production_ready=false tills en separat produktionsmiljö är verifierad.",
+        )
+    if staging_site is not None:
+        prod_origin = _normalized_origin_tuple(prod_site.canonical_url)
+        stg_origin = _normalized_origin_tuple(staging_site.canonical_url)
+        if enforce_origin_separation and prod_origin[1] and prod_origin == stg_origin:
+            return (
+                False,
+                "ProductionNotIsolated",
+                f"Produktionssajten {prod_site.id} och staging {staging_site.id} delar samma adress ({prod_origin[1]}) — produktionsändring blockeras tills miljöerna är separerade.",
+            )
+        prod_ref = str(getattr(prod_site, "secret_ref", "") or "").strip()
+        stg_ref = str(getattr(staging_site, "secret_ref", "") or "").strip()
+        if prod_ref and prod_ref == stg_ref:
+            return (
+                False,
+                "ProductionNotIsolated",
+                f"Produktionssajten {prod_site.id} och staging {staging_site.id} delar samma secret_ref ({prod_ref}) — produktionsändring blockeras.",
+            )
+    return True, "", ""
+
+
 def site_for_market(
     sites: Sequence[Site],
     market: str,

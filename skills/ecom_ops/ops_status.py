@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 _WIN_RETRY_DELAYS = (0.02, 0.04, 0.06, 0.08)
+_RELEASE_SHA_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_SAFE_SERVICE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 
 
 def _data_dir() -> Path:
@@ -229,4 +232,233 @@ def health_extras() -> dict[str, Any]:
         "budget_pacing_warn": bool(budget.get("pacing_warn")),
         "last_poll_errors": int(readiness.get("errors") or 0),
         "web_search_status": ws.get("status"),
+    }
+
+
+_RELEASE_MARKER_MAX_AGE_SEC = 300.0
+
+
+def _default_repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def _parse_iso_dt(raw: Any) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _pid_is_alive(pid: Any) -> bool:
+    """Best-effort local OS liveness check for a recorded service PID."""
+    if isinstance(pid, bool) or not isinstance(pid, int):
+        return False
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return False
+                return int(exit_code.value) == 259  # STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def current_release_sha(repo_root: Path | None = None) -> str:
+    """Resolve the active deployment release identifier from env, ``RELEASE_SHA``, or layout."""
+    env_sha = str(os.environ.get("AZOM_RELEASE_SHA") or "").strip()
+    if env_sha and _RELEASE_SHA_RE.fullmatch(env_sha):
+        return env_sha
+    root = Path(repo_root).resolve() if repo_root is not None else _default_repo_root()
+    marker = root / "RELEASE_SHA"
+    try:
+        if marker.is_file() and not marker.is_symlink():
+            val = marker.read_text(encoding="utf-8").strip()
+            if val and _RELEASE_SHA_RE.fullmatch(val):
+                return val
+    except OSError:
+        pass
+    if root.parent.name == "releases" and _RELEASE_SHA_RE.fullmatch(root.name):
+        return root.name
+    return "unknown"
+
+
+def _service_release_marker_path(service: str) -> Path:
+    clean = str(service or "").strip().lower()
+    if not _SAFE_SERVICE_RE.fullmatch(clean):
+        raise ValueError(f"Invalid service name for release marker: {service!r}")
+    return _data_dir() / f"service_release_{clean}.json"
+
+
+def write_service_release_marker(
+    service: str,
+    *,
+    release_sha: str | None = None,
+    repo_root: Path | None = None,
+    pid: int | None = None,
+    started_at: str | None = None,
+    heartbeat_at: str | None = None,
+) -> Path:
+    """Record the running release SHA, PID, boot time, and heartbeat for a systemd service."""
+    path = _service_release_marker_path(service)
+    if path.is_symlink():
+        raise OSError(f"Refusing symlinked release marker target: {path}")
+    sha = str(release_sha or "").strip()
+    if not sha or not _RELEASE_SHA_RE.fullmatch(sha):
+        sha = current_release_sha(repo_root=repo_root)
+    root = Path(repo_root).resolve() if repo_root is not None else _default_repo_root()
+    now_iso = datetime.now(UTC).isoformat()
+    pid_val = int(pid) if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 else os.getpid()
+    started_val = str(started_at or "").strip() or now_iso
+    heartbeat_val = str(heartbeat_at or "").strip() or now_iso
+    payload = {
+        "service": str(service).strip().lower(),
+        "release_sha": sha,
+        "pid": pid_val,
+        "started_at": started_val,
+        "heartbeat_at": heartbeat_val,
+        "working_dir": str(root),
+    }
+    from ecom_ops.model_router.store import atomic_write_text
+
+    atomic_write_text(path, json.dumps(payload, ensure_ascii=False))
+    return path
+
+
+def read_service_release_marker(service: str) -> dict[str, Any] | None:
+    """Read the last recorded release marker for ``service``, or ``None`` if absent/invalid."""
+    try:
+        path = _service_release_marker_path(service)
+    except ValueError:
+        return None
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _inspect_release_marker(
+    marker: dict[str, Any] | None,
+    *,
+    now: datetime,
+    max_age_sec: float,
+) -> tuple[str | None, str | None, str | None, int | None, bool]:
+    if not isinstance(marker, dict):
+        return None, None, None, None, False
+    raw_sha = str(marker.get("release_sha") or "").strip()
+    sha = raw_sha if raw_sha and _RELEASE_SHA_RE.fullmatch(raw_sha) else None
+    started_at = str(marker.get("started_at") or "").strip() or None
+    heartbeat_at = str(marker.get("heartbeat_at") or started_at or "").strip() or None
+    raw_pid = marker.get("pid")
+    pid_val: int | None = None
+    if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0:
+        pid_val = raw_pid
+    elif isinstance(raw_pid, str) and raw_pid.strip().isdigit():
+        cand = int(raw_pid.strip())
+        if cand > 0:
+            pid_val = cand
+    alive = False
+    if pid_val is not None and _pid_is_alive(pid_val):
+        ts = _parse_iso_dt(heartbeat_at)
+        if ts is not None:
+            age = (now - ts).total_seconds()
+            alive = -60.0 <= age <= max_age_sec
+    return sha, started_at, heartbeat_at, pid_val, alive
+
+
+def release_status(
+    *,
+    repo_root: Path | None = None,
+    require_telegram: bool = True,
+    max_heartbeat_age_sec: float | None = None,
+) -> dict[str, Any]:
+    """Return active dashboard/bot release identifiers and fail-closed cross-service alignment."""
+    raw_max_age = os.environ.get("AZOM_RELEASE_MARKER_MAX_AGE_SEC", "")
+    if max_heartbeat_age_sec is not None:
+        max_age = max(1.0, float(max_heartbeat_age_sec))
+    else:
+        try:
+            parsed_age = float(raw_max_age) if raw_max_age.strip() else _RELEASE_MARKER_MAX_AGE_SEC
+            max_age = max(1.0, parsed_age)
+        except ValueError:
+            max_age = _RELEASE_MARKER_MAX_AGE_SEC
+
+    now = datetime.now(UTC)
+    code_sha = current_release_sha(repo_root=repo_root)
+    dash_marker = read_service_release_marker("azom-dashboard")
+    bot_marker = read_service_release_marker("azom-bot")
+    dash_marker_sha, dash_started_at, dash_heartbeat_at, _dpid, dash_alive = _inspect_release_marker(
+        dash_marker, now=now, max_age_sec=max_age
+    )
+    bot_sha, bot_started_at, bot_heartbeat_at, _bpid, bot_alive = _inspect_release_marker(
+        bot_marker, now=now, max_age_sec=max_age
+    )
+
+    dash_sha = code_sha
+    if dash_sha == "unknown" and dash_marker_sha:
+        dash_sha = dash_marker_sha
+
+    if dash_sha == "unknown":
+        aligned = False
+        reason = "unknown_release_sha"
+    elif dash_marker_sha is not None and code_sha != "unknown" and dash_marker_sha != code_sha:
+        aligned = False
+        reason = "dashboard_release_mismatch"
+    elif require_telegram and (bot_sha is None or bot_sha == "unknown"):
+        aligned = False
+        reason = "telegram_release_missing"
+    elif bot_sha is not None and bot_sha != dash_sha:
+        aligned = False
+        reason = "release_sha_mismatch"
+    elif require_telegram and not bot_alive:
+        aligned = False
+        reason = "telegram_not_active"
+    elif dash_marker is not None and not dash_alive:
+        aligned = False
+        reason = "dashboard_not_active"
+    else:
+        aligned = True
+        reason = "ok"
+
+    effective_dash = dash_marker_sha if (dash_marker_sha and code_sha != "unknown" and dash_marker_sha != code_sha) else dash_sha
+    return {
+        "release_sha": dash_sha,
+        "dashboard_release": effective_dash,
+        "dashboard_started_at": dash_started_at,
+        "dashboard_heartbeat_at": dash_heartbeat_at,
+        "dashboard_alive": bool(dash_alive),
+        "telegram_release": bot_sha,
+        "telegram_started_at": bot_started_at,
+        "telegram_heartbeat_at": bot_heartbeat_at,
+        "telegram_alive": bool(bot_alive),
+        "releases_aligned": bool(aligned),
+        "alignment_reason": reason,
     }

@@ -572,6 +572,119 @@ def run_static_checks(
         )
         all_findings.extend(_check_missing_abspath(path, stripped, raw_lines))
 
+    from ecom_ops.wp_ops.woo_templates import (
+        analyze_php_hooks,
+        audit_overrides,
+        detect_early_empty_returns,
+        detect_order_mutations,
+    )
+
+    ov_report = audit_overrides(normalized_files)
+    file_map = dict(normalized_files)
+    for path, content in normalized_files:
+        if not any(path.lower().endswith(ext) for ext in _PHP_EXTENSIONS):
+            continue
+        raw_lines = content.splitlines()
+        for ret_hit in detect_early_empty_returns(content):
+            ln = int(ret_hit.get("line") or 1)
+            all_findings.append(
+                _finding(
+                    "high",
+                    "early_empty_return",
+                    path,
+                    ln,
+                    "Funktion inleds med tidig tom return som gör efterföljande renderings-/hook-kod onåbar.",
+                    _excerpt_at(raw_lines, ln),
+                )
+            )
+        norm_low = path.lower().replace("\\", "/")
+        is_thankyou_render_file = norm_low.endswith("woocommerce/checkout/thankyou.php")
+        if not is_thankyou_render_file:
+            hooks_in_file = analyze_php_hooks(content)
+            is_thankyou_render_file = any(
+                "thankyou" in str(c.get("hook") or "").lower()
+                for c in (*hooks_in_file["add_action"], *hooks_in_file["do_action"])
+            )
+        if is_thankyou_render_file:
+            for mut in detect_order_mutations(content):
+                ln = int(mut.get("line") or 1)
+                all_findings.append(
+                    _finding(
+                        "high",
+                        "order_mutation_during_render",
+                        path,
+                        ln,
+                        "Tacksida eller thankyou-rendering får inte mutera eller spara verklig WooCommerce-orderdata ($order->save/update_meta_data).",
+                        _excerpt_at(raw_lines, ln),
+                    )
+                )
+    for ov_item in ov_report.get("items") or []:
+        if not isinstance(ov_item, dict):
+            continue
+        ov_path = str(ov_item.get("path") or "")
+        ov_raw_lines = file_map.get(ov_path, "").splitlines()
+        excerpt_1 = _excerpt_at(ov_raw_lines, 1)
+        if ov_item.get("missing_thankyou_hook") is True:
+            all_findings.append(
+                _finding(
+                    "high",
+                    "missing_woocommerce_thankyou_hook",
+                    ov_path,
+                    1,
+                    "checkout/thankyou.php saknar körbart anrop till do_action('woocommerce_thankyou', $order->get_id()).",
+                    excerpt_1,
+                )
+            )
+        for warn_code in ov_item.get("hook_warnings") or []:
+            if warn_code == "missing_thankyou_order_id_arg":
+                all_findings.append(
+                    _finding(
+                        "medium",
+                        "missing_thankyou_order_id_arg",
+                        ov_path,
+                        1,
+                        "do_action('woocommerce_thankyou', ...) måste skicka med order-ID som andra argument (t.ex. $order->get_id()).",
+                        excerpt_1,
+                    )
+                )
+            elif warn_code == "removes_woocommerce_thankyou_callback":
+                all_findings.append(
+                    _finding(
+                        "medium",
+                        "removes_woocommerce_thankyou_callback",
+                        ov_path,
+                        1,
+                        "checkout/thankyou.php anropar remove_action('woocommerce_thankyou', ...), vilket kan slå ut spårning eller betalningskvitton.",
+                        excerpt_1,
+                    )
+                )
+
+    for path, content in normalized_files:
+        norm_p = path.lower().replace("\\", "/")
+        if norm_p == "templates/order-confirmation.html" or norm_p.endswith("/templates/order-confirmation.html"):
+            if re.search(r"<\?(?:php|=)?|<script\b|<iframe\b|\bon[a-z]+\s*=", content, re.I):
+                all_findings.append(
+                    _finding(
+                        "high",
+                        "unsafe_block_template_markup",
+                        path,
+                        1,
+                        "Blockmallen templates/order-confirmation.html får inte innehålla rå PHP, <script>, <iframe> eller inline event-handlers.",
+                        _excerpt_at(content.splitlines(), 1),
+                    )
+                )
+            if "woocommerce/order-confirmation-" not in content:
+                all_findings.append(
+                    _finding(
+                        "medium",
+                        "missing_order_confirmation_blocks",
+                        path,
+                        1,
+                        "Blockmallen templates/order-confirmation.html saknar WooCommerce order-confirmation-block.",
+                        _excerpt_at(content.splitlines(), 1),
+                    )
+                )
+
     all_findings.sort(
         key=lambda item: (
             _SEVERITY_ORDER.get(item["severity"], 9),

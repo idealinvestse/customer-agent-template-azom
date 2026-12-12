@@ -385,6 +385,7 @@ def execute_checks(
         work_now_pre = tree_hash(root / "work")
         existing_run = plan.get("check_run") if isinstance(plan.get("check_run"), dict) else {}
         existing_checks = list(plan.get("checks") or [])
+        cur_sandbox = sandbox_enabled()
         if (
             not force
             and cur_status in {"tests_passed", "tests_failed", "checks_incomplete"}
@@ -395,6 +396,7 @@ def execute_checks(
             and existing_run.get("base_sha256") == base_now_pre
             and existing_run.get("work_sha256") == work_now_pre
             and existing_run.get("policy") == policy
+            and bool(existing_run.get("sandbox_enabled", cur_sandbox)) == cur_sandbox
         ):
             artifact_dir = root / "artifacts"
             cached_shots = list_artifact_pngs(artifact_dir)[:4]
@@ -427,6 +429,7 @@ def execute_checks(
                 "base_sha256": base_now_pre,
                 "work_sha256": work_now_pre,
                 "policy": policy,
+                "sandbox_enabled": cur_sandbox,
                 "profile": PROFILE,
                 "profile_version": PROFILE_VERSION,
                 "started_at": plans_obj._now().isoformat(),

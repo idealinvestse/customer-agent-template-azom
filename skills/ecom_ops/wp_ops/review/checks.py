@@ -87,9 +87,15 @@ def requirements(kind: str, files: list[tuple[str, str]], risk: str) -> dict[str
             ORDER_RISK_RE.search(rel) or ORDER_RISK_RE.search(text) for rel, text in files
         )
     else:
-        # Themes do not carry WooCommerce plugin headers; only trigger woo_static when
-        # theme PHP touches the legacy shop_order CPT directly.
-        orderish = any("shop_order" in text for _rel, text in _php(files))
+        # Themes do not carry WooCommerce plugin headers; trigger woo_static when
+        # theme PHP touches legacy shop_order CPT or overrides thankyou/order-confirmation.
+        has_thankyou_tpl = any(
+            rel.lower().replace("\\", "/").endswith(
+                ("woocommerce/checkout/thankyou.php", "templates/order-confirmation.html")
+            )
+            for rel, _text in files
+        )
+        orderish = any("shop_order" in text for _rel, text in _php(files)) or has_thankyou_tpl
     has_lock = any(rel.endswith("package-lock.json") for rel, _text in files)
     return {
         "php_lint": "required" if has_php else "not_applicable",
@@ -155,6 +161,8 @@ def _woo_static(
     *,
     kind: str = "plugin",
 ) -> dict:
+    from ecom_ops.wp_ops.woo_templates import audit_overrides
+
     started = _now()
     joined = "\n".join(text for _rel, text in files)
     findings: list[str] = []
@@ -165,6 +173,24 @@ def _woo_static(
             findings.append("hpos_declaration")
     if "shop_order" in joined:
         findings.append("shop_order")
+    ov_audit = audit_overrides(files)
+    if ov_audit.get("missing_thankyou_hooks"):
+        findings.append("missing_woocommerce_thankyou_hook")
+    for ov_item in ov_audit.get("items") or []:
+        if not isinstance(ov_item, dict):
+            continue
+        if "missing_thankyou_order_id_arg" in (ov_item.get("hook_warnings") or []):
+            findings.append("missing_thankyou_order_id_arg")
+    for rel, content in files:
+        norm_rel = str(rel or "").strip().replace("\\", "/").lower()
+        if norm_rel == "templates/order-confirmation.html" or norm_rel.endswith(
+            "/templates/order-confirmation.html"
+        ):
+            if re.search(r"<\?(?:php|=)?|<script\b|<iframe\b|\bon[a-z]+\s*=", content, re.I):
+                findings.append("unsafe_block_template_markup")
+            if "woocommerce/order-confirmation-" not in content:
+                findings.append("missing_order_confirmation_blocks")
+    findings = list(dict.fromkeys(findings))
     status = "failed" if findings else "passed"
     row = _row(
         "woo_static",

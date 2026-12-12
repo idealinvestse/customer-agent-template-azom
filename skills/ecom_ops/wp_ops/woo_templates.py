@@ -10,12 +10,268 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
-from ecom_ops.wp_ops.source_scan import iter_source_files, parse_version_tuple
+from ecom_ops.wp_ops.source_scan import (
+    iter_source_files,
+    line_number,
+    parse_version_tuple,
+    read_call_args,
+    summarize_callback,
+    unquote_literal,
+)
 
 _VERSION_TAG_RE = re.compile(r"(?im)@version\s*[:=]?\s*v?(\d+\.\d+(?:\.\d+)*)")
-_THANKYOU_HOOK_RE = re.compile(r"do_action\s*\(\s*['\"]woocommerce_thankyou['\"]", re.I)
+_HOOK_CALL_RE = re.compile(
+    r"(?<![A-Za-z0-9_])\b(do_action(?:_ref_array)?|apply_filters(?:_ref_array)?|"
+    r"add_action|add_filter|remove_action|remove_filter)\s*\("
+)
+_HEREDOC_OPEN_RE = re.compile(
+    r"<<<[ \t]*(?:'([A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*)'|"
+    r"\"([A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*)\"|"
+    r"([A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*))[ \t]*\r?\n"
+)
 _CRITICAL_PREFIXES = ("cart/", "checkout/", "emails/", "order/")
 _CRITICAL_KEYWORDS = ("cart", "checkout", "payment", "thankyou", "email")
+
+
+def extract_php_code_segments(content: str) -> tuple[str, list[bool]]:
+    """Mask HTML, comments, strings, heredocs, and nowdocs for real PHP call parsing.
+
+    Returns ``(stripped, in_string)`` matching character offsets and 1-based newlines
+    of ``content``. Raw HTML outside ``<?php ... ?>`` / ``<?= ... ?>`` tags, comments
+    (``//``, ``#``, ``/* ... */``), and heredoc/nowdoc bodies are blanked with spaces
+    while preserving ``\\n``.
+    """
+    if not isinstance(content, str) or not content:
+        return "", []
+    n = len(content)
+    out = [" " if ch != "\n" else "\n" for ch in content]
+    in_string = [False] * n
+    i = 0
+    mode = "html"
+
+    while i < n:
+        if mode == "html":
+            if content[i : i + 5].lower() == "<?php" and (
+                i + 5 == n or content[i + 5] in (" ", "\t", "\r", "\n")
+            ):
+                i += 5
+                mode = "php"
+                continue
+            if content[i : i + 3] == "<?=":
+                i += 3
+                mode = "php"
+                continue
+            i += 1
+            continue
+
+        # mode == "php"
+        ch = content[i]
+        nxt = content[i + 1] if i + 1 < n else ""
+        if ch == "?" and nxt == ">":
+            i += 2
+            mode = "html"
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            out[i] = ch
+            in_string[i] = True
+            i += 1
+            while i < n:
+                c = content[i]
+                out[i] = c
+                in_string[i] = True
+                if c == "\\" and i + 1 < n:
+                    i += 1
+                    out[i] = content[i]
+                    in_string[i] = True
+                    i += 1
+                    continue
+                i += 1
+                if c == quote:
+                    break
+            continue
+        if (ch == "/" and nxt == "/") or ch == "#":
+            i += 2 if ch == "/" else 1
+            while i < n:
+                if content[i] == "\n":
+                    i += 1
+                    break
+                if content[i : i + 2] == "?>":
+                    i += 2
+                    mode = "html"
+                    break
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            i += 2
+            while i < n:
+                if content[i] == "*" and i + 1 < n and content[i + 1] == "/":
+                    i += 2
+                    break
+                i += 1
+            continue
+        if content[i : i + 3] == "<<<":
+            m = _HEREDOC_OPEN_RE.match(content, i)
+            if m is not None:
+                end_tag = next(g for g in m.groups() if g is not None)
+                start_body = m.end()
+                for k in range(i, start_body):
+                    in_string[k] = True
+                i = start_body
+                term_re = re.compile(rf"^[ \t]*{re.escape(end_tag)}\b")
+                while i < n:
+                    line_end = content.find("\n", i)
+                    seg_end = n if line_end == -1 else line_end + 1
+                    raw_line = content[i:seg_end].rstrip("\r\n")
+                    for k in range(i, seg_end):
+                        in_string[k] = True
+                    i = seg_end
+                    if term_re.match(raw_line):
+                        break
+                continue
+        out[i] = ch
+        i += 1
+
+    return "".join(out), in_string
+
+
+def analyze_php_hooks(content: str) -> dict[str, Any]:
+    """Extract executable WordPress/WooCommerce hook calls inside real PHP tags."""
+    stripped, in_string = extract_php_code_segments(content)
+    by_kind: dict[str, list[dict[str, Any]]] = {
+        "do_action": [],
+        "apply_filters": [],
+        "add_action": [],
+        "add_filter": [],
+        "remove_action": [],
+        "remove_filter": [],
+    }
+    all_calls: list[dict[str, Any]] = []
+
+    for match in _HOOK_CALL_RE.finditer(stripped):
+        pos = match.start()
+        if pos < len(in_string) and in_string[pos]:
+            continue
+        prefix_tail = stripped[max(0, pos - 24) : pos].rstrip()
+        if prefix_tail.endswith(("->", "::")) or re.search(
+            r"\b(?:function|class|trait|interface)$", prefix_tail
+        ):
+            continue
+        raw_fn = match.group(1)
+        norm_kind = (
+            raw_fn[:-10] if raw_fn.endswith("_ref_array") else raw_fn
+        )
+        open_paren = stripped.find("(", match.end() - 1)
+        args = read_call_args(stripped, open_paren, limit=500)
+        if not args:
+            continue
+        hook_name = unquote_literal(args[0]) or ""
+        hook_expr = args[0]
+        entry: dict[str, Any] = {
+            "kind": norm_kind,
+            "fn": raw_fn,
+            "hook": hook_name,
+            "hook_expr": hook_expr,
+            "args": args,
+            "arg_count": len(args),
+            "line": line_number(stripped, pos),
+        }
+        if norm_kind in {"add_action", "add_filter", "remove_action", "remove_filter"} and len(args) >= 2:
+            entry["callback"] = summarize_callback(args[1])
+            if len(args) >= 3:
+                entry["priority"] = args[2].strip()
+        by_kind.setdefault(norm_kind, []).append(entry)
+        all_calls.append(entry)
+
+    return {
+        **by_kind,
+        "all_calls": all_calls,
+    }
+
+
+_ORDER_MUTATION_RE = re.compile(
+    r"\$order\s*->\s*(?:save|update_meta_data|add_meta_data|delete_meta_data|set_status|update_status)\s*\("
+)
+_FUNC_OPEN_RE = re.compile(r"\bfunction\s*(?:[A-Za-z_][A-Za-z0-9_]*)?\s*\(")
+_LEADING_EMPTY_RETURN_RE = re.compile(
+    r"^\s*return(?:\s+(?:''|\"\"|null|false|array\s*\(\s*\)|\[\s*\]))?\s*;",
+    re.I,
+)
+
+
+def detect_order_mutations(content: str) -> list[dict[str, Any]]:
+    """Detect real executable WooCommerce order mutations inside PHP code."""
+    stripped, in_string = extract_php_code_segments(content)
+    hits: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for match in _ORDER_MUTATION_RE.finditer(stripped):
+        pos = match.start()
+        if pos < len(in_string) and in_string[pos]:
+            continue
+        ln = line_number(stripped, pos)
+        if ln in seen:
+            continue
+        seen.add(ln)
+        hits.append({"line": ln, "call": match.group(0).rstrip("(").strip()})
+    return hits
+
+
+def detect_early_empty_returns(content: str) -> list[dict[str, Any]]:
+    """Detect PHP functions/closures whose first statement unconditionally returns empty/false/null before remaining code."""
+    stripped, in_string = extract_php_code_segments(content)
+    n = len(stripped)
+    findings: list[dict[str, Any]] = []
+    for match in _FUNC_OPEN_RE.finditer(stripped):
+        pos = match.start()
+        if pos < len(in_string) and in_string[pos]:
+            continue
+        open_paren = stripped.find("(", match.end() - 1)
+        depth = 0
+        i = open_paren
+        while i < n:
+            ch = stripped[i]
+            if not (i < len(in_string) and in_string[i]):
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        i += 1
+                        break
+            i += 1
+        while i < n and stripped[i] != "{":
+            if stripped[i] == ";" and not (i < len(in_string) and in_string[i]):
+                i = n
+                break
+            i += 1
+        if i >= n or stripped[i] != "{":
+            continue
+        body_start = i + 1
+        bdepth = 1
+        j = body_start
+        while j < n and bdepth > 0:
+            ch = stripped[j]
+            if not (j < len(in_string) and in_string[j]):
+                if ch == "{":
+                    bdepth += 1
+                elif ch == "}":
+                    bdepth -= 1
+                    if bdepth == 0:
+                        break
+            j += 1
+        body = stripped[body_start:j]
+        ret_m = _LEADING_EMPTY_RETURN_RE.match(body)
+        if ret_m is None:
+            continue
+        rest = body[ret_m.end() :].strip()
+        if rest:
+            findings.append(
+                {
+                    "line": line_number(stripped, pos),
+                    "return_stmt": ret_m.group(0).strip(),
+                }
+            )
+    return findings
 
 # Baseline core @version tags for common WooCommerce 9.x templates.
 CORE_TEMPLATE_VERSIONS: dict[str, str] = {
@@ -184,11 +440,42 @@ def audit_overrides(
         critical = _is_critical_template(template)
         hook_warnings: list[str] = []
         missing_thankyou_hook = False
+        thankyou_details: dict[str, Any] | None = None
         if template.lower() == "checkout/thankyou.php":
-            if not _THANKYOU_HOOK_RE.search(content or ""):
+            hook_info = analyze_php_hooks(content or "")
+            thankyou_calls = [
+                call
+                for call in hook_info["do_action"]
+                if str(call.get("hook") or "").lower() == "woocommerce_thankyou"
+            ]
+            removed_calls = [
+                call
+                for call in hook_info["remove_action"]
+                if str(call.get("hook") or "").lower() == "woocommerce_thankyou"
+            ]
+            has_order_id_arg = any(
+                int(call.get("arg_count") or 0) >= 2 and str((call.get("args") or ["", ""])[1]).strip() != ""
+                for call in thankyou_calls
+            )
+            if not thankyou_calls:
                 missing_thankyou_hook = True
                 hook_warnings.append("missing_woocommerce_thankyou_hook")
                 missing_thankyou_hooks.append(path)
+            elif not has_order_id_arg:
+                hook_warnings.append("missing_thankyou_order_id_arg")
+            if removed_calls:
+                hook_warnings.append("removes_woocommerce_thankyou_callback")
+            thankyou_details = {
+                "executed_thankyou_hooks": [
+                    {"line": c["line"], "arg_count": c["arg_count"], "args": c["args"]}
+                    for c in thankyou_calls
+                ],
+                "has_order_id_arg": has_order_id_arg,
+                "removed_thankyou_hooks": [
+                    {"line": c["line"], "callback": c.get("callback", "")}
+                    for c in removed_calls
+                ],
+            }
 
         if status == "outdated":
             outdated += 1
@@ -212,6 +499,8 @@ def audit_overrides(
         }
         if template.lower() == "checkout/thankyou.php":
             item_entry["missing_thankyou_hook"] = missing_thankyou_hook
+            if thankyou_details is not None:
+                item_entry["thankyou_hook_details"] = thankyou_details
         if hook_warnings:
             item_entry["hook_warnings"] = hook_warnings
         items.append(item_entry)

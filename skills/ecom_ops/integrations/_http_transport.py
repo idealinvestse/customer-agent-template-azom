@@ -47,6 +47,282 @@ def _redact_error_text(text: str) -> str:
     return cleaned
 
 
+class HttpTransportError(SecurityError):
+    """Structured HTTP/transport failure preserving status, retryability, and certainty without body leaks."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        service: str = "HTTP",
+        method: str = "",
+        http_status: int | None = None,
+        error_class: str = "HttpTransportError",
+        retryable: bool = False,
+        outcome: str = "unknown",
+        definitive_rejection: bool = False,
+        operation: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.service = str(service or "HTTP")
+        self.method = str(method or "").upper()
+        self.http_status = int(http_status) if http_status is not None else None
+        self.error_class = str(error_class or type(self).__name__)
+        self.retryable = bool(retryable)
+        self.outcome = str(outcome or "unknown")
+        self.definitive_rejection = bool(definitive_rejection)
+        self.operation = str(operation or "")
+
+    @property
+    def status_code(self) -> int | None:
+        return self.http_status
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "service": self.service,
+            "operation": self.operation,
+            "method": self.method,
+            "http_status": self.http_status,
+            "error_class": self.error_class,
+            "retryable": self.retryable,
+            "outcome": self.outcome,
+        }
+
+
+class TransportTimeout(HttpTransportError):
+    """Timeout waiting on network/response — remote write outcome may be unknown."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        service: str = "HTTP",
+        method: str = "",
+        http_status: int | None = None,
+        retryable: bool = False,
+        operation: str = "",
+    ) -> None:
+        super().__init__(
+            message,
+            service=service,
+            method=method,
+            http_status=http_status,
+            error_class="TransportTimeout",
+            retryable=retryable,
+            outcome="unknown",
+            definitive_rejection=False,
+            operation=operation,
+        )
+
+
+class TransportUnavailable(HttpTransportError):
+    """Network/5xx upstream unavailability — remote write outcome is uncertain."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        service: str = "HTTP",
+        method: str = "",
+        http_status: int | None = None,
+        retryable: bool = False,
+        operation: str = "",
+    ) -> None:
+        super().__init__(
+            message,
+            service=service,
+            method=method,
+            http_status=http_status,
+            error_class="TransportUnavailable",
+            retryable=retryable,
+            outcome="unknown",
+            definitive_rejection=False,
+            operation=operation,
+        )
+
+
+class RemoteValidationError(HttpTransportError):
+    """Definitive HTTP 4xx validation/target rejection before remote state mutation."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        service: str = "HTTP",
+        method: str = "",
+        http_status: int | None = None,
+        operation: str = "",
+    ) -> None:
+        super().__init__(
+            message,
+            service=service,
+            method=method,
+            http_status=http_status,
+            error_class="RemoteValidationError",
+            retryable=False,
+            outcome="rejected",
+            definitive_rejection=True,
+            operation=operation,
+        )
+
+
+class RemotePermissionDenied(HttpTransportError):
+    """Definitive HTTP 401/403 authentication or authorization rejection."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        service: str = "HTTP",
+        method: str = "",
+        http_status: int | None = None,
+        operation: str = "",
+    ) -> None:
+        super().__init__(
+            message,
+            service=service,
+            method=method,
+            http_status=http_status,
+            error_class="RemotePermissionDenied",
+            retryable=False,
+            outcome="rejected",
+            definitive_rejection=True,
+            operation=operation,
+        )
+
+
+class RemoteRateLimited(HttpTransportError):
+    """HTTP 429 rate-limit response."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        service: str = "HTTP",
+        method: str = "",
+        http_status: int | None = 429,
+        retryable: bool = True,
+        operation: str = "",
+    ) -> None:
+        super().__init__(
+            message,
+            service=service,
+            method=method,
+            http_status=http_status,
+            error_class="RemoteRateLimited",
+            retryable=retryable,
+            outcome="unknown",
+            definitive_rejection=False,
+            operation=operation,
+        )
+
+
+class RemoteWriteOutcomeUnknown(HttpTransportError):
+    """Ambiguous HTTP response (e.g. non-JSON body or 3xx/408) needing reconciliation."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        service: str = "HTTP",
+        method: str = "",
+        http_status: int | None = None,
+        retryable: bool = False,
+        operation: str = "",
+    ) -> None:
+        super().__init__(
+            message,
+            service=service,
+            method=method,
+            http_status=http_status,
+            error_class="RemoteWriteOutcomeUnknown",
+            retryable=retryable,
+            outcome="unknown",
+            definitive_rejection=False,
+            operation=operation,
+        )
+
+
+class LocalValidationError(SecurityError):
+    """Local pre-flight validation rejection raised before any network write is sent."""
+
+    def __init__(self, message: str, *, operation: str = "") -> None:
+        super().__init__(message)
+        self.error_class = "LocalValidationError"
+        self.outcome = "not_applied"
+        self.definitive_rejection = True
+        self.http_status = None
+        self.retryable = False
+        self.operation = str(operation or "")
+
+
+def classify_http_status_error(
+    *,
+    service_name: str,
+    method: str,
+    status_code: int,
+    after_retries: int | None = None,
+    operation: str = "",
+) -> HttpTransportError:
+    """Classify an HTTP error status without including remote response body text."""
+    svc = str(service_name or "HTTP")
+    verb = str(method or "GET").upper()
+    code = int(status_code)
+    suffix = f" after {int(after_retries)} retries" if after_retries is not None else ""
+    msg = f"{svc} API error {code}{suffix}"
+    if code in {401, 403}:
+        return RemotePermissionDenied(msg, service=svc, method=verb, http_status=code, operation=operation)
+    if code in {400, 404, 405, 409, 410, 412, 413, 415, 422}:
+        return RemoteValidationError(msg, service=svc, method=verb, http_status=code, operation=operation)
+    if code == 429:
+        return RemoteRateLimited(msg, service=svc, method=verb, http_status=code, retryable=True, operation=operation)
+    if code >= 500:
+        return TransportUnavailable(
+            msg,
+            service=svc,
+            method=verb,
+            http_status=code,
+            retryable=(verb in _IDEMPOTENT_VERBS),
+            operation=operation,
+        )
+    return RemoteWriteOutcomeUnknown(
+        msg,
+        service=svc,
+        method=verb,
+        http_status=code,
+        retryable=False,
+        operation=operation,
+    )
+
+
+def _transport_exception(
+    *,
+    service_name: str,
+    method: str,
+    exc: Exception,
+    idempotent: bool,
+) -> HttpTransportError:
+    """Classify a low-level requests exception without exposing URLs, tokens, or remote text."""
+    svc = str(service_name or "HTTP")
+    verb = str(method or "GET").upper()
+    exc_cls = type(exc).__name__
+    if isinstance(exc, (requests.Timeout, TimeoutError)):
+        return TransportTimeout(
+            f"{svc} transport error (timeout: {exc_cls}) on {verb}",
+            service=svc,
+            method=verb,
+            http_status=None,
+            retryable=idempotent,
+        )
+    return TransportUnavailable(
+        f"{svc} transport error ({exc_cls}) on {verb}",
+        service=svc,
+        method=verb,
+        http_status=None,
+        retryable=idempotent,
+    )
+
+
 class HttpTransport(Protocol):
     requires_auth: bool
 
@@ -123,8 +399,12 @@ class RequestsTransport:
                 last_exc = exc
                 # Never auto-retry non-idempotent verbs on network/read timeouts.
                 if not idempotent or attempt >= self.max_retries:
-                    msg = _redact_error_text(f"{self.service_name} transport error: {exc}")
-                    raise SecurityError(msg) from exc
+                    raise _transport_exception(
+                        service_name=self.service_name,
+                        method=verb,
+                        exc=exc,
+                        idempotent=idempotent,
+                    ) from exc
                 self._sleep_backoff(attempt)
                 continue
 
@@ -151,28 +431,41 @@ class RequestsTransport:
 
             try:
                 if resp.status_code >= 300:
-                    msg = _redact_error_text(f"{self.service_name} API error {resp.status_code}: {resp.text[:300]}")
-                    raise SecurityError(msg)
+                    raise classify_http_status_error(
+                        service_name=self.service_name,
+                        method=verb,
+                        status_code=int(resp.status_code),
+                    )
                 if resp.status_code == 204 or not resp.content:
                     return {}
                 try:
                     return resp.json()
                 except ValueError as exc:
-                    msg = _redact_error_text(f"{self.service_name} API returned non-JSON body: {resp.text[:200]}")
-                    raise SecurityError(msg) from exc
+                    raise RemoteWriteOutcomeUnknown(
+                        f"{self.service_name} API returned non-JSON body (HTTP {resp.status_code})",
+                        service=self.service_name,
+                        method=verb,
+                        http_status=int(resp.status_code),
+                        retryable=False,
+                    ) from exc
             finally:
                 close = getattr(resp, "close", None)
                 if callable(close):
                     close()
 
         if last_exc is not None:
-            raise SecurityError(_redact_error_text(f"{self.service_name} transport error: {last_exc}"))
+            raise _transport_exception(
+                service_name=self.service_name,
+                method=verb,
+                exc=last_exc,
+                idempotent=idempotent,
+            ) from last_exc
         try:
-            raise SecurityError(
-                _redact_error_text(
-                    f"{self.service_name} API error {resp.status_code} after {self.max_retries} retries: "
-                    f"{resp.text[:300]}"
-                )
+            raise classify_http_status_error(
+                service_name=self.service_name,
+                method=verb,
+                status_code=int(resp.status_code),
+                after_retries=self.max_retries,
             )
         finally:
             close = getattr(resp, "close", None)
@@ -217,4 +510,16 @@ class RequestsTransport:
         return wait
 
 
-__all__ = ["HttpTransport", "RequestsTransport"]
+__all__ = [
+    "HttpTransport",
+    "HttpTransportError",
+    "LocalValidationError",
+    "RemotePermissionDenied",
+    "RemoteRateLimited",
+    "RemoteValidationError",
+    "RemoteWriteOutcomeUnknown",
+    "RequestsTransport",
+    "TransportTimeout",
+    "TransportUnavailable",
+    "classify_http_status_error",
+]

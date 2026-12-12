@@ -167,6 +167,7 @@ class Site:
     production_site_id: str = ""
     market: str = ""
     aliases: tuple[str, ...] = ()
+    production_ready: bool = True
 
     def resolved_market(self) -> str:
         """Return explicit or inferred market tag (``no``/``se``/``dk``/``fi``), or ``""``."""
@@ -231,6 +232,7 @@ class Site:
             "ssh_port": self.ssh_port,
             "staging_site_id": self.staging_site_id,
             "production_site_id": self.production_site_id,
+            "production_ready": self.production_ready,
             "pending_updates": None,
         }
 
@@ -300,6 +302,13 @@ def parse_site(raw: Any) -> Site:
     if market and market not in _MARKETS:
         raise ValueError(f"{site_id}: market must be one of no, se, dk, fi")
     aliases = _validate_aliases(raw.get("aliases"), site_id=site_id)
+    raw_prod_ready = raw.get("production_ready")
+    if raw_prod_ready is None:
+        production_ready = True
+    elif isinstance(raw_prod_ready, bool):
+        production_ready = raw_prod_ready
+    else:
+        raise ValueError(f"{site_id}: production_ready must be true or false")
     return Site(
         id=site_id,
         display_name=_short_text(raw.get("display_name"), field=f"{site_id} display_name", limit=80),
@@ -347,6 +356,7 @@ def parse_site(raw: Any) -> Site:
         production_site_id=production_site_id,
         market=market,
         aliases=aliases,
+        production_ready=production_ready,
     )
 
 

@@ -786,3 +786,122 @@ def count_selectors_in_dom_script(selectors: Sequence[str]) -> str:
         "  return JSON.stringify({counts});"
         "})()"
     )
+
+
+def responsive_audit_script(
+    interactions: Sequence[dict[str, str]] | None = None,
+    *,
+    expected_width: int = 0,
+) -> str:
+    """Audit live Chrome viewport layout (overflow, overlap, CTA size, typography, images) and optional clicks/selects."""
+    acts_js = json.dumps(
+        [
+            {
+                "action": str(a.get("action") or "click")[:24],
+                "selector": str(a.get("selector") or "")[:120],
+                "value": str(a.get("value") or "")[:120],
+            }
+            for a in list(interactions or ())[:8]
+            if isinstance(a, dict)
+        ]
+    )
+    exp_w = max(0, int(expected_width))
+    return (
+        "(() => {"
+        f"  const actions = {acts_js};"
+        f"  const expectedVw = {exp_w};"
+        "  if (!document.body) return JSON.stringify({ok: false, reason: 'document_body_missing'});"
+        + _SHARED_DOM_HELPERS_JS
+        + "  const interactionResults = [];"
+        "  for (const act of actions) {"
+        "    const target = findBySelector(act.selector);"
+        "    if (!target) {"
+        "      interactionResults.push({action: act.action, selector: act.selector, found: false, ok: false});"
+        "      continue;"
+        "    }"
+        "    const beforeText = norm(document.body.innerText || '').slice(0, 300);"
+        "    if (act.action === 'select' && (target.tagName === 'SELECT')) {"
+        "      target.value = act.value;"
+        "      target.dispatchEvent(new Event('change', {bubbles: true}));"
+        "    } else {"
+        "      target.click();"
+        "    }"
+        "    const afterText = norm(document.body.innerText || '').slice(0, 300);"
+        "    interactionResults.push({"
+        "      action: act.action,"
+        "      selector: act.selector,"
+        "      found: true,"
+        "      ok: true,"
+        "      dom_changed: beforeText !== afterText"
+        "    });"
+        "  }"
+        "  const actualVw = window.innerWidth || (document.documentElement ? document.documentElement.clientWidth : 0) || 1;"
+        "  const vw = expectedVw > 0 ? Math.min(actualVw, expectedVw) : actualVw;"
+        "  const doc = document.documentElement;"
+        "  const scrollW = Math.max(doc ? doc.scrollWidth : 0, document.body.scrollWidth || 0, actualVw);"
+        "  const scrollH = Math.max(doc ? doc.scrollHeight : 0, document.body.scrollHeight || 0);"
+        "  const overflowSelectors = [];"
+        "  const allEls = Array.from(document.body.querySelectorAll('*')).slice(0, 300);"
+        "  for (const el of allEls) {"
+        "    if (!isVisible(el)) continue;"
+        "    const r = el.getBoundingClientRect();"
+        "    if (r.right > vw + 1.5 || r.left < -1.5) {"
+        "      const cls = typeof el.className === 'string' && el.className.trim() ? '.' + el.className.trim().split(/\\s+/)[0] : '';"
+        "      overflowSelectors.push(el.tagName.toLowerCase() + cls);"
+        "      if (overflowSelectors.length >= 6) break;"
+        "    }"
+        "  }"
+        "  const interactive = Array.from(document.body.querySelectorAll('a, button, input, select, [role=\"button\"]')).filter(isVisible).slice(0, 60);"
+        "  const overlappingPairs = [];"
+        "  for (let i = 0; i < interactive.length; i++) {"
+        "    const a = interactive[i], ra = a.getBoundingClientRect();"
+        "    if (ra.width < 2 || ra.height < 2) continue;"
+        "    for (let j = i + 1; j < interactive.length; j++) {"
+        "      const b = interactive[j], rb = b.getBoundingClientRect();"
+        "      if (rb.width < 2 || rb.height < 2) continue;"
+        "      if (a.contains(b) || b.contains(a)) continue;"
+        "      const ix = Math.max(0, Math.min(ra.right, rb.right) - Math.max(ra.left, rb.left));"
+        "      const iy = Math.max(0, Math.min(ra.bottom, rb.bottom) - Math.max(ra.top, rb.top));"
+        "      if (ix > 4 && iy > 4) {"
+        "        overlappingPairs.push([a.tagName.toLowerCase(), b.tagName.toLowerCase()]);"
+        "        if (overlappingPairs.length >= 4) break;"
+        "      }"
+        "    }"
+        "    if (overlappingPairs.length >= 4) break;"
+        "  }"
+        "  const smallButtons = [];"
+        "  for (const btn of Array.from(document.body.querySelectorAll('button, .button, a.button, .single_add_to_cart_button')).slice(0, 30)) {"
+        "    if (!isVisible(btn)) continue;"
+        "    const br = btn.getBoundingClientRect();"
+        "    if (br.height > 0 && br.height < 32) {"
+        "      smallButtons.push(btn.tagName.toLowerCase() + ':' + Math.round(br.height) + 'px');"
+        "    }"
+        "  }"
+        "  const bodyStyle = window.getComputedStyle(document.body);"
+        "  const fontPx = parseFloat(bodyStyle.fontSize || '16') || 16;"
+        "  const brokenImages = [];"
+        "  for (const img of Array.from(document.images || []).slice(0, 30)) {"
+        "    const ir = img.getBoundingClientRect();"
+        "    if (!img.complete || img.naturalWidth === 0 || ir.width > vw + 2) {"
+        "      brokenImages.push(String(img.alt || 'img').slice(0, 40));"
+        "    }"
+        "  }"
+        "  const horizontalOverflow = (scrollW > vw + 1) || overflowSelectors.length > 0;"
+        "  return JSON.stringify({"
+        "    ok: !horizontalOverflow && overlappingPairs.length === 0 && brokenImages.length === 0 && fontPx >= 12,"
+        "    expected_width: vw,"
+        "    inner_width: actualVw,"
+        "    scroll_width: scrollW,"
+        "    scroll_height: scrollH,"
+        "    horizontal_overflow: horizontalOverflow,"
+        "    overflow_selectors: overflowSelectors,"
+        "    overlapping_elements: overlappingPairs,"
+        "    small_buttons: smallButtons,"
+        "    body_font_size_px: fontPx,"
+        "    readability_ok: fontPx >= 12,"
+        "    broken_or_oversized_images: brokenImages,"
+        "    interaction_results: interactionResults,"
+        "    text_excerpt: String(document.body.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 260)"
+        "  });"
+        "})()"
+    )

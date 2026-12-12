@@ -41,19 +41,20 @@ TEMPLATE_CONTEXTS: tuple[str, ...] = (
     "woo_tag",
     "woo_cart",
     "woo_checkout",
+    "woo_order_confirmation",
     "woo_account",
 )
 _SUPPORTED_CONTEXTS = frozenset(TEMPLATE_CONTEXTS)
 
 _CONTEXT_ALIASES: dict[str, str] = {
-    "thankyou": "woo_checkout",
-    "thank_you": "woo_checkout",
-    "order_received": "woo_checkout",
-    "order_confirmation": "woo_checkout",
-    "tacksida": "woo_checkout",
-    "takkeside": "woo_checkout",
-    "ordrebekraeftelse": "woo_checkout",
-    "ordrebekreftelse": "woo_checkout",
+    "thankyou": "woo_order_confirmation",
+    "thank_you": "woo_order_confirmation",
+    "order_received": "woo_order_confirmation",
+    "order_confirmation": "woo_order_confirmation",
+    "tacksida": "woo_order_confirmation",
+    "takkeside": "woo_order_confirmation",
+    "ordrebekraeftelse": "woo_order_confirmation",
+    "ordrebekreftelse": "woo_order_confirmation",
     "checkout": "woo_checkout",
     "kassa": "woo_checkout",
     "kasse": "woo_checkout",
@@ -284,6 +285,7 @@ _TEMPLATE_RULES: dict[str, _TemplateRule] = {
         block=(
             "templates/page-checkout.html",
             "templates/checkout.html",
+            "templates/order-confirmation.html",
             "templates/page.html",
             "templates/singular.html",
             "templates/index.html",
@@ -295,6 +297,29 @@ _TEMPLATE_RULES: dict[str, _TemplateRule] = {
             "woocommerce/checkout/payment.php",
         ),
         note="Checkout renders via page wrapper plus WooCommerce Checkout block or woocommerce/checkout/*.php overrides.",
+        slug_prefix="page",
+    ),
+    "woo_order_confirmation": _TemplateRule(
+        classic=("page-checkout.php", "page.php", "singular.php", "index.php"),
+        block=(
+            "templates/order-confirmation.html",
+            "templates/page-checkout.html",
+            "templates/checkout.html",
+            "templates/page.html",
+            "templates/singular.html",
+            "templates/index.html",
+        ),
+        woo=(
+            "woocommerce/checkout/thankyou.php",
+            "woocommerce/order/order-details.php",
+            "woocommerce/order/order-details-item.php",
+            "woocommerce/order/order-details-customer.php",
+        ),
+        note=(
+            "WooCommerce Order Confirmation / Thank You page uses templates/order-confirmation.html (block themes), "
+            "woocommerce/checkout/thankyou.php (classic themes), or FunnelKit (wffn_ty). Always preserve "
+            "do_action('woocommerce_thankyou', $order->get_id()), verify reload idempotency, and hide PII on invalid order keys."
+        ),
         slug_prefix="page",
     ),
     "woo_account": _TemplateRule(
