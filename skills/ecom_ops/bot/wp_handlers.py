@@ -25,8 +25,10 @@ from ecom_ops.bot.reply import (
     wp_partial_deploy_actions,
     wp_post_deploy_verify_actions,
     wp_prod_promote_confirm_actions,
+    wp_prod_promote_global_confirm_actions,
     wp_review_actions,
     wp_staging_blocked_actions,
+    wp_staging_global_confirm_actions,
     wp_staging_promote_actions,
     wp_staging_push_actions,
     wp_staging_review_actions,
@@ -139,6 +141,7 @@ def bind_staging_callback_proposals(
     callbacks: tuple[str, ...],
     allow_human_reviewers: bool = False,
     ttl_seconds: int = _STAGING_PUSH_TTL_SECONDS,
+    global_scope_confirm_pending: bool = False,
 ) -> None:
     """Bind durable hash-pinned staging callbacks in ``bot_proposals`` (+ session fallback)."""
     plan_id = str(plan.get("plan_id") or "").strip().lower()
@@ -170,23 +173,37 @@ def bind_staging_callback_proposals(
                 payload=dict(payload),
                 ttl_seconds=ttl_seconds,
             )
+    store = getattr(handler, "store", None)
+    if store is None or not hasattr(handler, "_update_session_atomic"):
+        return
+    prev = store.get(chat_id) or {}
+    session = dict(prev.get("session") or {})
     if allow_human_reviewers:
-        store = getattr(handler, "store", None)
-        if store is not None and hasattr(handler, "_update_session_atomic"):
-            prev = store.get(chat_id) or {}
-            session = dict(prev.get("session") or {})
-            review_pins = dict(session.get("wp_staging_review_hashes") or {})
-            review_pins[plan_id] = {
-                "site_id": site_id,
-                "base_sha256": base_sha,
-                "work_sha256": work_sha,
-                "pinned_by": str(actor),
-                "allow_human_reviewers": True,
-            }
-            handler._update_session_atomic(
-                chat_id,
-                session_updates={"wp_staging_review_hashes": review_pins},
-            )
+        review_pins = dict(session.get("wp_staging_review_hashes") or {})
+        review_pins[plan_id] = {
+            "site_id": site_id,
+            "base_sha256": base_sha,
+            "work_sha256": work_sha,
+            "pinned_by": str(actor),
+            "allow_human_reviewers": True,
+            "global_scope_confirm_pending": bool(global_scope_confirm_pending),
+        }
+        handler._update_session_atomic(
+            chat_id,
+            session_updates={"wp_staging_review_hashes": review_pins},
+        )
+    elif global_scope_confirm_pending:
+        prod_pins = dict(session.get("wp_prod_global_confirm_hashes") or {})
+        prod_pins[plan_id] = {
+            "site_id": site_id,
+            "base_sha256": base_sha,
+            "work_sha256": work_sha,
+            "actor": str(actor),
+        }
+        handler._update_session_atomic(
+            chat_id,
+            session_updates={"wp_prod_global_confirm_hashes": prod_pins},
+        )
 
 
 def _clear_staging_review_hash(handler: Any, chat_id: str | int, plan_id: str) -> None:
@@ -195,17 +212,22 @@ def _clear_staging_review_hash(handler: Any, chat_id: str | int, plan_id: str) -
         return
     prev = store.get(chat_id) or {}
     session = dict(prev.get("session") or {})
-    pins = session.get("wp_staging_review_hashes")
-    if not isinstance(pins, dict) or plan_id not in pins:
-        return
-    updated = {k: v for k, v in pins.items() if k != plan_id}
-    if updated:
+    updates: dict[str, Any] = {}
+    pops: list[str] = []
+    for key in ("wp_staging_review_hashes", "wp_prod_global_confirm_hashes"):
+        pins = session.get(key)
+        if not isinstance(pins, dict) or plan_id not in pins:
+            continue
+        updated = {k: v for k, v in pins.items() if k != plan_id}
+        if updated:
+            updates[key] = updated
+        else:
+            pops.append(key)
+    if updates or pops:
         handler._update_session_atomic(
-            chat_id, session_updates={"wp_staging_review_hashes": updated}
-        )
-    else:
-        handler._update_session_atomic(
-            chat_id, pop_session_keys=("wp_staging_review_hashes",)
+            chat_id,
+            session_updates=updates or None,
+            pop_session_keys=tuple(pops),
         )
 
 
@@ -253,6 +275,7 @@ def _resolve_staging_callback_hashes(
     site_id: str,
     plan_id: str,
     allow_human_reviewers: bool,
+    require_global_confirm_pending: bool = False,
 ) -> tuple[tuple[str, str] | None, BotReply | None]:
     """Consume a bound staging callback proposal (fail-closed when ``proposal_store`` exists)."""
     proposal_store = getattr(handler, "proposal_store", None)
@@ -300,11 +323,40 @@ def _resolve_staging_callback_hashes(
             isinstance(cached, dict)
             and cached.get("site_id") == site_id
             and str(cached.get("work_sha256") or "").strip()
+            and (not require_global_confirm_pending or bool(cached.get("global_scope_confirm_pending")))
         ):
             return (
                 str(cached.get("base_sha256") or ""),
                 str(cached.get("work_sha256") or ""),
             ), None
+        if require_global_confirm_pending:
+            return None, BotReply(
+                text=(
+                    f"Åtgärden avbröts (MissingApprovalHash). Låst global bekräftelse för {plan_id} "
+                    f"saknas eller har gått ut — klicka 'Godkänn staging' först eller godkänn via dashboarden."
+                )
+            )
+
+    if not allow_human_reviewers and require_global_confirm_pending:
+        prod_pins = session.get("wp_prod_global_confirm_hashes")
+        cached_prod = prod_pins.get(plan_id) if isinstance(prod_pins, dict) else None
+        if (
+            isinstance(cached_prod, dict)
+            and cached_prod.get("site_id") == site_id
+            and str(cached_prod.get("base_sha256") or "").strip()
+            and str(cached_prod.get("work_sha256") or "").strip()
+            and str(cached_prod.get("actor") or "").strip().lower() == str(actor or "").strip().lower()
+        ):
+            return (
+                str(cached_prod.get("base_sha256") or ""),
+                str(cached_prod.get("work_sha256") or ""),
+            ), None
+        return None, BotReply(
+            text=(
+                f"Åtgärden avbröts (MissingApprovalHash). Låst global bekräftelse för {plan_id} "
+                f"saknas eller har gått ut — kör /wp plan {plan_id} eller promovera via dashboarden."
+            )
+        )
 
     pinned = resolve_pinned_hashes(
         session,
@@ -1162,6 +1214,8 @@ def _handle_wpreview_stg_ok(
     *,
     actor: str,
     work_sha: str,
+    base_sha: str = "",
+    confirm_global_scope: bool = False,
     on_progress: ProgressCallback | None,
 ) -> BotReply:
     from ecom_ops.wp_ops.service import WpOpsService
@@ -1170,7 +1224,7 @@ def _handle_wpreview_stg_ok(
         on_progress,
         step_id=f"wpreview_stg_ok:{plan_id}",
         tool="wpreview_stg_ok",
-        label="Staging-godkännande",
+        label="Globalt staging-godkännande" if confirm_global_scope else "Staging-godkännande",
         detail="Registrerar mänskligt godkännande av staging-bygge",
         legacy_start="Registrerar staging-godkännande...",
     )
@@ -1180,6 +1234,7 @@ def _handle_wpreview_stg_ok(
             plan_id,
             work_sha256=work_sha,
             actor=actor,
+            confirm_global_scope=confirm_global_scope,
         )
     except Exception:
         tracker.fail("misslyckades", "Staging-godkännande: misslyckades.")
@@ -1190,6 +1245,12 @@ def _handle_wpreview_stg_ok(
         tracker.complete("staging godkänd", "Staging-godkännande: registrerat.")
         _cancel_sibling_staging_proposal(
             handler, chat_id, f"wpreview:stg_no:{plan_id}", actor=actor
+        )
+        _cancel_sibling_staging_proposal(
+            handler,
+            chat_id,
+            f"wpreview:stg_ok:{plan_id}" if confirm_global_scope else f"wpreview:stg_ok_g:{plan_id}",
+            actor=actor,
         )
         _clear_staging_review_hash(handler, chat_id, plan_id)
         if hasattr(handler, "_clear_review_tracking"):
@@ -1205,8 +1266,9 @@ def _handle_wpreview_stg_ok(
             )
         except Exception:
             can_promote_prod = False
+        scope_note = " (inkl. global butiksändring)" if confirm_global_scope else ""
         lines = [
-            f"Staging-granskning godkänd av {actor} för {plan_id} (revision {work_sha[:12]}).",
+            f"Staging-granskning godkänd{scope_note} av {actor} för {plan_id} (revision {work_sha[:12]}).",
         ]
         if can_promote_prod:
             lines.append(
@@ -1236,6 +1298,40 @@ def _handle_wpreview_stg_ok(
 
     error = str(data.get("error_class") or "OperationUnavailable")
     tracker.fail(f"misslyckades ({error})", f"Staging-godkännande: misslyckades ({error}).")
+    if error == "GlobalScopeApprovalRequired" and not confirm_global_scope:
+        from ecom_ops.wp_ops.review_plan import ReviewPlans
+
+        plan_row = ReviewPlans().get(plan_id, site_id=site_id) or {
+            "plan_id": plan_id,
+            "site_id": site_id,
+            "base_sha256": base_sha,
+            "work_sha256": work_sha,
+        }
+        bind_staging_callback_proposals(
+            handler,
+            chat_id,
+            plan=plan_row,
+            actor=actor,
+            callbacks=(f"wpreview:stg_ok_g:{plan_id}", f"wpreview:stg_no:{plan_id}"),
+            allow_human_reviewers=True,
+            ttl_seconds=_STAGING_REVIEW_TTL_SECONDS,
+            global_scope_confirm_pending=True,
+        )
+        global_comps = [c for c in (data.get("global_scope_components") or []) if isinstance(c, dict)]
+        paths = ", ".join(str(c.get("path") or "") for c in global_comps[:5] if c.get("path"))
+        scope_label = f" ({paths})" if paths else ""
+        review_url = review_plan_url(site_id, plan_id)
+        lines = [
+            "Staging-godkännande registrerades inte (GlobalScopeApprovalRequired).",
+            f"🌍 GLOBAL BUTIKSÄNDRING{scope_label}: påverkar alla produkter i butiken.",
+            "Bekräfta medvetet att ändringen får gälla ALLA produkter genom att klicka 'Godkänn globalt' nedan, eller välj 'Begär ändring'.",
+        ]
+        if review_url:
+            lines.append(f"Granskning: {review_url} (kräver inloggning)")
+        return bot_reply(
+            "\n".join(lines),
+            actions=wp_staging_global_confirm_actions(plan_id, review_url=review_url),
+        )
     detail = redact_secret_text(str(getattr(res, "message", "") or "").strip())
     msg = f"Staging-godkännande registrerades inte ({error})."
     if detail and detail != error:
@@ -1279,6 +1375,9 @@ def _handle_wpreview_stg_no(
         tracker.complete("återförd till sandlåda", "Begär ändring på staging: klart.")
         _cancel_sibling_staging_proposal(
             handler, chat_id, f"wpreview:stg_ok:{plan_id}", actor=actor
+        )
+        _cancel_sibling_staging_proposal(
+            handler, chat_id, f"wpreview:stg_ok_g:{plan_id}", actor=actor
         )
         _clear_staging_review_hash(handler, chat_id, plan_id)
         return BotReply(
@@ -1363,6 +1462,39 @@ def _workspace_product_callout_lines(
     return out
 
 
+def _plan_global_scope_components(
+    raw_plan: dict[str, Any],
+    *,
+    data_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return detected global-scope components from ``staging_deploy`` or workspace code files."""
+    stg_dep = raw_plan.get("staging_deploy")
+    if isinstance(stg_dep, dict):
+        recorded = stg_dep.get("global_scope_components")
+        if isinstance(recorded, list) and recorded:
+            return [dict(c) for c in recorded if isinstance(c, dict)]
+    site_id = str(raw_plan.get("site_id") or "").strip()
+    plan_id = str(raw_plan.get("plan_id") or "").strip().lower()
+    if not (site_id and plan_id):
+        return []
+    try:
+        from ecom_ops.wp_ops.review.workspace_io import workspace_root
+        from ecom_ops.wp_ops.staging_promotion import _collect_workspace_code_files
+        from ecom_ops.wp_ops.woo_dev_engine import detect_global_scope_components
+
+        resolved_data_dir = (
+            Path(data_dir)
+            if data_dir is not None
+            else Path(os.environ.get("AZOM_DATA_DIR") or ".azom-data")
+        )
+        root = workspace_root(resolved_data_dir, site_id, plan_id)
+        code_files = _collect_workspace_code_files(root / "work")
+        return detect_global_scope_components(code_files)
+    except Exception as exc:
+        log.debug("Global scope lookup skipped for %s (%s)", plan_id, type(exc).__name__)
+        return []
+
+
 def _handle_wpreview_prod_prep(
     handler: Any,
     chat_id: str | int,
@@ -1419,15 +1551,11 @@ def _handle_wpreview_prod_prep(
     work_sha = str(raw_plan.get("work_sha256") or "")[:12]
     artifacts = [str(a) for a in (stg_dep.get("artifact_kinds") or []) if a]
     is_high_risk = str(raw_plan.get("risk") or "").lower() == "high"
-    bind_staging_callback_proposals(
-        handler,
-        chat_id,
-        plan=raw_plan,
-        actor=actor,
-        callbacks=(f"wpreview:prod_promote:{plan_id}",),
-        allow_human_reviewers=False,
-        ttl_seconds=_PROD_PROMOTE_TTL_SECONDS,
+    resolved_data_dir = (
+        getattr(plans, "data_dir", None)
+        or getattr(getattr(plans, "store", None), "data_dir", None)
     )
+    global_comps = _plan_global_scope_components(raw_plan, data_dir=resolved_data_dir)
     review_url = review_plan_url(owner_site, plan_id)
     lines = [
         f"Produktionspromovering förberedd för {plan_id} ({owner_site})",
@@ -1439,8 +1567,46 @@ def _handle_wpreview_prod_prep(
         _workspace_product_callout_lines(
             owner_site,
             plan_id,
-            data_dir=getattr(plans, "data_dir", None) or getattr(getattr(plans, "store", None), "data_dir", None),
+            data_dir=resolved_data_dir,
         )
+    )
+    if global_comps:
+        if not any("GLOBAL BUTIKSÄNDRING" in ln for ln in lines):
+            paths = ", ".join(str(c.get("path") or "") for c in global_comps[:4] if c.get("path"))
+            lines.append(
+                f"🌍 GLOBAL BUTIKSÄNDRING ({paths}): påverkar alla produkter i butiken och kräver uttryckligt globalt godkännande!"
+            )
+        _cancel_sibling_staging_proposal(
+            handler, chat_id, f"wpreview:prod_promote:{plan_id}", actor=actor
+        )
+        bind_staging_callback_proposals(
+            handler,
+            chat_id,
+            plan=raw_plan,
+            actor=actor,
+            callbacks=(f"wpreview:prod_prom_g:{plan_id}",),
+            allow_human_reviewers=False,
+            ttl_seconds=_PROD_PROMOTE_TTL_SECONDS,
+            global_scope_confirm_pending=True,
+        )
+        if is_high_risk:
+            lines.append("⚠️ Hög risk: extra förhandsbackup tas automatiskt i Ändringsloggen före deploy.")
+        lines.append(
+            "🌍 Global butiksändring kräver uttryckligt godkännande: klicka 'Bekräfta global prod' "
+            "för att godkänna ändringen för ALLA produkter och deploya till produktion."
+        )
+        return bot_reply(
+            "\n".join(lines),
+            actions=wp_prod_promote_global_confirm_actions(plan_id, review_url=review_url),
+        )
+    bind_staging_callback_proposals(
+        handler,
+        chat_id,
+        plan=raw_plan,
+        actor=actor,
+        callbacks=(f"wpreview:prod_promote:{plan_id}",),
+        allow_human_reviewers=False,
+        ttl_seconds=_PROD_PROMOTE_TTL_SECONDS,
     )
     if is_high_risk:
         lines.append("⚠️ Hög risk: extra förhandsbackup tas automatiskt i Ändringsloggen före deploy.")
@@ -1460,6 +1626,7 @@ def _handle_wpreview_prod_promote(
     actor: str,
     base_sha: str,
     work_sha: str,
+    confirm_global_scope: bool = False,
     on_progress: ProgressCallback | None,
 ) -> BotReply:
     from ecom_ops.wp_ops.service import WpOpsService
@@ -1468,7 +1635,7 @@ def _handle_wpreview_prod_promote(
         on_progress,
         step_id=f"wpreview_prod_promote:{plan_id}",
         tool="wpreview_prod_promote",
-        label="Produktionsdeploy",
+        label="Global produktionsdeploy" if confirm_global_scope else "Produktionsdeploy",
         detail="Promoverar godkänt staging-bygge till produktion och validerar",
         legacy_start="Promoverar till produktion...",
     )
@@ -1479,6 +1646,7 @@ def _handle_wpreview_prod_promote(
             base_sha256=base_sha,
             work_sha256=work_sha,
             actor=actor,
+            confirm_global_scope=confirm_global_scope,
         )
     except Exception:
         tracker.fail("misslyckades", "Produktionsdeploy: misslyckades.")
@@ -1494,6 +1662,14 @@ def _handle_wpreview_prod_promote(
         prod_url = str(data.get("prod_page_url") or "")
         prod_status = str(data.get("prod_page_status") or "")
         tracker.complete("promoverad till prod", "Produktionsdeploy: klar.")
+        _cancel_sibling_staging_proposal(
+            handler,
+            chat_id,
+            f"wpreview:prod_promote:{plan_id}"
+            if confirm_global_scope
+            else f"wpreview:prod_prom_g:{plan_id}",
+            actor=actor,
+        )
         _clear_staging_review_hash(handler, chat_id, plan_id)
         if hasattr(handler, "_clear_review_tracking"):
             store = getattr(handler, "store", None)
@@ -1584,6 +1760,37 @@ def _handle_wpreview_prod_promote(
         rep.partial_batch_id = partial_batch_id
         return rep
     tracker.fail(f"misslyckades ({error})", f"Produktionsdeploy: misslyckades ({error}).")
+    if error == "GlobalScopeApprovalRequired" and not confirm_global_scope:
+        bind_staging_callback_proposals(
+            handler,
+            chat_id,
+            plan={
+                "plan_id": plan_id,
+                "site_id": site_id,
+                "base_sha256": base_sha,
+                "work_sha256": work_sha,
+            },
+            actor=actor,
+            callbacks=(f"wpreview:prod_prom_g:{plan_id}",),
+            allow_human_reviewers=False,
+            ttl_seconds=_PROD_PROMOTE_TTL_SECONDS,
+            global_scope_confirm_pending=True,
+        )
+        global_comps = [c for c in (data.get("global_scope_components") or []) if isinstance(c, dict)]
+        paths = ", ".join(str(c.get("path") or "") for c in global_comps[:5] if c.get("path"))
+        scope_label = f" ({paths})" if paths else ""
+        review_url = review_plan_url(site_id, plan_id)
+        lines = [
+            "Produktionsdeploy misslyckades (GlobalScopeApprovalRequired).",
+            f"🌍 GLOBAL BUTIKSÄNDRING{scope_label}: påverkar alla produkter i butiken.",
+            "Bekräfta medvetet att ändringen får gälla ALLA produkter genom att klicka 'Bekräfta global prod' nedan, eller välj 'Avbryt'.",
+        ]
+        if review_url:
+            lines.append(f"Granskning: {review_url} (kräver inloggning)")
+        return bot_reply(
+            "\n".join(lines),
+            actions=wp_prod_promote_global_confirm_actions(plan_id, review_url=review_url),
+        )
     rebound = False
     if error in _PREFLIGHT_REBINDABLE_ERRORS and data.get("executed") is not True:
         bind_staging_callback_proposals(
@@ -1596,9 +1803,14 @@ def _handle_wpreview_prod_promote(
                 "work_sha256": work_sha,
             },
             actor=actor,
-            callbacks=(f"wpreview:prod_promote:{plan_id}",),
+            callbacks=(
+                f"wpreview:prod_prom_g:{plan_id}"
+                if confirm_global_scope
+                else f"wpreview:prod_promote:{plan_id}",
+            ),
             allow_human_reviewers=False,
             ttl_seconds=_PROD_PROMOTE_TTL_SECONDS,
+            global_scope_confirm_pending=confirm_global_scope,
         )
         rebound = True
     detail = redact_secret_text(str(getattr(res, "message", "") or "").strip())
@@ -1608,9 +1820,14 @@ def _handle_wpreview_prod_promote(
     review_url = review_plan_url(site_id, plan_id)
     if rebound:
         msg = f"{msg}\nBekräftelsen har inte förbrukats — försök igen när spärren är åtgärdad."
+        confirm_actions = (
+            wp_prod_promote_global_confirm_actions(plan_id, review_url=review_url)
+            if confirm_global_scope
+            else wp_prod_promote_confirm_actions(plan_id, review_url=review_url)
+        )
         return bot_reply(
             msg + (f"\nGranskning: {review_url}" if review_url else ""),
-            actions=wp_prod_promote_confirm_actions(plan_id, review_url=review_url),
+            actions=confirm_actions,
         )
     return BotReply(text=msg + (f"\nGranskning: {review_url}" if review_url else ""))
 
@@ -1757,7 +1974,7 @@ def handle_wpreview_callback(
     if blocked:
         return blocked
 
-    if action in {"stg_ok", "stg_no"}:
+    if action in {"stg_ok", "stg_ok_g", "stg_no"}:
         clean_actor = str(actor or "").strip().lower()
         if not clean_actor or clean_actor == "agent":
             return BotReply(
@@ -1813,7 +2030,9 @@ def handle_wpreview_callback(
             handler, chat_id, site_id, plan_id, actor=actor
         )
 
-    if action in {"stg_push", "stg_ok", "stg_no", "prod_promote"}:
+    if action in {"stg_push", "stg_ok", "stg_ok_g", "stg_no", "prod_promote", "prod_prom_g"}:
+        is_human_staging_action = action in {"stg_ok", "stg_ok_g", "stg_no"}
+        is_global_confirm_action = action in {"stg_ok_g", "prod_prom_g"}
         resolved, err_reply = _resolve_staging_callback_hashes(
             handler,
             chat_id,
@@ -1822,14 +2041,15 @@ def handle_wpreview_callback(
             actor=actor,
             site_id=site_id,
             plan_id=plan_id,
-            allow_human_reviewers=(action in {"stg_ok", "stg_no"}),
+            allow_human_reviewers=is_human_staging_action,
+            require_global_confirm_pending=is_global_confirm_action,
         )
         if err_reply is not None or resolved is None:
             return err_reply or BotReply(
                 text=f"Åtgärden avbröts (MissingApprovalHash) för {plan_id}."
             )
         base_sha, work_sha = resolved
-        if action == "prod_promote":
+        if action in {"prod_promote", "prod_prom_g"}:
             return _handle_wpreview_prod_promote(
                 handler,
                 chat_id,
@@ -1838,6 +2058,7 @@ def handle_wpreview_callback(
                 actor=actor,
                 base_sha=base_sha,
                 work_sha=work_sha,
+                confirm_global_scope=(action == "prod_prom_g"),
                 on_progress=on_progress,
             )
         if action == "stg_push":
@@ -1851,7 +2072,7 @@ def handle_wpreview_callback(
                 work_sha=work_sha,
                 on_progress=on_progress,
             )
-        if action == "stg_ok":
+        if action in {"stg_ok", "stg_ok_g"}:
             return _handle_wpreview_stg_ok(
                 handler,
                 chat_id,
@@ -1859,6 +2080,8 @@ def handle_wpreview_callback(
                 plan_id,
                 actor=actor,
                 work_sha=work_sha,
+                base_sha=base_sha,
+                confirm_global_scope=(action == "stg_ok_g"),
                 on_progress=on_progress,
             )
         return _handle_wpreview_stg_no(
@@ -3111,6 +3334,7 @@ def handle_wp_context_command(
                 "wp_ops_context",
                 "wp_review_hashes",
                 "wp_staging_review_hashes",
+                "wp_prod_global_confirm_hashes",
                 "active_wp_review",
                 "last_market",
                 "task_scratchpad",
@@ -3256,6 +3480,7 @@ def handle_wp_context_command(
             pop_keys = (
                 "wp_review_hashes",
                 "wp_staging_review_hashes",
+                "wp_prod_global_confirm_hashes",
                 "active_wp_review",
                 "task_scratchpad",
                 "last_order_id",

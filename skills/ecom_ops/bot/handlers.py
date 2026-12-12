@@ -916,6 +916,7 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
             for stale_key in (
                 "wp_review_hashes",
                 "wp_staging_review_hashes",
+                "wp_prod_global_confirm_hashes",
                 "active_wp_review",
                 "task_scratchpad",
                 "last_order_id",

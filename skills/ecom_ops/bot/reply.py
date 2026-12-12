@@ -208,6 +208,26 @@ def wp_staging_review_actions(
     return ActionMarkup(rows=rows)
 
 
+def wp_staging_global_confirm_actions(
+    plan_id: str,
+    *,
+    review_url: str | None = None,
+) -> ActionMarkup:
+    """Build explicit global-scope staging sign-off buttons (<=3 btns, <=20 chars)."""
+    from ecom_ops.bot.callback_registry import build_callback
+
+    pid = _validate_wp_plan_id(plan_id)
+    rows: list[list[ActionButton]] = [
+        [
+            ActionButton(label="Godkänn globalt", payload=build_callback("wpreview_stg_ok_global", pid)),
+            ActionButton(label="Begär ändring", payload=build_callback("wpreview_stg_no", pid)),
+        ]
+    ]
+    if review_url:
+        rows.append([ActionButton(label="Öppna granskning", url=review_url)])
+    return ActionMarkup(rows=rows)
+
+
 def wp_staging_promote_actions(
     review_url: str | None,
     *,
@@ -254,6 +274,29 @@ def wp_prod_promote_confirm_actions(
     rows: list[list[ActionButton]] = [
         [
             ActionButton(label="Bekräfta prod", payload=build_callback("wpreview_prod_promote", pid)),
+            ActionButton(label="Avbryt", payload=build_callback("wpreview_no", pid)),
+        ]
+    ]
+    if review_url:
+        rows.append([ActionButton(label="Öppna granskning", url=review_url)])
+    return ActionMarkup(rows=rows)
+
+
+def wp_prod_promote_global_confirm_actions(
+    plan_id: str,
+    *,
+    review_url: str | None = None,
+) -> ActionMarkup:
+    """Build explicit 2nd-step global-scope production promote buttons (<=3 btns, <=20 chars)."""
+    from ecom_ops.bot.callback_registry import build_callback
+
+    pid = _validate_wp_plan_id(plan_id)
+    rows: list[list[ActionButton]] = [
+        [
+            ActionButton(
+                label="Bekräfta global prod",
+                payload=build_callback("wpreview_prod_promote_global", pid),
+            ),
             ActionButton(label="Avbryt", payload=build_callback("wpreview_no", pid)),
         ]
     ]

@@ -52,8 +52,10 @@ from ecom_ops.bot.reply import (  # noqa: E402
     wp_partial_deploy_actions,
     wp_post_deploy_verify_actions,
     wp_prod_promote_confirm_actions,
+    wp_prod_promote_global_confirm_actions,
     wp_push_draft_actions,
     wp_review_actions,
+    wp_staging_global_confirm_actions,
     wp_staging_promote_actions,
     wp_staging_push_actions,
     wp_staging_review_actions,
@@ -542,9 +544,11 @@ def test_p14_callback_registry_single_source_of_truth_and_legacy_recovery(
         proposal_confirm_actions(prop_id),
         wp_staging_push_actions(pid),
         wp_staging_review_actions(pid),
+        wp_staging_global_confirm_actions(pid),
         wp_staging_promote_actions("https://example.test/rev", plan_id=pid, allow_chat_promote_prep=True),
         wp_staging_promote_actions("https://example.test/rev", plan_id=pid, include_verify=True),
         wp_prod_promote_confirm_actions(pid),
+        wp_prod_promote_global_confirm_actions(pid),
         wp_post_deploy_verify_actions(pid, target="staging", allow_chat_promote_prep=True),
         wp_partial_deploy_actions(pid, has_batch=True),
         wp_push_draft_actions(pid),
@@ -567,8 +571,12 @@ def test_p14_callback_registry_single_source_of_truth_and_legacy_recovery(
                         assert parsed.spec.payload_prefix in WPREVIEW_HANDLER_PREFIXES
 
     assert "wpreview:stg_push:" in WPREVIEW_CANCEL_SIBLING_PREFIXES
+    assert "wpreview:stg_ok_g:" in WPREVIEW_CANCEL_SIBLING_PREFIXES
+    assert "wpreview:prod_prom_g:" in WPREVIEW_CANCEL_SIBLING_PREFIXES
     assert wpreview_cancel_sibling_prefixes() == WPREVIEW_CANCEL_SIBLING_PREFIXES
     assert build_callback("wpreview_prod_promote", pid) == f"wpreview:prod_promote:{pid}"
+    assert build_callback("wpreview_stg_ok_global", pid) == f"wpreview:stg_ok_g:{pid}"
+    assert build_callback("wpreview_prod_promote_global", pid) == f"wpreview:prod_prom_g:{pid}"
 
     # Verify wpreview_stg_push permissions in registry match handler RBAC (requires WP_OPS_ADMIN + CODE_EDIT)
     stg_push_spec = callback_spec(f"wpreview:stg_push:{pid}")

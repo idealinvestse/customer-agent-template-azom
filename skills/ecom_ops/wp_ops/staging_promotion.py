@@ -3605,9 +3605,9 @@ class StagingPromotionService:
                     (
                         "Arbetsytan innehåller globala butiksändringar som påverkar ALLA produkter ("
                         + ", ".join(str(g.get("path") or "") for g in global_components[:5])
-                        + "). Godkänn uttryckligen i Dashboard (kryssrutan 'Jag godkänner globala "
-                        "butiksändringar') eller med CLI-flaggan --confirm-global-scope. "
-                        "Chatten kan inte ge detta godkännande."
+                        + "). Godkänn uttryckligen med 'Godkänn globalt' i Telegram/chatten, i "
+                        "Dashboard (kryssrutan 'Jag godkänner globala butiksändringar') eller med "
+                        "CLI-flaggan --confirm-global-scope."
                     ),
                     executed=False,
                     plan_id=plan_id,
@@ -3994,9 +3994,9 @@ class StagingPromotionService:
                         "GlobalScopeApprovalRequired",
                         (
                             "Arbetsytan innehåller globala butiksändringar som påverkar ALLA produkter. "
-                            "Promovera uttryckligen i Dashboard (kryssrutan 'Jag godkänner globala "
-                            "butiksändringar') eller med CLI-flaggan --confirm-global-scope. "
-                            "Chatten kan inte ge detta godkännande."
+                            "Promovera uttryckligen med 2-stegs knappen 'Bekräfta global prod' i "
+                            "Telegram/chatten, i Dashboard (kryssrutan 'Jag godkänner globala "
+                            "butiksändringar') eller med CLI-flaggan --confirm-global-scope."
                         ),
                         executed=False,
                         plan_id=plan_id,

@@ -407,9 +407,11 @@ def test_p03_centralized_callback_registry_and_prod_promote_crash_recovery(
     for sample in (
         "wpreview:stg_push:wr-aaaaaaaaaaaa",
         "wpreview:stg_ok:wr-aaaaaaaaaaaa",
+        "wpreview:stg_ok_g:wr-aaaaaaaaaaaa",
         "wpreview:stg_no:wr-aaaaaaaaaaaa",
         "wpreview:prod_prep:wr-aaaaaaaaaaaa",
         "wpreview:prod_promote:wr-aaaaaaaaaaaa",
+        "wpreview:prod_prom_g:wr-aaaaaaaaaaaa",
         "wpreview:verify:wr-aaaaaaaaaaaa",
         "wpreview:changes:wr-aaaaaaaaaaaa",
         "wpreview:rb_prev:wr-aaaaaaaaaaaa",
@@ -418,7 +420,17 @@ def test_p03_centralized_callback_registry_and_prod_promote_crash_recovery(
         "wpfile:no:fe-aaaaaaaaaaaa",
     ):
         assert match_callback(sample) is not None, f"Unregistered callback {sample}"
-    assert len(CALLBACK_SPECS) >= 20
+    for global_cb in (
+        "wpreview:stg_ok_g:wr-aaaaaaaaaaaa",
+        "wpreview:prod_prom_g:wr-aaaaaaaaaaaa",
+    ):
+        g_spec = callback_spec(global_cb)
+        assert g_spec is not None
+        assert g_spec.queue_kind == "action"
+        assert g_spec.mutating is True
+        assert g_spec.restart_policy == "reconcile_if_started"
+        assert ACTION_CALLBACK_RE.fullmatch(global_cb) is not None
+    assert len(CALLBACK_SPECS) >= 22
 
     store = TelegramJobStore(tmp_path / "jobs.sqlite3")
     accepted = store.accept_update(
