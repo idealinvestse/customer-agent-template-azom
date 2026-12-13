@@ -187,6 +187,7 @@ def bind_staging_callback_proposals(
             "pinned_by": str(actor),
             "allow_human_reviewers": True,
             "global_scope_confirm_pending": bool(global_scope_confirm_pending),
+            "expires_at": time.time() + float(ttl_seconds),
         }
         handler._update_session_atomic(
             chat_id,
@@ -199,6 +200,7 @@ def bind_staging_callback_proposals(
             "base_sha256": base_sha,
             "work_sha256": work_sha,
             "actor": str(actor),
+            "expires_at": time.time() + float(ttl_seconds),
         }
         handler._update_session_atomic(
             chat_id,
@@ -237,6 +239,7 @@ def _cancel_sibling_staging_proposal(
     sibling_key: str,
     *,
     actor: str,
+    all_chats: bool = False,
 ) -> None:
     """Invalidate an open sibling ``stg_ok``/``stg_no`` callback proposal after decision."""
     proposal_store = getattr(handler, "proposal_store", None)
@@ -245,6 +248,12 @@ def _cancel_sibling_staging_proposal(
     cancel_cb = getattr(proposal_store, "cancel_callback_proposal", None)
     if callable(cancel_cb):
         try:
+            if all_chats:
+                try:
+                    cancel_cb(chat_id, sibling_key, all_chats=True)
+                    return
+                except TypeError:
+                    pass
             cancel_cb(chat_id, sibling_key)
             return
         except Exception as exc:
@@ -325,10 +334,23 @@ def _resolve_staging_callback_hashes(
             and str(cached.get("work_sha256") or "").strip()
             and (not require_global_confirm_pending or bool(cached.get("global_scope_confirm_pending")))
         ):
-            return (
+            raw_exp = cached.get("expires_at")
+            if raw_exp is not None:
+                try:
+                    expired = float(raw_exp) <= time.time()
+                except (TypeError, ValueError):
+                    expired = True
+                if expired:
+                    _clear_staging_review_hash(handler, chat_id, plan_id)
+                    return None, BotReply(
+                        text=f"Bekräftelsen har gått ut. Kör /wp plan {plan_id} för att skapa en ny bekräftelse."
+                    )
+            resolved_pair = (
                 str(cached.get("base_sha256") or ""),
                 str(cached.get("work_sha256") or ""),
-            ), None
+            )
+            _clear_staging_review_hash(handler, chat_id, plan_id)
+            return resolved_pair, None
         if require_global_confirm_pending:
             return None, BotReply(
                 text=(
@@ -347,10 +369,23 @@ def _resolve_staging_callback_hashes(
             and str(cached_prod.get("work_sha256") or "").strip()
             and str(cached_prod.get("actor") or "").strip().lower() == str(actor or "").strip().lower()
         ):
-            return (
+            raw_exp = cached_prod.get("expires_at")
+            if raw_exp is not None:
+                try:
+                    expired = float(raw_exp) <= time.time()
+                except (TypeError, ValueError):
+                    expired = True
+                if expired:
+                    _clear_staging_review_hash(handler, chat_id, plan_id)
+                    return None, BotReply(
+                        text=f"Bekräftelsen har gått ut. Kör /wp plan {plan_id} för att skapa en ny bekräftelse."
+                    )
+            resolved_pair = (
                 str(cached_prod.get("base_sha256") or ""),
                 str(cached_prod.get("work_sha256") or ""),
-            ), None
+            )
+            _clear_staging_review_hash(handler, chat_id, plan_id)
+            return resolved_pair, None
         return None, BotReply(
             text=(
                 f"Åtgärden avbröts (MissingApprovalHash). Låst global bekräftelse för {plan_id} "
@@ -1244,13 +1279,14 @@ def _handle_wpreview_stg_ok(
     if res.ok:
         tracker.complete("staging godkänd", "Staging-godkännande: registrerat.")
         _cancel_sibling_staging_proposal(
-            handler, chat_id, f"wpreview:stg_no:{plan_id}", actor=actor
+            handler, chat_id, f"wpreview:stg_no:{plan_id}", actor=actor, all_chats=True
         )
         _cancel_sibling_staging_proposal(
             handler,
             chat_id,
             f"wpreview:stg_ok:{plan_id}" if confirm_global_scope else f"wpreview:stg_ok_g:{plan_id}",
             actor=actor,
+            all_chats=True,
         )
         _clear_staging_review_hash(handler, chat_id, plan_id)
         if hasattr(handler, "_clear_review_tracking"):
@@ -1374,10 +1410,10 @@ def _handle_wpreview_stg_no(
     if res.ok:
         tracker.complete("återförd till sandlåda", "Begär ändring på staging: klart.")
         _cancel_sibling_staging_proposal(
-            handler, chat_id, f"wpreview:stg_ok:{plan_id}", actor=actor
+            handler, chat_id, f"wpreview:stg_ok:{plan_id}", actor=actor, all_chats=True
         )
         _cancel_sibling_staging_proposal(
-            handler, chat_id, f"wpreview:stg_ok_g:{plan_id}", actor=actor
+            handler, chat_id, f"wpreview:stg_ok_g:{plan_id}", actor=actor, all_chats=True
         )
         _clear_staging_review_hash(handler, chat_id, plan_id)
         return BotReply(
@@ -1507,6 +1543,7 @@ def _handle_wpreview_prod_prep(
     from ecom_ops.wp_ops.deploy_orchestrator import live_deploy_enabled
     from ecom_ops.wp_ops.review.store import check_staging_approval
     from ecom_ops.wp_ops.review_plan import ReviewPlans
+    from ecom_ops.wp_ops.staging_promotion import _promotion_partial_block
 
     if env_flag("AZOM_WP_DEPLOY_KILL"):
         return BotReply(
@@ -1539,6 +1576,11 @@ def _handle_wpreview_prod_prep(
     if blocked is not None:
         error_class = (blocked.data or {}).get("error_class", "ReviewBlocked")
         return BotReply(text=f"Produktionsunderlaget är ogiltigt ({error_class}). Kör /wp plan {plan_id}.")
+    partial_block = _promotion_partial_block(raw_plan, plan_id=plan_id, site_id=owner_site)
+    if partial_block is not None:
+        return BotReply(
+            text=f"Produktion förbereddes inte (PromotionPartialBlocked). {partial_block.message}"
+        )
     approval_error = check_staging_approval(
         raw_plan, expected_staging_site_id=paired_staging_site_id_for(owner_site), work_sha256=work_hash
     )
@@ -1669,6 +1711,7 @@ def _handle_wpreview_prod_promote(
             if confirm_global_scope
             else f"wpreview:prod_prom_g:{plan_id}",
             actor=actor,
+            all_chats=True,
         )
         _clear_staging_review_hash(handler, chat_id, plan_id)
         if hasattr(handler, "_clear_review_tracking"):

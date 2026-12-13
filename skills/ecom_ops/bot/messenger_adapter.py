@@ -262,11 +262,24 @@ def actions_to_messenger_buttons(actions: ActionMarkup | None) -> list[dict[str,
         if "show" in p or p.startswith("cases:regen"):
             return (2, 0)
         if p in {"action:yes", "escalate:yes"} or p.startswith(
-            ("order:set", "product:desc", "wpfile:stage", "wpreview:stage", "wpreview:push_draft")
+            (
+                "order:set",
+                "product:desc",
+                "wpfile:stage",
+                "wpreview:stage",
+                "wpreview:push_draft",
+                "wpreview:stg_push",
+                "wpreview:stg_ok",
+                "wpreview:prod_prep",
+                "wpreview:prod_promote",
+                "wpreview:prod_prom_g",
+            )
         ):
             return (1, 1)
         if p.startswith(("clarify:go:", "clarify:pick:")):
             return (1, 2)
+        if p.startswith(("wpreview:verify", "wpreview:stg_no")):
+            return (1, 3)
         if p.startswith("qr:"):
             return (2, 5)
         if p.startswith("clarify:other:"):

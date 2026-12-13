@@ -2482,10 +2482,11 @@ def _control_reply(
                     parts[0],
                     outcome=parts[1].lower(),
                     actor=actor_name,
+                    allow_any_chat=True,
                 )
                 replies = {
                     "resolved": "Jobbet är avstämt. Ingen åtgärd kördes igen.",
-                    "not_found": "Hittade inget avstämningsjobb med det id:t i den här chatten.",
+                    "not_found": "Hittade inget väntande avstämningsjobb med det id:t.",
                     "invalid": "Ogiltigt jobb-id eller utfall.",
                 }
                 reply = BotReply(text=replies[result])
@@ -2526,7 +2527,8 @@ def _delivery_worker(
                         BotReply(
                             text=(
                                 f"Godkänt jobb {item['job_id'][:8]} kan ha hunnit ändra ett externt system "
-                                "före omstart. Det körs inte om automatiskt; kontrollera utfallet manuellt."
+                                "före omstart. Det körs inte om automatiskt; kontrollera utfallet manuellt. "
+                                f"Oscar kan stämma av med /reconcile {item['job_id'][:8]} done|not_applied."
                             )
                         ),
                     )

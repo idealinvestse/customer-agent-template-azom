@@ -1685,7 +1685,13 @@ class TelegramJobStore:
             )
 
     def resolve_reconciliation(
-        self, chat_id: str | int, job_prefix: str, *, outcome: str, actor: str
+        self,
+        chat_id: str | int,
+        job_prefix: str,
+        *,
+        outcome: str,
+        actor: str,
+        allow_any_chat: bool = False,
     ) -> str:
         prefix = str(job_prefix).strip().lower()
         if outcome not in {"done", "not_applied"} or not re.fullmatch(r"[0-9a-f]{8,32}", prefix):
@@ -1698,6 +1704,12 @@ class TelegramJobStore:
                 "AND substr(job_id,1,?)=? LIMIT 2",
                 (str(chat_id), len(prefix), prefix),
             ).fetchall()
+            if not rows and allow_any_chat:
+                rows = conn.execute(
+                    "SELECT job_id FROM bot_jobs WHERE state='needs_reconciliation' "
+                    "AND substr(job_id,1,?)=? LIMIT 2",
+                    (len(prefix), prefix),
+                ).fetchall()
             if len(rows) > 1:
                 conn.commit()
                 return "invalid"
@@ -2256,19 +2268,28 @@ class TelegramJobStore:
         self,
         chat_id: str | int,
         callback_key: str,
+        *,
+        all_chats: bool = False,
     ) -> int:
-        """Cancel open bound callback proposals matching ``(chat_id, callback_key)``."""
+        """Cancel open bound callback proposals matching ``callback_key`` (chat-scoped or cross-chat)."""
         key = str(callback_key or "").strip()
         if not key:
             return 0
         now = _now()
         with self._connection() as conn:
             self._begin(conn)
-            changed = conn.execute(
-                "UPDATE bot_proposals SET state='cancelled', consumed_at=? "
-                "WHERE chat_id=? AND callback_key=? AND state='open'",
-                (now, str(chat_id), key),
-            ).rowcount
+            if all_chats:
+                changed = conn.execute(
+                    "UPDATE bot_proposals SET state='cancelled', consumed_at=? "
+                    "WHERE callback_key=? AND state='open'",
+                    (now, key),
+                ).rowcount
+            else:
+                changed = conn.execute(
+                    "UPDATE bot_proposals SET state='cancelled', consumed_at=? "
+                    "WHERE chat_id=? AND callback_key=? AND state='open'",
+                    (now, str(chat_id), key),
+                ).rowcount
             conn.commit()
         return int(changed or 0)
 
