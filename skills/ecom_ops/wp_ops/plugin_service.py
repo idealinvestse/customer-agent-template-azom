@@ -32,6 +32,7 @@ from ecom_ops.wp_ops.file_paths import plan_expired as plan_expired
 from ecom_ops.wp_ops.file_paths import sensitive_relative as sensitive_relative
 from ecom_ops.wp_ops.file_transport import LocalTree
 from ecom_ops.wp_ops.locks import advisory_file_lock
+from ecom_ops.wp_ops.locks import hold_mutation_locks as hold_mutation_locks
 from ecom_ops.wp_ops.locks import hold_site as hold_site
 from ecom_ops.wp_ops.models import Site, WpOpsResult, fail_result
 from ecom_ops.wp_ops.models import ok_result as ok_result

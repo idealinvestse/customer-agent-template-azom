@@ -3477,7 +3477,7 @@ class InMemoryWpBridgeTransport:
             if "allow_status_downgrade" in body and body.get("allow_status_downgrade") is not None:
                 allow_status_downgrade = bool(body.get("allow_status_downgrade"))
             else:
-                allow_status_downgrade = True
+                allow_status_downgrade = bool(self.is_staging)
             if not title or not content.strip():
                 raise _bridge_error(400, "Page title and content are required.", error_code="invalid_page_payload")
             allow_prod_publish = bool(body.get("allow_prod_publish", False))
@@ -3504,11 +3504,18 @@ class InMemoryWpBridgeTransport:
                     raise _bridge_error(400, "page_css must be a string.", error_code="invalid_page_css")
                 if len(raw_css.encode("utf-8")) > 65536:
                     raise _bridge_error(413, "page_css exceeds 64 KiB limit.", error_code="payload_too_large")
-                if "\x00" in raw_css or re.search(
+                stripped_css = re.sub(r"/\*.*?\*/", "", raw_css, flags=re.DOTALL)
+                decoded_css = re.sub(
+                    r"\\([0-9a-fA-F]{1,6})\s?",
+                    lambda m: chr(int(m.group(1), 16)) if 1 <= int(m.group(1), 16) <= 0x10FFFF else "",
+                    stripped_css,
+                )
+                decoded_css = re.sub(r"\\([^0-9a-fA-F\r\n])", r"\1", decoded_css)
+                css_bad_re = re.compile(
                     r"@import\b|javascript\s*:|expression\s*\(|url\s*\(\s*['\"]?\s*data\s*:|<\s*/\s*style\b|<\s*/?\s*script\b|<\?(?:php|=)?",
-                    raw_css,
                     re.IGNORECASE,
-                ):
+                )
+                if "\x00" in raw_css or css_bad_re.search(raw_css) or css_bad_re.search(decoded_css):
                     raise _bridge_error(400, "Unsafe CSS construct refused in page_css.", error_code="invalid_page_css")
             if existing is not None:
                 before_snapshot: dict[str, Any] | None = {
@@ -3578,6 +3585,12 @@ class InMemoryWpBridgeTransport:
                         "Refusing to downgrade an existing published page to non-publish status without explicit allow_status_downgrade=true.",
                         error_code="page_status_downgrade_refused",
                     )
+            if status == "publish" and (not self.is_staging) and (not allow_prod_publish):
+                raise _bridge_error(
+                    403,
+                    "Publishing pages directly on production requires allow_prod_publish=true.",
+                    error_code="prod_publish_requires_explicit_flag",
+                )
             change_id_val = str(body.get("change_id") or "")
             pid = int(existing["page_id"]) if existing is not None else self._next_page_id
             if not slug and created:
@@ -3625,6 +3638,8 @@ class InMemoryWpBridgeTransport:
                 "slug": final_slug,
                 "title": title,
                 "status": status,
+                "page_css": new_css,
+                "page_template": new_tpl,
                 "url": page_url,
                 "preview_url": preview_url,
                 "edit_url": edit_url,

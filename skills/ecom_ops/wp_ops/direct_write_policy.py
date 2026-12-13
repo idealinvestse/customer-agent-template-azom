@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import inspect
+import json
 import os
 import re
 import time
@@ -187,6 +188,12 @@ class _HtmlStructureParser(HTMLParser):
 
     def handle_charref(self, name: str) -> None:
         self.handle_data(f"&#{name};")
+
+    def handle_comment(self, data: str) -> None:
+        raw = str(data or "").strip()
+        if raw.startswith(("wp:", "/wp:")):
+            norm = " ".join(raw.split())
+            self.tokens.append(("comment", norm, ""))
 
 
 def _parse_html_tokens(raw: str) -> list[tuple[str, ...]]:
@@ -393,6 +400,17 @@ def resolve_verified_write_target(
                 "(SiteDomainMismatch) — ingen ändring utfördes."
             )
         if dom_host:
+            canon_host = (urlparse(str(matched.canonical_url or "")).hostname or "").strip().lower()
+            allowed_hosts = {canon_host} if canon_host else set()
+            for alias in getattr(matched, "aliases", ()) or ():
+                a_clean = str(alias or "").strip().lower()
+                if "." in a_clean:
+                    allowed_hosts.add(a_clean)
+            if allowed_hosts and dom_host not in allowed_hosts:
+                raise DirectWritePolicyError(
+                    f"Domän '{domain}' matchar inte sajt '{matched.id}' ({canon_host}) "
+                    "(SiteDomainMismatch) — ingen ändring utfördes."
+                )
             is_stg_host = dom_host.startswith("staging.") or "-staging" in dom_host
             if is_stg_host and site_env != "staging":
                 raise DirectWritePolicyError(
@@ -521,11 +539,24 @@ def verify_staging_write_allowed(
             "ingen ändring utfördes."
         )
     checks_map = safety.get("checks") if isinstance(safety.get("checks"), dict) else {}
+    gw_safe_obj = safety.get("payment_gateways_safe")
     failed_guards = [
         guard
-        for guard in ("payment_gateways_disarmed", "mail_blocked", "webhooks_paused", "noindex")
+        for guard in (
+            "payment_gateways_disarmed",
+            "mail_blocked",
+            "mail_sink_active",
+            "webhooks_paused",
+            "webhooks_blocked",
+            "noindex",
+            "noindex_ok",
+            "staging_guard_active",
+        )
         if safety.get(guard) is False or checks_map.get(guard) is False
     ]
+    if isinstance(gw_safe_obj, dict) and gw_safe_obj.get("safe") is False:
+        if "live_payment_gateways_active" not in failed_guards:
+            failed_guards.append("live_payment_gateways_active")
     if safety.get("safe_for_staging_deploy") is not True or failed_guards:
         reasons = [str(r) for r in (safety.get("blocking_reasons") or []) if str(r).strip()]
         for g in failed_guards:
@@ -721,6 +752,8 @@ def is_definitive_write_rejection(exc: BaseException) -> bool:
             )
         ):
             return False
+    if isinstance(exc, json.JSONDecodeError):
+        return False
     if isinstance(exc, (DirectWritePolicyError, SnapshotRequiredError, AccessDenied, ValueError, TypeError)):
         return True
     return False
@@ -1498,6 +1531,15 @@ def guard_unresolved_target_writes(
     for row in rows:
         cid = str(row.get("change_id") or "")
         meta = dict(row.get("metadata") or {})
+        row_status = str(row.get("status") or "").strip().lower()
+        if (
+            row_status in {"rollback_outcome_unknown", "rollback_unverified", "rollback_verification_failed"}
+            or bool(meta.get("reconciliation_pending"))
+        ):
+            raise DirectWritePolicyError(
+                f"Tidigare återställning ({cid}) mot {target_ref} har okänt eller overifierat utfall "
+                "(UnresolvedRollbackOutcome) — stäm av eller slutför återställningen innan ny skrivning körs."
+            )
         try:
             snap = ledger.snapshots.read_snapshot(site_id, cid)
         except Exception:

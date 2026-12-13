@@ -764,6 +764,46 @@ def _page_deploy_readback(
             return MISMATCH, f"Sida #{iid} avviker i fält: {', '.join(diff)}."
         return MATCH, ""
 
+    if bc is not None and hasattr(bc, "pages_upsert"):
+        try:
+            probe_slug = str(expected.get("slug") or after.get("slug") or meta.get("slug") or "").strip()
+            probe_title = str(expected.get("title") or after.get("title") or probe_slug or f"page-{iid}").strip()
+            probe_content = str(expected.get("content") or after.get("content") or "")
+            probe_res = bc.pages_upsert(
+                slug=probe_slug or None,
+                title=probe_title or f"page-{iid}",
+                content=probe_content,
+                status="draft",
+                page_id=int(iid) if iid.isdigit() else None,
+                allow_status_downgrade=True,
+                dry_run=True,
+            )
+            before_row = probe_res.get("before") if isinstance(probe_res, dict) else None
+            if isinstance(before_row, dict):
+                if was_created and before_row.get("existed") is False:
+                    return MATCH, ""
+                if before_row.get("existed") is False:
+                    return UNAVAILABLE, f"Sida #{iid} hittades inte via Bridge."
+                diff = []
+                for key, val in expected.items():
+                    cur = before_row.get(key)
+                    if key == "content":
+                        if not html_content_matches(val, cur):
+                            diff.append(key)
+                    elif key == "page_template":
+                        if _norm_page_template(cur) != _norm_page_template(val):
+                            diff.append(key)
+                    elif key == "page_css":
+                        if str(cur or "").strip() != str(val or "").strip():
+                            diff.append(key)
+                    elif str(cur if cur is not None else "") != str(val):
+                        diff.append(key)
+                if diff:
+                    return MISMATCH, f"Sida #{iid} avviker i fält: {', '.join(diff)}."
+                return MATCH, ""
+        except Exception:
+            pass
+
     wp = clients.get("wp")
     if wp is not None and hasattr(wp, "get_page"):
         try:

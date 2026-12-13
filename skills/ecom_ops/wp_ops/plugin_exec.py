@@ -21,7 +21,7 @@ from ecom_ops.wp_ops.file_paths import (
     plan_expired,
     sensitive_relative,
 )
-from ecom_ops.wp_ops.locks import hold_site
+from ecom_ops.wp_ops.locks import LockTimeout, hold_mutation_locks, hold_site
 from ecom_ops.wp_ops.models import Site, WpOpsResult, fail_result, ok_result
 from ecom_ops.wp_ops.plugin_policy import (
     is_bridge_plugin,
@@ -30,6 +30,7 @@ from ecom_ops.wp_ops.plugin_policy import (
 
 _ORIG_ENV_FLAG = env_flag
 _ORIG_IS_MOCK_MODE = is_mock_mode
+_ORIG_HOLD_MUTATION_LOCKS = hold_mutation_locks
 _ORIG_HOLD_SITE = hold_site
 _ORIG_PLAN_EXPIRED = plan_expired
 _ORIG_SENSITIVE_RELATIVE = sensitive_relative
@@ -174,6 +175,7 @@ class PluginExecMixin:
         _ok = _ps_attr("ok_result", ok_result, _ORIG_OK_RESULT)
         _mock_mode = _ps_attr("is_mock_mode", is_mock_mode, _ORIG_IS_MOCK_MODE)
         _env_flag = _ps_attr("env_flag", env_flag, _ORIG_ENV_FLAG)
+        _hold_mut = _ps_attr("hold_mutation_locks", hold_mutation_locks, _ORIG_HOLD_MUTATION_LOCKS)
         _hold_site = _ps_attr("hold_site", hold_site, _ORIG_HOLD_SITE)
         _norm_slug = _ps_attr("normalize_plugin_slug", normalize_plugin_slug, _ORIG_NORMALIZE_PLUGIN_SLUG)
         _is_bridge = _ps_attr("is_bridge_plugin", is_bridge_plugin, _ORIG_IS_BRIDGE_PLUGIN)
@@ -218,8 +220,12 @@ class PluginExecMixin:
         if err is not None or site is None:
             return err or _fail("UnknownSite", "Okänd webbplats.", executed=False)
 
-        with _hold_site(site.id):
-            plan, plan_err = self._load_verified_plan(
+        try:
+            with (
+                _hold_mut(f"site:{site.id}", timeout=60.0, lock_dir=self.data_dir / "locks"),
+                _hold_site(site.id),
+            ):
+                plan, plan_err = self._load_verified_plan(
                 site=site,
                 plans_path=self._update_plans_path(),
                 plan_id=plan_id,
@@ -426,6 +432,8 @@ class PluginExecMixin:
             plan["results"] = step_results
             plan["canary_results"] = all_canary_results
             self._update_plan(self._update_plans_path(), plan)
+        except LockTimeout as exc:
+            return _fail("LockTimeout", exc.message, executed=False, error_kind=exc.error_class)
 
         self._audit(
             actor,
@@ -463,6 +471,7 @@ class PluginExecMixin:
         _ok = _ps_attr("ok_result", ok_result, _ORIG_OK_RESULT)
         _mock_mode = _ps_attr("is_mock_mode", is_mock_mode, _ORIG_IS_MOCK_MODE)
         _env_flag = _ps_attr("env_flag", env_flag, _ORIG_ENV_FLAG)
+        _hold_mut = _ps_attr("hold_mutation_locks", hold_mutation_locks, _ORIG_HOLD_MUTATION_LOCKS)
         _hold_site = _ps_attr("hold_site", hold_site, _ORIG_HOLD_SITE)
         _is_bridge = _ps_attr("is_bridge_plugin", is_bridge_plugin, _ORIG_IS_BRIDGE_PLUGIN)
 
@@ -506,8 +515,12 @@ class PluginExecMixin:
         if err is not None or site is None:
             return err or _fail("UnknownSite", "Okänd webbplats.", executed=False)
 
-        with _hold_site(site.id):
-            plan, plan_err = self._load_verified_plan(
+        try:
+            with (
+                _hold_mut(f"site:{site.id}", timeout=60.0, lock_dir=self.data_dir / "locks"),
+                _hold_site(site.id),
+            ):
+                plan, plan_err = self._load_verified_plan(
                 site=site,
                 plans_path=self._autoupdate_plans_path(),
                 plan_id=plan_id,
@@ -592,6 +605,8 @@ class PluginExecMixin:
             plan["executed_by"] = actor
             plan["change_id"] = ledger_row["change_id"]
             self._update_plan(self._autoupdate_plans_path(), plan)
+        except LockTimeout as exc:
+            return _fail("LockTimeout", exc.message, executed=False, error_kind=exc.error_class)
 
         self._audit(
             actor,
@@ -624,6 +639,7 @@ class PluginExecMixin:
         _ok = _ps_attr("ok_result", ok_result, _ORIG_OK_RESULT)
         _mock_mode = _ps_attr("is_mock_mode", is_mock_mode, _ORIG_IS_MOCK_MODE)
         _env_flag = _ps_attr("env_flag", env_flag, _ORIG_ENV_FLAG)
+        _hold_mut = _ps_attr("hold_mutation_locks", hold_mutation_locks, _ORIG_HOLD_MUTATION_LOCKS)
         _hold_site = _ps_attr("hold_site", hold_site, _ORIG_HOLD_SITE)
         _is_bridge = _ps_attr("is_bridge_plugin", is_bridge_plugin, _ORIG_IS_BRIDGE_PLUGIN)
 
@@ -658,8 +674,12 @@ class PluginExecMixin:
         if err is not None or site is None:
             return err or _fail("UnknownSite", "Okänd webbplats.", executed=False)
 
-        with _hold_site(site.id):
-            plan, plan_err = self._load_verified_plan(
+        try:
+            with (
+                _hold_mut(f"site:{site.id}", timeout=60.0, lock_dir=self.data_dir / "locks"),
+                _hold_site(site.id),
+            ):
+                plan, plan_err = self._load_verified_plan(
                 site=site,
                 plans_path=self._recovery_plans_path(),
                 plan_id=plan_id,
@@ -902,6 +922,8 @@ class PluginExecMixin:
             plan["executed_by"] = actor
             plan["result_change_id"] = ledger_row["change_id"]
             self._update_plan(self._recovery_plans_path(), plan)
+        except LockTimeout as exc:
+            return _fail("LockTimeout", exc.message, executed=False, error_kind=exc.error_class)
 
         self._audit(
             actor,
@@ -937,6 +959,7 @@ class PluginExecMixin:
         """Quarantine a plugin dir or MU-plugin out-of-band via ``SshDeployTransport`` (or mock tree)."""
         ps = _ps_mod()
         _fail = _ps_attr("fail_result", fail_result, _ORIG_FAIL_RESULT)
+        _hold_mut = _ps_attr("hold_mutation_locks", hold_mutation_locks, _ORIG_HOLD_MUTATION_LOCKS)
         _hold_site = _ps_attr("hold_site", hold_site, _ORIG_HOLD_SITE)
 
         killed = ps._kill_switch_block()
@@ -954,8 +977,14 @@ class PluginExecMixin:
         site, err = self._resolve_site(site_id)
         if err is not None or site is None:
             return err or _fail("UnknownSite", "Okänd webbplats.", executed=False)
-        with _hold_site(site.id):
-            return self._quarantine_locked(site, slug, actor=actor, kind=kind)
+        try:
+            with (
+                _hold_mut(f"site:{site.id}", timeout=60.0, lock_dir=self.data_dir / "locks"),
+                _hold_site(site.id),
+            ):
+                return self._quarantine_locked(site, slug, actor=actor, kind=kind)
+        except LockTimeout as exc:
+            return _fail("LockTimeout", exc.message, executed=False, error_kind=exc.error_class)
 
     def unquarantine_plugin(
         self: Any,
@@ -969,6 +998,7 @@ class PluginExecMixin:
         """Restore a quarantined plugin dir or MU-plugin out-of-band."""
         ps = _ps_mod()
         _fail = _ps_attr("fail_result", fail_result, _ORIG_FAIL_RESULT)
+        _hold_mut = _ps_attr("hold_mutation_locks", hold_mutation_locks, _ORIG_HOLD_MUTATION_LOCKS)
         _hold_site = _ps_attr("hold_site", hold_site, _ORIG_HOLD_SITE)
 
         killed = ps._kill_switch_block()
@@ -986,10 +1016,16 @@ class PluginExecMixin:
         site, err = self._resolve_site(site_id)
         if err is not None or site is None:
             return err or _fail("UnknownSite", "Okänd webbplats.", executed=False)
-        with _hold_site(site.id):
-            return self._unquarantine_locked(
-                site, slug, actor=actor, quarantine_name=quarantine_name, kind=kind
-            )
+        try:
+            with (
+                _hold_mut(f"site:{site.id}", timeout=60.0, lock_dir=self.data_dir / "locks"),
+                _hold_site(site.id),
+            ):
+                return self._unquarantine_locked(
+                    site, slug, actor=actor, quarantine_name=quarantine_name, kind=kind
+                )
+        except LockTimeout as exc:
+            return _fail("LockTimeout", exc.message, executed=False, error_kind=exc.error_class)
 
     def _validate_quarantine_target(self: Any, slug: str, kind: str) -> tuple[str, WpOpsResult | None]:
         ps = _ps_mod()

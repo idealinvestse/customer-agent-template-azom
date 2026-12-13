@@ -10,16 +10,21 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+from contextlib import ExitStack
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from ecom_ops.audit import log_action
+from ecom_ops.integrations.wp.bridge_client import BridgeError
 from ecom_ops.rbac import AccessDenied, Permission, require_permission, resolve_actor
 from ecom_ops.runtime_env import env_flag
 from ecom_ops.wp_ops.change_ledger import ChangeLedger, valid_batch_id, valid_change_id
 from ecom_ops.wp_ops.config import data_dir_path, is_mock_mode
+from ecom_ops.wp_ops.credentials import redact_secret_text
 from ecom_ops.wp_ops.direct_write_policy import (
+    DirectWritePolicyError,
     _is_monkeypatched,
     accepts_kwarg,
     build_verified_site_context,
@@ -39,7 +44,7 @@ from ecom_ops.wp_ops.file_paths import (
     resolve_mu_root_file,
 )
 from ecom_ops.wp_ops.file_transport import LocalTree, transport_is_remote
-from ecom_ops.wp_ops.locks import hold_mutation_locks, hold_site
+from ecom_ops.wp_ops.locks import LockTimeout, hold_mutation_locks, hold_site
 from ecom_ops.wp_ops.models import Site, WpOpsResult, fail_result, ok_result
 from ecom_ops.wp_ops.registry import load_sites, site_by_id
 from ecom_ops.wp_ops.rollback_readback import (
@@ -52,6 +57,70 @@ from ecom_ops.wp_ops.rollback_readback import (
 from ecom_ops.wp_ops.ssh_settings import load_deploy_overlay, stored_deploy_key_file
 
 logger = logging.getLogger(__name__)
+
+_UNCERTAIN_RPC_MARKERS = (
+    "timeout",
+    "timed out",
+    "partial",
+    "unknown",
+    "unreachable",
+    "unavailable",
+    "connection",
+    "transport",
+    "500",
+    "502",
+    "503",
+    "504",
+)
+_REFUSAL_RPC_MARKERS = (
+    "denied",
+    "forbidden",
+    "unauthorized",
+    "invalid",
+    "mismatch",
+    "not_found",
+    "not found",
+    "rejected",
+    "blocked",
+    "refused",
+    "disabled",
+)
+
+
+def _raise_bridge_rpc_failure(
+    res: Any, *, default_message: str, default_code: str
+) -> NoReturn:
+    if not isinstance(res, dict):
+        raise BridgeError(
+            redact_secret_text(default_message)[:180],
+            status=500,
+            error_code="unexpected_response_shape",
+            bridge_response=None,
+        )
+    raw_err = str(res.get("error") or res.get("message") or default_message)
+    err_code = str(res.get("error_code") or res.get("code") or res.get("error") or default_code)
+    msg = redact_secret_text(raw_err)[:180]
+    if res.get("auto_reverted") is True:
+        raise BridgeError(msg, status=422, error_code=err_code, bridge_response=res)
+    raw_status = (
+        res.get("status")
+        if isinstance(res.get("status"), int) and not isinstance(res.get("status"), bool)
+        else (
+            res.get("http_status")
+            if isinstance(res.get("http_status"), int) and not isinstance(res.get("http_status"), bool)
+            else 0
+        )
+    )
+    if raw_status > 0:
+        raise BridgeError(msg, status=raw_status, error_code=err_code, bridge_response=res)
+    low = f"{err_code} {raw_err}".lower()
+    if any(m in low for m in _REFUSAL_RPC_MARKERS) and not any(
+        m in low for m in _UNCERTAIN_RPC_MARKERS
+    ):
+        status = 403 if any(m in low for m in ("denied", "forbidden", "unauthorized")) else 422
+        raise BridgeError(msg, status=status, error_code=err_code, bridge_response=res)
+    raise BridgeError(msg, status=500, error_code=err_code, bridge_response=res)
+
 
 _FILE_CATEGORIES = frozenset({"file_edit", "workspace_deploy", "mu_plugin_deploy", "staging_deploy"})
 _PLUGIN_MUTATE_CATEGORIES = frozenset(
@@ -902,7 +971,28 @@ class ChangeRollbackService:
         if initial is None:
             return {"ok": False, "error_class": "UnknownChange", "message": "Ändringen hittades inte."}
         resolved_site_id = str(initial["site_id"])
-        with hold_mutation_locks(f"site:{resolved_site_id}"), hold_site(resolved_site_id):
+        stack = ExitStack()
+        try:
+            stack.enter_context(
+                hold_mutation_locks(
+                    f"site:{resolved_site_id}",
+                    timeout=60.0,
+                    lock_dir=self.data_dir / "locks",
+                )
+            )
+            stack.enter_context(hold_site(resolved_site_id))
+        except LockTimeout as exc:
+            stack.close()
+            return {
+                "ok": False,
+                "error_class": "LockTimeout",
+                "error_kind": exc.error_class,
+                "message": exc.message,
+            }
+        except Exception:
+            stack.close()
+            raise
+        with stack:
             record = self.ledger.get_change(resolved_site_id, change_id) or initial
             target = self._reconcile_target_record(record)
             tsite = str(target["site_id"])
@@ -1112,18 +1202,33 @@ class ChangeRollbackService:
             return fail_result("UnknownChange", "Ändringen hittades inte.", executed=False)
 
         resolved_site_id = str(initial_record["site_id"])
-        with hold_mutation_locks(f"site:{resolved_site_id}"), hold_site(resolved_site_id):
-            return self._execute_rollback_locked(
-                resolved_site_id,
-                change_id,
-                actor_obj=actor_obj,
-                expected_before_sha256=expected_before_sha256,
-                dry_run=dry_run,
-                allow_drift_override=allow_drift_override,
-                woo_client=woo_client,
-                wp_client=wp_client,
-                bridge_client=bridge_client,
-                deploy_transport=deploy_transport,
+        try:
+            with (
+                hold_mutation_locks(
+                    f"site:{resolved_site_id}",
+                    timeout=60.0,
+                    lock_dir=self.data_dir / "locks",
+                ),
+                hold_site(resolved_site_id),
+            ):
+                return self._execute_rollback_locked(
+                    resolved_site_id,
+                    change_id,
+                    actor_obj=actor_obj,
+                    expected_before_sha256=expected_before_sha256,
+                    dry_run=dry_run,
+                    allow_drift_override=allow_drift_override,
+                    woo_client=woo_client,
+                    wp_client=wp_client,
+                    bridge_client=bridge_client,
+                    deploy_transport=deploy_transport,
+                )
+        except LockTimeout as exc:
+            return fail_result(
+                "LockTimeout",
+                exc.message,
+                executed=False,
+                error_kind=exc.error_class,
             )
 
     def _execute_rollback_locked(
@@ -1233,6 +1338,7 @@ class ChangeRollbackService:
                 bridge_client=bridge_client,
                 deploy_transport=deploy_transport,
                 used=used,
+                attempt_id=attempt_id,
             )
         except Exception as exc:
             apply_exc = exc
@@ -1276,13 +1382,13 @@ class ChangeRollbackService:
                     details={
                         "error_class": "RollbackFailed",
                         "category": eval_record["category"],
-                        "reason": str(apply_exc)[:160],
+                        "reason": redact_secret_text(str(apply_exc))[:160],
                         "rollback_attempt_id": attempt_id,
                     },
                 )
                 return fail_result(
                     "RollbackFailed",
-                    f"Återställning misslyckades: {str(apply_exc)[:160]}",
+                    f"Återställning misslyckades: {redact_secret_text(str(apply_exc))[:160]}",
                     executed=False,
                     rollback_attempt_id=attempt_id,
                 )
@@ -2014,7 +2120,33 @@ class ChangeRollbackService:
             }
 
         resolved_site_id = str(initial_rows[0]["site_id"])
-        with hold_mutation_locks(f"site:{resolved_site_id}"), hold_site(resolved_site_id):
+        stack = ExitStack()
+        try:
+            stack.enter_context(
+                hold_mutation_locks(
+                    f"site:{resolved_site_id}",
+                    timeout=60.0,
+                    lock_dir=self.data_dir / "locks",
+                )
+            )
+            stack.enter_context(hold_site(resolved_site_id))
+        except LockTimeout as exc:
+            stack.close()
+            return {
+                "ok": False,
+                "error_class": "LockTimeout",
+                "error_kind": exc.error_class,
+                "message": exc.message,
+                "site_id": resolved_site_id,
+                "batch_id": bid,
+                "executed": False,
+                "rolled_back": [],
+                "failed": [],
+            }
+        except Exception:
+            stack.close()
+            raise
+        with stack:
             preview = self.preview_batch_rollback(
                 resolved_site_id,
                 bid,
@@ -2285,7 +2417,7 @@ class ChangeRollbackService:
                     except Exception as exc:
                         return (
                             False,
-                            f"Kunde inte ansluta till WooCommerce för driftkontroll: {str(exc)[:160]}",
+                            f"Kunde inte ansluta till WooCommerce för driftkontroll: {redact_secret_text(str(exc))[:160]}",
                             True,
                             "drift_unknown",
                         )
@@ -2334,7 +2466,7 @@ class ChangeRollbackService:
                     except Exception as exc:
                         return (
                             False,
-                            f"Kunde inte ansluta till WordPress för driftkontroll: {str(exc)[:160]}",
+                            f"Kunde inte ansluta till WordPress för driftkontroll: {redact_secret_text(str(exc))[:160]}",
                             True,
                             "drift_unknown",
                         )
@@ -2451,7 +2583,7 @@ class ChangeRollbackService:
                     except Exception as exc:
                         return (
                             False,
-                            f"Kunde inte ansluta till WordPress för driftkontroll: {str(exc)[:160]}",
+                            f"Kunde inte ansluta till WordPress för driftkontroll: {redact_secret_text(str(exc))[:160]}",
                             True,
                             "drift_unknown",
                         )
@@ -2571,7 +2703,7 @@ class ChangeRollbackService:
                             except Exception as exc:
                                 return (
                                     False,
-                                    f"Kunde inte ansluta till WooCommerce för driftkontroll: {str(exc)[:160]}",
+                                    f"Kunde inte ansluta till WooCommerce för driftkontroll: {redact_secret_text(str(exc))[:160]}",
                                     True,
                                     "drift_unknown",
                                 )
@@ -2611,7 +2743,7 @@ class ChangeRollbackService:
                             except Exception as exc:
                                 return (
                                     False,
-                                    f"Kunde inte ansluta till WordPress för driftkontroll: {str(exc)[:160]}",
+                                    f"Kunde inte ansluta till WordPress för driftkontroll: {redact_secret_text(str(exc))[:160]}",
                                     True,
                                     "drift_unknown",
                                 )
@@ -2797,7 +2929,7 @@ class ChangeRollbackService:
                     except Exception as exc:
                         return (
                             False,
-                            f"Kunde inte ansluta till WordPress för media-driftkontroll: {str(exc)[:160]}",
+                            f"Kunde inte ansluta till WordPress för media-driftkontroll: {redact_secret_text(str(exc))[:160]}",
                             True,
                             "drift_unknown",
                         )
@@ -3117,12 +3249,17 @@ class ChangeRollbackService:
         bridge_client: Any = None,
         deploy_transport: Any = None,
         used: dict[str, Any] | None = None,
+        attempt_id: str = "",
     ) -> dict[str, Any]:
         cat = record["category"]
         meta = record.get("metadata") or {}
         domain = meta.get("domain") or None
         use_mock = is_mock_mode()
         used = used if used is not None else {}
+        clean_attempt = re.sub(r"[^A-Za-z0-9_-]", "", str(attempt_id or record["change_id"]))
+        rb_change_id = f"rb-{clean_attempt}"[:48]
+        if len(rb_change_id) < 4:
+            rb_change_id = f"rb-{re.sub(r'[^A-Za-z0-9_-]', '', str(record['change_id']))}"[:48]
 
         if snap["kind"] == "entity":
             before = dict(snap.get("before") or {})
@@ -3201,6 +3338,11 @@ class ChangeRollbackService:
                         and site is not None
                         and site.environment == "production"
                     )
+                    page_kw: dict[str, Any] = {}
+                    if restore_status.strip().lower() != "publish" and accepts_kwarg(
+                        bc.pages_upsert, "allow_status_downgrade"
+                    ):
+                        page_kw["allow_status_downgrade"] = True
                     res = bc.pages_upsert(
                         slug=target_slug,
                         title=str(target_title if target_title is not None else (target_slug or f"page-{iid}")),
@@ -3210,11 +3352,14 @@ class ChangeRollbackService:
                         page_id=int(iid) if iid.isdigit() else None,
                         page_template=target_template,
                         allow_prod_publish=allow_prod_pub,
-                        change_id=f"rb-{record['change_id']}",
+                        change_id=rb_change_id,
+                        **page_kw,
                     )
                     if not isinstance(res, dict) or not res.get("ok"):
-                        raise ValueError(
-                            str((res or {}).get("error") or "BridgePageRollbackFailed")[:180]
+                        _raise_bridge_rpc_failure(
+                            res,
+                            default_message="BridgePageRollbackFailed",
+                            default_code="BridgePageRollbackFailed",
                         )
                     return {"transport": "bridge", "live_calls": bool(getattr(bc, "is_live", not use_mock))}
 
@@ -3227,7 +3372,7 @@ class ChangeRollbackService:
                     status=restore_status,
                     page_template=target_template if not was_created else None,
                     allow_empty=True,
-                    max_content_len=131_072,
+                    max_content_len=524_288,
                 )
                 return {"transport": "wp_rest", "live_calls": not use_mock}
 
@@ -3247,7 +3392,7 @@ class ChangeRollbackService:
                         content=content_v,
                         status=status_v,
                         allow_empty=True,
-                        max_content_len=131_072,
+                        max_content_len=524_288,
                     )
                 else:
                     wp.update_page(
@@ -3256,7 +3401,7 @@ class ChangeRollbackService:
                         content=content_v,
                         status=status_v,
                         allow_empty=True,
-                        max_content_len=131_072,
+                        max_content_len=524_288,
                     )
                 return {"transport": "wp_rest", "live_calls": not use_mock}
 
@@ -3310,8 +3455,10 @@ class ChangeRollbackService:
                         bc = None
                     else:
                         if not isinstance(res, dict) or not res.get("ok"):
-                            raise ValueError(
-                                str((res or {}).get("error") or "Bridge plugin toggle rollback failed")
+                            _raise_bridge_rpc_failure(
+                                res,
+                                default_message="Bridge plugin toggle rollback failed",
+                                default_code="BridgePluginToggleFailed",
                             )
                         used["bridge"] = bc
                         return {
@@ -3351,13 +3498,15 @@ class ChangeRollbackService:
                     cur_opts = bc.get_options(keys=list(options.keys()))
                     expected_sha = str((cur_opts or {}).get("sha256") or "").strip()
                 res = bc.apply_options(
-                    change_id=f"rb-{record['change_id']}",
+                    change_id=rb_change_id,
                     options=options,
                     expected_before_sha256=expected_sha,
                 )
                 if not isinstance(res, dict) or not res.get("ok"):
-                    raise ValueError(
-                        str((res or {}).get("error") or "Bridge wp_option rollback failed")
+                    _raise_bridge_rpc_failure(
+                        res,
+                        default_message="Bridge wp_option rollback failed",
+                        default_code="BridgeOptionRollbackFailed",
                     )
                 return {
                     "transport": "bridge",
@@ -3406,13 +3555,15 @@ class ChangeRollbackService:
                     or ""
                 ).strip()
                 res = bc.seo_apply_redirects(
-                    change_id=f"rb-{record['change_id']}",
+                    change_id=rb_change_id,
                     rules=reverse_rules,
                     expected_before_sha256=expected_sha,
                 )
                 if not isinstance(res, dict) or not res.get("ok"):
-                    raise ValueError(
-                        str((res or {}).get("error") or "Bridge seo_redirect rollback failed")
+                    _raise_bridge_rpc_failure(
+                        res,
+                        default_message="Bridge seo_redirect rollback failed",
+                        default_code="BridgeRedirectRollbackFailed",
                     )
                 return {
                     "transport": "bridge",
@@ -3439,15 +3590,17 @@ class ChangeRollbackService:
                     or ""
                 ).strip()
                 res = bc.apply_custom_styles(
-                    change_id=f"rb-{record['change_id']}",
+                    change_id=rb_change_id,
                     kind=style_kind,
                     content=before_content,
                     expected_before_sha256=expected_sha,
                     probe_health=True,
                 )
                 if not isinstance(res, dict) or not res.get("ok"):
-                    raise ValueError(
-                        str((res or {}).get("error") or "Bridge theme_styles rollback failed")
+                    _raise_bridge_rpc_failure(
+                        res,
+                        default_message="Bridge theme_styles rollback failed",
+                        default_code="BridgeThemeStylesRollbackFailed",
                     )
                 return {
                     "transport": "bridge",
@@ -3472,8 +3625,10 @@ class ChangeRollbackService:
                     probe_health=True,
                 )
                 if not isinstance(res, dict) or not res.get("ok"):
-                    raise ValueError(
-                        str((res or {}).get("error") or "Bridge plugin rollback failed")[:180]
+                    _raise_bridge_rpc_failure(
+                        res,
+                        default_message="Bridge plugin rollback failed",
+                        default_code="BridgePluginRollbackFailed",
                     )
                 return {"transport": "bridge", "live_calls": bool(getattr(bc, "is_live", not use_mock))}
 
@@ -3565,8 +3720,10 @@ class ChangeRollbackService:
                         probe_health=True,
                     )
                     if not isinstance(res, dict) or not res.get("ok"):
-                        raise ValueError(
-                            str((res or {}).get("error") or "Bridge plugin toggle rollback failed")
+                        _raise_bridge_rpc_failure(
+                            res,
+                            default_message="Bridge plugin toggle rollback failed",
+                            default_code="BridgePluginToggleFailed",
                         )
                     return {"transport": "bridge", "live_calls": bool(getattr(bc, "is_live", not use_mock))}
                 raise ValueError("Plugin rollback entry cannot be rolled back automatically.")
@@ -3649,14 +3806,18 @@ class ChangeRollbackService:
                     if obj_type == "term" and term_tax:
                         meta_kw["taxonomy"] = term_tax
                     res = bc.seo_update_meta(
-                        change_id=f"rb-{record['change_id']}",
+                        change_id=rb_change_id,
                         object_type=obj_type,
                         object_id=obj_id,
                         fields=bridge_fields,
                         **meta_kw,
                     )
-                    if not res.get("ok"):
-                        raise ValueError("Bridge SEO meta rollback failed")
+                    if not isinstance(res, dict) or not res.get("ok"):
+                        _raise_bridge_rpc_failure(
+                            res,
+                            default_message="Bridge SEO meta rollback failed",
+                            default_code="BridgeSeoMetaRollbackFailed",
+                        )
                     used["bridge"] = bc
                     transports_used.append("bridge")
                     live_used = live_used or bool(getattr(bc, "is_live", not use_mock))
@@ -3694,7 +3855,7 @@ class ChangeRollbackService:
                                     excerpt=wp_fields.get("excerpt"),
                                     slug=wp_fields.get("slug"),
                                     allow_empty=True,
-                                    max_content_len=131_072,
+                                    max_content_len=524_288,
                                 )
                             else:
                                 wp.update_page(
@@ -3704,7 +3865,7 @@ class ChangeRollbackService:
                                     excerpt=wp_fields.get("excerpt"),
                                     slug=wp_fields.get("slug"),
                                     allow_empty=True,
-                                    max_content_len=131_072,
+                                    max_content_len=524_288,
                                 )
                             transports_used.append("wp_rest")
                             live_used = live_used or (not use_mock)
@@ -3740,12 +3901,16 @@ class ChangeRollbackService:
                     )
                     if bc is not None:
                         res = bc.seo_update_media(
-                            change_id=f"rb-{record['change_id']}",
+                            change_id=rb_change_id,
                             media_id=mid,
                             fields=fields,
                         )
-                        if not res.get("ok"):
-                            raise ValueError("Bridge media rollback failed")
+                        if not isinstance(res, dict) or not res.get("ok"):
+                            _raise_bridge_rpc_failure(
+                                res,
+                                default_message="Bridge media rollback failed",
+                                default_code="BridgeMediaRollbackFailed",
+                            )
                         used["bridge"] = bc
                         return {"transport": "bridge", "live_calls": bool(getattr(bc, "is_live", not use_mock))}
 
@@ -3780,8 +3945,10 @@ class ChangeRollbackService:
                     raise ValueError("Missing bridge_change_id for i18n rollback")
                 res = bc.rollback_snapshot(bridge_change_id, probe_health=True)
                 if not isinstance(res, dict) or not res.get("ok"):
-                    raise ValueError(
-                        str((res or {}).get("error") or f"Bridge {cat} rollback failed")[:180]
+                    _raise_bridge_rpc_failure(
+                        res,
+                        default_message=f"Bridge {cat} rollback failed",
+                        default_code="BridgeSnapshotRollbackFailed",
                     )
                 return {
                     "transport": "bridge",
@@ -3830,7 +3997,11 @@ class ChangeRollbackService:
                 files=before_files,
             )
             if isinstance(rb_res, dict) and rb_res.get("ok") is False:
-                raise ValueError(str(rb_res.get("error") or "BridgeRollbackFailed")[:180])
+                _raise_bridge_rpc_failure(
+                    rb_res,
+                    default_message="BridgeRollbackFailed",
+                    default_code="BridgeRollbackFailed",
+                )
             used["bridge"] = bridge_client
             return {
                 "transport": "bridge",
@@ -3852,7 +4023,11 @@ class ChangeRollbackService:
                         files=before_files,
                     )
                     if isinstance(rb_res, dict) and rb_res.get("ok") is False:
-                        raise ValueError(str(rb_res.get("error") or "BridgeRollbackFailed")[:180])
+                        _raise_bridge_rpc_failure(
+                            rb_res,
+                            default_message="BridgeRollbackFailed",
+                            default_code="BridgeRollbackFailed",
+                        )
                     used["bridge"] = mock_bc
                     return {
                         "transport": "bridge",
@@ -3922,7 +4097,11 @@ class ChangeRollbackService:
                     files=before_files,
                 )
                 if isinstance(rb_res, dict) and rb_res.get("ok") is False:
-                    raise ValueError(str(rb_res.get("error") or "BridgeRollbackFailed")[:180])
+                    _raise_bridge_rpc_failure(
+                        rb_res,
+                        default_message="BridgeRollbackFailed",
+                        default_code="BridgeRollbackFailed",
+                    )
                 used["bridge"] = bc
                 return {"transport": "bridge", "live_calls": True, "reverse_entries": reverse_entries}
 
@@ -4066,14 +4245,10 @@ class ChangeRollbackService:
                 if hasattr(site, "resolved_market") and callable(site.resolved_market)
                 else ""
             )
-            if (
-                req_mkt in {"no", "se", "dk", "fi"}
-                and site_mkt
-                and req_mkt != site_mkt
-                and os.environ.get(f"WP_USERNAME_{req_mkt.upper()}", "").strip()
-                and os.environ.get(f"WP_APP_PASSWORD_{req_mkt.upper()}", "").strip()
-            ):
-                return wp_client_from_env(base_url=None, use_mock=False, domain=req_mkt)
+            if req_mkt in {"no", "se", "dk", "fi"} and site_mkt and req_mkt != site_mkt:
+                raise DirectWritePolicyError(
+                    f"Marknad/domän '{domain}' matchar inte sajt '{site.id}' ({site_mkt}) (SiteDomainMismatch) — ingen ändring utfördes."
+                )
             per_site = ctx.wp_client(use_mock=False)
             if per_site is not None:
                 return per_site

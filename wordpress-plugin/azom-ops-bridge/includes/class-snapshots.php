@@ -660,7 +660,7 @@ final class Azom_Ops_Bridge_Snapshots {
         }
     }
 
-    private static function acquire_apply_lock(string $change_id): bool {
+    public static function acquire_apply_lock(string $change_id): bool {
         if (function_exists('get_transient') && get_transient(self::APPLY_LOCK_TRANSIENT) !== false) {
             return false;
         }
@@ -700,7 +700,7 @@ final class Azom_Ops_Bridge_Snapshots {
         return true;
     }
 
-    private static function release_apply_lock(): void {
+    public static function release_apply_lock(): void {
         if (is_resource(self::$apply_lock_fp)) {
             @flock(self::$apply_lock_fp, LOCK_UN);
             @fclose(self::$apply_lock_fp);
@@ -968,80 +968,91 @@ final class Azom_Ops_Bridge_Snapshots {
             }
         }
 
+        if (!self::acquire_apply_lock('rb-' . $change_id)) {
+            return self::error_response('apply_lock_busy', 'Another Bridge apply or rollback operation is already in progress.', 409, true);
+        }
+
         $existed = !empty($snap_data['existed']) && (($snap_data['action'] ?? '') !== 'create');
         $page_id = 0;
         $action_taken = 'restored';
 
-        if (!$existed) {
-            $page_id = (int) ($snap_data['created_page_id'] ?? $snap_data['page_id'] ?? ($snap_data['page']['ID'] ?? 0));
-            if ($page_id <= 0) {
-                return self::error_response('snapshot_corrupt', 'Page snapshot missing created page_id.', 500);
-            }
-            $post = get_post($page_id);
-            if ($post instanceof \WP_Post) {
-                $trashed = false;
-                if (function_exists('wp_trash_post')) {
-                    $res = wp_trash_post($page_id);
-                    $trashed = ($res !== false && !is_wp_error($res));
+        try {
+            if (!$existed) {
+                $page_id = (int) ($snap_data['created_page_id'] ?? $snap_data['page_id'] ?? ($snap_data['page']['ID'] ?? 0));
+                if ($page_id <= 0) {
+                    return self::error_response('snapshot_corrupt', 'Page snapshot missing created page_id.', 500);
                 }
-                if (!$trashed) {
-                    $upd = wp_update_post([
-                        'ID'          => $page_id,
-                        'post_status' => 'draft',
-                    ], true);
-                    if (is_wp_error($upd) || (int) $upd <= 0) {
-                        $msg = is_wp_error($upd) ? $upd->get_error_message() : 'Failed to demote created page.';
-                        return self::error_response('page_rollback_failed', $msg, 500, true);
+                $post = get_post($page_id);
+                if ($post instanceof \WP_Post) {
+                    $trashed = false;
+                    if (function_exists('wp_trash_post')) {
+                        $res = wp_trash_post($page_id);
+                        $trashed = ($res !== false && !is_wp_error($res));
                     }
-                    $action_taken = 'demoted_draft';
+                    if (!$trashed) {
+                        $upd = wp_update_post([
+                            'ID'          => $page_id,
+                            'post_status' => 'draft',
+                        ], true);
+                        if (is_wp_error($upd) || (int) $upd <= 0) {
+                            $msg = is_wp_error($upd) ? $upd->get_error_message() : 'Failed to demote created page.';
+                            return self::error_response('page_rollback_failed', $msg, 500, true);
+                        }
+                        $action_taken = 'demoted_draft';
+                    } else {
+                        $action_taken = 'trashed';
+                    }
                 } else {
-                    $action_taken = 'trashed';
+                    $action_taken = 'already_absent';
                 }
             } else {
-                $action_taken = 'already_absent';
-            }
-        } else {
-            $page = $snap_data['page'] ?? null;
-            if (!is_array($page) || (int) ($page['ID'] ?? 0) <= 0) {
-                return self::error_response('snapshot_corrupt', 'Page snapshot is missing prior page data.', 500);
-            }
-            $page_id = (int) $page['ID'];
-            $postarr = [
-                'ID'           => $page_id,
-                'post_title'   => function_exists('wp_slash') ? wp_slash((string) ($page['post_title'] ?? '')) : (string) ($page['post_title'] ?? ''),
-                'post_content' => function_exists('wp_slash') ? wp_slash((string) ($page['post_content'] ?? '')) : (string) ($page['post_content'] ?? ''),
-                'post_status'  => (string) ($page['post_status'] ?? 'draft'),
-                'post_name'    => (string) ($page['post_name'] ?? ''),
-            ];
-            $upd = wp_update_post($postarr, true);
-            if (is_wp_error($upd) || (int) $upd <= 0) {
-                $msg = is_wp_error($upd) ? $upd->get_error_message() : 'Failed to restore page snapshot.';
-                return self::error_response('page_rollback_failed', $msg, 500, true);
+                $page = $snap_data['page'] ?? null;
+                if (!is_array($page) || (int) ($page['ID'] ?? 0) <= 0) {
+                    return self::error_response('snapshot_corrupt', 'Page snapshot is missing prior page data.', 500);
+                }
+                $page_id = (int) $page['ID'];
+                $postarr = [
+                    'ID'           => $page_id,
+                    'post_title'   => function_exists('wp_slash') ? wp_slash((string) ($page['post_title'] ?? '')) : (string) ($page['post_title'] ?? ''),
+                    'post_content' => function_exists('wp_slash') ? wp_slash((string) ($page['post_content'] ?? '')) : (string) ($page['post_content'] ?? ''),
+                    'post_status'  => (string) ($page['post_status'] ?? 'draft'),
+                    'post_name'    => (string) ($page['post_name'] ?? ''),
+                ];
+                if (array_key_exists('post_parent', $page)) {
+                    $postarr['post_parent'] = (int) $page['post_parent'];
+                }
+                $upd = wp_update_post($postarr, true);
+                if (is_wp_error($upd) || (int) $upd <= 0) {
+                    $msg = is_wp_error($upd) ? $upd->get_error_message() : 'Failed to restore page snapshot.';
+                    return self::error_response('page_rollback_failed', $msg, 500, true);
+                }
+
+                $orig_css = (string) ($page['page_css'] ?? '');
+                if ($orig_css === '') {
+                    delete_post_meta($page_id, '_azom_page_css');
+                } else {
+                    update_post_meta(
+                        $page_id,
+                        '_azom_page_css',
+                        function_exists('wp_slash') ? wp_slash($orig_css) : $orig_css
+                    );
+                }
+
+                $orig_tpl = (string) ($page['page_template'] ?? '');
+                if ($orig_tpl === '' || $orig_tpl === 'default') {
+                    delete_post_meta($page_id, '_wp_page_template');
+                } else {
+                    update_post_meta($page_id, '_wp_page_template', $orig_tpl);
+                }
             }
 
-            $orig_css = (string) ($page['page_css'] ?? '');
-            if ($orig_css === '') {
-                delete_post_meta($page_id, '_azom_page_css');
-            } else {
-                update_post_meta(
-                    $page_id,
-                    '_azom_page_css',
-                    function_exists('wp_slash') ? wp_slash($orig_css) : $orig_css
-                );
+            if ($page_id > 0 && function_exists('clean_post_cache')) {
+                clean_post_cache($page_id);
             }
-
-            $orig_tpl = (string) ($page['page_template'] ?? '');
-            if ($orig_tpl === '' || $orig_tpl === 'default') {
-                delete_post_meta($page_id, '_wp_page_template');
-            } else {
-                update_post_meta($page_id, '_wp_page_template', $orig_tpl);
-            }
+            Azom_Ops_Bridge_Ops::flush_all_caches();
+        } finally {
+            self::release_apply_lock();
         }
-
-        if ($page_id > 0 && function_exists('clean_post_cache')) {
-            clean_post_cache($page_id);
-        }
-        Azom_Ops_Bridge_Ops::flush_all_caches();
 
         $http_status = 200;
         $canary_results = [];

@@ -218,6 +218,7 @@ from ecom_ops.seo.vendors import (
 )
 from ecom_ops.wp_ops.change_ledger import ChangeLedger
 from ecom_ops.wp_ops.config import data_dir_path, is_mock_mode
+from ecom_ops.wp_ops.locks import hold_mutation_locks as hold_mutation_locks
 from ecom_ops.wp_ops.locks import hold_site as hold_site
 from ecom_ops.wp_ops.models import Site
 from ecom_ops.wp_ops.registry import load_sites, site_by_id

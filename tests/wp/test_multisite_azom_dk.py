@@ -416,9 +416,10 @@ def test_rollback_service_wp_client_matches_resolved_market_not_se_tld(
     assert client_prod_fallback.username == "dk_env_user"
     assert client_prod_fallback.domain == "dk"
 
-    client_se = ChangeRollbackService._wp_client(azom_dk, domain="se", use_mock=False)
-    assert client_se.username == "se_env_user"
-    assert client_se.base_url != "https://azomdk.staging.intelliserve.se"
+    from ecom_ops.wp_ops.direct_write_policy import DirectWritePolicyError
+
+    with pytest.raises(DirectWritePolicyError, match="SiteDomainMismatch"):
+        ChangeRollbackService._wp_client(azom_dk, domain="se", use_mock=False)
 
 
 def test_bridge_client_surfaces_env_mismatch_and_blocks_staging_hitting_prod() -> None:

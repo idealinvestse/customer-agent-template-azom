@@ -13,7 +13,7 @@ import requests
 from infrastructure.dashboard.secret_probes import _scrub_error, probe_wordpress
 
 from ecom_ops.config import woo_base_url_for_domain
-from ecom_ops.integrations._http_transport import RequestsTransport
+from ecom_ops.integrations._http_transport import RemoteRateLimited, RequestsTransport
 from ecom_ops.integrations.webhooks import WebhookReceiver
 from ecom_ops.integrations.woocommerce import (
     SecurityError,
@@ -91,7 +91,7 @@ def test_requests_transport_retry_after_capped_and_post_not_retried_on_502(
     assert len(calls) == 1
 
 
-def test_requests_transport_retries_post_on_429_and_redacts_secrets_in_errors(
+def test_requests_transport_never_retries_post_on_429_and_redacts_secrets_in_errors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr("ecom_ops.integrations._http_transport.time.sleep", lambda _s: None)
@@ -101,23 +101,31 @@ def test_requests_transport_retries_post_on_429_and_redacts_secrets_in_errors(
     class _FakeSession:
         def request(self, method: str, url: str, **_kwargs: Any) -> Any:
             calls["n"] += 1
-            if method == "POST" and calls["n"] == 1:
+            if method == "POST":
                 return _StubHttpResponse(429, {"message": "limit"}, headers={"Retry-After": "0"})
             if method == "GET":
-                raise requests.ConnectionError("failed auth ghp_0123456789abcdef0123456789abcdef0123")
+                raise requests.ConnectionError(
+                    'failed auth ghp_0123456789abcdef0123456789abcdef0123 {"token": "my_secret_tok"}'
+                )
             return _StubHttpResponse(201, {"id": 99})
 
     tr = RequestsTransport(
         session=_FakeSession(),  # type: ignore[arg-type]
-        max_retries=1,
+        max_retries=2,
     )
-    res_post = tr.request("POST", "https://azom.no/wp-json/wc/v3/orders", json={"status": "processing"})
-    assert res_post == {"id": 99}
-    assert calls["n"] == 2
+    with pytest.raises(RemoteRateLimited):
+        tr.request("POST", "https://azom.no/wp-json/wc/v3/orders", json={"status": "processing"})
+    assert calls["n"] == 1
 
     with pytest.raises(SecurityError) as exc_info:
         tr.request("GET", "https://azom.no/wp-json/wc/v3/orders")
     assert "ghp_0123456789abcdef0123456789abcdef0123" not in str(exc_info.value)
+    assert "my_secret_tok" not in str(exc_info.value)
+    from ecom_ops.integrations._http_transport import _redact_error_text
+
+    redacted = _redact_error_text('payload {"token": "quoted_secret_987", "api_key": "abc_xyz"}')
+    assert "quoted_secret_987" not in redacted
+    assert "abc_xyz" not in redacted
 
 
 def test_woo_system_status_real_json_tracking_provider_and_pagination() -> None:

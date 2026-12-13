@@ -18,7 +18,7 @@ from ecom_ops.security import SecurityError
 _SECRET_TEXT_PATTERNS = (
     re.compile(r"(https?://)([^/\s:@]+):([^/\s@]+)@"),
     re.compile(r"(?i)((?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{6,}"),
-    re.compile(r"(?i)((?:consumer_key|consumer_secret|password|token|secret|api_key)\s*[=:]\s*)[^\s&;,\"']+"),
+    re.compile(r"(?i)((?:[\"']?(?:consumer_key|consumer_secret|password|token|secret|api_key)[\"']?\s*[=:]\s*[\"']?))[^\s&;,\"']+"),
     re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b"),
     re.compile(r"\b(?:sk|ck|cs|pk)_[A-Za-z0-9_]{12,}\b"),
     re.compile(r"\b[A-Za-z0-9]{4}(?: [A-Za-z0-9]{4}){5}\b"),
@@ -410,8 +410,6 @@ class RequestsTransport:
 
             if idempotent:
                 retry_statuses: frozenset[int] = frozenset({429, 500, 502, 503, 504})
-            elif verb == "POST":
-                retry_statuses = frozenset({429})
             else:
                 retry_statuses = frozenset()
             if resp.status_code in retry_statuses:

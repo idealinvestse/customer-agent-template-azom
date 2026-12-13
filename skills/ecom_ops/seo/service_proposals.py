@@ -6,6 +6,7 @@ import hmac
 import inspect
 import logging
 import uuid
+from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -30,7 +31,7 @@ from ecom_ops.seo.policy import (
 )
 from ecom_ops.seo.service_audits import _svc_attr
 from ecom_ops.wp_ops.config import is_mock_mode
-from ecom_ops.wp_ops.locks import hold_site
+from ecom_ops.wp_ops.locks import LockTimeout, hold_mutation_locks, hold_site
 
 if TYPE_CHECKING:
     from ecom_ops.wp_ops.models import Site
@@ -850,6 +851,7 @@ class SeoProposalsMixin:
         log_fn = _svc_attr("log_action", log_action)
         access_denied_cls = _svc_attr("AccessDenied", AccessDenied)
         hold_site_fn = _svc_attr("hold_site", hold_site)
+        hold_mut_fn = _svc_attr("hold_mutation_locks", hold_mutation_locks)
 
         def _err(
             error_class: str,
@@ -919,8 +921,12 @@ class SeoProposalsMixin:
         wp_content_fields = _svc_attr("_WP_POST_CONTENT_FIELDS", _WP_POST_CONTENT_FIELDS)
         schema_fields = _svc_attr("_SCHEMA_FIELDS", _SCHEMA_FIELDS)
 
-        with hold_site_fn(site.id):
-            plan = self.store.get_fix_plan(plan_id)
+        try:
+            with (
+                hold_mut_fn(f"site:{site.id}", timeout=60.0, lock_dir=self.data_dir / "locks"),
+                hold_site_fn(site.id),
+            ):
+                plan = self.store.get_fix_plan(plan_id)
             if plan is None:
                 return _err("PlanNotFound", f"SEO-fixplan '{plan_id}' hittades inte.")
             if plan.get("status") != "pending" or plan.get("executed"):
@@ -1219,6 +1225,8 @@ class SeoProposalsMixin:
                 "error_class": "",
                 "message": f"SEO-fix applicerad och sparad i Change Vault ({change_id}).",
             }
+        except LockTimeout as exc:
+            return _err("LockTimeout", exc.message)
 
     # --- Batch Fix-Plan Workflows (seob-*) -------------------------------- #
 
@@ -1549,6 +1557,7 @@ class SeoProposalsMixin:
         log_fn = _svc_attr("log_action", log_action)
         access_denied_cls = _svc_attr("AccessDenied", AccessDenied)
         hold_site_fn = _svc_attr("hold_site", hold_site)
+        hold_mut_fn = _svc_attr("hold_mutation_locks", hold_mutation_locks)
 
         def _err(
             error_class: str,
@@ -1621,8 +1630,12 @@ class SeoProposalsMixin:
         wp_content_fields = _svc_attr("_WP_POST_CONTENT_FIELDS", _WP_POST_CONTENT_FIELDS)
         schema_fields = _svc_attr("_SCHEMA_FIELDS", _SCHEMA_FIELDS)
 
-        with hold_site_fn(site.id):
-            batch = self.store.get_fix_batch(batch_id)
+        try:
+            with (
+                hold_mut_fn(f"site:{site.id}", timeout=60.0, lock_dir=self.data_dir / "locks"),
+                hold_site_fn(site.id),
+            ):
+                batch = self.store.get_fix_batch(batch_id)
             if batch is None:
                 return _err("BatchNotFound", f"SEO-batch '{batch_id}' hittades inte.")
             if batch.get("status") != "pending" or batch.get("executed"):
@@ -2129,6 +2142,8 @@ class SeoProposalsMixin:
                     else f"Batch {batch_id}: {applied_count} applicerade, {failed_count} misslyckades."
                 ),
             }
+        except LockTimeout as exc:
+            return _err("LockTimeout", exc.message)
 
     def propose_batch_items(
         self,
@@ -2453,6 +2468,8 @@ class SeoProposalsMixin:
         log_fn = _svc_attr("log_action", log_action)
         access_denied_cls = _svc_attr("AccessDenied", AccessDenied)
         hold_site_fn = _svc_attr("hold_site", hold_site)
+        hold_mut_fn = _svc_attr("hold_mutation_locks", hold_mutation_locks)
+        lock_timeout_cls = _svc_attr("LockTimeout", LockTimeout)
 
         def _err(error_class: str, message: str) -> dict[str, Any]:
             return {
@@ -2496,7 +2513,19 @@ class SeoProposalsMixin:
             str(initial["site_id"]),
             market=initial.get("market") or None,
         )
-        with hold_site_fn(site.id):
+        stack = ExitStack()
+        try:
+            stack.enter_context(
+                hold_mut_fn(f"site:{site.id}", timeout=60.0, lock_dir=self.data_dir / "locks")
+            )
+            stack.enter_context(hold_site_fn(site.id))
+        except lock_timeout_cls as exc:
+            stack.close()
+            return _err("LockTimeout", exc.message)
+        except Exception:
+            stack.close()
+            raise
+        with stack:
             plan = self.store.get_redirect_plan(plan_id)
             if plan is None:
                 return _err("PlanNotFound", f"Redirect-plan '{plan_id}' hittades inte.")

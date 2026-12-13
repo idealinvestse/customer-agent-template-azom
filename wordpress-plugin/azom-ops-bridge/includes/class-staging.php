@@ -6,6 +6,7 @@ if (!defined('ABSPATH')) {
 
 final class Azom_Ops_Bridge_Staging {
     private const ALLOWED_COMPONENT_KINDS = ['theme', 'plugin', 'mu_plugin'];
+    private const SAFE_OFFLINE_GATEWAYS = ['cod', 'bacs', 'cheque'];
     private const LIVE_PAYMENT_GATEWAYS = [
         'kco',
         'klarna_payments',
@@ -187,6 +188,17 @@ final class Azom_Ops_Bridge_Staging {
 
     private static function inspect_payment_gateways_safety(): array {
         $unsafe = [];
+        $safe_offline = self::SAFE_OFFLINE_GATEWAYS;
+        $allowed_override = [];
+        if (defined('AZOM_STAGING_ALLOWED_GATEWAYS')) {
+            $raw_ovr = AZOM_STAGING_ALLOWED_GATEWAYS;
+            $items = is_array($raw_ovr) ? $raw_ovr : (is_string($raw_ovr) ? explode(',', $raw_ovr) : []);
+            foreach ($items as $item) {
+                if (is_string($item) && trim($item) !== '') {
+                    $allowed_override[] = strtolower(trim($item));
+                }
+            }
+        }
         if (function_exists('WC') && WC() && method_exists(WC(), 'payment_gateways')) {
             $pg_mgr = WC()->payment_gateways();
             $gateways = [];
@@ -202,7 +214,7 @@ final class Azom_Ops_Bridge_Staging {
                     continue;
                 }
                 $id = strtolower(trim((string) ($gw->id ?? (is_string($key) ? $key : ''))));
-                if ($id === '' || !in_array($id, self::LIVE_PAYMENT_GATEWAYS, true)) {
+                if ($id === '' || in_array($id, $safe_offline, true) || in_array($id, $allowed_override, true)) {
                     continue;
                 }
                 if (!self::is_gateway_enabled($gw)) {
@@ -390,10 +402,16 @@ final class Azom_Ops_Bridge_Staging {
         if (!in_array($mode, ['upsert', 'create_only', 'update_only'], true)) {
             return self::error_response('invalid_mode', 'mode must be upsert, create_only, or update_only.', 400);
         }
+        $wp_env = function_exists('wp_get_environment_type')
+            ? (string) wp_get_environment_type()
+            : 'production';
+        $bridge_env = defined('AZOM_BRIDGE_ENV') ? (string) AZOM_BRIDGE_ENV : '';
+        $is_staging = ($wp_env === 'staging' || $bridge_env === 'staging');
+
         $preserve_existing_status = !empty($payload['preserve_existing_status']);
         $allow_status_downgrade = array_key_exists('allow_status_downgrade', $payload) && $payload['allow_status_downgrade'] !== null
             ? !empty($payload['allow_status_downgrade'])
-            : true;
+            : $is_staging;
 
         $has_page_css = array_key_exists('page_css', $payload) && $payload['page_css'] !== null;
         $page_css = '';
@@ -453,11 +471,6 @@ final class Azom_Ops_Bridge_Staging {
         $dry_run = !empty($payload['dry_run']);
 
         // Safety guard: publishing directly on non-staging requires explicit allow_prod_publish flag.
-        $wp_env = function_exists('wp_get_environment_type')
-            ? (string) wp_get_environment_type()
-            : 'production';
-        $bridge_env = defined('AZOM_BRIDGE_ENV') ? (string) AZOM_BRIDGE_ENV : '';
-        $is_staging = ($wp_env === 'staging' || $bridge_env === 'staging');
         if ($status === 'publish' && !$is_staging && !$allow_prod_publish) {
             return self::error_response(
                 'prod_publish_requires_explicit_flag',
@@ -466,254 +479,287 @@ final class Azom_Ops_Bridge_Staging {
             );
         }
 
-        $existing = self::resolve_existing_page($page_id, $slug);
-        if (is_wp_error($existing)) {
-            $err_code = (string) $existing->get_error_code();
-            $http_code = $err_code === 'page_not_found' ? 404 : 400;
-            return self::error_response($err_code, $existing->get_error_message(), $http_code);
-        }
-
-        $action = ($existing instanceof \WP_Post) ? 'update' : 'create';
-        $created = ($action === 'create');
-        $effective_slug = $slug !== ''
-            ? $slug
-            : ($existing instanceof \WP_Post ? (string) $existing->post_name : sanitize_title($title));
-
-        if ($mode === 'create_only' && $action === 'update' && $existing instanceof \WP_Post) {
-            return self::error_response(
-                'page_slug_exists',
-                'A page with this slug already exists; create_only refuses overwriting existing pages.',
-                409,
-                false,
-                [
-                    'existing_page_id' => (int) $existing->ID,
-                    'existing_slug'    => (string) $existing->post_name,
-                    'existing_status'  => (string) $existing->post_status,
-                    'before_sha256'    => self::compute_page_sha256($existing),
-                ]
-            );
-        }
-        if ($mode === 'update_only' && $created) {
-            return self::error_response(
-                'page_not_found',
-                'Target page not found for update_only mode.',
-                404
-            );
-        }
-        if ($action === 'update' && $existing instanceof \WP_Post) {
-            $existing_status = (string) $existing->post_status;
-            if ($preserve_existing_status && $existing_status !== '') {
-                $status = $existing_status;
-            } elseif ($existing_status === 'publish' && $status !== 'publish' && !$allow_status_downgrade) {
+        $lock_acquired = false;
+        if (!$dry_run) {
+            if (!Azom_Ops_Bridge_Snapshots::acquire_apply_lock($change_id)) {
                 return self::error_response(
-                    'page_status_downgrade_refused',
-                    'Refusing to downgrade an existing published page to non-publish status without explicit allow_status_downgrade=true.',
+                    'apply_lock_busy',
+                    'Another Bridge apply or rollback operation is already in progress.',
+                    409,
+                    true
+                );
+            }
+            $lock_acquired = true;
+        }
+
+        try {
+            $existing = self::resolve_existing_page($page_id, $slug);
+            if (is_wp_error($existing)) {
+                $err_code = (string) $existing->get_error_code();
+                $http_code = $err_code === 'page_not_found' ? 404 : 400;
+                return self::error_response($err_code, $existing->get_error_message(), $http_code);
+            }
+
+            $action = ($existing instanceof \WP_Post) ? 'update' : 'create';
+            $created = ($action === 'create');
+            $effective_slug = $slug !== ''
+                ? $slug
+                : ($existing instanceof \WP_Post ? (string) $existing->post_name : sanitize_title($title));
+
+            if ($mode === 'create_only' && $action === 'update' && $existing instanceof \WP_Post) {
+                return self::error_response(
+                    'page_slug_exists',
+                    'A page with this slug already exists; create_only refuses overwriting existing pages.',
                     409,
                     false,
                     [
-                        'page_id'          => (int) $existing->ID,
-                        'existing_status'  => $existing_status,
-                        'requested_status' => $status,
+                        'existing_page_id' => (int) $existing->ID,
+                        'existing_slug'    => (string) $existing->post_name,
+                        'existing_status'  => (string) $existing->post_status,
                         'before_sha256'    => self::compute_page_sha256($existing),
                     ]
                 );
             }
-        }
-
-        $parent_id = 0;
-        if ($created && strpos($effective_slug, '/') !== false) {
-            $parent_path = trim((string) dirname($effective_slug), '/.');
-            $parent_post = ($parent_path !== '' && function_exists('get_page_by_path'))
-                ? get_page_by_path($parent_path, OBJECT, 'page')
-                : null;
-            if (!($parent_post instanceof \WP_Post) || $parent_post->post_status === 'trash') {
+            if ($mode === 'update_only' && $created) {
                 return self::error_response(
-                    'invalid_slug',
-                    'Nested page slug requires an existing parent page; create the parent first or use a top-level slug.',
-                    400
+                    'page_not_found',
+                    'Target page not found for update_only mode.',
+                    404
                 );
             }
-            $parent_id = (int) $parent_post->ID;
-        }
-
-        $before_snapshot = [
-            'existed'       => $existing instanceof \WP_Post,
-            'page_id'       => $existing instanceof \WP_Post ? (int) $existing->ID : 0,
-            'slug'          => $existing instanceof \WP_Post ? (string) $existing->post_name : '',
-            'title'         => $existing instanceof \WP_Post ? (string) $existing->post_title : '',
-            'content'       => $existing instanceof \WP_Post ? (string) $existing->post_content : '',
-            'status'        => $existing instanceof \WP_Post ? (string) $existing->post_status : '',
-            'page_css'      => $existing instanceof \WP_Post ? (string) get_post_meta((int) $existing->ID, '_azom_page_css', true) : '',
-            'page_template' => $existing instanceof \WP_Post ? (string) get_post_meta((int) $existing->ID, '_wp_page_template', true) : '',
-        ];
-
-        $before_sha256 = self::compute_page_sha256($existing);
-        if ($expected_before_sha !== '' && !hash_equals($expected_before_sha, $before_sha256)) {
-            return self::error_response(
-                'page_drift_detected',
-                'Page content/status changed before upsert; expected_before_sha256 mismatch.',
-                409,
-                false,
-                [
-                    'action'        => $action,
-                    'before_sha256' => $before_sha256,
-                ]
-            );
-        }
-
-        if ($dry_run) {
-            return new WP_REST_Response([
-                'ok'            => true,
-                'dry_run'       => true,
-                'change_id'     => $change_id,
-                'action'        => $action,
-                'created'       => $created,
-                'page_id'       => $existing instanceof \WP_Post ? (int) $existing->ID : 0,
-                'slug'          => $effective_slug,
-                'status'        => $status,
-                'before'        => $before_snapshot,
-                'before_sha256' => $before_sha256,
-                'would_write'   => true,
-            ], 200);
-        }
-
-        $snap_dir = Azom_Ops_Bridge_Snapshots::snapshot_dir();
-        if ($snap_dir === '') {
-            return self::error_response('snapshot_dir_unavailable', 'Snapshot storage directory unavailable.', 500, true);
-        }
-        $snap_path = $snap_dir . '/snap-' . $change_id . '.json';
-        if (is_file($snap_path)) {
-            return self::error_response('duplicate_change_id', 'Snapshot already exists for change_id.', 409);
-        }
-
-        $pre_snapshot = [
-            'change_id'     => $change_id,
-            'kind'          => 'page',
-            'action'        => $action,
-            'existed'       => $existing instanceof \WP_Post,
-            'before_sha256' => $before_sha256,
-            'recorded_gmt'  => gmdate('Y-m-d\TH:i:s\Z'),
-            'page'          => $existing instanceof \WP_Post ? [
-                'ID'            => (int) $existing->ID,
-                'post_name'     => (string) $existing->post_name,
-                'post_title'    => (string) $existing->post_title,
-                'post_content'  => (string) $existing->post_content,
-                'post_status'   => (string) $existing->post_status,
-                'page_css'      => $before_snapshot['page_css'],
-                'page_template' => $before_snapshot['page_template'],
-            ] : null,
-        ];
-        $snap_json = wp_json_encode($pre_snapshot, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-        if (!is_string($snap_json) || @file_put_contents($snap_path, $snap_json, LOCK_EX) === false) {
-            return self::error_response('snapshot_write_failed', 'Failed to persist pre-upsert page snapshot.', 500, true);
-        }
-        @chmod($snap_path, 0600);
-        Azom_Ops_Bridge_Snapshots::prune_snapshots();
-
-        $leaf_slug = basename($effective_slug);
-        $postarr = [
-            'post_type'    => 'page',
-            'post_name'    => $leaf_slug,
-            'post_title'   => function_exists('wp_slash') ? wp_slash($title) : $title,
-            'post_content' => function_exists('wp_slash') ? wp_slash($content) : $content,
-            'post_status'  => $status,
-        ];
-        if ($parent_id > 0) {
-            $postarr['post_parent'] = $parent_id;
-        }
-        if ($action === 'update' && $existing instanceof \WP_Post) {
-            $postarr['ID'] = (int) $existing->ID;
-            $saved_res = wp_update_post($postarr, true);
-        } else {
-            $saved_res = wp_insert_post($postarr, true);
-        }
-        if (is_wp_error($saved_res) || (int) $saved_res <= 0) {
-            $msg = is_wp_error($saved_res) ? $saved_res->get_error_message() : 'Failed to save page.';
-            return self::error_response('page_write_failed', $msg, 500, true);
-        }
-        $saved_id = (int) $saved_res;
-
-        // Record created/target page_id in snapshot so POST /rollback can trash newly created pages.
-        $pre_snapshot['page_id'] = $saved_id;
-        if ($created) {
-            $pre_snapshot['created_page_id'] = $saved_id;
-        }
-        $updated_snap_json = wp_json_encode($pre_snapshot, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-        if (is_string($updated_snap_json)) {
-            @file_put_contents($snap_path, $updated_snap_json, LOCK_EX);
-            @chmod($snap_path, 0600);
-        }
-
-        if ($has_page_css) {
-            if ($page_css === '') {
-                delete_post_meta($saved_id, '_azom_page_css');
-            } else {
-                update_post_meta(
-                    $saved_id,
-                    '_azom_page_css',
-                    function_exists('wp_slash') ? wp_slash($page_css) : $page_css
-                );
-            }
-        }
-        if ($has_page_template) {
-            if ($page_template === '' || $page_template === 'default') {
-                delete_post_meta($saved_id, '_wp_page_template');
-            } else {
-                update_post_meta($saved_id, '_wp_page_template', $page_template);
-            }
-        }
-
-        if (function_exists('clean_post_cache')) {
-            clean_post_cache($saved_id);
-        }
-        if (class_exists('Azom_Ops_Bridge_Ops') && method_exists('Azom_Ops_Bridge_Ops', 'flush_all_caches')) {
-            Azom_Ops_Bridge_Ops::flush_all_caches();
-        }
-
-        $saved = get_post($saved_id);
-        $saved_slug = ($saved instanceof \WP_Post && $saved->post_name !== '') ? (string) $saved->post_name : $leaf_slug;
-        $saved_status = ($saved instanceof \WP_Post) ? (string) $saved->post_status : $status;
-        $after_sha256 = self::compute_page_sha256($saved instanceof \WP_Post ? $saved : null);
-
-        $url = function_exists('get_permalink') ? (string) get_permalink($saved_id) : home_url('/' . $saved_slug . '/');
-        $preview_url = function_exists('get_preview_post_link')
-            ? (string) get_preview_post_link($saved_id)
-            : add_query_arg(['page_id' => $saved_id, 'preview' => 'true'], home_url('/'));
-
-        $canary_ok = true;
-        $canary_results = [];
-        if (class_exists('Azom_Ops_Bridge_Ops') && method_exists('Azom_Ops_Bridge_Ops', 'probe_canary_paths')) {
-            $probe_paths = ['/'];
-            if ($saved_status === 'publish') {
-                $parsed_path = (string) (wp_parse_url($url, PHP_URL_PATH) ?: '');
-                if ($parsed_path !== '' && $parsed_path !== '/' && method_exists('Azom_Ops_Bridge_Ops', 'sanitize_canary_paths')) {
-                    $sanitized = Azom_Ops_Bridge_Ops::sanitize_canary_paths(['/', $parsed_path]);
-                    if (!is_wp_error($sanitized) && is_array($sanitized)) {
-                        $probe_paths = $sanitized;
-                    }
+            if ($action === 'update' && $existing instanceof \WP_Post) {
+                $existing_status = (string) $existing->post_status;
+                if ($preserve_existing_status && $existing_status !== '') {
+                    $status = $existing_status;
+                } elseif ($existing_status === 'publish' && $status !== 'publish' && !$allow_status_downgrade) {
+                    return self::error_response(
+                        'page_status_downgrade_refused',
+                        'Refusing to downgrade an existing published page to non-publish status without explicit allow_status_downgrade=true.',
+                        409,
+                        false,
+                        [
+                            'page_id'          => (int) $existing->ID,
+                            'existing_status'  => $existing_status,
+                            'requested_status' => $status,
+                            'before_sha256'    => self::compute_page_sha256($existing),
+                        ]
+                    );
                 }
             }
-            $probe = Azom_Ops_Bridge_Ops::probe_canary_paths($probe_paths, Azom_Ops_Bridge_Ops::build_probe_headers());
-            $canary_ok = !empty($probe['ok']);
-            $canary_results = is_array($probe['canary_results'] ?? null) ? $probe['canary_results'] : [];
-        }
 
-        return new WP_REST_Response([
-            'ok'             => true,
-            'change_id'      => $change_id,
-            'action'         => $action,
-            'created'        => $created,
-            'page_id'        => $saved_id,
-            'slug'           => $saved_slug,
-            'status'         => $saved_status,
-            'url'            => $url,
-            'preview_url'    => $preview_url,
-            'before'         => $before_snapshot,
-            'before_sha256'  => $before_sha256,
-            'after_sha256'   => $after_sha256,
-            'canary_ok'      => $canary_ok,
-            'canary_results' => $canary_results,
-        ], 200);
+            if ($status === 'publish' && !$is_staging && !$allow_prod_publish) {
+                return self::error_response(
+                    'prod_publish_requires_explicit_flag',
+                    'Publishing a page on a non-staging site requires allow_prod_publish=true.',
+                    403
+                );
+            }
+
+            $parent_id = 0;
+            if (strpos($effective_slug, '/') !== false) {
+                $parent_path = trim((string) dirname($effective_slug), '/.');
+                $parent_post = ($parent_path !== '' && function_exists('get_page_by_path'))
+                    ? get_page_by_path($parent_path, OBJECT, 'page')
+                    : null;
+                if (!($parent_post instanceof \WP_Post) || $parent_post->post_status === 'trash') {
+                    return self::error_response(
+                        'invalid_slug',
+                        'Nested page slug requires an existing parent page; create the parent first or use a top-level slug.',
+                        400
+                    );
+                }
+                $parent_id = (int) $parent_post->ID;
+            } elseif (!$created && $slug === '' && $existing instanceof \WP_Post) {
+                $parent_id = (int) $existing->post_parent;
+            }
+
+            $before_snapshot = [
+                'existed'       => $existing instanceof \WP_Post,
+                'page_id'       => $existing instanceof \WP_Post ? (int) $existing->ID : 0,
+                'slug'          => $existing instanceof \WP_Post ? (string) $existing->post_name : '',
+                'title'         => $existing instanceof \WP_Post ? (string) $existing->post_title : '',
+                'content'       => $existing instanceof \WP_Post ? (string) $existing->post_content : '',
+                'status'        => $existing instanceof \WP_Post ? (string) $existing->post_status : '',
+                'page_css'      => $existing instanceof \WP_Post ? (string) get_post_meta((int) $existing->ID, '_azom_page_css', true) : '',
+                'page_template' => $existing instanceof \WP_Post ? (string) get_post_meta((int) $existing->ID, '_wp_page_template', true) : '',
+            ];
+
+            $before_sha256 = self::compute_page_sha256($existing);
+            if ($expected_before_sha !== '' && !hash_equals($expected_before_sha, $before_sha256)) {
+                return self::error_response(
+                    'page_drift_detected',
+                    'Page content/status changed before upsert; expected_before_sha256 mismatch.',
+                    409,
+                    false,
+                    [
+                        'action'        => $action,
+                        'before_sha256' => $before_sha256,
+                    ]
+                );
+            }
+
+            if ($dry_run) {
+                return new WP_REST_Response([
+                    'ok'            => true,
+                    'dry_run'       => true,
+                    'change_id'     => $change_id,
+                    'action'        => $action,
+                    'created'       => $created,
+                    'page_id'       => $existing instanceof \WP_Post ? (int) $existing->ID : 0,
+                    'slug'          => $effective_slug,
+                    'status'        => $status,
+                    'before'        => $before_snapshot,
+                    'before_sha256' => $before_sha256,
+                    'would_write'   => true,
+                ], 200);
+            }
+
+            $snap_dir = Azom_Ops_Bridge_Snapshots::snapshot_dir();
+            if ($snap_dir === '') {
+                return self::error_response('snapshot_dir_unavailable', 'Snapshot storage directory unavailable.', 500, true);
+            }
+            $snap_path = $snap_dir . '/snap-' . $change_id . '.json';
+            if (is_file($snap_path)) {
+                return self::error_response('duplicate_change_id', 'Snapshot already exists for change_id.', 409);
+            }
+
+            $pre_snapshot = [
+                'change_id'     => $change_id,
+                'kind'          => 'page',
+                'action'        => $action,
+                'existed'       => $existing instanceof \WP_Post,
+                'before_sha256' => $before_sha256,
+                'recorded_gmt'  => gmdate('Y-m-d\TH:i:s\Z'),
+                'page'          => $existing instanceof \WP_Post ? [
+                    'ID'            => (int) $existing->ID,
+                    'post_name'     => (string) $existing->post_name,
+                    'post_title'    => (string) $existing->post_title,
+                    'post_content'  => (string) $existing->post_content,
+                    'post_status'   => (string) $existing->post_status,
+                    'post_parent'   => (int) $existing->post_parent,
+                    'page_css'      => $before_snapshot['page_css'],
+                    'page_template' => $before_snapshot['page_template'],
+                ] : null,
+            ];
+            $snap_json = wp_json_encode($pre_snapshot, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            if (!is_string($snap_json) || @file_put_contents($snap_path, $snap_json, LOCK_EX) === false) {
+                return self::error_response('snapshot_write_failed', 'Failed to persist pre-upsert page snapshot.', 500, true);
+            }
+            @chmod($snap_path, 0600);
+            Azom_Ops_Bridge_Snapshots::prune_snapshots();
+
+            $leaf_slug = basename($effective_slug);
+            $postarr = [
+                'post_type'    => 'page',
+                'post_name'    => $leaf_slug,
+                'post_title'   => function_exists('wp_slash') ? wp_slash($title) : $title,
+                'post_content' => function_exists('wp_slash') ? wp_slash($content) : $content,
+                'post_status'  => $status,
+                'post_parent'  => $parent_id,
+            ];
+            if ($action === 'update' && $existing instanceof \WP_Post) {
+                $postarr['ID'] = (int) $existing->ID;
+                $saved_res = wp_update_post($postarr, true);
+            } else {
+                $saved_res = wp_insert_post($postarr, true);
+            }
+            if (is_wp_error($saved_res) || (int) $saved_res <= 0) {
+                @unlink($snap_path);
+                $msg = is_wp_error($saved_res) ? $saved_res->get_error_message() : 'Failed to save page.';
+                return self::error_response('page_write_failed', $msg, 500, true);
+            }
+            $saved_id = (int) $saved_res;
+
+            // Record created/target page_id in snapshot so POST /rollback can trash newly created pages.
+            $pre_snapshot['page_id'] = $saved_id;
+            if ($created) {
+                $pre_snapshot['created_page_id'] = $saved_id;
+            }
+            $updated_snap_json = wp_json_encode($pre_snapshot, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            if (is_string($updated_snap_json)) {
+                @file_put_contents($snap_path, $updated_snap_json, LOCK_EX);
+                @chmod($snap_path, 0600);
+            }
+
+            if ($has_page_css) {
+                if ($page_css === '') {
+                    delete_post_meta($saved_id, '_azom_page_css');
+                } else {
+                    update_post_meta(
+                        $saved_id,
+                        '_azom_page_css',
+                        function_exists('wp_slash') ? wp_slash($page_css) : $page_css
+                    );
+                }
+            }
+            if ($has_page_template) {
+                if ($page_template === '' || $page_template === 'default') {
+                    delete_post_meta($saved_id, '_wp_page_template');
+                } else {
+                    update_post_meta($saved_id, '_wp_page_template', $page_template);
+                }
+            }
+
+            if (function_exists('clean_post_cache')) {
+                clean_post_cache($saved_id);
+            }
+            if (class_exists('Azom_Ops_Bridge_Ops') && method_exists('Azom_Ops_Bridge_Ops', 'flush_all_caches')) {
+                Azom_Ops_Bridge_Ops::flush_all_caches();
+            }
+
+            $saved = get_post($saved_id);
+            $saved_slug = ($saved instanceof \WP_Post && $saved->post_name !== '') ? (string) $saved->post_name : $leaf_slug;
+            $saved_status = ($saved instanceof \WP_Post) ? (string) $saved->post_status : $status;
+            $saved_css = ($saved instanceof \WP_Post) ? (string) get_post_meta((int) $saved->ID, '_azom_page_css', true) : '';
+            $saved_tpl = ($saved instanceof \WP_Post) ? (string) get_post_meta((int) $saved->ID, '_wp_page_template', true) : '';
+            $after_sha256 = self::compute_page_sha256($saved instanceof \WP_Post ? $saved : null);
+
+            $url = function_exists('get_permalink') ? (string) get_permalink($saved_id) : home_url('/' . $saved_slug . '/');
+            $preview_url = function_exists('get_preview_post_link')
+                ? (string) get_preview_post_link($saved_id)
+                : add_query_arg(['page_id' => $saved_id, 'preview' => 'true'], home_url('/'));
+
+            $canary_ok = true;
+            $canary_results = [];
+            if (class_exists('Azom_Ops_Bridge_Ops') && method_exists('Azom_Ops_Bridge_Ops', 'probe_canary_paths')) {
+                $probe_paths = ['/'];
+                if ($saved_status === 'publish') {
+                    $parsed_path = (string) (wp_parse_url($url, PHP_URL_PATH) ?: '');
+                    if ($parsed_path !== '' && $parsed_path !== '/' && method_exists('Azom_Ops_Bridge_Ops', 'sanitize_canary_paths')) {
+                        $sanitized = Azom_Ops_Bridge_Ops::sanitize_canary_paths(['/', $parsed_path]);
+                        if (!is_wp_error($sanitized) && is_array($sanitized)) {
+                            $probe_paths = $sanitized;
+                        }
+                    }
+                }
+                $probe = Azom_Ops_Bridge_Ops::probe_canary_paths($probe_paths, Azom_Ops_Bridge_Ops::build_probe_headers());
+                $canary_ok = !empty($probe['ok']);
+                $canary_results = is_array($probe['canary_results'] ?? null) ? $probe['canary_results'] : [];
+            }
+
+            return new WP_REST_Response([
+                'ok'             => true,
+                'change_id'      => $change_id,
+                'action'         => $action,
+                'created'        => $created,
+                'page_id'        => $saved_id,
+                'slug'           => $saved_slug,
+                'status'         => $saved_status,
+                'page_css'       => $saved_css,
+                'page_template'  => $saved_tpl,
+                'url'            => $url,
+                'preview_url'    => $preview_url,
+                'before'         => $before_snapshot,
+                'before_sha256'  => $before_sha256,
+                'after_sha256'   => $after_sha256,
+                'canary_ok'      => $canary_ok,
+                'canary_results' => $canary_results,
+            ], 200);
+        } finally {
+            if ($lock_acquired) {
+                Azom_Ops_Bridge_Snapshots::release_apply_lock();
+            }
+        }
     }
 
     private static function resolve_existing_page(int $page_id, string $slug) {
@@ -767,6 +813,22 @@ final class Azom_Ops_Bridge_Staging {
         if (strpos($css, "\0") !== false) {
             return new WP_Error('invalid_page_css', 'Null byte refused in page_css.');
         }
+        $stripped = (string) preg_replace('/\/\*.*?\*\//s', '', $css);
+        $decoded = (string) preg_replace_callback(
+            '/\\\\([0-9a-fA-F]{1,6})\s?/',
+            static function (array $m): string {
+                $cp = hexdec($m[1]);
+                if ($cp >= 1 && $cp <= 127) {
+                    return chr((int) $cp);
+                }
+                if ($cp > 127 && $cp <= 0x10FFFF && function_exists('mb_chr')) {
+                    return (string) mb_chr((int) $cp, 'UTF-8');
+                }
+                return '';
+            },
+            $stripped
+        );
+        $decoded = (string) preg_replace('/\\\\([^0-9a-fA-F\r\n])/', '$1', $decoded);
         $patterns = [
             '/@import\b/i',
             '/javascript\s*:/i',
@@ -776,9 +838,11 @@ final class Azom_Ops_Bridge_Staging {
             '/<\s*\/?\s*script\b/i',
             '/<\?(?:php|=)?/i',
         ];
-        foreach ($patterns as $pattern) {
-            if (preg_match($pattern, $css) === 1) {
-                return new WP_Error('invalid_page_css', 'Unsafe CSS construct refused in page_css.');
+        foreach ([$css, $decoded] as $candidate) {
+            foreach ($patterns as $pattern) {
+                if (preg_match($pattern, $candidate) === 1) {
+                    return new WP_Error('invalid_page_css', 'Unsafe CSS construct refused in page_css.');
+                }
             }
         }
         return true;

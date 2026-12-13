@@ -41,8 +41,8 @@ from ecom_ops.seo.vendors import (
     get_vendor,
     vet_vendor_candidate,
 )
-from ecom_ops.wp_ops.config import is_mock_mode
-from ecom_ops.wp_ops.locks import hold_site
+from ecom_ops.wp_ops.config import data_dir_path, is_mock_mode
+from ecom_ops.wp_ops.locks import LockTimeout, hold_mutation_locks, hold_site
 
 
 class SeoCampaignsMixin:
@@ -314,6 +314,7 @@ class SeoCampaignsMixin:
         """Edit a link-package draft (only allowed when ``status == 'draft'``) and re-evaluate anchor mixes."""
         access_denied_cls = _svc_attr("AccessDenied", AccessDenied)
         hold_site_fn = _svc_attr("hold_site", hold_site)
+        hold_mut_fn = _svc_attr("hold_mutation_locks", hold_mutation_locks)
 
         try:
             actor_obj = _svc_attr("require_link_package_draft", require_link_package_draft)(actor)
@@ -337,8 +338,13 @@ class SeoCampaignsMixin:
             }
 
         lock_site_id = str(initial_pkg.get("site_id") or "default").strip().lower()
-        with hold_site_fn(lock_site_id):
-            pkg = self.store.get_link_package(package_id)
+        lock_dir = (getattr(self, "data_dir", None) or data_dir_path()) / "locks"
+        try:
+            with (
+                hold_mut_fn(f"site:{lock_site_id}", timeout=60.0, lock_dir=lock_dir),
+                hold_site_fn(lock_site_id),
+            ):
+                pkg = self.store.get_link_package(package_id)
             if pkg is None:
                 return {
                     "ok": False,
@@ -494,6 +500,14 @@ class SeoCampaignsMixin:
                 "package": pkg,
                 "cumulative_anchor_mix": cum_mix,
             }
+        except LockTimeout as exc:
+            return {
+                "ok": False,
+                "link_package": None,
+                "cumulative_anchor_mix": None,
+                "error_class": "LockTimeout",
+                "message": exc.message,
+            }
 
     def record_link_delivery(
         self,
@@ -507,6 +521,7 @@ class SeoCampaignsMixin:
         """Record a live published URL for a placement target (Oscar ``MARKETING_MUTATE`` ONLY)."""
         access_denied_cls = _svc_attr("AccessDenied", AccessDenied)
         hold_site_fn = _svc_attr("hold_site", hold_site)
+        hold_mut_fn = _svc_attr("hold_mutation_locks", hold_mutation_locks)
 
         try:
             actor_obj = _svc_attr("require_link_package_approve", require_link_package_approve)(actor)
@@ -537,8 +552,13 @@ class SeoCampaignsMixin:
             }
 
         lock_site_id = str(initial.get("site_id") or "default").strip().lower()
-        with hold_site_fn(lock_site_id):
-            pkg = self.store.get_link_package(package_id)
+        lock_dir = (getattr(self, "data_dir", None) or data_dir_path()) / "locks"
+        try:
+            with (
+                hold_mut_fn(f"site:{lock_site_id}", timeout=60.0, lock_dir=lock_dir),
+                hold_site_fn(lock_site_id),
+            ):
+                pkg = self.store.get_link_package(package_id)
             if pkg is None:
                 return {
                     "ok": False,
@@ -596,6 +616,13 @@ class SeoCampaignsMixin:
                 details={"target_index": idx_int, "published_url": clean_url},
             )
             return {"ok": True, "link_package": pkg, "package": pkg}
+        except LockTimeout as exc:
+            return {
+                "ok": False,
+                "link_package": None,
+                "error_class": "LockTimeout",
+                "message": exc.message,
+            }
 
     def verify_link_package(
         self,
@@ -687,6 +714,7 @@ class SeoCampaignsMixin:
         access_denied_cls = _svc_attr("AccessDenied", AccessDenied)
         log_fn = _svc_attr("log_action", log_action)
         hold_site_fn = _svc_attr("hold_site", hold_site)
+        hold_mut_fn = _svc_attr("hold_mutation_locks", hold_mutation_locks)
 
         target_status = str(new_status or "").strip().lower()
         if target_status not in link_statuses:
@@ -728,8 +756,13 @@ class SeoCampaignsMixin:
             }
 
         lock_site_id = str(initial_pkg.get("site_id") or "default").strip().lower()
-        with hold_site_fn(lock_site_id):
-            pkg = self.store.get_link_package(package_id)
+        lock_dir = (getattr(self, "data_dir", None) or data_dir_path()) / "locks"
+        try:
+            with (
+                hold_mut_fn(f"site:{lock_site_id}", timeout=60.0, lock_dir=lock_dir),
+                hold_site_fn(lock_site_id),
+            ):
+                pkg = self.store.get_link_package(package_id)
             if pkg is None:
                 return {
                     "ok": False,
@@ -826,6 +859,13 @@ class SeoCampaignsMixin:
                 "error_class": "",
                 "message": f"Status uppdaterad: {cur_status} -> {target_status}.",
             }
+        except LockTimeout as exc:
+            return {
+                "ok": False,
+                "package": None,
+                "error_class": "LockTimeout",
+                "message": exc.message,
+            }
 
     def export_link_package(
         self,
@@ -897,6 +937,7 @@ class SeoCampaignsMixin:
         """Select a vetted white-hat link shop on a ``draft`` link package (refuses non-draft & rejected shops)."""
         access_denied_cls = _svc_attr("AccessDenied", AccessDenied)
         hold_site_fn = _svc_attr("hold_site", hold_site)
+        hold_mut_fn = _svc_attr("hold_mutation_locks", hold_mutation_locks)
 
         try:
             actor_obj = _svc_attr("require_link_package_draft", require_link_package_draft)(actor)
@@ -918,8 +959,13 @@ class SeoCampaignsMixin:
             }
 
         lock_site_id = str(initial_pkg.get("site_id") or "default").strip().lower()
-        with hold_site_fn(lock_site_id):
-            pkg = self.store.get_link_package(package_id)
+        lock_dir = (getattr(self, "data_dir", None) or data_dir_path()) / "locks"
+        try:
+            with (
+                hold_mut_fn(f"site:{lock_site_id}", timeout=60.0, lock_dir=lock_dir),
+                hold_site_fn(lock_site_id),
+            ):
+                pkg = self.store.get_link_package(package_id)
             if pkg is None:
                 return {
                     "ok": False,
@@ -1050,6 +1096,13 @@ class SeoCampaignsMixin:
                 details={"vendor_id": resolved_vid, "vetting_score": vet["vetting_score"]},
             )
             return {"ok": True, "link_package": pkg, "package": pkg}
+        except LockTimeout as exc:
+            return {
+                "ok": False,
+                "link_package": None,
+                "error_class": "LockTimeout",
+                "message": exc.message,
+            }
 
     def run_seo_autopilot(
         self,
