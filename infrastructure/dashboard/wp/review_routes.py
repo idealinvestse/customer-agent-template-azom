@@ -515,41 +515,30 @@ def render_review(
         and not superseded_by
     )
     from ecom_ops.runtime_env import allow_prod_page_publish, staging_first_required
-    from ecom_ops.wp_ops.review.workspace_io import ReviewError, workspace_root
-    from ecom_ops.wp_ops.staging_promotion import (
-        StagingPromotionService,
-        _resolve_plan_global_scope_components,
-    )
+    from ecom_ops.wp_ops.staging_promotion import StagingPromotionService
 
-    staging_preflight = StagingPromotionService(
+    staging_svc = StagingPromotionService(
         data_dir=ops.data_dir,
         registry_path=ops.registry_path,
-    ).staging_preflight(site_id)
+    )
+    staging_preflight = staging_svc.staging_preflight(site_id)
     staging_env_ready = bool(staging_preflight.get("can_push"))
 
     effective_global_scope_components = list(staging_deploy.get("global_scope_components") or [])
     has_non_code_artifacts = False
     if admin or is_human_reviewer:
-        try:
-            ws_root_obj = workspace_root(ops.data_dir, site_id, plan_id)
-            work_dir_obj = ws_root_obj / "work"
-            has_non_code_artifacts = (
-                (work_dir_obj / "page_draft.json").is_file()
-                or (work_dir_obj / "product_edits.json").is_file()
-            )
-            if not effective_global_scope_components:
-                raw_globals = _resolve_plan_global_scope_components(ws_root_obj, plan)
-                effective_global_scope_components = [
-                    {
-                        "path": scrub_posted(site_id, str(g.get("path") or ""))[:120],
-                        "scope": str(g.get("scope") or "global")[:40],
-                        "reason": str(g.get("reason") or "")[:60],
-                    }
-                    for g in raw_globals[:10]
-                    if isinstance(g, dict)
-                ]
-        except (ReviewError, OSError) as exc:
-            _log.debug("Global scope / artifact lookup skipped for %s (%s)", plan_id, type(exc).__name__)
+        scope_summary = staging_svc.plan_review_scope_summary(site_id, plan_id, plan)
+        has_non_code_artifacts = bool(scope_summary.get("has_non_code_artifacts"))
+        raw_globals = list(scope_summary.get("global_scope_components") or [])
+        effective_global_scope_components = [
+            {
+                "path": scrub_posted(site_id, str(g.get("path") or ""))[:120],
+                "scope": str(g.get("scope") or "global")[:40],
+                "reason": str(g.get("reason") or "")[:60],
+            }
+            for g in raw_globals[:10]
+            if isinstance(g, dict)
+        ]
     production_ready = bool(getattr(reg_site, "production_ready", True) if reg_site is not None else True)
 
     can_deploy_to_staging = bool(

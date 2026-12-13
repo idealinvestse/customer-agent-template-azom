@@ -16,6 +16,7 @@ The functions here never write anything.
 from __future__ import annotations
 
 import base64
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -764,6 +765,7 @@ def _page_deploy_readback(
             return MISMATCH, f"Sida #{iid} avviker i fält: {', '.join(diff)}."
         return MATCH, ""
 
+    bridge_probe_err: str | None = None
     if bc is not None and hasattr(bc, "pages_upsert"):
         try:
             probe_slug = str(expected.get("slug") or after.get("slug") or meta.get("slug") or "").strip()
@@ -801,8 +803,13 @@ def _page_deploy_readback(
                 if diff:
                     return MISMATCH, f"Sida #{iid} avviker i fält: {', '.join(diff)}."
                 return MATCH, ""
-        except Exception:
-            pass
+        except Exception as exc:
+            bridge_probe_err = type(exc).__name__
+            logging.getLogger(__name__).debug(
+                "Bridge page dry-run readback probe failed for #%s (%s)",
+                iid,
+                bridge_probe_err,
+            )
 
     wp = clients.get("wp")
     if wp is not None and hasattr(wp, "get_page"):
@@ -855,6 +862,8 @@ def _page_deploy_readback(
                 return MISMATCH, f"Sida #{iid} avviker i page_css."
 
         return MATCH, ""
+    if bridge_probe_err:
+        return UNAVAILABLE, f"Kunde inte läsa sida #{iid} via Bridge ({bridge_probe_err})."
     return UNAVAILABLE, "Ingen klient för återläsning av sidan."
 
 

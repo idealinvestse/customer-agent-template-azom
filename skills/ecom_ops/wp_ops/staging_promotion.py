@@ -2505,6 +2505,46 @@ class StagingPromotionService:
     # Public 4-Stage API
     # ------------------------------------------------------------------ #
 
+    def plan_review_scope_summary(
+        self,
+        site_id: str,
+        plan_id: str,
+        plan: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Inspect workspace artifacts and resolve global-scope components for Dashboard rendering."""
+        staging_deploy = (
+            dict(plan.get("staging_deploy") or {})
+            if isinstance(plan, dict) and isinstance(plan.get("staging_deploy"), dict)
+            else {}
+        )
+        effective_global_scope_components = [
+            dict(g)
+            for g in (staging_deploy.get("global_scope_components") or [])
+            if isinstance(g, dict)
+        ]
+        has_non_code_artifacts = False
+        try:
+            ws_root_obj = workspace_root(self.data_dir, site_id, plan_id)
+            work_dir_obj = ws_root_obj / "work"
+            has_non_code_artifacts = (
+                (work_dir_obj / "page_draft.json").is_file()
+                or (work_dir_obj / "product_edits.json").is_file()
+            )
+            if not effective_global_scope_components:
+                effective_global_scope_components = _resolve_plan_global_scope_components(
+                    ws_root_obj, plan
+                )
+        except (ReviewError, OSError) as exc:
+            _LOG.debug(
+                "Global scope / artifact lookup skipped for %s (%s)",
+                plan_id,
+                type(exc).__name__,
+            )
+        return {
+            "has_non_code_artifacts": has_non_code_artifacts,
+            "global_scope_components": effective_global_scope_components,
+        }
+
     def staging_preflight(
         self,
         site_id: str,
