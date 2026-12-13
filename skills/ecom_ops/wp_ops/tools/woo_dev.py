@@ -32,6 +32,11 @@ from ecom_ops.wp_ops.tools.types import REVIEW_PLAN_RE, SLUG_RE, ToolContext, To
 from ecom_ops.wp_ops.tools.validation import error_payload, short_text
 from ecom_ops.wp_ops.tools.workspace import _safe_workspace_subfile, read_workspace_text_files
 from ecom_ops.wp_ops.tools.workspace_io import authorize_editor_site
+from ecom_ops.wp_ops.verification_policy import (
+    hold_workspace_verification_lock,
+    invalidate_acceptance_verification,
+    normalize_sha256,
+)
 from ecom_ops.wp_ops.woo_dev_engine import (
     ALL_PURCHASE_FLOW_SCENARIOS,
     COMPONENT_SCOPES,
@@ -1290,7 +1295,7 @@ def handle_render_order_confirmation(
                 "type": "array",
                 "items": {"type": "string"},
                 "maxItems": 12,
-                "description": "Valfri delmängd scenarier (standard: samtliga 10 scenarier).",
+                "description": "Valfri delmängd scenarier (standard: samtliga 10 scenarier; delmängder räknas enbart som diagnostiskt deltest).",
             },
             "currency": {"type": "string", "description": "Valutakod (t.ex. 'NOK', 'SEK', 'DKK')."},
             "locale": {"type": "string", "description": "Språk/locale (t.ex. 'nb_NO')."},
@@ -1304,9 +1309,9 @@ def handle_render_order_confirmation(
     in_extra_file_tools=True,
     plan_kind="wr",
     workspace_tool=True,
-    read_only=True,
+    read_only=False,
     untrusted_output=True,
-    parallel_safe=True,
+    parallel_safe=False,
     deep_phase=True,
     capability_group="workspace",
 )
@@ -1342,18 +1347,6 @@ def handle_test_purchase_flow(
     currency = str(raw_cur or "NOK").strip().upper()[:6]
     locale = str(raw_loc or "nb_NO").strip()[:16]
 
-    plan_row = ops.get(plan_id, site_id=site_id) or {}
-    comp_kind = str(plan_row.get("component_kind") or plan_row.get("kind") or "theme")
-    comp_slug = str(plan_row.get("component_slug") or plan_row.get("slug") or "azom-child")
-    ctx_files = _load_theme_and_plugin_context(
-        tools,
-        editor,
-        site_obj,
-        site_id=site_id,
-        actor=ctx.actor,
-        plan_id=plan_id,
-    )
-
     def _run_scenario_rt(ws_files: Any, *, mode: str, payload: Any) -> dict[str, Any]:
         return _woo_rt.execute_woo_php_runtime(
             ws_files,
@@ -1363,33 +1356,48 @@ def handle_test_purchase_flow(
             payload=payload,
         )
 
-    try:
-        res = run_purchase_flow_matrix(
-            ctx_files["theme_files"],
-            scenarios=raw_scenarios,
-            currency=currency,
-            locale=locale,
-            require_all_sections=req_all,
-            runtime_executor=_run_scenario_rt,
+    with hold_workspace_verification_lock(tools.service.data_dir, site_id, plan_id):
+        plan_row = ops.get(plan_id, site_id=site_id) or {}
+        comp_kind = str(plan_row.get("component_kind") or plan_row.get("kind") or "theme")
+        comp_slug = str(plan_row.get("component_slug") or plan_row.get("slug") or "azom-child")
+        work_sha = normalize_sha256(plan_row.get("work_sha256"))
+        ctx_files = _load_theme_and_plugin_context(
+            tools,
+            editor,
+            site_obj,
+            site_id=site_id,
+            actor=ctx.actor,
+            plan_id=plan_id,
         )
-    except ValueError as exc:
-        err = error_payload("InvalidToolArguments")
-        err["hint"] = str(exc)
-        return ToolOutput(err, site_id)
 
-    payload = _scrub_nested(tools, site_obj, res, max_len=280)
-    payload["site_id"] = site_id
-    payload["plan_id"] = plan_id
-    payload["work_sha256"] = str(plan_row.get("work_sha256") or "")
-    try:
-        ws_root = workspace_root(tools.service.data_dir, site_id, plan_id)
-        atomic_write_text(
-            ws_root / "artifacts" / "runtime_purchase_flow.json",
-            json.dumps(payload, ensure_ascii=False, indent=2),
-        )
-    except ReviewError:
-        pass
-    return ToolOutput(payload, site_id)
+        try:
+            res = run_purchase_flow_matrix(
+                ctx_files["theme_files"],
+                scenarios=raw_scenarios,
+                currency=currency,
+                locale=locale,
+                require_all_sections=req_all,
+                runtime_executor=_run_scenario_rt,
+            )
+        except ValueError as exc:
+            err = error_payload("InvalidToolArguments")
+            err["hint"] = str(exc)
+            return ToolOutput(err, site_id)
+
+        payload = _scrub_nested(tools, site_obj, res, max_len=280)
+        payload["site_id"] = site_id
+        payload["plan_id"] = plan_id
+        payload["work_sha256"] = work_sha
+        try:
+            ws_root = workspace_root(tools.service.data_dir, site_id, plan_id)
+            atomic_write_text(
+                ws_root / "artifacts" / "runtime_purchase_flow.json",
+                json.dumps(payload, ensure_ascii=False, indent=2),
+            )
+            invalidate_acceptance_verification(ws_root, trigger_artifact="runtime_purchase_flow.json")
+        except ReviewError:
+            return ToolOutput(error_payload("ReviewPlanNotFound"), site_id)
+        return ToolOutput(payload, site_id)
 
 
 @register_tool(

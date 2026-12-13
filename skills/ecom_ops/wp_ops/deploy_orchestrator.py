@@ -354,7 +354,10 @@ class DeployOrchestrator:
                         plan_id=plan_id,
                         site_id=site.id,
                     )
-                acc_gate = _check_acceptance_gate(root, work_sha256)
+                from ecom_ops.wp_ops.verification_policy import hold_workspace_verification_lock
+
+                with hold_workspace_verification_lock(self.data_dir, site_id, plan_id):
+                    acc_gate = _check_acceptance_gate(root, work_sha256)
                 if acc_gate is not None:
                     return acc_gate
                 global_comps = _resolve_plan_global_scope_components(

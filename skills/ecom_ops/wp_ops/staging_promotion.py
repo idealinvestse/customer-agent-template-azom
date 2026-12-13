@@ -593,50 +593,22 @@ def _check_acceptance_gate(
     root: Path,
     work_sha256: str,
     *,
-    require_acceptance_criteria: bool = False,
+    require_acceptance_criteria: bool | None = None,
 ) -> WpOpsResult | None:
-    """Enforce persisted acceptance verification when run or when explicitly required."""
-    acc_path = root / "artifacts" / "acceptance_verification.json"
-    if acc_path.is_symlink() or not acc_path.is_file():
-        if require_acceptance_criteria:
-            return fail_result(
-                "AcceptanceCriteriaUnmet",
-                "Acceptanskriterier har inte verifierats (kör wp_verify_acceptance_criteria före staging).",
-                executed=False,
-                blocking_reasons=["acceptance_not_verified"],
-            )
+    """Enforce server-side acceptance criteria, profile floor, and evidence-digest coherence."""
+    from ecom_ops.wp_ops.verification_policy import VerificationPolicyService
+
+    gate = VerificationPolicyService.check_promotion_gate(
+        root,
+        work_sha256,
+        require_acceptance_criteria=require_acceptance_criteria,
+    )
+    if gate is None:
         return None
-    try:
-        doc = json.loads(acc_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return fail_result(
-            "AcceptanceCriteriaUnmet",
-            "Acceptansverifiering i arbetsytan är korrupt eller oläsbar.",
-            executed=False,
-            blocking_reasons=["acceptance_unreadable"],
-        )
-    if not isinstance(doc, dict):
-        return fail_result(
-            "AcceptanceCriteriaUnmet",
-            "Acceptansverifiering saknar giltigt format.",
-            executed=False,
-            blocking_reasons=["acceptance_invalid"],
-        )
-    if str(doc.get("work_sha256") or "") != work_sha256:
-        return fail_result(
-            "AcceptanceCriteriaUnmet",
-            "Acceptansverifieringen gäller en äldre arbetsyterevision — kör om wp_verify_acceptance_criteria.",
-            executed=False,
-            blocking_reasons=["acceptance_stale_revision"],
-        )
-    if doc.get("ready_for_staging") is not True:
-        return fail_result(
-            "AcceptanceCriteriaUnmet",
-            "Alla acceptanskriterier är inte uppfyllda ännu.",
-            executed=False,
-            blocking_reasons=list(doc.get("blocking_reasons") or ["acceptance_criteria_failed"]),
-        )
-    return None
+    err_cls = str(gate.get("error_class") or "AcceptanceCriteriaUnmet")
+    msg = str(gate.get("message") or "Alla acceptanskriterier är inte uppfyllda ännu.")
+    extra = {k: v for k, v in gate.items() if k not in {"error_class", "message"}}
+    return fail_result(err_cls, msg, executed=False, **extra)
 
 
 def _staging_unprovisioned_details(
@@ -2850,7 +2822,7 @@ class StagingPromotionService:
         transport_mode: str = "auto",
         page_status: str = "publish",
         allow_status_downgrade: bool = False,
-        require_acceptance_criteria: bool = False,
+        require_acceptance_criteria: bool | None = None,
         bridge_client: WpBridgeClient | None = None,
         deploy_transport: Any = None,
         wp_client: Any = None,
@@ -2974,13 +2946,6 @@ class StagingPromotionService:
                         executed=False,
                         plan_id=plan_id,
                     )
-                acc_gate = _check_acceptance_gate(
-                    root,
-                    work_sha256,
-                    require_acceptance_criteria=require_acceptance_criteria,
-                )
-                if acc_gate is not None:
-                    return acc_gate
                 global_scope_components = _resolve_plan_global_scope_components(
                     root,
                     None,
@@ -3144,6 +3109,18 @@ class StagingPromotionService:
                             live_calls=stg_bc.is_live,
                         )
                     safety_verified = True
+
+            # Enforce server-side acceptance gate after mirror safety & preflight checks
+            from ecom_ops.wp_ops.verification_policy import hold_workspace_verification_lock
+
+            with hold_workspace_verification_lock(self.data_dir, site_id, plan_id):
+                acc_gate = _check_acceptance_gate(
+                    root,
+                    work_sha256,
+                    require_acceptance_criteria=require_acceptance_criteria,
+                )
+            if acc_gate is not None:
+                return acc_gate
 
             # Preflight entire product batch BEFORE any page/bridge dry-run or high-risk backup!
             preflight_products: list[dict[str, Any]] | None = None
@@ -3942,6 +3919,7 @@ class StagingPromotionService:
         publish_page: bool = False,
         allow_status_downgrade: bool = False,
         confirm_global_scope: bool = False,
+        require_acceptance_criteria: bool | None = None,
         bridge_client: WpBridgeClient | None = None,
         deploy_transport: Any = None,
         wp_client: Any = None,
@@ -4065,6 +4043,16 @@ class StagingPromotionService:
                 workspace_code_files = _collect_workspace_code_files(root / "work")
                 if not code_ops and page_draft is None and product_edits is None:
                     return fail_result("NoChange", "Inga deployerbara ändringar i planen.", executed=False)
+                from ecom_ops.wp_ops.verification_policy import hold_workspace_verification_lock
+
+                with hold_workspace_verification_lock(self.data_dir, site_id, plan_id):
+                    acc_gate = _check_acceptance_gate(
+                        root,
+                        work_sha256,
+                        require_acceptance_criteria=require_acceptance_criteria,
+                    )
+                if acc_gate is not None:
+                    return acc_gate
                 global_scope_components = _resolve_plan_global_scope_components(
                     root,
                     plan,

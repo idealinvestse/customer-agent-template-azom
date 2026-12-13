@@ -18,13 +18,22 @@ from ecom_ops.wp_ops.tools.types import ToolContext, ToolOutput
 from ecom_ops.wp_ops.tools.validation import error_payload, short_text
 from ecom_ops.wp_ops.tools.workspace import read_workspace_text_files
 from ecom_ops.wp_ops.tools.workspace_io import authorize_editor_site
+from ecom_ops.wp_ops.verification_policy import (
+    EVIDENCE_ARTIFACT_FILES,
+    VERIFIABLE_ACCEPTANCE_CRITERIA,
+    VerificationPolicyService,
+    classify_viewport_coverage,
+    compute_evidence_digests,
+    hold_workspace_verification_lock,
+    invalidate_acceptance_verification,
+    normalize_sha256,
+    resolve_verification_profile,
+)
 from ecom_ops.wp_ops.woo_dev_engine import (
     ALL_PURCHASE_FLOW_SCENARIOS,
     COMPONENT_SCOPES,
-    DEFAULT_ACCEPTANCE_CRITERIA,
     analyze_deploy_coverage,
     build_synthetic_order_fixture,
-    evaluate_acceptance_criteria,
     render_order_confirmation_sandbox,
     resolve_render_context,
     verify_change_scope,
@@ -134,8 +143,9 @@ def _read_artifact_json(ws_root: Path, rel_path: str, *, expected_work_sha: str 
     if not isinstance(parsed, dict):
         return None
     if expected_work_sha:
-        sha = str(parsed.get("work_sha256") or "")
-        if sha and sha != expected_work_sha:
+        norm_expected = normalize_sha256(expected_work_sha)
+        norm_art = normalize_sha256(parsed.get("work_sha256"))
+        if not norm_expected or not norm_art or norm_art != norm_expected:
             return None
     return parsed
 
@@ -146,6 +156,8 @@ def _write_artifact_json(ws_root: Path, rel_path: str, payload: dict[str, Any]) 
     if base not in target.parents or target.is_symlink():
         raise ReviewError("PathRejected")
     atomic_write_text(target, json.dumps(payload, ensure_ascii=False, indent=2))
+    if target.name in EVIDENCE_ARTIFACT_FILES:
+        invalidate_acceptance_verification(ws_root, trigger_artifact=target.name)
 
 
 def _load_plan_context(tools: Any, editor: Any, site_obj: Any, *, site_id: str, plan_id: str, actor: str) -> dict[str, Any]:
@@ -474,7 +486,8 @@ def handle_runtime_create_order(
         )
 
     oid = int(fixture["order_id"])
-    _write_artifact_json(ws_root, f"artifacts/runtime_orders/{oid}.json", fixture)
+    with hold_workspace_verification_lock(tools.service.data_dir, site_id, plan_id):
+        _write_artifact_json(ws_root, f"artifacts/runtime_orders/{oid}.json", fixture)
     return ToolOutput(
         _scrub(
             tools,
@@ -520,9 +533,9 @@ def handle_runtime_create_order(
     in_extra_file_tools=True,
     plan_kind="wr",
     workspace_tool=True,
-    read_only=True,
+    read_only=False,
     untrusted_output=True,
-    parallel_safe=True,
+    parallel_safe=False,
     deep_phase=True,
     capability_group="workspace",
 )
@@ -555,44 +568,49 @@ def handle_runtime_render_confirmation(
             err["hint"] = str(exc)
             return ToolOutput(err, site_id)
 
-    ctx_files = _load_plan_context(tools, editor, site_obj, site_id=site_id, plan_id=plan_id, actor=ctx.actor)
-    catalog = _lookup_catalog_products(tools, site_id)
-    rt_res = _woo_rt.execute_woo_php_runtime(
-        ctx_files["theme_files"],
-        mode="render_confirmation",
-        component_kind=str(plan_row.get("component_kind") or plan_row.get("kind") or "theme"),
-        component_slug=str(plan_row.get("component_slug") or plan_row.get("slug") or ctx_files["theme_slug"] or "azom-child"),
-        payload={"fixture": fixture, "catalog_products": catalog},
-    )
-    rendered = render_order_confirmation_sandbox(
-        ctx_files["theme_files"],
-        fixture,
-        viewport="both",
-        require_all_sections=req_all,
-        runtime_result=rt_res,
-    )
-    if rendered.get("runtime_executed") and rendered.get("rendered_html"):
-        atomic_write_text(ws_root / "artifacts" / "runtime_last_confirmation.html", str(rendered["rendered_html"]))
-        _write_artifact_json(
-            ws_root,
-            "artifacts/stage_evidence_preview.json",
-            {
-                "evidence_source": "sandbox_runtime",
-                "render_verified": True,
-                "work_sha256": str(plan_row.get("work_sha256") or ""),
-                "html": str(rendered["rendered_html"])[:24000],
-                "html_sha256": str(rendered.get("rendered_sha256") or ""),
-                "template_sha256": str(plan_row.get("work_sha256") or ""),
-                "status": "rendered",
-            },
+    with hold_workspace_verification_lock(tools.service.data_dir, site_id, plan_id):
+        work_sha = normalize_sha256(plan_row.get("work_sha256"))
+        ctx_files = _load_plan_context(tools, editor, site_obj, site_id=site_id, plan_id=plan_id, actor=ctx.actor)
+        catalog = _lookup_catalog_products(tools, site_id)
+        rt_res = _woo_rt.execute_woo_php_runtime(
+            ctx_files["theme_files"],
+            mode="render_confirmation",
+            component_kind=str(plan_row.get("component_kind") or plan_row.get("kind") or "theme"),
+            component_slug=str(plan_row.get("component_slug") or plan_row.get("slug") or ctx_files["theme_slug"] or "azom-child"),
+            payload={"fixture": fixture, "catalog_products": catalog},
         )
-    rendered["rendered_html"] = tools._scrub_bounded(site_obj, rendered.get("rendered_html") or "", max_len=2400)
-    payload = _scrub(tools, site_obj, rendered, max_len=280)
-    payload["ok"] = True
-    payload["site_id"] = site_id
-    payload["plan_id"] = plan_id
-    payload["work_sha256"] = str(plan_row.get("work_sha256") or "")
-    return ToolOutput(payload, site_id)
+        rendered = render_order_confirmation_sandbox(
+            ctx_files["theme_files"],
+            fixture,
+            viewport="both",
+            require_all_sections=req_all,
+            runtime_result=rt_res,
+        )
+        if rendered.get("runtime_executed") and rendered.get("rendered_html"):
+            atomic_write_text(ws_root / "artifacts" / "runtime_last_confirmation.html", str(rendered["rendered_html"]))
+            _write_artifact_json(
+                ws_root,
+                "artifacts/stage_evidence_preview.json",
+                {
+                    "evidence_source": "sandbox_runtime",
+                    "render_verified": True,
+                    "work_sha256": work_sha,
+                    "html": str(rendered["rendered_html"])[:24000],
+                    "html_sha256": str(rendered.get("rendered_sha256") or ""),
+                    "template_sha256": work_sha,
+                    "status": "rendered",
+                },
+            )
+        rendered_copy = dict(rendered)
+        rendered_copy["rendered_html"] = tools._scrub_bounded(site_obj, rendered.get("rendered_html") or "", max_len=2400)
+        payload = _scrub(tools, site_obj, rendered_copy, max_len=280)
+        payload["ok"] = True
+        payload["site_id"] = site_id
+        payload["plan_id"] = plan_id
+        payload["work_sha256"] = work_sha
+        confirm_art = {k: v for k, v in payload.items() if k != "rendered_html"}
+        _write_artifact_json(ws_root, "artifacts/runtime_order_confirmation.json", confirm_art)
+        return ToolOutput(payload, site_id)
 
 
 @register_tool(
@@ -619,9 +637,9 @@ def handle_runtime_render_confirmation(
     in_extra_file_tools=True,
     plan_kind="wr",
     workspace_tool=True,
-    read_only=True,
+    read_only=False,
     untrusted_output=True,
-    parallel_safe=True,
+    parallel_safe=False,
     deep_phase=True,
     capability_group="workspace",
 )
@@ -661,57 +679,58 @@ def handle_runtime_test_product(
         )
     )
 
-    ctx_files = _load_plan_context(tools, editor, site_obj, site_id=site_id, plan_id=plan_id, actor=ctx.actor)
-    rt = _woo_rt.execute_woo_php_runtime(
-        ctx_files["theme_files"],
-        mode="test_product",
-        component_kind=str(plan_row.get("component_kind") or plan_row.get("kind") or "theme"),
-        component_slug=str(plan_row.get("component_slug") or plan_row.get("slug") or ctx_files["theme_slug"] or "azom-child"),
-        payload={
-            "target_product": target_spec,
-            "control_product": ctrl_spec,
-            "catalog_products": catalog,
-        },
-    )
-    work_sha = str(plan_row.get("work_sha256") or "")
-    target_render = dict(rt.get("target_render") or {}) if isinstance(rt.get("target_render"), dict) else {}
-    ctrl_render = dict(rt.get("control_render") or {}) if isinstance(rt.get("control_render"), dict) else {}
+    with hold_workspace_verification_lock(tools.service.data_dir, site_id, plan_id):
+        ctx_files = _load_plan_context(tools, editor, site_obj, site_id=site_id, plan_id=plan_id, actor=ctx.actor)
+        rt = _woo_rt.execute_woo_php_runtime(
+            ctx_files["theme_files"],
+            mode="test_product",
+            component_kind=str(plan_row.get("component_kind") or plan_row.get("kind") or "theme"),
+            component_slug=str(plan_row.get("component_slug") or plan_row.get("slug") or ctx_files["theme_slug"] or "azom-child"),
+            payload={
+                "target_product": target_spec,
+                "control_product": ctrl_spec,
+                "catalog_products": catalog,
+            },
+        )
+        work_sha = normalize_sha256(plan_row.get("work_sha256"))
+        target_render = dict(rt.get("target_render") or {}) if isinstance(rt.get("target_render"), dict) else {}
+        ctrl_render = dict(rt.get("control_render") or {}) if isinstance(rt.get("control_render"), dict) else {}
 
-    mismatches: list[str] = []
-    if rt.get("runtime_executed"):
-        exp_btn = str(arguments.get("expected_button_text") or "").strip()
-        if exp_btn and exp_btn not in str(target_render.get("single_button_text") or ""):
-            mismatches.append(f"expected_button_text_mismatch:{exp_btn}")
-        exp_txt = str(arguments.get("expected_text") or "").strip()
-        if exp_txt and exp_txt not in str(target_render.get("rendered_html") or ""):
-            mismatches.append(f"expected_text_missing:{exp_txt}")
-        if rt.get("php_errors"):
-            mismatches.append("php_runtime_error")
-    else:
-        mismatches.append(str(rt.get("reason") or "runtime_unavailable"))
+        mismatches: list[str] = []
+        if rt.get("runtime_executed"):
+            exp_btn = str(arguments.get("expected_button_text") or "").strip()
+            if exp_btn and exp_btn not in str(target_render.get("single_button_text") or ""):
+                mismatches.append(f"expected_button_text_mismatch:{exp_btn}")
+            exp_txt = str(arguments.get("expected_text") or "").strip()
+            if exp_txt and exp_txt not in str(target_render.get("rendered_html") or ""):
+                mismatches.append(f"expected_text_missing:{exp_txt}")
+            if rt.get("php_errors"):
+                mismatches.append("php_runtime_error")
+        else:
+            mismatches.append(str(rt.get("reason") or "runtime_unavailable"))
 
-    out_payload = _scrub(
-        tools,
-        site_obj,
-        {
-            "ok": True,
-            "passed": bool(rt.get("runtime_executed")) and len(mismatches) == 0,
-            "runtime_executed": bool(rt.get("runtime_executed")),
-            "evidence_class": str(rt.get("evidence_class") or "static_precheck"),
-            "availability": rt.get("availability"),
-            "reason": rt.get("reason") or "",
-            "site_id": site_id,
-            "plan_id": plan_id,
-            "work_sha256": work_sha,
-            "target_render": target_render,
-            "control_render": ctrl_render,
-            "mismatches": mismatches,
-            "php_errors": list(rt.get("php_errors") or ()),
-        },
-        max_len=360,
-    )
-    _write_artifact_json(ws_root, "artifacts/runtime_product_test.json", out_payload)
-    return ToolOutput(out_payload, site_id)
+        out_payload = _scrub(
+            tools,
+            site_obj,
+            {
+                "ok": True,
+                "passed": bool(rt.get("runtime_executed")) and len(mismatches) == 0,
+                "runtime_executed": bool(rt.get("runtime_executed")),
+                "evidence_class": str(rt.get("evidence_class") or "static_precheck"),
+                "availability": rt.get("availability"),
+                "reason": rt.get("reason") or "",
+                "site_id": site_id,
+                "plan_id": plan_id,
+                "work_sha256": work_sha,
+                "target_render": target_render,
+                "control_render": ctrl_render,
+                "mismatches": mismatches,
+                "php_errors": list(rt.get("php_errors") or ()),
+            },
+            max_len=360,
+        )
+        _write_artifact_json(ws_root, "artifacts/runtime_product_test.json", out_payload)
+        return ToolOutput(out_payload, site_id)
 
 
 @register_tool(
@@ -748,9 +767,9 @@ def handle_runtime_test_product(
     in_extra_file_tools=True,
     plan_kind="wr",
     workspace_tool=True,
-    read_only=True,
+    read_only=False,
     untrusted_output=True,
-    parallel_safe=True,
+    parallel_safe=False,
     deep_phase=True,
     capability_group="workspace",
 )
@@ -772,52 +791,57 @@ def handle_browser_interact(
     if interactions is not None and (not isinstance(interactions, list) or not all(isinstance(i, dict) for i in interactions)):
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
 
-    ws_files, _ = read_workspace_text_files(tools, site_id, plan_id, site_obj=site_obj)
-    html_src = arguments.get("html")
-    if html_src is not None and not isinstance(html_src, str):
-        return ToolOutput(error_payload("InvalidToolArguments"), site_id)
-    if not html_src:
-        conf_file = ws_root / "artifacts" / "runtime_last_confirmation.html"
-        if conf_file.is_file() and not conf_file.is_symlink():
-            html_src = conf_file.read_text(encoding="utf-8", errors="replace")
-        else:
-            html_parts = [v for k, v in sorted(ws_files.items()) if k.lower().endswith(".html")]
-            if not html_parts and isinstance(ws_files.get("page_draft.json"), str):
-                try:
-                    pd = json.loads(ws_files["page_draft.json"])
-                    if isinstance(pd, dict) and pd.get("body_html"):
-                        html_parts.append(str(pd["body_html"]))
-                except json.JSONDecodeError:
-                    pass
-            html_src = "\n".join(html_parts)
-    if not str(html_src or "").strip():
-        err = error_payload("HtmlMissing")
-        err["hint"] = "Ingen renderad HTML finns att testa — kör wc_runtime_render_confirmation eller skicka html."
-        return ToolOutput(err, site_id)
-    if contains_real_pii(html_src):
-        return ToolOutput(error_payload("RealPiiRefused"), site_id)
+    with hold_workspace_verification_lock(tools.service.data_dir, site_id, plan_id):
+        ws_files, _ = read_workspace_text_files(tools, site_id, plan_id, site_obj=site_obj)
+        html_src = arguments.get("html")
+        if html_src is not None and not isinstance(html_src, str):
+            return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+        if not html_src:
+            conf_file = ws_root / "artifacts" / "runtime_last_confirmation.html"
+            if conf_file.is_file() and not conf_file.is_symlink():
+                html_src = conf_file.read_text(encoding="utf-8", errors="replace")
+            else:
+                html_parts = [v for k, v in sorted(ws_files.items()) if k.lower().endswith(".html")]
+                if not html_parts and isinstance(ws_files.get("page_draft.json"), str):
+                    try:
+                        pd = json.loads(ws_files["page_draft.json"])
+                        if isinstance(pd, dict) and pd.get("body_html"):
+                            html_parts.append(str(pd["body_html"]))
+                    except json.JSONDecodeError:
+                        pd = None
+                html_src = "\n".join(html_parts)
+        if not str(html_src or "").strip():
+            err = error_payload("HtmlMissing")
+            err["hint"] = "Ingen renderad HTML finns att testa — kör wc_runtime_render_confirmation eller skicka html."
+            return ToolOutput(err, site_id)
+        if contains_real_pii(html_src):
+            return ToolOutput(error_payload("RealPiiRefused"), site_id)
 
-    css_src = arguments.get("css")
-    if css_src is not None and not isinstance(css_src, str):
-        return ToolOutput(error_payload("InvalidToolArguments"), site_id)
-    if css_src is None:
-        css_src = "\n".join(v for k, v in sorted(ws_files.items()) if k.lower().endswith(".css"))
+        css_src = arguments.get("css")
+        if css_src is not None and not isinstance(css_src, str):
+            return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+        if css_src is None:
+            css_src = "\n".join(v for k, v in sorted(ws_files.items()) if k.lower().endswith(".css"))
 
-    audit = _woo_rt.run_sandbox_browser_audit(
-        str(html_src),
-        ws_root / "artifacts",
-        label=raw_label,
-        viewports=viewports,
-        interactions=interactions,
-        css_text=str(css_src or ""),
-    )
-    work_sha = str(plan_row.get("work_sha256") or "")
-    payload = _scrub(tools, site_obj, dict(audit), max_len=280)
-    payload["site_id"] = site_id
-    payload["plan_id"] = plan_id
-    payload["work_sha256"] = work_sha
-    _write_artifact_json(ws_root, "artifacts/runtime_browser_audit.json", payload)
-    return ToolOutput(payload, site_id)
+        audit = _woo_rt.run_sandbox_browser_audit(
+            str(html_src),
+            ws_root / "artifacts",
+            label=raw_label,
+            viewports=viewports,
+            interactions=interactions,
+            css_text=str(css_src or ""),
+        )
+        work_sha = normalize_sha256(plan_row.get("work_sha256"))
+        payload = _scrub(tools, site_obj, dict(audit), max_len=280)
+        vp_cov = classify_viewport_coverage(payload)
+        payload["covered_viewport_classes"] = vp_cov["covered_classes"]
+        payload["missing_viewport_classes"] = vp_cov["missing_classes"]
+        payload["full_responsive_coverage"] = vp_cov["full_responsive_coverage"]
+        payload["site_id"] = site_id
+        payload["plan_id"] = plan_id
+        payload["work_sha256"] = work_sha
+        _write_artifact_json(ws_root, "artifacts/runtime_browser_audit.json", payload)
+        return ToolOutput(payload, site_id)
 
 
 @register_tool(
@@ -901,7 +925,7 @@ def handle_browser_console(
 @register_tool(
     name="wp_visual_regression",
     group="workspace",
-    label="Jämför verkliga PNG-skärmdumpar pixel för pixel",
+    label="Jämför verkliga PNG-skärmdumpar pixel för pixel (enskild eller multi-vyport)",
     short_label="Visuell regression",
     schema={
         "type": "object",
@@ -910,9 +934,17 @@ def handle_browser_console(
             "plan_id": {"type": "string", "description": "Arbetsyte-ID 'wr-<12 hextecken>'."},
             "baseline_screenshot": {"type": "string", "description": "PNG-filnamn i arbetsytans artifacts/ som baslinje."},
             "candidate_screenshot": {"type": "string", "description": "PNG-filnamn i arbetsytans artifacts/ som kandidat."},
+            "baseline_label": {"type": "string", "description": "Alternativt skärmdumpsprefix för multi-vyport (t.ex. 'before')."},
+            "candidate_label": {"type": "string", "description": "Alternativt skärmdumpsprefix för multi-vyport (t.ex. 'after')."},
+            "viewports": {
+                "type": "array",
+                "items": {"type": "string"},
+                "maxItems": 6,
+                "description": "Vyportar för multi-vyport-jämförelse (standard: samtliga 6 vyportar).",
+            },
             "max_diff_ratio": {"type": "number", "minimum": 0, "maximum": 1, "description": "Max tillåten pixelavvikelse (0.0–1.0, standard 0.01)."},
         },
-        "required": ["plan_id", "baseline_screenshot", "candidate_screenshot"],
+        "required": ["plan_id"],
         "additionalProperties": False,
     },
     outcome=_visual_reg_outcome,
@@ -920,9 +952,9 @@ def handle_browser_console(
     in_extra_file_tools=True,
     plan_kind="wr",
     workspace_tool=True,
-    read_only=True,
+    read_only=False,
     untrusted_output=True,
-    parallel_safe=True,
+    parallel_safe=False,
     deep_phase=True,
     capability_group="workspace",
 )
@@ -932,32 +964,71 @@ def handle_visual_regression(
     resolved = _resolve_plan_and_root(tools, ctx, arguments, ops=ops, write=False)
     if isinstance(resolved, ToolOutput):
         return resolved
-    site_id, _editor, site_obj, plan_id, _plan_row, ws_root = resolved
+    site_id, _editor, site_obj, plan_id, plan_row, ws_root = resolved
 
-    base_rel = str(arguments.get("baseline_screenshot") or "").strip().replace("\\", "/")
-    cand_rel = str(arguments.get("candidate_screenshot") or "").strip().replace("\\", "/")
-    for rel in (base_rel, cand_rel):
-        if _SAFE_IMG_REL_RE.fullmatch(rel) is None or ".." in rel:
-            return ToolOutput(error_payload("InvalidFileTarget"), site_id)
-    art_dir = (ws_root / "artifacts").resolve()
-    base_name = base_rel[len("artifacts/") :] if base_rel.startswith("artifacts/") else base_rel
-    cand_name = cand_rel[len("artifacts/") :] if cand_rel.startswith("artifacts/") else cand_rel
     max_ratio = arguments.get("max_diff_ratio", 0.01)
     if isinstance(max_ratio, bool) or not isinstance(max_ratio, (int, float)):
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
-    try:
-        cmp_res = _woo_rt.compare_png_visual_regression(
-            art_dir / base_name,
-            art_dir / cand_name,
-            allowed_dir=art_dir,
-            max_diff_ratio=float(max_ratio),
-        )
-    except ReviewError as exc:
-        return ToolOutput(error_payload(exc.error_class), site_id)
-    payload = _scrub(tools, site_obj, cmp_res, max_len=240)
-    payload["site_id"] = site_id
-    payload["plan_id"] = plan_id
-    return ToolOutput(payload, site_id)
+
+    base_rel = str(arguments.get("baseline_screenshot") or "").strip().replace("\\", "/")
+    cand_rel = str(arguments.get("candidate_screenshot") or "").strip().replace("\\", "/")
+    base_label = str(arguments.get("baseline_label") or "").strip().lower()
+    cand_label = str(arguments.get("candidate_label") or "").strip().lower()
+    art_dir = (ws_root / "artifacts").resolve()
+    work_sha = normalize_sha256(plan_row.get("work_sha256"))
+
+    if base_label or cand_label:
+        if _LABEL_RE.fullmatch(base_label) is None or _LABEL_RE.fullmatch(cand_label) is None:
+            return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+        if base_label == cand_label:
+            return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+        vps = arguments.get("viewports")
+        if vps is not None and (not isinstance(vps, list) or not all(isinstance(v, str) for v in vps)):
+            return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+        with hold_workspace_verification_lock(tools.service.data_dir, site_id, plan_id):
+            try:
+                cmp_res = _woo_rt.compare_multi_viewport_visual_regression(
+                    art_dir,
+                    baseline_label=base_label,
+                    candidate_label=cand_label,
+                    viewports=vps,
+                    max_diff_ratio=float(max_ratio),
+                )
+            except ReviewError as exc:
+                return ToolOutput(error_payload(exc.error_class), site_id)
+            payload = _scrub(tools, site_obj, cmp_res, max_len=240)
+            payload["site_id"] = site_id
+            payload["plan_id"] = plan_id
+            payload["work_sha256"] = work_sha
+            _write_artifact_json(ws_root, "artifacts/runtime_visual_regression.json", payload)
+            return ToolOutput(payload, site_id)
+
+    if not base_rel or not cand_rel:
+        err = error_payload("InvalidToolArguments")
+        err["hint"] = "Ange antingen baseline_screenshot + candidate_screenshot eller baseline_label + candidate_label."
+        return ToolOutput(err, site_id)
+    for rel in (base_rel, cand_rel):
+        if _SAFE_IMG_REL_RE.fullmatch(rel) is None or ".." in rel:
+            return ToolOutput(error_payload("InvalidFileTarget"), site_id)
+    base_name = base_rel[len("artifacts/") :] if base_rel.startswith("artifacts/") else base_rel
+    cand_name = cand_rel[len("artifacts/") :] if cand_rel.startswith("artifacts/") else cand_rel
+    with hold_workspace_verification_lock(tools.service.data_dir, site_id, plan_id):
+        try:
+            cmp_res = _woo_rt.compare_png_visual_regression(
+                art_dir / base_name,
+                art_dir / cand_name,
+                allowed_dir=art_dir,
+                max_diff_ratio=float(max_ratio),
+            )
+        except ReviewError as exc:
+            return ToolOutput(error_payload(exc.error_class), site_id)
+        payload = _scrub(tools, site_obj, cmp_res, max_len=240)
+        payload["passed"] = bool(payload.get("ok"))
+        payload["site_id"] = site_id
+        payload["plan_id"] = plan_id
+        payload["work_sha256"] = work_sha
+        _write_artifact_json(ws_root, "artifacts/runtime_visual_regression.json", payload)
+        return ToolOutput(payload, site_id)
 
 
 @register_tool(
@@ -1002,9 +1073,9 @@ def handle_visual_regression(
     in_extra_file_tools=True,
     plan_kind="wr",
     workspace_tool=True,
-    read_only=True,
+    read_only=False,
     untrusted_output=True,
-    parallel_safe=True,
+    parallel_safe=False,
     deep_phase=True,
     capability_group="workspace",
 )
@@ -1016,23 +1087,24 @@ def handle_verify_change_scope(
         return resolved
     site_id, _editor, site_obj, plan_id, plan_row, ws_root = resolved
 
-    ws_files, _ = read_workspace_text_files(tools, site_id, plan_id, site_obj=site_obj)
-    work_sha = str(plan_row.get("work_sha256") or "")
-    rt_prod = _read_artifact_json(ws_root, "artifacts/runtime_product_test.json", expected_work_sha=work_sha)
-    res = verify_change_scope(
-        ws_files,
-        intended_scope=arguments.get("intended_scope"),
-        intended_product_ids=arguments.get("intended_product_ids"),
-        intended_variation_ids=arguments.get("intended_variation_ids"),
-        intended_category_slugs=arguments.get("intended_category_slugs"),
-        runtime_product_result=rt_prod,
-    )
-    payload = _scrub(tools, site_obj, res, max_len=240)
-    payload["site_id"] = site_id
-    payload["plan_id"] = plan_id
-    payload["work_sha256"] = work_sha
-    _write_artifact_json(ws_root, "artifacts/runtime_scope_check.json", payload)
-    return ToolOutput(payload, site_id)
+    with hold_workspace_verification_lock(tools.service.data_dir, site_id, plan_id):
+        ws_files, _ = read_workspace_text_files(tools, site_id, plan_id, site_obj=site_obj)
+        work_sha = normalize_sha256(plan_row.get("work_sha256"))
+        rt_prod = _read_artifact_json(ws_root, "artifacts/runtime_product_test.json", expected_work_sha=work_sha)
+        res = verify_change_scope(
+            ws_files,
+            intended_scope=arguments.get("intended_scope"),
+            intended_product_ids=arguments.get("intended_product_ids"),
+            intended_variation_ids=arguments.get("intended_variation_ids"),
+            intended_category_slugs=arguments.get("intended_category_slugs"),
+            runtime_product_result=rt_prod,
+        )
+        payload = _scrub(tools, site_obj, res, max_len=240)
+        payload["site_id"] = site_id
+        payload["plan_id"] = plan_id
+        payload["work_sha256"] = work_sha
+        _write_artifact_json(ws_root, "artifacts/runtime_scope_check.json", payload)
+        return ToolOutput(payload, site_id)
 
 
 @register_tool(
@@ -1049,7 +1121,19 @@ def handle_verify_change_scope(
                 "type": "array",
                 "items": {"type": "string"},
                 "maxItems": 16,
-                "description": f"Kriterier att verifiera (standard: {', '.join(DEFAULT_ACCEPTANCE_CRITERIA)}).",
+                "description": (
+                    "Tilläggskriterier utöver arbetsytans obligatoriska verifieringsprofil "
+                    f"(tillåtna: {', '.join(sorted(VERIFIABLE_ACCEPTANCE_CRITERIA))})."
+                ),
+            },
+            "mode": {
+                "type": "string",
+                "enum": ["verify_and_persist", "inspect_only"],
+                "description": "'verify_and_persist' sparar digest-bunden acceptansrapport; 'inspect_only' läser status utan att skriva.",
+            },
+            "persist": {
+                "type": "boolean",
+                "description": "False för ren skrivskyddad utvärdering utan att spara artifacts/acceptance_verification.json.",
             },
         },
         "required": ["plan_id"],
@@ -1060,9 +1144,9 @@ def handle_verify_change_scope(
     in_extra_file_tools=True,
     plan_kind="wr",
     workspace_tool=True,
-    read_only=True,
+    read_only=False,
     untrusted_output=True,
-    parallel_safe=True,
+    parallel_safe=False,
     deep_phase=True,
     capability_group="workspace",
 )
@@ -1079,35 +1163,60 @@ def handle_verify_acceptance_criteria(
         not isinstance(raw_criteria, list) or not all(isinstance(c, str) for c in raw_criteria)
     ):
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
-    work_sha = str(plan_row.get("work_sha256") or "")
-    ws_files, _ = read_workspace_text_files(tools, site_id, plan_id, site_obj=site_obj)
-    page_draft, product_edits = _parse_json_ws_files(ws_files)
+    mode = str(arguments.get("mode") or "verify_and_persist").strip().lower()
+    if mode not in {"verify_and_persist", "inspect_only"}:
+        return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+    persist_arg = arguments.get("persist", True)
+    if type(persist_arg) is not bool:
+        return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+    should_persist = bool(persist_arg and mode != "inspect_only")
 
-    rt_prod = _read_artifact_json(ws_root, "artifacts/runtime_product_test.json", expected_work_sha=work_sha)
-    pf_res = _read_artifact_json(ws_root, "artifacts/runtime_purchase_flow.json", expected_work_sha=work_sha)
-    br_res = _read_artifact_json(ws_root, "artifacts/runtime_browser_audit.json", expected_work_sha=work_sha)
-    sc_res = _read_artifact_json(ws_root, "artifacts/runtime_scope_check.json", expected_work_sha=work_sha)
-    deploy_cov = analyze_deploy_coverage(
-        ws_files,
-        page_draft=page_draft,
-        product_edits=product_edits,
-        work_sha256=work_sha,
-        runtime_product_results=rt_prod,
-    )
-    evaluated = evaluate_acceptance_criteria(
-        criteria=raw_criteria,
-        work_sha256=work_sha,
-        workspace_files=ws_files,
-        deploy_coverage=deploy_cov,
-        purchase_flow_result=pf_res,
-        browser_audit_result=br_res,
-        scope_result=sc_res,
-    )
-    payload = _scrub(tools, site_obj, evaluated, max_len=240)
-    payload["site_id"] = site_id
-    payload["plan_id"] = plan_id
-    _write_artifact_json(ws_root, "artifacts/acceptance_verification.json", payload)
-    return ToolOutput(payload, site_id)
+    with hold_workspace_verification_lock(tools.service.data_dir, site_id, plan_id):
+        work_sha = normalize_sha256(plan_row.get("work_sha256"))
+        ws_files, _ = read_workspace_text_files(tools, site_id, plan_id, site_obj=site_obj)
+        page_draft, product_edits = _parse_json_ws_files(ws_files)
+
+        rt_prod = _read_artifact_json(ws_root, "artifacts/runtime_product_test.json", expected_work_sha=work_sha)
+        pf_res = _read_artifact_json(ws_root, "artifacts/runtime_purchase_flow.json", expected_work_sha=work_sha)
+        conf_res = _read_artifact_json(ws_root, "artifacts/runtime_order_confirmation.json", expected_work_sha=work_sha)
+        br_res = _read_artifact_json(ws_root, "artifacts/runtime_browser_audit.json", expected_work_sha=work_sha)
+        vr_res = _read_artifact_json(ws_root, "artifacts/runtime_visual_regression.json", expected_work_sha=work_sha)
+        sc_res = _read_artifact_json(ws_root, "artifacts/runtime_scope_check.json", expected_work_sha=work_sha)
+        deploy_cov = analyze_deploy_coverage(
+            ws_files,
+            page_draft=page_draft,
+            product_edits=product_edits,
+            work_sha256=work_sha,
+            runtime_product_results=rt_prod,
+        )
+        evaluated = VerificationPolicyService.evaluate(
+            criteria=raw_criteria,
+            work_sha256=work_sha,
+            workspace_files=ws_files,
+            ws_root=ws_root,
+            page_draft=page_draft,
+            product_edits=product_edits,
+            deploy_coverage=deploy_cov,
+            purchase_flow_result=pf_res,
+            confirmation_render_result=conf_res,
+            product_test_result=rt_prod,
+            browser_audit_result=br_res,
+            visual_regression_result=vr_res,
+            scope_result=sc_res,
+            enforce_profile_floor=True,
+        )
+        ev_digests, ev_bundle = compute_evidence_digests(ws_root)
+        payload = _scrub(tools, site_obj, evaluated, max_len=240)
+        payload["site_id"] = site_id
+        payload["plan_id"] = plan_id
+        payload["mode"] = "verify_and_persist" if should_persist else "inspect_only"
+        payload["persisted"] = should_persist
+        payload["invalidated"] = False
+        payload["evidence_digests"] = ev_digests
+        payload["evidence_bundle_sha256"] = ev_bundle
+        if should_persist:
+            _write_artifact_json(ws_root, "artifacts/acceptance_verification.json", payload)
+        return ToolOutput(payload, site_id)
 
 
 @register_tool(
@@ -1205,6 +1314,12 @@ def handle_runtime_diagnose(
             root_causes.append({"layer": "deploy_coverage", "rule": str(br), "path": "product_edits.json", "detail": "Ändring saknar bunden kod/hook"})
         next_actions.append("Koppla obundna fält och eventuella okopplade inc/*.php-moduler via functions.php.")
 
+    profile_info = resolve_verification_profile(
+        ws_root=ws_root,
+        workspace_files=ws_files,
+        page_draft=page_draft,
+        product_edits=product_edits,
+    )
     payload = _scrub(
         tools,
         site_obj,
@@ -1213,7 +1328,9 @@ def handle_runtime_diagnose(
             "clean": len(root_causes) == 0,
             "site_id": site_id,
             "plan_id": plan_id,
-            "work_sha256": work_sha,
+            "work_sha256": normalize_sha256(work_sha),
+            "verification_profile": profile_info["profile_id"],
+            "mandatory_criteria": profile_info["mandatory_criteria"],
             "root_causes": root_causes[:30],
             "next_actions": list(dict.fromkeys(next_actions))[:12],
         },
@@ -1259,7 +1376,8 @@ def handle_runtime_reset(
     clear_all = arguments.get("clear_artifacts", False)
     if type(clear_all) is not bool:
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
-    res = _woo_rt.reset_plan_runtime(ws_root, clear_artifacts=clear_all)
+    with hold_workspace_verification_lock(tools.service.data_dir, site_id, plan_id):
+        res = _woo_rt.reset_plan_runtime(ws_root, clear_artifacts=clear_all)
     res["site_id"] = site_id
     res["plan_id"] = plan_id
     return ToolOutput(res, site_id)

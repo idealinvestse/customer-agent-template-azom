@@ -70,8 +70,8 @@ def test_tool_registry_invariant_counts_preserved() -> None:
     assert sum(1 for spec in TOOL_REGISTRY.values() if spec.expose_to_llm) == 112
     assert len(ALL_FILE_TOOLS) == 105
     assert len(WP_TOOL_NAMES) == 18
-    assert len(PARALLEL_SAFE_TOOLS) == 73
-    assert len(READ_ONLY_TOOLS) == 73
+    assert len(PARALLEL_SAFE_TOOLS) == 66
+    assert len(READ_ONLY_TOOLS) == 66
     assert len(PLAYBOOK_TOPICS) == 27
     assert not any(name.startswith("fe-") for name in TOOL_REGISTRY)
 

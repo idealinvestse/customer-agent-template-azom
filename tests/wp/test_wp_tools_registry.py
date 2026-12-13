@@ -62,8 +62,19 @@ def test_registry_completeness_and_derived_sets() -> None:
     assert len(TOOL_CAPABILITIES["fe_plan"]) == 3
     assert len(WORKSPACE_TOOLS) == 36
     assert len(WORKSPACE_MUTATING_TOOLS) == 12
-    assert len(READ_ONLY_TOOLS) == 73
-    assert len(PARALLEL_SAFE_TOOLS) == 73
+    assert len(READ_ONLY_TOOLS) == 66
+    assert len(PARALLEL_SAFE_TOOLS) == 66
+    artifact_writing_verifiers = {
+        "wc_test_purchase_flow",
+        "wc_runtime_render_confirmation",
+        "wc_runtime_test_product",
+        "wp_browser_interact",
+        "wp_visual_regression",
+        "wp_verify_change_scope",
+        "wp_verify_acceptance_criteria",
+    }
+    assert artifact_writing_verifiers.isdisjoint(READ_ONLY_TOOLS)
+    assert artifact_writing_verifiers.isdisjoint(PARALLEL_SAFE_TOOLS)
     assert "wp_staging_status" in READ_ONLY_TOOLS
     assert "wp_staging_status" in PARALLEL_SAFE_TOOLS
     assert "wp_vps_health" in READ_ONLY_TOOLS

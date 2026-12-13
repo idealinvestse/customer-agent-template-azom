@@ -1140,11 +1140,20 @@ def _handle_wpreview_stg_push(
         if artifact_kinds:
             lines.append(f"Artifakter: {', '.join(str(k) for k in artifact_kinds)}")
         ops_svc = WpOpsService()
+        ops_data_dir = getattr(ops_svc, "data_dir", None)
         lines.extend(
             _workspace_product_callout_lines(
                 site_id,
                 plan_id,
-                data_dir=getattr(ops_svc, "data_dir", None),
+                data_dir=ops_data_dir,
+            )
+        )
+        lines.extend(
+            _workspace_verification_summary_lines(
+                site_id,
+                plan_id,
+                work_sha256=work_sha,
+                data_dir=ops_data_dir,
             )
         )
         try:
@@ -1230,6 +1239,15 @@ def _handle_wpreview_stg_push(
         msg = f"{msg}\nSaknade miljövariabler: {', '.join(missing_env)}"
     if reasons:
         msg = f"{msg}\nBlockerande orsaker: {', '.join(reasons)}"
+    if error == "AcceptanceCriteriaUnmet":
+        ver_lines = _workspace_verification_summary_lines(
+            site_id,
+            plan_id,
+            work_sha256=work_sha,
+            data_dir=getattr(WpOpsService(), "data_dir", None),
+        )
+        if ver_lines:
+            msg = f"{msg}\n" + "\n".join(ver_lines)
     detail = redact_secret_text(str(getattr(res, "message", "") or "").strip())
     if detail and detail != error:
         msg = f"{msg}\n{detail}"
@@ -1498,6 +1516,86 @@ def _workspace_product_callout_lines(
     return out
 
 
+def _workspace_verification_summary_lines(
+    site_id: str,
+    plan_id: str,
+    *,
+    work_sha256: str = "",
+    data_dir: Path | None = None,
+) -> list[str]:
+    """Render concise Swedish verification profile, scenario/viewport & acceptance summary lines."""
+    try:
+        from ecom_ops.wp_ops.review.workspace_io import workspace_root
+        from ecom_ops.wp_ops.verification_policy import VerificationPolicyService
+
+        resolved_data_dir = (
+            Path(data_dir)
+            if data_dir is not None
+            else Path(os.environ.get("AZOM_DATA_DIR") or ".azom-data")
+        )
+        root = workspace_root(resolved_data_dir, site_id, plan_id)
+        if not root.is_dir():
+            return []
+        snap = VerificationPolicyService.inspect_workspace_summary(root, work_sha256=work_sha256)
+    except Exception:
+        return []
+
+    out: list[str] = []
+    acc_status = (
+        "klar"
+        if snap["acceptance_ready"]
+        else ("ej körd" if not snap["acceptance_present"] else "blockerad")
+    )
+    out.append(
+        f"🧪 Verifieringsprofil: {snap['profile_id']} · Acceptans {snap['criteria_passed']}/{snap['criteria_total']} ({acc_status})"
+    )
+    if snap["acceptance_invalidated"]:
+        trig = snap["acceptance_invalidated_by"] or "uppdaterat test"
+        out.append(
+            f"⚠️ Tidigare acceptansrapport ogiltigförklarad efter uppdaterat testresultat ({trig}) — kör om verifieringen."
+        )
+    elif snap["acceptance_evidence_changed"]:
+        out.append(
+            "⚠️ Underliggande testartefakter har ändrats efter acceptansrapporten — kör om acceptansverifiering."
+        )
+    elif snap["acceptance_stale"]:
+        out.append("⚠️ Acceptansrapporten gäller en äldre arbetsyterevision — kör om acceptansverifiering.")
+
+    pf = snap["purchase_flow"]
+    if pf["present"]:
+        if pf["is_diagnostic_subset"]:
+            out.append(
+                f"🛒 Köpflöde (diagnostiskt deltest): {pf['passed_count']}/{pf['total_count']} scenarier (kräver 10/10 för godkännande)"
+            )
+        else:
+            pf_badge = "✅" if (pf["passed"] and pf["runtime_verified"]) else ("⏸️" if not pf["runtime_verified"] else "❌")
+            mode_lbl = "PHP-körd" if pf["runtime_verified"] else "statisk förkontroll"
+            out.append(f"🛒 Köpflöde: {pf_badge} {pf['passed_count']}/{pf['total_count']} scenarier ({mode_lbl})")
+
+    ba = snap["browser_audit"]
+    if ba["present"]:
+        covered_txt = ", ".join(ba["covered_classes"]) or "inga"
+        if ba["missing_classes"]:
+            out.append(
+                f"📱 Skärmtäckning (ofullständig): {covered_txt} · saknas: {', '.join(ba['missing_classes'])}"
+            )
+        else:
+            out.append(f"📱 Skärmtäckning: {'✅' if ba['ok'] else '❌'} {covered_txt}")
+
+    vr = snap["visual_regression"]
+    if vr["present"]:
+        ratio_pct = round(float(vr.get("worst_diff_ratio") or 0.0) * 100.0, 2)
+        out.append(
+            f"🖼️ Visuell regression: {'✅' if vr['ok'] else '❌'} {vr['status']} (max diff {ratio_pct}%)"
+        )
+
+    if snap["pending_human_review"]:
+        out.append(
+            f"👁️ Manuell granskning krävs: {', '.join(snap['pending_human_review'])}"
+        )
+    return out
+
+
 def _plan_global_scope_components(
     raw_plan: dict[str, Any],
     *,
@@ -1609,6 +1707,14 @@ def _handle_wpreview_prod_prep(
         _workspace_product_callout_lines(
             owner_site,
             plan_id,
+            data_dir=resolved_data_dir,
+        )
+    )
+    lines.extend(
+        _workspace_verification_summary_lines(
+            owner_site,
+            plan_id,
+            work_sha256=work_hash,
             data_dir=resolved_data_dir,
         )
     )
@@ -1929,8 +2035,16 @@ def _handle_wpreview_verify(
         )
     except Exception:
         can_prep = False
+    verify_lines = list(_format_deploy_verification(data))
+    verify_lines.extend(
+        _workspace_verification_summary_lines(
+            owner_site,
+            plan_id,
+            data_dir=getattr(WpOpsService(), "data_dir", None),
+        )
+    )
     return bot_reply(
-        "\n".join(_format_deploy_verification(data)),
+        "\n".join(verify_lines),
         actions=wp_post_deploy_verify_actions(
             plan_id,
             target=resolved_target,
@@ -2392,11 +2506,20 @@ def handle_wp_plan_command(
         lines.extend(format_changed_files(changed_files))
     else:
         lines.append("Ändrade filer: inga ännu.")
+    resolved_plan_data_dir = getattr(plans, "data_dir", None) or getattr(getattr(plans, "store", None), "data_dir", None)
     lines.extend(
         _workspace_product_callout_lines(
             site_id,
             plan_id,
-            data_dir=getattr(plans, "data_dir", None) or getattr(getattr(plans, "store", None), "data_dir", None),
+            data_dir=resolved_plan_data_dir,
+        )
+    )
+    lines.extend(
+        _workspace_verification_summary_lines(
+            site_id,
+            plan_id,
+            work_sha256=str(raw_plan.get("work_sha256") or ""),
+            data_dir=resolved_plan_data_dir,
         )
     )
 

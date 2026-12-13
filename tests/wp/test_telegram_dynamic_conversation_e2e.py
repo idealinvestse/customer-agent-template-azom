@@ -22,7 +22,11 @@ for _p in (_TESTS_WP_DIR, _TESTS_DIR):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from _helpers import LIVE_REGISTRY, MOCK_REGISTRY  # noqa: E402
+from _helpers import (  # noqa: E402
+    LIVE_REGISTRY,
+    MOCK_REGISTRY,
+    seed_mock_child_theme,
+)
 from test_wp_staging_bot_and_cli import (  # noqa: E402
     _extract_buttons,
     _setup_env,
@@ -326,8 +330,6 @@ def test_scenario_3_4_5_homepage_heading_staging_preview_approval_and_promote(
     monkeypatch.setenv("AZOM_WP_STAGING_DEPLOY_ENABLED", "1")
     monkeypatch.setenv("AZOM_WP_LIVE_DEPLOY_ENABLED", "1")
     shutil.copyfile(MOCK_REGISTRY, tmp_path / "wp_sites.yaml")
-
-    from tests.wp._helpers import seed_mock_child_theme  # type: ignore
 
     seed_mock_child_theme(tmp_path, site_id="mock-shop")
     seed_mock_child_theme(tmp_path, site_id="mock-staging")

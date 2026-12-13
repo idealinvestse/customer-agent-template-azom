@@ -548,8 +548,8 @@ def test_locked_contracts_preserved(monkeypatch: pytest.MonkeyPatch) -> None:
     assert FILE_LOOP_MAX_SECONDS == 60.0
     assert len(WP_TOOL_SCHEMAS) == 18
     assert len(TOOL_REGISTRY) == 112
-    assert len(PARALLEL_SAFE_TOOLS) == 73
-    assert len(READ_ONLY_TOOLS) == 73
+    assert len(PARALLEL_SAFE_TOOLS) == 66
+    assert len(READ_ONLY_TOOLS) == 66
     assert len(WP_TOOL_GUIDE) <= 7000
 
     monkeypatch.setenv("AZOM_USE_MOCK", "1")

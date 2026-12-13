@@ -30,7 +30,10 @@ from ecom_ops.bot.handlers import BotHandler  # noqa: E402
 from ecom_ops.bot.job_store import TelegramJobStore  # noqa: E402
 from ecom_ops.bot.store import ConversationStore  # noqa: E402
 from ecom_ops.integrations.wordpress import InMemoryWpTransport, WordPressClient  # noqa: E402
-from ecom_ops.integrations.wp.bridge_client import InMemoryWpBridgeTransport, WpBridgeClient  # noqa: E402
+from ecom_ops.integrations.wp.bridge_client import (  # noqa: E402
+    InMemoryWpBridgeTransport,
+    WpBridgeClient,
+)
 from ecom_ops.integrations.wp.cdp_browser import find_browser_binary  # noqa: E402
 from ecom_ops.wp_ops.agent_tools import WpAgentTools  # noqa: E402
 from ecom_ops.wp_ops.service import WpOpsService  # noqa: E402
@@ -160,6 +163,33 @@ def test_autonomous_telegram_woo_dev_self_healing_restart_chrome_and_promote(
 ) -> None:
     bridges, _prod_woo, _stg_woo = _setup_autonomous_env(tmp_path, monkeypatch)
     has_chrome = find_browser_binary() is not None
+    if not has_chrome:
+        from ecom_ops.integrations.wp import woo_runtime as _woo_rt
+
+        def _fake_browser_audit(
+            _html: str,
+            _art_dir: Path,
+            *,
+            label: str = "sandbox",
+            viewports: list[str] | None = None,
+            **_kw: Any,
+        ) -> dict[str, Any]:
+            chosen = list(viewports or ["mobile_small", "tablet", "desktop"])
+            widths = {"mobile_small": 360, "mobile_normal": 390, "mobile_large": 430, "tablet": 768, "laptop": 1366, "desktop": 1920}
+            return {
+                "ok": True,
+                "browser_verified": True,
+                "executed": True,
+                "availability": "available",
+                "label": label,
+                "viewports": {vp: {"ok": True, "width": widths.get(vp, 1280), "horizontal_overflow": False, "overlapping_elements": []} for vp in chosen},
+                "console_errors": [],
+                "js_exceptions": [],
+                "network_errors": [],
+                "egress_attempts": [],
+            }
+
+        monkeypatch.setattr(_woo_rt, "run_sandbox_browser_audit", _fake_browser_audit)
 
     telemetry: dict[str, Any] = {
         "discovered": False,
@@ -242,29 +272,22 @@ def test_autonomous_telegram_woo_dev_self_healing_restart_chrome_and_promote(
                 )
             if "browser_audit_v2" not in telemetry["events"]:
                 telemetry["events"].append("browser_audit_v2")
-                calls2: list[dict[str, Any]] = []
-                if has_chrome:
-                    calls2.append(
-                        {
-                            "name": "wp_browser_interact",
-                            "arguments": {"site_id": "mock-shop", "plan_id": pid, "viewports": ["mobile_small", "desktop"], "label": "bmw"},
-                        }
-                    )
-                calls2.extend(
-                    [
-                        {"name": "wp_verify_change_scope", "arguments": {"site_id": "mock-shop", "plan_id": pid, "intended_scope": "single_product", "intended_product_ids": [501]}},
-                        {"name": "wc_test_purchase_flow", "arguments": {"site_id": "mock-shop", "plan_id": pid, "require_all_sections": True}},
-                        {"name": "wp_verify_deploy_coverage", "arguments": {"site_id": "mock-shop", "plan_id": pid}},
-                    ]
-                )
+                calls2: list[dict[str, Any]] = [
+                    {
+                        "name": "wp_browser_interact",
+                        "arguments": {"site_id": "mock-shop", "plan_id": pid, "viewports": ["mobile_small", "tablet", "desktop"], "label": "bmw"},
+                    },
+                    {"name": "wp_verify_change_scope", "arguments": {"site_id": "mock-shop", "plan_id": pid, "intended_scope": "single_product", "intended_product_ids": [501]}},
+                    {"name": "wc_test_purchase_flow", "arguments": {"site_id": "mock-shop", "plan_id": pid, "require_all_sections": True}},
+                    {"name": "wp_verify_deploy_coverage", "arguments": {"site_id": "mock-shop", "plan_id": pid}},
+                ]
                 return _tc(calls2), 0.001
             if "bmw_acc" not in telemetry["events"]:
                 telemetry["events"].append("bmw_acc")
                 acc2: list[dict[str, Any]] = [
+                    {"name": "wp_browser_console", "arguments": {"site_id": "mock-shop", "plan_id": pid}},
                     {"name": "wp_verify_acceptance_criteria", "arguments": {"site_id": "mock-shop", "plan_id": pid}},
                 ]
-                if has_chrome:
-                    acc2.insert(0, {"name": "wp_browser_console", "arguments": {"site_id": "mock-shop", "plan_id": pid}})
                 return _tc(acc2), 0.001
             if "bmw_verified" not in telemetry["events"]:
                 telemetry["events"].append("bmw_verified")
@@ -510,29 +533,24 @@ def test_autonomous_telegram_woo_dev_self_healing_restart_chrome_and_promote(
 
         if "full_verify_p1" not in telemetry["events"]:
             telemetry["events"].append("full_verify_p1")
-            v_calls: list[dict[str, Any]] = []
-            if has_chrome:
-                v_calls.append(
-                    {
-                        "name": "wp_browser_interact",
-                        "arguments": {"site_id": "mock-shop", "plan_id": pid, "viewports": ["mobile_small", "desktop"], "label": "clean"},
-                    }
-                )
-            v_calls.append(
+            v_calls: list[dict[str, Any]] = [
+                {
+                    "name": "wp_browser_interact",
+                    "arguments": {"site_id": "mock-shop", "plan_id": pid, "viewports": ["mobile_small", "tablet", "desktop"], "label": "clean"},
+                },
                 {
                     "name": "wp_verify_change_scope",
                     "arguments": {"site_id": "mock-shop", "plan_id": pid, "intended_scope": "single_product", "intended_product_ids": [501]},
-                }
-            )
+                },
+            ]
             return _tc(v_calls), 0.001
 
         if "acc_verify" not in telemetry["events"]:
             telemetry["events"].append("acc_verify")
             acc_calls: list[dict[str, Any]] = [
+                {"name": "wp_browser_console", "arguments": {"site_id": "mock-shop", "plan_id": pid}},
                 {"name": "wp_verify_acceptance_criteria", "arguments": {"site_id": "mock-shop", "plan_id": pid}},
             ]
-            if has_chrome:
-                acc_calls.insert(0, {"name": "wp_browser_console", "arguments": {"site_id": "mock-shop", "plan_id": pid}})
             return _tc(acc_calls), 0.001
 
         if "finalize_checks" not in telemetry["events"]:

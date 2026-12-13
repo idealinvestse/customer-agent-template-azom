@@ -2060,6 +2060,8 @@ def run_bounded_file_tool_loop(
                 else []
             )
             runnable_batch: list[tuple[str, dict[str, Any]]] = []
+            consumed_calls = 1
+            batch_all_ok = True
             if len(raw_batch) >= 2:
                 eff_reads = builder.budget.effective_max_reads
                 eff_searches = builder.budget.effective_max_searches
@@ -2109,6 +2111,7 @@ def run_bounded_file_tool_loop(
                     runnable_batch.append((cname, cargs))
 
             if len(runnable_batch) >= 2:
+                consumed_calls = len(runnable_batch)
                 batch_id = f"wp-file-batch-{secrets.token_hex(4)}"
                 batch_size = len(runnable_batch)
                 eff_calls = builder.budget.effective_max_calls
@@ -2603,6 +2606,8 @@ def run_bounded_file_tool_loop(
                 for idx, (cname, cargs) in enumerate(runnable_batch):
                     out_item, encoded_item, _elapsed_item, _reads_snap, dec_i = completed_file_items[idx]
                     _record_post_tool(cname, cargs, out_item)
+                    if out_item.data.get("ok") is not True:
+                        batch_all_ok = False
                     messages.append(_file_tool_result_message(cname, _strip_internal_image_path(encoded_item)))
                     sem_breaker = _apply_preview_self_check(cname, cargs, out_item.data)
                     if sem_breaker and batch_breaker is None:
@@ -2888,6 +2893,31 @@ def run_bounded_file_tool_loop(
                     timeout_desc,
                     is_timeout=True,
                 )
+            leftover_calls = parsed_calls[consumed_calls:]
+            last_step_ok = batch_all_ok if len(runnable_batch) >= 2 else ok
+            leftover_has_mutator = any(
+                ln in WORKSPACE_MUTATING_TOOLS or ln in {"wp_open_review_workspace", "wp_workspace_fork"}
+                for ln, _ in leftover_calls
+            )
+            if (
+                leftover_calls
+                and last_step_ok
+                and not read_only_only
+                and not require_page_preview
+                and not leftover_has_mutator
+                and not non_retryable_blocker_seen
+                and builder.budget.calls < builder.budget.effective_max_calls
+            ):
+                if len(leftover_calls) == 1:
+                    ln, la = leftover_calls[0]
+                    next_content = f"<tool_call>{json.dumps({'name': ln, 'arguments': la}, ensure_ascii=False)}</tool_call>"
+                else:
+                    next_content = (
+                        "<tool_calls>"
+                        + json.dumps([{"name": ln, "arguments": la} for ln, la in leftover_calls], ensure_ascii=False)
+                        + "</tool_calls>"
+                    )
+                continue
             compact_file_loop_messages(messages, calls=builder.budget.calls)
             try:
                 next_content, cost = phase_completer.select(

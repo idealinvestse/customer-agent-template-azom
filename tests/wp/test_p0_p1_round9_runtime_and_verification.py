@@ -23,7 +23,10 @@ from test_wp_staging_bot_and_cli import _setup_env  # noqa: E402
 from ecom_ops.bot.wp_handlers import _workspace_product_callout_lines  # noqa: E402
 from ecom_ops.integrations.woocommerce import InMemoryWooTransport, WooCommerceClient  # noqa: E402
 from ecom_ops.integrations.wp import woo_runtime as _woo_rt  # noqa: E402
-from ecom_ops.integrations.wp.bridge_client import InMemoryWpBridgeTransport, WpBridgeClient  # noqa: E402
+from ecom_ops.integrations.wp.bridge_client import (  # noqa: E402
+    InMemoryWpBridgeTransport,
+    WpBridgeClient,
+)
 from ecom_ops.integrations.wp.cdp_browser import find_browser_binary  # noqa: E402
 from ecom_ops.wp_ops.agent_tools import WpAgentTools  # noqa: E402
 from ecom_ops.wp_ops.review.plans import ReviewPlans  # noqa: E402
@@ -807,9 +810,16 @@ def test_p1_acceptance_gate_diagnose_reset_and_12_tool_rbac(
     assert twelve_new_tools.issubset(TOOL_REGISTRY)
     assert twelve_new_tools.issubset(ALL_FILE_TOOLS)
     assert twelve_new_tools.issubset(WORKSPACE_TOOLS)
-    ro_ten = twelve_new_tools - {"wc_runtime_create_order", "wp_runtime_reset"}
-    assert ro_ten.issubset(READ_ONLY_TOOLS)
-    assert ro_ten.issubset(PARALLEL_SAFE_TOOLS)
+    ro_four = {
+        "wp_runtime_inspect",
+        "wp_runtime_trace_hooks",
+        "wp_browser_console",
+        "wp_runtime_diagnose",
+    }
+    assert ro_four.issubset(READ_ONLY_TOOLS)
+    assert ro_four.issubset(PARALLEL_SAFE_TOOLS)
+    assert (twelve_new_tools - ro_four).isdisjoint(READ_ONLY_TOOLS)
+    assert (twelve_new_tools - ro_four).isdisjoint(PARALLEL_SAFE_TOOLS)
 
     # RBAC: Jonatan (viewer) can run read-only tools & is denied on workspace mutators
     assert tools.execute("wp_runtime_inspect", {"site_id": "mock-shop", "plan_id": plan_id}, actor="jonatan").data["ok"] is True
@@ -874,13 +884,27 @@ def test_p1_acceptance_gate_diagnose_reset_and_12_tool_rbac(
     if find_browser_binary() is not None:
         br = tools.execute(
             "wp_browser_interact",
-            {"site_id": "mock-shop", "plan_id": plan_id, "viewports": ["mobile_small", "desktop"], "label": "acc"},
+            {"site_id": "mock-shop", "plan_id": plan_id, "viewports": ["mobile_small", "tablet", "desktop"], "label": "acc"},
             actor="jonatan",
         )
         assert br.data["ok"] is True
     else:
         (ws_root / "artifacts" / "runtime_browser_audit.json").write_text(
-            json.dumps({"ok": True, "browser_verified": True, "work_sha256": row["work_sha256"], "console_errors": [], "js_exceptions": [], "network_errors": []}),
+            json.dumps(
+                {
+                    "ok": True,
+                    "browser_verified": True,
+                    "work_sha256": row["work_sha256"],
+                    "viewports": {
+                        "mobile_small": {"ok": True, "width": 360},
+                        "tablet": {"ok": True, "width": 768},
+                        "desktop": {"ok": True, "width": 1920},
+                    },
+                    "console_errors": [],
+                    "js_exceptions": [],
+                    "network_errors": [],
+                }
+            ),
             encoding="utf-8",
         )
 

@@ -177,6 +177,13 @@ def test_parallel_safe_registry_separates_reads_from_mutations() -> None:
         "wp_prepare_restore_plan",
         "web_research_start",
         "wp_workspace_attach_research",
+        "wc_test_purchase_flow",
+        "wc_runtime_render_confirmation",
+        "wc_runtime_test_product",
+        "wp_browser_interact",
+        "wp_visual_regression",
+        "wp_verify_change_scope",
+        "wp_verify_acceptance_criteria",
     }
     assert expected_unsafe.isdisjoint(PARALLEL_SAFE_TOOLS)
 

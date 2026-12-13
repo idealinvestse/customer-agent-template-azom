@@ -30,7 +30,10 @@ from ecom_ops.bot.handlers import BotHandler  # noqa: E402
 from ecom_ops.bot.job_store import TelegramJobStore  # noqa: E402
 from ecom_ops.bot.store import ConversationStore  # noqa: E402
 from ecom_ops.integrations.wordpress import InMemoryWpTransport, WordPressClient  # noqa: E402
-from ecom_ops.integrations.wp.bridge_client import InMemoryWpBridgeTransport, WpBridgeClient  # noqa: E402
+from ecom_ops.integrations.wp.bridge_client import (  # noqa: E402
+    InMemoryWpBridgeTransport,
+    WpBridgeClient,
+)
 from ecom_ops.wp_ops.agent_tools import WpAgentTools  # noqa: E402
 from ecom_ops.wp_ops.review.plans import ReviewPlans  # noqa: E402
 from ecom_ops.wp_ops.service import WpOpsService  # noqa: E402

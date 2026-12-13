@@ -34,6 +34,7 @@ def _assert_strict_csp(html: str) -> None:
 
 def _setup_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seed_fn=None):
     monkeypatch.setenv("AZOM_USE_MOCK", "1")
+    monkeypatch.setenv("AZOM_WP_SANDBOX", "0")
     monkeypatch.setenv("AZOM_CONFIG_DIR", str(REPO_ROOT / "config"))
     monkeypatch.setenv("AZOM_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("AZOM_AUDIT_PATH", str(tmp_path / "audit.jsonl"))

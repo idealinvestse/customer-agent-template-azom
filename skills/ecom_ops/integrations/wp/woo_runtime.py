@@ -717,20 +717,47 @@ def compare_png_visual_regression(
             "baseline_dimensions": [bw, bh],
             "candidate_dimensions": [cw, ch],
             "diff_ratio": 1.0,
+            "layout_shift_detected": True,
+            "diff_bbox": {"min_x": 0, "min_y": 0, "max_x": max(bw, cw) - 1, "max_y": max(bh, ch) - 1, "width": max(bw, cw), "height": max(bh, ch), "area_pct": 100.0},
             "status": "dimension_mismatch",
         }
     total_pixels = bw * bh
     changed_pixels = 0
+    min_x, min_y = bw, bh
+    max_x, max_y = -1, -1
     tol = max(0, int(channel_tolerance))
-    for i in range(0, len(brgb), 3):
+    for p_idx, i in enumerate(range(0, len(brgb), 3)):
         if (
             abs(brgb[i] - crgb[i]) + abs(brgb[i + 1] - crgb[i + 1]) + abs(brgb[i + 2] - crgb[i + 2])
             > tol
         ):
             changed_pixels += 1
+            px = p_idx % bw
+            py = p_idx // bw
+            if px < min_x:
+                min_x = px
+            if px > max_x:
+                max_x = px
+            if py < min_y:
+                min_y = py
+            if py > max_y:
+                max_y = py
     diff_ratio = round(changed_pixels / max(1, total_pixels), 6)
     threshold = max(0.0, float(max_diff_ratio))
     within = diff_ratio <= threshold
+    diff_bbox: dict[str, Any] | None = None
+    if changed_pixels > 0 and max_x >= min_x and max_y >= min_y:
+        box_w = (max_x - min_x) + 1
+        box_h = (max_y - min_y) + 1
+        diff_bbox = {
+            "min_x": min_x,
+            "min_y": min_y,
+            "max_x": max_x,
+            "max_y": max_y,
+            "width": box_w,
+            "height": box_h,
+            "area_pct": round((box_w * box_h * 100.0) / max(1, total_pixels), 2),
+        }
     status = "identical" if changed_pixels == 0 else ("within_threshold" if within else "regression_detected")
     return {
         "ok": within,
@@ -741,8 +768,70 @@ def compare_png_visual_regression(
         "changed_pixels": changed_pixels,
         "diff_ratio": diff_ratio,
         "max_diff_ratio": threshold,
+        "diff_bbox": diff_bbox,
+        "layout_shift_detected": False,
         "baseline_sha256": hashlib.sha256(raw_b).hexdigest(),
         "candidate_sha256": hashlib.sha256(raw_c).hexdigest(),
+        "status": status,
+    }
+
+
+def compare_multi_viewport_visual_regression(
+    screenshots_dir: Path,
+    *,
+    baseline_label: str = "before",
+    candidate_label: str = "after",
+    viewports: Sequence[str] | None = None,
+    max_diff_ratio: float = 0.01,
+    channel_tolerance: int = 12,
+) -> dict[str, Any]:
+    """Compare PNG screenshots across multiple responsive viewports for two labeled runs."""
+    art_dir = Path(screenshots_dir).resolve()
+    vp_list = _resolve_requested_viewports(viewports)
+    vp_results: dict[str, Any] = {}
+    failed_vps: list[str] = []
+    missing_vps: list[str] = []
+    worst_ratio = 0.0
+
+    for vp_name, _w, _h, _mob in vp_list:
+        b_path = art_dir / f"{baseline_label}-{vp_name}.png"
+        c_path = art_dir / f"{candidate_label}-{vp_name}.png"
+        cmp_vp = compare_png_visual_regression(
+            b_path,
+            c_path,
+            allowed_dir=art_dir,
+            max_diff_ratio=max_diff_ratio,
+            channel_tolerance=channel_tolerance,
+        )
+        vp_results[vp_name] = cmp_vp
+        if not cmp_vp.get("verified"):
+            missing_vps.append(vp_name)
+        elif not cmp_vp.get("ok"):
+            failed_vps.append(vp_name)
+        ratio = float(cmp_vp.get("diff_ratio") or 0.0)
+        if ratio > worst_ratio:
+            worst_ratio = ratio
+
+    verified_any = any(bool(v.get("verified")) for v in vp_results.values())
+    all_verified = bool(vp_results) and not missing_vps
+    all_ok = all_verified and not failed_vps
+    status = (
+        "unverified"
+        if not all_verified
+        else ("regression_detected" if failed_vps else ("within_threshold" if worst_ratio > 0 else "identical"))
+    )
+    return {
+        "ok": all_ok,
+        "passed": all_ok,
+        "verified": verified_any and all_verified,
+        "mode": "multi_viewport",
+        "baseline_label": baseline_label,
+        "candidate_label": candidate_label,
+        "worst_diff_ratio": round(worst_ratio, 6),
+        "max_diff_ratio": max(0.0, float(max_diff_ratio)),
+        "viewports": vp_results,
+        "failed_viewports": failed_vps,
+        "missing_viewports": missing_vps,
         "status": status,
     }
 
@@ -752,7 +841,13 @@ def reset_plan_runtime(ws_root: Path, *, clear_artifacts: bool = False) -> dict[
     root = Path(ws_root).resolve()
     art_dir = root / "artifacts"
     removed: list[str] = []
-    patterns = ("runtime_*.json", "stage_evidence_*.json", "*-browser-audit.json", "browser-console*.json")
+    patterns = (
+        "acceptance_verification.json",
+        "runtime_*.json",
+        "stage_evidence_*.json",
+        "*-browser-audit.json",
+        "browser-console*.json",
+    )
     if art_dir.is_dir() and not art_dir.is_symlink():
         if clear_artifacts:
             for child in list(art_dir.iterdir()):
@@ -784,6 +879,7 @@ def all_viewport_names(viewports: Iterable[tuple[str, int, int, bool]] = RESPONS
 __all__ = [
     "RESPONSIVE_VIEWPORTS",
     "all_viewport_names",
+    "compare_multi_viewport_visual_regression",
     "compare_png_visual_regression",
     "execute_woo_php_runtime",
     "reset_plan_runtime",

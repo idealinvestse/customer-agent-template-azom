@@ -2546,15 +2546,27 @@ def run_purchase_flow_matrix(
     passed_count = len(chosen) - len(failed_scenarios)
     all_passed = len(failed_scenarios) == 0
     runtime_verified = any_runtime and all_runtime
+    missing_required_scenarios = [sc for sc in ALL_PURCHASE_FLOW_SCENARIOS if sc not in chosen]
+    is_diagnostic_subset = len(missing_required_scenarios) > 0
+    full_matrix_verified = bool(all_passed and runtime_verified and not is_diagnostic_subset)
     if not runtime_verified:
         functional_approval = "blocked_runtime_unavailable" if all_static_ok else "failed"
         status = "unverified_runtime_unavailable" if all_static_ok else "failed"
         evidence_class = "static_precheck"
+    elif is_diagnostic_subset:
+        functional_approval = "diagnostic_subset_only" if all_passed else "failed"
+        status = "diagnostic_subset" if all_passed else "failed"
+        evidence_class = "runtime_execution"
     else:
         functional_approval = "approved" if all_passed else "failed"
         status = "passed" if all_passed else "failed"
         evidence_class = "runtime_execution"
 
+    passed_required = sum(
+        1
+        for r in scenario_results
+        if r.get("scenario") in ALL_PURCHASE_FLOW_SCENARIOS and r.get("passed")
+    )
     return {
         "ok": True,
         "status": status,
@@ -2563,6 +2575,12 @@ def run_purchase_flow_matrix(
         "static_precheck_passed": all_static_ok,
         "evidence_class": evidence_class,
         "functional_approval": functional_approval,
+        "functional_approval_eligible": full_matrix_verified,
+        "is_diagnostic_subset": is_diagnostic_subset,
+        "full_matrix_verified": full_matrix_verified,
+        "required_scenarios": list(ALL_PURCHASE_FLOW_SCENARIOS),
+        "missing_required_scenarios": missing_required_scenarios,
+        "scenario_coverage_ratio": f"{passed_required}/{len(ALL_PURCHASE_FLOW_SCENARIOS)}",
         "passed_count": passed_count,
         "total_count": len(chosen),
         "failed_scenarios": failed_scenarios,
@@ -2861,118 +2879,37 @@ def evaluate_acceptance_criteria(
     workspace_files: Mapping[str, str],
     deploy_coverage: Mapping[str, Any] | None = None,
     purchase_flow_result: Mapping[str, Any] | None = None,
+    confirmation_render_result: Mapping[str, Any] | None = None,
+    product_test_result: Mapping[str, Any] | None = None,
     browser_audit_result: Mapping[str, Any] | None = None,
+    visual_regression_result: Mapping[str, Any] | None = None,
     scope_result: Mapping[str, Any] | None = None,
+    page_draft: Mapping[str, Any] | None = None,
+    product_edits: Mapping[str, Any] | None = None,
+    profile: str | None = None,
+    enforce_profile_floor: bool = False,
+    human_approved_criteria: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Verify explicit mission acceptance criteria against fresh ``work_sha256``-bound evidence."""
-    chosen = [str(c).strip() for c in (criteria or DEFAULT_ACCEPTANCE_CRITERIA) if str(c).strip()]
-    norm_files = {
-        rel.strip().replace("\\", "/"): txt
-        for rel, txt in iter_source_files(workspace_files or {})
-        if rel.strip().replace("\\", "/").lower() not in _SANDBOX_META_FILES
-    }
-    static_res = run_static_checks(norm_files, component_kind="theme")
-    cov = dict(deploy_coverage) if isinstance(deploy_coverage, Mapping) else analyze_deploy_coverage(norm_files, work_sha256=work_sha256)
-    results: list[dict[str, Any]] = []
-    blocking_reasons: list[str] = []
+    """Verify explicit mission acceptance criteria against fresh 64-hex ``work_sha256``-bound evidence."""
+    from ecom_ops.wp_ops.verification_policy import VerificationPolicyService
 
-    def _stale(ev: Mapping[str, Any] | None, label: str) -> bool:
-        if not isinstance(ev, Mapping):
-            return False
-        ev_sha = str(ev.get("work_sha256") or "").strip()
-        if ev_sha and work_sha256 and ev_sha != work_sha256:
-            blocking_reasons.append(f"stale_evidence:{label}")
-            return True
-        return False
-
-    pf_stale = _stale(purchase_flow_result, "purchase_flow")
-    br_stale = _stale(browser_audit_result, "browser_audit")
-    sc_stale = _stale(scope_result, "scope_result")
-
-    for crit in chosen:
-        if crit == "static_checks_clean":
-            ok = bool(static_res.get("ok"))
-            st = "passed" if ok else "failed"
-            msg = "OK" if ok else f"Static checks failed ({static_res.get('counts')})"
-        elif crit == "zero_order_mutations":
-            php_all = "\n".join(txt for rel, txt in norm_files.items() if rel.lower().endswith(".php"))
-            muts = detect_order_mutations(php_all)
-            rt_muts = bool(
-                isinstance(purchase_flow_result, Mapping)
-                and any((r or {}).get("order_mutated_during_render") for r in (purchase_flow_result.get("scenario_results") or ()))
-            )
-            ok = not muts and not rt_muts
-            st = "passed" if ok else "failed"
-            msg = "Ingen ordermutation vid rendering" if ok else "Ordermutation upptäckt vid rendering"
-        elif crit == "purchase_flow_runtime_verified":
-            if not isinstance(purchase_flow_result, Mapping):
-                st, ok, msg = "unverified", False, "wc_test_purchase_flow har inte körts"
-            elif pf_stale:
-                st, ok, msg = "failed", False, "Köpflödestestet gäller en äldre arbetsyterevision"
-            elif not purchase_flow_result.get("runtime_verified"):
-                st, ok, msg = "unverified", False, "PHP-exekvering saknas eller misslyckades i köpflödet"
-            elif not purchase_flow_result.get("passed"):
-                st, ok, msg = "failed", False, f"Misslyckade scenarier: {purchase_flow_result.get('failed_scenarios')}"
-            else:
-                st, ok, msg = "passed", True, "Alla köpscenarier godkända i isolerad PHP-körning"
-        elif crit in {"order_confirmation_sections", "dynamic_guides_and_accessories"}:
-            if not isinstance(purchase_flow_result, Mapping) or pf_stale or not purchase_flow_result.get("runtime_verified"):
-                st, ok, msg = "unverified", False, "Kräver körning med wc_test_purchase_flow i PHP-sandlåda"
-            else:
-                paid_row = next(
-                    (
-                        r for r in (purchase_flow_result.get("scenario_results") or ())
-                        if isinstance(r, Mapping) and r.get("scenario") == "paid_order"
-                    ),
-                    {},
-                )
-                sec_map = dict(paid_row.get("sections_present") or {})
-                ok = bool(paid_row.get("passed")) and all(bool(sec_map.get(k)) for k in ("purchased_items", "estimated_delivery", "installation_guides", "accessories_upsells", "support_cta"))
-                st = "passed" if ok else "failed"
-                msg = "Alla dynamiska tacksidesektioner verifierade" if ok else "Saknade dynamiska tacksidesektioner i PHP-utdata"
-        elif crit == "browser_responsive_verified":
-            if not isinstance(browser_audit_result, Mapping):
-                st, ok, msg = "unverified", False, "Webbläsarkontroll (wp_browser_interact) har inte körts"
-            elif br_stale:
-                st, ok, msg = "failed", False, "Webbläsarkontroll gäller äldre revision"
-            elif not browser_audit_result.get("browser_verified"):
-                st, ok, msg = "unverified", False, "Riktig webbläsare saknades"
-            else:
-                ok = bool(browser_audit_result.get("ok"))
-                st = "passed" if ok else "failed"
-                msg = "Mobil & desktop responsiva i Chrome CDP" if ok else "Responsiv layout- eller konsolavvikelse upptäckt"
-        elif crit == "deploy_coverage_100":
-            ok = bool(cov.get("all_changes_deployable")) and float(cov.get("coverage_pct") or 0) >= 100.0
-            st = "passed" if ok else "failed"
-            msg = "100% deploy-täckning verifierad" if ok else f"Blockerad: {cov.get('blocking_reasons')}"
-        elif crit == "change_scope_verified":
-            if isinstance(scope_result, Mapping):
-                ok = (not sc_stale) and bool(scope_result.get("scope_verified", scope_result.get("ok")))
-                st = "passed" if ok else "failed"
-                msg = "Ändringsomfång verifierat" if ok else f"Scope-avvikelse: {scope_result.get('findings')}"
-            else:
-                sc_auto = verify_change_scope(norm_files)
-                ok = bool(sc_auto.get("ok"))
-                st = "passed" if ok else "failed"
-                msg = "Ändringsomfång kontrollerat" if ok else f"Scope-avvikelse: {sc_auto.get('findings')}"
-        else:
-            ok = True
-            st = "passed"
-            msg = "Custom criterion acknowledged"
-
-        if not ok:
-            blocking_reasons.append(f"{crit}:{st}")
-        results.append({"criterion": crit, "status": st, "ok": ok, "detail": msg})
-
-    all_met = len(blocking_reasons) == 0 and all(r["ok"] for r in results)
-    return {
-        "ok": True,
-        "all_met": all_met,
-        "ready_for_staging": all_met,
-        "work_sha256": work_sha256,
-        "criteria_results": results,
-        "blocking_reasons": list(dict.fromkeys(blocking_reasons)),
-    }
+    return VerificationPolicyService.evaluate(
+        criteria=criteria,
+        work_sha256=work_sha256,
+        workspace_files=workspace_files,
+        page_draft=page_draft,
+        product_edits=product_edits,
+        deploy_coverage=deploy_coverage,
+        purchase_flow_result=purchase_flow_result,
+        confirmation_render_result=confirmation_render_result,
+        product_test_result=product_test_result,
+        browser_audit_result=browser_audit_result,
+        visual_regression_result=visual_regression_result,
+        scope_result=scope_result,
+        explicit_profile=profile,
+        enforce_profile_floor=enforce_profile_floor,
+        human_approved_criteria=human_approved_criteria,
+    )
 
 
 __all__ = [

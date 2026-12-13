@@ -36,7 +36,10 @@ from ecom_ops.wp_ops.tools.registry import (  # noqa: E402
     READ_ONLY_TOOLS,
     TOOL_REGISTRY,
 )
-from ecom_ops.wp_ops.woo_dev_engine import ALL_PURCHASE_FLOW_SCENARIOS, resolve_render_context  # noqa: E402
+from ecom_ops.wp_ops.woo_dev_engine import (  # noqa: E402
+    ALL_PURCHASE_FLOW_SCENARIOS,
+    resolve_render_context,
+)
 from ecom_ops.wp_ops.woo_templates import audit_overrides  # noqa: E402
 
 
@@ -597,9 +600,11 @@ def test_p1_all_12_tools_rbac_zero_pii_10_scenarios_and_compare_coverage(
     }
     assert twelve_tools.issubset(TOOL_REGISTRY)
     assert twelve_tools.issubset(ALL_FILE_TOOLS)
-    ro_ten = twelve_tools - {"wp_workspace_block_template", "wp_workspace_hook_extension"}
-    assert ro_ten.issubset(READ_ONLY_TOOLS)
-    assert ro_ten.issubset(PARALLEL_SAFE_TOOLS)
+    ro_nine = twelve_tools - {"wp_workspace_block_template", "wp_workspace_hook_extension", "wc_test_purchase_flow"}
+    assert ro_nine.issubset(READ_ONLY_TOOLS)
+    assert ro_nine.issubset(PARALLEL_SAFE_TOOLS)
+    assert "wc_test_purchase_flow" not in READ_ONLY_TOOLS
+    assert "wc_test_purchase_flow" not in PARALLEL_SAFE_TOOLS
 
     plan_id = _open_passing_plan(tools, plans, summary="All 12 woo dev tools")
 

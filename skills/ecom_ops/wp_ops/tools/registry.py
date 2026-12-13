@@ -305,7 +305,6 @@ _PARALLEL_SAFE_TOOL_NAMES: frozenset[str] = frozenset(
         "wc_inspect_active_hooks",
         "wc_build_order_fixture",
         "wc_render_order_confirmation",
-        "wc_test_purchase_flow",
         "wp_compare_rendered_changes",
         "wp_verify_deploy_coverage",
     }
