@@ -297,7 +297,7 @@ def handle_runtime_inspect(
         component_slug=str(plan_row.get("component_slug") or plan_row.get("slug") or ctx_files["theme_slug"] or "azom-child"),
     )
     payload = _scrub(tools, site_obj, rt, max_len=240)
-    payload["ok"] = True
+    payload["ok"] = rt.get("availability") not in {"refused", "error"}
     payload["site_id"] = site_id
     payload["plan_id"] = plan_id
     payload["theme_slug"] = ctx_files["theme_slug"]
@@ -382,7 +382,7 @@ def handle_runtime_trace_hooks(
         payload=rt_payload,
     )
     payload = _scrub(tools, site_obj, rt, max_len=240)
-    payload["ok"] = True
+    payload["ok"] = rt.get("availability") not in {"refused", "error"}
     payload["site_id"] = site_id
     payload["plan_id"] = plan_id
     return ToolOutput(payload, site_id)

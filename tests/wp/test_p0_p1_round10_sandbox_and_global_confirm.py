@@ -64,9 +64,8 @@ def test_php_hardening_args_jail_ini_network_shell_and_filesystem(tmp_path: Path
     assert "display_errors=0" in args
     open_basedir = next(a for a in args if a.startswith("open_basedir="))
     allowed = open_basedir.split("=", 1)[1].split(_woo_rt.os.pathsep)
-    assert str(tmp_path) in allowed
-    assert str(_HARNESS.parent) in allowed
-    assert len(allowed) == 2  # nothing else on the host is readable
+    assert allowed == [str(tmp_path)]
+    assert str(_HARNESS.parent) not in allowed  # harness templates dir is never readable by PHP
     disabled = next(a for a in args if a.startswith("disable_functions=")).split("=", 1)[1].split(",")
     for fn in ("exec", "system", "shell_exec", "proc_open", "popen", "curl_exec", "fsockopen", "mail", "putenv"):
         assert fn in disabled

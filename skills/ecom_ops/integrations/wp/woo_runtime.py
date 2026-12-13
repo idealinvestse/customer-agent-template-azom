@@ -85,13 +85,32 @@ _PHP_DISABLED_FUNCTIONS: tuple[str, ...] = (
     "symlink",
     "link",
     "putenv",
+    "pcntl_fork",
+    "pcntl_signal",
+    "posix_kill",
+    "posix_mkfifo",
+    "posix_setpgid",
+    "posix_setsid",
+    "posix_setuid",
+    "proc_nice",
+    "proc_terminate",
+    "proc_close",
+    "apache_setenv",
+    "show_source",
+    "highlight_file",
+    "phpinfo",
+    "chroot",
+    "chdir",
 )
 _SANDBOX_FORBIDDEN_CALL_RE = re.compile(
     r"(?<![A-Za-z0-9_>$:\-])("
-    r"exec|system|passthru|shell_exec|proc_open|popen|pcntl_exec|"
+    r"exec|system|passthru|shell_exec|proc_[a-z_]+|popen|pcntl_[a-z_]+|posix_[a-z_]+|ffi_[a-z_]+|"
     r"curl_[a-z_]+|fsockopen|pfsockopen|stream_socket_[a-z_]+|socket_[a-z_]+|"
+    r"stream_wrapper_register|stream_context_create|move_uploaded_file|"
     r"file_put_contents|fopen|fwrite|fputs|unlink|rename|copy|mkdir|rmdir|chmod|chown|touch|"
-    r"tempnam|tmpfile|symlink|link|mail|dl|putenv|eval|create_function"
+    r"tempnam|tmpfile|symlink|link|mail|dl|putenv|eval|create_function|"
+    r"ini_set|ini_alter|ini_restore|set_include_path|apache_setenv|getenv|"
+    r"assert|parse_ini_file|highlight_file|show_source|php_strip_whitespace|phpinfo|chdir|chroot"
     r")\s*\(",
     re.I,
 )
@@ -194,7 +213,6 @@ def scan_php_sandbox_violations(workspace_files: Mapping[str, str]) -> list[dict
 
 def _php_hardening_args(tmp_dir: Path) -> list[str]:
     """PHP CLI flags that jail untrusted workspace code (no ini, no network, no shell)."""
-    allowed_dirs = os.pathsep.join((str(tmp_dir), str(_HARNESS_PATH.parent)))
     return [
         "-n",
         "-d",
@@ -204,7 +222,7 @@ def _php_hardening_args(tmp_dir: Path) -> list[str]:
         "-d",
         "allow_url_include=0",
         "-d",
-        f"open_basedir={allowed_dirs}",
+        f"open_basedir={str(tmp_dir)}",
         "-d",
         f"disable_functions={','.join(_PHP_DISABLED_FUNCTIONS)}",
     ]
@@ -308,12 +326,14 @@ def execute_woo_php_runtime(
     sem.acquire()
     tmp_dir = Path(tempfile.mkdtemp(prefix="azom-woo-rt-")).resolve()
     try:
+        harness_copy = tmp_dir / "_azom_harness.php"
+        shutil.copyfile(_HARNESS_PATH, harness_copy)
         ws_copy = _safe_copy_rel_files(tmp_dir / "ws", workspace_files)
         full_payload["workspace_dir"] = str(ws_copy)
         payload_path = tmp_dir / "payload.json"
         payload_path.write_bytes(json.dumps(full_payload, ensure_ascii=False).encode("utf-8"))
         proc = subprocess.run(
-            [php_bin, *_php_hardening_args(tmp_dir), str(_HARNESS_PATH), str(payload_path)],
+            [php_bin, *_php_hardening_args(tmp_dir), str(harness_copy), str(payload_path)],
             shell=False,
             capture_output=True,
             text=True,
@@ -483,17 +503,11 @@ def run_sandbox_browser_audit(
     art_dir = Path(artifact_dir).resolve()
     art_dir.mkdir(parents=True, exist_ok=True)
     started = utc_now_iso()
-    serve_dir = Path(tempfile.mkdtemp(prefix="azom-woo-web-")).resolve()
-    full_doc = _wrap_sandbox_html(html_content, css_text=css_text)
-    (serve_dir / "index.html").write_bytes(full_doc.encode("utf-8"))
-
-    port = pick_loopback_port()
-    handler = partial(_QuietHandler, directory=str(serve_dir))
-    server = _LoopbackHttpServer(("127.0.0.1", port), handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    url = f"http://127.0.0.1:{port}/index.html"
-    assert_loopback_http_url(url)
+    sem = _runtime_semaphore()
+    sem.acquire()
+    serve_dir: Path | None = None
+    server: _LoopbackHttpServer | None = None
+    thread: threading.Thread | None = None
 
     viewports_out: dict[str, Any] = {}
     console_errors: list[str] = []
@@ -501,8 +515,21 @@ def run_sandbox_browser_audit(
     network_errors: list[dict[str, Any]] = []
     egress_attempts: list[dict[str, str]] = []
     screenshots: list[str] = []
+    diag: dict[str, Any] = {"doc_status": None}
 
     try:
+        serve_dir = Path(tempfile.mkdtemp(prefix="azom-woo-web-")).resolve()
+        full_doc = _wrap_sandbox_html(html_content, css_text=css_text)
+        (serve_dir / "index.html").write_bytes(full_doc.encode("utf-8"))
+
+        port = pick_loopback_port()
+        handler = partial(_QuietHandler, directory=str(serve_dir))
+        server = _LoopbackHttpServer(("127.0.0.1", port), handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        url = f"http://127.0.0.1:{port}/index.html"
+        assert_loopback_http_url(url)
+
         with HeadlessBrowserSession(
             binary,
             extra_flags=SANDBOX_CHROME_FLAGS,
@@ -595,10 +622,16 @@ def run_sandbox_browser_audit(
                     "screenshot_dimensions": list(dims) if dims else None,
                 }
     finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2.0)
-        shutil.rmtree(serve_dir, ignore_errors=True)
+        try:
+            if server is not None:
+                server.shutdown()
+                server.server_close()
+            if thread is not None:
+                thread.join(timeout=2.0)
+            if serve_dir is not None:
+                shutil.rmtree(serve_dir, ignore_errors=True)
+        finally:
+            sem.release()
 
     all_ok = bool(viewports_out) and all(v.get("ok") is True for v in viewports_out.values())
     result = {

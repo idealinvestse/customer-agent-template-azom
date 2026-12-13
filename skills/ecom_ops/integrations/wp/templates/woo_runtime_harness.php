@@ -738,6 +738,10 @@ if ( $azom_comp_kind === 'plugin' && $azom_comp_slug !== '' ) {
 }
 $azom_entry_candidates[] = $azom_ws_dir . '/functions.php';
 
+// Tighten open_basedir strictly to $azom_ws_dir before evaluating untrusted workspace PHP
+// so workspace code cannot read ../payload.json or ../_azom_harness.php.
+@ini_set( 'open_basedir', $azom_ws_dir );
+
 $azom_boot_output = '';
 ob_start();
 foreach ( $azom_entry_candidates as $azom_entry_file ) {

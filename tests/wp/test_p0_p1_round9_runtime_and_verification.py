@@ -311,8 +311,11 @@ def test_p0_1_codex_early_empty_return_reproduction_and_subprocess_runtime_contr
     assert seen_calls and cmd[0] == "/usr/bin/php" and cmd[1] == "-n"
     assert "allow_url_fopen=0" in cmd
     assert any(c.startswith("open_basedir=") for c in cmd)
+    ob = next(c for c in cmd if c.startswith("open_basedir=")).split("=", 1)[1].split(_woo_rt.os.pathsep)
+    assert str(harness_path.parent.resolve()) not in ob
     assert any(c.startswith("disable_functions=") and "curl_exec" in c for c in cmd)
-    assert cmd[-2] == str(harness_path.resolve())
+    assert Path(cmd[-2]).name == "_azom_harness.php"
+    assert Path(cmd[-2]).parent == Path(cmd[-1]).parent
     assert seen_calls[0]["kw"]["shell"] is False
     assert seen_calls[0]["kw"]["timeout"] == 12.0
 
