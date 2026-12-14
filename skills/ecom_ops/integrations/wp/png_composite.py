@@ -167,11 +167,16 @@ def _decode_png_rgb(raw: bytes) -> tuple[int, int, bytearray] | None:
     bpp = {0: 1, 2: 3, 6: 4}.get(color_type)
     if bpp is None or width <= 0 or height <= 0 or not idat_chunks:
         return None
+    stride = width * bpp
+    # Bound decompression by the declared geometry (zip-bomb guard): each
+    # scanline is (stride + 1 filter byte); anything larger is not this image.
+    _expected_len = height * (stride + 1)
     try:
-        decompressed = zlib.decompress(b"".join(idat_chunks))
+        decompressed = zlib.decompressobj().decompress(b"".join(idat_chunks), _expected_len + 1)
     except zlib.error:
         return None
-    stride = width * bpp
+    if len(decompressed) > _expected_len:
+        return None
     if len(decompressed) < height * (stride + 1):
         return None
 

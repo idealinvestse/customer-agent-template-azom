@@ -281,17 +281,55 @@ class CallbacksMixin:
                 if not match:
                     continue
                 target_id = next((g for g in match.groups() if g), "")
+                bound_payload: dict[str, Any] = {
+                    "callback": cb_data,
+                    "domain": pinned_domain,
+                    "target_id": target_id,
+                }
+                if cb_data.lower().startswith("cases:approve:") and target_id:
+                    try:
+                        from ecom_ops.cases.store import CaseStore
+
+                        cstore = CaseStore()
+                        case_obj = (
+                            cstore.resolve_id_prefix(target_id) or cstore.get(target_id)
+                        )
+                        if case_obj is not None and (case_obj.draft_reply or "").strip():
+                            target_id = case_obj.id
+                            bound_payload["target_id"] = case_obj.id
+                            bound_payload["case_id"] = case_obj.id
+                            snap = cstore.approval_snapshot(case_obj.id)
+                            if (
+                                snap is None
+                                or cstore.validate_approval_snapshot(
+                                    case_obj.id, actor=resolved_actor
+                                )
+                                != ""
+                            ):
+                                snap = cstore.record_approval_snapshot(
+                                    case_obj.id,
+                                    actor=resolved_actor,
+                                    ttl_seconds=1800,
+                                )
+                            if snap:
+                                bound_payload["draft_sha256"] = snap["draft_sha256"]
+                                bound_payload["inbound_id"] = snap["inbound_id"]
+                                bound_payload["recipient"] = snap["recipient"]
+                                bound_payload["mailbox_id"] = snap["mailbox_id"]
+                                bound_payload["approval_nonce"] = snap["nonce"]
+                    except Exception as exc:
+                        log.debug(
+                            "Case snapshot binding skipped for %s (%s)",
+                            cb_data,
+                            type(exc).__name__,
+                        )
                 self.proposal_store.bind_callback_proposal(
                     chat_id,
                     cb_data,
                     actor=resolved_actor,
                     domain=pinned_domain,
                     target_id=target_id,
-                    payload={
-                        "callback": cb_data,
-                        "domain": pinned_domain,
-                        "target_id": target_id,
-                    },
+                    payload=bound_payload,
                     ttl_seconds=1800,
                 )
         return reply
@@ -535,6 +573,9 @@ class CallbacksMixin:
             if action_name == "wpreview:stg_no" and "återfördes till sandlådan" in low_text:
                 is_ok = True
                 error_class = ""
+            elif action_name == "wpreview:cno" and "registrerades: avvisad" in low_text:
+                is_ok = True
+                error_class = ""
             else:
                 is_ok = False
         elif is_cancel_btn and "avbrutet" in low_text:
@@ -708,12 +749,13 @@ class CallbacksMixin:
         if raw.startswith("cases:show:"):
             id8 = raw.split(":", 2)[2].strip()
             self._touch_session_case(chat_id, id8)
-            return to_reply(
+            show_reply = to_reply(
                 self._dispatch_oc_with_progress(
                     chat_id, f"/cases show {id8}", on_progress=on_progress
                 )
                 or recover(f"Hittade inte {id8}.")
             )
+            return self._bind_actions_in_reply(chat_id, show_reply, actor=actor)
         if raw.startswith("cases:approve:"):
             blocked = self._mutations_blocked_reply()
             if blocked:
@@ -723,20 +765,31 @@ class CallbacksMixin:
             )
             if err_reply is not None:
                 return err_reply
-            pinned_target = (
-                str((bound.get("payload") or {}).get("target_id") or "").strip()
-                if isinstance(bound, dict)
-                else ""
+            bound_payload = (
+                dict(bound.get("payload") or {}) if isinstance(bound, dict) else {}
             )
+            pinned_target = str(bound_payload.get("target_id") or "").strip()
             id8 = pinned_target or raw.split(":", 2)[2].strip()
-            return to_reply(
-                self._dispatch_oc_with_progress(
-                    chat_id,
-                    f"/cases approve {id8}",
-                    on_progress=on_progress,
-                )
-                or recover("Kunde inte godkänna.")
+            from ecom_ops.bot.openclaw_commands import (
+                reset_pinned_case_approval,
+                set_pinned_case_approval,
             )
+
+            pin_token = set_pinned_case_approval(
+                bound_payload if bound_payload.get("draft_sha256") else None
+            )
+            try:
+                approve_reply = to_reply(
+                    self._dispatch_oc_with_progress(
+                        chat_id,
+                        f"/cases approve {id8}",
+                        on_progress=on_progress,
+                    )
+                    or recover("Kunde inte godkänna.")
+                )
+            finally:
+                reset_pinned_case_approval(pin_token)
+            return self._bind_actions_in_reply(chat_id, approve_reply, actor=actor)
         if raw.startswith("cases:regen:"):
             id8 = raw.split(":", 2)[2].strip()
             return self._exec_pending(

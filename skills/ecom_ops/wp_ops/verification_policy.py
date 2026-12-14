@@ -17,15 +17,23 @@ import re
 import threading
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from ecom_ops.integrations.wp.process_env import utc_now_iso
 from ecom_ops.runtime_env import env_flag
+from ecom_ops.wp_ops.change_impact import analyze_workspace_change_impact
 from ecom_ops.wp_ops.config import is_mock_mode
 from ecom_ops.wp_ops.locks import hold_mutation_locks
+from ecom_ops.wp_ops.mission_contract import (
+    MISSION_REQUIREMENT_CATALOG,
+    canonicalize_mission_contract,
+    implied_profiles_and_criteria,
+    reconstruct_legacy_mission_contract,
+)
 from ecom_ops.wp_ops.review.preview_coordinator import _load_page_draft, _load_product_edits
-from ecom_ops.wp_ops.review.store import _diff_ops
+from ecom_ops.wp_ops.review.workspace_io import read_manifest
 from ecom_ops.wp_ops.source_scan import iter_source_files
 from ecom_ops.wp_ops.static_checks import run_static_checks
 from ecom_ops.wp_ops.store import atomic_write_text
@@ -57,7 +65,10 @@ REQUIRED_VIEWPORT_CLASSES: tuple[str, ...] = ("mobile", "tablet", "desktop")
 EVIDENCE_ARTIFACT_FILES: tuple[str, ...] = (
     "runtime_purchase_flow.json",
     "runtime_order_confirmation.json",
+    "runtime_cart_flow.json",
+    "runtime_checkout_flow.json",
     "runtime_product_test.json",
+    "runtime_product_interactions.json",
     "runtime_browser_audit.json",
     "runtime_visual_regression.json",
     "runtime_scope_check.json",
@@ -84,6 +95,10 @@ VERIFIABLE_ACCEPTANCE_CRITERIA: dict[str, dict[str, str]] = {
         "title": "Ändringsomfång verifierat utan oavsiktlig läcka till kontrollprodukter",
         "kind": "scope",
     },
+    "product_catalog_fields_verified": {
+        "title": "Kommersiella WooCommerce-produktfält & begränsning validerade",
+        "kind": "catalog",
+    },
     "purchase_flow_runtime_verified": {
         "title": "Fullständig 10-scenariers WooCommerce-köpflödestest i isolerad PHP-körning",
         "kind": "runtime_php",
@@ -100,12 +115,16 @@ VERIFIABLE_ACCEPTANCE_CRITERIA: dict[str, dict[str, str]] = {
         "title": "Enskild produktsida & kontrollprodukt verifierad i isolerad PHP-körning",
         "kind": "runtime_php",
     },
+    "product_interactions_verified": {
+        "title": "Produktvariationer, SKU, köpknapp & varukorgstillägg verifierade i PHP-sandlåda",
+        "kind": "runtime_php",
+    },
     "checkout_flow_verified": {
-        "title": "Kassaflöde (betald, misslyckad & ogiltig ordernyckel) verifierat i PHP-sandlåda",
+        "title": "Kassaflöde (validering, frakt, betalningsfel & totalsumma) verifierat i PHP-sandlåda",
         "kind": "runtime_php",
     },
     "cart_flow_verified": {
-        "title": "Varukorgsflöde (flerprodukt, rabatt & frakt / variant) verifierat i sandlåda",
+        "title": "Varukorgsflöde (antal, borttagning, kupong, moms & frakt) verifierat i PHP-sandlåda",
         "kind": "runtime_php",
     },
     "browser_responsive_verified": {
@@ -124,6 +143,195 @@ MANUAL_ACCEPTANCE_CRITERIA: dict[str, str] = {
     "visual_design_human_signoff": "Mänskligt visuellt designgodkännande före produktion.",
     "live_payment_gateway_manual_check": "Manuell kontroll av betalgateway efter staging/prod.",
 }
+
+CRITERION_EARLIEST_PHASE: dict[str, str] = {
+    "brand_copy_tone_review": "pre_staging",
+    "legal_compliance_human_review": "pre_staging",
+    "visual_design_human_signoff": "staging",
+    "live_payment_gateway_manual_check": "post_production",
+}
+
+CRITERION_SHORT_CODES: dict[str, str] = {
+    "brand_copy_tone_review": "bct",
+    "legal_compliance_human_review": "leg",
+    "visual_design_human_signoff": "vis",
+    "live_payment_gateway_manual_check": "pay",
+}
+
+SHORT_CODE_TO_CRITERION: dict[str, str] = {v: k for k, v in CRITERION_SHORT_CODES.items()}
+
+
+def criterion_short_code(criterion: str) -> str:
+    """Return compact <=12-char callback token for a criterion ID (fits Telegram 64-byte limit)."""
+    clean = str(criterion or "").strip()
+    if clean in CRITERION_SHORT_CODES:
+        return CRITERION_SHORT_CODES[clean]
+    return "c_" + hashlib.sha256(clean.encode("utf-8")).hexdigest()[:8]
+
+
+def resolve_criterion_from_token(token: str) -> str:
+    """Resolve compact callback token or full criterion name to a registered criterion."""
+    clean = str(token or "").strip()
+    if clean in SHORT_CODE_TO_CRITERION:
+        return SHORT_CODE_TO_CRITERION[clean]
+    if clean in MANUAL_ACCEPTANCE_CRITERIA or clean in VERIFIABLE_ACCEPTANCE_CRITERIA:
+        return clean
+    for crit in (*MANUAL_ACCEPTANCE_CRITERIA, *VERIFIABLE_ACCEPTANCE_CRITERIA):
+        if criterion_short_code(crit) == clean:
+            return crit
+    return ""
+
+
+def criterion_earliest_phase(
+    criterion: str,
+    *,
+    mission_contract: Mapping[str, Any] | None = None,
+) -> str:
+    """Return earliest verifiable phase: 'sandbox', 'pre_staging', 'staging', or 'post_production'."""
+    clean = str(criterion or "").strip()
+    if isinstance(mission_contract, Mapping):
+        for raw_req in mission_contract.get("requirements") or ():
+            if not isinstance(raw_req, Mapping):
+                continue
+            rid = str(raw_req.get("requirement_id") or "")
+            meta = MISSION_REQUIREMENT_CATALOG.get(rid) or {}
+            req_crit = str(raw_req.get("criterion") or meta.get("criterion") or "").strip()
+            if req_crit == clean:
+                ph = str(raw_req.get("earliest_phase") or meta.get("earliest_phase") or "").strip().lower()
+                if ph in {"sandbox", "pre_staging", "staging", "post_production"}:
+                    return ph
+    if clean in CRITERION_EARLIEST_PHASE:
+        return CRITERION_EARLIEST_PHASE[clean]
+    return "sandbox"
+
+
+def _parse_iso_dt(raw: Any) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt
+
+
+def _disk_staging_observation_sha(ws_root: Path | None) -> str:
+    """Return the on-disk staging observation sha, or a sentinel when missing/corrupt.
+
+    The sentinel never equals a recorded review sha, so a deleted or tampered
+    ``staging_observation.json`` invalidates staging-phase criterion reviews
+    instead of silently keeping them approved.
+    """
+    if ws_root is None:
+        return ""
+    try:
+        from ecom_ops.wp_ops.staging_promotion import _load_staging_observation
+
+        doc, err = _load_staging_observation(Path(ws_root))
+        if err or not isinstance(doc, dict):
+            return "__missing_staging_observation__"
+        return str(doc.get("observation_sha256") or "").strip() or "__missing_staging_observation__"
+    except Exception:
+        return "__missing_staging_observation__"
+
+
+def load_trusted_criterion_reviews(
+    ws_root: Path | None,
+    *,
+    work_sha256: str,
+    contract_sha256: str = "",
+    contract_revision: int = 0,
+    evidence_bundle_sha256: str = "",
+    staging_change_id: str = "",
+    staging_observation_sha256: str = "",
+    plan_row: Mapping[str, Any] | None = None,
+    mission_contract: Mapping[str, Any] | None = None,
+    now_iso: str = "",
+) -> dict[str, dict[str, Any]]:
+    """Load & validate persisted criterion reviews against revision, contract, evidence, staging snapshot & TTL."""
+    raw_reviews: Any = None
+    if isinstance(plan_row, Mapping) and isinstance(plan_row.get("criterion_reviews"), Mapping):
+        raw_reviews = plan_row.get("criterion_reviews")
+    elif ws_root is not None:
+        try:
+            manifest = read_manifest(ws_root)
+            if isinstance(manifest.get("criterion_reviews"), Mapping):
+                raw_reviews = manifest.get("criterion_reviews")
+        except (OSError, ValueError, RuntimeError):
+            raw_reviews = None
+    if not isinstance(raw_reviews, Mapping):
+        return {}
+
+    norm_work = normalize_sha256(work_sha256)
+    norm_contract = normalize_sha256(contract_sha256)
+    now_dt = _parse_iso_dt(now_iso or utc_now_iso())
+    valid_map: dict[str, dict[str, Any]] = {}
+
+    for raw_crit, raw_rec in raw_reviews.items():
+        crit = str(raw_crit or "").strip()
+        if not crit or not isinstance(raw_rec, Mapping):
+            continue
+        rec = dict(raw_rec)
+        decision = str(rec.get("decision") or "").strip().lower()
+        reviewer = str(rec.get("reviewed_by") or "").strip().lower()
+        phase = criterion_earliest_phase(crit, mission_contract=mission_contract)
+        status = "stale"
+        reason = ""
+        exp_dt = _parse_iso_dt(rec.get("expires_at"))
+
+        if decision not in {"approved", "rejected"}:
+            reason = "invalid_decision"
+        elif reviewer not in _HUMAN_REVIEW_ACTORS:
+            reason = "non_human_reviewer"
+        elif not norm_work or normalize_sha256(rec.get("work_sha256")) != norm_work:
+            reason = "work_sha256_mismatch"
+        elif norm_contract and normalize_sha256(rec.get("contract_sha256")) != norm_contract:
+            reason = "contract_sha256_mismatch"
+        elif contract_revision > 0 and int(rec.get("contract_revision") or 0) not in (0, contract_revision):
+            reason = "contract_revision_mismatch"
+        elif (
+            evidence_bundle_sha256
+            and str(rec.get("evidence_bundle_sha256") or "").strip()
+            and str(rec.get("evidence_bundle_sha256") or "").strip() != evidence_bundle_sha256
+        ):
+            reason = "evidence_bundle_changed"
+        elif (
+            phase == "staging"
+            and staging_change_id
+            and str(rec.get("staging_change_id") or "").strip() != staging_change_id
+        ):
+            reason = "staging_change_mismatch"
+        elif (
+            phase == "staging"
+            and staging_observation_sha256
+            and str(rec.get("staging_observation_sha256") or "").strip() != staging_observation_sha256
+        ):
+            reason = "staging_observation_changed"
+        elif (
+            phase == "staging"
+            and staging_change_id
+            and not str(rec.get("staging_observation_sha256") or "").strip()
+        ):
+            reason = "staging_observation_missing"
+        elif exp_dt is not None and now_dt is not None and now_dt >= exp_dt:
+            status = "expired"
+            reason = "expired"
+        else:
+            status = decision
+
+        valid_map[crit] = {
+            **rec,
+            "criterion": crit,
+            "phase": phase,
+            "trusted_status": status,
+            "invalidation_reason": reason,
+        }
+    return valid_map
 
 
 @dataclass(frozen=True)
@@ -206,6 +414,17 @@ VERIFICATION_PROFILES: dict[str, VerificationProfile] = {
             "deploy_coverage_100",
             "page_draft_verified",
             "browser_responsive_verified",
+        ),
+    ),
+    "product_catalog": VerificationProfile(
+        profile_id="product_catalog",
+        title="WooCommerce produktkatalog (REST-fält & läsbarhet)",
+        functional_woo=False,
+        mandatory_criteria=(
+            "deploy_coverage_100",
+            "product_catalog_fields_verified",
+            "zero_order_mutations",
+            "change_scope_verified",
         ),
     ),
     "global_theme": VerificationProfile(
@@ -338,20 +557,8 @@ def classify_viewport_coverage(browser_audit: Mapping[str, Any] | None) -> dict[
 
 def _changed_files_from_root(root: Path) -> dict[str, str]:
     """Read modified/added text files from ``work/`` compared against ``base/``."""
-    work_dir = root / "work"
-    diff_ops = [entry for entry in _diff_ops(root) if entry[1] not in _SANDBOX_META_LOWER]
-    out: dict[str, str] = {}
-    for op, rel_path, _old_bytes, is_bin in diff_ops:
-        if op == "delete" or is_bin:
-            continue
-        fp = (work_dir / rel_path).resolve()
-        if fp.is_symlink() or not fp.is_file():
-            continue
-        try:
-            out[rel_path.replace("\\", "/")] = fp.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-    return out
+    impact = analyze_workspace_change_impact(ws_root=root)
+    return dict(impact.changed_text_files)
 
 
 def _all_work_code_files(root: Path) -> dict[str, str]:
@@ -366,10 +573,97 @@ def _all_work_code_files(root: Path) -> dict[str, str]:
         if rel.lower() in _SANDBOX_META_LOWER or rel.startswith("."):
             continue
         try:
-            out[rel] = fp.read_text(encoding="utf-8", errors="replace")
+            raw = fp.read_bytes()
         except OSError:
             continue
+        if b"\x00" in raw:
+            continue
+        try:
+            out[rel] = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
     return out
+
+
+_PROFILE_PRIORITY: tuple[str, ...] = (
+    "thankyou_page",
+    "checkout",
+    "cart",
+    "single_product",
+    "global_theme",
+    "landing_page",
+    "product_catalog",
+    "css_only",
+)
+
+
+def _load_mission_contract(
+    ws_root: Path | None,
+    explicit_contract: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    if isinstance(explicit_contract, Mapping) and explicit_contract:
+        return canonicalize_mission_contract(explicit_contract)
+    if ws_root is not None:
+        manifest = read_manifest(Path(ws_root))
+        mc = manifest.get("mission_contract")
+        if isinstance(mc, Mapping) and mc:
+            return canonicalize_mission_contract(mc)
+        # Legacy plans predate MissionContract: reconstruct (and gate on) the
+        # fallback contract instead of silently treating requirements as none.
+        if isinstance(manifest, Mapping) and str(manifest.get("plan_id") or "").strip():
+            try:
+                impact = analyze_workspace_change_impact(ws_root=Path(ws_root))
+                reconstructed = reconstruct_legacy_mission_contract(dict(manifest), impact)
+                # Gates enforce the reconstructed criteria immediately; the
+                # human scope-confirmation block remains a status/confirm flow,
+                # not a silent bypass back to "no contract".
+                return canonicalize_mission_contract(
+                    {**reconstructed, "requires_scope_confirmation": False}
+                )
+            except Exception:
+                return None
+    return None
+
+
+_NEXT_ACTION_BY_CRITERION: dict[str, str] = {
+    "purchase_flow_runtime_verified": "wc_test_purchase_flow",
+    "order_confirmation_sections": "wc_runtime_render_confirmation",
+    "dynamic_guides_and_accessories": "wc_test_purchase_flow",
+    "cart_flow_verified": "wc_test_cart_flow",
+    "checkout_flow_verified": "wc_test_checkout_flow",
+    "product_runtime_verified": "wc_test_product_interactions",
+    "product_interactions_verified": "wc_test_product_interactions",
+    "browser_responsive_verified": "wp_browser_interact",
+    "visual_regression_verified": "wp_visual_regression",
+    "static_checks_clean": "wp_workspace_static_checks",
+    "deploy_coverage_100": "wp_verify_deploy_coverage",
+    "change_scope_verified": "wp_verify_change_scope",
+    "page_draft_verified": "wp_preview_page",
+    "zero_order_mutations": "wp_workspace_static_checks",
+    "product_catalog_fields_verified": "wp_verify_deploy_coverage",
+    "brand_copy_tone_review": "human_criterion_review:brand_copy_tone_review",
+    "legal_compliance_human_review": "human_criterion_review:legal_compliance_human_review",
+    "visual_design_human_signoff": "human_criterion_review:visual_design_human_signoff",
+    "live_payment_gateway_manual_check": "human_criterion_review:live_payment_gateway_manual_check",
+}
+
+_EVIDENCE_REF_BY_CRITERION: dict[str, str] = {
+    "purchase_flow_runtime_verified": "artifacts/runtime_purchase_flow.json",
+    "order_confirmation_sections": "artifacts/runtime_order_confirmation.json",
+    "dynamic_guides_and_accessories": "artifacts/runtime_purchase_flow.json",
+    "cart_flow_verified": "artifacts/runtime_cart_flow.json",
+    "checkout_flow_verified": "artifacts/runtime_checkout_flow.json",
+    "product_runtime_verified": "artifacts/runtime_product_test.json",
+    "product_interactions_verified": "artifacts/runtime_product_interactions.json",
+    "browser_responsive_verified": "artifacts/runtime_browser_audit.json",
+    "visual_regression_verified": "artifacts/runtime_visual_regression.json",
+    "change_scope_verified": "artifacts/runtime_scope_check.json",
+    "static_checks_clean": "artifacts/acceptance_verification.json",
+    "deploy_coverage_100": "artifacts/acceptance_verification.json",
+    "zero_order_mutations": "artifacts/acceptance_verification.json",
+    "page_draft_verified": "work/page_draft.json",
+    "product_catalog_fields_verified": "work/product_edits.json",
+}
 
 
 def resolve_verification_profile(
@@ -379,111 +673,44 @@ def resolve_verification_profile(
     page_draft: Mapping[str, Any] | None = None,
     product_edits: Mapping[str, Any] | None = None,
     explicit_profile: str | None = None,
+    mission_contract: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Deterministically detect the active verification profile(s) from workspace diffs."""
+    """Deterministically detect the union of active verification profile(s) from workspace diffs + MissionContract."""
+    impact = analyze_workspace_change_impact(
+        ws_root=ws_root,
+        workspace_files=workspace_files,
+        page_draft=page_draft,
+        product_edits=product_edits,
+    )
+    loaded_mc = _load_mission_contract(ws_root, mission_contract)
+    mc_profiles, mc_criteria, mc_blocks = implied_profiles_and_criteria(loaded_mc)
+
+    detected = [p for p in impact.detected_profiles if p in VERIFICATION_PROFILES]
+    for mcp in mc_profiles:
+        if mcp in VERIFICATION_PROFILES and mcp not in detected:
+            detected.append(mcp)
+
+    # An explicit profile may ONLY add requirements — never downgrade detected impact.
     if explicit_profile is not None:
         clean_p = str(explicit_profile or "").strip().lower()
-        if clean_p in VERIFICATION_PROFILES:
-            prof = VERIFICATION_PROFILES[clean_p]
-            return {
-                "profile_id": prof.profile_id,
-                "detected_profiles": [prof.profile_id],
-                "title": prof.title,
-                "functional_woo": prof.functional_woo,
-                "mandatory_criteria": list(prof.mandatory_criteria),
-                "required_scenarios": list(prof.required_scenarios),
-                "required_viewport_classes": list(prof.required_viewport_classes),
-            }
-
-    pd = page_draft
-    pe = product_edits
-    norm_files: dict[str, str] = {}
-    if ws_root is not None:
-        work_dir = ws_root / "work"
-        if pd is None:
-            pd = _load_page_draft(work_dir)
-        if pe is None:
-            pe = _load_product_edits(work_dir)
-        changed = _changed_files_from_root(ws_root)
-        norm_files = changed if changed else _all_work_code_files(ws_root)
-    if workspace_files is not None and not norm_files:
-        norm_files = {
-            rel.strip().replace("\\", "/"): txt
-            for rel, txt in iter_source_files(workspace_files)
-            if rel.strip().replace("\\", "/").lower() not in _SANDBOX_META_LOWER
-        }
-
-    detected: list[str] = []
-    lower_paths = [rel.lower() for rel in norm_files]
-    php_blobs = "\n".join(txt for rel, txt in norm_files.items() if rel.lower().endswith((".php", ".inc", ".phtml")))
-    all_blobs = "\n".join(norm_files.values())
-
-    is_thankyou = any(
-        hint in p
-        for p in lower_paths
-        for hint in ("thankyou", "order-received", "order-confirmation", "azom-thankyou")
-    ) or bool(re.search(r"\bwoocommerce_thankyou\b|\bazom_ty_", php_blobs))
-    if is_thankyou:
-        detected.append("thankyou_page")
-
-    is_checkout = any(
-        hint in p
-        for p in lower_paths
-        for hint in ("form-checkout", "review-order", "woocommerce/checkout/payment")
-    ) or bool(re.search(r"\bwoocommerce_(?:before|after)?_?checkout", php_blobs))
-    if is_checkout:
-        detected.append("checkout")
-
-    is_cart = any(
-        hint in p
-        for p in lower_paths
-        for hint in ("woocommerce/cart/", "mini-cart.php", "azom-cart")
-    ) or bool(re.search(r"\bwoocommerce_(?:before|after)_cart\b|\bwoocommerce_cart_", php_blobs))
-    if is_cart:
-        detected.append("cart")
-
-    has_product_overlay = isinstance(pe, Mapping) and any(
-        k in pe for k in _OVERLAY_PRODUCT_FIELDS
-    )
-    has_single_product_php = any(
-        "single-product" in p or "azom-product" in p for p in lower_paths
-    ) or bool(
-        re.search(
-            r"@azom-scope\s*:\s*(?:single_product|product_variation|selected_products|product_category)|"
-            r"\bwoocommerce_product_single_add_to_cart_text\b|"
-            r"\bwoocommerce_(?:before|after)_single_product(?:_summary)?\b|"
-            r"\bwoocommerce_single_product_summary\b",
-            php_blobs,
-        )
-    )
-    if has_product_overlay or has_single_product_php:
-        detected.append("single_product")
+        if clean_p in VERIFICATION_PROFILES and clean_p not in detected:
+            detected.append(clean_p)
 
     if not detected:
-        has_code = any(p.endswith((".php", ".js", ".inc", ".phtml")) for p in lower_paths)
-        all_css = bool(lower_paths) and all(p.endswith(".css") for p in lower_paths)
-        if pd is not None and not has_code:
-            detected.append("landing_page")
-        elif all_css and pe is None and pd is None:
-            detected.append("css_only")
-        elif pe is not None and not has_code:
-            # Pure Woo REST catalog product_edits.json without visual overlay or PHP hooks.
-            detected.append("landing_page")
-        else:
-            # Check CSS/all_blobs for thankyou/product hints if no filenames matched
-            if re.search(r"\.azom-ty-", all_blobs) and not lower_paths:
-                detected.append("thankyou_page")
-            else:
-                detected.append("global_theme")
+        detected = ["global_theme"]
 
-    # Deduplicate preserving order
-    detected = list(dict.fromkeys(detected))
+    ordered = [p for p in _PROFILE_PRIORITY if p in detected]
+    for p in detected:
+        if p not in ordered:
+            ordered.append(p)
+    detected = ordered
+
     primary_id = detected[0]
     primary_prof = VERIFICATION_PROFILES[primary_id]
 
     merged_criteria: list[str] = []
     merged_scenarios: list[str] = []
-    functional_woo = False
+    functional_woo = bool(impact.functional_woo)
     for pid in detected:
         prof = VERIFICATION_PROFILES[pid]
         if prof.functional_woo:
@@ -495,9 +722,20 @@ def resolve_verification_profile(
             if s not in merged_scenarios:
                 merged_scenarios.append(s)
 
-    if pd is not None and "page_draft_verified" not in merged_criteria:
-        merged_criteria.append("page_draft_verified")
+    for mcc in mc_criteria:
+        if mcc in (VERIFIABLE_ACCEPTANCE_CRITERIA | MANUAL_ACCEPTANCE_CRITERIA) and mcc not in merged_criteria:
+            merged_criteria.append(mcc)
 
+    if impact.has_page_draft and "page_draft_verified" not in merged_criteria:
+        merged_criteria.append("page_draft_verified")
+    if impact.has_commercial_product_edits and "product_catalog_fields_verified" not in merged_criteria:
+        merged_criteria.append("product_catalog_fields_verified")
+    if impact.has_visual_change and "browser_responsive_verified" not in merged_criteria:
+        merged_criteria.append("browser_responsive_verified")
+    if impact.catalog_wide_impact and "change_scope_verified" not in merged_criteria:
+        merged_criteria.append("change_scope_verified")
+
+    all_blocks = list(dict.fromkeys([*impact.blocking_reasons, *mc_blocks]))
     title = (
         primary_prof.title
         if len(detected) == 1
@@ -511,6 +749,14 @@ def resolve_verification_profile(
         "mandatory_criteria": merged_criteria,
         "required_scenarios": merged_scenarios,
         "required_viewport_classes": list(REQUIRED_VIEWPORT_CLASSES),
+        "catalog_wide_impact": impact.catalog_wide_impact,
+        "unknown_woo_signals": list(impact.unknown_woo_signals),
+        "uninspectable_files": list(impact.uninspectable_files),
+        "requires_investigation": impact.requires_investigation,
+        "blocking_reasons": all_blocks,
+        "contract_sha256": str((loaded_mc or {}).get("contract_sha256") or ""),
+        "contract_revision": int((loaded_mc or {}).get("contract_revision") or 0),
+        "mission_id": str((loaded_mc or {}).get("mission_id") or ""),
     }
 
 
@@ -530,6 +776,63 @@ def compute_evidence_digests(ws_root: Path) -> tuple[dict[str, str | None], str]
     canonical = json.dumps(digests, sort_keys=True, separators=(",", ":"))
     bundle_sha = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     return digests, bundle_sha
+
+
+def _read_evidence_generation_doc(ws_root: Path) -> dict[str, Any]:
+    gen_path = (Path(ws_root) / "artifacts" / ".evidence_generation.json").resolve()
+    base = Path(ws_root).resolve()
+    if base not in gen_path.parents or gen_path.is_symlink() or not gen_path.is_file():
+        return {"generation": 0, "per_artifact": {}}
+    try:
+        raw = json.loads(gen_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {"generation": 0, "per_artifact": {}}
+        per_art = {
+            str(k): max(0, int(v or 0))
+            for k, v in (raw.get("per_artifact") or {}).items()
+            if str(k).strip()
+        } if isinstance(raw.get("per_artifact"), Mapping) else {}
+        return {"generation": max(0, int(raw.get("generation") or 0)), "per_artifact": per_art}
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+        return {"generation": 0, "per_artifact": {}}
+
+
+def read_evidence_generation(ws_root: Path, *, artifact: str = "") -> int:
+    """Return current workspace (or per-artifact) evidence generation integer."""
+    doc = _read_evidence_generation_doc(ws_root)
+    clean_art = Path(str(artifact or "")).name if str(artifact or "").strip() else ""
+    if clean_art:
+        return int(doc["per_artifact"].get(clean_art) or 0)
+    return int(doc["generation"] or 0)
+
+
+def bump_evidence_generation(ws_root: Path, *, artifact: str = "") -> int:
+    """Atomically increment and persist workspace and optional per-artifact generation counter."""
+    gen_path = (Path(ws_root) / "artifacts" / ".evidence_generation.json").resolve()
+    base = Path(ws_root).resolve()
+    if base not in gen_path.parents or gen_path.is_symlink():
+        raise ValueError("Invalid workspace artifacts path")
+    doc = _read_evidence_generation_doc(ws_root)
+    next_global = int(doc["generation"] or 0) + 1
+    per_art = dict(doc["per_artifact"])
+    clean_art = Path(str(artifact or "")).name if str(artifact or "").strip() else ""
+    next_art = int(per_art.get(clean_art) or 0) + 1 if clean_art else next_global
+    if clean_art:
+        per_art[clean_art] = next_art
+    gen_path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(
+        gen_path,
+        json.dumps(
+            {
+                "generation": next_global,
+                "per_artifact": per_art,
+                "updated_at": utc_now_iso(),
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+    )
+    return next_art if clean_art else next_global
 
 
 def invalidate_acceptance_verification(ws_root: Path, *, trigger_artifact: str) -> bool:
@@ -595,10 +898,11 @@ def _check_evidence_sha(
     ev: Mapping[str, Any] | None,
     *,
     expected_work_sha: str,
+    expected_contract_sha: str = "",
     label: str,
     blocking_reasons: list[str],
 ) -> tuple[bool, bool]:
-    """Return ``(present, valid_for_revision)`` enforcing strict 64-hex revision binding."""
+    """Return ``(present, valid_for_revision)`` enforcing strict 64-hex revision + contract binding."""
     if not isinstance(ev, Mapping):
         return False, False
     ev_sha = normalize_sha256(ev.get("work_sha256"))
@@ -607,6 +911,10 @@ def _check_evidence_sha(
         return True, False
     if not expected_work_sha or ev_sha != expected_work_sha:
         blocking_reasons.append(f"stale_evidence:{label}")
+        return True, False
+    ev_contract_sha = normalize_sha256(ev.get("contract_sha256"))
+    if expected_contract_sha and ev_contract_sha and ev_contract_sha != expected_contract_sha:
+        blocking_reasons.append(f"stale_contract:{label}")
         return True, False
     return True, True
 
@@ -622,6 +930,79 @@ def _validate_page_draft_data(page_draft: Mapping[str, Any] | None) -> tuple[boo
     if re.search(r"<\s*script\b|javascript\s*:", body, re.I):
         return False, "Sidutkast innehåller förbjuden skriptkod"
     return True, f"Sidutkast '{slug}' validerat"
+
+
+def _validate_product_catalog_data(
+    product_edits: Mapping[str, Any] | None,
+    *,
+    workspace_files: Mapping[str, str] | None = None,
+) -> tuple[bool, str]:
+    if not isinstance(product_edits, Mapping):
+        return True, "Inga katalogändringar i product_edits.json"
+    from ecom_ops.wp_ops.staging_promotion import _validate_product_edits
+
+    specs, err = _validate_product_edits(
+        dict(product_edits),
+        workspace_files=dict(workspace_files) if isinstance(workspace_files, Mapping) else None,
+    )
+    if err is not None:
+        return False, str(err.message or err.error_class or "Ogiltiga produktfält")
+    return True, f"Kommersiella produktfält validerade ({len(specs)} produkt(er))"
+
+
+def _read_raw_artifact_if_exists(ws_root: Path | None, fname: str) -> dict[str, Any] | None:
+    if ws_root is None:
+        return None
+    target = (Path(ws_root) / "artifacts" / fname).resolve()
+    base = Path(ws_root).resolve()
+    if base not in target.parents or target.is_symlink() or not target.is_file():
+        return None
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        return dict(raw) if isinstance(raw, dict) else None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+
+
+def _evaluate_surface_runtime_criterion(
+    crit: str,
+    *,
+    res: Mapping[str, Any] | None,
+    present: bool,
+    sha_ok: bool,
+    missing_tool: str,
+    surface_label: str,
+) -> tuple[str, bool, str]:
+    if not present or not isinstance(res, Mapping):
+        return "unverified", False, f"{missing_tool} har inte körts"
+    if not sha_ok:
+        detail = (
+            f"{surface_label} saknar giltig revisionshash (work_sha256)"
+            if not normalize_sha256(res.get("work_sha256"))
+            else f"{surface_label} gäller en äldre eller ändrad arbetsyterevision"
+        )
+        return "stale", False, detail
+    exec_st = str(res.get("execution_status") or "").strip().lower()
+    if exec_st == "stale":
+        return "stale", False, f"{surface_label} avvisades som inaktuell"
+    if exec_st == "unavailable":
+        return "unavailable", False, f"{surface_label} kunde inte köras i PHP-sandlåda ({res.get('failure_class') or 'unavailable'})"
+    rt_ok = bool(res.get("runtime_executed") or res.get("runtime_verified"))
+    if not rt_ok:
+        return "unavailable", False, f"{surface_label} saknar verklig PHP-sandlådeexekvering"
+    if res.get("order_mutated_during_render"):
+        return "failed", False, f"{surface_label} muterade orderdata under rendering"
+    asserts = res.get("assertions_executed")
+    asserts_count = int(asserts) if isinstance(asserts, (int, float)) and not isinstance(asserts, bool) else len(list(res.get("assertions") or ()))
+    if asserts_count <= 0:
+        return "failed", False, f"{surface_label} saknar körda runtime-påståenden (assertions_executed=0)"
+    passed = bool(res.get("passed")) and (not exec_st or exec_st == "passed")
+    if passed:
+        return "passed", True, f"{surface_label} verifierad i PHP-sandlåda ({asserts_count} kontroller)"
+    issues = [str(x) for x in (res.get("issues") or ()) if str(x).strip()]
+    fail_cls = str(res.get("failure_class") or "").strip()
+    detail = f"{surface_label} misslyckades ({', '.join(issues[:3]) or fail_cls or 'failed'})"
+    return "failed", False, detail
 
 
 def _evaluate_purchase_flow_criterion(
@@ -705,6 +1086,7 @@ class VerificationPolicyService:
         page_draft: Mapping[str, Any] | None = None,
         product_edits: Mapping[str, Any] | None = None,
         explicit_profile: str | None = None,
+        mission_contract: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         return resolve_verification_profile(
             ws_root=ws_root,
@@ -712,6 +1094,7 @@ class VerificationPolicyService:
             page_draft=page_draft,
             product_edits=product_edits,
             explicit_profile=explicit_profile,
+            mission_contract=mission_contract,
         )
 
     @classmethod
@@ -727,27 +1110,40 @@ class VerificationPolicyService:
         deploy_coverage: Mapping[str, Any] | None = None,
         purchase_flow_result: Mapping[str, Any] | None = None,
         confirmation_render_result: Mapping[str, Any] | None = None,
+        cart_flow_result: Mapping[str, Any] | None = None,
+        checkout_flow_result: Mapping[str, Any] | None = None,
         product_test_result: Mapping[str, Any] | None = None,
+        product_interactions_result: Mapping[str, Any] | None = None,
         browser_audit_result: Mapping[str, Any] | None = None,
         visual_regression_result: Mapping[str, Any] | None = None,
         scope_result: Mapping[str, Any] | None = None,
         explicit_profile: str | None = None,
         enforce_profile_floor: bool = False,
         human_approved_criteria: Mapping[str, str] | None = None,
+        mission_contract: Mapping[str, Any] | None = None,
+        phase: str = "all",
+        plan_row: Mapping[str, Any] | None = None,
+        staging_observation: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Evaluate acceptance criteria with fail-closed P0/P1 invariants."""
+        """Evaluate acceptance criteria with fail-closed P0/P1 invariants + MissionContract union."""
         norm_work_sha = normalize_sha256(work_sha256)
         blocking_reasons: list[str] = []
         if not norm_work_sha:
             blocking_reasons.append("invalid_or_missing_work_sha256")
 
+        loaded_mc = _load_mission_contract(ws_root, mission_contract)
+        expected_contract_sha = normalize_sha256((loaded_mc or {}).get("contract_sha256"))
         profile_info = resolve_verification_profile(
             ws_root=ws_root,
             workspace_files=workspace_files,
             page_draft=page_draft,
             product_edits=product_edits,
             explicit_profile=explicit_profile,
+            mission_contract=loaded_mc,
         )
+        for impact_reason in profile_info.get("blocking_reasons") or ():
+            if impact_reason not in blocking_reasons:
+                blocking_reasons.append(str(impact_reason))
         mandatory = list(profile_info["mandatory_criteria"])
 
         explicit_empty = False
@@ -769,6 +1165,26 @@ class VerificationPolicyService:
                 else:
                     chosen = deduped
 
+        if ws_root is not None:
+            if purchase_flow_result is None:
+                purchase_flow_result = _read_raw_artifact_if_exists(ws_root, "runtime_purchase_flow.json")
+            if confirmation_render_result is None:
+                confirmation_render_result = _read_raw_artifact_if_exists(ws_root, "runtime_order_confirmation.json")
+            if cart_flow_result is None:
+                cart_flow_result = _read_raw_artifact_if_exists(ws_root, "runtime_cart_flow.json")
+            if checkout_flow_result is None:
+                checkout_flow_result = _read_raw_artifact_if_exists(ws_root, "runtime_checkout_flow.json")
+            if product_test_result is None:
+                product_test_result = _read_raw_artifact_if_exists(ws_root, "runtime_product_test.json")
+            if product_interactions_result is None:
+                product_interactions_result = _read_raw_artifact_if_exists(ws_root, "runtime_product_interactions.json")
+            if browser_audit_result is None:
+                browser_audit_result = _read_raw_artifact_if_exists(ws_root, "runtime_browser_audit.json")
+            if visual_regression_result is None:
+                visual_regression_result = _read_raw_artifact_if_exists(ws_root, "runtime_visual_regression.json")
+            if scope_result is None:
+                scope_result = _read_raw_artifact_if_exists(ws_root, "runtime_scope_check.json")
+
         norm_files = {
             rel.strip().replace("\\", "/"): txt
             for rel, txt in iter_source_files(workspace_files or {})
@@ -785,43 +1201,70 @@ class VerificationPolicyService:
                 page_draft=page_draft,
                 product_edits=product_edits,
                 work_sha256=norm_work_sha,
-                runtime_product_results=product_test_result,
+                runtime_product_results=product_interactions_result or product_test_result,
             )
 
         pf_present, pf_sha_ok = _check_evidence_sha(
             purchase_flow_result,
             expected_work_sha=norm_work_sha,
+            expected_contract_sha=expected_contract_sha,
             label="purchase_flow",
             blocking_reasons=blocking_reasons,
         )
         pr_present, pr_sha_ok = _check_evidence_sha(
             product_test_result,
             expected_work_sha=norm_work_sha,
+            expected_contract_sha=expected_contract_sha,
             label="product_test",
             blocking_reasons=blocking_reasons,
         )
         br_present, br_sha_ok = _check_evidence_sha(
             browser_audit_result,
             expected_work_sha=norm_work_sha,
+            expected_contract_sha=expected_contract_sha,
             label="browser_audit",
             blocking_reasons=blocking_reasons,
         )
         vr_present, vr_sha_ok = _check_evidence_sha(
             visual_regression_result,
             expected_work_sha=norm_work_sha,
+            expected_contract_sha=expected_contract_sha,
             label="visual_regression",
             blocking_reasons=blocking_reasons,
         )
         sc_present, sc_sha_ok = _check_evidence_sha(
             scope_result,
             expected_work_sha=norm_work_sha,
+            expected_contract_sha=expected_contract_sha,
             label="scope_result",
+            blocking_reasons=blocking_reasons,
+        )
+        cf_present, cf_sha_ok = _check_evidence_sha(
+            cart_flow_result,
+            expected_work_sha=norm_work_sha,
+            expected_contract_sha=expected_contract_sha,
+            label="cart_flow",
+            blocking_reasons=blocking_reasons,
+        )
+        chk_present, chk_sha_ok = _check_evidence_sha(
+            checkout_flow_result,
+            expected_work_sha=norm_work_sha,
+            expected_contract_sha=expected_contract_sha,
+            label="checkout_flow",
+            blocking_reasons=blocking_reasons,
+        )
+        pi_present, pi_sha_ok = _check_evidence_sha(
+            product_interactions_result,
+            expected_work_sha=norm_work_sha,
+            expected_contract_sha=expected_contract_sha,
+            label="product_interactions",
             blocking_reasons=blocking_reasons,
         )
         if isinstance(confirmation_render_result, Mapping):
             _check_evidence_sha(
                 confirmation_render_result,
                 expected_work_sha=norm_work_sha,
+                expected_contract_sha=expected_contract_sha,
                 label="confirmation_render",
                 blocking_reasons=blocking_reasons,
             )
@@ -832,16 +1275,71 @@ class VerificationPolicyService:
             for k, v in (human_approved_criteria or {}).items()
             if str(k).strip()
         }
+        cur_bundle_sha = ""
+        if ws_root is not None:
+            _cur_d, cur_bundle_sha = compute_evidence_digests(ws_root)
+        stg_dep = (
+            plan_row.get("staging_deploy")
+            if isinstance(plan_row, Mapping) and isinstance(plan_row.get("staging_deploy"), Mapping)
+            else {}
+        )
+        stg_obs_sha = ""
+        if isinstance(staging_observation, Mapping):
+            stg_obs_sha = str(staging_observation.get("observation_sha256") or "").strip()
+        elif stg_dep:
+            # Trust only the on-disk observation: a deleted/corrupt file must
+            # invalidate staging-phase reviews, not fall back to plan metadata.
+            stg_obs_sha = _disk_staging_observation_sha(ws_root)
+        elif isinstance(plan_row, Mapping) and isinstance(plan_row.get("staging_render_verification"), Mapping):
+            stg_obs_sha = str(plan_row["staging_render_verification"].get("observation_sha256") or "").strip()
+
+        trusted_reviews = load_trusted_criterion_reviews(
+            ws_root,
+            work_sha256=norm_work_sha,
+            contract_sha256=expected_contract_sha,
+            contract_revision=int((loaded_mc or {}).get("contract_revision") or 0),
+            evidence_bundle_sha256=cur_bundle_sha,
+            staging_change_id=str(stg_dep.get("change_id") or "").strip(),
+            staging_observation_sha256=stg_obs_sha,
+            plan_row=plan_row,
+            mission_contract=loaded_mc,
+        )
+        eff_phase = str(phase or "all").strip().lower()
+        mc_req_crits = {
+            str(r.get("criterion") or (MISSION_REQUIREMENT_CATALOG.get(str(r.get("requirement_id") or "")) or {}).get("criterion") or "").strip()
+            for r in ((loaded_mc or {}).get("requirements") or ())
+            if isinstance(r, Mapping)
+        }
 
         results: list[dict[str, Any]] = []
         pending_human_review: list[str] = []
+        pending_staging_reviews: list[str] = []
+        pending_post_production_reviews: list[str] = []
         unknown_criteria: list[str] = []
 
         for crit in chosen:
             if crit in MANUAL_ACCEPTANCE_CRITERIA:
+                crit_phase = criterion_earliest_phase(crit, mission_contract=loaded_mc)
                 approver = human_map.get(crit, "")
+                trec = trusted_reviews.get(crit) or {}
+                t_status = str(trec.get("trusted_status") or "")
+                t_actor = str(trec.get("reviewed_by") or "").strip().lower()
                 if approver in _HUMAN_REVIEW_ACTORS:
                     st, ok, msg = "passed", True, f"Manuellt granskad och godkänd av {approver}"
+                elif t_status == "rejected":
+                    st, ok = "rejected", False
+                    msg = f"Avvisad av {t_actor or 'granskare'} — kräver ny åtgärd och godkännande"
+                    pending_human_review.append(crit)
+                elif not approver and t_status == "approved" and t_actor in _HUMAN_REVIEW_ACTORS:
+                    st, ok, msg = "passed", True, f"Manuellt granskad och godkänd av {t_actor}"
+                elif crit_phase == "post_production" and (eff_phase in {"pre_staging", "staging"} or (not approver and crit in mc_req_crits)):
+                    st, ok = "pending_post_production", True
+                    msg = f"Väntar efter produktionssättning: {MANUAL_ACCEPTANCE_CRITERIA[crit]}"
+                    pending_post_production_reviews.append(crit)
+                elif crit_phase == "staging" and eff_phase == "pre_staging":
+                    st, ok = "pending_staging", True
+                    msg = f"Verifieras först på staging: {MANUAL_ACCEPTANCE_CRITERIA[crit]}"
+                    pending_staging_reviews.append(crit)
                 else:
                     st, ok = "requires_human_review", False
                     msg = f"Kräver mänsklig granskning (Jonatan eller Oscar): {MANUAL_ACCEPTANCE_CRITERIA[crit]}"
@@ -872,8 +1370,6 @@ class VerificationPolicyService:
                 "purchase_flow_runtime_verified",
                 "order_confirmation_sections",
                 "dynamic_guides_and_accessories",
-                "checkout_flow_verified",
-                "cart_flow_verified",
             }:
                 st, ok, msg = _evaluate_purchase_flow_criterion(
                     crit,
@@ -881,8 +1377,49 @@ class VerificationPolicyService:
                     pf_present=pf_present,
                     pf_sha_ok=pf_sha_ok,
                 )
+                if ok and crit == "dynamic_guides_and_accessories" and any(
+                    req.get("requirement_id") == "per_product_installation_guides"
+                    for req in (loaded_mc or {}).get("requirements", ())
+                ) and (purchase_flow_result or {}).get("guide_isolation_verified") is not True:
+                    st, ok, msg = "unverified", False, "Separata produktguider har inte verifierats."
+            elif crit == "cart_flow_verified":
+                st, ok, msg = _evaluate_surface_runtime_criterion(
+                    crit,
+                    res=cart_flow_result,
+                    present=cf_present,
+                    sha_ok=cf_sha_ok,
+                    missing_tool="wc_test_cart_flow",
+                    surface_label="Varukorgstestet",
+                )
+            elif crit == "checkout_flow_verified":
+                st, ok, msg = _evaluate_surface_runtime_criterion(
+                    crit,
+                    res=checkout_flow_result,
+                    present=chk_present,
+                    sha_ok=chk_sha_ok,
+                    missing_tool="wc_test_checkout_flow",
+                    surface_label="Kassaflödestestet",
+                )
+            elif crit == "product_interactions_verified":
+                st, ok, msg = _evaluate_surface_runtime_criterion(
+                    crit,
+                    res=product_interactions_result,
+                    present=pi_present,
+                    sha_ok=pi_sha_ok,
+                    missing_tool="wc_test_product_interactions",
+                    surface_label="Produktvariationstestet",
+                )
             elif crit == "product_runtime_verified":
-                if not pr_present or not isinstance(product_test_result, Mapping):
+                if pi_present:
+                    st, ok, msg = _evaluate_surface_runtime_criterion(
+                        crit,
+                        res=product_interactions_result,
+                        present=pi_present,
+                        sha_ok=pi_sha_ok,
+                        missing_tool="wc_test_product_interactions",
+                        surface_label="Produktvariationstestet",
+                    )
+                elif not pr_present or not isinstance(product_test_result, Mapping):
                     st, ok, msg = "unverified", False, "wc_runtime_test_product har inte körts"
                 elif not pr_sha_ok:
                     st, ok, msg = "failed", False, "Produkttestet saknar giltig/aktuell work_sha256"
@@ -938,8 +1475,17 @@ class VerificationPolicyService:
                 elif not visual_regression_result.get("verified"):
                     st, ok, msg = "unverified", False, "Visuell regression saknar verifierade PNG-par"
                 else:
-                    ok = bool(visual_regression_result.get("ok")) and bool(
-                        visual_regression_result.get("passed", visual_regression_result.get("ok"))
+                    _vr_threshold = visual_regression_result.get("max_diff_ratio")
+                    _vr_within_cap = not isinstance(_vr_threshold, (int, float)) or isinstance(
+                        _vr_threshold, bool
+                    ) or float(_vr_threshold) <= 0.05
+                    ok = (
+                        bool(visual_regression_result.get("ok"))
+                        and bool(visual_regression_result.get("passed", visual_regression_result.get("ok")))
+                        and bool(_vr_within_cap)
+                        and not visual_regression_result.get("hidden_required_controls")
+                        and not visual_regression_result.get("mobile_overflow_detected")
+                        and not visual_regression_result.get("protected_drift_detected")
                     )
                     st = "passed" if ok else "failed"
                     msg = "Visuell regression godkänd" if ok else f"Visuell avvikelse upptäckt ({visual_regression_result.get('status')})"
@@ -949,6 +1495,9 @@ class VerificationPolicyService:
                 msg = "100 % deploy-täckning verifierad" if ok else f"Blockerad: {cov.get('blocking_reasons')}"
             elif crit == "page_draft_verified":
                 ok, msg = _validate_page_draft_data(page_draft)
+                st = "passed" if ok else "failed"
+            elif crit == "product_catalog_fields_verified":
+                ok, msg = _validate_product_catalog_data(product_edits, workspace_files=norm_files)
                 st = "passed" if ok else "failed"
             else:  # change_scope_verified
                 if sc_present and isinstance(scope_result, Mapping):
@@ -984,11 +1533,54 @@ class VerificationPolicyService:
             all_met = len(blocking_reasons) == 0 and all(r["ok"] for r in results)
 
         passed_count = sum(1 for r in results if r["ok"])
+        crit_by_name = {r["criterion"]: r for r in results}
+        requirement_results: list[dict[str, Any]] = []
+        if isinstance(loaded_mc, Mapping):
+            for raw_req in loaded_mc.get("requirements") or ():
+                if not isinstance(raw_req, Mapping):
+                    continue
+                rid = str(raw_req.get("requirement_id") or "")
+                meta = MISSION_REQUIREMENT_CATALOG.get(rid) or {}
+                crit = str(raw_req.get("criterion") or meta.get("criterion") or "")
+                method = str(raw_req.get("verification_method") or meta.get("verification_method") or "")
+                phase = str(raw_req.get("earliest_phase") or meta.get("earliest_phase") or "sandbox")
+                if method == "unsupported_blocked":
+                    requirement_results.append(
+                        {
+                            "requirement_id": rid,
+                            "label_sv": str(raw_req.get("label_sv") or meta.get("label_sv") or rid),
+                            "criterion": "",
+                            "earliest_phase": "blocked",
+                            "status": "unsupported_blocked",
+                            "ok": False,
+                            "evidence_ref": "",
+                            "next_action": "stop_unsupported_request",
+                        }
+                    )
+                    continue
+                crow = crit_by_name.get(crit)
+                r_ok = bool(crow.get("ok")) if isinstance(crow, Mapping) else False
+                r_status = str(crow.get("status") or "unverified") if isinstance(crow, Mapping) else "unverified"
+                requirement_results.append(
+                    {
+                        "requirement_id": rid,
+                        "label_sv": str(raw_req.get("label_sv") or meta.get("label_sv") or rid),
+                        "criterion": crit,
+                        "earliest_phase": phase,
+                        "status": r_status,
+                        "ok": r_ok,
+                        "evidence_ref": _EVIDENCE_REF_BY_CRITERION.get(crit, "artifacts/acceptance_verification.json"),
+                        "next_action": "" if r_ok else _NEXT_ACTION_BY_CRITERION.get(crit, "wp_verify_acceptance_criteria"),
+                    }
+                )
         return {
             "ok": True,
             "all_met": all_met,
             "ready_for_staging": all_met,
             "work_sha256": norm_work_sha,
+            "contract_sha256": expected_contract_sha,
+            "contract_revision": int((loaded_mc or {}).get("contract_revision") or 0),
+            "mission_id": str((loaded_mc or {}).get("mission_id") or ""),
             "profile": profile_info["profile_id"],
             "detected_profiles": list(profile_info["detected_profiles"]),
             "mandatory_criteria": list(mandatory),
@@ -996,7 +1588,10 @@ class VerificationPolicyService:
             "criteria_passed": passed_count,
             "criteria_total": len(results),
             "criteria_results": results,
+            "requirement_results": requirement_results,
             "pending_human_review": pending_human_review,
+            "pending_staging_reviews": pending_staging_reviews,
+            "pending_post_production_reviews": pending_post_production_reviews,
             "unknown_criteria": unknown_criteria,
             "viewport_coverage": vp_cov,
             "blocking_reasons": list(dict.fromkeys(blocking_reasons)),
@@ -1010,6 +1605,8 @@ class VerificationPolicyService:
         work_sha256: str,
         *,
         require_acceptance_criteria: bool | None = None,
+        environment: str = "staging",
+        plan_row: Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Validate server-side acceptance criteria and evidence digests before staging/prod.
 
@@ -1024,17 +1621,47 @@ class VerificationPolicyService:
             }
 
         profile_info = resolve_verification_profile(ws_root=root)
+        impact_blocks = list(profile_info.get("blocking_reasons") or ())
+        if impact_blocks:
+            return {
+                "error_class": "AcceptanceCriteriaUnmet",
+                "message": "Ändringsanalysen upptäckte oläsbara filer eller okända WooCommerce-hooks som måste utredas.",
+                "blocking_reasons": impact_blocks,
+                "profile": profile_info["profile_id"],
+                "mandatory_criteria": list(profile_info["mandatory_criteria"]),
+                "unknown_woo_signals": list(profile_info.get("unknown_woo_signals") or ()),
+                "uninspectable_files": list(profile_info.get("uninspectable_files") or ()),
+            }
         acc_path = root / "artifacts" / "acceptance_verification.json"
         acc_exists = acc_path.is_file() or acc_path.is_symlink()
 
         sandbox_explicitly_off = os.environ.get("AZOM_WP_SANDBOX", "").strip() == "0"
+        # Offline mock-only fixture exception (AZOM_USE_MOCK=1 + AZOM_WP_SANDBOX=0) applies identically
+        # across staging and prod in mock mode, never in live mode; require_acceptance_criteria=False
+        # never weakens server-side mandatory verification.
+        offline_mock_fixture_exception = is_mock_mode() and sandbox_explicitly_off
+        _ = environment
+        # Live production enforcement applies to mission-track plans (explicit
+        # MissionContract bound): those must always produce acceptance evidence.
+        # Artifact-failure and impact checks above run for every profile anyway.
+        _explicit_mc = False
+        if isinstance(plan_row, Mapping) and isinstance(plan_row.get("mission_contract"), Mapping):
+            _explicit_mc = bool(plan_row.get("mission_contract"))
+        if not _explicit_mc:
+            try:
+                _man_mc = read_manifest(Path(root)).get("mission_contract")
+                _explicit_mc = isinstance(_man_mc, Mapping) and bool(_man_mc)
+            except Exception:
+                _explicit_mc = False
         enforce_full = bool(
             require_acceptance_criteria is True
             or env_flag("AZOM_WP_REQUIRE_ACCEPTANCE")
+            or (profile_info["functional_woo"] and not offline_mock_fixture_exception)
             or (
-                profile_info["functional_woo"]
-                and require_acceptance_criteria is not False
-                and (not is_mock_mode() or not sandbox_explicitly_off)
+                not is_mock_mode()
+                and str(environment or "").strip().lower() == "production"
+                and _explicit_mc
+                and not offline_mock_fixture_exception
             )
         )
 
@@ -1082,6 +1709,36 @@ class VerificationPolicyService:
                         "blocking_reasons": ["product_runtime_failed"],
                         "profile": profile_info["profile_id"],
                     }
+                elif fname == "runtime_cart_flow.json" and (
+                    art_doc.get("passed") is False
+                    or str(art_doc.get("execution_status") or "").lower() in {"failed", "stale"}
+                ):
+                    return {
+                        "error_class": "AcceptanceCriteriaUnmet",
+                        "message": "Varukorgstestet (runtime_cart_flow.json) misslyckades eller var inaktuellt.",
+                        "blocking_reasons": ["cart_flow_failed"],
+                        "profile": profile_info["profile_id"],
+                    }
+                elif fname == "runtime_checkout_flow.json" and (
+                    art_doc.get("passed") is False
+                    or str(art_doc.get("execution_status") or "").lower() in {"failed", "stale"}
+                ):
+                    return {
+                        "error_class": "AcceptanceCriteriaUnmet",
+                        "message": "Kassaflödestestet (runtime_checkout_flow.json) misslyckades eller var inaktuellt.",
+                        "blocking_reasons": ["checkout_flow_failed"],
+                        "profile": profile_info["profile_id"],
+                    }
+                elif fname == "runtime_product_interactions.json" and (
+                    art_doc.get("passed") is False
+                    or str(art_doc.get("execution_status") or "").lower() in {"failed", "stale"}
+                ):
+                    return {
+                        "error_class": "AcceptanceCriteriaUnmet",
+                        "message": "Produktvariationstestet (runtime_product_interactions.json) misslyckades.",
+                        "blocking_reasons": ["product_interactions_failed"],
+                        "profile": profile_info["profile_id"],
+                    }
                 elif fname == "runtime_browser_audit.json":
                     if art_doc.get("ok") is False or (
                         art_doc.get("browser_verified") and not classify_viewport_coverage(art_doc)["full_responsive_coverage"]
@@ -1115,6 +1772,33 @@ class VerificationPolicyService:
                             "blocking_reasons": ["change_scope_failed"],
                             "profile": profile_info["profile_id"],
                         }
+
+        _gate_stg_dep = (
+            plan_row.get("staging_deploy")
+            if isinstance(plan_row, Mapping) and isinstance(plan_row.get("staging_deploy"), Mapping)
+            else {}
+        )
+        trusted_crit_reviews = load_trusted_criterion_reviews(
+            root,
+            work_sha256=norm_work_sha,
+            plan_row=plan_row,
+            staging_change_id=str(_gate_stg_dep.get("change_id") or ""),
+            staging_observation_sha256=(
+                _disk_staging_observation_sha(Path(root)) if _gate_stg_dep else ""
+            ),
+        )
+        rejected_crits = sorted(
+            crit
+            for crit, rec in trusted_crit_reviews.items()
+            if str(rec.get("trusted_status") or "") == "rejected"
+        )
+        if rejected_crits:
+            return {
+                "error_class": "AcceptanceCriteriaUnmet",
+                "message": f"Mänsklig granskning har avvisat acceptanskriterier: {', '.join(rejected_crits)}.",
+                "blocking_reasons": [f"{c}:rejected" for c in rejected_crits],
+                "profile": profile_info["profile_id"],
+            }
 
         if not acc_exists and not enforce_full:
             return None
@@ -1160,6 +1844,14 @@ class VerificationPolicyService:
                 "blocking_reasons": ["acceptance_stale_revision"],
                 "profile": profile_info["profile_id"],
             }
+        expected_contract_sha = normalize_sha256(profile_info.get("contract_sha256"))
+        if expected_contract_sha and normalize_sha256(doc.get("contract_sha256")) != expected_contract_sha:
+            return {
+                "error_class": "AcceptanceCriteriaUnmet",
+                "message": "Acceptansverifieringen gäller en äldre eller ändrad uppdragsrevision (contract_sha256) — kör om wp_verify_acceptance_criteria.",
+                "blocking_reasons": ["acceptance_contract_mismatch"],
+                "profile": profile_info["profile_id"],
+            }
 
         current_digests, current_bundle = compute_evidence_digests(root)
         stored_digests = doc.get("evidence_digests")
@@ -1200,6 +1892,11 @@ class VerificationPolicyService:
             }
         # Live server re-check of underlying artifacts against current revision & profile
         loaded = cls.load_evidence_artifacts(root, expected_work_sha=norm_work_sha)
+        gate_phase = (
+            "staging"
+            if str(environment or "staging").strip().lower() == "production"
+            else "pre_staging"
+        )
         re_eval = cls.evaluate(
             criteria=list(recorded_rows.keys()),
             work_sha256=norm_work_sha,
@@ -1209,11 +1906,16 @@ class VerificationPolicyService:
             product_edits=product_edits,
             purchase_flow_result=loaded.get("runtime_purchase_flow.json"),
             confirmation_render_result=loaded.get("runtime_order_confirmation.json"),
+            cart_flow_result=loaded.get("runtime_cart_flow.json"),
+            checkout_flow_result=loaded.get("runtime_checkout_flow.json"),
             product_test_result=loaded.get("runtime_product_test.json"),
+            product_interactions_result=loaded.get("runtime_product_interactions.json"),
             browser_audit_result=loaded.get("runtime_browser_audit.json"),
             visual_regression_result=loaded.get("runtime_visual_regression.json"),
             scope_result=loaded.get("runtime_scope_check.json"),
             enforce_profile_floor=True,
+            phase=gate_phase,
+            plan_row=plan_row,
         )
         if re_eval.get("ready_for_staging") is not True:
             return {
@@ -1284,6 +1986,9 @@ class VerificationPolicyService:
                 return None
 
         pf = _read_unfiltered("runtime_purchase_flow.json")
+        cf = _read_unfiltered("runtime_cart_flow.json")
+        chk = _read_unfiltered("runtime_checkout_flow.json")
+        pi = _read_unfiltered("runtime_product_interactions.json")
         br = _read_unfiltered("runtime_browser_audit.json")
         vr = _read_unfiltered("runtime_visual_regression.json")
 
@@ -1343,6 +2048,21 @@ class VerificationPolicyService:
                 "is_diagnostic_subset": bool((pf or {}).get("is_diagnostic_subset")),
                 "full_matrix_verified": bool((pf or {}).get("full_matrix_verified")),
             },
+            "cart_flow": {
+                "present": cf is not None,
+                "passed": bool((cf or {}).get("passed")),
+                "execution_status": str((cf or {}).get("execution_status") or ""),
+            },
+            "checkout_flow": {
+                "present": chk is not None,
+                "passed": bool((chk or {}).get("passed")),
+                "execution_status": str((chk or {}).get("execution_status") or ""),
+            },
+            "product_interactions": {
+                "present": pi is not None,
+                "passed": bool((pi or {}).get("passed")),
+                "execution_status": str((pi or {}).get("execution_status") or ""),
+            },
             "browser_audit": {
                 "present": br is not None,
                 "ok": bool((br or {}).get("ok")),
@@ -1361,6 +2081,8 @@ class VerificationPolicyService:
 
 
 __all__ = [
+    "CRITERION_EARLIEST_PHASE",
+    "CRITERION_SHORT_CODES",
     "EVIDENCE_ARTIFACT_FILES",
     "MANUAL_ACCEPTANCE_CRITERIA",
     "REQUIRED_PURCHASE_FLOW_SCENARIOS",
@@ -1370,12 +2092,18 @@ __all__ = [
     "VerificationPolicyService",
     "VerificationProfile",
     "active_verification_count",
+    "bump_evidence_generation",
     "classify_viewport_coverage",
     "compute_evidence_digests",
+    "criterion_earliest_phase",
+    "criterion_short_code",
     "hold_workspace_verification_lock",
     "invalidate_acceptance_verification",
     "is_valid_sha256_hex",
+    "load_trusted_criterion_reviews",
     "normalize_sha256",
+    "read_evidence_generation",
+    "resolve_criterion_from_token",
     "resolve_verification_profile",
     "viewport_device_class",
 ]

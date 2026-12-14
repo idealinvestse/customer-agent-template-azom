@@ -51,6 +51,27 @@ class MailUnavailableError(SecurityError):
     error_class = "unavailable"
 
 
+
+def _imap_uidvalidity(conn: imaplib.IMAP4) -> str:
+    """Best-effort UIDVALIDITY from an imaplib connection ('' when absent)."""
+    import re as _re
+
+    candidates: list[Any] = []
+    try:
+        candidates.append(conn.response("UIDVALIDITY"))
+    except (imaplib.IMAP4.error, AttributeError, TypeError, ValueError) as exc:
+        logger.debug("IMAP response(UIDVALIDITY) skipped: %s", type(exc).__name__)
+    try:
+        candidates.append((getattr(conn, "untagged_responses", None) or {}).get("UIDVALIDITY"))
+    except (AttributeError, TypeError) as exc:
+        logger.debug("IMAP untagged UIDVALIDITY lookup skipped: %s", type(exc).__name__)
+    for cand in candidates:
+        m = _re.search(r"\d+", str(cand or ""))
+        if m:
+            return m.group(0)
+    return ""
+
+
 class SmtpImapTransport:
     """SMTP send + IMAP receive (password or XOAUTH2)."""
 
@@ -259,25 +280,44 @@ class SmtpImapTransport:
             if status != "OK":
                 raise SecurityError(f"IMAP select failed for folder {folder!r}")
             criteria = "UNSEEN" if unread_only else "ALL"
-            status, data = conn.search(None, criteria)
-            if status != "OK":
-                raise SecurityError("IMAP search failed")
-            ids = data[0].split() if data and data[0] else []
+            # Prefer UID SEARCH/FETCH: sequence numbers shift when mail is
+            # expunged, UIDs (scoped by UIDVALIDITY) are stable per folder.
+            validity = _imap_uidvalidity(conn)
+            ids: list[bytes] = []
+            use_uid = True
+            try:
+                status, data = conn.uid("search", None, criteria)
+                if status == "OK" and data and isinstance(data[0], (bytes, bytearray)):
+                    ids = bytes(data[0]).split()
+                else:
+                    use_uid = False
+            except Exception:
+                use_uid = False
+            if not use_uid:
+                status, data = conn.search(None, criteria)
+                if status != "OK":
+                    raise SecurityError("IMAP search failed")
+                ids = data[0].split() if data and data[0] else []
             # Newest first
             ids = list(reversed(ids))[: max(1, min(limit, 100))]
             for msg_id in ids:
-                status, msg_data = conn.fetch(msg_id, "(RFC822)")
+                bare_uid = (
+                    msg_id.decode("ascii", errors="replace")
+                    if isinstance(msg_id, (bytes, bytearray))
+                    else str(msg_id)
+                )
+                if use_uid:
+                    status, msg_data = conn.uid("fetch", bare_uid, "(RFC822)")
+                else:
+                    status, msg_data = conn.fetch(msg_id, "(RFC822)")
                 if status != "OK" or not msg_data or not msg_data[0]:
                     continue
                 raw_bytes = msg_data[0][1]
                 if not isinstance(raw_bytes, (bytes, bytearray)):
                     continue
                 parsed = email.message_from_bytes(raw_bytes, policy=email.policy.default)
-                messages.append(
-                    parse_email_message(
-                        parsed, uid=msg_id.decode("ascii", errors="replace")
-                    )
-                )
+                scoped_uid = f"{validity}:{bare_uid}" if validity else bare_uid
+                messages.append(parse_email_message(parsed, uid=scoped_uid))
         finally:
             try:
                 conn.logout()
@@ -291,7 +331,35 @@ class SmtpImapTransport:
             status, _ = conn.select(folder)
             if status != "OK":
                 raise SecurityError(f"IMAP select failed for folder {folder!r}")
-            conn.store(uid.encode() if isinstance(uid, str) else uid, "+FLAGS", "\\Seen")
+            uid_str = str(uid)
+            expected_validity = ""
+            if ":" in uid_str:
+                prefix, bare = uid_str.split(":", 1)
+                if prefix.isdigit() and bare.isdigit():
+                    expected_validity = prefix
+            else:
+                bare = uid_str
+            current_validity = _imap_uidvalidity(conn)
+            if expected_validity and current_validity and expected_validity != current_validity:
+                logger.warning(
+                    "IMAP UIDVALIDITY changed (%s != %s); skipping mark_read for uid %s",
+                    expected_validity,
+                    current_validity,
+                    uid_str,
+                )
+                return
+            try:
+                status, _ = conn.uid("store", bare, "+FLAGS", "\\Seen")
+                if status != "OK":
+                    raise imaplib.IMAP4.error(f"UID STORE failed: {status}")
+            except (imaplib.IMAP4.error, AttributeError, TypeError) as exc:
+                logger.debug(
+                    "IMAP UID STORE unavailable, falling back to sequence store: %s",
+                    type(exc).__name__,
+                )
+                conn.store(
+                    bare.encode() if isinstance(bare, str) else bare, "+FLAGS", "\\Seen"
+                )
         finally:
             try:
                 conn.logout()

@@ -285,8 +285,16 @@ def write_manifest(root: Path, public: dict) -> None:
     body = {key: public.get(key) for key in _MANIFEST_KEYS}
     if not isinstance(body.get("research_ids"), list):
         body["research_ids"] = []
+    if isinstance(public.get("mission_contract"), dict):
+        body["mission_contract"] = dict(public["mission_contract"])
+    if isinstance(public.get("criterion_reviews"), dict) and public["criterion_reviews"]:
+        body["criterion_reviews"] = dict(public["criterion_reviews"])
+    if isinstance(public.get("staging_render_verification"), dict):
+        body["staging_render_verification"] = dict(public["staging_render_verification"])
+    if public.get("chat_binding"):
+        body["chat_binding"] = str(public["chat_binding"])[:120]
     path = root / "manifest.json"
-    path.write_text(json.dumps(body, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_text(path, json.dumps(body, ensure_ascii=False, indent=2))
 
 
 def read_manifest(ws_root: Path) -> dict[str, Any]:
@@ -304,7 +312,7 @@ _read_manifest = read_manifest
 
 
 def write_diff(root: Path, diff: str) -> None:
-    (root / "diff.txt").write_text(diff[:_MAX_FILE], encoding="utf-8")
+    atomic_write_text(root / "diff.txt", diff[:_MAX_FILE])
 
 
 def read_diff(root: Path) -> str:

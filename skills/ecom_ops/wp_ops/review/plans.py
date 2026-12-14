@@ -19,6 +19,13 @@ from ecom_ops.rbac import AccessDenied, Permission, require_permission, resolve_
 from ecom_ops.wp_ops.config import data_dir_path
 from ecom_ops.wp_ops.file_paths import PathRejected, TransportError, resolve_file
 from ecom_ops.wp_ops.models import Site, WpOpsResult
+from ecom_ops.wp_ops.pii import (
+    _DK_CPR_RE,
+    _EMAIL_IN_TEXT_RE,
+    _NO_FODSELSNUMMER_RE,
+    _NORDIC_PHONE_RE,
+    _SE_PERSONNUMMER_RE,
+)
 from ecom_ops.wp_ops.registry import load_sites, site_by_id
 from ecom_ops.wp_ops.review import (
     check_executor,
@@ -88,6 +95,16 @@ from ecom_ops.wp_ops.review.workspace_ops import (
 )
 
 
+def _redact_pii_text(txt: str) -> str:
+    """Replace real PII tokens with a marker before anything hits disk."""
+    out = _EMAIL_IN_TEXT_RE.sub("[redacted-pii:email]", str(txt or ""))
+    out = _NORDIC_PHONE_RE.sub("[redacted-pii:phone]", out)
+    out = _SE_PERSONNUMMER_RE.sub("[redacted-pii:se_personnummer]", out)
+    out = _NO_FODSELSNUMMER_RE.sub("[redacted-pii:no_fodselsnummer]", out)
+    out = _DK_CPR_RE.sub("[redacted-pii:dk_cpr]", out)
+    return out
+
+
 class ReviewPlans:
     """Orchestrates isolated ``wr-*`` WordPress review workspaces and HITL gates."""
 
@@ -132,6 +149,8 @@ class ReviewPlans:
         focus_selector: str = "",
         page_draft: dict[str, Any] | None = None,
         research_ids: list[str] | None = None,
+        mission_contract: dict[str, Any] | None = None,
+        chat_binding: str = "",
     ) -> dict[str, Any]:
         now = self._now()
         record: dict[str, Any] = {
@@ -173,6 +192,14 @@ class ReviewPlans:
         }
         if page_draft is not None:
             record["page_draft"] = dict(page_draft)
+        if isinstance(mission_contract, dict):
+            from ecom_ops.wp_ops.mission_contract import canonicalize_mission_contract
+
+            record["mission_contract"] = canonicalize_mission_contract(
+                {**dict(mission_contract), "site_id": site.id, "plan_id": plan_id}
+            )
+        if chat_binding:
+            record["chat_binding"] = str(chat_binding)[:120]
         if kind == "theme" and theme_relationship == "no_child" and isinstance(slug, str) and slug.endswith("-child") and len(slug) > 6:
             record["active_theme"] = slug[:-6]
         return record
@@ -190,6 +217,8 @@ class ReviewPlans:
         variant_group: str = "",
         base_plan_id: str = "",
         copy_page_draft: bool = False,
+        mission_contract: dict[str, Any] | None = None,
+        chat_binding: str = "",
     ) -> WpOpsResult:
         if base_plan_id and str(base_plan_id).strip():
             return self.fork(
@@ -199,6 +228,8 @@ class ReviewPlans:
                 summary=summary,
                 variant_group=variant_group,
                 copy_page_draft=copy_page_draft,
+                mission_contract=mission_contract,
+                chat_binding=chat_binding,
             )
         denied = self._need(actor, Permission.WP_OPS_OPERATE, action="wp_review_open")
         if denied is not None:
@@ -212,7 +243,7 @@ class ReviewPlans:
             clean_vg = _clean_variant_group(variant_group)
         except ReviewError as exc:
             return _fail(exc.error_class, "Ogiltig variant_group.")
-        summary = str(summary or "")[:200]
+        summary = _redact_pii_text(str(summary or "")[:200])
         try:
             built = self._prepare(site, kind, slug, verified_theme, verified_plugin)
         except ReviewError as exc:
@@ -255,6 +286,8 @@ class ReviewPlans:
             summary=summary,
             variant_group=clean_vg,
             error_class=built["error_class"],
+            mission_contract=mission_contract,
+            chat_binding=chat_binding,
         )
         write_diff(root, "")
         write_manifest(root, plan)
@@ -290,6 +323,8 @@ class ReviewPlans:
         summary: str = "",
         variant_group: str = "",
         copy_page_draft: bool = True,
+        mission_contract: dict[str, Any] | None = None,
+        chat_binding: str = "",
     ) -> WpOpsResult:
         """Clone an existing workspace's ``base/``, ``work/``, and ``origin/`` into a new ``wr-*``."""
         denied = self._need(actor, Permission.WP_OPS_OPERATE, action="wp_review_fork")
@@ -336,7 +371,7 @@ class ReviewPlans:
             work_files = [(rel, raw) for rel, raw in work_files if rel != "page_draft.json"]
 
         clean_vg = clean_vg_req or str(source.get("variant_group") or "")
-        clean_summary = str(summary or source.get("summary") or "")[:200]
+        clean_summary = _redact_pii_text(str(summary or source.get("summary") or "")[:200])
         plan_id = new_plan_id()
         root = workspace_root(self.data_dir, site.id, plan_id)
         root.mkdir(parents=True, exist_ok=True)
@@ -368,6 +403,38 @@ class ReviewPlans:
             if (not copy_page_draft and (src_has_page_draft or "/reviews/" in raw_preview_path))
             else raw_preview_path
         )
+        inherited_contract: dict[str, Any] | None = None
+        if isinstance(mission_contract, dict):
+            inherited_contract = dict(mission_contract)
+        elif isinstance(source.get("mission_contract"), dict):
+            from ecom_ops.wp_ops.mission_contract import canonicalize_mission_contract
+
+            src_mc = dict(source["mission_contract"])
+            inherited_contract = canonicalize_mission_contract(
+                {
+                    **src_mc,
+                    "plan_id": plan_id,
+                    "contract_revision": 1,
+                    "scope_confirmed_by": "",
+                    # Inherited scope is unconfirmed on the new plan: keep the
+                    # legacy/unconfirmed semantics so gates demand reconfirmation.
+                    "legacy_reconstructed": True,
+                    "requires_scope_confirmation": True,
+                    "revision_history": [
+                        {
+                            "revision": 1,
+                            "actor": actor,
+                            "action": "forked",
+                            "added": [str(r.get("requirement_id")) for r in (src_mc.get("requirements") or ()) if isinstance(r, dict)],
+                            "removed": [],
+                            "note": f"Ärvde omfattning från {source_plan_id} utan bevis eller godkännanden",
+                        }
+                    ],
+                }
+            )
+        # Never inherit the source chat binding implicitly: the caller must
+        # bind the fork to its own chat explicitly (empty stays unbound).
+        inherited_chat = str(chat_binding or "").strip()
         plan = self._new_plan_record(
             plan_id=plan_id,
             site=site,
@@ -385,6 +452,8 @@ class ReviewPlans:
             focus_selector=str(source.get("focus_selector") or ""),
             page_draft=source_page_draft if isinstance(source_page_draft, dict) else None,
             research_ids=source_research_ids,
+            mission_contract=inherited_contract,
+            chat_binding=inherited_chat,
         )
         write_diff(root, _unified(root))
         write_manifest(root, plan)
@@ -472,7 +541,11 @@ class ReviewPlans:
             plan["check_generation"] = _generation(plan) + 1
             plan["checks"] = []
             plan["check_run"] = {}
-        if had_staging and new_work_sha != staging_work_sha:
+        if (
+            had_staging
+            and new_work_sha != staging_work_sha
+            and prev_status != "deploy_verification_failed"
+        ):
             history = list(plan.get("staging_history") or [])
             history.append(
                 {
@@ -1341,6 +1414,74 @@ class ReviewPlans:
             return False
         return self.safe_preview_html_path(site_id, plan_id) is not None
 
+    def bind_mission_contract(
+        self,
+        site_id: str,
+        plan_id: str,
+        contract: dict[str, Any],
+        *,
+        actor: str,
+        chat_binding: str = "",
+    ) -> WpOpsResult:
+        denied = self._need(actor, Permission.WP_OPS_READ, action="wp_bind_mission_contract")
+        if denied is not None:
+            return denied
+        return self.store.bind_mission_contract(
+            site_id,
+            plan_id,
+            contract,
+            chat_binding=chat_binding,
+            save_fn=self._save,
+            file_lock_fn=self._store_file_lock,
+            replace_fn=self._replace,
+        )
+
+    def confirm_legacy_scope(
+        self,
+        site_id: str,
+        plan_id: str,
+        *,
+        actor: str,
+        note: str = "",
+    ) -> WpOpsResult:
+        """Confirm reconstructed mission scope for a legacy plan without deleting historical data."""
+        denied = self._need(actor, Permission.WP_OPS_READ, action="wp_confirm_legacy_scope")
+        if denied is not None:
+            return denied
+        clean_actor = str(actor or "").strip().lower()
+        if clean_actor not in {"jonatan", "oscar"}:
+            return _fail("AgentCannotSelfApprove", "Endast människa kan bekräfta äldre arbetsyteskop.")
+        from ecom_ops.wp_ops.change_impact import analyze_workspace_change_impact
+        from ecom_ops.wp_ops.mission_contract import (
+            canonicalize_mission_contract,
+            reconstruct_legacy_mission_contract,
+        )
+
+        with self._locks(site_id, plan_id):
+            plan = self._row(site_id, plan_id)
+            if plan is None:
+                return _fail("UnknownPlan", "Okänd plan.")
+            blocked = self._fresh(plan)
+            if blocked is not None:
+                return blocked
+            root = workspace_root(self.data_dir, site_id, plan_id)
+            mc = plan.get("mission_contract")
+            if not isinstance(mc, dict):
+                impact = analyze_workspace_change_impact(ws_root=root)
+                mc = reconstruct_legacy_mission_contract(plan, impact)
+            mc = canonicalize_mission_contract(
+                {**dict(mc), "scope_confirmed_by": clean_actor, "requires_scope_confirmation": False}
+            )
+            plan["mission_contract"] = mc
+            if note:
+                plan.setdefault("comments", []).append(
+                    {"actor": clean_actor, "at": self._now().isoformat(), "text": str(note)[:300]}
+                )
+            write_manifest(root, plan)
+            self._replace(plan)
+            self._audit(actor, plan, "wp_confirm_legacy_scope", True, contract_sha256=mc["contract_sha256"])
+            return _ok("Äldre arbetsyteskop bekräftat.", plan_id=plan_id, site_id=site_id, mission_contract=mc)
+
     def show(self, site_id: str, plan_id: str, *, actor: str, include_diff: bool = False) -> WpOpsResult:
         denied = self._need(actor, Permission.WP_OPS_READ, action="wp_review_show")
         if denied is not None:
@@ -1644,7 +1785,7 @@ class ReviewPlans:
         cleaned = str(text or "").strip()
         if not cleaned:
             return _fail("InvalidComment", "Tom synpunkt.")
-        cleaned = cleaned[:500]
+        cleaned = _redact_pii_text(cleaned[:500])
         with self._locks(site_id, plan_id):
             plan = self._row(site_id, plan_id)
             if plan is None:

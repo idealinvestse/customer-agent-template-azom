@@ -43,6 +43,18 @@ from ecom_ops.wp_ops.review.workspace_io import (
 logger = logging.getLogger(__name__)
 
 
+def _promotion_gate_block(root: Any, work_sha256: str, plan: dict[str, Any], environment: str) -> dict[str, Any] | None:
+    """Run the server-side promotion gate; return an error dict when blocked."""
+    from ecom_ops.wp_ops.verification_policy import VerificationPolicyService
+
+    return VerificationPolicyService.check_promotion_gate(
+        root,
+        work_sha256,
+        environment=environment,
+        plan_row=plan,
+    )
+
+
 def approve_staging(
     plans_obj: Any,
     site_id: str,
@@ -100,6 +112,14 @@ def approve_staging(
         if evidence is not None:
             return evidence
         root = workspace_root(plans_obj.data_dir, site_id, plan_id)
+        gate_block = _promotion_gate_block(root, work_sha256, plan, "staging")
+        if gate_block is not None:
+            return _fail(
+                str(gate_block.get("error_class") or "AcceptanceCriteriaUnmet"),
+                str(gate_block.get("message") or "Acceptanskriterier är inte uppfyllda."),
+                plan_id=plan_id,
+                blocking_reasons=list(gate_block.get("blocking_reasons") or ()),
+            )
         all_diff_ops = _diff_ops(root)
         if not all_diff_ops:
             return _fail("NoChange", "Arbetsytan matchar basen.", plan_id=plan_id)
@@ -347,6 +367,7 @@ def push_page_draft(
                 gate_err = check_staging_approval(
                     plan,
                     expected_staging_site_id=paired_stg.id if paired_stg is not None else "",
+                    now=plans_obj._now(),
                     work_sha256=work_sha256,
                 )
                 if gate_err is not None:
@@ -355,6 +376,16 @@ def push_page_draft(
             root = workspace_root(plans_obj.data_dir, site_id, plan_id)
         except ReviewError as exc:
             return _err(exc.error_class, exc.error_class)
+
+        gate_block = _promotion_gate_block(
+            root, work_sha256, plan, str(site.environment or "staging")
+        )
+        if gate_block is not None:
+            return _err(
+                str(gate_block.get("error_class") or "AcceptanceCriteriaUnmet"),
+                str(gate_block.get("message") or "Acceptanskriterier är inte uppfyllda."),
+                blocking_reasons=list(gate_block.get("blocking_reasons") or ()),
+            )
 
         draft = _load_page_draft(root / "work")
         if draft is None:

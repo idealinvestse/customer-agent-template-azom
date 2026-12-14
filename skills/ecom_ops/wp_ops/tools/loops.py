@@ -12,7 +12,7 @@ import secrets
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from collections.abc import Set as AbstractSet
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -25,6 +25,11 @@ from ecom_ops.agent_loop_controller import (
     get_tool_timeout,
 )
 from ecom_ops.rbac import resolve_actor
+from ecom_ops.wp_ops.mission_planner import (
+    MissionStepPlanner,
+    result_is_effective_pass,
+    validate_downstream_identifiers,
+)
 from ecom_ops.wp_ops.tools.context import valid_context
 from ecom_ops.wp_ops.tools.drift_loop import (
     _BRIDGE_READ_TOOLS as _BRIDGE_READ_TOOLS,
@@ -661,9 +666,11 @@ class _PhaseCompleter:
         complete: Completer,
         complete_deep: Completer | None,
         on_phase_change: Callable[[dict[str, Any]], None] | None,
+        complete_final: Completer | None = None,
     ) -> None:
         self._complete = complete
         self._complete_deep = complete_deep
+        self._complete_final = complete_final
         self._on_phase_change = on_phase_change
         self.in_deep_phase = False
 
@@ -675,6 +682,8 @@ class _PhaseCompleter:
         calls: int = 0,
         is_final: bool = False,
     ) -> Completer:
+        if is_final and self._complete_final is not None:
+            return self._complete_final
         if self._complete_deep is None:
             return self._complete
         should_promote = (
@@ -1139,7 +1148,14 @@ def _execute_file_tool_step(
 
     resolved_site = arguments.get("site_id") if isinstance(arguments.get("site_id"), str) else safe_site
     t_key = (
-        turn_cache_key(name, resolved_site, arguments, plan_epochs=loop_state.plan_epochs)
+        turn_cache_key(
+            name,
+            resolved_site,
+            arguments,
+            plan_epochs=loop_state.plan_epochs,
+            plan_contract_shas=loop_state.plan_contract_shas,
+            plan_work_shas=loop_state.plan_work_shas,
+        )
         if loop_state is not None
         else None
     )
@@ -1281,12 +1297,72 @@ def _retry_malformed_tool_call(
     return True, repaired_content, malformed_retries + 1
 
 
+_WOO_MISSION_TRIGGER_TOOLS = frozenset(
+    {
+        "wc_test_purchase_flow",
+        "wc_runtime_render_confirmation",
+        "wc_render_order_confirmation",
+        "wc_runtime_test_product",
+        "wc_test_cart_flow",
+        "wc_test_checkout_flow",
+        "wc_test_product_interactions",
+        "wp_verify_acceptance_criteria",
+        "wp_verify_mission_completion",
+        "wp_workspace_hook_extension",
+        "wp_workspace_block_template",
+    }
+)
+
+
+def _mission_contract_requires_verdict(contract: Mapping[str, Any] | None) -> bool:
+    if not isinstance(contract, Mapping) or not contract:
+        return False
+    ttype = str(contract.get("target_type") or "").strip().lower()
+    if ttype in {"thankyou_page", "cart", "checkout", "single_product", "product_catalog", "multi_surface"}:
+        return True
+    if bool(contract.get("protected_regions")):
+        return True
+    reqs = contract.get("requirements")
+    if isinstance(reqs, list):
+        for raw_r in reqs:
+            if isinstance(raw_r, Mapping) and raw_r.get("required", True):
+                return True
+    return False
+
+
+def _infer_plan_ws_root(loop_tools: Any, site_id: str | None, plan_id: str | None) -> tuple[Path | None, dict[str, Any] | None]:
+    if not plan_id or not site_id or not REVIEW_PLAN_RE.fullmatch(plan_id):
+        return None, None
+    review_plans_fn = getattr(loop_tools, "_review_plans", None)
+    if not callable(review_plans_fn):
+        return None, None
+    try:
+        mgr = review_plans_fn()
+        row = mgr.get(plan_id, site_id=site_id)
+        if isinstance(row, dict):
+            ws_dir = row.get("workspace_dir")
+            if isinstance(ws_dir, str) and ws_dir.strip() and Path(ws_dir).is_dir():
+                return Path(ws_dir), row
+        store = getattr(mgr, "store", None)
+        data_dir = getattr(store, "data_dir", None)
+        if data_dir is not None:
+            from ecom_ops.wp_ops.review.workspace_io import workspace_root
+
+            candidate = workspace_root(Path(data_dir), site_id, plan_id)
+            if candidate.is_dir():
+                return candidate, (row if isinstance(row, dict) else None)
+    except Exception as exc:
+        logger.debug("Infer plan workspace root failed (%s)", type(exc).__name__)
+    return None, None
+
+
 def run_bounded_file_tool_loop(
     initial_content: str,
     messages: list[dict[str, str]],
     *,
     complete: Completer,
     complete_deep: Completer | None = None,
+    complete_final: Completer | None = None,
     on_phase_change: Callable[[dict[str, Any]], None] | None = None,
     actor: str,
     channel: str,
@@ -1306,6 +1382,7 @@ def run_bounded_file_tool_loop(
     task_scratchpad: dict[str, Any] | None = None,
     vision_capable: bool = False,
     on_tool_executed: Callable[[str, dict[str, Any]], None] | None = None,
+    mission_contract: dict[str, Any] | None = None,
 ) -> ToolLoopResult:
     """Run file, workspace, and WP read tools (with parallel batching) in one bounded turn."""
     content = initial_content or ""
@@ -1323,6 +1400,16 @@ def run_bounded_file_tool_loop(
     from ecom_ops.bot.progress_events import ProgressEvent, emit_progress
 
     loop_tools = tools or _default_tools()
+    if isinstance(mission_contract, dict) and callable(getattr(loop_tools, "set_mission_context", None)):
+        loop_tools.set_mission_context(
+            mission_contract,
+            chat_binding=f"{channel}:{conversation_id}" if (channel and conversation_id) else "",
+        )
+    elif callable(getattr(loop_tools, "set_mission_context", None)):
+        loop_tools.set_mission_context(
+            None,
+            chat_binding=f"{channel}:{conversation_id}" if (channel and conversation_id) else "",
+        )
     memory = valid_context(context, actor=actor, channel=channel, conversation_id=conversation_id)
     resolved_profile = loop_profile or ("wp_file_pre_clarify" if read_only_only else "wp_file")
     policy = _file_loop_policy(resolved_profile) if resolved_profile != "wp_file" else _file_loop_policy()
@@ -1349,6 +1436,7 @@ def run_bounded_file_tool_loop(
         require_page_preview,
         dynamic=dynamic,
         site_id=memory.get("site_id"),
+        mission_actor=actor,
     )
     if require_page_preview and prior_draft_plan and REVIEW_PLAN_RE.fullmatch(prior_draft_plan):
         controller.draft_plan = prior_draft_plan
@@ -1373,7 +1461,7 @@ def run_bounded_file_tool_loop(
         read_files=loop_state.read_files,
         discovery_notes=loop_state.discovery_notes,
     )
-    phase_completer = _PhaseCompleter(complete, complete_deep, on_phase_change)
+    phase_completer = _PhaseCompleter(complete, complete_deep, on_phase_change, complete_final=complete_final)
     next_content = content
     malformed_retries = 0
     verify_nudge_sent = False
@@ -1382,6 +1470,118 @@ def run_bounded_file_tool_loop(
     same_tool_streak = 0
     last_strategy_hint = ""
     step_retries: dict[int, int] = {}
+    loop_state.active_planners = controller.planners
+    unavailable_runtime_reasons: list[str] = []
+
+    def _sync_mission_state(
+        plan_id: str | None,
+        *,
+        tool_name: str = "",
+        args: Mapping[str, Any] | None = None,
+        data: Mapping[str, Any] | None = None,
+        site: str | None = None,
+    ) -> dict[str, Any] | None:
+        clean_pid = str(plan_id or "").strip().lower()
+        eff_site = str(site or builder.safe_site_id or memory.get("site_id") or "").strip().lower()
+        if not clean_pid or not REVIEW_PLAN_RE.fullmatch(clean_pid):
+            return None
+        if not validate_downstream_identifiers(site_id=eff_site, plan_id=clean_pid):
+            return None
+        ws_root, plan_row = _infer_plan_ws_root(loop_tools, eff_site, clean_pid)
+        row_contract = (
+            plan_row.get("mission_contract")
+            if isinstance(plan_row, dict) and isinstance(plan_row.get("mission_contract"), dict)
+            else None
+        )
+        eff_contract = (
+            row_contract
+            if isinstance(row_contract, dict)
+            else (
+                mission_contract
+                if isinstance(mission_contract, dict)
+                and (not mission_contract.get("plan_id") or mission_contract.get("plan_id") == clean_pid)
+                else None
+            )
+        )
+        work_sha = str(
+            (data or {}).get("work_sha256")
+            or (plan_row.get("work_sha256") if isinstance(plan_row, dict) else "")
+            or ""
+        ).strip().lower()
+        if work_sha and validate_downstream_identifiers(work_sha256=work_sha):
+            loop_state.plan_work_shas[clean_pid] = work_sha
+        contract_sha = str((eff_contract or {}).get("contract_sha256") or "").strip().lower()
+        if contract_sha and validate_downstream_identifiers(contract_sha256=contract_sha):
+            loop_state.plan_contract_shas[clean_pid] = contract_sha
+
+        needs_verdict = bool(
+            _mission_contract_requires_verdict(eff_contract)
+            or _mission_contract_requires_verdict(row_contract)
+            or tool_name in _WOO_MISSION_TRIGGER_TOOLS
+        )
+        planner: MissionStepPlanner | None = loop_state.active_planners.get(clean_pid)
+        if ws_root is not None:
+            if planner is None or (
+                contract_sha and planner.contract_sha256 and contract_sha != planner.contract_sha256
+            ):
+                try:
+                    planner = MissionStepPlanner.load_or_build(
+                        ws_root,
+                        plan_id=clean_pid,
+                        site_id=eff_site,
+                        mission_contract=eff_contract,
+                        work_sha256=work_sha,
+                    )
+                    loop_state.active_planners[clean_pid] = planner
+                    controller.planners[clean_pid] = planner
+                except Exception as exc:
+                    logger.debug("MissionStepPlanner load_or_build failed (%s)", type(exc).__name__)
+                    planner = None
+            if planner is not None and not needs_verdict:
+                if planner.situation in {
+                    "unknown_renderer",
+                    "classic_confirmation",
+                    "block_confirmation",
+                    "single_product",
+                }:
+                    needs_verdict = True
+
+        if needs_verdict:
+            dynamic.require_mission_verdict(clean_pid)
+
+        if planner is not None and tool_name and isinstance(data, Mapping):
+            outcome = planner.record_tool_outcome(
+                tool_name,
+                args or {},
+                data,
+                work_sha256=work_sha,
+            )
+            try:
+                planner.save()
+            except Exception as exc:
+                logger.debug("MissionStepPlanner save failed (%s)", type(exc).__name__)
+            return outcome
+        return None
+
+    # Reconcile resumed plans before executing the first call so completed disk writes are preserved.
+    initial_plan = str(
+        (task_scratchpad.get("plan_id") if isinstance(task_scratchpad, dict) else "")
+        or (memory.get("plan_id") if isinstance(memory, dict) else "")
+        or (context.get("plan_id") if isinstance(context, dict) else "")
+        or ""
+    ).strip()
+    init_site = (
+        (task_scratchpad.get("site_id") if isinstance(task_scratchpad, dict) else None)
+        or memory.get("site_id")
+        or (context.get("site_id") if isinstance(context, dict) else None)
+    )
+    if isinstance(init_site, str) and init_site.strip() and not builder.safe_site_id:
+        builder.site_id = init_site.strip()
+        controller.site_id = builder.site_id
+    if initial_plan and REVIEW_PLAN_RE.fullmatch(initial_plan):
+        _sync_mission_state(initial_plan, site=init_site)
+        if initial_plan in loop_state.active_planners:
+            controller.active_plan_id = initial_plan
     clarify_rejections = 0
     read_budget_rejections = 0
     server_blocker_seen = False
@@ -1544,6 +1744,8 @@ def run_bounded_file_tool_loop(
             builder.site_id = controller.draft_site
         elif not builder.site_id and stop_reason != "cancelled":
             reason = "Ange vilken WordPress-sajt uppgiften gäller." + (f" {reason}" if reason else "")
+        if builder.review_stage_plan_id in dynamic.unmet_mission_plans:
+            builder.review_stage_plan_id = None
         text = controller.partial(reason)
         return builder.build(
             True, format_file_results_sv(builder.results, text),
@@ -1558,9 +1760,11 @@ def run_bounded_file_tool_loop(
         stop_reason_override: str | None = None,
         emit_status: bool = True,
     ) -> ToolLoopResult:
+        if builder.review_stage_plan_id in dynamic.unmet_mission_plans:
+            builder.review_stage_plan_id = None
         fb_reason = reason
-        is_breaker = stop_reason_override in {"anti_loop", "stagnation"}
-        if require_action:
+        is_breaker = stop_reason_override in {"anti_loop", "stagnation", "repair_cap_reached"}
+        if require_action or bool(dynamic.unmet_mission_plans):
             if controller.draft_site:
                 builder.site_id = controller.draft_site
             elif not builder.site_id:
@@ -1580,7 +1784,11 @@ def run_bounded_file_tool_loop(
         )
 
     def _finish_breaker(breaker_reason: str, detail: str | None = None) -> ToolLoopResult:
-        resolved = breaker_reason if breaker_reason in {"anti_loop", "stagnation"} else "call_budget"
+        resolved = (
+            breaker_reason
+            if breaker_reason in {"anti_loop", "stagnation", "repair_cap_reached"}
+            else "call_budget"
+        )
         desc = detail or ("Loop-skydd aktiverat" if resolved == "anti_loop" else "Stagnationsskydd aktiverat")
         controller.emit_breaker_stop(resolved, desc)
         return _finish_budget(
@@ -1724,8 +1932,48 @@ def run_bounded_file_tool_loop(
             loop_state.checks_ran = True
             if output.attachments:
                 loop_state.preview_ran = True
+        # Evidence-writing verification tools change workspace evidence even when
+        # their verdict is a failure: purge cached plan-scoped reads so a later
+        # wp_verify_mission_completion in the same turn cannot replay stale verdicts.
+        if cname in {
+            "wc_test_purchase_flow",
+            "wc_test_cart_flow",
+            "wc_test_checkout_flow",
+            "wc_test_product_interactions",
+            "wc_runtime_test_product",
+            "wc_runtime_render_confirmation",
+            "wc_render_order_confirmation",
+            "wp_browser_interact",
+            "wp_visual_regression",
+            "wp_verify_change_scope",
+            "wp_verify_deploy_coverage",
+            "wp_verify_acceptance_criteria",
+            "wp_workspace_run_checks",
+            "wp_workspace_static_checks",
+        }:
+            ev_plan = output.data.get("plan_id") or cargs.get("plan_id") or controller.active_plan_id
+            if isinstance(ev_plan, str) and REVIEW_PLAN_RE.fullmatch(ev_plan):
+                loop_state.invalidate_plan(ev_plan)
         elif ok_flag and cname == "wp_preview_page":
             loop_state.preview_ran = True
+        raw_out_pid = output.data.get("plan_id") or cargs.get("plan_id")
+        sync_pid = raw_out_pid if isinstance(raw_out_pid, str) and REVIEW_PLAN_RE.fullmatch(raw_out_pid) else controller.active_plan_id
+        sync_outcome = _sync_mission_state(
+            sync_pid,
+            tool_name=cname,
+            args=cargs,
+            data=output.data,
+            site=output.site_id or builder.safe_site_id,
+        )
+        if output.data.get("availability") == "unavailable":
+            rt_reason = str(output.data.get("reason") or f"{cname}_unavailable").strip()
+            if rt_reason and rt_reason not in unavailable_runtime_reasons:
+                unavailable_runtime_reasons.append(rt_reason)
+                if not non_retryable_blocker_seen:
+                    non_retryable_blocker_seen = rt_reason
+                    builder.non_retryable_blocker = rt_reason
+        if cname in {"wp_verify_acceptance_criteria", "wp_verify_mission_completion"} and ok_flag and output.data.get("ready_for_staging") is True and sync_pid:
+            loop_state.mission_verified_plans.add(sync_pid)
         controller.observe(
             cname,
             output.data,
@@ -1735,10 +1983,15 @@ def run_bounded_file_tool_loop(
         builder.draft_plan_id = controller.draft_plan
         last_tool_name = cname
 
-        if _is_empty_or_failed_result(cname, output.data):
+        if _is_empty_or_failed_result(cname, output.data) or not result_is_effective_pass(cname, output.data):
             same_tool_streak = (same_tool_streak + 1) if prev_streak_tool == cname else 1
             prev_streak_tool = cname
             hint_msg = _strategy_shift_hint(cname, output.data, same_tool_streak)
+            if not hint_msg and sync_outcome and not sync_outcome.get("effective_pass"):
+                hint_msg = (
+                    f"{cname} nådde inte fullt godkänt utfall ({sync_outcome.get('failure_signature') or 'verdict'}). "
+                    "Kör wp_runtime_diagnose, korrigera orsaken och kör om berörd kontroll samt wp_verify_acceptance_criteria."
+                )
             if hint_msg:
                 last_strategy_hint = hint_msg
         else:
@@ -1921,6 +2174,8 @@ def run_bounded_file_tool_loop(
                 arguments.get("site_id") if isinstance(arguments.get("site_id"), str) else builder.safe_site_id,
                 arguments,
                 plan_epochs=loop_state.plan_epochs,
+                plan_contract_shas=loop_state.plan_contract_shas,
+                plan_work_shas=loop_state.plan_work_shas,
             )
             is_pre_cached = loop_state.get_cached(pre_t_key) is not None
             pre_limit = builder.budget.check_file_pre_call(
@@ -2088,6 +2343,8 @@ def run_bounded_file_tool_loop(
                         item_site_pre,
                         cargs,
                         plan_epochs=loop_state.plan_epochs,
+                        plan_contract_shas=loop_state.plan_contract_shas,
+                        plan_work_shas=loop_state.plan_work_shas,
                     )
                     is_batch_dedup = pre_key is not None and (
                         pre_key in batch_seen_keys or loop_state.get_cached(pre_key) is not None
@@ -2201,6 +2458,8 @@ def run_bounded_file_tool_loop(
                             resolved_item_site,
                             cargs,
                             plan_epochs=loop_state.plan_epochs,
+                            plan_contract_shas=loop_state.plan_contract_shas,
+                            plan_work_shas=loop_state.plan_work_shas,
                         )
                         r_key = (
                             read_cache_key(resolved_item_site, cargs)
@@ -2668,18 +2927,55 @@ def run_bounded_file_tool_loop(
                     if _try_extend_budget(trig):
                         pre_web = builder.budget.check_web_pre_call(name)
                 spec = TOOL_REGISTRY.get(name)
-                duplicate = require_action and spec is not None and (
-                    spec.mutates_workspace or spec.plan_kind is not None
-                    or name in {"web_research_start", "wp_open_review_workspace"}
-                ) and not controller.allow_mutation(name, safe_site, arguments)
+                arg_pid_single = str(arguments.get("plan_id") or controller.active_plan_id or "").strip().lower()
+                if (
+                    arg_pid_single
+                    and arg_pid_single not in loop_state.active_planners
+                    and spec is not None
+                    and spec.mutates_workspace
+                    and REVIEW_PLAN_RE.fullmatch(arg_pid_single)
+                ):
+                    arg_site_single = (
+                        arguments.get("site_id")
+                        if isinstance(arguments.get("site_id"), str) and arguments.get("site_id").strip()
+                        else (safe_site or (context.get("site_id") if isinstance(context, dict) else None))
+                    )
+                    _sync_mission_state(arg_pid_single, site=arg_site_single)
+                planner_single = loop_state.active_planners.get(arg_pid_single) if arg_pid_single else None
+                resumed_already_applied = (
+                    planner_single is not None
+                    and spec is not None
+                    and spec.mutates_workspace
+                    and arguments.get("dry_run") is not True
+                    and planner_single.should_skip_completed_write(name, arguments)
+                )
+                duplicate = (
+                    require_action and spec is not None and (
+                        spec.mutates_workspace
+                        or name in {
+                            "web_research_start",
+                            "wp_open_review_workspace",
+                            "wp_workspace_fork",
+                            "wp_propose_file_diff",
+                            "wp_propose_new_file",
+                        }
+                    ) and not controller.allow_mutation(name, safe_site, arguments)
+                ) or resumed_already_applied
                 decision_sink: list[CallDecision] = []
                 single_cache_hit_sink: list[bool] = []
                 single_timed_out_sink: list[bool] = []
                 wall_before_step = _sync_wall_elapsed()
                 if duplicate:
+                    next_guide = controller.mission_guidance_for(arg_pid_single, actor=actor, phase=dynamic.phase, remaining_calls=max(0, eff_calls - builder.budget.calls))
+                    resume_hint = (
+                        f"Redan sparat på disk för aktuell revision — kör nästa steg istället: {next_guide.get('guidance_sv')}"
+                        if resumed_already_applied and isinstance(next_guide, dict) and next_guide.get("guidance_sv")
+                        else "Kontrollera vad som sparades innan du väljer nästa steg. Upprepa inte skrivningen."
+                    )
                     output = ToolOutput({
                         **error_payload("DuplicateWorkspaceStep", site_id=safe_site),
-                        "hint": "Kontrollera vad som sparades innan du väljer nästa steg. Upprepa inte skrivningen.",
+                        "already_applied": bool(resumed_already_applied),
+                        "hint": resume_hint,
                     }, site_id=safe_site)
                     elapsed = 0.0
                     builder.budget.calls += 1
@@ -2838,7 +3134,7 @@ def run_bounded_file_tool_loop(
                 if (
                     step_decision is not None
                     and not step_decision.allow_continue
-                    and step_decision.breaker_reason in {"anti_loop", "stagnation", "hard_ceiling"}
+                    and step_decision.breaker_reason in {"anti_loop", "stagnation", "hard_ceiling", "repair_cap_reached"}
                 ):
                     return _finish_breaker(step_decision.breaker_reason, dynamic.breaker_detail)
 
@@ -2849,7 +3145,7 @@ def run_bounded_file_tool_loop(
                 if steered:
                     continue
 
-            if require_page_preview and controller.preview_verified:
+            if require_page_preview and controller.preview_verified and not dynamic.unmet_mission_plans:
                 break
 
             wall_elapsed = _sync_wall_elapsed(force=True)
@@ -2943,7 +3239,7 @@ def run_bounded_file_tool_loop(
                 )
 
         wall_elapsed = _sync_wall_elapsed(force=True)
-        if require_page_preview and controller.preview_verified:
+        if require_page_preview and controller.preview_verified and not dynamic.unmet_mission_plans:
             controller.status("completed", "Sidutkast och förhandsvisning klara", "Nästa: granska förhandsvisningen.")
             return builder.build(
                 True,
@@ -2951,13 +3247,23 @@ def run_bounded_file_tool_loop(
                 "Nästa steg: granska utkastet innan något godkänns. Inget har publicerats.",
                 append_review_notice=True,
             )
-        if (
-            loop_state.patched_plan_id is not None
-            and not loop_state.checks_ran
-            and builder.review_stage_plan_id != loop_state.patched_plan_id
-            and not require_page_preview
+        unmet_mission = sorted(dynamic.unmet_mission_plans)
+        mission_needs_nudge = (
+            bool(unmet_mission)
             and not read_only_only
+            and not non_retryable_blocker_seen
             and not _CLARIFY_TAG_ANY_RE.search(next_content or "")
+        )
+        if (
+            (
+                loop_state.patched_plan_id is not None
+                and not loop_state.checks_ran
+                and builder.review_stage_plan_id != loop_state.patched_plan_id
+                and not require_page_preview
+                and not read_only_only
+                and not _CLARIFY_TAG_ANY_RE.search(next_content or "")
+            )
+            or mission_needs_nudge
         ):
             if (
                 not verify_nudge_sent
@@ -2968,20 +3274,36 @@ def run_bounded_file_tool_loop(
                 and not _has_real_server_blocker(next_content or "")
             ):
                 verify_nudge_sent = True
-                if loop_state.preview_ran:
+                active_nudge_pid = (unmet_mission[-1] if unmet_mission else loop_state.patched_plan_id) or ""
+                guide = controller.mission_guidance_for(
+                    active_nudge_pid,
+                    actor=actor,
+                    phase=dynamic.phase,
+                    remaining_calls=max(0, builder.budget.effective_max_calls - builder.budget.calls),
+                )
+                if unmet_mission and isinstance(guide, dict) and guide.get("guidance_sv"):
+                    cand_txt = ", ".join((guide.get("candidate_tools") or ["wp_verify_acceptance_criteria"])[:3])
+                    controller.replan(str(guide["guidance_sv"]))
+                    verify_prompt = (
+                        f"Uppdraget i {active_nudge_pid} har fortfarande overifierade krav "
+                        f"({', '.join((guide.get('unmet_requirements') or [])[:4])}). "
+                        f"{guide['guidance_sv']} "
+                        f"Kör lämpligt <tool_call> ({cand_txt}) med plan_id='{active_nudge_pid}' innan du avslutar."
+                    )
+                elif loop_state.preview_ran:
                     controller.replan("Kör arbetsytans kontroller för att verifiera sandlådan.")
                     verify_prompt = (
-                        f"Förhandsvisningen för arbetsytan {loop_state.patched_plan_id} är klar, "
+                        f"Förhandsvisningen för arbetsytan {active_nudge_pid} är klar, "
                         f"men arbetsytans kontroller har ännu inte körts. "
-                        f"Kör wp_workspace_run_checks (plan_id='{loop_state.patched_plan_id}') som <tool_call> "
+                        f"Kör wp_workspace_run_checks (plan_id='{active_nudge_pid}') som <tool_call> "
                         "innan du avslutar."
                     )
                 else:
                     controller.replan("Kontrollera arbetsytan med en förhandsvisning eller verifiering.")
                     verify_prompt = (
-                        f"Du har ändrat arbetsytan {loop_state.patched_plan_id} men ännu inte verifierat den. "
-                        f"Kör wp_preview_page (plan_id='{loop_state.patched_plan_id}') eller "
-                        f"wp_workspace_run_checks (plan_id='{loop_state.patched_plan_id}') som <tool_call> "
+                        f"Du har ändrat arbetsytan {active_nudge_pid} men ännu inte verifierat den. "
+                        f"Kör wp_preview_page (plan_id='{active_nudge_pid}') eller "
+                        f"wp_workspace_run_checks (plan_id='{active_nudge_pid}') som <tool_call> "
                         "innan du avslutar."
                     )
                 nudge_len_before = len(messages)
@@ -3108,13 +3430,16 @@ def run_bounded_file_tool_loop(
                 break
         break
 
+    unmet_mission_exit = sorted(dynamic.unmet_mission_plans)
     completed_with_substantive_reply = (
         bool(loop_state.completed_tools)
         and _is_substantive_completed_reply(next_content or "")
         and (_has_plan_or_preview() or bool(non_retryable_blocker_seen))
+        and not unmet_mission_exit
     )
     if (
-        require_page_preview
+        bool(unmet_mission_exit)
+        or require_page_preview
         or (
             require_action
             and not completed_with_substantive_reply
@@ -3124,11 +3449,23 @@ def run_bounded_file_tool_loop(
             )
         )
     ) and not _can_clarify(next_content):
+        guide_exit = (
+            controller.mission_guidance_for(unmet_mission_exit[-1], actor=actor, phase=dynamic.phase, remaining_calls=max(0, builder.budget.effective_max_calls - builder.budget.calls))
+            if unmet_mission_exit
+            else None
+        )
+        unmet_reason = (
+            str(guide_exit.get("guidance_sv"))
+            if isinstance(guide_exit, dict) and guide_exit.get("guidance_sv")
+            else None
+        )
+        if non_retryable_blocker_seen:
+            return _partial("host_check_unavailable", unmet_reason or f"Teknisk spärr: {non_retryable_blocker_seen}.")
         if _wall_elapsed() >= builder.budget.effective_max_wall_seconds or builder.budget.tool_seconds >= builder.budget.effective_max_seconds:
-            return _partial("time_budget", "Tidsgränsen är nådd.")
+            return _partial("time_budget", unmet_reason or "Tidsgränsen är nådd.")
         if builder.budget.calls >= builder.budget.effective_max_calls:
-            return _partial("call_budget", "Verktygsgränsen är nådd.")
-        return _partial("incomplete")
+            return _partial("call_budget", unmet_reason or "Verktygsgränsen är nådd.")
+        return _partial("incomplete", unmet_reason)
     if not (next_content or "").strip():
         return builder.build(
             True,

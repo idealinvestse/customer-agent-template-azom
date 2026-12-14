@@ -45,6 +45,7 @@ VALID_ITEM_STATUSES = frozenset(
         "applied",
         "skipped_locked",
         "failed",
+        "outcome_unknown",
     }
 )
 VALID_RISK_TIERS = frozenset({"mandatory_100", "sampled_15", "low"})

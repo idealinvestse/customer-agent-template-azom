@@ -54,7 +54,9 @@ def log_action(
     }
     line = json.dumps(entry, ensure_ascii=False) + "\n"
     path = _audit_path()
-    with _lock:
+    from ecom_ops.jsonl_lock import jsonl_file_lock
+
+    with _lock, jsonl_file_lock(path):
         if path.is_symlink():
             raise OSError(f"Refusing symlinked audit log: {path}")
         path.parent.mkdir(parents=True, exist_ok=True)

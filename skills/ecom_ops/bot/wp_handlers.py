@@ -22,6 +22,7 @@ from ecom_ops.bot.reply import (
     ActionMarkup,
     BotReply,
     bot_reply,
+    wp_criterion_reviews_actions,
     wp_partial_deploy_actions,
     wp_post_deploy_verify_actions,
     wp_prod_promote_confirm_actions,
@@ -42,6 +43,10 @@ from ecom_ops.rbac import Permission, require_permission, resolve_actor
 from ecom_ops.wp_ops.agent_tools import WpAgentTools, context_for_storage
 from ecom_ops.wp_ops.config import is_mock_mode
 from ecom_ops.wp_ops.credentials import redact_secret_text
+from ecom_ops.wp_ops.verification_policy import (
+    criterion_short_code,
+    resolve_criterion_from_token,
+)
 
 log = logging.getLogger(__name__)
 
@@ -206,6 +211,70 @@ def bind_staging_callback_proposals(
             chat_id,
             session_updates={"wp_prod_global_confirm_hashes": prod_pins},
         )
+
+
+def bind_criterion_callback_proposals(
+    handler: Any,
+    chat_id: str | int,
+    *,
+    plan: dict[str, Any],
+    actor: str,
+    criterion: str,
+    ttl_seconds: int = _STAGING_REVIEW_TTL_SECONDS,
+) -> tuple[str, str]:
+    """Bind durable hash-pinned ``wpreview:cok/cno`` callbacks for one manual criterion."""
+    plan_id = str(plan.get("plan_id") or "").strip().lower()
+    code = criterion_short_code(criterion)
+    if not (REVIEW_PLAN_ID_RE.fullmatch(plan_id) and code):
+        return "", ""
+    cb_ok = f"wpreview:cok:{plan_id}:{code}"
+    cb_no = f"wpreview:cno:{plan_id}:{code}"
+    bind_staging_callback_proposals(
+        handler,
+        chat_id,
+        plan=plan,
+        actor=actor,
+        callbacks=(cb_ok, cb_no),
+        allow_human_reviewers=True,
+        ttl_seconds=ttl_seconds,
+    )
+    return cb_ok, cb_no
+
+
+def _bind_actionable_criteria_silently(
+    handler: Any,
+    chat_id: str | int,
+    *,
+    plan: dict[str, Any],
+    actor: str,
+) -> list[dict[str, Any]]:
+    """Bind durable ``wpreview:cok/cno`` callbacks for pending actionable criteria (best-effort)."""
+    from ecom_ops.wp_ops.service import WpOpsService
+
+    plan_id = str(plan.get("plan_id") or "").strip().lower()
+    site_id = str(plan.get("site_id") or "").strip()
+    if not (REVIEW_PLAN_ID_RE.fullmatch(plan_id) and site_id):
+        return []
+    try:
+        res = WpOpsService().get_pending_reviews(site_id, plan_id, actor=actor)
+    except Exception as exc:
+        log.debug("Failed reading pending reviews for %s (%s)", plan_id, type(exc).__name__)
+        return []
+    if not res.ok or not isinstance(res.data, dict):
+        return []
+    rows = [r for r in (res.data.get("pending_reviews") or []) if isinstance(r, dict)]
+    for row in rows:
+        crit = str(row.get("criterion") or "")
+        st = str(row.get("status") or "")
+        if crit and row.get("actionable_now") and st in {"requires_human_review", "rejected"}:
+            bind_criterion_callback_proposals(
+                handler,
+                chat_id,
+                plan=plan,
+                actor=actor,
+                criterion=crit,
+            )
+    return rows
 
 
 def _clear_staging_review_hash(handler: Any, chat_id: str | int, plan_id: str) -> None:
@@ -1115,6 +1184,17 @@ def _handle_wpreview_stg_push(
             allow_human_reviewers=True,
             ttl_seconds=_STAGING_REVIEW_TTL_SECONDS,
         )
+        _bind_actionable_criteria_silently(
+            handler,
+            chat_id,
+            plan={
+                "plan_id": plan_id,
+                "site_id": site_id,
+                "base_sha256": base_sha,
+                "work_sha256": work_sha,
+            },
+            actor=actor,
+        )
 
         lines = [
             f"Deployad till staging-kopian ({staging_site_id or site_id}) för {plan_id}. Produktionen är oförändrad."
@@ -1450,6 +1530,71 @@ def _handle_wpreview_stg_no(
     return BotReply(text=msg)
 
 
+def _handle_wpreview_criterion(
+    handler: Any,
+    chat_id: str | int,
+    site_id: str,
+    plan_id: str,
+    *,
+    actor: str,
+    work_sha: str,
+    crit_token: str,
+    decision: str,
+    callback_token: str,
+    on_progress: ProgressCallback | None,
+) -> BotReply:
+    from ecom_ops.wp_ops.service import WpOpsService
+
+    criterion = resolve_criterion_from_token(crit_token)
+    if not criterion:
+        return BotReply(text=f"Okänt acceptanskriterium ({crit_token}) för {plan_id}.")
+
+    dec_sv = "godkänd" if decision == "approved" else "avvisad"
+    tracker = _ProgressTracker(
+        on_progress,
+        step_id=f"wpreview_crit:{plan_id}:{crit_token}",
+        tool="wpreview_crit_ok" if decision == "approved" else "wpreview_crit_no",
+        label=f"Kriteriegranskning ({dec_sv})",
+        detail=f"Registrerar {dec_sv} granskning för {criterion}",
+        legacy_start="Registrerar kriteriegranskning...",
+    )
+    try:
+        res = WpOpsService().record_criterion_review(
+            site_id,
+            plan_id,
+            criterion=criterion,
+            decision=decision,
+            work_sha256=work_sha,
+            actor=actor,
+            callback_token=callback_token,
+        )
+    except Exception:
+        tracker.fail("misslyckades", "Kriteriegranskning: misslyckades.")
+        raise
+
+    data = dict(getattr(res, "data", None) or {})
+    if res.ok:
+        tracker.complete(dec_sv, f"Kriteriegranskning: {dec_sv}.")
+        code = criterion_short_code(criterion)
+        sib = (
+            f"wpreview:cno:{plan_id}:{code}"
+            if decision == "approved"
+            else f"wpreview:cok:{plan_id}:{code}"
+        )
+        _cancel_sibling_staging_proposal(handler, chat_id, sib, actor=actor, all_chats=True)
+        return BotReply(
+            text=f"Kriteriegranskning registrerades: {dec_sv} ({criterion}) för {plan_id} av {actor}."
+        )
+
+    error = str(data.get("error_class") or "OperationUnavailable")
+    tracker.fail(f"misslyckades ({error})", f"Kriteriegranskning: misslyckades ({error}).")
+    detail = redact_secret_text(str(getattr(res, "message", "") or "").strip())
+    msg = f"Kunde inte registrera kriteriegranskning ({error})."
+    if detail and detail != error:
+        msg = f"{msg}\n{detail}"
+    return BotReply(text=msg)
+
+
 def _workspace_product_callout_lines(
     site_id: str,
     plan_id: str,
@@ -1522,10 +1667,13 @@ def _workspace_verification_summary_lines(
     *,
     work_sha256: str = "",
     data_dir: Path | None = None,
+    actor: str = "agent",
+    plan_row: dict[str, Any] | None = None,
 ) -> list[str]:
     """Render concise Swedish verification profile, scenario/viewport & acceptance summary lines."""
     try:
-        from ecom_ops.wp_ops.review.workspace_io import workspace_root
+        from ecom_ops.wp_ops.review.workspace_io import read_manifest, workspace_root
+        from ecom_ops.wp_ops.status_report_sv import build_mission_status_report_sv
         from ecom_ops.wp_ops.verification_policy import VerificationPolicyService
 
         resolved_data_dir = (
@@ -1537,10 +1685,39 @@ def _workspace_verification_summary_lines(
         if not root.is_dir():
             return []
         snap = VerificationPolicyService.inspect_workspace_summary(root, work_sha256=work_sha256)
+        resolved_plan = plan_row
+        if resolved_plan is None:
+            try:
+                from ecom_ops.wp_ops.review.plans import ReviewPlans
+
+                resolved_plan = ReviewPlans(data_dir=resolved_data_dir).get(plan_id, site_id=site_id) or read_manifest(root)
+            except Exception:
+                resolved_plan = {"site_id": site_id, "plan_id": plan_id, "work_sha256": work_sha256}
+        _pending_data: dict[str, Any] | None = None
+        try:
+            from ecom_ops.wp_ops.service import WpOpsService
+
+            _pr = WpOpsService().get_pending_reviews(site_id, plan_id, actor=actor)
+            if _pr.ok and isinstance(_pr.data, dict):
+                _pending_data = dict(_pr.data)
+        except Exception:
+            _pending_data = None
+        sv_report = build_mission_status_report_sv(
+            site_id=site_id,
+            plan_id=plan_id,
+            plan_row=resolved_plan,
+            ws_root=root,
+            actor=actor,
+            pending_reviews_data=_pending_data,
+        )
     except Exception:
         return []
 
     out: list[str] = []
+    if sv_report:
+        out.append(
+            f"📋 {sv_report.get('headline_sv')} · Status: {sv_report.get('state_label_sv')} · Nästa steg: {sv_report.get('next_action_sv')}"
+        )
     acc_status = (
         "klar"
         if snap["acceptance_ready"]
@@ -2131,7 +2308,7 @@ def handle_wpreview_callback(
     if blocked:
         return blocked
 
-    if action in {"stg_ok", "stg_ok_g", "stg_no"}:
+    if action in {"stg_ok", "stg_ok_g", "stg_no", "crit_ok", "crit_no"}:
         clean_actor = str(actor or "").strip().lower()
         if not clean_actor or clean_actor == "agent":
             return BotReply(
@@ -2187,8 +2364,8 @@ def handle_wpreview_callback(
             handler, chat_id, site_id, plan_id, actor=actor
         )
 
-    if action in {"stg_push", "stg_ok", "stg_ok_g", "stg_no", "prod_promote", "prod_prom_g"}:
-        is_human_staging_action = action in {"stg_ok", "stg_ok_g", "stg_no"}
+    if action in {"stg_push", "stg_ok", "stg_ok_g", "stg_no", "crit_ok", "crit_no", "prod_promote", "prod_prom_g"}:
+        is_human_staging_action = action in {"stg_ok", "stg_ok_g", "stg_no", "crit_ok", "crit_no"}
         is_global_confirm_action = action in {"stg_ok_g", "prod_prom_g"}
         resolved, err_reply = _resolve_staging_callback_hashes(
             handler,
@@ -2206,6 +2383,20 @@ def handle_wpreview_callback(
                 text=f"Åtgärden avbröts (MissingApprovalHash) för {plan_id}."
             )
         base_sha, work_sha = resolved
+        if action in {"crit_ok", "crit_no"}:
+            crit_token = parsed.groups[1] if len(parsed.groups) >= 2 else ""
+            return _handle_wpreview_criterion(
+                handler,
+                chat_id,
+                site_id,
+                plan_id,
+                actor=actor,
+                work_sha=work_sha,
+                crit_token=crit_token,
+                decision="approved" if action == "crit_ok" else "rejected",
+                callback_token=raw,
+                on_progress=on_progress,
+            )
         if action in {"prod_promote", "prod_prom_g"}:
             return _handle_wpreview_prod_promote(
                 handler,
@@ -2520,6 +2711,8 @@ def handle_wp_plan_command(
             plan_id,
             work_sha256=str(raw_plan.get("work_sha256") or ""),
             data_dir=resolved_plan_data_dir,
+            actor=actor,
+            plan_row=raw_plan,
         )
     )
 
@@ -2565,6 +2758,12 @@ def handle_wp_plan_command(
                 callbacks=(f"wpreview:stg_ok:{plan_id}", f"wpreview:stg_no:{plan_id}"),
                 allow_human_reviewers=True,
                 ttl_seconds=_STAGING_REVIEW_TTL_SECONDS,
+            )
+            _bind_actionable_criteria_silently(
+                handler,
+                chat_id,
+                plan=raw_plan,
+                actor=actor,
             )
             return bot_reply(
                 "\n".join(lines),
@@ -3475,6 +3674,164 @@ def handle_wp_promote_command(
     )
 
 
+def handle_wp_reviews_command(
+    handler: Any, chat_id: str | int, actor: str, parts: list[str]
+) -> BotReply:
+    plan_id = parts[1].strip().lower()
+    if not REVIEW_PLAN_ID_RE.fullmatch(plan_id):
+        return BotReply(text="Ange ett giltigt plan-id (wr-xxxxxxxxxxxx).")
+    try:
+        actor_obj = resolve_actor(actor)
+        require_permission(actor_obj, Permission.WP_OPS_READ)
+    except Exception:
+        return BotReply(text="Du saknar rättighet att läsa kriteriegranskning.")
+
+    from ecom_ops.wp_ops.review_plan import ReviewPlans
+    from ecom_ops.wp_ops.service import WpOpsService
+
+    plans = ReviewPlans()
+    raw_plan = plans.get(plan_id)
+    if raw_plan is None:
+        return BotReply(text=f"Okänd granskningsplan: {plan_id}.")
+    site_id = str(raw_plan.get("site_id") or "")
+    res = WpOpsService().get_pending_reviews(site_id, plan_id, actor=actor_obj.name)
+    if not res.ok:
+        err = str((res.data or {}).get("error_class") or "OperationUnavailable")
+        return BotReply(text=f"Kunde inte hämta granskningskö ({err}).")
+
+    data = dict(res.data or {})
+    rows = [r for r in (data.get("pending_reviews") or []) if isinstance(r, dict)]
+    phase = str(data.get("evaluation_phase") or "pre_staging")
+    obs = data.get("staging_observation") if isinstance(data.get("staging_observation"), dict) else None
+    lines = [f"Granskningskö för {plan_id} ({site_id} · fas: {phase}):"]
+    if obs is not None:
+        lines.append(
+            f"Staging-rendering: {obs.get('verdict', '-')} · tema {obs.get('active_theme') or '-'}"
+            + (
+                f" · spärr: {', '.join(obs.get('blocking_reasons') or ())}"
+                if obs.get("blocking_reasons")
+                else ""
+            )
+        )
+    if not rows:
+        lines.append("Inga manuella acceptanskriterier väntar.")
+        return BotReply(text="\n".join(lines))
+
+    actionable_criteria: list[str] = []
+    is_human = str(actor_obj.name or "").strip().lower() not in {"", "agent"} and (
+        str(getattr(actor_obj, "role", "") or "").strip().lower() != "operator"
+    )
+    for row in rows:
+        crit = str(row.get("criterion") or "")
+        st = str(row.get("status") or "")
+        cphase = str(row.get("earliest_phase") or "sandbox")
+        by = str(row.get("reviewed_by") or "")
+        suffix = f" (av {by})" if by else ""
+        lines.append(f"- {crit} [{cphase}]: {st}{suffix}")
+        if is_human and row.get("actionable_now") and st in {"requires_human_review", "rejected"}:
+            bind_criterion_callback_proposals(
+                handler,
+                chat_id,
+                plan=raw_plan,
+                actor=actor_obj.name,
+                criterion=crit,
+            )
+            if crit and crit not in actionable_criteria:
+                actionable_criteria.append(crit)
+
+    if actionable_criteria:
+        codes = [criterion_short_code(c) for c in actionable_criteria]
+        review_url = review_plan_url(site_id, plan_id)
+        lines.append(
+            f"Granska {len(actionable_criteria)} kriterium/kriterier via knapparna nedan "
+            f"(i listordningen) eller /wp criterion ok|no {plan_id} <kriterium>"
+        )
+        if len(actionable_criteria) > 4:
+            lines.append("Obs: knappar visas för de första 4 — resten via /wp criterion.")
+        return bot_reply(
+            "\n".join(lines),
+            actions=wp_criterion_reviews_actions(plan_id, codes, review_url=review_url),
+        )
+    lines.append(f"Granska manuellt: /wp criterion ok|no {plan_id} <kriterium> [notering]")
+    return BotReply(text="\n".join(lines))
+
+
+def handle_wp_criterion_command(
+    handler: Any, chat_id: str | int, actor: str, parts: list[str]
+) -> BotReply:
+    clean_actor = str(actor or "").strip().lower()
+    if not clean_actor or clean_actor == "agent":
+        return BotReply(
+            text=(
+                "Agenten kan inte godkänna eller avvisa acceptanskriterier "
+                "(AgentCannotSelfApproveStaging) — Jonatan eller Oscar måste granska manuellt."
+            )
+        )
+    try:
+        actor_obj = resolve_actor(clean_actor)
+        if (
+            str(getattr(actor_obj, "name", "") or "").strip().lower() == "agent"
+            or str(getattr(actor_obj, "role", "") or "").strip().lower() == "operator"
+        ):
+            return BotReply(
+                text=(
+                    "Agenten kan inte godkänna eller avvisa acceptanskriterier "
+                    "(AgentCannotSelfApproveStaging) — Jonatan eller Oscar måste granska manuellt."
+                )
+            )
+        require_permission(actor_obj, Permission.WP_OPS_READ)
+    except Exception:
+        return BotReply(text="Kriteriegranskning kräver Jonatan eller Oscar (WP_OPS_READ).")
+
+    dec_raw = parts[1].strip().lower()
+    if dec_raw not in {"ok", "approve", "approved", "no", "reject", "rejected"}:
+        return BotReply(text="Använd: /wp criterion <ok|no> <plan-id> <kriterium> [notering]")
+    decision = "approved" if dec_raw in {"ok", "approve", "approved"} else "rejected"
+    plan_id = parts[2].strip().lower()
+    if not REVIEW_PLAN_ID_RE.fullmatch(plan_id):
+        return BotReply(text="Ange ett giltigt plan-id (wr-xxxxxxxxxxxx).")
+    crit_token = parts[3].strip()
+    criterion = resolve_criterion_from_token(crit_token) or crit_token
+    note = " ".join(parts[4:]).strip()
+
+    from ecom_ops.wp_ops.review_plan import ReviewPlans
+    from ecom_ops.wp_ops.service import WpOpsService
+
+    raw_plan = ReviewPlans().get(plan_id)
+    if raw_plan is None:
+        return BotReply(text=f"Okänd granskningsplan: {plan_id}.")
+    _binding = str(raw_plan.get("chat_binding") or "").strip()
+    if _binding and _binding.rsplit(":", 1)[-1] != str(chat_id):
+        return BotReply(
+            text="Planen är bunden till en annan chatt — kriteriegranskning nekas från den här chatten."
+        )
+    site_id = str(raw_plan.get("site_id") or "")
+    work_sha = str(raw_plan.get("work_sha256") or "")
+    res = WpOpsService().record_criterion_review(
+        site_id,
+        plan_id,
+        criterion=criterion,
+        decision=decision,
+        work_sha256=work_sha,
+        actor=actor_obj.name,
+        note=note,
+    )
+    if res.ok:
+        code = criterion_short_code(criterion)
+        _cancel_sibling_staging_proposal(
+            handler, chat_id, f"wpreview:cok:{plan_id}:{code}", actor=actor_obj.name, all_chats=True
+        )
+        _cancel_sibling_staging_proposal(
+            handler, chat_id, f"wpreview:cno:{plan_id}:{code}", actor=actor_obj.name, all_chats=True
+        )
+        dec_sv = "godkänd" if decision == "approved" else "avvisad"
+        return BotReply(
+            text=f"Kriteriegranskning registrerades: {dec_sv} ({criterion}) för {plan_id} av {actor_obj.name}."
+        )
+    err = str((res.data or {}).get("error_class") or "OperationUnavailable")
+    return BotReply(text=f"Kunde inte registrera kriteriegranskning ({err}): {res.message}")
+
+
 def handle_wp_context_command(
     handler: Any,
     chat_id: str | int,
@@ -3517,7 +3874,8 @@ def handle_wp_context_command(
             text=(
                 "/wp sites · /wp use <site-id> · /wp staging [site-id] · "
                 "/wp plugins [site-id] · /wp mu-plugins [site-id] · /wp plans [site-id] · "
-                "/wp plan <plan-id> · /wp promote [plan-id] · /wp verify [plan-id] · "
+                "/wp plan <plan-id> · /wp reviews <plan-id> · /wp criterion <ok|no> <plan-id> <kriterium> · "
+                "/wp promote [plan-id] · /wp verify [plan-id] · "
                 "/wp changes [site-id] · /wp rollback <change-id> · /wp reconcile <change-id> · /wp bridge [site-id] · /wp clear"
             )
         )
@@ -3546,6 +3904,10 @@ def handle_wp_context_command(
         return handle_wp_plans_command(actor, resolved_parts)
     if action == "plan" and len(parts) == 2:
         return handle_wp_plan_command(handler, chat_id, actor, parts)
+    if action == "reviews" and len(parts) == 2:
+        return handle_wp_reviews_command(handler, chat_id, actor, parts)
+    if action == "criterion" and len(parts) >= 4:
+        return handle_wp_criterion_command(handler, chat_id, actor, parts)
     if action == "changes" and len(parts) in {1, 2}:
         return handle_wp_changes_command(handler, chat_id, actor, parts)
     if action == "rollback" and len(parts) == 2:
@@ -3681,25 +4043,29 @@ def handle_wp_context_command(
         text=(
             "Använd /wp sites, /wp use <site-id>, /wp staging [site-id], "
             "/wp plugins [site-id], /wp mu-plugins [site-id], "
-            "/wp plans [site-id], /wp plan <plan-id>, /wp promote [plan-id], /wp verify [plan-id], "
+            "/wp plans [site-id], /wp plan <plan-id>, /wp reviews <plan-id>, /wp criterion <ok|no> <plan-id> <kriterium>, "
+            "/wp promote [plan-id], /wp verify [plan-id], "
             "/wp changes [site-id], /wp rollback <change-id>, /wp reconcile <change-id>, /wp bridge [site-id] eller /wp clear."
         )
     )
 
 
 __all__ = [
+    "bind_criterion_callback_proposals",
     "bind_staging_callback_proposals",
     "format_changed_files",
     "format_check_rows",
     "handle_wp_bridge_command",
     "handle_wp_changes_command",
     "handle_wp_context_command",
+    "handle_wp_criterion_command",
     "handle_wp_mu_plugins_command",
     "handle_wp_plan_command",
     "handle_wp_plans_command",
     "handle_wp_plugins_command",
     "handle_wp_promote_command",
     "handle_wp_reconcile_command",
+    "handle_wp_reviews_command",
     "handle_wp_rollback_command",
     "handle_wp_staging_command",
     "handle_wp_verify_command",

@@ -44,6 +44,8 @@ _PROD_UNTOUCHED_ERRORS = frozenset(
         "BackupNotVerified",
         "RestoreNotInMvp",
         "StagingApprovalRequired",
+        "StagingRenderVerificationRequired",
+        "CriterionRejected",
         "StagingMirrorNotConfigured",
         "StagingUnsafe",
         "StagingUnprovisioned",
@@ -69,6 +71,54 @@ _PROD_UNTOUCHED_ERRORS = frozenset(
 def _is_human_reviewer() -> bool:
     actor_name = str(g.actor.get("name") or "").strip().lower()
     return bool(can_read_wp() and actor_name and actor_name != "agent")
+
+
+def _sanitize_staging_observation(site_id: str, raw: object) -> dict[str, Any]:
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    return {
+        "verdict": str(raw.get("verdict") or "").strip()[:30],
+        "render_verified": raw.get("render_verified") is True,
+        "origin_distinct": raw.get("origin_distinct") is True,
+        "no_prod_redirect": raw.get("no_prod_redirect") is True,
+        "readback_matched": raw.get("readback_matched") is True,
+        "active_theme": scrub_posted(site_id, str(raw.get("active_theme") or "").strip())[:80],
+        "evidence_source": str(raw.get("evidence_source") or "").strip()[:48],
+        "verified_at": str(raw.get("verified_at") or "").strip()[:40],
+        "verified_at_fmt": _fmt_dt(raw.get("verified_at")),
+        "verified_by": scrub_posted(site_id, str(raw.get("verified_by") or "").strip())[:60],
+        "blocking_reasons": [
+            scrub_posted(site_id, str(r))[:80]
+            for r in (raw.get("blocking_reasons") or [])[:10]
+            if str(r).strip()
+        ],
+    }
+
+
+def _sanitize_pending_reviews_payload(site_id: str, raw: object) -> tuple[list[dict[str, Any]], str, dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return [], "", {}
+    phase = str(raw.get("evaluation_phase") or "").strip()[:32]
+    obs = _sanitize_staging_observation(site_id, raw.get("staging_observation"))
+    rows: list[dict[str, Any]] = []
+    for item in raw.get("pending_reviews") or []:
+        if not isinstance(item, dict):
+            continue
+        rows.append(
+            {
+                "criterion": str(item.get("criterion") or "").strip()[:64],
+                "title": scrub_posted(site_id, str(item.get("title") or "").strip())[:160],
+                "earliest_phase": str(item.get("earliest_phase") or "").strip()[:24],
+                "status": str(item.get("status") or "").strip()[:32],
+                "ok": item.get("ok") is True,
+                "actionable_now": item.get("actionable_now") is True,
+                "reviewed_by": scrub_posted(site_id, str(item.get("reviewed_by") or "").strip())[:60],
+                "reviewed_at_fmt": _fmt_dt(item.get("reviewed_at")),
+                "invalidation_reason": str(item.get("invalidation_reason") or "").strip()[:48],
+                "note": scrub_posted(site_id, str(item.get("note") or "").strip())[:240],
+            }
+        )
+    return rows, phase, obs
 
 
 def _sanitize_staging_deploy(site_id: str, raw: object) -> dict[str, Any]:
@@ -565,6 +615,31 @@ def render_review(
     staging_first_req = bool(staging_first_required())
     has_page_draft = bool(page_draft or is_standalone_page)
 
+    pending_criterion_reviews: list[dict[str, Any]] = []
+    criterion_evaluation_phase = ""
+    staging_observation_summary: dict[str, Any] = _sanitize_staging_observation(
+        site_id, plan.get("staging_render_verification")
+    )
+    mission_status_sv: dict[str, Any] = {}
+    if can_read_wp():
+        try:
+            pr_res = wp_service().get_pending_reviews(site_id, plan_id, actor=g.actor["name"])
+            if pr_res.ok and isinstance(pr_res.data, dict):
+                pending_criterion_reviews, criterion_evaluation_phase, obs_s = _sanitize_pending_reviews_payload(
+                    site_id, pr_res.data
+                )
+                if obs_s:
+                    staging_observation_summary = obs_s
+        except Exception as exc:
+            _log.warning("Pending criterion review lookup failed (%s): %s", plan_id, type(exc).__name__)
+        try:
+            sv_res = wp_service().mission_status_sv(site_id, plan_id, actor=g.actor["name"])
+            if sv_res.ok and isinstance(sv_res.data, dict):
+                mission_status_sv = dict(sv_res.data)
+        except Exception as exc:
+            _log.warning("Mission status SV lookup failed (%s): %s", plan_id, type(exc).__name__)
+    can_criterion_review = bool(is_human_reviewer and not superseded_by)
+
     outcome = result or {}
     effective_err = error_class or str(outcome.get("error_class") or "")
     review_feedback = None
@@ -576,7 +651,7 @@ def render_review(
             "error_class": effective_err,
             "production_untouched": (
                 action_name
-                in {"production", "deploy_staging", "staging_approve", "staging_reject", "verify_deploy"}
+                in {"production", "deploy_staging", "staging_approve", "staging_reject", "criterion_review", "verify_deploy"}
                 or effective_err in _PROD_UNTOUCHED_ERRORS
             ),
         }
@@ -630,6 +705,11 @@ def render_review(
             prod_page_publish_allowed=prod_page_publish_allowed,
             staging_first_required=staging_first_req,
             has_page_draft=has_page_draft,
+            pending_criterion_reviews=pending_criterion_reviews,
+            criterion_evaluation_phase=criterion_evaluation_phase,
+            staging_observation_summary=staging_observation_summary,
+            can_criterion_review=can_criterion_review,
+            mission_status_sv=mission_status_sv,
             wp_research_allowed=wp_research_allowed,
             can_wp_research=wp_research_allowed,
             wp_research_jobs=wp_research_jobs,
@@ -1028,6 +1108,39 @@ def register_review_routes(app: Flask) -> None:
             result=data,
             result_obj=result,
             action_name="staging_reject",
+        )
+
+    @app.route("/wp/<site_id>/reviews/<plan_id>/criterion-review", methods=["POST"])
+    @_auth_required
+    def wp_review_criterion_review(site_id: str, plan_id: str):
+        if not SITE_ID_RE.fullmatch(str(site_id or "")) or not REVIEW_ID_RE.fullmatch(str(plan_id or "")):
+            return Response("Okänd plan", 404)
+        if not _is_human_reviewer():
+            return Response("Saknar behörighet", 403)
+        criterion = (request.form.get("criterion") or "").strip()
+        decision = (request.form.get("decision") or "").strip().lower()
+        work = (request.form.get("work_sha256") or "").strip()
+        note = (request.form.get("note") or "").strip()
+        result = wp_service().record_criterion_review(
+            site_id,
+            plan_id,
+            criterion=criterion,
+            decision=decision,
+            work_sha256=work,
+            actor=g.actor["name"],
+            note=note,
+        )
+        blocked = review_http(result)
+        if blocked is not None:
+            return blocked
+        data = result.data or {}
+        return render_review(
+            site_id,
+            plan_id,
+            error_class=str(data.get("error_class") or ""),
+            result=data,
+            result_obj=result,
+            action_name="criterion_review",
         )
 
     @app.route("/wp/<site_id>/reviews/<plan_id>/promote-prod", methods=["POST"])

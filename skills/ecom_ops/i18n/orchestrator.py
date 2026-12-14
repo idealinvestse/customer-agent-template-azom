@@ -228,6 +228,7 @@ class SiteLocalizationOrchestrator:
                 )
                 break
 
+            apply_failed = False
             if apply_to_staging:
                 last_apply = self.applier.apply_job(
                     job_id,
@@ -249,6 +250,11 @@ class SiteLocalizationOrchestrator:
                     "unresolved_source_links": [],
                 }
 
+            if apply_to_staging and (
+                not last_apply.get("ok") or list(last_apply.get("errors") or [])
+            ):
+                apply_failed = True
+
             all_items = self.store.list_items(job_id)
             last_report = self.verifier.verify_site(
                 target_site_id,
@@ -263,7 +269,7 @@ class SiteLocalizationOrchestrator:
                 job_id=job_id,
                 wave_number=wave_num,
                 stage="translate_apply_verify" if apply_to_staging else "translate_verify_dry_run",
-                status="converged" if last_report.converged else "needs_repair",
+                status="converged" if (last_report.converged and not apply_failed) else "needs_repair",
                 coverage_pct=last_report.coverage_pct,
                 defect_count=last_report.defect_count,
                 readiness_score=last_report.readiness_score,
@@ -274,6 +280,9 @@ class SiteLocalizationOrchestrator:
                     "defect_breakdown": last_report.defect_breakdown,
                 },
             )
+
+            if apply_failed:
+                break
 
             if last_report.converged:
                 break
@@ -308,23 +317,49 @@ class SiteLocalizationOrchestrator:
                 stalled = True
                 break
 
-        # Determine honest terminal status
+        # Determine honest terminal status (CompletionPolicy): a run may only
+        # be reported ready for human sign-off when the apply succeeded, the
+        # verification was complete with real coverage and zero defects, and
+        # no human reviews are pending.
         pending_reviews = len(self.store.list_reviews(job_id, decision="pending"))
+        apply_ok = bool(last_apply.get("ok", True)) and not list(last_apply.get("errors") or [])
+        verification_complete = bool(
+            last_report is not None
+            and last_report.verification_complete
+            and last_report.total_checked > 0
+        )
+        ready_for_signoff = bool(
+            apply_to_staging
+            and apply_ok
+            and verification_complete
+            and last_report is not None
+            and last_report.defect_count == 0
+            and last_report.converged
+            and pending_reviews == 0
+        )
         if paused_for_budget:
             final_status = "paused_budget"
+        elif apply_to_staging and not apply_ok:
+            applied_any = bool(last_apply.get("applied_counts"))
+            final_status = "partially_applied" if applied_any else "apply_failed"
         elif stalled:
             final_status = "stalled_needs_human"
-        elif last_report is not None and last_report.converged:
-            final_status = (
-                "converged_awaiting_human_signoff" if apply_to_staging else "completed_dry_run"
-            )
+        elif ready_for_signoff:
+            final_status = "converged_awaiting_human_signoff"
+        elif last_report is not None and last_report.converged and not apply_to_staging:
+            final_status = "completed_dry_run"
+        elif apply_to_staging and not verification_complete:
+            final_status = "verification_incomplete"
         elif pending_reviews > 0 or (last_report is not None and last_report.defect_count > 0):
             final_status = "awaiting_human_review"
+        elif apply_to_staging:
+            final_status = "verification_failed"
         else:
-            final_status = "completed_dry_run" if not apply_to_staging else "converged_awaiting_human_signoff"
+            final_status = "completed_dry_run"
 
         return {
-            "ok": True,
+            "ok": final_status
+            in {"converged_awaiting_human_signoff", "completed_dry_run", "awaiting_human_review"},
             "status": final_status,
             "job_id": job_id,
             "source_site_id": source_site_id,

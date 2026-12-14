@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import subprocess
@@ -294,10 +295,17 @@ def test_p0_1_codex_early_empty_return_reproduction_and_subprocess_runtime_contr
 
     def _fake_subproc(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
         seen_calls.append({"cmd": cmd, "kw": kw})
+        nonce = ""
+        try:
+            nonce = str(json.loads(Path(cmd[-1]).read_text(encoding="utf-8")).get("_azom_result_nonce") or "")
+        except (OSError, ValueError):
+            nonce = ""
+        body = json.dumps({"ok": True, "runtime_executed": True, "rendered_html": "<div>OK</div>"})
+        head = "AZOM_RUNTIME_RESULT_V1:" + hashlib.sha256(f"{nonce}|{body}".encode()).hexdigest()
         return subprocess.CompletedProcess(
             args=cmd,
             returncode=0,
-            stdout=json.dumps({"ok": True, "runtime_executed": True, "rendered_html": "<div>OK</div>"}),
+            stdout=f"{head}\n{body}",
             stderr="",
         )
 

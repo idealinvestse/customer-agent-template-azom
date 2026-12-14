@@ -71,9 +71,11 @@ def _default_store_path() -> Path:
     return base / "escalations.jsonl"
 
 
-def _append_ticket(ticket: EscalationTicket, path: Path | None = None) -> Path:
-    store = path or _default_store_path()
-    with _lock:
+def _append_ticket(ticket: EscalationTicket, path: Path | str | None = None) -> Path:
+    store = Path(path) if path is not None else _default_store_path()
+    from ecom_ops.jsonl_lock import jsonl_file_lock
+
+    with _lock, jsonl_file_lock(store):
         if store.is_symlink():
             raise OSError(f"Refusing symlinked escalation store: {store}")
         store.parent.mkdir(parents=True, exist_ok=True)

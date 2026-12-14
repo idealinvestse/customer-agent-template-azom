@@ -34,6 +34,7 @@ from ecom_ops.integrations.wp.bridge_client import (  # noqa: E402
     InMemoryWpBridgeTransport,
     WpBridgeClient,
 )
+from ecom_ops.integrations.wp.woo_runtime import find_browser_binary  # noqa: E402
 from ecom_ops.wp_ops.agent_tools import WpAgentTools  # noqa: E402
 from ecom_ops.wp_ops.review.plans import ReviewPlans  # noqa: E402
 from ecom_ops.wp_ops.service import WpOpsService  # noqa: E402
@@ -68,12 +69,44 @@ def _setup_telegram_mission_env(
     return bridges, prod_woo, stg_woo
 
 
+def _maybe_stub_missing_browser(monkeypatch: pytest.MonkeyPatch) -> None:
+    if find_browser_binary() is not None:
+        return
+    from ecom_ops.integrations.wp import woo_runtime as _woo_rt
+
+    def _fake_browser_audit(
+        _html: str,
+        _art_dir: Path,
+        *,
+        label: str = "sandbox",
+        viewports: list[str] | None = None,
+        **_kw: Any,
+    ) -> dict[str, Any]:
+        chosen = list(viewports or ["mobile_small", "tablet", "desktop"])
+        widths = {"mobile_small": 360, "mobile_normal": 390, "mobile_large": 430, "tablet": 768, "laptop": 1366, "desktop": 1920}
+        return {
+            "ok": True,
+            "browser_verified": True,
+            "executed": True,
+            "availability": "available",
+            "label": label,
+            "viewports": {vp: {"ok": True, "width": widths.get(vp, 1280), "horizontal_overflow": False, "overlapping_elements": []} for vp in chosen},
+            "console_errors": [],
+            "js_exceptions": [],
+            "network_errors": [],
+            "egress_attempts": [],
+        }
+
+    monkeypatch.setattr(_woo_rt, "run_sandbox_browser_audit", _fake_browser_audit)
+
+
 def test_telegram_dynamic_thankyou_page_dev_full_lifecycle_and_stage_parity(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Mission 1: Discovery -> clarify -> broken thankyou caught -> fixed + block template + hooks -> 10/10 -> 100% coverage -> Staging -> Jonatan OK -> Oscar Prod -> Compare."""
     bridges, _prod_woo, _stg_woo = _setup_telegram_mission_env(tmp_path, monkeypatch)
+    _maybe_stub_missing_browser(monkeypatch)
 
     from ecom_ops.wp_ops.woo_templates import audit_overrides as _audit_ov
 
@@ -324,6 +357,34 @@ def test_telegram_dynamic_thankyou_page_dev_full_lifecycle_and_stage_parity(
             assert re.search(r'"coverage_pct"\s*:\s*100(?:\.0)?\b', all_msgs)
             pid = captured["plan_id"]
             return (
+                "<tool_calls>"
+                + json.dumps(
+                    [
+                        {
+                            "name": "wp_browser_interact",
+                            "arguments": {
+                                "site_id": "mock-shop",
+                                "plan_id": pid,
+                                "viewports": ["mobile_small", "tablet", "desktop"],
+                                "label": "thankyou",
+                            },
+                        },
+                        {"name": "wp_verify_change_scope", "arguments": {"site_id": "mock-shop", "plan_id": pid}},
+                    ]
+                )
+                + "</tool_calls>",
+                0.001,
+            )
+        if step == 11:
+            pid = captured["plan_id"]
+            return (
+                f'<tool_call>{{"name": "wp_verify_acceptance_criteria", "arguments": {{"site_id": "mock-shop", "plan_id": "{pid}"}}}}</tool_call>',
+                0.001,
+            )
+        if step == 12:
+            assert re.search(r'"ready_for_staging"\s*:\s*true', all_msgs), all_msgs[-2000:]
+            pid = captured["plan_id"]
+            return (
                 f'<tool_call>{{"name": "wp_workspace_run_checks", "arguments": {{"site_id": "mock-shop", "plan_id": "{pid}"}}}}</tool_call>',
                 0.001,
             )
@@ -415,6 +476,52 @@ def test_telegram_product_page_three_layers_and_commercial_price_callout(
 ) -> None:
     """Mission 2: 3-layer Product Page separation (Woo data/regular_price + design hook + logic hook) + Telegram commercial callout."""
     bridges, prod_woo, stg_woo = _setup_telegram_mission_env(tmp_path, monkeypatch)
+    _maybe_stub_missing_browser(monkeypatch)
+
+    def _product_php_runtime(
+        ws_files: dict[str, str],
+        *,
+        mode: str,
+        payload: dict[str, Any] | None = None,
+        **_kw: Any,
+    ) -> dict[str, Any]:
+        if mode == "test_product":
+            p = dict(payload or {})
+            tgt_id = int((p.get("target_product") or {}).get("id") or 501)
+            ctrl_id = int((p.get("control_product") or {}).get("id") or 502)
+            php_all = "\n".join(v for k, v in ws_files.items() if k.lower().endswith(".php"))
+            is_single = f"=== {tgt_id}" in php_all
+            has_btn = is_single and "Beställ idag" in php_all
+            has_box = is_single and "Volvo-kompatibilitet" in php_all
+            tgt_btn = "Beställ idag" if has_btn else "Legg i handlekurv"
+            tgt_summary = "<div class='azom-compat-box'>Volvo-kompatibilitet</div>" if has_box else ""
+            return {
+                "ok": True,
+                "runtime_executed": True,
+                "availability": "available",
+                "evidence_class": "runtime_execution",
+                "php_errors": [],
+                "target_render": {
+                    "product_id": tgt_id,
+                    "single_button_text": tgt_btn,
+                    "rendered_html": f"<h1>Product #{tgt_id}</h1><button type='submit'>{tgt_btn}</button>{tgt_summary}",
+                    "summary_html": tgt_summary,
+                },
+                "control_render": {
+                    "product_id": ctrl_id,
+                    "single_button_text": "Legg i handlekurv",
+                    "rendered_html": f"<h1>Control #{ctrl_id}</h1>",
+                    "summary_html": "",
+                },
+            }
+        return {
+            "ok": False,
+            "runtime_executed": False,
+            "availability": "unavailable",
+            "reason": "unsupported_mode",
+        }
+
+    monkeypatch.setattr("ecom_ops.integrations.wp.woo_runtime.execute_woo_php_runtime", _product_php_runtime)
 
     seen_msgs: list[str] = []
     state: dict[str, str] = {}
@@ -512,6 +619,62 @@ def test_telegram_product_page_three_layers_and_commercial_price_callout(
         if step == 7:
             assert re.search(r'"all_changes_deployable"\s*:\s*true', all_msgs)
             assert re.search(r'"coverage_pct"\s*:\s*100(?:\.0)?\b', all_msgs)
+            pid = state["plan_id"]
+            return (
+                "<tool_call>"
+                + json.dumps(
+                    {
+                        "name": "wc_runtime_test_product",
+                        "arguments": {
+                            "site_id": "mock-shop",
+                            "plan_id": pid,
+                            "product_id": 501,
+                            "control_product_id": 502,
+                            "expected_text": "Volvo",
+                            "expected_button_text": "Beställ idag",
+                        },
+                    }
+                )
+                + "</tool_call>",
+                0.001,
+            )
+        if step == 8:
+            pid = state["plan_id"]
+            return (
+                "<tool_calls>"
+                + json.dumps(
+                    [
+                        {
+                            "name": "wp_browser_interact",
+                            "arguments": {
+                                "site_id": "mock-shop",
+                                "plan_id": pid,
+                                "viewports": ["mobile_small", "tablet", "desktop"],
+                                "label": "product501",
+                            },
+                        },
+                        {
+                            "name": "wp_verify_change_scope",
+                            "arguments": {
+                                "site_id": "mock-shop",
+                                "plan_id": pid,
+                                "intended_scope": "single_product",
+                                "intended_product_ids": [501],
+                            },
+                        },
+                    ]
+                )
+                + "</tool_calls>",
+                0.001,
+            )
+        if step == 9:
+            pid = state["plan_id"]
+            return (
+                f'<tool_call>{{"name": "wp_verify_acceptance_criteria", "arguments": {{"site_id": "mock-shop", "plan_id": "{pid}"}}}}</tool_call>',
+                0.001,
+            )
+        if step == 10:
+            assert re.search(r'"ready_for_staging"\s*:\s*true', all_msgs), all_msgs[-2000:]
             pid = state["plan_id"]
             return (
                 f'<tool_call>{{"name": "wp_workspace_run_checks", "arguments": {{"site_id": "mock-shop", "plan_id": "{pid}"}}}}</tool_call>',

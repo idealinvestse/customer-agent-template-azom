@@ -15,6 +15,11 @@ from ecom_ops.security import SecurityError, validate_site
 
 _log = logging.getLogger("ecom_ops.cases")
 
+STALE_DRAFT_APPROVAL_MSG = (
+    "Utkastet har ändrats sedan du granskade det. Jag har stoppat "
+    "utskicket. Här är den senaste versionen för nytt godkännande."
+)
+
 
 def approve_and_send(
     svc: Any,
@@ -22,6 +27,12 @@ def approve_and_send(
     *,
     actor: Actor | str | None = None,
     body_override: str | None = None,
+    expected_draft_sha256: str | None = None,
+    expected_inbound_id: str | None = None,
+    expected_recipient: str | None = None,
+    expected_mailbox_id: str | None = None,
+    approval_nonce: str | None = None,
+    require_snapshot: bool = False,
 ) -> CaseActionResult:
     """Human approve path. Callers: CLI reply, dashboard, Messenger/Telegram button."""
     from ecom_ops.cases.service import (
@@ -68,10 +79,87 @@ def approve_and_send(
             )
 
         validated_site = validate_site(case.site)
+        has_pin = bool(
+            require_snapshot
+            or approval_nonce is not None
+            or expected_draft_sha256
+            or expected_inbound_id is not None
+            or expected_recipient
+            or expected_mailbox_id
+        )
+        effective_expected = expected_draft_sha256
+        effective_inbound = expected_inbound_id
+        effective_recipient = expected_recipient
+        effective_mailbox = expected_mailbox_id
+        effective_nonce = approval_nonce
+        effective_require = bool(require_snapshot or has_pin)
+        check_hash = True
+
+        # Approval binding: validate before claiming whenever sending the stored
+        # draft OR whenever the caller pinned a reviewed snapshot (Dashboard /
+        # Telegram / Messenger / CLI).
+        if body_override is None or has_pin:
+            reason = svc.store.validate_approval_snapshot(
+                case_id,
+                expected_draft_sha256=effective_expected,
+                expected_inbound_id=effective_inbound,
+                expected_recipient=effective_recipient,
+                expected_mailbox_id=effective_mailbox,
+                approval_nonce=effective_nonce,
+                actor=actor_obj.name,
+                require_snapshot=effective_require,
+                check_draft_hash=check_hash,
+            )
+            if reason:
+                if reason == "actor_mismatch":
+                    err_msg = (
+                        "Godkännandet tillhör en annan granskare. "
+                        "Granska utkastet själv innan utskick."
+                    )
+                else:
+                    err_msg = STALE_DRAFT_APPROVAL_MSG
+                return CaseActionResult(
+                    ok=False,
+                    message=err_msg,
+                    case=case.to_dict(),
+                )
+            snap = svc.store.approval_snapshot(case_id)
+            if snap is not None:
+                if not effective_expected:
+                    effective_expected = str(snap.get("draft_sha256") or "") or None
+                if effective_inbound is None:
+                    effective_inbound = str(snap.get("inbound_id") or "")
+                if not effective_recipient:
+                    effective_recipient = str(snap.get("recipient") or "") or None
+                if not effective_mailbox:
+                    effective_mailbox = str(snap.get("mailbox_id") or "") or None
+                if effective_nonce is None:
+                    effective_nonce = str(snap.get("nonce") or "") or None
+                effective_require = True
         prior_status = case.status
-        claimed = svc.store.claim_for_send(case_id)
+        claimed = svc.store.claim_for_send(
+            case_id,
+            expected_draft_sha256=effective_expected,
+            expected_inbound_id=effective_inbound,
+            expected_recipient=effective_recipient,
+            expected_mailbox_id=effective_mailbox,
+            approval_nonce=effective_nonce,
+            actor=actor_obj.name if effective_require else None,
+            require_snapshot=effective_require,
+            check_draft_hash=check_hash,
+        )
         if not claimed:
             fresh = svc.store.get(case_id)
+            if (
+                fresh
+                and fresh.status in ACTIVE_CASE_STATUSES
+                and (body_override is None or effective_require)
+            ):
+                return CaseActionResult(
+                    ok=False,
+                    message=STALE_DRAFT_APPROVAL_MSG,
+                    case=fresh.to_dict(),
+                )
             return CaseActionResult(
                 ok=False,
                 message=(

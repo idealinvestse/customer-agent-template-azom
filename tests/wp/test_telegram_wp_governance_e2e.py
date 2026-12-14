@@ -650,7 +650,7 @@ def test_dynamic_tool_discovery_and_mid_turn_capability_expansion(
     """Agent can discover tools on demand via wp_playbook and expand focus capabilities mid-turn."""
     _setup_env(tmp_path, monkeypatch)
     monkeypatch.setenv("AZOM_NATIVE_TOOLS", "1")
-    assert len(TOOL_REGISTRY) == 112
+    assert len(TOOL_REGISTRY) == 119
 
     tools = WpAgentTools(service=WpOpsService(data_dir=tmp_path, registry_path=MOCK_REGISTRY))
 

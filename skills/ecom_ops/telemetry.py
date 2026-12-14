@@ -104,7 +104,9 @@ class Telemetry:
             actor=actor,
         )
         line = json.dumps(event.to_dict(), ensure_ascii=False) + "\n"
-        with _lock:
+        from ecom_ops.jsonl_lock import jsonl_file_lock
+
+        with _lock, jsonl_file_lock(self.path):
             target = self.path
             if target.is_symlink():
                 raise OSError(f"Refusing symlinked telemetry file: {target}")
@@ -188,7 +190,9 @@ class Telemetry:
             return 0
         cutoff = (datetime.now(UTC) - timedelta(days=days)).isoformat()
         retry_delays = (0.02, 0.04, 0.06, 0.08)
-        with _lock:
+        from ecom_ops.jsonl_lock import jsonl_file_lock
+
+        with _lock, jsonl_file_lock(self.path):
             target = self.path
             if target.is_symlink() or not target.is_file():
                 return 0

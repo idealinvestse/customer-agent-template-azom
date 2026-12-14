@@ -361,6 +361,19 @@ def test_verify_deployment_uses_site_canaries_bridge_versions_and_skips_query_ur
     probed_calls: list[list[str] | None] = []
 
     class _FakeBridge:
+        def get_snapshot(self, *, kind: str, slug: str, path: str) -> dict[str, object]:
+            import base64
+            import hashlib
+
+            from ecom_ops.wp_ops.review.workspace_io import workspace_root
+
+            data = (workspace_root(tmp_path, "mock-shop", plan_id) / "work" / path).read_bytes()  # type: ignore[arg-type]
+            return {
+                "exists": True,
+                "content": base64.b64encode(data).decode(),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }
+
         def health(self) -> dict[str, object]:
             return {
                 "ok": True,

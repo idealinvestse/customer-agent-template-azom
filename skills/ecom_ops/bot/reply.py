@@ -228,6 +228,57 @@ def wp_staging_global_confirm_actions(
     return ActionMarkup(rows=rows)
 
 
+def wp_criterion_review_actions(
+    plan_id: str,
+    criterion_code: str,
+    *,
+    review_url: str | None = None,
+) -> ActionMarkup:
+    """Build Messenger/Telegram-safe actions (<=3 buttons, <=20 chars) for one manual criterion."""
+    from ecom_ops.bot.callback_registry import build_callback
+
+    pid = _validate_wp_plan_id(plan_id)
+    code = str(criterion_code or "").strip().lower()
+    rows: list[list[ActionButton]] = [
+        [
+            ActionButton(label="Godkänn kriterium", payload=build_callback("wpreview_crit_ok", pid, code)),
+            ActionButton(label="Avvisa kriterium", payload=build_callback("wpreview_crit_no", pid, code)),
+        ]
+    ]
+    if review_url:
+        rows.append([ActionButton(label="Öppna granskning", url=review_url)])
+    return ActionMarkup(rows=rows)
+
+
+def wp_criterion_reviews_actions(
+    plan_id: str,
+    criterion_codes: list[str],
+    *,
+    review_url: str | None = None,
+    max_criteria: int = 4,
+) -> ActionMarkup:
+    """Build approve/reject button rows for several pending criteria (capped)."""
+    from ecom_ops.bot.callback_registry import build_callback
+
+    pid = _validate_wp_plan_id(plan_id)
+    rows: list[list[ActionButton]] = []
+    seen: set[str] = set()
+    for raw_code in list(criterion_codes or [])[:max_criteria]:
+        code = str(raw_code or "").strip().lower()
+        if not code or code in seen:
+            continue
+        seen.add(code)
+        rows.append(
+            [
+                ActionButton(label="Godkänn kriterium", payload=build_callback("wpreview_crit_ok", pid, code)),
+                ActionButton(label="Avvisa kriterium", payload=build_callback("wpreview_crit_no", pid, code)),
+            ]
+        )
+    if review_url:
+        rows.append([ActionButton(label="Öppna granskning", url=review_url)])
+    return ActionMarkup(rows=rows)
+
+
 def wp_staging_promote_actions(
     review_url: str | None,
     *,

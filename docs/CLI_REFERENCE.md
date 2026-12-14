@@ -4,7 +4,7 @@
 **Audience:** Developers and coding agents.  
 **Read this first:** [`DEVELOPER_GUIDE.md`](DEVELOPER_GUIDE.md), [`CURRENT_STATE.md`](CURRENT_STATE.md).
 
-**What you get:** Every operator command in one place: cases, mail, marketing, WordPress site ops (`38` `wp` subcommands), SEO Studio (`25` `seo` subcommands), Webshop Intelligence (`9` `shop-intel` subcommands), Danish localization (`11` `i18n` subcommands + `i18n-eval`), web search/research, KPIs, and the launcher. Flags below are the ones `skills/ecom_ops/cli.py` actually accepts. The product tour is [`FUNKTIONER.md`](FUNKTIONER.md).
+**What you get:** Every operator command in one place: cases, mail, marketing, WordPress site ops (`41` `wp` subcommands), SEO Studio (`25` `seo` subcommands), Webshop Intelligence (`9` `shop-intel` subcommands), Danish localization (`11` `i18n` subcommands + `i18n-eval`), web search/research, KPIs, and the launcher. Flags below are the ones `skills/ecom_ops/cli.py` actually accepts. The product tour is [`FUNKTIONER.md`](FUNKTIONER.md).
 
 ## Glossary
 
@@ -200,8 +200,9 @@ python -m ecom_ops --mock cases draft --id <uuid> --body "..."
 python -m ecom_ops --mock cases regenerate --id <uuid>
 # new draft from inbound; NEVER sends; preserves prior draft; cooldown applies in service
 
-python -m ecom_ops --mock cases reply --id <uuid> [--body "..."]
+python -m ecom_ops --mock cases reply --id <uuid> [--body "..."] [--expected-draft-sha256 <hex>] [--expected-inbound-id <id>] [--approval-nonce <nonce>]
 # APPROVE AND SEND — human path; use --actor jonatan in real ops
+# when pinned flags from `cases show` are passed, fails closed if draft or latest inbound mail changed
 # under --null-send / AZOM_NULL_SEND=1 this refuses before claim (no customer mail)
 
 python -m ecom_ops --actor oscar cases shadow-report [--days 7]
@@ -295,6 +296,8 @@ python -m ecom_ops --mock --actor jonatan wp bridge-translations --id mock-stagi
 python -m ecom_ops --mock --actor oscar wp deploy-live --id mock-staging --plan wr-aaaaaaaaaaaa --base-sha256 <64-hex> --work-sha256 <64-hex> [--transport auto|bridge|sftp_deploy]
 python -m ecom_ops --mock --actor jonatan wp staging-status --id mock-shop [--kind theme|plugin|mu_plugin] [--slug <slug>]
 python -m ecom_ops --mock --actor oscar wp staging-deploy --id mock-shop --plan wr-aaaaaaaaaaaa --base-sha256 <64-hex> --work-sha256 <64-hex> [--transport auto|bridge|sftp_deploy] [--page-status publish|draft]
+python -m ecom_ops --mock --actor jonatan wp criterion-approve --id mock-shop --plan wr-aaaaaaaaaaaa --criterion <criterion> --work-sha256 <64-hex> [--note "..."]
+python -m ecom_ops --mock --actor jonatan wp criterion-reject --id mock-shop --plan wr-aaaaaaaaaaaa --criterion <criterion> --work-sha256 <64-hex> [--note "..."]
 python -m ecom_ops --mock --actor jonatan wp staging-approve --id mock-shop --plan wr-aaaaaaaaaaaa --work-sha256 <64-hex> [--note "..."]
 python -m ecom_ops --mock --actor jonatan wp staging-reject --id mock-shop --plan wr-aaaaaaaaaaaa --work-sha256 <64-hex> [--note "..."] [--rollback]
 python -m ecom_ops --mock --actor oscar wp promote --id mock-shop --plan wr-aaaaaaaaaaaa --base-sha256 <64-hex> --work-sha256 <64-hex> [--transport auto|bridge|sftp_deploy] [--publish-page]

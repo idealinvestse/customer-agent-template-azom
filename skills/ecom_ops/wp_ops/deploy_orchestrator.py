@@ -141,6 +141,7 @@ class DeployOrchestrator:
         confirm_global_scope: bool = False,
         allow_internal_promotion: bool = False,
         acquire_site_lock: bool = True,
+        require_acceptance_criteria: bool | None = None,
     ) -> WpOpsResult:
         if env_flag("AZOM_WP_DEPLOY_KILL"):
             return fail_result(
@@ -220,6 +221,7 @@ class DeployOrchestrator:
                     extra_metadata=extra_metadata,
                     confirm_global_scope=confirm_global_scope,
                     allow_internal_promotion=allow_internal_promotion,
+                    require_acceptance_criteria=require_acceptance_criteria,
                 )
         except LockTimeout as exc:
             return fail_result(
@@ -252,6 +254,7 @@ class DeployOrchestrator:
         extra_metadata: dict[str, Any] | None = None,
         confirm_global_scope: bool = False,
         allow_internal_promotion: bool = False,
+        require_acceptance_criteria: bool | None = None,
     ) -> WpOpsResult:
         with self.plans._locks(site_id, plan_id):
             plan = self.plans._row(site_id, plan_id)
@@ -312,6 +315,7 @@ class DeployOrchestrator:
                 gate_err = check_staging_approval(
                     plan,
                     expected_staging_site_id=paired_stg.id if paired_stg is not None else "",
+                    now=self.plans._now(),
                     work_sha256=work_sha256,
                 )
                 if gate_err is not None:
@@ -332,52 +336,77 @@ class DeployOrchestrator:
             if not diff_ops:
                 return fail_result("NoChange", "Inga deployerbara tema-/plugin-ändringar.", executed=False)
 
-            if target_site_override is None and site.environment == "production" and not allow_internal_promotion:
+            if target_site_override is None and not allow_internal_promotion:
                 from ecom_ops.wp_ops.staging_promotion import (
                     _check_acceptance_gate,
+                    _load_staging_observation,
                     _promotion_partial_block,
                     _resolve_plan_global_scope_components,
                 )
-
-                partial_block = _promotion_partial_block(plan, plan_id=plan_id, site_id=site.id)
-                if partial_block is not None:
-                    return partial_block
-                work_dir = root / "work"
-                if (work_dir / "page_draft.json").is_file() or (work_dir / "product_edits.json").is_file():
-                    return fail_result(
-                        "MultiArtifactPromotionRequired",
-                        (
-                            "Arbetsytan innehåller sidutkast eller produktändringar utöver kodfiler. "
-                            "Använd 4-stegs promovering (wp promote eller Dashboard 'Promovera till produktion')."
-                        ),
-                        executed=False,
-                        plan_id=plan_id,
-                        site_id=site.id,
-                    )
                 from ecom_ops.wp_ops.verification_policy import hold_workspace_verification_lock
 
+                if site.environment == "production":
+                    partial_block = _promotion_partial_block(plan, plan_id=plan_id, site_id=site.id)
+                    if partial_block is not None:
+                        return partial_block
+                    work_dir = root / "work"
+                    if (work_dir / "page_draft.json").is_file() or (work_dir / "product_edits.json").is_file():
+                        return fail_result(
+                            "MultiArtifactPromotionRequired",
+                            (
+                                "Arbetsytan innehåller sidutkast eller produktändringar utöver kodfiler. "
+                                "Använd 4-stegs promovering (wp promote eller Dashboard 'Promovera till produktion')."
+                            ),
+                            executed=False,
+                            plan_id=plan_id,
+                            site_id=site.id,
+                        )
+                if site.environment == "production" and not is_mock_mode():
+                    sd_row = plan.get("staging_deploy") if isinstance(plan.get("staging_deploy"), dict) else {}
+                    _obs, obs_err = _load_staging_observation(
+                        root,
+                        work_sha256=work_sha256,
+                        staging_change_id=str(sd_row.get("change_id") or ""),
+                        staging_site_id=paired_stg.id if paired_stg is not None else "",
+                    )
+                    if obs_err:
+                        return fail_result(
+                            "StagingObservationRequired",
+                            f"Giltig staging-observation saknas ({obs_err}).",
+                            executed=False,
+                            plan_id=plan_id,
+                            site_id=site.id,
+                            blocking_reasons=[obs_err],
+                        )
                 with hold_workspace_verification_lock(self.data_dir, site_id, plan_id):
-                    acc_gate = _check_acceptance_gate(root, work_sha256)
+                    acc_gate = _check_acceptance_gate(
+                        root,
+                        work_sha256,
+                        require_acceptance_criteria=require_acceptance_criteria,
+                        environment=site.environment,
+                        plan_row=plan,
+                    )
                 if acc_gate is not None:
                     return acc_gate
-                global_comps = _resolve_plan_global_scope_components(
-                    root,
-                    plan,
-                    changed_paths=[e[1] for e in diff_ops],
-                )
-                if global_comps and not confirm_global_scope:
-                    return fail_result(
-                        "GlobalScopeApprovalRequired",
-                        (
-                            "Arbetsytan innehåller globala butiksändringar som påverkar ALLA produkter. "
-                            "Bekräfta uttryckligen med kryssrutan 'Jag godkänner globala butiksändringar' "
-                            "eller --confirm-global-scope."
-                        ),
-                        executed=False,
-                        plan_id=plan_id,
-                        site_id=site.id,
-                        global_scope_components=global_comps,
+                if site.environment == "production":
+                    global_comps = _resolve_plan_global_scope_components(
+                        root,
+                        plan,
+                        changed_paths=[e[1] for e in diff_ops],
                     )
+                    if global_comps and not confirm_global_scope:
+                        return fail_result(
+                            "GlobalScopeApprovalRequired",
+                            (
+                                "Arbetsytan innehåller globala butiksändringar som påverkar ALLA produkter. "
+                                "Bekräfta uttryckligen med kryssrutan 'Jag godkänner globala butiksändringar' "
+                                "eller --confirm-global-scope."
+                            ),
+                            executed=False,
+                            plan_id=plan_id,
+                            site_id=site.id,
+                            global_scope_components=global_comps,
+                        )
 
             # In mock mode with no explicit live transport injected, reuse staging LocalTree for staging,
             # or InMemory Bridge when transport_mode=="bridge".

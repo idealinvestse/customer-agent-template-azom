@@ -21,7 +21,7 @@ import re
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -98,6 +98,269 @@ from ecom_ops.wp_ops.review.store import (
     public_plan,
 )
 from ecom_ops.wp_ops.review.workspace_io import ReviewError, workspace_root, write_manifest
+from ecom_ops.wp_ops.store import atomic_write_text
+from ecom_ops.wp_ops.verification_policy import (
+    MANUAL_ACCEPTANCE_CRITERIA,
+    VERIFIABLE_ACCEPTANCE_CRITERIA,
+    VerificationPolicyService,
+    compute_evidence_digests,
+    criterion_earliest_phase,
+    load_trusted_criterion_reviews,
+    normalize_sha256,
+)
+
+
+def _norm_url_path(raw: str) -> str:
+    path = str(raw or "/").strip() or "/"
+    if not path.startswith("/"):
+        path = f"/{path}"
+    return path.rstrip("/") or "/"
+
+
+def _html_has_login_markers(html: str) -> bool:
+    low = html.lower()
+    return (
+        "wp-login.php" in low
+        or 'id="loginform"' in low
+        or "name=\"pwd\"" in low
+        or 'type="password"' in low
+    )
+
+
+def _html_contains_snippet(html: str, snippet: str) -> bool:
+    import html as html_lib
+
+    def _norm(text: str) -> str:
+        return " ".join(html_lib.unescape(str(text or "")).split()).lower()
+
+    needle = _norm(snippet)
+    return bool(needle) and needle in _norm(html)
+
+
+def _read_staging_render(
+    site: Site,
+    deploy: dict[str, Any],
+    root: Path,
+    *,
+    mission_contract: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Fetch the deployed targets from the pinned mirror only. Never fetch customer orders.
+
+    Code/product deploys must attest the actual deployed target (page URL or
+    per-product URL), not just the staging origin: an unexpected redirect
+    (e.g. to a login page) or a login form fails the check, and a target that
+    cannot be derived (thank-you/order pages, products without a slug)
+    returns ``unavailable`` so approval blocks instead of passing blindly.
+    """
+    from ecom_ops.integrations.wp_live_preview import fetch_live_html, live_preview_enabled
+
+    unavailable = {"ok": False, "unavailable_fixture": True}
+    if is_mock_mode() or not live_preview_enabled() or deploy.get("staging_site_id") != site.id:
+        return unavailable
+    try:
+        origin = urlparse(site.canonical_url)
+    except ValueError:
+        return unavailable
+    if origin.scheme != "https" or not origin.netloc:
+        return unavailable
+
+    kinds = [str(k) for k in (deploy.get("artifact_kinds") or []) if str(k).strip()]
+    product_rows = [
+        item for item in list(deploy.get("product_results") or []) if isinstance(item, dict)
+    ]
+    is_page_only = kinds == ["page_draft"] and not product_rows
+    page_id = deploy.get("staging_page_id")
+    mc = mission_contract if isinstance(mission_contract, dict) else {}
+
+    try:
+        target = urlparse(str(deploy.get("staging_page_url") or ""))
+    except ValueError:
+        target = urlparse("")
+    page_path: str | None = None
+    if (
+        target.scheme == "https"
+        and target.netloc == origin.netloc
+        and target.path
+        and not target.query
+        and not target.fragment
+    ):
+        page_path = target.path
+
+    # Build the target-specific checks: (path, snippets, fixture_id, target_id).
+    checks: list[dict[str, Any]] = []
+    expected_body = ""
+    if "page_draft" in kinds or page_id:
+        if page_path is None or not page_id:
+            # A deployed page without a pinned staging URL cannot be attested.
+            return unavailable
+        draft = _load_page_draft(root / "work")
+        expected_body = str((draft or {}).get("body_html") or "").strip()
+        if is_page_only and not expected_body:
+            return unavailable
+        checks.append(
+            {
+                "path": page_path,
+                "snippets": [expected_body] if expected_body else [],
+                "fixture": f"staging_page_{page_id}",
+                "target_id": str(page_id),
+            }
+        )
+    for row in product_rows:
+        pid = str(row.get("product_id") or "").strip()
+        if not pid:
+            continue
+        after = row.get("after_subset") if isinstance(row.get("after_subset"), dict) else {}
+        slug = str(row.get("slug") or after.get("slug") or "").strip().strip("/")
+        prod_path: str | None = None
+        for url_key in ("permalink", "product_url", "url"):
+            raw_url = str(row.get(url_key) or "").strip()
+            if not raw_url:
+                continue
+            parsed = urlparse(raw_url)
+            if parsed.netloc == origin.netloc and parsed.path:
+                prod_path = parsed.path
+                break
+        if prod_path is None and slug:
+            prod_path = f"/product/{slug}/"
+        if prod_path is None:
+            # The product's public page cannot be derived: do not attest it.
+            return unavailable
+        name = str(row.get("name") or after.get("name") or "").strip()
+        checks.append(
+            {
+                "path": prod_path,
+                "snippets": [name] if name else [],
+                "fixture": f"staging_product_{pid}",
+                "target_id": pid,
+            }
+        )
+    if not checks:
+        target_type = str(mc.get("target_type") or "").strip().lower()
+        if any(tok in target_type for tok in ("thankyou", "thank_you", "checkout", "order_confirmation", "order-received")):
+            # Order-confirmation targets need a synthetic order, never a public fetch.
+            return unavailable
+        contract_ids = [str(t).strip() for t in (mc.get("target_ids") or []) if str(t).strip()]
+        if contract_ids:
+            edits = _load_product_edits(root / "work")
+            specs = _extract_woo_product_updates(edits) if isinstance(edits, dict) else []
+            by_id = {str(s.get("product_id") or ""): s for s in specs}
+            for tid in contract_ids:
+                spec = by_id.get(tid) or {}
+                fields = spec.get("fields") if isinstance(spec.get("fields"), dict) else {}
+                slug = str(fields.get("slug") or spec.get("expected_slug") or "").strip().strip("/")
+                if not slug:
+                    return unavailable
+                name = str(fields.get("name") or spec.get("expected_name") or "").strip()
+                checks.append(
+                    {
+                        "path": f"/product/{slug}/",
+                        "snippets": [name] if name else [],
+                        "fixture": f"staging_product_{tid}",
+                        "target_id": tid,
+                    }
+                )
+        if not checks:
+            if "product_edits" in kinds:
+                return unavailable
+            checks.append(
+                {
+                    "path": "/",
+                    "snippets": [],
+                    "fixture": f"staging_origin_{origin.netloc}",
+                    "target_id": "",
+                }
+            )
+
+    html_parts: list[str] = []
+    fixture_ids: list[str] = []
+    checked_targets: list[dict[str, str]] = []
+    try:
+        for check in checks:
+            fetched = fetch_live_html(site, str(check["path"]), use_cache=False)
+            final = urlparse(str(fetched.get("final_url") or ""))
+            html = str(fetched.get("html") or "")
+            if final.scheme != "https" or final.netloc != origin.netloc:
+                return {"ok": False, "reason": "staging_target_mismatch"}
+            if _norm_url_path(final.path) != _norm_url_path(str(check["path"])):
+                # Unexpected redirect (login, home, wrong page): not the target.
+                return {"ok": False, "reason": "staging_target_redirect"}
+            if fetched.get("status") != 200 or not html.strip():
+                return {"ok": False, "reason": "staging_target_mismatch"}
+            if "data-azom-sandbox-preview" in html or "azom-sandbox-preview" in html:
+                return {"ok": False, "reason": "staging_body_mismatch"}
+            if _html_has_login_markers(html):
+                return {"ok": False, "reason": "staging_login_page"}
+            for snippet in check["snippets"]:
+                if snippet and not _html_contains_snippet(html, snippet):
+                    return {"ok": False, "reason": "staging_body_mismatch"}
+            html_parts.append(html)
+            fixture_ids.append(str(check["fixture"]))
+            checked_targets.append(
+                {"path": str(check["path"]), "target_id": str(check["target_id"])}
+            )
+    except (ReviewError, OSError, ValueError, RuntimeError):
+        return unavailable
+    target_ids = [t["target_id"] for t in checked_targets if t["target_id"]]
+    return {
+        "ok": True,
+        "fixture_ids": fixture_ids,
+        "target_ids": target_ids,
+        "checked_targets": checked_targets,
+        "render_sha256": hashlib.sha256("\n".join(html_parts).encode("utf-8")).hexdigest(),
+    }
+
+
+def _staging_observation_path(ws_root: Path) -> Path:
+    return Path(ws_root).resolve() / "staging_observation.json"
+
+
+def _canonical_observation_sha(payload: dict[str, Any]) -> str:
+    body = {k: v for k, v in payload.items() if k != "observation_sha256"}
+    return hashlib.sha256(
+        json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+
+
+def _write_staging_observation(ws_root: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    target = _staging_observation_path(ws_root)
+    base = Path(ws_root).resolve()
+    if base not in target.parents or target.is_symlink():
+        raise ReviewError("PathRejected")
+    doc = {k: v for k, v in payload.items() if k != "observation_sha256"}
+    doc["observation_sha256"] = _canonical_observation_sha(doc)
+    atomic_write_text(target, json.dumps(doc, ensure_ascii=False, indent=2))
+    return doc
+
+
+def _load_staging_observation(
+    ws_root: Path,
+    *,
+    work_sha256: str = "",
+    staging_change_id: str = "",
+    staging_site_id: str = "",
+) -> tuple[dict[str, Any] | None, str]:
+    target = _staging_observation_path(ws_root)
+    base = Path(ws_root).resolve()
+    if base not in target.parents or target.is_symlink() or not target.is_file():
+        return None, "missing_staging_observation"
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None, "corrupt_staging_observation"
+    if not isinstance(raw, dict):
+        return None, "invalid_staging_observation"
+    exp_sha = str(raw.get("observation_sha256") or "").strip()
+    if not exp_sha or _canonical_observation_sha(raw) != exp_sha:
+        return None, "tampered_staging_observation"
+    if not is_mock_mode() and raw.get("source_mode") != "live":
+        return None, "staging_observation_wrong_environment"
+    if work_sha256 and normalize_sha256(raw.get("work_sha256")) != normalize_sha256(work_sha256):
+        return None, "staging_observation_stale_work_sha"
+    if staging_change_id and str(raw.get("staging_change_id") or "").strip() != staging_change_id:
+        return None, "staging_observation_change_mismatch"
+    if staging_site_id and str(raw.get("staging_site_id") or "").strip() != staging_site_id:
+        return None, "staging_observation_site_mismatch"
+    return raw, ""
 
 _PRICE_NUM_RE = re.compile(r"\d+(?:[.,]\d{1,2})?")
 _ALLOWED_PAGE_STATUSES = frozenset({"draft", "publish", "private"})
@@ -594,14 +857,16 @@ def _check_acceptance_gate(
     work_sha256: str,
     *,
     require_acceptance_criteria: bool | None = None,
+    environment: str = "staging",
+    plan_row: dict[str, Any] | None = None,
 ) -> WpOpsResult | None:
     """Enforce server-side acceptance criteria, profile floor, and evidence-digest coherence."""
-    from ecom_ops.wp_ops.verification_policy import VerificationPolicyService
-
     gate = VerificationPolicyService.check_promotion_gate(
         root,
         work_sha256,
         require_acceptance_criteria=require_acceptance_criteria,
+        environment=environment,
+        plan_row=plan_row,
     )
     if gate is None:
         return None
@@ -642,6 +907,9 @@ def _staging_unprovisioned_details(
             "(och kontrollera att DNS/TLS + azom-staging-guard är uppsatta)."
         ),
     )
+
+
+_MOCK_BRIDGE_CLIENTS: dict[tuple[str, str], WpBridgeClient] = {}
 
 
 class StagingPromotionService:
@@ -917,7 +1185,21 @@ class StagingPromotionService:
             return override
         if self.bridge_factory is not None:
             return self.bridge_factory(site)
-        if is_mock_mode() or bridge_enabled():
+        if is_mock_mode():
+            if _is_monkeypatched(
+                bridge_client_for_site,
+                "ecom_ops.integrations.wp.bridge_client",
+                "bridge_client_for_site",
+            ):
+                return bridge_client_for_site(site)
+            key = (str(self.data_dir.resolve()), str(site.id or ""))
+            cached = _MOCK_BRIDGE_CLIENTS.get(key)
+            if cached is None:
+                cached = bridge_client_for_site(site)
+                if cached is not None:
+                    _MOCK_BRIDGE_CLIENTS[key] = cached
+            return cached
+        if bridge_enabled():
             return bridge_client_for_site(site)
         return None
 
@@ -2771,6 +3053,41 @@ class StagingPromotionService:
         )
         recent_deployed = recent_deployed_raw[:5]
 
+        from ecom_ops.wp_ops.status_report_sv import build_mission_status_report_sv
+
+        active_plan_statuses_sv: list[dict[str, Any]] = []
+        status_candidates = [
+            row
+            for row in [*pending_review, *ready_promote, *recent_deployed]
+            if isinstance(row, dict)
+        ]
+        seen_status_pids: set[str] = set()
+        for row in status_candidates:
+            pid_s = str(row.get("plan_id") or "")
+            if not pid_s or pid_s in seen_status_pids:
+                continue
+            seen_status_pids.add(pid_s)
+            owner_s = str(row.get("site_id") or site.id)
+            try:
+                ws_s = workspace_root(self.data_dir, owner_s, pid_s)
+            except ReviewError:
+                ws_s = None
+            pr_s = self.get_pending_reviews(owner_s, pid_s, actor=actor)
+            active_plan_statuses_sv.append(
+                build_mission_status_report_sv(
+                    site_id=owner_s,
+                    plan_id=pid_s,
+                    plan_row=row,
+                    ws_root=ws_s,
+                    actor=actor,
+                    pending_reviews_data=pr_s.data if pr_s.ok and isinstance(pr_s.data, dict) else None,
+                    site_env=site.environment,
+                    mock_mode=mock_mode,
+                )
+            )
+            if len(active_plan_statuses_sv) >= 5:
+                break
+
         return ok_result(
             "Staging-status hämtad.",
             site_id=site.id,
@@ -2796,6 +3113,7 @@ class StagingPromotionService:
             pending_staging_review=pending_review,
             ready_for_promotion=ready_promote,
             recent_deployed=recent_deployed,
+            active_plan_statuses_sv=active_plan_statuses_sv,
             gates={
                 "mock_mode": mock_mode,
                 "staging_first_required": staging_first_required(),
@@ -2829,6 +3147,7 @@ class StagingPromotionService:
         woo_client: Any = None,
         health_check_fn: Any = None,
         canary_paths: list[str] | None = None,
+        post_deploy_probe: dict[str, Any] | None = None,
     ) -> WpOpsResult:
         """Deploy sandbox ``wr-*`` artifacts (code, page draft, product edits) to paired staging."""
         if env_flag("AZOM_WP_DEPLOY_KILL"):
@@ -3118,6 +3437,8 @@ class StagingPromotionService:
                     root,
                     work_sha256,
                     require_acceptance_criteria=require_acceptance_criteria,
+                    environment="staging",
+                    plan_row=plan,
                 )
             if acc_gate is not None:
                 return acc_gate
@@ -3497,6 +3818,50 @@ class StagingPromotionService:
                 "high_risk_backup_change_id": hr_backup_id,
             }
 
+            stg_origin = str(target_staging.canonical_url or "").strip()
+            prod_origin = str((_prod_site.canonical_url if _prod_site else site.canonical_url) or "").strip()
+            stg_host = (urlparse(stg_origin).hostname or "").strip().lower()
+            prod_host = (urlparse(prod_origin).hostname or "").strip().lower()
+            origin_distinct = bool(stg_host and prod_host and (stg_host != prod_host or (is_mock_mode() and target_staging.id != site.id)))
+            # Canary/readback is a synthetic render substitute only in offline tests.
+            mock_render = bool(is_mock_mode() and canary_ok and safety_verified and stg_readback.get("files_matched") is not False)
+            init_obs = _write_staging_observation(
+                root,
+                {
+                    "site_id": site_id,
+                    "staging_site_id": target_staging.id,
+                    "production_site_id": _prod_site.id if _prod_site else site.id,
+                    "plan_id": plan_id,
+                    "work_sha256": work_sha256,
+                    "contract_sha256": str(((plan.get("mission_contract") or {}) if isinstance(plan.get("mission_contract"), dict) else {}).get("contract_sha256") or ""),
+                    "contract_revision": int(((plan.get("mission_contract") or {}) if isinstance(plan.get("mission_contract") or {}, dict) else {}).get("contract_revision") or 0),
+                    "staging_change_id": primary_change_id,
+                    "batch_id": batch_id,
+                    "staging_origin": stg_origin,
+                    "production_origin": prod_origin,
+                    "origin_distinct": origin_distinct,
+                    "no_prod_redirect": True,
+                    "active_theme": plan_slug if plan_kind == "theme" else "",
+                    "renderer": str(((plan.get("mission_contract") or {}) if isinstance(plan.get("mission_contract"), dict) else {}).get("renderer") or "classic"),
+                    "target_ids": [str(r.get("product_id")) for r in product_results if isinstance(r, dict) and r.get("product_id")],
+                    "fixture_ids": ["deploy_canary_and_readback"],
+                    "readback_matched": stg_readback.get("files_matched") is not False,
+                    "stale_cache_detected": False,
+                    "missing_assets": [],
+                    "unchanged_default_template": False,
+                    "copied_sandbox_preview_rejected": True,
+                    "source_mode": "mock" if is_mock_mode() else "live",
+                    "render_verified": mock_render,
+                    "verdict": "passed" if mock_render else "unverified",
+                    "blocking_reasons": [] if mock_render else ["staging_render_required"],
+                    "warnings": [],
+                    "verified_at": now.isoformat(),
+                    "verified_by": actor,
+                    "evidence_source": "mock_canary" if is_mock_mode() else "deploy_readback",
+                },
+            )
+            staging_record["staging_observation_sha256"] = init_obs["observation_sha256"]
+
             with self.plans._locks(site_id, plan_id):
                 plan = self.plans._row(site_id, plan_id)
                 if plan is None:
@@ -3533,6 +3898,13 @@ class StagingPromotionService:
                     plan["staging_history"] = history[-20:]
                 plan["staging_deploy"] = staging_record
                 plan["staging_approval"] = None
+                plan["staging_render_verification"] = {
+                    "verdict": init_obs["verdict"],
+                    "render_verified": init_obs["render_verified"],
+                    "observation_sha256": init_obs["observation_sha256"],
+                    "staging_change_id": primary_change_id,
+                    "verified_at": init_obs["verified_at"],
+                }
                 plan["status"] = "staging_deployed"
                 plan["expires_at"] = (now + _STAGING_TTL).isoformat()
                 self.plans._replace(plan)
@@ -3653,7 +4025,78 @@ class StagingPromotionService:
                 app_root = workspace_root(self.data_dir, site_id, plan_id)
                 global_components = _resolve_plan_global_scope_components(app_root, plan)
             except ReviewError:
+                app_root = None
                 global_components = list(sd.get("global_scope_components") or [])
+
+            obs_sha_for_approval = ""
+            if app_root is None and not is_mock_mode():
+                return fail_result("WorkspaceMissing", "Arbetsytan saknas.", executed=False)
+            if app_root is not None:
+                enforce_obs = bool(
+                    not is_mock_mode()
+                    or sd.get("staging_observation_sha256")
+                    or isinstance(plan.get("staging_render_verification"), dict)
+                    or isinstance(plan.get("mission_contract"), dict)
+                    or _staging_observation_path(app_root).is_file()
+                    or _staging_observation_path(app_root).is_symlink()
+                )
+                if enforce_obs:
+                    obs_doc, obs_err = _load_staging_observation(
+                        app_root,
+                        work_sha256=work_sha256,
+                        staging_change_id=str(sd.get("change_id") or ""),
+                        staging_site_id=str(sd.get("staging_site_id") or ""),
+                    )
+                    if obs_err or not isinstance(obs_doc, dict) or obs_doc.get("render_verified") is not True or obs_doc.get("verdict") != "passed" or obs_doc.get("origin_distinct") is not True or obs_doc.get("no_prod_redirect") is not True or obs_doc.get("copied_sandbox_preview_rejected") is False:
+                        return fail_result(
+                            "StagingRenderVerificationRequired",
+                            f"Oberoende staging-renderverifiering saknas eller misslyckades ({obs_err or obs_doc.get('verdict') if isinstance(obs_doc, dict) else 'missing'}).",
+                            executed=False,
+                            plan_id=plan_id,
+                            blocking_reasons=[obs_err or "staging_render_verification_failed"],
+                        )
+                    obs_sha_for_approval = str(obs_doc.get("observation_sha256") or "")
+
+                mc_raw = plan.get("mission_contract") if isinstance(plan.get("mission_contract"), dict) else None
+                trusted_cr = load_trusted_criterion_reviews(
+                    app_root,
+                    work_sha256=work_sha256,
+                    contract_sha256=str((mc_raw or {}).get("contract_sha256") or ""),
+                    contract_revision=int((mc_raw or {}).get("contract_revision") or 0),
+                    staging_change_id=str(sd.get("change_id") or ""),
+                    staging_observation_sha256=obs_sha_for_approval,
+                    plan_row=plan,
+                    mission_contract=mc_raw,
+                    now_iso=self._now().isoformat(),
+                )
+                rejected_crits = [c for c, rec in trusted_cr.items() if rec.get("trusted_status") == "rejected"]
+                if rejected_crits:
+                    return fail_result(
+                        "CriterionReviewRejected",
+                        f"Kriteriegranskning avvisad ({', '.join(rejected_crits)}) — åtgärda innan godkännande.",
+                        executed=False,
+                        plan_id=plan_id,
+                        rejected_criteria=rejected_crits,
+                    )
+                if isinstance(mc_raw, dict):
+                    req_staging_manual: list[str] = []
+                    for rrow in mc_raw.get("requirements") or ():
+                        if not isinstance(rrow, dict):
+                            continue
+                        crit_name = str(rrow.get("criterion") or "").strip()
+                        if crit_name in MANUAL_ACCEPTANCE_CRITERIA and criterion_earliest_phase(crit_name, mission_contract=mc_raw) in {"pre_staging", "staging"}:
+                            rec_st = str((trusted_cr.get(crit_name) or {}).get("trusted_status") or "")
+                            if rec_st != "approved":
+                                req_staging_manual.append(crit_name)
+                    if req_staging_manual:
+                        return fail_result(
+                            "CriterionReviewRequired",
+                            f"Kräver mänsklig kriteriegranskning på staging först: {', '.join(req_staging_manual)}.",
+                            executed=False,
+                            plan_id=plan_id,
+                            pending_criteria=req_staging_manual,
+                        )
+
             if global_components and not confirm_global_scope:
                 return fail_result(
                     "GlobalScopeApprovalRequired",
@@ -3673,6 +4116,7 @@ class StagingPromotionService:
             approval_record = {
                 "staging_site_id": str(sd.get("staging_site_id") or ""),
                 "staging_change_id": str(sd.get("change_id") or ""),
+                "staging_observation_sha256": obs_sha_for_approval,
                 "work_sha256": work_sha256,
                 "approved_by": human_actor,
                 "approved_at": now.isoformat(),
@@ -3926,6 +4370,7 @@ class StagingPromotionService:
         woo_client: Any = None,
         health_check_fn: Any = None,
         canary_paths: list[str] | None = None,
+        post_deploy_probe: dict[str, Any] | None = None,
     ) -> WpOpsResult:
         """Promote a staging-deployed & human-approved ``wr-*`` to paired production (Oscar-only)."""
         if env_flag("AZOM_WP_DEPLOY_KILL"):
@@ -4019,6 +4464,7 @@ class StagingPromotionService:
                     plan,
                     expected_staging_site_id=staging_site.id,
                     work_sha256=work_sha256,
+                    now=self._now(),
                 )
                 if gate_err is not None:
                     return fail_result(
@@ -4050,9 +4496,36 @@ class StagingPromotionService:
                         root,
                         work_sha256,
                         require_acceptance_criteria=require_acceptance_criteria,
+                        environment="production",
+                        plan_row=plan,
                     )
                 if acc_gate is not None:
                     return acc_gate
+                if not is_mock_mode() or sa.get("staging_observation_sha256") or isinstance(plan.get("mission_contract"), dict):
+                    obs_doc_p, obs_err_p = _load_staging_observation(
+                        root,
+                        work_sha256=work_sha256,
+                        staging_change_id=str(sd.get("change_id") or ""),
+                        staging_site_id=str(sd.get("staging_site_id") or ""),
+                    )
+                    if (
+                        obs_err_p
+                        or (not is_mock_mode() and not sa.get("staging_observation_sha256"))
+                        or not isinstance(obs_doc_p, dict)
+                        or obs_doc_p.get("render_verified") is not True
+                        or obs_doc_p.get("verdict") != "passed"
+                        or (
+                            sa.get("staging_observation_sha256")
+                            and str(obs_doc_p.get("observation_sha256") or "") != str(sa["staging_observation_sha256"])
+                        )
+                    ):
+                        return fail_result(
+                            "StagingRenderVerificationRequired",
+                            f"Staging-observationen matchar inte godkännandet ({obs_err_p or 'drift'}) — kräver ny staging-kontroll.",
+                            executed=False,
+                            plan_id=plan_id,
+                            site_id=prod_site.id,
+                        )
                 global_scope_components = _resolve_plan_global_scope_components(
                     root,
                     plan,
@@ -4498,6 +4971,26 @@ class StagingPromotionService:
                 page_after_sha256=str((draft_page_record or {}).get("after_sha256") or ""),
                 product_results=product_results,
             )
+            post_prod_issues: list[str] = []
+            if prod_readback.get("files_matched") is False:
+                post_prod_issues.append("post_prod_readback_drift")
+            if any(
+                isinstance(cr, dict) and (cr.get("ok") is False or cr.get("fatal_detected"))
+                for cr in canary_results
+            ):
+                post_prod_issues.append("post_prod_canary_failed")
+            if isinstance(post_deploy_probe, dict):
+                if post_deploy_probe.get("timed_out"):
+                    post_prod_issues.append("post_prod_verification_timeout")
+                if post_deploy_probe.get("drift_detected") or post_deploy_probe.get("ok") is False:
+                    post_prod_issues.append("post_prod_render_drift")
+                probe_url = str(post_deploy_probe.get("redirect_url") or "")
+                if probe_url:
+                    probe_host = (urlparse(probe_url).hostname or "").strip().lower()
+                    prod_host_chk = (urlparse(prod_site.canonical_url).hostname or "").strip().lower()
+                    stg_host_chk = (urlparse(staging_site.canonical_url).hostname or "").strip().lower()
+                    if stg_host_chk and probe_host == stg_host_chk and stg_host_chk != prod_host_chk:
+                        post_prod_issues.append("post_prod_redirect_to_staging")
             promotion_record = {
                 "production_site_id": prod_site.id,
                 "staging_site_id": staging_site.id,
@@ -4527,6 +5020,64 @@ class StagingPromotionService:
                 "high_risk_backup_change_id": hr_prod_backup_id,
                 "shared_backup_domain_warning": shared_backup_domain_warning,
             }
+            if post_prod_issues:
+                post_verdict = (
+                    "uncertain"
+                    if "post_prod_verification_timeout" in post_prod_issues
+                    else "failed"
+                )
+                promotion_record["post_deploy_verification"] = {
+                    "verdict": post_verdict,
+                    "issues": post_prod_issues,
+                    "auto_restored": False,
+                    "escalation_target": "oscar",
+                    "verified_at": now.isoformat(),
+                }
+                with self.plans._locks(site_id, plan_id):
+                    plan_post = self.plans._row(site_id, plan_id)
+                    if plan_post is not None:
+                        plan_post["production_promotion"] = promotion_record
+                        if draft_page_record is not None:
+                            plan_post["draft_page"] = draft_page_record
+                        plan_post["status"] = "deploy_verification_failed"
+                        self.plans._replace(plan_post)
+                        write_manifest(workspace_root(self.data_dir, site_id, plan_id), plan_post)
+                log_action(
+                    actor=actor,
+                    action="wp_production_promote_verification_drift",
+                    target="wp_sites",
+                    target_id=prod_site.id,
+                    success=False,
+                    details={
+                        "plan_id": plan_id,
+                        "batch_id": batch_id,
+                        "change_ids": prod_change_ids,
+                        "issues": post_prod_issues,
+                        "auto_restored": False,
+                        "escalation_target": "oscar",
+                    },
+                )
+                return fail_result(
+                    "PostPromotionVerificationFailed",
+                    (
+                        f"Efterkontroll i produktion {prod_site.id} upptäckte avvikelse eller timeout "
+                        f"({', '.join(post_prod_issues)}). Ytterligare skrivningar stoppades och "
+                        "produktionen återställdes INTE automatiskt — eskalera till Oscar med Change Vault-ID."
+                    ),
+                    executed=True,
+                    plan_id=plan_id,
+                    site_id=prod_site.id,
+                    status="deploy_verification_failed",
+                    batch_id=batch_id,
+                    change_id=primary_prod_change_id,
+                    change_ids=prod_change_ids,
+                    auto_restored=False,
+                    rollback_available=True,
+                    escalation_target="oscar",
+                    issues=post_prod_issues,
+                    production_promotion=promotion_record,
+                    live_calls=live_calls,
+                )
 
             with self.plans._locks(site_id, plan_id):
                 plan = self.plans._row(site_id, plan_id)
@@ -4555,6 +5106,7 @@ class StagingPromotionService:
                         plan,
                         expected_staging_site_id=staging_site.id,
                         work_sha256=work_sha256,
+                        now=self._now(),
                     )
                     expires_at = effective_expires_at(plan)
                     if final_gate is not None:
@@ -4699,6 +5251,660 @@ class StagingPromotionService:
             metadata=metadata,
         )
         return str(row["change_id"])
+
+    def get_pending_reviews(
+        self,
+        site_id: str,
+        plan_id: str,
+        *,
+        actor: str,
+    ) -> WpOpsResult:
+        """Inspect phase-split pending & recorded criterion reviews (read-only)."""
+        denied = self._require(actor, Permission.WP_OPS_READ, action="wp_get_pending_reviews")
+        if denied is not None:
+            return denied
+
+        clean_pid = str(plan_id or "").strip()
+        plan = self.plans.get(clean_pid, site_id=site_id)
+        if not isinstance(plan, dict):
+            return fail_result("UnknownPlan", f"Okänd plan: {clean_pid}.", executed=False, plan_id=clean_pid)
+
+        owner_site = str(plan.get("site_id") or site_id or "").strip()
+        work_sha = normalize_sha256(plan.get("work_sha256"))
+        plan_status = str(plan.get("status") or "").strip().lower()
+        try:
+            root = workspace_root(self.data_dir, owner_site, clean_pid)
+        except ReviewError as exc:
+            return fail_result(exc.error_class, exc.error_class, executed=False, plan_id=clean_pid)
+
+        code_files = _collect_workspace_code_files(root / "work")
+        page_draft = _load_page_draft(root / "work")
+        product_edits = _load_product_edits(root / "work")
+        sd = plan.get("staging_deploy") if isinstance(plan.get("staging_deploy"), dict) else {}
+        obs_doc, _obs_err = _load_staging_observation(
+            root,
+            work_sha256=work_sha,
+            staging_change_id=str(sd.get("change_id") or ""),
+            staging_site_id=str(sd.get("staging_site_id") or ""),
+        )
+        eval_phase = (
+            "post_production"
+            if plan_status == "deployed" or isinstance(plan.get("production_promotion"), dict)
+            else ("staging" if sd or plan_status in {"staging_deployed", "staging_approved"} else "pre_staging")
+        )
+        mc = plan.get("mission_contract") if isinstance(plan.get("mission_contract"), dict) else None
+        eval_res = VerificationPolicyService.evaluate(
+            work_sha256=work_sha,
+            workspace_files=code_files,
+            ws_root=root,
+            page_draft=page_draft,
+            product_edits=product_edits,
+            enforce_profile_floor=True,
+            mission_contract=mc,
+            phase=eval_phase,
+            plan_row=plan,
+            staging_observation=obs_doc,
+        )
+        _d, bundle_sha = compute_evidence_digests(root)
+        trusted = load_trusted_criterion_reviews(
+            root,
+            work_sha256=work_sha,
+            contract_sha256=str((mc or {}).get("contract_sha256") or ""),
+            contract_revision=int((mc or {}).get("contract_revision") or 0),
+            evidence_bundle_sha256=bundle_sha,
+            staging_change_id=str(sd.get("change_id") or ""),
+            staging_observation_sha256=str((obs_doc or {}).get("observation_sha256") or ""),
+            plan_row=plan,
+            mission_contract=mc,
+            now_iso=self._now().isoformat(),
+        )
+
+        pending_rows: list[dict[str, Any]] = []
+        for crow in eval_res.get("criteria_results") or ():
+            if not isinstance(crow, dict):
+                continue
+            cname = str(crow.get("criterion") or "")
+            if cname not in MANUAL_ACCEPTANCE_CRITERIA and crow.get("status") not in {
+                "requires_human_review",
+                "rejected",
+                "pending_staging",
+                "pending_post_production",
+            }:
+                continue
+            cphase = criterion_earliest_phase(cname, mission_contract=mc)
+            rec = trusted.get(cname) or {}
+            pending_rows.append(
+                {
+                    "criterion": cname,
+                    "title": MANUAL_ACCEPTANCE_CRITERIA.get(cname, cname),
+                    "earliest_phase": cphase,
+                    "status": str(crow.get("status") or ""),
+                    "ok": bool(crow.get("ok")),
+                    "trusted_decision": str(rec.get("trusted_status") or ""),
+                    "reviewed_by": str(rec.get("reviewed_by") or ""),
+                    "reviewed_at": str(rec.get("reviewed_at") or ""),
+                    "expires_at": str(rec.get("expires_at") or ""),
+                    "invalidation_reason": str(rec.get("invalidation_reason") or ""),
+                    "note": str(rec.get("note") or ""),
+                    "actionable_now": (
+                        (cphase in {"sandbox", "pre_staging"})
+                        or (cphase == "staging" and eval_phase in {"staging", "post_production"})
+                        or (cphase == "post_production" and eval_phase == "post_production")
+                    ),
+                }
+            )
+        return ok_result(
+            f"Granskningskö för {clean_pid} ({len(pending_rows)} kriterier).",
+            plan_id=clean_pid,
+            site_id=owner_site,
+            plan_status=plan_status,
+            evaluation_phase=eval_phase,
+            work_sha256=work_sha,
+            contract_sha256=str((mc or {}).get("contract_sha256") or ""),
+            contract_revision=int((mc or {}).get("contract_revision") or 0),
+            evidence_bundle_sha256=bundle_sha,
+            staging_change_id=str(sd.get("change_id") or ""),
+            staging_observation=obs_doc,
+            pending_reviews=pending_rows,
+            pending_human_review=list(eval_res.get("pending_human_review") or ()),
+            pending_staging_reviews=list(eval_res.get("pending_staging_reviews") or ()),
+            pending_post_production_reviews=list(eval_res.get("pending_post_production_reviews") or ()),
+            criterion_reviews=trusted,
+            allowed_reviewers=["jonatan", "oscar"],
+        )
+
+    @_lock_timeout_guard
+    def record_criterion_review(
+        self,
+        site_id: str,
+        plan_id: str,
+        *,
+        criterion: str,
+        decision: str,
+        work_sha256: str,
+        actor: str,
+        note: str = "",
+        callback_token: str = "",
+    ) -> WpOpsResult:
+        """Record authenticated human approve/reject decision for a specific acceptance criterion."""
+        human_actor, denied = self._require_human_reviewer(
+            actor,
+            action="wp_criterion_review",
+            site_id=site_id,
+            plan_id=plan_id,
+            require_admin=False,
+        )
+        if denied is not None or human_actor is None:
+            return denied or fail_result("AccessDenied", "Saknar behörighet.", executed=False)
+
+        clean_crit = str(criterion or "").strip()
+        clean_dec = str(decision or "").strip().lower()
+        clean_note = " ".join(str(note or "").split())[:300]
+        if clean_crit not in (MANUAL_ACCEPTANCE_CRITERIA | VERIFIABLE_ACCEPTANCE_CRITERIA):
+            return fail_result("UnknownCriterion", f"Okänt kriterium: {clean_crit}.", executed=False)
+        if clean_dec not in {"approved", "rejected"}:
+            return fail_result("InvalidToolArguments", f"Ogiltigt beslut '{decision}'.", executed=False)
+        if contains_real_pii({"note": clean_note}):
+            return fail_result("RealPiiRefused", "Notering får inte innehålla personuppgifter.", executed=False)
+
+        with _hold_promotion_locks(f"plan:{site_id}:{plan_id}"), self.plans._locks(site_id, plan_id):
+            plan = self.plans._row(site_id, plan_id)
+            if plan is None:
+                return fail_result("UnknownPlan", "Okänd plan.", executed=False)
+            blocked = self.plans._fresh(plan, allow_superseded_read=False)
+            if blocked is not None:
+                return blocked
+            plan_work_sha = normalize_sha256(plan.get("work_sha256"))
+            if not plan_work_sha or normalize_sha256(work_sha256) != plan_work_sha:
+                return fail_result("DigestMismatch", "work_sha256 matchar inte arbetsytans aktuella revision.", executed=False)
+
+            try:
+                root = workspace_root(self.data_dir, site_id, plan_id)
+            except ReviewError as exc:
+                return fail_result(exc.error_class, exc.error_class, executed=False)
+
+            mc = plan.get("mission_contract") if isinstance(plan.get("mission_contract"), dict) else None
+            cphase = criterion_earliest_phase(clean_crit, mission_contract=mc)
+            sd = plan.get("staging_deploy") if isinstance(plan.get("staging_deploy"), dict) else {}
+            stg_change_id = str(sd.get("change_id") or "").strip()
+            obs_sha = ""
+            if cphase == "post_production":
+                if str(plan.get("status") or "") not in {"deployed", "verified"}:
+                    return fail_result(
+                        "PostProductionNotReached",
+                        f"Kriteriet '{clean_crit}' kan granskas först efter produktionsdeploy.",
+                        executed=False,
+                        criterion=clean_crit,
+                    )
+            if cphase == "staging":
+                if not stg_change_id or str(plan.get("status") or "") not in {"staging_deployed", "staging_approved"}:
+                    return fail_result(
+                        "StagingNotDeployed",
+                        f"Kriteriet '{clean_crit}' kan inte granskas förrän bygget deployats till staging.",
+                        executed=False,
+                        criterion=clean_crit,
+                    )
+                obs_doc, obs_err = _load_staging_observation(
+                    root,
+                    work_sha256=plan_work_sha,
+                    staging_change_id=stg_change_id,
+                    staging_site_id=str(sd.get("staging_site_id") or ""),
+                )
+                if obs_err or not isinstance(obs_doc, dict) or obs_doc.get("render_verified") is not True or obs_doc.get("verdict") != "passed":
+                    return fail_result(
+                        "StagingRenderVerificationRequired",
+                        f"Kör oberoende staging-verifiering först innan '{clean_crit}' granskas ({obs_err or 'failed'}).",
+                        executed=False,
+                        criterion=clean_crit,
+                    )
+                obs_sha = str(obs_doc.get("observation_sha256") or "")
+
+            _d, bundle_sha = compute_evidence_digests(root)
+            contract_sha = str((mc or {}).get("contract_sha256") or "")
+            contract_rev = int((mc or {}).get("contract_revision") or 0)
+
+            existing = dict(plan.get("criterion_reviews") or {}) if isinstance(plan.get("criterion_reviews"), dict) else {}
+            prev_rec = existing.get(clean_crit) if isinstance(existing.get(clean_crit), dict) else None
+            now = self._now()
+            if callback_token:
+                # Replay protection is scoped to the same revision/decision: a
+                # re-rendered button for a NEW work revision must not stay locked
+                # out forever by the static callback token of the old revision.
+                for h in plan.get("criterion_review_history") or ():
+                    if not isinstance(h, dict) or not h.get("callback_token"):
+                        continue
+                    if (
+                        str(h.get("callback_token") or "") == callback_token
+                        and normalize_sha256(h.get("work_sha256")) == plan_work_sha
+                        and str(h.get("criterion") or "") == clean_crit
+                        and str(h.get("decision") or "") == clean_dec
+                    ):
+                        return fail_result(
+                            "ReplayRejected",
+                            "Knapptryckningen har redan förbrukats (anti-replay).",
+                            executed=False,
+                            criterion=clean_crit,
+                        )
+            if isinstance(prev_rec, dict) and (
+                str(prev_rec.get("decision") or "") == clean_dec
+                and normalize_sha256(prev_rec.get("work_sha256")) == plan_work_sha
+                and str(prev_rec.get("contract_sha256") or "") == contract_sha
+                and str(prev_rec.get("evidence_bundle_sha256") or "") == bundle_sha
+                and (cphase != "staging" or (str(prev_rec.get("staging_change_id") or "") == stg_change_id and str(prev_rec.get("staging_observation_sha256") or "") == obs_sha))
+            ):
+                exp_prev = prev_rec.get("expires_at")
+                if exp_prev and now.isoformat() < str(exp_prev):
+                    return fail_result(
+                        "DuplicateCriterionDecision",
+                        f"Samma beslut ({clean_dec}) för '{clean_crit}' är redan registrerat för aktuell revision.",
+                        executed=False,
+                        criterion=clean_crit,
+                    )
+
+            rec = {
+                "criterion": clean_crit,
+                "phase": cphase,
+                "site_id": site_id,
+                "plan_id": plan_id,
+                "contract_sha256": contract_sha,
+                "contract_revision": contract_rev,
+                "work_sha256": plan_work_sha,
+                "evidence_bundle_sha256": bundle_sha,
+                "staging_change_id": stg_change_id,
+                "staging_observation_sha256": obs_sha,
+                "decision": clean_dec,
+                "reviewed_by": human_actor,
+                "reviewed_at": now.isoformat(),
+                "expires_at": (now + timedelta(days=7)).isoformat(),
+                "note": clean_note,
+            }
+            existing[clean_crit] = rec
+            plan["criterion_reviews"] = existing
+            hist = list(plan.get("criterion_review_history") or [])
+            hist.append({**rec, "callback_token": str(callback_token or "")[:80]})
+            plan["criterion_review_history"] = hist[-30:]
+
+            # Rejected criterion invalidates prior overall staging sign-off, whereas criterion approval NEVER grants deploy rights!
+            if clean_dec == "rejected" and str(plan.get("status") or "") == "staging_approved":
+                plan["staging_approval"] = None
+                plan["status"] = "staging_deployed" if sd else "tests_failed"
+
+            self.plans._replace(plan)
+            write_manifest(root, plan)
+
+        log_action(
+            actor=human_actor,
+            action="wp_criterion_review",
+            target="wp_sites",
+            target_id=site_id,
+            success=True,
+            details={
+                "plan_id": plan_id,
+                "criterion": clean_crit,
+                "decision": clean_dec,
+                "phase": cphase,
+                "work_sha256": plan_work_sha,
+                "contract_sha256": contract_sha,
+                "staging_observation_sha256": obs_sha,
+                "reviewed_by": human_actor,
+            },
+        )
+        return ok_result(
+            f"Kriterium '{clean_crit}' {('godkänt' if clean_dec == 'approved' else 'avvisat')} av {human_actor} (ger ej egen deploy-rätt).",
+            plan_id=plan_id,
+            site_id=site_id,
+            criterion=clean_crit,
+            decision=clean_dec,
+            phase=cphase,
+            criterion_review=rec,
+            status=str(plan.get("status") or ""),
+            executed=False,
+        )
+
+    def verify_staging_render(
+        self,
+        site_id: str,
+        plan_id: str,
+        *,
+        actor: str,
+        bridge_client: Any = None,
+        woo_client: Any = None,
+        fixture_ids: list[str] | None = None,
+        render_probe: dict[str, Any] | None = None,
+        rendered_samples: dict[str, str] | None = None,
+    ) -> WpOpsResult:
+        """Independently verify deployed staging target (origin, active theme, readback, render, assets & cache) without modifying sandbox artifacts/."""
+        denied = self._require(actor, Permission.WP_OPS_READ, action="wp_verify_staging_render")
+        if denied is not None:
+            return denied
+
+        clean_pid = str(plan_id or "").strip()
+        plan = self.plans.get(clean_pid, site_id=site_id)
+        if not isinstance(plan, dict):
+            return fail_result("UnknownPlan", f"Okänd granskningsplan: {clean_pid}.", executed=False, plan_id=clean_pid)
+
+        owner_site_id = str(plan.get("site_id") or site_id or "").strip()
+        site, prod_site, stg_site, pair_err = self._resolve_pair(owner_site_id)
+        if pair_err is not None or site is None:
+            return pair_err or fail_result("UnknownSite", "Okänd webbplats.", executed=False, site_id=owner_site_id)
+
+        target_staging = stg_site or site
+        sd = plan.get("staging_deploy") if isinstance(plan.get("staging_deploy"), dict) else {}
+        if not sd:
+            return fail_result(
+                "StagingNotDeployed",
+                f"Planen {clean_pid} är ännu inte deployad till staging.",
+                executed=False,
+                plan_id=clean_pid,
+                site_id=owner_site_id,
+            )
+
+        work_sha = normalize_sha256(plan.get("work_sha256"))
+        if str(sd.get("work_sha256") or "") != work_sha:
+            return fail_result(
+                "DigestMismatch",
+                "Staging-deployment matchar inte arbetsytans aktuella revision.",
+                executed=False,
+                plan_id=clean_pid,
+                site_id=owner_site_id,
+            )
+
+        if contains_real_pii({"fixtures": fixture_ids, "probe": render_probe, "samples": rendered_samples}):
+            return fail_result("RealPiiRefused", "Staging-renderverifiering nekas med riktiga personuppgifter.", executed=False, plan_id=clean_pid)
+
+        try:
+            root = workspace_root(self.data_dir, owner_site_id, clean_pid)
+        except ReviewError as exc:
+            return fail_result(exc.error_class, exc.error_class, executed=False, plan_id=clean_pid)
+
+        plan_kind = str(plan.get("kind") or plan.get("component_kind") or "theme")
+        plan_slug = str(plan.get("slug") or plan.get("component_slug") or "")
+        code_ops = [e for e in _diff_ops(root) if e[1] not in _SANDBOX_ONLY_FILES]
+        staging_change_id = str(sd.get("change_id") or "")
+        batch_id = str(sd.get("batch_id") or "")
+
+        blocking: list[str] = []
+        warnings: list[str] = []
+
+        stg_origin = str(target_staging.canonical_url or "").strip()
+        prod_origin = str((prod_site.canonical_url if prod_site else "") or "").strip()
+        stg_host = (urlparse(stg_origin).hostname or "").strip().lower()
+        prod_host = (urlparse(prod_origin).hostname or "").strip().lower()
+        origin_distinct = bool(stg_host and prod_host and (stg_host != prod_host or (is_mock_mode() and target_staging.id != site.id)))
+        if not origin_distinct:
+            blocking.append("origin_matches_production")
+
+        if not is_mock_mode():
+            # Only the paired staging origin may supply live evidence.
+            _mc_probe = plan.get("mission_contract") if isinstance(plan.get("mission_contract"), dict) else None
+            render_probe = _read_staging_render(target_staging, sd, root, mission_contract=_mc_probe)
+            rendered_samples = None
+            fixture_ids = None
+        probe = dict(render_probe) if isinstance(render_probe, dict) else {}
+        samples = dict(rendered_samples) if isinstance(rendered_samples, dict) else {}
+        fixtures = [str(f).strip() for f in (fixture_ids or probe.get("fixture_ids") or ["staging_synthetic_paid_order"]) if str(f).strip()]
+
+        no_prod_redirect = True
+        redirect_url = str(probe.get("redirect_url") or "").strip()
+        if redirect_url:
+            red_host = (urlparse(redirect_url).hostname or "").strip().lower()
+            if prod_host and red_host == prod_host and red_host != stg_host:
+                no_prod_redirect = False
+                blocking.append("redirect_to_production")
+
+        # Bridge health & safety check
+        bc = self._bridge_for(target_staging, bridge_client)
+        reported_theme = str(probe.get("active_theme") or "").strip()
+        if bc is not None:
+            try:
+                h_res = bc.health()
+                if isinstance(h_res, dict):
+                    hh = str(h_res.get("home_host") or "").strip().lower()
+                    if prod_host and hh == prod_host and hh != stg_host:
+                        no_prod_redirect = False
+                        blocking.append("bridge_home_host_is_production")
+                    if not reported_theme and h_res.get("active_theme"):
+                        reported_theme = str(h_res.get("active_theme") or "").strip()
+                    if not is_mock_mode() and plan_kind == "theme" and not reported_theme:
+                        architecture = bc.theme_architecture(include_theme_json=False)
+                        reported_theme = str((architecture.get("theme") or {}).get("stylesheet") or "")
+            except (BridgeError, BridgeHostMismatch, Exception) as exc:
+                blocking.append(f"bridge_health_error:{type(exc).__name__}")
+
+        if not is_mock_mode() and (bc is None or (plan_kind == "theme" and not reported_theme)):
+            blocking.append("staging_identity_unverified")
+        if plan_kind == "theme" and plan_slug and reported_theme and reported_theme != plan_slug:
+            blocking.append(f"wrong_active_theme:{reported_theme}")
+
+        # Unavailable synthetic staging fixture blocks check cleanly
+        verdict_unavailable = bool(probe.get("unavailable_fixture")) or ("unavailable" in [f.lower() for f in fixtures])
+        if verdict_unavailable:
+            blocking.append("unavailable_synthetic_fixture")
+
+        # Reject copied sandbox preview HTML
+        copied_rejected = True
+        all_html = "\n".join(
+            [str(probe.get("html") or ""), *[str(v or "") for v in samples.values()]]
+        )
+        if (
+            probe.get("evidence_source") in {"sandbox_runtime", "sandbox_preview"}
+            or "data-azom-sandbox-preview" in all_html
+            or "azom-sandbox-preview" in all_html
+            or "127.0.0.1:" in all_html
+        ):
+            copied_rejected = False
+            blocking.append("copied_sandbox_preview_rejected")
+
+        # Fresh product re-read: stored deploy-time rows alone never attest
+        # that the staging products still carry the approved fields.
+        fresh_product_rows = list(sd.get("product_results") or [])
+        product_readback: dict[str, Any] | None = None
+        if fresh_product_rows:
+            prod_blocking: list[str] = []
+            checked_products = 0
+            should_read_woo = (
+                woo_client is not None or self.woo_client_factory is not None or not is_mock_mode()
+            )
+            woo_ver: Any = None
+            if should_read_woo:
+                try:
+                    woo_ver = self._woo_for(target_staging, override=woo_client)
+                except Exception as exc:
+                    _LOG.debug("Staging product re-read client failed: %s", type(exc).__name__)
+                    woo_ver = None
+            if woo_ver is None and should_read_woo:
+                prod_blocking.append("staging_product_readback_unavailable")
+            elif woo_ver is not None:
+                fresh_rows: list[dict[str, Any]] = []
+                for erow in fresh_product_rows:
+                    if not isinstance(erow, dict):
+                        continue
+                    pid = str(erow.get("product_id") or "").strip()
+                    expected_after = erow.get("after_subset")
+                    if not pid:
+                        continue
+                    checked_products += 1
+                    if erow.get("verified") is False or not isinstance(expected_after, dict) or not expected_after:
+                        prod_blocking.append(f"staging_product_unverified:{pid}")
+                        fresh_rows.append(erow)
+                        continue
+                    try:
+                        actual_prod = woo_ver.get_product(pid)
+                    except Exception:
+                        prod_blocking.append(f"staging_product_unreadable:{pid}")
+                        fresh_rows.append(erow)
+                        continue
+                    bad_fields = verify_product_fields(expected_after, actual_prod)
+                    if bad_fields:
+                        prod_blocking.append(
+                            f"staging_product_mismatch:{pid}:{','.join(bad_fields)}"
+                        )
+                    fresh_rows.append(erow)
+                fresh_product_rows = fresh_rows
+            product_readback = {
+                "checked_count": checked_products,
+                "ok": not prod_blocking,
+                "blocking_reasons": prod_blocking,
+            }
+            blocking.extend(prod_blocking)
+
+        # Readback check against staging mirror
+        readback = _collect_bridge_readback_verification(
+            target_staging,
+            bc,
+            code_ops,
+            component_kind=plan_kind,
+            component_slug=plan_slug,
+            page_after_sha256=str(sd.get("staging_page_after_sha256") or ""),
+            product_results=fresh_product_rows,
+        )
+        readback_matched = readback.get("files_matched") is not False
+        if not is_mock_mode() and code_ops:
+            readback_matched = readback.get("files_matched") is True and readback.get("files_checked") == len(code_ops)
+        if not readback_matched:
+            blocking.append("staging_readback_mismatch")
+        probe_work_sha = str(probe.get("deployed_work_sha256") or "").strip()
+        if probe_work_sha and normalize_sha256(probe_work_sha) != work_sha:
+            readback_matched = False
+            blocking.append("deployed_revision_mismatch")
+
+        # Stale cache, missing assets, unchanged default template checks
+        stale_cache = bool(probe.get("stale_cache"))
+        if stale_cache:
+            blocking.append("stale_staging_cache")
+        missing_assets = [str(a).strip() for a in (probe.get("missing_assets") or ()) if str(a).strip()]
+        if missing_assets:
+            blocking.append("missing_staging_assets")
+        unchanged_default = bool(probe.get("unchanged_default_template"))
+        if not unchanged_default and probe.get("html") and code_ops:
+            for _op, rel, _new_b, _in_b in code_ops:
+                base_f = root / "base" / rel
+                work_f = root / "work" / rel
+                if base_f.is_file() and work_f.is_file():
+                    base_txt = base_f.read_text(encoding="utf-8", errors="replace").strip()
+                    work_txt = work_f.read_text(encoding="utf-8", errors="replace").strip()
+                    if base_txt and work_txt != base_txt and base_txt == str(probe["html"]).strip():
+                        unchanged_default = True
+                        break
+        if unchanged_default:
+            blocking.append("unchanged_default_template")
+        if probe.get("ok") is False and not blocking:
+            blocking.append(str(probe.get("reason") or "staging_render_probe_failed"))
+
+        verdict = "unavailable" if verdict_unavailable else ("passed" if not blocking else "failed")
+        mc = plan.get("mission_contract") if isinstance(plan.get("mission_contract"), dict) else {}
+        now_iso = self._now().isoformat()
+        with self.plans._locks(owner_site_id, clean_pid):
+            fresh_p = self.plans._row(owner_site_id, clean_pid)
+            if not isinstance(fresh_p, dict) or (
+                fresh_p.get("work_sha256") != work_sha
+                or (fresh_p.get("staging_deploy") or {}).get("change_id") != staging_change_id
+                or fresh_p.get("mission_contract") != plan.get("mission_contract")
+            ):
+                return fail_result("DigestMismatch", "Planen ändrades under kontrollen.", executed=False)
+            obs_doc = _write_staging_observation(
+                root,
+                {
+                    "site_id": owner_site_id,
+                    "staging_site_id": target_staging.id,
+                    "production_site_id": prod_site.id if prod_site else owner_site_id,
+                    "plan_id": clean_pid,
+                    "work_sha256": work_sha,
+                    "contract_sha256": str(mc.get("contract_sha256") or ""),
+                    "contract_revision": int(mc.get("contract_revision") or 0),
+                    "staging_change_id": staging_change_id,
+                    "batch_id": batch_id,
+                    "staging_origin": stg_origin,
+                    "production_origin": prod_origin,
+                    "origin_distinct": origin_distinct,
+                    "no_prod_redirect": no_prod_redirect,
+                    "active_theme": reported_theme or plan_slug,
+                    "renderer": str(mc.get("renderer") or "classic"),
+                    "target_ids": list(probe.get("target_ids") or [str(r.get("product_id")) for r in (sd.get("product_results") or []) if isinstance(r, dict) and r.get("product_id")]),
+                    "fixture_ids": fixtures,
+                    "readback_matched": readback_matched,
+                    "product_readback": product_readback,
+                    "stale_cache_detected": stale_cache,
+                    "missing_assets": missing_assets,
+                    "unchanged_default_template": unchanged_default,
+                    "copied_sandbox_preview_rejected": copied_rejected,
+                    "source_mode": "mock" if is_mock_mode() else "live",
+                    "render_sha256": normalize_sha256(probe.get("render_sha256")),
+                    "render_verified": verdict == "passed",
+                    "verdict": verdict,
+                    "blocking_reasons": list(dict.fromkeys(blocking)),
+                    "warnings": warnings,
+                    "verified_at": now_iso,
+                    "verified_by": actor,
+                    "evidence_source": "independent_staging_observation",
+                },
+            )
+
+            fresh_p["staging_render_verification"] = {
+                "verdict": obs_doc["verdict"],
+                "render_verified": obs_doc["render_verified"],
+                "observation_sha256": obs_doc["observation_sha256"],
+                "staging_change_id": staging_change_id,
+                "blocking_reasons": obs_doc["blocking_reasons"],
+                "verified_at": now_iso,
+            }
+            approved_observation = (fresh_p.get("staging_approval") or {}).get("staging_observation_sha256")
+            # Only a human reviewer's re-verification may invalidate a human
+            # staging approval; an agent-triggered failed probe is recorded but
+            # promotion re-checks the observation sha before any prod write.
+            _verify_actor_obj = resolve_actor(actor)
+            _verify_is_human = (
+                str(getattr(_verify_actor_obj, "name", "") or "").strip().lower() not in {"", "agent"}
+                and str(getattr(_verify_actor_obj, "role", "") or "").strip().lower() != "operator"
+            )
+            if (
+                _verify_is_human
+                and fresh_p.get("status") == "staging_approved"
+                and (verdict != "passed" or approved_observation != obs_doc["observation_sha256"])
+            ):
+                hist = list(fresh_p.get("staging_history") or [])
+                hist.append(
+                    {
+                        "invalidated_at": now_iso,
+                        "reason": "staging_render_verification_failed" if verdict != "passed" else "staging_observation_replaced",
+                        "staging_approval": fresh_p.get("staging_approval"),
+                    }
+                )
+                fresh_p["staging_history"] = hist[-20:]
+                fresh_p["staging_approval"] = None
+                fresh_p["status"] = "staging_deployed"
+            self.plans._replace(fresh_p)
+            write_manifest(root, fresh_p)
+
+        log_action(
+            actor=actor,
+            action="wp_verify_staging_render",
+            target="wp_sites",
+            target_id=target_staging.id,
+            success=(verdict == "passed"),
+            details={
+                "plan_id": clean_pid,
+                "staging_site_id": target_staging.id,
+                "verdict": verdict,
+                "observation_sha256": obs_doc["observation_sha256"],
+                "blocking_reasons": blocking,
+            },
+        )
+        msg = (
+            f"Oberoende staging-verifiering ({target_staging.id}): godkänd."
+            if verdict == "passed"
+            else f"Oberoende staging-verifiering ({target_staging.id}): {verdict} ({', '.join(blocking)})."
+        )
+        return WpOpsResult(
+            ok=(verdict == "passed"),
+            message=msg,
+            data={
+                "ok": verdict == "passed",
+                "passed": verdict == "passed",
+                "error_class": blocking[0] if blocking else "",
+                **obs_doc,
+            },
+        )
 
     def verify_deployment(
         self,
@@ -5092,6 +6298,60 @@ class StagingPromotionService:
                 "mismatches": prod_mismatches,
             }
 
+        # Fresh file readback: the Change Vault record alone never attests
+        # that deployed code is still on the target. Re-read every changed
+        # file through the bridge and compare SHA-256 against the workspace.
+        file_verification: dict[str, Any] | None = None
+        try:
+            _vroot = workspace_root(self.data_dir, owner_site_id, clean_pid)
+            _vcode_ops = [e for e in _diff_ops(_vroot) if e[1] not in _SANDBOX_ONLY_FILES]
+        except Exception as exc:
+            _LOG.debug("verify_deployment file readback setup failed: %s", type(exc).__name__)
+            _vcode_ops = []
+        _expected_file_checks = sum(1 for _op, _rel, _nb, _ib in _vcode_ops if _op != "delete" and _nb is not None)
+        if _vcode_ops and resolved_target == "production":
+            if bc is None:
+                file_verification = {
+                    "checked_count": 0,
+                    "expected_count": _expected_file_checks,
+                    "ok": False,
+                    "mismatched_paths": [],
+                    "reason": "bridge_unavailable",
+                }
+                issues.append("Filåterläsning saknas (Bridge ej tillgänglig) — kan inte bekräfta att koden finns kvar.")
+            else:
+                _vreadback = _collect_bridge_readback_verification(
+                    target_site,
+                    bc,
+                    _vcode_ops,
+                    component_kind=str(plan.get("component_kind") or plan.get("kind") or ""),
+                    component_slug=str(plan.get("component_slug") or plan.get("slug") or ""),
+                    page_after_sha256=str(deploy_meta.get("staging_page_after_sha256") or ""),
+                    product_results=list(deploy_meta.get("product_results") or []),
+                )
+                _mismatched_paths = [
+                    str(item.get("path") or "")
+                    for item in (_vreadback.get("checked_files") or [])
+                    if isinstance(item, dict) and item.get("matched") is not True
+                ]
+                _files_ok = bool(
+                    _vreadback.get("files_matched") is True
+                    and int(_vreadback.get("files_checked") or 0) == _expected_file_checks
+                    and not _mismatched_paths
+                )
+                file_verification = {
+                    "checked_count": int(_vreadback.get("files_checked") or 0),
+                    "expected_count": _expected_file_checks,
+                    "ok": _files_ok,
+                    "mismatched_paths": _mismatched_paths,
+                    "bundle_sha256": str(_vreadback.get("bundle_sha256") or ""),
+                }
+                if not _files_ok:
+                    _drift_label = ", ".join(_mismatched_paths) or "ofullständig återläsning"
+                    issues.append(
+                        f"Kodavvikelse efter deploy ({_drift_label}) — filerna på {target_site.id} matchar inte godkänd revision."
+                    )
+
         verdict = "failed" if issues else ("warn" if warnings else "passed")
         verified_at = self._now().isoformat()
         verification_stages = {
@@ -5099,6 +6359,7 @@ class StagingPromotionService:
             "change_persisted": bool(
                 snapshot_recorded
                 and (product_verification is None or product_verification.get("ok") is True)
+                and (file_verification is None or file_verification.get("ok") is True)
             ),
             "result_verified": verdict == "passed",
         }
@@ -5119,13 +6380,47 @@ class StagingPromotionService:
             "change_ids": all_change_ids,
             "snapshot_recorded": snapshot_recorded,
             "product_verification": product_verification,
+            "file_verification": file_verification,
             "verification_stages": verification_stages,
             "verified_at": verified_at,
             "verified_by": str(actor or ""),
         }
+        staging_render_info: dict[str, Any] | None = None
+        if resolved_target == "staging":
+            try:
+                _obs, _obs_err = _load_staging_observation(
+                    workspace_root(self.data_dir, owner_site_id, clean_pid),
+                    work_sha256=normalize_sha256(plan.get("work_sha256")),
+                    staging_change_id=change_id,
+                    staging_site_id=target_site.id,
+                )
+                if isinstance(_obs, dict):
+                    staging_render_info = {
+                        "verdict": _obs.get("verdict"),
+                        "render_verified": bool(_obs.get("render_verified")),
+                        "observation_sha256": _obs.get("observation_sha256"),
+                        "evidence_source": _obs.get("evidence_source"),
+                        "blocking_reasons": list(_obs.get("blocking_reasons") or ()),
+                    }
+                elif _obs_err:
+                    staging_render_info = {"verdict": "missing_or_stale", "render_verified": False, "error": _obs_err}
+            except Exception:
+                staging_render_info = None
         try:
-            fresh_plan = self.plans.get(clean_pid, site_id=owner_site_id)
-            if isinstance(fresh_plan, dict):
+            with self.plans._locks(owner_site_id, clean_pid):
+                fresh_plan = self.plans._row(owner_site_id, clean_pid)
+                key = "production_promotion" if resolved_target == "production" else "staging_deploy"
+                if (
+                    not isinstance(fresh_plan, dict)
+                    or fresh_plan.get("work_sha256") != plan.get("work_sha256")
+                    or (fresh_plan.get(key) or {}) != deploy_meta
+                ):
+                    return fail_result(
+                        "DeploymentChanged", "Deployen ändrades under kontrollen. Verifiera aktuell version igen.",
+                        executed=False, plan_id=clean_pid, site_id=owner_site_id,
+                    )
+                if resolved_target == "production":
+                    fresh_plan["production_verification"] = ver_summary
                 fresh_plan["last_post_deploy_verification"] = ver_summary
                 self.plans._replace(fresh_plan)
                 write_manifest(workspace_root(self.data_dir, owner_site_id, clean_pid), fresh_plan)
@@ -5171,6 +6466,7 @@ class StagingPromotionService:
                 "change_ids": all_change_ids,
                 "snapshot_recorded": snapshot_recorded,
                 "product_verification": product_verification,
+                "file_verification": file_verification,
                 "verification_stages": verification_stages,
                 "artifact_kinds": artifact_kinds,
                 "bridge_ok": bridge_ok,
@@ -5195,6 +6491,7 @@ class StagingPromotionService:
                 "warnings": warnings,
                 "verified_at": verified_at,
                 "verified_by": str(actor or ""),
+                "staging_render_verification": staging_render_info or plan.get("staging_render_verification"),
                 "live_calls": live_calls,
             },
         )

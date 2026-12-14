@@ -40,8 +40,8 @@ Krävs:
 
 - `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAIL_FROM`
 - SMTP: `SMTP_HOST`, `SMTP_PORT`, `SMTP_USE_TLS` / `SMTP_USE_SSL`
-- IMAP: `IMAP_HOST`, `IMAP_PORT`, `IMAP_USE_SSL`  
-  eller POP3: `POP3_HOST`, `POP3_PORT`, `POP3_USE_SSL`
+- IMAP: `IMAP_HOST`, `IMAP_PORT`, `IMAP_USE_SSL` (använder stabila `UID` + `UIDVALIDITY`-prefix i `fetch` och kontrollerar epok i `mark_read`)
+- POP3: `POP3_HOST`, `POP3_PORT`, `POP3_USE_SSL` (beständig `UIDL`-kö som hämtar äldsta olästa först, aldrig raderar mail från servern, och exponerar `queue_status()`)
 
 ### `gmail`
 

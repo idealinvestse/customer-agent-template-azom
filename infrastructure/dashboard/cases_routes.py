@@ -237,8 +237,41 @@ def register_cases_routes(app: Flask) -> None:
                         category=str(filt.get("category") or "") or None,
                         suggest_only=bool(filt.get("suggest_only")),
                     )
+                expected_draft_sha256 = (
+                    request.form.get("expected_draft_sha256") or ""
+                ).strip() or None
+                has_inbound_pin = "expected_inbound_id" in request.form
+                expected_inbound_id = (
+                    str(request.form.get("expected_inbound_id") or "").strip()
+                    if has_inbound_pin
+                    else None
+                )
+                expected_recipient = (
+                    request.form.get("expected_recipient") or ""
+                ).strip() or None
+                expected_mailbox_id = (
+                    request.form.get("expected_mailbox_id") or ""
+                ).strip() or None
+                approval_nonce = (
+                    request.form.get("approval_nonce") or ""
+                ).strip() or None
+                has_pin = bool(
+                    expected_draft_sha256
+                    or has_inbound_pin
+                    or expected_recipient
+                    or expected_mailbox_id
+                    or approval_nonce
+                )
                 result = svc.approve_and_send(
-                    case_id, actor=g.actor["name"], body_override=body
+                    case_id,
+                    actor=g.actor["name"],
+                    body_override=body,
+                    expected_draft_sha256=expected_draft_sha256,
+                    expected_inbound_id=expected_inbound_id,
+                    expected_recipient=expected_recipient,
+                    expected_mailbox_id=expected_mailbox_id,
+                    approval_nonce=approval_nonce,
+                    require_snapshot=has_pin,
                 )
                 if result.ok:
                     _flash("Skickat", "ok")
@@ -424,6 +457,11 @@ def register_cases_routes(app: Flask) -> None:
         except Exception as exc:
             _log.warning("Failed to load linked research jobs for case %s: %s", case.id, type(exc).__name__)
             case_research_jobs = []
+        approval_snap = None
+        if case.status in ("open", "escalated") and (case.draft_reply or "").strip():
+            approval_snap = svc.store.record_approval_snapshot(
+                case.id, actor=g.actor["name"], ttl_seconds=1800
+            )
         return render_template(
             "case_detail.html",
             **_dashboard_context(
@@ -441,5 +479,18 @@ def register_cases_routes(app: Flask) -> None:
                 categories=_known_categories(),
                 case_research_jobs=case_research_jobs,
                 case_research_query=_safe_case_research_query(case),
+                approval_draft_sha256=(
+                    approval_snap["draft_sha256"] if approval_snap else ""
+                ),
+                approval_inbound_id=(
+                    approval_snap["inbound_id"] if approval_snap else ""
+                ),
+                approval_nonce=approval_snap["nonce"] if approval_snap else "",
+                approval_recipient=(
+                    approval_snap["recipient"] if approval_snap else ""
+                ),
+                approval_mailbox_id=(
+                    approval_snap["mailbox_id"] if approval_snap else ""
+                ),
             ),
         )

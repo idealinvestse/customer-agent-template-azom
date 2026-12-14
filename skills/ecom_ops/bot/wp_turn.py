@@ -19,6 +19,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from ecom_ops.bot import wp_session
@@ -1046,6 +1047,59 @@ class WpTurnState:
     force_wp_continuation: bool = False
     sticky_active_review: bool = False
     last_action_outcome: dict[str, Any] | None = None
+    mission_contract: dict[str, Any] | None = None
+
+
+def _mission_model_extract_fn() -> Callable[[str], Mapping[str, Any]]:
+    """Stage-1 MissionContract extraction via the model router (subscription routes only).
+
+    Raises when no zero-cost subscription route is preferred so callers report
+    the route as unavailable instead of silently claiming deterministic success.
+    """
+
+    def _extract(text: str) -> Mapping[str, Any]:
+        from ecom_ops.bot.dialog_state import _SUBSCRIPTION_ONLY_ROUTES
+        from ecom_ops.model_router import get_model_router
+        from ecom_ops.model_router.base import ModelRequest
+        from ecom_ops.wp_ops.mission_contract import MISSION_REQUIREMENT_CATALOG
+
+        router = get_model_router()
+        pref = str(router.preferred_route_id() or "").strip().lower()
+        if pref not in _SUBSCRIPTION_ONLY_ROUTES:
+            raise RuntimeError("no_subscription_route")
+        catalog_ids = ", ".join(sorted(MISSION_REQUIREMENT_CATALOG))
+        req = ModelRequest(
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "Extract WordPress/WooCommerce mission requirement ids from the user request. "
+                        f"Choose only from: {catalog_ids}. "
+                        'Reply ONLY with JSON: {"requirement_ids": ["<id>", ...]}.'
+                    ),
+                },
+                {"role": "user", "content": str(text or "")[:240]},
+            ],
+            max_output_tokens=200,
+            temperature=0.0,
+            timeout=6,
+            profile_id="chat_fast_tools",
+            untrusted_data_isolation=True,
+        )
+        complete_route = getattr(router, "complete_route", None)
+        res = complete_route(pref, req, bypass_breaker=False) if callable(complete_route) else router.complete(req)
+        if float(getattr(res, "cost_usd", 0.0) or 0.0) > 0.0:
+            raise RuntimeError("non_subscription_cost")
+        res_route = str(getattr(res, "route_id", "") or "").strip().lower()
+        if res_route and res_route not in _SUBSCRIPTION_ONLY_ROUTES:
+            raise RuntimeError("non_subscription_route")
+        raw = re.sub(r"```(?:json)?", "", str(getattr(res, "content", "") or "")).strip()
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise RuntimeError("invalid_extract_json")
+        return parsed
+
+    return _extract
 
 
 def prepare_wp_turn(
@@ -1472,6 +1526,91 @@ def prepare_wp_turn(
     if not site_id and last_action_outcome and last_action_outcome.get("site_id"):
         site_id = str(last_action_outcome["site_id"])
 
+    mission_contract: dict[str, Any] | None = None
+    chat_binding_val = f"{channel}:{conversation_id}" if (channel and conversation_id) else ""
+    active_pid = (
+        str(
+            (prior_active_review.get("latest_plan_id") if isinstance(prior_active_review, dict) else "")
+            or (pending_wp_task.get("plan_id") if isinstance(pending_wp_task, dict) else "")
+            or ""
+        ).strip()
+        if not site_switch and not is_new_page_request and not review_locked
+        else ""
+    )
+    if (
+        site_id
+        and not non_wp_override
+        and (
+            is_wp_continuation
+            or prompt_mode == "chat_wp_file"
+            or has_wp_code_intent
+            or is_new_page_request
+            or active_review_followup
+            or sticky_active_review
+            or has_editable_review
+        )
+    ):
+        try:
+            from ecom_ops.wp_ops.mission_contract import (
+                merge_mission_update,
+                propose_mission_contract,
+            )
+            from ecom_ops.wp_ops.review.plans import ReviewPlans
+
+            is_pure_continue = bool(WP_AFFIRMATIVE_CONTINUE_RE.fullmatch(user_message or ""))
+            # Turn-2 clarify answers carry Turn-1 requirements in the clarification
+            # context (original request + picks); never drop them from the contract.
+            _mc_text = "\n".join(
+                part for part in (clarification_clean, str(user_message or "")) if str(part or "").strip()
+            )
+            if active_pid:
+                plans_svc = ReviewPlans()
+                existing_row = plans_svc.get(active_pid, site_id=site_id)
+                if isinstance(existing_row, dict) and isinstance(existing_row.get("mission_contract"), dict):
+                    if is_pure_continue:
+                        mission_contract = existing_row["mission_contract"]
+                    else:
+                        merged = merge_mission_update(
+                            existing_row["mission_contract"],
+                            _mc_text,
+                            actor=actor,
+                            channel=channel,
+                            site_id=site_id,
+                            from_user=True,
+                        )
+                        if merged.get("contract_sha256") != existing_row["mission_contract"].get("contract_sha256"):
+                            bind_res = plans_svc.bind_mission_contract(
+                                site_id,
+                                active_pid,
+                                merged,
+                                actor=actor,
+                                chat_binding=chat_binding_val,
+                            )
+                            mission_contract = (bind_res.data or {}).get("mission_contract") if bind_res.ok else existing_row["mission_contract"]
+                        else:
+                            mission_contract = existing_row["mission_contract"]
+            if mission_contract is None and _mc_text.strip() and not is_pure_continue:
+                mission_contract = propose_mission_contract(
+                    _mc_text,
+                    site_id=site_id,
+                    plan_id=active_pid,
+                    actor=actor,
+                    channel=channel or "telegram",
+                    model_extract_fn=_mission_model_extract_fn(),
+                )
+                if active_pid:
+                    bind_res = ReviewPlans().bind_mission_contract(
+                        site_id,
+                        active_pid,
+                        mission_contract,
+                        actor=actor,
+                        chat_binding=chat_binding_val,
+                    )
+                    if bind_res.ok and isinstance((bind_res.data or {}).get("mission_contract"), dict):
+                        mission_contract = bind_res.data["mission_contract"]
+        except Exception as exc:
+            log.debug("MissionContract proposal skipped (%s)", type(exc).__name__)
+
     return WpTurnState(
         wp_ops_context=wp_ops_context,
         has_wp_site_context=has_wp_site_context,
@@ -1504,6 +1643,7 @@ def prepare_wp_turn(
         force_wp_continuation=force_wp_continuation,
         sticky_active_review=sticky_active_review,
         last_action_outcome=last_action_outcome,
+        mission_contract=mission_contract,
     )
 
 
@@ -1648,6 +1788,44 @@ def append_wp_context_blocks(tool_block: str, state: WpTurnState) -> str:
                     ckpt_bits.append("unlocked_capabilities=" + ",".join(clean_caps))
             if ptask.get("partial_batch_id"):
                 ckpt_bits.append(f"partial_batch_id={ptask['partial_batch_id']}")
+            resume_pid = str(ptask.get("plan_id") or "").strip()
+            resume_site = str(ptask.get("site_id") or state.site_id or "").strip()
+            if resume_pid and resume_site:
+                try:
+                    from ecom_ops.wp_ops.mission_planner import MissionStepPlanner
+                    from ecom_ops.wp_ops.review.plans import ReviewPlans
+                    from ecom_ops.wp_ops.review.workspace_io import workspace_root
+
+                    plans_mgr = ReviewPlans()
+                    row = plans_mgr.get(resume_pid, site_id=resume_site)
+                    ws_raw = row.get("workspace_dir") if isinstance(row, dict) else None
+                    ws_dir = (
+                        Path(ws_raw)
+                        if isinstance(ws_raw, str) and ws_raw.strip() and Path(ws_raw).is_dir()
+                        else workspace_root(plans_mgr.store.data_dir, resume_site, resume_pid)
+                    )
+                    if ws_dir.is_dir():
+                        planner = MissionStepPlanner.load_or_build(
+                            ws_dir,
+                            plan_id=resume_pid,
+                            site_id=resume_site,
+                            mission_contract=getattr(state, "mission_contract", None),
+                            work_sha256=str(row.get("work_sha256") or "") if isinstance(row, dict) else "",
+                        )
+                        guide = planner.next_guidance(
+                            actor="agent",
+                            site_id=resume_site,
+                            phase="verification",
+                            remaining_calls=8,
+                        )
+                        unmet = guide.get("unmet_requirements") or []
+                        cands = guide.get("candidate_tools") or []
+                        if unmet:
+                            ckpt_bits.append("unmet_requirements=" + ",".join(str(u) for u in unmet[:6]))
+                        if cands:
+                            ckpt_bits.append("next_candidate_tools=" + ",".join(str(c) for c in cands[:4]))
+                except Exception as exc:
+                    log.debug("Resume planner context load skipped (%s)", type(exc).__name__)
         elif state.site_id:
             cont_bits.append(f"site_id={state.site_id}")
         cont_ctx = f" ({', '.join(cont_bits)})" if cont_bits else ""
@@ -1786,6 +1964,24 @@ def append_wp_context_blocks(tool_block: str, state: WpTurnState) -> str:
         else:
             act_note = f"Senaste knappåtgärd i chatten lyckades ({act_name}{pid_part}): {act_msg}."
         tool_block = f"{tool_block}\n\n{act_note}".strip() if tool_block else act_note
+    mc = getattr(state, "mission_contract", None)
+    if isinstance(mc, dict) and mc.get("requirements"):
+        req_labels = ", ".join(
+            str(r.get("requirement_id") or "")
+            for r in (mc.get("requirements") or ())[:6]
+            if isinstance(r, dict)
+        )
+        amb = mc.get("ambiguity") if isinstance(mc.get("ambiguity"), dict) else {}
+        amb_txt = (
+            f" Förtydligande behövs: {amb['question_sv']} (fortsätt säker läsinspektion under tiden)."
+            if amb.get("needs_clarification") and amb.get("question_sv")
+            else ""
+        )
+        mc_note = (
+            f"Aktivt uppdragskontrakt ({mc.get('target_type')}, rev={mc.get('contract_revision')}, "
+            f"sha={str(mc.get('contract_sha256') or '')[:12]}): {mc.get('summary_sv') or req_labels}.{amb_txt}"
+        )
+        tool_block = f"{tool_block}\n\n{mc_note}".strip() if tool_block else mc_note
     live_plan_id = (
         str((state.active_wp_review_out or {}).get("latest_plan_id") or "").strip()
         or (
@@ -2508,6 +2704,8 @@ def dispatch_wp_tool_loop(
             file_loop_kwargs["task_scratchpad"] = loop_scratchpad
         if vision_capable and accepts_kwarg(run_file_loop_fn, "vision_capable"):
             file_loop_kwargs["vision_capable"] = True
+        if isinstance(getattr(state, "mission_contract", None), dict) and accepts_kwarg(run_file_loop_fn, "mission_contract"):
+            file_loop_kwargs["mission_contract"] = state.mission_contract
         for key, value in {
             "require_action": require_action,
             "require_page_preview": require_page_preview,
@@ -2521,6 +2719,17 @@ def dispatch_wp_tool_loop(
             file_loop_kwargs["read_only_only"] = True
         if read_only_only and accepts_kwarg(run_file_loop_fn, "loop_profile"):
             file_loop_kwargs["loop_profile"] = "wp_file_pre_clarify"
+        if accepts_kwarg(run_file_loop_fn, "complete_final"):
+            _final_extra_tools = {"tools": []} if accepts_kwarg(complete_stream, "tools") else {}
+            file_loop_kwargs["complete_final"] = lambda followup_messages: _silent_complete(
+                followup_messages,
+                timeout=30,
+                max_tokens=file_tokens,
+                temperature=0.1,
+                reasoning_effort="low",
+                profile_id="chat_general",
+                **_final_extra_tools,
+            )
         if accepts_kwarg(run_file_loop_fn, "complete_deep"):
             file_loop_kwargs["complete_deep"] = lambda followup_messages: _silent_complete(
                 followup_messages,

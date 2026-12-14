@@ -15,7 +15,7 @@
   data-status="{{ plan.status if plan else '' }}"
 >
   {% set plan_st_low = (plan.status if plan else '') | lower %}
-  {% set plan_st_tone = 'ok' if plan_st_low in ['tests_passed', 'staged', 'staging_approved', 'deployed', 'applied', 'passed'] else ('error' if plan_st_low in ['failed', 'rejected', 'expired', 'blocked'] else ('warn' if plan_st_low in ['pending', 'production_review', 'staging_deployed'] else 'info')) %}
+  {% set plan_st_tone = 'ok' if plan_st_low in ['tests_passed', 'staged', 'staging_approved', 'deployed', 'applied', 'passed'] else ('error' if plan_st_low in ['failed', 'rejected', 'expired', 'blocked', 'deploy_verification_failed'] else ('warn' if plan_st_low in ['pending', 'production_review', 'staging_deployed'] else 'info')) %}
   {% if plan %}
   {{ ui.breadcrumb([
     {'label': 'Webbplatser', 'href': url_for('wp_sites')},
@@ -187,6 +187,29 @@
         </div>
         {% endif %}
       </dl>
+    </div>
+    {% endif %}
+
+    {% if mission_status_sv and mission_status_sv.get('state') %}
+    <div
+      class="rounded-xl border border-ink-700/80 bg-ink-950/70 px-3.5 py-2.5 text-xs space-y-1.5"
+      data-mission-status-sv="{{ mission_status_sv.get('state') }}"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="font-semibold text-mist-100">{{ mission_status_sv.get('headline_sv') }}</span>
+        {{ ui.status_badge('ok' if mission_status_sv.get('state') in ['ready_for_staging', 'staging_verified', 'approved', 'production_verified'] else 'warn', mission_status_sv.get('state_label_sv') or mission_status_sv.get('state')) }}
+      </div>
+      <div class="text-mist-300">
+        Miljö: <span class="font-mono">{{ mission_status_sv.get('environment_label_sv') }}</span>
+        · Nästa steg: {{ mission_status_sv.get('next_action_sv') }}
+        · Behörig: {{ mission_status_sv.get('authorized_reviewer_sv') }}
+      </div>
+      {% if mission_status_sv.get('verified_items_sv') %}
+      <div class="text-teal-400">Verifierat: {{ mission_status_sv.get('verified_items_sv') | join(' · ') }}</div>
+      {% endif %}
+      {% if mission_status_sv.get('missing_items_sv') %}
+      <div class="text-warn">Återstår / blockerat: {{ mission_status_sv.get('missing_items_sv') | join(' · ') }}</div>
+      {% endif %}
     </div>
     {% endif %}
 
@@ -479,6 +502,64 @@
         </div>
         {% endif %}
       </div>
+
+      {% if staging_observation_summary or pending_criterion_reviews %}
+      <div class="az-subcard space-y-3" data-criterion-reviews-panel="true">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h3 class="text-xs font-semibold uppercase tracking-wider text-mist-200">Acceptanskriterier &amp; oberoende staging-rendering</h3>
+          {% if criterion_evaluation_phase %}
+            {{ ui.status_badge('info', 'fas: ' ~ criterion_evaluation_phase) }}
+          {% endif %}
+        </div>
+
+        {% if staging_observation_summary %}
+        <div class="rounded-lg border border-ink-700/80 bg-ink-950/70 p-2.5 space-y-1 text-xs" data-staging-observation-summary="true" data-staging-render-verdict="{{ staging_observation_summary.verdict or 'missing' }}">
+          <div class="flex flex-wrap items-center gap-1.5">
+            {{ ui.status_badge('ok' if staging_observation_summary.render_verified else 'error', 'Staging-rendering: ' ~ (staging_observation_summary.verdict or 'saknas')) }}
+            {% if staging_observation_summary.active_theme %}
+            <span class="az-badge az-badge-neutral font-mono">tema: {{ staging_observation_summary.active_theme }}</span>
+            {% endif %}
+            {% if staging_observation_summary.evidence_source %}
+            <span class="az-badge az-badge-neutral font-mono">{{ staging_observation_summary.evidence_source }}</span>
+            {% endif %}
+          </div>
+          {% if staging_observation_summary.blocking_reasons %}
+          <div class="text-warn">Blockerad: {{ staging_observation_summary.blocking_reasons | join(', ') }}</div>
+          {% endif %}
+        </div>
+        {% endif %}
+
+        {% if pending_criterion_reviews %}
+        <div class="space-y-2">
+          {% for crit in pending_criterion_reviews %}
+          <div class="rounded-lg border border-ink-700/80 bg-ink-950/60 p-2.5 space-y-2 text-xs" data-criterion-item="{{ crit.criterion }}" data-criterion-status="{{ crit.status }}">
+            <div class="flex flex-wrap items-center justify-between gap-1.5">
+              <div>
+                <span class="font-mono font-semibold text-mist-100">{{ crit.criterion }}</span>
+                <span class="az-badge az-badge-neutral font-mono ml-1">{{ crit.earliest_phase }}</span>
+              </div>
+              {{ ui.status_badge('ok' if crit.ok else ('error' if crit.status == 'rejected' else 'warn'), crit.status) }}
+            </div>
+            {% if crit.title %}<div class="text-mist-300">{{ crit.title }}</div>{% endif %}
+            {% if crit.reviewed_by %}
+            <div class="text-mist-400">Granskad av {{ crit.reviewed_by }}{% if crit.reviewed_at_fmt %} · {{ crit.reviewed_at_fmt }}{% endif %}{% if crit.note %} · "{{ crit.note }}"{% endif %}</div>
+            {% endif %}
+            {% if can_criterion_review and crit.actionable_now %}
+            <form method="post" action="{{ url_for('wp_review_criterion_review', site_id=plan.site_id, plan_id=plan.plan_id) }}" class="flex flex-wrap items-center gap-2 pt-1" data-criterion-review-form="{{ crit.criterion }}">
+              <input type="hidden" name="_csrf" value="{{ csrf_token }}" />
+              <input type="hidden" name="criterion" value="{{ crit.criterion }}" />
+              <input type="hidden" name="work_sha256" value="{{ plan.work_sha256 }}" />
+              <input name="note" type="text" maxlength="300" class="az-input text-xs flex-1 min-w-0" placeholder="Valfri notering..." />
+              <button class="az-btn-primary az-btn-sm" type="submit" name="decision" value="approved" data-criterion-decision="approved">Godkänn</button>
+              <button class="az-btn-secondary az-btn-sm border-warn/40 text-warn hover:bg-warn/10" type="submit" name="decision" value="rejected" data-criterion-decision="rejected">Avvisa</button>
+            </form>
+            {% endif %}
+          </div>
+          {% endfor %}
+        </div>
+        {% endif %}
+      </div>
+      {% endif %}
 
       <!-- Steg 3: Mänsklig kontroll på Staging (Jonatan OCH Oscar) -->
       <div class="az-subcard space-y-3" data-pipeline-step="3" data-step-state="{{ 'done' if step3_done else ('active' if can_staging_review else 'locked') }}">

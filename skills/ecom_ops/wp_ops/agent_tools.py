@@ -544,6 +544,17 @@ class WpAgentTools:
 
     def __init__(self, service: WpOpsService | None = None) -> None:
         self.service = service or WpOpsService()
+        self._active_mission_contract: dict[str, Any] | None = None
+        self._active_chat_binding: str = ""
+
+    def set_mission_context(
+        self,
+        contract: dict[str, Any] | None,
+        *,
+        chat_binding: str = "",
+    ) -> None:
+        self._active_mission_contract = dict(contract) if isinstance(contract, dict) else None
+        self._active_chat_binding = str(chat_binding or "")[:120]
 
     def execute(
         self,
@@ -554,6 +565,8 @@ class WpAgentTools:
         sticky_site_id: str | None = None,
         channel: str = "",
         conversation_id: str = "",
+        mission_contract: dict[str, Any] | None = None,
+        chat_binding: str = "",
     ) -> ToolOutput:
         raw_output = self._execute(
             name,
@@ -562,6 +575,8 @@ class WpAgentTools:
             sticky_site_id=sticky_site_id,
             channel=channel,
             conversation_id=conversation_id,
+            mission_contract=mission_contract,
+            chat_binding=chat_binding,
         )
         spec_for_enrich = TOOL_REGISTRY.get(name)
         output = _enrich_invalid_tool_arguments(
@@ -745,6 +760,8 @@ class WpAgentTools:
         sticky_site_id: str | None = None,
         channel: str = "",
         conversation_id: str = "",
+        mission_contract: dict[str, Any] | None = None,
+        chat_binding: str = "",
     ) -> ToolOutput:
         if not isinstance(arguments, dict):
             return ToolOutput(_error("InvalidToolRequest"))
@@ -759,7 +776,19 @@ class WpAgentTools:
                 sticky_site_id=sticky_site_id,
                 channel=channel,
                 conversation_id=conversation_id,
+                mission_contract=mission_contract,
+                chat_binding=chat_binding,
             )
+        eff_contract = (
+            mission_contract
+            if isinstance(mission_contract, dict)
+            else self._active_mission_contract
+        )
+        eff_binding = (
+            str(chat_binding or "").strip()
+            or self._active_chat_binding
+            or (f"{channel}:{conversation_id}" if (channel and conversation_id) else "")
+        )
         site_url_hint, site_aliases_hint = self._site_url_and_aliases_hint(
             arguments, sticky_site_id=sticky_site_id, actor=actor
         )
@@ -779,6 +808,8 @@ class WpAgentTools:
                 sticky_site_id=sticky_site_id,
                 channel=channel,
                 conversation_id=conversation_id,
+                mission_contract=eff_contract,
+                chat_binding=eff_binding,
             )
             return spec.handler(self, ctx, cleaned_args)
 
@@ -801,6 +832,8 @@ class WpAgentTools:
             sticky_site_id=sticky_site_id,
             channel=channel,
             conversation_id=conversation_id,
+            mission_contract=eff_contract,
+            chat_binding=eff_binding,
         )
         return spec.handler(self, ctx, cleaned_args, site_result=site_result, site_record=site_record)
 
@@ -813,11 +846,23 @@ class WpAgentTools:
         sticky_site_id: str | None,
         channel: str = "",
         conversation_id: str = "",
+        mission_contract: dict[str, Any] | None = None,
+        chat_binding: str = "",
     ) -> ToolOutput:
         spec = TOOL_REGISTRY.get(name)
         if spec is None or not spec.in_file_schemas:
             return ToolOutput(_error("InvalidToolRequest"))
         schema = spec.schema
+        eff_contract = (
+            mission_contract
+            if isinstance(mission_contract, dict)
+            else self._active_mission_contract
+        )
+        eff_binding = (
+            str(chat_binding or "").strip()
+            or self._active_chat_binding
+            or (f"{channel}:{conversation_id}" if (channel and conversation_id) else "")
+        )
         site_url_hint, site_aliases_hint = self._site_url_and_aliases_hint(
             arguments, sticky_site_id=sticky_site_id, actor=actor
         )
@@ -847,6 +892,8 @@ class WpAgentTools:
                 sticky_site_id=sticky_site_id,
                 channel=channel,
                 conversation_id=conversation_id,
+                mission_contract=eff_contract,
+                chat_binding=eff_binding,
             )
             return _enrich_invalid_tool_arguments(name, schema, spec.handler(self, ctx, cleaned_args))
 
@@ -875,6 +922,8 @@ class WpAgentTools:
             sticky_site_id=sticky_site_id,
             channel=channel,
             conversation_id=conversation_id,
+            mission_contract=eff_contract,
+            chat_binding=eff_binding,
         )
         if spec.workspace_tool:
             res_out = spec.handler(self, ctx, cleaned_args, ops=self._review_plans())

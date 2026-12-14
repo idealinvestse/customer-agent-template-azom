@@ -112,6 +112,9 @@ WORKSPACE_SCOPED_READ_TOOLS: frozenset[str] = frozenset(
         "wp_workspace_static_checks",
         "wp_workspace_run_checks",
         "wp_preview_page",
+        "wp_analyze_change_impact",
+        "wp_verify_mission_completion",
+        "wp_get_pending_reviews",
     }
 )
 _LOWER_NORM_ARG_KEYS: frozenset[str] = frozenset(
@@ -248,6 +251,10 @@ def turn_cache_key(
     arguments: Mapping[str, Any] | None,
     *,
     plan_epochs: Mapping[str, int] | None = None,
+    plan_contract_shas: Mapping[str, str] | None = None,
+    plan_work_shas: Mapping[str, str] | None = None,
+    contract_sha256: str = "",
+    work_sha256: str = "",
 ) -> tuple[Any, ...] | None:
     """Build a canonical turn-level cache key supporting live and workspace-epoch-scoped reads."""
     args = dict(arguments) if isinstance(arguments, Mapping) else {}
@@ -262,12 +269,25 @@ def turn_cache_key(
         r_key = read_cache_key(norm_site, args)
         return (name, norm_site, None, 0, r_key) if r_key is not None else None
 
+    # Status can change via another channel without a workspace edit.
+    if name == "wp_workspace_status":
+        return None
+
     if name == "wp_workspace_run_checks" and args.get("force") is True:
         return None
 
     is_live = name in TURN_IMMUTABLE_READ_TOOLS
     is_workspace = name in WORKSPACE_SCOPED_READ_TOOLS
     plan_id: str | None = None
+    # Workspace-scoped reads that also live in the "immutable" set must key on
+    # plan_id (epoch/sha), never on site alone — otherwise one plan's cached
+    # result leaks into another plan's identical query within the same turn.
+    if name in {"wp_search_component", "wp_code_index", "wp_list_component_tree", "wc_template_overrides_audit"}:
+        raw_pid_live = args.get("plan_id")
+        if isinstance(raw_pid_live, str) and raw_pid_live.strip():
+            is_live = False
+            is_workspace = True
+            plan_id = raw_pid_live.strip()
     if name in {"wp_inspect_element", "wp_preview_page"}:
         raw_pid = args.get("plan_id")
         if isinstance(raw_pid, str) and raw_pid.strip():
@@ -286,6 +306,12 @@ def turn_cache_key(
         return None
 
     epoch = int((plan_epochs or {}).get(plan_id, 0)) if plan_id is not None else 0
+    c_sha = str(
+        contract_sha256 or ((plan_contract_shas or {}).get(plan_id, "") if plan_id is not None else "")
+    ).strip().lower()[:16]
+    w_sha = str(
+        work_sha256 or ((plan_work_shas or {}).get(plan_id, "") if plan_id is not None else "")
+    ).strip().lower()[:16]
     norm_items: list[tuple[str, Any]] = []
     for k in sorted(str(key) for key in args):
         if k == "site_id":
@@ -295,6 +321,8 @@ def turn_cache_key(
             return None
         if norm_val is not None:
             norm_items.append((k, norm_val))
+    if c_sha or w_sha:
+        return (name, norm_site, plan_id, epoch, c_sha, w_sha, tuple(norm_items))
     return (name, norm_site, plan_id, epoch, tuple(norm_items))
 
 
@@ -1086,6 +1114,10 @@ class FileLoopState:
     web_cache: dict[tuple[Any, ...], ToolOutput] = field(default_factory=dict)
     turn_cache: dict[tuple[Any, ...], ToolOutput] = field(default_factory=dict)
     plan_epochs: dict[str, int] = field(default_factory=dict)
+    plan_contract_shas: dict[str, str] = field(default_factory=dict)
+    plan_work_shas: dict[str, str] = field(default_factory=dict)
+    mission_verified_plans: set[str] = field(default_factory=set)
+    active_planners: dict[str, Any] = field(default_factory=dict)
     inflight_events: dict[tuple[Any, ...], threading.Event] = field(default_factory=dict)
     patched_plan_id: str | None = None
     preview_ran: bool = False
@@ -1117,6 +1149,8 @@ class FileLoopState:
             return 0
         new_epoch = self.plan_epochs.get(clean, 0) + 1
         self.plan_epochs[clean] = new_epoch
+        self.plan_work_shas.pop(clean, None)
+        self.mission_verified_plans.discard(clean)
         stale_keys = [k for k in self.turn_cache if len(k) >= 3 and k[2] == clean]
         for k in stale_keys:
             self.turn_cache.pop(k, None)

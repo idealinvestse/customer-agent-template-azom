@@ -40,14 +40,14 @@ from ecom_ops.wp_ops.tools.registry import (
 
 
 def test_registry_completeness_and_derived_sets() -> None:
-    assert len(TOOL_REGISTRY) == 112
+    assert len(TOOL_REGISTRY) == 119
     assert len(WP_TOOL_SCHEMAS) == 18
     assert len(WP_TOOL_NAMES) == 18
     assert FILE_TOOL_NAMES == LEGACY_FILE_TOOL_NAMES
     assert len(FILE_TOOL_NAMES) == 16
-    assert len(EXTRA_FILE_TOOLS) == 89
-    assert len(ALL_FILE_TOOLS) == 105
-    assert len(FILE_TOOL_SCHEMAS) == 105
+    assert len(EXTRA_FILE_TOOLS) == 96
+    assert len(ALL_FILE_TOOLS) == 112
+    assert len(FILE_TOOL_SCHEMAS) == 112
     assert WP_TOOL_NAMES | ALL_FILE_TOOLS == frozenset(TOOL_REGISTRY)
     assert ALL_FILE_TOOLS == frozenset(FILE_TOOL_SCHEMAS)
     assert "wp_staging_status" in WP_TOOL_NAMES
@@ -60,10 +60,10 @@ def test_registry_completeness_and_derived_sets() -> None:
     assert len(FE_PLAN_TOOLS) == 1
     assert FE_PLAN_TOOLS == frozenset({"wp_validate_plan"})
     assert len(TOOL_CAPABILITIES["fe_plan"]) == 3
-    assert len(WORKSPACE_TOOLS) == 36
+    assert len(WORKSPACE_TOOLS) == 43
     assert len(WORKSPACE_MUTATING_TOOLS) == 12
-    assert len(READ_ONLY_TOOLS) == 66
-    assert len(PARALLEL_SAFE_TOOLS) == 66
+    assert len(READ_ONLY_TOOLS) == 69
+    assert len(PARALLEL_SAFE_TOOLS) == 69
     artifact_writing_verifiers = {
         "wc_test_purchase_flow",
         "wc_runtime_render_confirmation",
@@ -143,7 +143,12 @@ def test_registry_completeness_and_derived_sets() -> None:
         "wp_seo_autopilot",
     }.issubset(DEEP_PHASE_TOOLS)
     assert "wp_seo_audit" not in DEEP_PHASE_TOOLS
-    assert len(DEEP_PHASE_TOOLS) == 52
+    assert {
+        "wp_analyze_change_impact", "wp_verify_mission_completion", "wc_test_cart_flow",
+        "wc_test_checkout_flow", "wc_test_product_interactions", "wp_get_pending_reviews",
+        "wp_verify_staging_render",
+    } <= DEEP_PHASE_TOOLS
+    assert len(DEEP_PHASE_TOOLS) == 59
     assert set(WP_TOOL_LABELS) == set(TOOL_REGISTRY)
     assert set(WP_TOOL_SHORT_LABELS) == set(TOOL_REGISTRY)
     assert all(WP_TOOL_LABELS[name].strip() for name in TOOL_REGISTRY)
@@ -187,11 +192,11 @@ def test_registry_completeness_and_derived_sets() -> None:
         "wp_i18n_apply_staging",
     }.isdisjoint(READ_ONLY_TOOLS)
 
-    # Capability groups cover all 112 tools without duplicates
+    # Capability groups cover all 119 tools without duplicates
     cap_union: list[str] = []
     for tools_in_group in TOOL_CAPABILITIES.values():
         cap_union.extend(tools_in_group)
-    assert len(cap_union) == len(set(cap_union)) == 112
+    assert len(cap_union) == len(set(cap_union)) == 119
 
     # Upgraded schemas: mu_plugin kind + 7 scaffold templates
     for tool_name in (

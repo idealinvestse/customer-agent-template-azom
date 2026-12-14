@@ -886,7 +886,24 @@ class CaseService:
         *,
         actor: Actor | str | None = None,
         body_override: str | None = None,
+        expected_draft_sha256: str | None = None,
+        expected_inbound_id: str | None = None,
+        expected_recipient: str | None = None,
+        expected_mailbox_id: str | None = None,
+        approval_nonce: str | None = None,
+        require_snapshot: bool = False,
     ) -> CaseActionResult:
         from ecom_ops.cases.approve import approve_and_send as _approve
 
-        return _approve(self, case_id, actor=actor, body_override=body_override)
+        return _approve(
+            self,
+            case_id,
+            actor=actor,
+            body_override=body_override,
+            expected_draft_sha256=expected_draft_sha256,
+            expected_inbound_id=expected_inbound_id,
+            expected_recipient=expected_recipient,
+            expected_mailbox_id=expected_mailbox_id,
+            approval_nonce=approval_nonce,
+            require_snapshot=require_snapshot,
+        )

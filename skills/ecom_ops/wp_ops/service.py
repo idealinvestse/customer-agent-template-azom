@@ -2117,6 +2117,7 @@ class WpOpsService:
         woo_client: Any = None,
         health_check_fn: Any = None,
         canary_paths: list[str] | None = None,
+        post_deploy_probe: dict[str, Any] | None = None,
     ) -> WpOpsResult:
         return self._staging_promotion().promote_to_production(
             site_id,
@@ -2135,6 +2136,7 @@ class WpOpsService:
             woo_client=woo_client,
             health_check_fn=health_check_fn,
             canary_paths=canary_paths,
+            post_deploy_probe=post_deploy_probe,
         )
 
     def verify_deployment(
@@ -2157,3 +2159,99 @@ class WpOpsService:
             woo_client=woo_client,
             allow_cache_flush=allow_cache_flush,
         )
+
+    def get_pending_reviews(
+        self,
+        site_id: str,
+        plan_id: str,
+        *,
+        actor: str,
+    ) -> WpOpsResult:
+        return self._staging_promotion().get_pending_reviews(site_id, plan_id, actor=actor)
+
+    def record_criterion_review(
+        self,
+        site_id: str,
+        plan_id: str,
+        *,
+        criterion: str,
+        decision: str,
+        work_sha256: str,
+        actor: str,
+        note: str = "",
+        callback_token: str = "",
+    ) -> WpOpsResult:
+        return self._staging_promotion().record_criterion_review(
+            site_id,
+            plan_id,
+            criterion=criterion,
+            decision=decision,
+            work_sha256=work_sha256,
+            actor=actor,
+            note=note,
+            callback_token=callback_token,
+        )
+
+    def verify_staging_render(
+        self,
+        site_id: str,
+        plan_id: str,
+        *,
+        actor: str,
+        bridge_client: Any = None,
+        woo_client: Any = None,
+        fixture_ids: list[str] | None = None,
+        render_probe: dict[str, Any] | None = None,
+        rendered_samples: dict[str, str] | None = None,
+    ) -> WpOpsResult:
+        return self._staging_promotion().verify_staging_render(
+            site_id,
+            plan_id,
+            actor=actor,
+            bridge_client=bridge_client,
+            woo_client=woo_client,
+            fixture_ids=fixture_ids,
+            render_probe=render_probe,
+            rendered_samples=rendered_samples,
+        )
+
+    def mission_status_sv(
+        self,
+        site_id: str,
+        plan_id: str,
+        *,
+        actor: str,
+    ) -> WpOpsResult:
+        """Return one sanitized, actor-scoped Swedish mission status report (read-only)."""
+        from ecom_ops.wp_ops.review_workspace import ReviewError, workspace_root
+        from ecom_ops.wp_ops.status_report_sv import build_mission_status_report_sv
+
+        denied = self._policy().require(actor, Permission.WP_OPS_READ, action="wp_mission_status_sv")
+        if denied is not None:
+            return denied
+        sites = load_sites(self.registry_path, data_dir=self.data_dir)
+        reg_site = site_by_id(sites, site_id)
+        plans_api = self._review_plans()
+        plan = plans_api.get(plan_id, site_id=site_id)
+        if not isinstance(plan, dict):
+            return WpOpsResult(
+                ok=False,
+                message=f"Okänd granskningsplan: {plan_id}.",
+                data={"error_class": "UnknownPlan", "plan_id": plan_id},
+            )
+        owner_site = str(plan.get("site_id") or site_id or "").strip()
+        try:
+            ws_root = workspace_root(self.data_dir, owner_site, str(plan.get("plan_id") or plan_id))
+        except (ReviewError, ValueError, OSError):
+            ws_root = None
+        pr_res = self.get_pending_reviews(owner_site, str(plan.get("plan_id") or plan_id), actor=actor)
+        report = build_mission_status_report_sv(
+            site_id=owner_site,
+            plan_id=str(plan.get("plan_id") or plan_id),
+            plan_row=plan,
+            ws_root=ws_root,
+            actor=actor,
+            pending_reviews_data=pr_res.data if pr_res.ok and isinstance(pr_res.data, dict) else None,
+            site_env=str(getattr(reg_site, "environment", "production") or "production"),
+        )
+        return WpOpsResult(ok=True, message=report["headline_sv"], data=report)

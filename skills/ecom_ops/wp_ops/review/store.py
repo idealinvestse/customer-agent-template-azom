@@ -16,6 +16,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from ecom_ops import clock as wall_clock
 from ecom_ops.wp_ops.locks import advisory_file_lock
 from ecom_ops.wp_ops.locks import site_lock as _site_lock
 from ecom_ops.wp_ops.models import WpOpsResult
@@ -82,16 +83,35 @@ _PUBLIC = (
     "staging_deploy",
     "staging_approval",
     "staging_history",
+    "staging_render_verification",
+    "criterion_reviews",
+    "criterion_review_history",
     "production_promotion",
 )
 _VARIANT_GROUP_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _TERMINAL = frozenset({"rejected", "denied", "expired", "fork_not_approved", "not_resumable"})
-_NON_EXPIRING_STATUSES = frozenset({"deployed", "verified", "rolled_back"})
+_NON_EXPIRING_STATUSES = frozenset(
+    {"deployed", "verified", "rolled_back", "deploy_verification_failed"}
+)
 _PROTECTED_STAGING_OR_LIVE_STATUSES = frozenset(
-    {"staging_deployed", "staging_approved", "deployed", "verified"}
+    {
+        "staging_deployed",
+        "staging_approved",
+        "deployed",
+        "verified",
+        "deploy_verification_failed",
+    }
 )
 _NON_EDITABLE = _TERMINAL | frozenset(
-    {"staged", "rolled_back", "production_review", "approved_for_production", "deployed", "verified"}
+    {
+        "staged",
+        "rolled_back",
+        "production_review",
+        "approved_for_production",
+        "deployed",
+        "verified",
+        "deploy_verification_failed",
+    }
 )
 _STAGE_OK = frozenset({"tests_passed", "review_requested", "approved_for_staging"})
 _UNREACHABLE = frozenset({"approved_for_production", "deployed", "verified"})
@@ -105,6 +125,7 @@ _FORK_BLOCKED_STATUSES = frozenset(
         "rolled_back",
         "expired",
         "not_resumable",
+        "deploy_verification_failed",
     }
 )
 _ARTIFACT_PNG = re.compile(r"^(?:base|work|live|preview|change|focus|compare)-(?:desktop|mobile)\.png$")
@@ -376,6 +397,26 @@ def public_plan(plan: dict[str, Any]) -> dict[str, Any]:
     clean["comments"] = comments
     if plan.get("active_theme"):
         clean["active_theme"] = str(plan["active_theme"])[:80]
+    if plan.get("chat_binding"):
+        clean["chat_binding"] = str(plan["chat_binding"])[:120]
+    mc = plan.get("mission_contract")
+    if isinstance(mc, dict):
+        from ecom_ops.wp_ops.mission_contract import sanitize_public_mission_contract
+
+        clean["mission_contract"] = sanitize_public_mission_contract(mc)
+    cr = plan.get("criterion_reviews")
+    if isinstance(cr, dict) and cr:
+        clean["criterion_reviews"] = {
+            str(k)[:64]: dict(v)
+            for k, v in cr.items()
+            if isinstance(v, dict)
+        }
+    srv = plan.get("staging_render_verification")
+    if isinstance(srv, dict):
+        clean["staging_render_verification"] = dict(srv)
+    pvr = plan.get("production_verification")
+    if isinstance(pvr, dict):
+        clean["production_verification"] = dict(pvr)
     return clean
 
 
@@ -393,6 +434,7 @@ def check_staging_approval(
     *,
     expected_staging_site_id: str,
     work_sha256: str,
+    now: datetime | None = None,
 ) -> tuple[str, str] | None:
     """Verify strict staging-first human approval invariants before a production write.
 
@@ -435,6 +477,26 @@ def check_staging_approval(
             "StagingApprovalRequired",
             "Staging-godkännandet matchar inte aktuell revision, kopplad staging-sajt eller mänsklig granskare.",
         )
+    srv = plan.get("staging_render_verification")
+    # Workspace extensions must never renew a human decision.
+    approved_at = _parse_time(str(sa.get("approved_at") or ""))
+    age = (now or wall_clock.now()) - approved_at if approved_at else None
+    if age is None or age < timedelta(0):
+        return ("StagingApprovalRequired", "Stagingbeslutet saknar giltig tid.")
+    if age >= _STAGING_TTL:
+        return ("Expired", "Staging-godkännandet har gått ut (7 dagar) och måste förnyas på staging.")
+    obs_sha_app = str(sa.get("staging_observation_sha256") or "").strip()
+    if isinstance(srv, dict):
+        if srv.get("verdict") == "failed" or srv.get("render_verified") is False:
+            return (
+                "StagingRenderVerificationRequired",
+                "Staging-rendering har underkänts eller ogiltigförklarats — kör ny staging-verifiering.",
+            )
+        if obs_sha_app and str(srv.get("observation_sha256") or "").strip() != obs_sha_app:
+            return (
+                "StagingRenderVerificationRequired",
+                "Staging-godkännandet matchar inte aktuell staging-observation.",
+            )
     return None
 
 
@@ -620,6 +682,7 @@ class PlanStore:
                     "deployed",
                     "verified",
                     "rolled_back",
+                    "deploy_verification_failed",
                 }:
                     try:
                         root = workspace_root(self.data_dir, site_id, plan_id)
@@ -704,6 +767,71 @@ class PlanStore:
             return _fail("DigestMismatch", "Hasharna matchar inte arbetsytan.", plan_id=plan.get("plan_id"))
         return None
 
+    def invalidate_staging_approval_on_check_change(
+        self,
+        site_id: str,
+        plan_id: str,
+        *,
+        reason: str,
+        triggered_by: str = "",
+        revert_status_on_failure: bool = True,
+    ) -> bool:
+        """Invalidate prior staging_approval under PlanStore locks when newer verification fails or drifts."""
+        clean_site = str(site_id or "").strip()
+        clean_pid = str(plan_id or "").strip()
+        if not clean_site or not PLAN_ID.fullmatch(clean_pid):
+            return False
+        updated_plan: dict[str, Any] | None = None
+        with self.locks(clean_site, clean_pid):
+            with _STORE, self.file_lock():
+                plans = self.load()
+                target_idx = -1
+                plan: dict[str, Any] | None = None
+                for idx, row in enumerate(plans):
+                    if row.get("plan_id") == clean_pid and row.get("site_id") == clean_site:
+                        target_idx = idx
+                        plan = dict(row)
+                        break
+                if plan is None or target_idx < 0:
+                    return False
+                prev_status = str(plan.get("status") or "")
+                prev_sa = (
+                    plan.get("staging_approval")
+                    if isinstance(plan.get("staging_approval"), dict)
+                    else None
+                )
+                if prev_sa is None and prev_status != "staging_approved":
+                    return False
+                history = list(plan.get("staging_history") or [])
+                history.append(
+                    {
+                        "invalidated_at": self.now().isoformat(),
+                        "reason": str(reason or "newer_verification_failed")[:120],
+                        "triggered_by": str(triggered_by or "")[:80],
+                        "previous_status": prev_status,
+                        "previous_work_sha256": str(plan.get("work_sha256") or ""),
+                        "staging_approval": prev_sa,
+                    }
+                )
+                plan["staging_history"] = history[-20:]
+                plan["staging_approval"] = None
+                if revert_status_on_failure and prev_status == "staging_approved":
+                    plan["status"] = (
+                        "staging_deployed"
+                        if isinstance(plan.get("staging_deploy"), dict)
+                        else "tests_failed"
+                    )
+                plans[target_idx] = public_plan(plan)
+                self.save(plans)
+                updated_plan = plan
+            if updated_plan is not None:
+                try:
+                    root = workspace_root(self.data_dir, clean_site, clean_pid)
+                    write_manifest(root, updated_plan)
+                except ReviewError:
+                    return True
+            return True
+
     def view(self, plan: dict[str, Any], *, include_diff: bool) -> dict[str, Any]:
         projected = public_plan(plan)
         if not include_diff:
@@ -716,6 +844,84 @@ class PlanStore:
         except ReviewError:
             projected["diff"] = ""
         return projected
+
+    def bind_mission_contract(
+        self,
+        site_id: str,
+        plan_id: str,
+        contract: dict[str, Any],
+        *,
+        chat_binding: str = "",
+        save_fn: Callable[[list[dict[str, Any]]], None] | None = None,
+        file_lock_fn: Callable[[], contextlib.AbstractContextManager[Any]] | None = None,
+        replace_fn: Callable[[dict[str, Any]], None] | None = None,
+    ) -> WpOpsResult:
+        """Atomically bind or update sanitized ``mission_contract`` under store locks."""
+        from ecom_ops.wp_ops.mission_contract import canonicalize_mission_contract
+
+        clean_site = str(site_id or "").strip().lower()
+        clean_pid = str(plan_id or "").strip().lower()
+        if not clean_site or not PLAN_ID.fullmatch(clean_pid):
+            return _fail("UnknownPlan", "Okänd plan.")
+        writer = save_fn or self.save
+        locker = file_lock_fn or self.file_lock
+        del replace_fn
+        with self.locks(clean_site, clean_pid):
+            with _STORE, locker():
+                plans = self.load()
+                target_idx = -1
+                for idx, row in enumerate(plans):
+                    if row.get("plan_id") == clean_pid and row.get("site_id") == clean_site:
+                        target_idx = idx
+                        break
+                if target_idx < 0:
+                    return _fail("UnknownPlan", "Okänd plan.")
+                plan = dict(plans[target_idx])
+
+                def _inline_replace(updated: dict[str, Any]) -> None:
+                    plans[target_idx] = public_plan(updated)
+                    writer(plans)
+
+                blocked = self.fresh_guard(plan, replace_fn=_inline_replace)
+                if blocked is not None:
+                    return blocked
+                existing_chat = str(plan.get("chat_binding") or "").strip()
+                incoming_chat = str(chat_binding or "").strip()
+                if existing_chat and incoming_chat and existing_chat != incoming_chat:
+                    return _fail(
+                        "ChatBindingMismatch",
+                        "Planen tillhör en annan chatt/session och kan inte uppdateras härifrån.",
+                        plan_id=clean_pid,
+                        site_id=clean_site,
+                    )
+                if str(contract.get("site_id") or clean_site).strip().lower() != clean_site:
+                    return _fail(
+                        "MissionSiteMismatch",
+                        "Uppdragskontraktets sajt matchar inte planens sajt.",
+                        plan_id=clean_pid,
+                        site_id=clean_site,
+                    )
+                sealed = canonicalize_mission_contract(
+                    {**dict(contract), "site_id": clean_site, "plan_id": clean_pid}
+                )
+                plan["mission_contract"] = sealed
+                if incoming_chat and not existing_chat:
+                    plan["chat_binding"] = incoming_chat[:120]
+                plans[target_idx] = public_plan(plan)
+                writer(plans)
+            try:
+                root = workspace_root(self.data_dir, clean_site, clean_pid)
+                write_manifest(root, plan)
+            except ReviewError:
+                pass
+            return _ok(
+                "Uppdragskontrakt bundet till planen.",
+                plan_id=clean_pid,
+                site_id=clean_site,
+                mission_contract=sealed,
+                contract_sha256=sealed["contract_sha256"],
+                contract_revision=sealed["contract_revision"],
+            )
 
 
 __all__ = [

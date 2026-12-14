@@ -145,6 +145,8 @@ class ToolContext:
     sticky_site_id: str | None = None
     channel: str = ""
     conversation_id: str = ""
+    mission_contract: dict[str, Any] | None = None
+    chat_binding: str = ""
 
 
 @dataclass(frozen=True)

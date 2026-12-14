@@ -270,6 +270,7 @@ def actions_to_messenger_buttons(actions: ActionMarkup | None) -> list[dict[str,
                 "wpreview:push_draft",
                 "wpreview:stg_push",
                 "wpreview:stg_ok",
+                "wpreview:cok:",
                 "wpreview:prod_prep",
                 "wpreview:prod_promote",
                 "wpreview:prod_prom_g",
@@ -278,7 +279,7 @@ def actions_to_messenger_buttons(actions: ActionMarkup | None) -> list[dict[str,
             return (1, 1)
         if p.startswith(("clarify:go:", "clarify:pick:")):
             return (1, 2)
-        if p.startswith(("wpreview:verify", "wpreview:stg_no")):
+        if p.startswith(("wpreview:verify", "wpreview:stg_no", "wpreview:cno:")):
             return (1, 3)
         if p.startswith("qr:"):
             return (2, 5)

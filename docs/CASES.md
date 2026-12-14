@@ -50,7 +50,9 @@ Aktiv kö för draft/regenerate/reply: `open` och `escalated` (inte `replied` / 
 
 Mailbox-poll-fel skapar eskaleringsticket så ops inte missar trasig inbox. Partial errors syns i `last_case_poll.json` och påverkar `/health`.
 
-**Trådning:** Approve/send sätter `In-Reply-To` och `References`. Replied-trådar kan återöppnas vid nytt inbound. Utgående Message-ID sparas.
+**Trådning & isolering:** Approve/send sätter `In-Reply-To` och `References`. Replied-trådar kan återöppnas vid nytt inbound. Trådmatchning kräver både samma `mailbox_id` och samma normaliserade avsändaradress; vidarebefordrade mejl (`Fwd:`/`Fw:`/`VB:`/`VS:`) slås aldrig ihop via ämnesrad, och trådheaders som pekar mot annan kund eller marknadskorg skapar ett separat `escalated`-ärende med eskaleringsticket. Deduplicering sker per brevlåda (`dedupe_key = <mailbox_id>:<message_id>`) utan global spärr på numeriska UID:er mellan marknader. Utgående Message-ID sparas.
+
+**Godkännandebindning & underhållsläge:** Visade utkast fäster en snapshot (`draft_sha256`, senaste inkommande `inbound_id`, mottagare, `mailbox_id`, granskare, TTL, engångs-`nonce`) som verifieras atomärt i `BEGIN IMMEDIATE` innan `approve_and_send` skickar kundmail. Om utkastet eller tråden ändras (nytt kundmejl, sparat/regenererat utkast) stoppas utskicket och det uppdaterade utkastet visas för nytt godkännande. Vid pågående dataåterställning (`.maintenance.lock`) pausas `cases poll`, `retention-purge` och backup tills återställningen är klar.
 
 ---
 
@@ -193,7 +195,7 @@ python -m ecom_ops --mock cases list --status open,escalated
 python -m ecom_ops --mock cases show --id <uuid>
 python -m ecom_ops --mock cases draft --id <uuid> --body "..."
 python -m ecom_ops --mock cases regenerate --id <uuid>             # skickar aldrig
-python -m ecom_ops --mock cases reply --id <uuid> [--body "..."]   # approve+send
+python -m ecom_ops --mock cases reply --id <uuid> [--body "..."] [--expected-draft-sha256 <hex>]   # approve+send (pin:ad hash/nonce)
 python -m ecom_ops --mock cases close --id <uuid> [--reason "..."]
 python -m ecom_ops --mock cases research --id <uuid> [--query "..."] --depth quick --wait
 python -m ecom_ops --actor oscar cases shadow-report --days 7      # Oscar ADMIN

@@ -104,6 +104,7 @@ class MailConfig:
     pop3_host: str = ""
     pop3_port: int = 995
     pop3_use_ssl: bool = True
+    pop3_state_path: str = ""  # local seen-UIDL store (queue position)
     # OAuth2 (app password OR OAuth2)
     oauth_access_token: str = ""
     oauth_refresh_token: str = ""

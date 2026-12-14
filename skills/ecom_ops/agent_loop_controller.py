@@ -89,6 +89,19 @@ DEFAULT_VERIFICATION_TOOLS: frozenset[str] = frozenset(
         "wp_workspace_run_checks",
         "wp_workspace_static_checks",
         "wp_validate_plan",
+        "wc_test_purchase_flow",
+        "wc_test_cart_flow",
+        "wc_test_checkout_flow",
+        "wc_test_product_interactions",
+        "wc_runtime_test_product",
+        "wc_runtime_render_confirmation",
+        "wp_browser_interact",
+        "wp_browser_console",
+        "wp_visual_regression",
+        "wp_verify_change_scope",
+        "wp_verify_deploy_coverage",
+        "wp_verify_acceptance_criteria",
+        "wp_verify_mission_completion",
     }
 )
 DEFAULT_CHUNKED_READ_TOOLS: frozenset[str] = frozenset(
@@ -943,7 +956,10 @@ class DynamicLoopController:
         self.opened_plans: set[str] = set()
         self.mutated_plans: set[str] = set()
         self.verified_plans: set[str] = set()
+        self.mission_required_plans: set[str] = set()
+        self.mission_verified_plans: set[str] = set()
         self.authored_milestone_plans: set[str] = set()
+        self.failure_signature_repairs: dict[str, int] = {}
 
         self.call_fingerprints: dict[tuple[str, str], int] = {}
         self.cached_hit_counts: dict[tuple[str, str], int] = {}
@@ -970,6 +986,19 @@ class DynamicLoopController:
         """Return workspace plan IDs that were mutated and not yet verified since their last mutation."""
         with self._lock:
             return set(self.mutated_plans - self.verified_plans)
+
+    @property
+    def unmet_mission_plans(self) -> set[str]:
+        """Return mission-bound workspace plan IDs lacking a current ready_for_staging verdict."""
+        with self._lock:
+            return set(self.mission_required_plans - self.mission_verified_plans)
+
+    def require_mission_verdict(self, plan_id: str) -> None:
+        """Mark ``plan_id`` as requiring an explicit mission/acceptance verdict before completion."""
+        clean = str(plan_id or "").strip().lower()
+        if clean:
+            with self._lock:
+                self.mission_required_plans.add(clean)
 
     # Convenience aliases for non_wp_read / fast_read callers
     @property
@@ -1248,18 +1277,74 @@ class DynamicLoopController:
                     self.mutated_plans.add(clean_plan)
                     was_verified = clean_plan in self.verified_plans
                     self.verified_plans.discard(clean_plan)
+                    self.mission_verified_plans.discard(clean_plan)
                     if was_verified:
                         self.authored_milestone_plans.discard(clean_plan)
                 self.verification_completed = False
                 phase_advanced = self._advance_phase("authoring") or phase_advanced
-            elif tool_name in self._verification_tools:
-                if clean_plan:
-                    self.verified_plans.add(clean_plan)
-                self.verification_completed = (
-                    (bool(self.mutated_plans) and not self.unverified_plans)
-                    or not self.mutated_plans
+            elif (
+                tool_name in self._verification_tools
+                or tool_name in {"wp_verify_acceptance_criteria", "wp_verify_mission_completion"}
+            ):
+                verdict_failed = (
+                    payload.get("passed") is False
+                    or payload.get("visual_ok") is False
+                    or payload.get("scope_ok") is False
+                    or payload.get("all_deployed") is False
+                    or payload.get("browser_verified") is False
+                    or (
+                        tool_name in {"wp_verify_acceptance_criteria", "wp_verify_mission_completion"}
+                        and payload.get("ready_for_staging") is not True
+                    )
+                    or (
+                        tool_name in {"wp_browser_interact", "wp_browser_console"}
+                        and (int(payload.get("console_error_count") or 0) > 0 or bool(payload.get("console_errors")))
+                    )
                 )
-                phase_advanced = self._advance_phase("verification") or phase_advanced
+                if verdict_failed:
+                    ok = False
+                    if not error_class:
+                        error_class = "VerificationFailed"
+                    reason_tok = str(
+                        payload.get("reason")
+                        or (",".join(str(b) for b in (payload.get("blocking_reasons") or ())[:2]))
+                        or "verdict_failed"
+                    ).strip()[:64]
+                    fail_sig = f"{tool_name}:{reason_tok}"
+                    rep_count = self.failure_signature_repairs.get(fail_sig, 0) + 1
+                    self.failure_signature_repairs[fail_sig] = rep_count
+                    if clean_plan:
+                        self.verified_plans.discard(clean_plan)
+                        self.mission_verified_plans.discard(clean_plan)
+                    if rep_count > 2 and self.breaker_tripped is None:
+                        self.breaker_tripped = "repair_cap_reached"
+                        self.breaker_detail = (
+                            f"Max 2 reparationsförsök nådda för oförändrat fel ({fail_sig})"
+                        )
+                        strategy_hint = (
+                            "Maxgränsen för samma verifieringsfel är nådd. Rapportera exakt vad som blockerar "
+                            "och vad som återstår."
+                        )
+                    elif not strategy_hint:
+                        strategy_hint = (
+                            f"Verifieringen i {tool_name} underkändes ({reason_tok}). "
+                            "Kör wp_runtime_diagnose, korrigera orsaken och verifiera igen."
+                        )
+                else:
+                    if clean_plan and tool_name in self._verification_tools:
+                        self.verified_plans.add(clean_plan)
+                    if (
+                        clean_plan
+                        and tool_name in {"wp_verify_acceptance_criteria", "wp_verify_mission_completion"}
+                        and payload.get("ready_for_staging") is True
+                    ):
+                        self.verified_plans.add(clean_plan)
+                        self.mission_verified_plans.add(clean_plan)
+                    self.verification_completed = (
+                        (bool(self.mutated_plans) and not self.unverified_plans)
+                        or not self.mutated_plans
+                    )
+                    phase_advanced = self._advance_phase("verification") or phase_advanced
 
         # Progress and stagnation tracking
         progress_key = f"{tool_name}|{target_key}"
@@ -1715,6 +1800,8 @@ class DynamicLoopController:
                 "total_attempts": self.total_attempts,
                 "unique_progress_count": len(self.unique_progress_keys),
                 "semantic_signals": dict(self.semantic_signals),
+                "mission_required_plans": sorted(self.mission_required_plans),
+                "mission_verified_plans": sorted(self.mission_verified_plans),
             }
 
 

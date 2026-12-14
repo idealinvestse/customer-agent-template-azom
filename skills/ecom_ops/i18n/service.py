@@ -443,6 +443,34 @@ class LocalizationService:
         budget_cap_usd: float | None = None,
     ) -> dict[str, Any]:
         """Create a persisted ``i18n-*`` localization plan with Day-2 incremental & lock awareness."""
+        # Schema validation before any job is created: canonical keys are
+        # entity_type / source_entity_id / field_path; the documented aliases
+        # entity_id / field are normalized, anything else fails clearly.
+        normalized_items: list[dict[str, Any]] = []
+        for raw in items:
+            if not isinstance(raw, dict):
+                return {"ok": False, "error": "invalid_item", "message": "Varje item måste vara ett JSON-objekt."}
+            item = dict(raw)
+            if not item.get("source_entity_id") and item.get("entity_id"):
+                item["source_entity_id"] = item["entity_id"]
+            if not item.get("field_path") and item.get("field"):
+                item["field_path"] = item["field"]
+            missing = [
+                key
+                for key in ("entity_type", "source_entity_id", "field_path")
+                if not str(item.get(key) or "").strip()
+            ]
+            if missing:
+                return {
+                    "ok": False,
+                    "error": "invalid_item",
+                    "message": (
+                        f"Item saknar obligatoriska fält: {', '.join(missing)} "
+                        "(kräver entity_type, source_entity_id, field_path)."
+                    ),
+                }
+            normalized_items.append(item)
+        items = normalized_items
         actor_obj = _require_i18n_read(actor)
         cap = float(
             budget_cap_usd if budget_cap_usd is not None else self.config.budgets.per_job_usd_cap

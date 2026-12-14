@@ -103,8 +103,8 @@ _GUIDE_SEC_4 = (
 _GUIDE_SEC_5_HEADER = "5. QA, staging & enfils-plan (fe-[a-f0-9]{12}):\n"
 _GUIDE_SEC_5_HEADER_NO_FE = "5. QA & staging:\n"
 _GUIDE_SEC_5_QA = (
-    "- wp_workspace_static_checks / wp_workspace_run_checks / wc_render_order_confirmation / wc_test_purchase_flow / wp_verify_deploy_coverage / wp_compare_rendered_changes / wp_staging_status(verify_plan_id?)\n"
-    "- Runtime/CDP: wp_runtime_inspect / wp_runtime_trace_hooks / wc_runtime_create_order / wc_runtime_render_confirmation / wc_runtime_test_product / wp_browser_interact / wp_browser_console / wp_visual_regression / wp_verify_change_scope / wp_verify_acceptance_criteria / wp_runtime_diagnose / wp_runtime_reset "
+    "- wp_workspace_static_checks / wp_workspace_run_checks / wc_render_order_confirmation / wc_test_purchase_flow / wp_verify_deploy_coverage / wp_compare_rendered_changes / wp_staging_status(verify_plan_id?) / wp_analyze_change_impact / wp_verify_mission_completion / wp_get_pending_reviews / wp_verify_staging_render\n"
+    "- Runtime/CDP: wp_runtime_inspect / wp_runtime_trace_hooks / wc_runtime_create_order / wc_runtime_render_confirmation / wc_runtime_test_product / wc_test_cart_flow / wc_test_checkout_flow / wc_test_product_interactions / wp_browser_interact / wp_browser_console / wp_visual_regression / wp_verify_change_scope / wp_verify_acceptance_criteria / wp_runtime_diagnose / wp_runtime_reset "
     "(4-stegs staging: stg_push -> stg_ok -> /wp promote & /wp verify; "
     "kör ej om wp_workspace_run_checks på oförändrad sha256/unavailable)\n"
 )

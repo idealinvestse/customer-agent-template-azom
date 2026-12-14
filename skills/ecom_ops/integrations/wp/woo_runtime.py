@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import socketserver
 import subprocess
@@ -53,6 +54,9 @@ from ecom_ops.wp_ops.review.runner import sandbox_enabled
 from ecom_ops.wp_ops.review.workspace_io import ReviewError
 from ecom_ops.wp_ops.store import atomic_write_text
 from ecom_ops.wp_ops.woo_templates import extract_php_code_segments
+
+VISUAL_POLICY_VERSION = "1.0"
+_PINNED_RENDER_META_KEYS = ("viewport", "fixture_id", "locale", "font", "renderer")
 
 _LOG = logging.getLogger(__name__)
 _HARNESS_PATH = (Path(__file__).resolve().parent / "templates" / "woo_runtime_harness.php").resolve()
@@ -96,6 +100,18 @@ _PHP_DISABLED_FUNCTIONS: tuple[str, ...] = (
     "proc_terminate",
     "proc_close",
     "apache_setenv",
+    "dns_get_record",
+    "dns_check_record",
+    "gethostbyname",
+    "gethostbynamel",
+    "gethostbyaddr",
+    "checkdnsrr",
+    "ini_set",
+    "ini_alter",
+    "ini_restore",
+    "ob_end_clean",
+    "ob_end_flush",
+    "ob_get_flush",
     "show_source",
     "highlight_file",
     "phpinfo",
@@ -110,6 +126,7 @@ _SANDBOX_FORBIDDEN_CALL_RE = re.compile(
     r"file_put_contents|fopen|fwrite|fputs|unlink|rename|copy|mkdir|rmdir|chmod|chown|touch|"
     r"tempnam|tmpfile|symlink|link|mail|dl|putenv|eval|create_function|"
     r"ini_set|ini_alter|ini_restore|set_include_path|apache_setenv|getenv|"
+    r"dns_[a-z_]+|gethostby[a-z]*|checkdnsrr|ob_end_[a-z_]+|ob_get_flush|readfile|"
     r"assert|parse_ini_file|highlight_file|show_source|php_strip_whitespace|phpinfo|chdir|chroot"
     r")\s*\(",
     re.I,
@@ -180,7 +197,9 @@ def scan_php_sandbox_violations(workspace_files: Mapping[str, str]) -> list[dict
     findings: list[dict[str, Any]] = []
     for rel, content in sorted(workspace_files.items()):
         clean_rel = str(rel or "").replace("\\", "/")
-        if not clean_rel.lower().endswith(_SANDBOX_SCANNED_SUFFIXES):
+        # Any file carrying PHP code is scanned, regardless of suffix: an
+        # included ``assets/x.css`` must not smuggle unscanned PHP past the gate.
+        if not clean_rel.lower().endswith(_SANDBOX_SCANNED_SUFFIXES) and "<?php" not in str(content or ""):
             continue
         stripped, in_string = extract_php_code_segments(str(content or ""))
         for match in _SANDBOX_FORBIDDEN_CALL_RE.finditer(stripped):
@@ -217,6 +236,10 @@ def _php_hardening_args(tmp_dir: Path) -> list[str]:
         "-n",
         "-d",
         "display_errors=0",
+        "-d",
+        "memory_limit=64M",
+        "-d",
+        "max_execution_time=10",
         "-d",
         "allow_url_fopen=0",
         "-d",
@@ -330,6 +353,8 @@ def execute_woo_php_runtime(
         shutil.copyfile(_HARNESS_PATH, harness_copy)
         ws_copy = _safe_copy_rel_files(tmp_dir / "ws", workspace_files)
         full_payload["workspace_dir"] = str(ws_copy)
+        azom_result_nonce = secrets.token_hex(16)
+        full_payload["_azom_result_nonce"] = azom_result_nonce
         payload_path = tmp_dir / "payload.json"
         payload_path.write_bytes(json.dumps(full_payload, ensure_ascii=False).encode("utf-8"))
         proc = subprocess.run(
@@ -337,6 +362,8 @@ def execute_woo_php_runtime(
             shell=False,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=max(3.0, min(60.0, float(timeout_s))),
             env=build_php_child_env(),
             cwd=str(tmp_dir),
@@ -357,6 +384,17 @@ def execute_woo_php_runtime(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
     raw_out = (proc.stdout or "").strip()
+    # Attested framing: workspace PHP shares global state with the harness, so
+    # only stdout carrying the per-run nonce hash may be trusted as a result.
+    if raw_out:
+        _head, _sep, _body = raw_out.partition("\n")
+        _expected_head = "AZOM_RUNTIME_RESULT_V1:" + hashlib.sha256(
+            f"{azom_result_nonce}|{_body}".encode()
+        ).hexdigest()
+        if _sep and _head.strip() == _expected_head:
+            raw_out = _body.strip()
+        else:
+            raw_out = ""
     if proc.returncode != 0 or not raw_out:
         return {
             "ok": False,
@@ -398,9 +436,19 @@ def execute_woo_php_runtime(
     return parsed
 
 
+_SANDBOX_FREEZE_CSS = (
+    "<style id='azom-sandbox-freeze'>"
+    "*{animation-duration:0.001s !important;animation-delay:0s !important;animation-iteration-count:1 !important;"
+    "transition-duration:0.001s !important;transition-delay:0s !important;scroll-behavior:auto !important;}"
+    "</style>"
+    "<script>try{var __azomNow=Date.now();Date.now=function(){return __azomNow;};}catch(e){}</script>"
+)
+
+
 def _wrap_sandbox_html(html_content: str, *, css_text: str = "") -> str:
     body = str(html_content or "")
     css_block = f"<style id='azom-sandbox-css'>\n{css_text}\n</style>" if css_text.strip() else ""
+    css_block = css_block + _SANDBOX_FREEZE_CSS
     icon_link = "<link rel='icon' href='data:,'>"
     csp = (
         "<meta http-equiv='Content-Security-Policy' "
@@ -617,6 +665,9 @@ def run_sandbox_browser_audit(
                     "readability_ok": bool(audit_raw.get("readability_ok", True)),
                     "broken_or_oversized_images": list(audit_raw.get("broken_or_oversized_images") or []),
                     "interaction_results": list(audit_raw.get("interaction_results") or []),
+                    "controls": list(audit_raw.get("controls") or []),
+                    "client_width": audit_raw.get("expected_width") or width,
+                    "scroll_width": audit_raw.get("scroll_width") or width,
                     "screenshot_path": str(shot_path),
                     "screenshot_sha256": hashlib.sha256(png_bytes).hexdigest(),
                     "screenshot_dimensions": list(dims) if dims else None,
@@ -656,6 +707,145 @@ def run_sandbox_browser_audit(
     return result
 
 
+def _rect_from_bbox(raw_bbox: Any, bw: int, bh: int) -> tuple[int, int, int, int] | None:
+    if not isinstance(raw_bbox, Mapping):
+        return None
+    vals: list[int] = []
+    for k in ("x", "y", "width", "height"):
+        v = raw_bbox.get(k)
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        vals.append(int(v))
+    x, y, w, h = vals
+    if x < 0 or y < 0 or w <= 0 or h <= 0 or x + w > bw or y + h > bh:
+        return None
+    return (x, y, x + w, y + h)
+
+
+def _is_blank_rgb(rgb: bytes) -> bool:
+    if len(rgb) < 6:
+        return True
+    first = rgb[:3]
+    return rgb == first * (len(rgb) // 3)
+
+
+def _check_render_metadata_pin(render_metadata: Mapping[str, Any] | None) -> str:
+    if not isinstance(render_metadata, Mapping):
+        return ""
+    base = render_metadata.get("baseline")
+    cand = render_metadata.get("candidate")
+    if not isinstance(base, Mapping) or not isinstance(cand, Mapping):
+        return "render_metadata_incomplete"
+    for side_lbl, side in (("baseline", base), ("candidate", cand)):
+        if side.get("clock_frozen") is False:
+            return f"unfrozen_clock:{side_lbl}"
+        if side.get("animations_frozen") is False:
+            return f"unfrozen_animations:{side_lbl}"
+    for key in _PINNED_RENDER_META_KEYS:
+        bv = str(base.get(key) or "").strip().lower()
+        cv = str(cand.get(key) or "").strip().lower()
+        if bv and cv and bv != cv:
+            return f"pin_mismatch:{key}"
+    return ""
+
+
+def _evaluate_controls_and_overflow(
+    *,
+    required_visible_controls: Sequence[Mapping[str, Any]] | None,
+    viewport_metrics: Mapping[str, Any] | None,
+    check_mobile_overflow: bool,
+) -> tuple[list[dict[str, Any]], list[str], list[str], list[str]]:
+    control_results: list[dict[str, Any]] = []
+    hidden_controls: list[str] = []
+    missing_selectors: list[str] = []
+    measured_by_sel: dict[str, Mapping[str, Any]] = {}
+    overflow_vps: list[str] = []
+
+    if isinstance(viewport_metrics, Mapping):
+        for vp_name, vp_row in viewport_metrics.items():
+            if not isinstance(vp_row, Mapping):
+                continue
+            if check_mobile_overflow:
+                sw = vp_row.get("scroll_width")
+                cw = vp_row.get("client_width")
+                numeric_ov = (
+                    isinstance(sw, (int, float))
+                    and isinstance(cw, (int, float))
+                    and not isinstance(sw, bool)
+                    and not isinstance(cw, bool)
+                    and cw > 0
+                    and sw > cw
+                )
+                if vp_row.get("horizontal_overflow") is True or numeric_ov or vp_row.get("ok") is False:
+                    overflow_vps.append(str(vp_name))
+            for mc in vp_row.get("controls") or ():
+                if not isinstance(mc, Mapping):
+                    continue
+                selectors: list[str] = []
+                if str(mc.get("selector") or "").strip():
+                    selectors.append(str(mc["selector"]).strip())
+                for alias in mc.get("selectors") or ():
+                    if str(alias or "").strip():
+                        selectors.append(str(alias).strip())
+                for one_sel in selectors:
+                    measured_by_sel[one_sel] = mc
+
+    for raw_ctrl in list(required_visible_controls or ()):
+        if not isinstance(raw_ctrl, Mapping):
+            missing_selectors.append("")
+            continue
+        sel = str(raw_ctrl.get("selector") or "").strip()
+        if not sel:
+            missing_selectors.append("")
+            continue
+        # Fail closed: only browser-measured control data may satisfy visibility.
+        # Caller-supplied ``visible``/``width`` claims in the requirement itself
+        # are never treated as measurements.
+        measured = measured_by_sel.get(sel)
+        if measured is None:
+            hidden_controls.append(sel)
+            control_results.append(
+                {
+                    "selector": sel,
+                    "region": str(raw_ctrl.get("region") or ""),
+                    "visible": False,
+                    "aligned": False,
+                    "interactive": False,
+                    "measured": False,
+                    "ok": False,
+                }
+            )
+            continue
+        vis = measured.get("visible") is True
+        aligned = measured.get("aligned") is True
+        interactive = measured.get("interactive") is True
+        w_val = measured.get("width")
+        h_val = measured.get("height")
+        nonzero_box = (
+            isinstance(w_val, (int, float))
+            and not isinstance(w_val, bool)
+            and w_val > 0
+            and isinstance(h_val, (int, float))
+            and not isinstance(h_val, bool)
+            and h_val > 0
+        )
+        ctrl_ok = bool(vis and aligned and interactive and nonzero_box)
+        if not ctrl_ok:
+            hidden_controls.append(sel)
+        control_results.append(
+            {
+                "selector": sel,
+                "region": str(raw_ctrl.get("region") or ""),
+                "visible": vis,
+                "aligned": aligned,
+                "interactive": interactive,
+                "measured": True,
+                "ok": ctrl_ok,
+            }
+        )
+    return control_results, hidden_controls, missing_selectors, sorted(dict.fromkeys(overflow_vps))
+
+
 def compare_png_visual_regression(
     baseline_path: Path,
     candidate_path: Path,
@@ -663,8 +853,15 @@ def compare_png_visual_regression(
     allowed_dir: Path | None = None,
     max_diff_ratio: float = 0.01,
     channel_tolerance: int = 12,
+    allowed_regions: Sequence[Mapping[str, Any]] | None = None,
+    protected_regions: Sequence[Mapping[str, Any]] | None = None,
+    required_visible_controls: Sequence[Mapping[str, Any]] | None = None,
+    render_metadata: Mapping[str, Any] | None = None,
+    viewport_metrics: Mapping[str, Any] | None = None,
+    reject_blank: bool | None = None,
+    check_mobile_overflow: bool = True,
 ) -> dict[str, Any]:
-    """Compare two PNG files pixel-by-pixel without fabricating a match."""
+    """Compare two PNG files with intent/region masks, protected regions & DOM/overflow checks."""
     b_path = Path(baseline_path)
     c_path = Path(candidate_path)
     if b_path.is_symlink() or c_path.is_symlink():
@@ -681,6 +878,7 @@ def compare_png_visual_regression(
             "verified": False,
             "status": "unverified",
             "reason": "screenshot_missing",
+            "policy_version": VISUAL_POLICY_VERSION,
         }
     if b_res == c_res:
         return {
@@ -688,6 +886,7 @@ def compare_png_visual_regression(
             "verified": False,
             "status": "unverified",
             "reason": "same_file_comparison_refused",
+            "policy_version": VISUAL_POLICY_VERSION,
         }
     raw_b = b_res.read_bytes()
     raw_c = c_res.read_bytes()
@@ -697,6 +896,7 @@ def compare_png_visual_regression(
             "verified": False,
             "status": "unverified",
             "reason": "invalid_png",
+            "policy_version": VISUAL_POLICY_VERSION,
         }
     dec_b = _decode_png_rgb(raw_b)
     dec_c = _decode_png_rgb(raw_c)
@@ -706,6 +906,7 @@ def compare_png_visual_regression(
             "verified": False,
             "status": "unverified",
             "reason": "png_decode_failed",
+            "policy_version": VISUAL_POLICY_VERSION,
         }
     bw, bh, brgb = dec_b
     cw, ch, crgb = dec_c
@@ -720,20 +921,143 @@ def compare_png_visual_regression(
             "layout_shift_detected": True,
             "diff_bbox": {"min_x": 0, "min_y": 0, "max_x": max(bw, cw) - 1, "max_y": max(bh, ch) - 1, "width": max(bw, cw), "height": max(bh, ch), "area_pct": 100.0},
             "status": "dimension_mismatch",
+            "policy_version": VISUAL_POLICY_VERSION,
         }
+
+    meta_err = _check_render_metadata_pin(render_metadata)
+    if meta_err:
+        return {
+            "ok": False,
+            "verified": True,
+            "dimensions_match": True,
+            "dimensions": [bw, bh],
+            "status": "metadata_pin_mismatch",
+            "reason": meta_err,
+            "policy_version": VISUAL_POLICY_VERSION,
+        }
+
+    intent_mode = bool(
+        allowed_regions is not None
+        or protected_regions is not None
+        or required_visible_controls is not None
+        or render_metadata is not None
+    )
+    # Server policy: intent-aware comparisons always reject blank captures;
+    # a caller-supplied ``reject_blank=False`` can never disable this.
+    use_reject_blank = True if intent_mode else bool(reject_blank)
+    if bw < 2 or bh < 2 or (use_reject_blank and (_is_blank_rgb(brgb) or _is_blank_rgb(crgb))):
+        return {
+            "ok": False,
+            "verified": True,
+            "dimensions_match": True,
+            "dimensions": [bw, bh],
+            "status": "blank_screenshot_rejected",
+            "reason": "blank_screenshot_rejected",
+            "policy_version": VISUAL_POLICY_VERSION,
+        }
+
     total_pixels = bw * bh
+    allowed_specs: list[tuple[str, str, tuple[int, int, int, int]]] = []
+    for idx, reg in enumerate(list(allowed_regions or ())):
+        if not isinstance(reg, Mapping) or not str(reg.get("selector") or "").strip():
+            return {
+                "ok": False,
+                "verified": True,
+                "status": "missing_selector_rejected",
+                "reason": "missing_selector_rejected",
+                "policy_version": VISUAL_POLICY_VERSION,
+            }
+        rect = _rect_from_bbox(reg.get("bbox"), bw, bh)
+        if rect is None:
+            return {
+                "ok": False,
+                "verified": True,
+                "status": "invalid_region_bbox",
+                "reason": "invalid_region_bbox",
+                "policy_version": VISUAL_POLICY_VERSION,
+            }
+        allowed_specs.append((str(reg.get("name") or f"allowed_{idx}"), str(reg["selector"]).strip(), rect))
+
+    protected_specs: list[tuple[str, str, tuple[int, int, int, int], float]] = []
+    for reg in protected_regions or ():
+        if not isinstance(reg, Mapping):
+            return {
+                "ok": False,
+                "verified": True,
+                "status": "invalid_region_bbox",
+                "reason": "invalid_region_bbox",
+                "policy_version": VISUAL_POLICY_VERSION,
+            }
+        rname = str(reg.get("name") or reg.get("selector") or "").strip()
+        if not rname:
+            return {
+                "ok": False,
+                "verified": True,
+                "status": "missing_selector_rejected",
+                "reason": "missing_selector_rejected",
+                "policy_version": VISUAL_POLICY_VERSION,
+            }
+        rect = _rect_from_bbox(reg.get("bbox"), bw, bh)
+        if rect is None:
+            return {
+                "ok": False,
+                "verified": True,
+                "status": "invalid_region_bbox",
+                "reason": "invalid_region_bbox",
+                "policy_version": VISUAL_POLICY_VERSION,
+            }
+        p_thr = float(reg.get("max_diff_ratio", 0.005))
+        protected_specs.append((rname, str(reg.get("selector") or rname).strip(), rect, max(0.0, p_thr)))
+
+    ctrl_results, hidden_ctrls, missing_ctrl_sels, overflow_vps = _evaluate_controls_and_overflow(
+        required_visible_controls=required_visible_controls,
+        viewport_metrics=viewport_metrics,
+        check_mobile_overflow=check_mobile_overflow,
+    )
+    if missing_ctrl_sels:
+        return {
+            "ok": False,
+            "verified": True,
+            "status": "missing_selector_rejected",
+            "reason": "missing_selector_rejected",
+            "policy_version": VISUAL_POLICY_VERSION,
+        }
+
     changed_pixels = 0
+    allowed_total = 0
+    allowed_changed = 0
+    outside_total = 0
+    outside_changed = 0
+    prot_totals = [0] * len(protected_specs)
+    prot_changed = [0] * len(protected_specs)
     min_x, min_y = bw, bh
     max_x, max_y = -1, -1
     tol = max(0, int(channel_tolerance))
+    allowed_rects = [sp[2] for sp in allowed_specs]
+
     for p_idx, i in enumerate(range(0, len(brgb), 3)):
-        if (
+        px = p_idx % bw
+        py = p_idx // bw
+        is_changed = (
             abs(brgb[i] - crgb[i]) + abs(brgb[i + 1] - crgb[i + 1]) + abs(brgb[i + 2] - crgb[i + 2])
             > tol
-        ):
+        )
+        in_allowed = any(x0 <= px < x1 and y0 <= py < y1 for (x0, y0, x1, y1) in allowed_rects)
+        if in_allowed:
+            allowed_total += 1
+            if is_changed:
+                allowed_changed += 1
+        else:
+            outside_total += 1
+            if is_changed:
+                outside_changed += 1
+        for pidx, (_rn, _rs, (x0, y0, x1, y1), _pthr) in enumerate(protected_specs):
+            if x0 <= px < x1 and y0 <= py < y1:
+                prot_totals[pidx] += 1
+                if is_changed:
+                    prot_changed[pidx] += 1
+        if is_changed:
             changed_pixels += 1
-            px = p_idx % bw
-            py = p_idx // bw
             if px < min_x:
                 min_x = px
             if px > max_x:
@@ -742,9 +1066,50 @@ def compare_png_visual_regression(
                 min_y = py
             if py > max_y:
                 max_y = py
+
+    if allowed_specs and (allowed_total / max(1, total_pixels)) >= 0.90:
+        return {
+            "ok": False,
+            "verified": True,
+            "dimensions_match": True,
+            "dimensions": [bw, bh],
+            "allowed_area_ratio": round(allowed_total / max(1, total_pixels), 4),
+            "status": "full_page_mask_rejected",
+            "reason": "full_page_mask_rejected",
+            "policy_version": VISUAL_POLICY_VERSION,
+        }
+
+    # Server-side policy cap: callers can never raise the diff threshold.
+    max_diff_ratio = min(max(0.0, float(max_diff_ratio)), 0.05)
     diff_ratio = round(changed_pixels / max(1, total_pixels), 6)
+    outside_diff_ratio = (
+        round(outside_changed / max(1, outside_total), 6)
+        if allowed_specs
+        else diff_ratio
+    )
+    allowed_diff_ratio = round(allowed_changed / max(1, allowed_total), 6) if allowed_total else 0.0
     threshold = max(0.0, float(max_diff_ratio))
-    within = diff_ratio <= threshold
+    outside_within = outside_diff_ratio <= threshold
+
+    prot_summaries: list[dict[str, Any]] = []
+    prot_failures: list[str] = []
+    for pidx, (rn, rs, _rect, pthr) in enumerate(protected_specs):
+        pratio = round(prot_changed[pidx] / max(1, prot_totals[pidx]), 6)
+        p_ok = pratio <= pthr
+        if not p_ok:
+            prot_failures.append(rn)
+        prot_summaries.append(
+            {
+                "name": rn,
+                "selector": rs,
+                "total_pixels": prot_totals[pidx],
+                "changed_pixels": prot_changed[pidx],
+                "diff_ratio": pratio,
+                "max_diff_ratio": pthr,
+                "ok": p_ok,
+            }
+        )
+
     diff_bbox: dict[str, Any] | None = None
     if changed_pixels > 0 and max_x >= min_x and max_y >= min_y:
         box_w = (max_x - min_x) + 1
@@ -758,18 +1123,54 @@ def compare_png_visual_regression(
             "height": box_h,
             "area_pct": round((box_w * box_h * 100.0) / max(1, total_pixels), 2),
         }
-    status = "identical" if changed_pixels == 0 else ("within_threshold" if within else "regression_detected")
+
+    failure_reasons: list[str] = []
+    if prot_failures:
+        failure_reasons.append(f"protected_region_drift:{','.join(prot_failures)}")
+    if hidden_ctrls:
+        failure_reasons.append(f"hidden_required_control:{','.join(hidden_ctrls)}")
+    if overflow_vps:
+        failure_reasons.append(f"mobile_overflow_detected:{','.join(overflow_vps)}")
+    if not outside_within:
+        failure_reasons.append("outside_allowed_diff_exceeded" if allowed_specs else "regression_detected")
+
+    all_ok = not failure_reasons
+    if prot_failures:
+        status = "protected_region_drift"
+    elif hidden_ctrls:
+        status = "hidden_required_control"
+    elif overflow_vps:
+        status = "mobile_overflow_detected"
+    elif not outside_within:
+        status = "regression_detected"
+    elif changed_pixels == 0:
+        status = "identical"
+    elif allowed_specs and allowed_changed > 0:
+        status = "intended_change_verified"
+    else:
+        status = "within_threshold"
+
     return {
-        "ok": within,
+        "ok": all_ok,
         "verified": True,
         "dimensions_match": True,
         "dimensions": [bw, bh],
         "total_pixels": total_pixels,
         "changed_pixels": changed_pixels,
         "diff_ratio": diff_ratio,
+        "outside_allowed_diff_ratio": outside_diff_ratio,
+        "allowed_region_diff_ratio": allowed_diff_ratio,
         "max_diff_ratio": threshold,
         "diff_bbox": diff_bbox,
         "layout_shift_detected": False,
+        "protected_drift_detected": bool(prot_failures),
+        "protected_regions": prot_summaries,
+        "control_visibility_results": ctrl_results,
+        "hidden_required_controls": hidden_ctrls,
+        "mobile_overflow_detected": bool(overflow_vps),
+        "overflow_viewports": overflow_vps,
+        "failure_reasons": failure_reasons,
+        "policy_version": VISUAL_POLICY_VERSION,
         "baseline_sha256": hashlib.sha256(raw_b).hexdigest(),
         "candidate_sha256": hashlib.sha256(raw_c).hexdigest(),
         "status": status,
@@ -784,6 +1185,13 @@ def compare_multi_viewport_visual_regression(
     viewports: Sequence[str] | None = None,
     max_diff_ratio: float = 0.01,
     channel_tolerance: int = 12,
+    allowed_regions: Sequence[Mapping[str, Any]] | None = None,
+    protected_regions: Sequence[Mapping[str, Any]] | None = None,
+    required_visible_controls: Sequence[Mapping[str, Any]] | None = None,
+    render_metadata: Mapping[str, Any] | None = None,
+    viewport_metrics: Mapping[str, Any] | None = None,
+    reject_blank: bool | None = None,
+    check_mobile_overflow: bool = True,
 ) -> dict[str, Any]:
     """Compare PNG screenshots across multiple responsive viewports for two labeled runs."""
     art_dir = Path(screenshots_dir).resolve()
@@ -792,33 +1200,126 @@ def compare_multi_viewport_visual_regression(
     failed_vps: list[str] = []
     missing_vps: list[str] = []
     worst_ratio = 0.0
+    protected_drift = False
+    hidden_controls_all: list[str] = []
+    overflow_vps_all: list[str] = []
+    failure_reasons_all: list[str] = []
+
+    # Reference dims (widest viewport) used to scale pixel bboxes per viewport.
+    _ref_dims: tuple[int, int] | None = None
+    for _vp_name, _w, _h, _mob in vp_list:
+        for _lbl in (baseline_label, candidate_label):
+            _p = art_dir / f"{_lbl}-{_vp_name}.png"
+            if _p.is_file() and not _p.is_symlink():
+                try:
+                    _dims = png_dimensions(_p.read_bytes()[:64])
+                except OSError:
+                    _dims = None
+                if _dims and (_ref_dims is None or _dims[0] > _ref_dims[0]):
+                    _ref_dims = _dims
+
+    def _scaled_regions(regions: Any, cur_dims: tuple[int, int] | None) -> Any:
+        if not regions or _ref_dims is None or cur_dims is None or cur_dims == _ref_dims:
+            return regions
+        sx = cur_dims[0] / max(1, _ref_dims[0])
+        sy = cur_dims[1] / max(1, _ref_dims[1])
+        out: list[dict[str, Any]] = []
+        for reg in regions:
+            if not isinstance(reg, Mapping) or not isinstance(reg.get("bbox"), Mapping):
+                out.append(reg)
+                continue
+            bb = reg["bbox"]
+            vals = [bb.get(k) for k in ("x", "y", "width", "height")]
+            if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals):
+                out.append(reg)
+                continue
+            x, y, w, h = vals
+            if x + w <= cur_dims[0] and y + h <= cur_dims[1]:
+                out.append(reg)
+                continue
+            copy = dict(reg)
+            copy["bbox"] = {
+                "x": max(0, int(round(float(x) * sx))),
+                "y": max(0, int(round(float(y) * sy))),
+                "width": max(1, int(round(float(w) * sx))),
+                "height": max(1, int(round(float(h) * sy))),
+            }
+            out.append(copy)
+        return out
 
     for vp_name, _w, _h, _mob in vp_list:
         b_path = art_dir / f"{baseline_label}-{vp_name}.png"
         c_path = art_dir / f"{candidate_label}-{vp_name}.png"
+        _cur_dims: tuple[int, int] | None = None
+        for _p in (c_path, b_path):
+            if _p.is_file() and not _p.is_symlink():
+                try:
+                    _cur_dims = png_dimensions(_p.read_bytes()[:64])
+                except OSError:
+                    _cur_dims = None
+                if _cur_dims:
+                    break
+        vp_metric_slice = (
+            {vp_name: viewport_metrics[vp_name]}
+            if isinstance(viewport_metrics, Mapping) and isinstance(viewport_metrics.get(vp_name), Mapping)
+            else None
+        )
         cmp_vp = compare_png_visual_regression(
             b_path,
             c_path,
             allowed_dir=art_dir,
             max_diff_ratio=max_diff_ratio,
             channel_tolerance=channel_tolerance,
+            allowed_regions=_scaled_regions(allowed_regions, _cur_dims),
+            protected_regions=_scaled_regions(protected_regions, _cur_dims),
+            required_visible_controls=required_visible_controls,
+            render_metadata=render_metadata,
+            viewport_metrics=vp_metric_slice,
+            reject_blank=reject_blank,
+            check_mobile_overflow=check_mobile_overflow,
         )
         vp_results[vp_name] = cmp_vp
         if not cmp_vp.get("verified"):
             missing_vps.append(vp_name)
         elif not cmp_vp.get("ok"):
             failed_vps.append(vp_name)
-        ratio = float(cmp_vp.get("diff_ratio") or 0.0)
+        if cmp_vp.get("protected_drift_detected"):
+            protected_drift = True
+        for hc in cmp_vp.get("hidden_required_controls") or ():
+            if hc not in hidden_controls_all:
+                hidden_controls_all.append(hc)
+        for ov in cmp_vp.get("overflow_viewports") or ():
+            if ov not in overflow_vps_all:
+                overflow_vps_all.append(ov)
+        for fr in cmp_vp.get("failure_reasons") or ():
+            if fr not in failure_reasons_all:
+                failure_reasons_all.append(fr)
+        ratio = float(cmp_vp.get("outside_allowed_diff_ratio", cmp_vp.get("diff_ratio")) or 0.0)
         if ratio > worst_ratio:
             worst_ratio = ratio
 
     verified_any = any(bool(v.get("verified")) for v in vp_results.values())
     all_verified = bool(vp_results) and not missing_vps
     all_ok = all_verified and not failed_vps
+    first_fail_status = next(
+        (str(vp_results[vp].get("status") or "") for vp in failed_vps if vp_results[vp].get("status")),
+        "regression_detected",
+    )
+    _any_changed = any(
+        int(v.get("changed_pixels") or 0) > 0 for v in vp_results.values() if isinstance(v, Mapping)
+    )
     status = (
         "unverified"
         if not all_verified
-        else ("regression_detected" if failed_vps else ("within_threshold" if worst_ratio > 0 else "identical"))
+        else (
+            first_fail_status
+            if failed_vps
+            else (
+                "intended_change_verified"
+                if allowed_regions and _any_changed
+                else ("within_threshold" if worst_ratio > 0 else "identical")
+            )
+        )
     )
     return {
         "ok": all_ok,
@@ -829,6 +1330,12 @@ def compare_multi_viewport_visual_regression(
         "candidate_label": candidate_label,
         "worst_diff_ratio": round(worst_ratio, 6),
         "max_diff_ratio": max(0.0, float(max_diff_ratio)),
+        "protected_drift_detected": protected_drift,
+        "hidden_required_controls": hidden_controls_all,
+        "mobile_overflow_detected": bool(overflow_vps_all),
+        "overflow_viewports": overflow_vps_all,
+        "failure_reasons": failure_reasons_all,
+        "policy_version": VISUAL_POLICY_VERSION,
         "viewports": vp_results,
         "failed_viewports": failed_vps,
         "missing_viewports": missing_vps,
@@ -869,6 +1376,26 @@ def reset_plan_runtime(ws_root: Path, *, clear_artifacts: bool = False) -> dict[
     if rt_dir.is_dir() and not rt_dir.is_symlink():
         shutil.rmtree(rt_dir, ignore_errors=True)
         removed.append("runtime/")
+    # Bump (never delete) evidence generations: deleting the counter would let a
+    # concurrent writer's snapshot generation collide again (ABA race).
+    gen_path = root / ".evidence_generation.json"
+    if gen_path.is_file() and not gen_path.is_symlink():
+        try:
+            gen_doc = json.loads(gen_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeError):
+            gen_doc = {}
+        if isinstance(gen_doc, dict) and gen_doc:
+            bumped = {
+                str(k): int(v) + 1
+                for k, v in gen_doc.items()
+                if isinstance(v, int) and not isinstance(v, bool)
+            }
+            if bumped:
+                try:
+                    atomic_write_text(gen_path, json.dumps(bumped, indent=2))
+                    removed.append(".evidence_generation.json(bumped)")
+                except OSError:
+                    pass
     return {"ok": True, "removed": sorted(set(removed)), "state": "reset"}
 
 
@@ -878,6 +1405,7 @@ def all_viewport_names(viewports: Iterable[tuple[str, int, int, bool]] = RESPONS
 
 __all__ = [
     "RESPONSIVE_VIEWPORTS",
+    "VISUAL_POLICY_VERSION",
     "all_viewport_names",
     "compare_multi_viewport_visual_regression",
     "compare_png_visual_regression",

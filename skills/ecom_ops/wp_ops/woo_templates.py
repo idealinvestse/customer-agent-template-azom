@@ -135,6 +135,52 @@ def extract_php_code_segments(content: str) -> tuple[str, list[bool]]:
     return "".join(out), in_string
 
 
+def _fold_hook_literal(expr: str) -> str:
+    """Fold a concatenation of quoted string literals; return '' when dynamic."""
+    parts: list[str] = []
+    depth = 0
+    current: list[str] = []
+    quote = ""
+    i = 0
+    text = str(expr or "")
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            current.append(ch)
+            if ch == "\\" and i + 1 < len(text):
+                current.append(text[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            current.append(ch)
+        elif ch in "([{":
+            depth += 1
+            current.append(ch)
+        elif ch in ")]}":
+            depth -= 1
+            current.append(ch)
+        elif ch == "." and depth == 0:
+            parts.append("".join(current).strip())
+            current = []
+        else:
+            current.append(ch)
+        i += 1
+    parts.append("".join(current).strip())
+    folded = ""
+    for part in parts:
+        inner = part[1:-1] if len(part) >= 2 and part.startswith("(") and part.endswith(")") else part
+        lit = unquote_literal(inner)
+        if lit is None:
+            return ""
+        folded += lit
+    return folded
+
+
 def analyze_php_hooks(content: str) -> dict[str, Any]:
     """Extract executable WordPress/WooCommerce hook calls inside real PHP tags."""
     stripped, in_string = extract_php_code_segments(content)
@@ -165,12 +211,21 @@ def analyze_php_hooks(content: str) -> dict[str, Any]:
         args = read_call_args(stripped, open_paren, limit=500)
         if not args:
             continue
-        hook_name = unquote_literal(args[0]) or ""
+        _folded = _fold_hook_literal(args[0])
+        if _folded:
+            hook_name = _folded
+        else:
+            _raw = str(args[0]).strip()
+            _inner = unquote_literal(_raw) or ""
+            # Reject pseudo-literals like `'woocommerce_' . $suffix` (unquote
+            # would otherwise return the concatenation remnant as a name).
+            hook_name = _inner if _inner and _raw[:1] not in _inner and "'" not in _inner and '"' not in _inner else ""
         hook_expr = args[0]
         entry: dict[str, Any] = {
             "kind": norm_kind,
             "fn": raw_fn,
             "hook": hook_name,
+            "hook_dynamic": not hook_name,
             "hook_expr": hook_expr,
             "args": args,
             "arg_count": len(args),

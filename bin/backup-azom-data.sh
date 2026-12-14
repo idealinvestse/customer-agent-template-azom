@@ -75,6 +75,9 @@ if [[ "$DRY_RUN" == "1" ]]; then
   exit 0
 fi
 
+[[ ! -e "${DATA_DIR}/.maintenance.lock" ]] \
+  || die "Underhållsläge aktivt (${DATA_DIR}/.maintenance.lock) — backup pausad tills återställning är klar."
+
 mkdir -p "$BACKUP_DIR"
 
 cleanup_partial() {
@@ -142,7 +145,17 @@ verify_sqlite() {
   [[ "$result" == "ok" ]] || die "SQLite integrity_check misslyckades för ${target}: ${result}"
 }
 
+entry_sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | cut -d' ' -f1
+  else
+    shasum -a 256 "$1" | cut -d' ' -f1
+  fi
+}
+
 # SQLite's online backup API keeps each live database consistent under WAL writes.
+declare -a MANIFEST_DB_ENTRIES=()
+declare -a EXPECTED_DB_NAMES=()
 for database in cases telegram_jobs research_jobs messenger_jobs messenger_proposals wp_change_ledger seo_studio shop_intel market_sync i18n; do
   case "$database" in
     cases)
@@ -190,6 +203,8 @@ for database in cases telegram_jobs research_jobs messenger_jobs messenger_propo
     log "Creating online SQLite backup of ${database}"
     backup_sqlite "$SOURCE_DB" "$TARGET_DB"
     verify_sqlite "$TARGET_DB"
+    EXPECTED_DB_NAMES+=("${database}")
+    MANIFEST_DB_ENTRIES+=("${database}|$(basename "$TARGET_DB")|$(stat -c%s "$TARGET_DB")|$(entry_sha256_of "$TARGET_DB")")
   fi
 done
 
@@ -269,6 +284,7 @@ tar -czf "$TARBALL" \
   --exclude="*/research_artifacts*" \
   --exclude="*/wp_ssh.lock" \
   --exclude="*/search_router_health.lock" \
+  --exclude="*/.maintenance.lock" \
   -C "$(dirname "$DATA_DIR")" \
   "$(basename "$DATA_DIR")"
 
@@ -290,6 +306,17 @@ sha256_of() {
   echo "backup_ts=${TS}"
   echo "data_dir=${DATA_DIR}"
   echo "backup_dir=${STAMP_DIR}"
+  echo "manifest_version=2"
+  EXPECTED_DB_CSV="$(IFS=,; echo "${EXPECTED_DB_NAMES[*]:-none}")"
+  [[ -n "$EXPECTED_DB_CSV" ]] || EXPECTED_DB_CSV="none"
+  echo "expected_databases=${EXPECTED_DB_CSV}"
+  for _entry in "${MANIFEST_DB_ENTRIES[@]:-}"; do
+    [[ -n "$_entry" ]] || continue
+    IFS='|' read -r _db_name _db_file _db_bytes _db_sha <<< "$_entry"
+    echo "db_${_db_name}_file=${_db_file}"
+    echo "db_${_db_name}_bytes=${_db_bytes}"
+    echo "db_${_db_name}_sha256=${_db_sha}"
+  done
   echo "cases_db_bytes=$(stat -c%s "${BUILD_DIR}/cases.db" 2>/dev/null || echo 0)"
   echo "telegram_jobs_db_bytes=$(stat -c%s "${BUILD_DIR}/telegram_jobs.sqlite3" 2>/dev/null || echo 0)"
   echo "research_jobs_db_bytes=$(stat -c%s "${BUILD_DIR}/research_jobs.sqlite3" 2>/dev/null || echo 0)"
@@ -298,6 +325,8 @@ sha256_of() {
   echo "wp_change_ledger_db_bytes=$(stat -c%s "${BUILD_DIR}/wp_change_ledger.sqlite3" 2>/dev/null || echo 0)"
   echo "seo_studio_db_bytes=$(stat -c%s "${BUILD_DIR}/seo_studio.sqlite3" 2>/dev/null || echo 0)"
   echo "shop_intel_db_bytes=$(stat -c%s "${BUILD_DIR}/shop_intel.sqlite3" 2>/dev/null || echo 0)"
+  echo "market_sync_db_bytes=$(stat -c%s "${BUILD_DIR}/market_sync.sqlite3" 2>/dev/null || echo 0)"
+  echo "i18n_db_bytes=$(stat -c%s "${BUILD_DIR}/i18n.sqlite3" 2>/dev/null || echo 0)"
   echo "tarball_bytes=$(stat -c%s "$TARBALL" 2>/dev/null || echo 0)"
   echo "tarball_sha256=$(sha256_of "$TARBALL")"
   echo "outbox=${OUTBOX}"

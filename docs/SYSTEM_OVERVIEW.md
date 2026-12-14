@@ -23,15 +23,15 @@ Use this section to orient in under 60 seconds before touching any code or docs:
 | Metric | Verified Value | Canonical Source |
 |--------|---------------|------------------|
 | Python modules in `skills/ecom_ops/` | **309** `.py` files across **11** packages + root | `skills/ecom_ops/` |
-| Registered WP/agent tools (`TOOL_REGISTRY`) | **80** (`80/80` `expose_to_llm=True`; `0` deploy/promote tools; `0` legacy `fe-*` tools) | `skills/ecom_ops/wp_ops/tools/registry.py` |
-| File/workspace vs drift-read vs parallel-safe tools | `ALL_FILE_TOOLS=73` (`16` + `57`) · `WP_TOOL_NAMES=17` (`10` shared) · `READ_ONLY_TOOLS=48` · `PARALLEL_SAFE_TOOLS=48` | `skills/ecom_ops/wp_ops/agent_tools.py` |
+| Registered WP/agent tools (`TOOL_REGISTRY`) | **119** (`119/119` `expose_to_llm=True`; `0` deploy/promote tools; `0` legacy `fe-*` tools) | `skills/ecom_ops/wp_ops/tools/registry.py` |
+| File/workspace vs drift-read vs parallel-safe tools | `ALL_FILE_TOOLS=112` · `WP_TOOL_NAMES=18` (`11` shared) · `READ_ONLY_TOOLS=69` · `PARALLEL_SAFE_TOOLS=69` | `skills/ecom_ops/wp_ops/agent_tools.py` |
 | Specialized non-WP / page-review tool sets | `_FAST_READ_TOOL_SCHEMAS=4` · `PAGE_REVIEW_TOOLS=4` · `RESEARCH_TOOL_SCHEMAS=5` | `chat_agent.py`, `page_review_loop.py`, `research/tools.py` |
-| Playbooks & skill cards | `PLAYBOOK_TOPICS=23` · **16** `skills/*/SKILL.md` cards | `wp_ops/playbooks.py`, `skill_loader.py` |
+| Playbooks & skill cards | `PLAYBOOK_TOPICS=27` · **17** `skills/*/SKILL.md` cards | `wp_ops/playbooks.py`, `skill_loader.py` |
 | Model profiles, prompts & loop profiles | **9** model profiles · **7** versioned prompts · **5** loop profiles | `config/model_profiles.yaml`, `prompts.yaml`, `loop_controller.yaml` |
 | Research profiles & Shop Intel domains | **13** research profiles (`$25` isolated cap) · **7** `shop_intel` domains | `config/research.yaml`, `config/shop_intel.yaml` |
 | RBAC permissions & protected overlay keys | **22** `Permission` enums · **41** `PROTECTED_OVERLAY_KEYS` | `rbac.py`, `runtime_env.py` |
-| Dashboard Flask routes | **166** routes (`1` app + `2` auth + `3` health + `2` webhook + `14` core + `4` cases + `4` marketing + `9` oauth + `10` google_oauth + `24` oscar + `12` research + `23` seo + `5` shop_intel + `53` wp) | `infrastructure/dashboard/` |
-| Companion Bridge & Staging Guard | `azom-ops-bridge` **`v2.2.0`** (`schema_version=2`, **43** REST route paths / **47** handlers, **12** PHP files / **14** plugin files, **15** hooks) + `azom-staging-guard` **`v1.0.0`** (**11** hooks) | `wordpress-plugin/` |
+| Dashboard Flask routes | **170** routes (**169** non-static) (`1` app + `2` auth + `3` health + `2` webhook + `14` core + `4` cases + `4` marketing + `9` oauth + `10` google_oauth + `24` oscar + `12` research + `23` seo + `5` shop_intel + `53` wp) | `infrastructure/dashboard/` |
+| Companion Bridge & Staging Guard | `azom-ops-bridge` **`v2.3.0`** (`schema_version=2`, **52** REST route paths / **56** handlers, **13** PHP files, **15** hooks) + `azom-staging-guard` **`v1.0.0`** (**11** hooks) | `wordpress-plugin/` |
 | Config, scripts, systemd & living docs | **18** config files · **23** `bin/` scripts · **12** systemd units (`7` `.service`, `5` `.timer`) · **73** living `.md` docs | `config/`, `bin/`, `infrastructure/systemd/` |
 
 ### Hard HITL & Safety Invariants (Never Violate)
@@ -49,7 +49,7 @@ Use this section to orient in under 60 seconds before touching any code or docs:
 | `infrastructure/systemd/` | **12** production systemd service & timer units |
 | `infrastructure/nginx/`, `caddy/` | Reverse-proxy configs for `dashboard.azom.no` and `staging.azom.no` |
 | `infrastructure/docker-compose*.yml` | Dev, prod (`azom-agent:3.0`), and local staging WP compose stacks |
-| `wordpress-plugin/` | `azom-ops-bridge` v2.2.0 REST bridge & `azom-staging-guard` v1.0.0 MU-plugin |
+| `wordpress-plugin/` | `azom-ops-bridge` v2.3.0 REST bridge & `azom-staging-guard` v1.0.0 MU-plugin |
 | `config/` | **18** declarative YAML/JSON configs (`AZOM_CONFIG_DIR`, mounted read-only in Docker) |
 | `bin/` | **23** install, launch, poll, backup, soak, staging-sync, and runtime-fetch scripts |
 | `docs/` | Living documentation (`34` root docs + `18` `docs/runbooks/*.md`) |
@@ -114,7 +114,7 @@ flowchart TD
     subgraph Integrations["Model Router and External Integrations"]
         MR["ModelRouter (ChatGPT OAuth -> Grok Build -> xAI Key -> OpenRouter $100)"]
         StoreAPI["WooCommerce REST v3 + WordPress REST v2 + SFTP Read-Only"]
-        Bridge["azom-ops-bridge v2.2.0 (47 Handlers) + azom-staging-guard"]
+        Bridge["azom-ops-bridge v2.3.0 (56 Handlers) + azom-staging-guard"]
         Google["GA4 RunReport + Google Ads GAQL + GSC Read-Only"]
         WebSearch["SearchRouter (Mock, Parallel, Exa, Brave, Tavily, SearXNG, $25 Cap)"]
     end
@@ -261,7 +261,7 @@ stateDiagram-v2
 
     note right of staging_deployed
         Requires azom-staging-guard GET /staging/safety
-        and Bridge v2.2.0 base_sha256 + work_sha256 pin
+        and Bridge v2.3.0 base_sha256 + work_sha256 pin
     end note
 ```
 
@@ -309,7 +309,7 @@ flowchart LR
 |--------------|---------|-----------------------------|---------------|--------------|-----------------------|
 | **Entry & Config** | `__init__.py`, `__main__.py`, `cli.py`, `launcher.py`, `config.py`, `profile.py`, `prompts.py`, `runtime_env.py`, `runtime_profile.py`, `feature_flags.py` | Exposes `azom-ecom-ops` (`3.0.0`), CLI parser (`135` parser nodes), startup preflight launcher (`--check`, `--init-env`, `--target`), YAML config loaders (`AppConfig`, `profile.yaml`, `prompts.yaml`), and `runtime_env.py` process-vs-overlay resolution. | Separates declarative read-only config (`AZOM_CONFIG_DIR`) from writable runtime toggles (`runtime.env`, `feature_flags.json`) while protecting safety-critical env flags. | `PyYAML`, `config/*.yaml`, `AZOM_DATA_DIR/{runtime.env,secrets.env,feature_flags.json}`, `AZOM_NULL_SEND`. | `runtime_env.py` locks **41** `PROTECTED_OVERLAY_KEYS` against dashboard `runtime.env`/`secrets.env` overrides; `runtime_profile.py` enforces `--null-send` / `AZOM_NULL_SEND`. |
 | **RBAC, Security & Audit** | `rbac.py`, `security.py`, `audit.py`, `escalation.py`, `telemetry.py`, `budget.py`, `json_logging.py` | Implements `Permission` (**22** enums) and `ROLE_PERMISSIONS` (`viewer`/`read_only`, `operator`, `full_admin`), input validators & secret redaction (`redact_secrets`), structured JSONL audit/escalation/telemetry streams, and OpenRouter `$100` budget pacing. | Enforces least-privilege separation between Jonatan (`viewer`), automated `agent` (`operator`), and Oscar (`full_admin`), while preventing token/PII leaks into logs or telemetry. | `config/rbac.yaml`, `config/limits.yaml`, `AZOM_DATA_DIR/{audit.jsonl,escalations.jsonl,telemetry.jsonl}`. | Every mutating CLI/dashboard/bot action calls `require_permission`; `security.py` blocks shell metacharacters and scrubs Woo/WP/OAuth/API secrets. |
-| **LLM & Loop Governance** | `llm.py`, `agent_loop_controller.py`, `skill_loader.py` | `llm.py` facades `ModelRouter`; `agent_loop_controller.py` provides stdlib-only `DynamicLoopController` across **5** profiles (`wp_file`, `wp_file_pre_clarify`, `wp_drift`, `fast_read`, `non_wp_read`) with progress-earned budget extensions, transient retries, chunked-read exemptions, and anti-loop/stagnation breakers; `skill_loader.py` parses **16** `skills/*/SKILL.md` cards. | Prevents runaway LLM tool loops, isolates provider routing from callers, and enforces progressive disclosure of specialized playbooks/skills. | `model_router/*`, `config/loop_controller.yaml`, `skills/*/SKILL.md`. | Zero imports from `bot` or `wp_ops` in `agent_loop_controller.py`; `llm.py` enforces prompt-injection boundaries and never hides route failures. |
+| **LLM & Loop Governance** | `llm.py`, `agent_loop_controller.py`, `skill_loader.py` | `llm.py` facades `ModelRouter`; `agent_loop_controller.py` provides stdlib-only `DynamicLoopController` across **5** profiles (`wp_file`, `wp_file_pre_clarify`, `wp_drift`, `fast_read`, `non_wp_read`) with progress-earned budget extensions, transient retries, chunked-read exemptions, and anti-loop/stagnation breakers; `skill_loader.py` parses **17** `skills/*/SKILL.md` cards. | Prevents runaway LLM tool loops, isolates provider routing from callers, and enforces progressive disclosure of specialized playbooks/skills. | `model_router/*`, `config/loop_controller.yaml`, `skills/*/SKILL.md`. | Zero imports from `bot` or `wp_ops` in `agent_loop_controller.py`; `llm.py` enforces prompt-injection boundaries and never hides route failures. |
 | **Health, GC & Eval** | `ops_gc.py`, `ops_status.py`, `runtime_health.py`, `healthcheck.py`, `smoke.py`, `soak_preflight.py`, `order_context.py`, `kpis.py`, `classify_eval.py`, `draft_eval.py`, `drift_check.py`, `trends.py` (+ 3 deprecated V1 shims) | `ops_gc.py` prunes expired `wr-*` workspaces (respecting grace hours), ephemeral `pv-*` dirs, inbound media, expired SQLite proposals/pins, `shop_intel` runs, and gzips oversized JSONL logs. `runtime_health.py` maintains bounded 200-entry `runtime_errors.jsonl` and read-only snapshots (poller lease, queues, breakers, OAuth TTL, disk). Eval tools measure KPIs, classification/draft quality, and preflight readiness. | Keeps single-host CX22/CPX21 disk and SQLite healthy unattended, gives Oscar one-glance ops visibility (`/ops/runtime`, `/ops`), and ensures readiness/soak checks never fabricate green state. | `AZOM_DATA_DIR` DBs & logs, `last_case_poll.json`, `integrations/woocommerce.py` (`order_context`), `cases/store.py`. | `ops_gc` refuses symlinks and enforces strict `data_dir` containment; `runtime_health` redacts URLs, Bearer tokens, and API keys and never returns token values; `soak_preflight` always keeps `soak_complete: false`. |
 
 ### 2.2 Domain Actions (`skills/ecom_ops/actions/` — 7 modules)
@@ -369,7 +369,7 @@ flowchart LR
   - *Core Service, Registry & Ledger:* `service.py`, `policy.py`, `registry.py`, `config.py`, `connectors.py`, `credentials.py`, `locks.py`, `models.py`, `pii.py`, `store.py`, `ssh_settings.py`, `backup.py`, `health.py`, `change_ledger.py`, `rollback_service.py`, `deploy_orchestrator.py`, `staging_promotion.py`.
   - *File & Plugin Ops:* `files.py`, `file_changes.py`, `file_paths.py`, `file_plans.py`, `file_policy.py`, `file_transport.py`, `plugin_service.py`, `plugin_policy.py`, `plugin_plans.py`, `plugin_exec.py`, `plugin_diagnostics.py`.
   - *Pure-Python Intelligence & Playbooks:* `code_index.py`, `static_checks.py`, `source_scan.py`, `search.py`, `theme_json.py`, `woo_templates.py`, `wporg_intel.py`, `html_sanitize.py`, `playbooks.py` (**23** `PLAYBOOK_TOPICS`), `agent_tools.py`.
-  - *Review Workspaces (`wp_ops/review/*`) & Tool Runtime (`wp_ops/tools/*`):* Isolated `wr-*` workspace lifecycle (`base/`, `work/`, `origin/`, `artifacts/`), `wp-review-catalog` v1 checks, local PHP/sandbox/browser preview + `preview_overlay.json` shim + multimodal self-check, and **80** registered tools (`TOOL_REGISTRY`) with **7** capability groups (`drift_analysis` 29, `workspace` 19, `seo` 11, `preview_catalog` 8, `web_research` 6, `shop_intel` 4, `fe_plan` 3).
+  - *Review Workspaces (`wp_ops/review/*`) & Tool Runtime (`wp_ops/tools/*`):* Isolated `wr-*` workspace lifecycle (`base/`, `work/`, `origin/`, `artifacts/`), `wp-review-catalog` v1 checks, local PHP/sandbox/browser preview + `preview_overlay.json` shim + multimodal self-check, and **119** registered tools across eight groups (workspace 44, drift_analysis 30, preview_catalog 14, seo 11, i18n 7, web_research 6, shop_intel 4, fe_plan 3).
 - **What it does & How it works:** `registry.py` loads 1:1 paired site definitions (`azom-no <-> azom-no-staging` in `config/wp_sites.yaml`; `mock-shop <-> mock-staging` in `config/wp_sites.mock.yaml`) with isolated `WP_SECRET_*`, `WP_BRIDGE_SECRET_*`, and `WOO_SECRET_*` refs. Chat agents inspect live/mock sites via read-only tools and build/validate code, `page_draft.json`, and `product_edits.json` inside `wr-*` sandboxes. `StagingPromotionService` enforces the mandatory 4-stage pipeline (`tests_passed` -> Oscar `staging_deployed` with Bridge safety check -> Jonatan/Oscar `staging_approved` 7-day TTL -> Oscar `deployed` with Change Vault snapshot & canary rollback). `PluginOpsService` plans canary/policy plugin updates (`plu-*`), autoupdate policies (`pau-*`), and WSOD quarantine/recovery (`plr-*`).
 - **Why it exists:** Allows rapid AI-assisted theme, plugin, UI, and WooCommerce work while eliminating direct-to-production breakage, cross-site credential leakage, and unrecoverable WSODs.
 - **Dependencies:** `config/wp_sites*.yaml`, `integrations/wp/*`, `integrations/wordpress.py`, `integrations/woocommerce.py`, `AZOM_DATA_DIR/{wp_ops_state.json,wp_review_plans.json,wp_workspaces/,wp_change_ledger.sqlite3,wp_staging_safety.json,wp_plugin_*.json}`.
@@ -405,13 +405,13 @@ flowchart LR
 ### 2.12 Dashboard Web App & CSP-Strict Frontend (`infrastructure/dashboard/`)
 
 - **Modules:** `app.py`, `auth.py`, `webhooks.py`, `health_routes.py`, `core_routes.py`, `cases_routes.py`, `marketing_routes.py`, `oauth_routes.py`, `google_oauth_routes.py`, `oscar_routes.py`, `research_routes.py`, `seo/{audit_routes,campaign_routes,proposal_routes,common}.py`, `shop_intel_routes.py`, `wp/{sites_routes,files_routes,ssh_routes,preview_routes,review_routes,plugins_routes,changes_routes,common}.py`, `wp_routes.py`, `frontend/`, `templates/`, `static/`.
-- **What it does & How it works:** `app.py` registers **166** Flask routes served via Waitress in production (`127.0.0.1:8080`). `frontend/` builds Tailwind CSS v4 and syncs `@alpinejs/csp` + self-hosted WOFF2 fonts (`Sora`, `Source Sans 3`, `JetBrains Mono`) into `static/` at build time — zero Node required at runtime. `templates/base.html` and `_ui.html` provide navigation, command palette, and HITL confirmation modals.
+- **What it does & How it works:** `app.py` registers **170** Flask routes (**169** non-static) served via Waitress in production (`127.0.0.1:8080`). `frontend/` builds Tailwind CSS v4 and syncs `@alpinejs/csp` + self-hosted WOFF2 fonts (`Sora`, `Source Sans 3`, `JetBrains Mono`) into `static/` at build time — zero Node required at runtime. `templates/base.html` and `_ui.html` provide navigation, command palette, and HITL confirmation modals.
 - **Why it exists:** Serves as the human system of record for Jonatan and Oscar while exposing public liveness/readiness probes, token-gated `/metrics`, and HMAC-authenticated webhooks.
 - **Security & HITL gates:** Strict CSP (`default-src 'self'; script-src 'self'; object-src 'none'; frame-ancestors 'none'`, no `'unsafe-eval'`, no inline scripts/handlers); Basic Auth + session cookies + CSRF on browser POSTs (`DASHBOARD_SECRET_KEY`); `METRICS_SCRAPE_TOKEN` Bearer on `/metrics`; HMAC on `/webhooks/*`; `/ready` fails closed (`503`) when mail is unconfigured or cases poll is stale.
 
 ### 2.13 WordPress Sidecar Plugins (`wordpress-plugin/`)
 
-- **`azom-ops-bridge` v2.2.0 (`schema_version: 2`, 14 files / 12 PHP files, 43 REST route paths / 47 handlers, 15 hooks):**
+- **`azom-ops-bridge` v2.3.0 (`schema_version: 2`, 13 PHP files, 52 REST route paths / 56 handlers, 15 hooks):**
   - *Includes (`includes/`):* `class-auth.php` (HMAC-SHA256 + DB nonce anti-replay + intra-request memoization + Redis-resilient rate-limit mirrors), `class-health.php` (`SCHEMA_VERSION=2`, pins `home_host`, `wp_environment_type`, `bridge_env`), `class-snapshots.php` (above-webroot Change Vault preference, 1 MiB snapshot cap, atomic `.apply.lock`), `class-ops.php`, `class-plugins.php` (Woo funnel canary paths `/`, `/shop/`, `/cart/`, `/checkout/`), `class-seo.php` (Yoast/RankMath/AIOSEO 5.x/SEOPress + media alt + Elementor/Term SEO), `class-staging.php` (`GET /staging/safety`, `GET /files/manifest` up to `500` files, `POST /pages/upsert` with `dry_run`, `403 prod_publish_requires_explicit_flag`, `409 page_drift_detected`, `_azom_page_css` `wp_head` hook), `class-translations.php`, `class-diagnostics.php`, `class-jobs.php`, plus `azom-ops-bridge.php` and `uninstall.php`.
   - *Build tooling:* `bin/build-wp-bridge-plugin.py` produces deterministic ZIPs and `manifest.json` after static PHP security checks.
 - **`azom-staging-guard` v1.0.0 (`wordpress-plugin/azom-staging-guard/azom-staging-guard.php`, 11 hooks):**
@@ -714,7 +714,7 @@ Authoritative tracking: [`CURRENT_STATE.md`](CURRENT_STATE.md) · Scores: [`MATU
 | Cases 2.0 + Path B / B2 + Shadow Live Ledger | **Shipped in code** | **Oscar A1 live soak** ([`PILOT_OPS.md`](PILOT_OPS.md)); **FU9 auto-send NOT wired**; NO/DK disabled |
 | Marketing Google (Ads + GA4 live reads) | **Shipped in code** | Mutate / MP / Merchant writes remain refused |
 | Model Router (ChatGPT OAuth, Grok Build, xAI key, OpenRouter) | **Shipped in code** | Live SIWC ChatGPT connect is Oscar's step ([`runbooks/model-oauth.md`](runbooks/model-oauth.md)) |
-| WordPress Ops + Staging Mirror 4-Stage Pipeline + Bridge v2.2.0 | **Shipped in code** | Live `staging.azom.no` provisioning, isolated secrets & `bin/wp-staging-sync.sh --execute` (Oscar); DB restore stays refused |
+| WordPress Ops + Staging Mirror 4-Stage Pipeline + Bridge v2.3.0 | **Shipped in code** | Live `staging.azom.no` provisioning, isolated secrets & `bin/wp-staging-sync.sh --execute` (Oscar); DB restore stays refused |
 | SEO Studio (SE/NO/DK) + Webshop Intelligence (`shop_intel`) + Web Research | **Shipped in code** | Live egress/write flags + provider keys remain Oscar-gated |
 | Telegram Jobs & Messenger Queue + Dashboard CSP UX | **Shipped in code** | Production acceptance & allowlist configuration (Oscar + Jonatan) |
 

@@ -96,8 +96,9 @@ def test_to_dict_preserves_none_vs_false():
 def test_schema_v5_nullable_shadow(tmp_path, monkeypatch):
     monkeypatch.setenv("AZOM_DATA_DIR", str(tmp_path))
     store = CaseStore(path=tmp_path / "cases.db")
-    assert store.schema_version() >= 5
-    assert SCHEMA_VERSION == 6
+    assert store.schema_version() >= 8
+    assert store.schema_version() == SCHEMA_VERSION
+    assert SCHEMA_VERSION >= 8
     case = store.create_case(
         mailbox_id="support_default",
         subject="Hej",

@@ -682,6 +682,18 @@ def test_editing_workspace_after_staging_approval_auto_invalidates(
     assert blocked_new.ok is False
 
 
+def _install_staging_read_fixture(monkeypatch: pytest.MonkeyPatch, bridge: WpBridgeClient) -> None:
+    """Supply independent synthetic stage evidence to tests exercising live flag ordering."""
+    monkeypatch.setattr(
+        "ecom_ops.wp_ops.staging_promotion._read_staging_render",
+        lambda site, deploy, root, **_kw: {
+            "ok": True, "fixture_ids": ["isolated_theme"], "render_sha256": "a" * 64,
+            "deployed_work_sha256": deploy["work_sha256"],
+        },
+    )
+    monkeypatch.setattr(type(bridge), "theme_architecture", lambda self, **kw: {"theme": {"stylesheet": "azom-child"}})
+
+
 def test_staging_unsafe_blocks_deploy_and_live_gate_separation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -720,6 +732,11 @@ def test_staging_unsafe_blocks_deploy_and_live_gate_separation(
         "mock-shop", plan_id, base_sha256=base_sha, work_sha256=work_sha, actor="oscar"
     )
     assert ok_stg.ok is True, ok_stg
+    premature = svc.approve_staging_review("mock-shop", plan_id, work_sha256=work_sha, actor="jonatan")
+    assert not premature.ok and premature.data["error_class"] == "StagingRenderVerificationRequired"
+    _install_staging_read_fixture(monkeypatch, bc_stg)
+    probe = svc.verify_staging_render("mock-shop", plan_id, actor="jonatan")
+    assert probe.ok, probe.data
     app = svc.approve_staging_review("mock-shop", plan_id, work_sha256=work_sha, actor="jonatan")
     assert app.ok is True
 
@@ -1212,6 +1229,17 @@ def test_lifecycle_protection_deployed_no_expire_no_supersede_checks_refresh_res
     assert ext.ok is True, ext
     assert datetime.fromisoformat(ext.data["expires_at"]) > now[0] + timedelta(hours=150)
 
+    # A workspace extension cannot renew a seven-day human sign-off.
+    from ecom_ops.wp_ops.review.store import check_staging_approval
+
+    extended = dict(row_sa_ref, expires_at=(now[0] + timedelta(days=30)).isoformat())
+    for days, valid in ((0, True), (6, False), (8, False)):
+        error = check_staging_approval(
+            extended, expected_staging_site_id="mock-staging", work_sha256=work_sha,
+            now=now[0] + timedelta(days=days),
+        )
+        assert (error is None) is valid
+
     # note_process_restart stops sandbox WITHOUT overwriting staging_approved status
     restarted = plans.note_process_restart(actor="agent")
     assert restarted >= 1
@@ -1637,6 +1665,14 @@ def test_credential_isolation_host_pinning_slug_lookup_and_bridge_pages_upsert(
     svc_live_host = StagingPromotionService(
         data_dir=tmp_path, registry_path=MOCK_REGISTRY, bridge_factory=lambda _s: live_bc
     )
+    wrong_mode = svc_live_host.promote_to_production(
+        "mock-shop", pid_prod, base_sha256=b_sha, work_sha256=w_sha, actor="oscar"
+    )
+    assert not wrong_mode.ok and wrong_mode.data["error_class"] == "StagingRenderVerificationRequired"
+    _install_staging_read_fixture(monkeypatch, bc_stg)
+    probe = svc_m.verify_staging_render("mock-shop", pid_prod, actor="jonatan")
+    assert probe.ok, probe.data
+    assert svc_m.approve_staging_review("mock-shop", pid_prod, work_sha256=w_sha, actor="jonatan").ok
     blocked_host = svc_live_host.promote_to_production(
         "mock-shop", pid_prod, base_sha256=b_sha, work_sha256=w_sha, actor="oscar"
     )

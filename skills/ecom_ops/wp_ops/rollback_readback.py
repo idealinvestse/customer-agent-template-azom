@@ -191,6 +191,33 @@ def _entity_readback(
             return MISMATCH, f"Produkt #{pid} avviker i fält: {', '.join(mismatches)}."
         return MATCH, ""
 
+    if cat == "product_variation":
+        expected = {
+            k: v for k, v in state.items() if k not in _IGNORED_PRODUCT_KEYS and v is not None
+        }
+        if not expected:
+            return NOT_SUPPORTED, "Snapshot saknar variationsfält att jämföra."
+        if woo is None or not hasattr(woo, "list_product_variations"):
+            return UNAVAILABLE, "Ingen WooCommerce-klient för återläsning av variation."
+        pid = str(meta.get("product_id") or "")
+        vid = str(meta.get("variation_id") or target_tail)
+        if not pid:
+            return NOT_SUPPORTED, "Snapshot saknar produkt-id för variationen."
+        try:
+            rows = woo.list_product_variations(pid)
+        except Exception as exc:
+            return UNAVAILABLE, f"Kunde inte läsa variationer för produkt #{pid} ({type(exc).__name__})."
+        curr = next(
+            (dict(r) for r in (rows or []) if isinstance(r, dict) and str(r.get("id") or "") == vid),
+            {},
+        )
+        if not curr:
+            return MISMATCH, f"Variation #{vid} saknas för produkt #{pid}."
+        mismatches = verify_product_fields(expected, curr)
+        if mismatches:
+            return MISMATCH, f"Variation #{vid} avviker i fält: {', '.join(mismatches)}."
+        return MATCH, ""
+
     if cat == "order":
         exp_status = str(state.get("status") or "").strip()
         if not exp_status:

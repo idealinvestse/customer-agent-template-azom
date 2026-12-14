@@ -66,12 +66,12 @@ def _setup_mock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> WpOpsService
 
 
 def test_tool_registry_invariant_counts_preserved() -> None:
-    assert len(TOOL_REGISTRY) == 112
-    assert sum(1 for spec in TOOL_REGISTRY.values() if spec.expose_to_llm) == 112
-    assert len(ALL_FILE_TOOLS) == 105
+    assert len(TOOL_REGISTRY) == 119
+    assert sum(1 for spec in TOOL_REGISTRY.values() if spec.expose_to_llm) == 119
+    assert len(ALL_FILE_TOOLS) == 112
     assert len(WP_TOOL_NAMES) == 18
-    assert len(PARALLEL_SAFE_TOOLS) == 66
-    assert len(READ_ONLY_TOOLS) == 66
+    assert len(PARALLEL_SAFE_TOOLS) == 69
+    assert len(READ_ONLY_TOOLS) == 69
     assert len(PLAYBOOK_TOPICS) == 27
     assert not any(name.startswith("fe-") for name in TOOL_REGISTRY)
 

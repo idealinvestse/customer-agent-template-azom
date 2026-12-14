@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -25,9 +26,33 @@ log = logging.getLogger(__name__)
 
 HandlerFn = Callable[["CommandContext"], str | BotReply]
 
+_PINNED_CASE_APPROVAL: contextvars.ContextVar[dict[str, Any] | None] = (
+    contextvars.ContextVar("_PINNED_CASE_APPROVAL", default=None)
+)
 
-def _persist_case_session(ctx: CommandContext, case: Any) -> None:
-    """Sticky case id + market (+ order) for multi-market Woo lookups."""
+
+def set_pinned_case_approval(
+    pin: dict[str, Any] | None,
+) -> contextvars.Token[dict[str, Any] | None]:
+    """Bind a callback's snapshotted approval payload for the current /cases approve dispatch."""
+    return _PINNED_CASE_APPROVAL.set(pin)
+
+
+def reset_pinned_case_approval(
+    token: contextvars.Token[dict[str, Any] | None],
+) -> None:
+    """Restore the prior pinned-approval context variable."""
+    _PINNED_CASE_APPROVAL.reset(token)
+
+
+def _persist_case_session(
+    ctx: CommandContext,
+    case: Any,
+    *,
+    approval_snapshot: dict[str, Any] | None = None,
+    clear_approval: bool = False,
+) -> None:
+    """Sticky case id + market (+ order + reviewed approval snapshot)."""
     from ecom_ops.order_context import woo_domain_from_market
 
     updates: dict[str, Any] = {"last_case_id8": case.id[:8]}
@@ -36,6 +61,10 @@ def _persist_case_session(ctx: CommandContext, case: Any) -> None:
         updates["last_market"] = market
     if getattr(case, "order_id", None):
         updates["last_order_id"] = str(case.order_id)
+    if approval_snapshot is not None:
+        updates["last_case_approval"] = dict(approval_snapshot)
+    elif clear_approval:
+        updates["last_case_approval"] = None
     ctx.save_session(**updates)
 
 
@@ -770,7 +799,8 @@ def cmd_cases(ctx: CommandContext) -> str | BotReply:
             case = svc.store.resolve_id_prefix(rest) or svc.get(rest)
             if not case:
                 return case_not_found_text(rest)
-            _persist_case_session(ctx, case)
+            snap = _record_case_approval(case, svc=svc, actor=actor)
+            _persist_case_session(ctx, case, approval_snapshot=snap, clear_approval=snap is None)
             return _case_show_reply(case)
 
         if sub in {"approve", "reply", "send"}:
@@ -787,13 +817,56 @@ def cmd_cases(ctx: CommandContext) -> str | BotReply:
             case = svc.store.resolve_id_prefix(rest) or svc.get(rest)
             if not case:
                 return case_not_found_text(rest)
+            from ecom_ops.cases.approve import STALE_DRAFT_APPROVAL_MSG
+
             # Resolve next before send — current case leaves the open queue on success.
             nxt_before = svc.next_in_queue(case.id)
-            result = svc.approve_and_send(case.id, actor=actor)
+            pinned = _PINNED_CASE_APPROVAL.get()
+            session_pin = ctx.session.get("last_case_approval")
+            matched_pin: dict[str, Any] | None = None
+            if isinstance(pinned, dict) and str(pinned.get("draft_sha256") or ""):
+                pin_cid = str(pinned.get("case_id") or pinned.get("target_id") or "")
+                if not pin_cid or pin_cid == case.id or case.id.startswith(pin_cid):
+                    matched_pin = pinned
+            elif isinstance(session_pin, dict) and session_pin.get("case_id") == case.id:
+                matched_pin = session_pin
+
+            approve_kwargs: dict[str, Any] = {"actor": actor}
+            if matched_pin is not None:
+                approve_kwargs["expected_draft_sha256"] = (
+                    matched_pin.get("draft_sha256") or None
+                )
+                if "inbound_id" in matched_pin:
+                    approve_kwargs["expected_inbound_id"] = matched_pin.get("inbound_id")
+                if matched_pin.get("recipient"):
+                    approve_kwargs["expected_recipient"] = matched_pin.get("recipient")
+                if matched_pin.get("mailbox_id"):
+                    approve_kwargs["expected_mailbox_id"] = matched_pin.get("mailbox_id")
+                nonce_val = matched_pin.get("approval_nonce") or matched_pin.get("nonce")
+                if nonce_val:
+                    approve_kwargs["approval_nonce"] = nonce_val
+                approve_kwargs["require_snapshot"] = True
+
+            result = svc.approve_and_send(case.id, **approve_kwargs)
             if result.ok:
-                _persist_case_session(ctx, case)
+                _persist_case_session(ctx, case, clear_approval=True)
                 next_id = nxt_before.id if nxt_before else None
                 return approve_success_reply(case.id, next_case_id=next_id)
+            if result.message == STALE_DRAFT_APPROVAL_MSG:
+                refreshed = svc.get(case.id) or case
+                new_snap = _record_case_approval(refreshed, svc=svc, actor=actor)
+                _persist_case_session(
+                    ctx,
+                    refreshed,
+                    approval_snapshot=new_snap,
+                    clear_approval=new_snap is None,
+                )
+                fresh_reply = _case_show_reply(refreshed)
+                return BotReply(
+                    text=f"{STALE_DRAFT_APPROVAL_MSG}\n\n{fresh_reply.text}",
+                    actions=fresh_reply.actions,
+                    reply_markup=fresh_reply.reply_markup,
+                )
             return approve_fail_reply(case.id, result.message)
 
         if sub in {"regenerate", "regen", "redraft"}:
@@ -809,8 +882,11 @@ def cmd_cases(ctx: CommandContext) -> str | BotReply:
                 return case_not_found_text(target)
             result = svc.regenerate_draft(case.id, actor=actor)
             if result.ok:
-                _persist_case_session(ctx, case)
                 refreshed = svc.get(case.id) or case
+                snap = _record_case_approval(refreshed, svc=svc, actor=actor)
+                _persist_case_session(
+                    ctx, refreshed, approval_snapshot=snap, clear_approval=snap is None
+                )
                 return _case_show_reply(refreshed)
             return with_recovery(
                 f"Misslyckades: {result.message}",
@@ -839,7 +915,8 @@ def cmd_cases(ctx: CommandContext) -> str | BotReply:
         # Bare id prefix: /cases <id8>
         case = svc.store.resolve_id_prefix(sub) or svc.get(sub)
         if case:
-            _persist_case_session(ctx, case)
+            snap = _record_case_approval(case, svc=svc, actor=actor)
+            _persist_case_session(ctx, case, approval_snapshot=snap, clear_approval=snap is None)
             return _case_show_reply(case)
 
         return (
@@ -875,8 +952,26 @@ def _format_case_show(case: Any) -> str:
     return "\n".join(lines)
 
 
-def _case_show_reply(case: Any) -> BotReply:
+def _record_case_approval(
+    case: Any, *, svc: Any = None, actor: Any = None
+) -> dict[str, Any] | None:
+    """Record a reviewed-draft approval snapshot (Round 15 P0-2)."""
+    if svc is None or actor is None:
+        return None
+    try:
+        return svc.store.record_approval_snapshot(
+            str(getattr(case, "id", "")),
+            actor=str(getattr(actor, "name", actor) or ""),
+        )
+    except Exception as exc:
+        log.warning("case_approval_snapshot_failed (%s)", type(exc).__name__)
+        return None
+
+
+def _case_show_reply(case: Any, *, svc: Any = None, actor: Any = None) -> BotReply:
     """Case show with explicit approve button (same path as /cases approve)."""
+    if svc is not None and actor is not None:
+        _record_case_approval(case, svc=svc, actor=actor)
     from ecom_ops.bot.reply import actions_to_telegram_markup, approve_case_actions
 
     text = _format_case_show(case)

@@ -131,12 +131,14 @@ def _setup_autonomous_env(
         else:
             conv = 'data-conversion-state="paid"' if fx.get("is_paid", True) else 'data-conversion-state="unpaid"'
             items_html = "".join(f"<li>{it.get('name')}</li>" for it in (fx.get("line_items") or []))
-            bmw_li = "<li><a href='/monteringsguide/bmw-video/'>BMW installasjonsvideo</a></li>" if has_bmw else ""
+            product_ids = {it.get("product_id") for it in fx.get("line_items") or []}
+            volvo_li = "<li><a href='/monteringsguide/volvo/'>Volvo guide</a></li>" if 501 in product_ids else ""
+            bmw_li = "<li><a href='/monteringsguide/bmw-video/'>BMW installasjonsvideo</a></li>" if has_bmw and 502 in product_ids else ""
             html = (
                 f"<main><div class='azom-ty-dashboard' {conv}>"
                 f"<section class='azom-ty-items'><h3>Dine varer</h3><ul>{items_html}</ul></section>"
                 "<section class='azom-ty-delivery'>Estimert levering 2-4 virkedager (PostNord)</section>"
-                f"<section class='azom-ty-guides'><ul><li><a href='/monteringsguide/volvo/'>Volvo guide</a></li>{bmw_li}</ul></section>"
+                f"<section class='azom-ty-guides'><ul>{volvo_li}{bmw_li}</ul></section>"
                 "<section class='azom-ty-accessories'>Tilbehør &amp; upsells</section>"
                 "<section class='azom-ty-support'><a href='/kontakt/'>Kontakt support</a></section>"
                 "</div></main>"
@@ -227,7 +229,7 @@ def test_autonomous_telegram_woo_dev_self_healing_restart_chrome_and_promote(
 
         # Detect mid-conversation follow-up prompt (after restart from disk!)
         if any(
-            m.get("role") == "user" and "bmw" in str(m.get("content") or "").lower()
+            m.get("role") == "user" and "till bmw installasjonsvideo" in str(m.get("content") or "").lower()
             for m in messages[-3:]
         ):
             telemetry["bmw_phase_started"] = True
@@ -586,13 +588,15 @@ def test_autonomous_telegram_woo_dev_self_healing_restart_chrome_and_promote(
         assert telemetry["saw_overflow_or_diagnosed"] is True
     assert f"wpreview:stg_push:{pid}" in [b.payload for b in _extract_buttons(r2) if b.payload]
 
+    assert "fixed_css" in telemetry["events"], (telemetry["events"], r2.text)
+
     # Turn 3: Simulate FULL Telegram bot & store restart from disk + mid-thread requirement change!
     bot_restarted = BotHandler(store=ConversationStore(conv_file), proposal_store=TelegramJobStore(jobs_file))
     r3 = bot_restarted.handle(
         100,
         f"Uppdatera {pid}: lägg även till BMW installasjonsvideo på WooCommerce-tacksidan och kontrollera isoleringen mot kontrollprodukt 502.",
     )
-    assert f"wpreview:stg_push:{pid}" in [b.payload for b in _extract_buttons(r3) if b.payload]
+    assert f"wpreview:stg_push:{pid}" in [b.payload for b in _extract_buttons(r3) if b.payload], (r3.text, telemetry["events"])
     assert telemetry["bmw_applied"] is True
 
     # Turn 4: Staging -> Agent denied -> Jonatan approves -> Oscar promotes to prod

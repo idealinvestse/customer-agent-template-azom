@@ -668,6 +668,7 @@ def _fork_workspace_impl(
     actor: str,
     ops: Any,
     copy_page_draft: bool = True,
+    chat_binding: str = "",
 ) -> ToolOutput:
     summary = arguments.get("summary", "")
     variant_group = arguments.get("variant_group", "")
@@ -685,6 +686,8 @@ def _fork_workspace_impl(
     }
     if not copy_page_draft:
         fork_kwargs["copy_page_draft"] = False
+    if chat_binding:
+        fork_kwargs["chat_binding"] = chat_binding
     forked = ops.fork(site_id, plan_id, **fork_kwargs)
     data = dict(forked.data or {})
     data["executed"] = False
@@ -794,6 +797,7 @@ def handle_open_review_workspace(tools: Any, ctx: ToolContext, arguments: dict[s
             actor=ctx.actor,
             ops=ops,
             copy_page_draft=copy_page_draft,
+            chat_binding=ctx.chat_binding,
         )
     v_theme = verified_theme_pair(tools, site_id, ctx.actor, slug) if kind == "theme" else None
     plugin_target = slug
@@ -803,6 +807,12 @@ def handle_open_review_workspace(tools: Any, ctx: ToolContext, arguments: dict[s
         except ReviewError:
             plugin_target = ""
     v_plugin = verified_plugin(tools, site_id, ctx.actor, plugin_target) if kind == "plugin" and plugin_target else None
+    mc_for_site = (
+        dict(ctx.mission_contract)
+        if isinstance(ctx.mission_contract, dict)
+        and str(ctx.mission_contract.get("site_id") or "").strip().lower() == site_id
+        else None
+    )
     opened = ops.open(
         site_id,
         str(kind),
@@ -812,6 +822,8 @@ def handle_open_review_workspace(tools: Any, ctx: ToolContext, arguments: dict[s
         verified_theme=v_theme,
         verified_plugin=v_plugin,
         variant_group=clean_vg,
+        mission_contract=mc_for_site,
+        chat_binding=ctx.chat_binding or (f"{ctx.channel}:{ctx.conversation_id}" if (ctx.channel and ctx.conversation_id) else ""),
     )
     data = dict(opened.data or {})
     data["executed"] = False

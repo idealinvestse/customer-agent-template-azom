@@ -32,11 +32,7 @@ from ecom_ops.wp_ops.tools.types import REVIEW_PLAN_RE, SLUG_RE, ToolContext, To
 from ecom_ops.wp_ops.tools.validation import error_payload, short_text
 from ecom_ops.wp_ops.tools.workspace import _safe_workspace_subfile, read_workspace_text_files
 from ecom_ops.wp_ops.tools.workspace_io import authorize_editor_site
-from ecom_ops.wp_ops.verification_policy import (
-    hold_workspace_verification_lock,
-    invalidate_acceptance_verification,
-    normalize_sha256,
-)
+from ecom_ops.wp_ops.verification_policy import hold_workspace_verification_lock
 from ecom_ops.wp_ops.woo_dev_engine import (
     ALL_PURCHASE_FLOW_SCENARIOS,
     COMPONENT_SCOPES,
@@ -1250,26 +1246,27 @@ def handle_render_order_confirmation(
     if rendered.get("runtime_executed") and rendered.get("rendered_html"):
         try:
             ws_root = workspace_root(tools.service.data_dir, site_id, plan_id)
-            atomic_write_text(
-                ws_root / "artifacts" / "runtime_last_confirmation.html",
-                str(rendered["rendered_html"]),
-            )
-            atomic_write_text(
-                ws_root / "artifacts" / "stage_evidence_preview.json",
-                json.dumps(
-                    {
-                        "evidence_source": "sandbox_runtime",
-                        "render_verified": True,
-                        "work_sha256": str(plan_row.get("work_sha256") or ""),
-                        "html": str(rendered["rendered_html"])[:24000],
-                        "html_sha256": str(rendered.get("rendered_sha256") or ""),
-                        "template_sha256": str(plan_row.get("work_sha256") or ""),
-                        "status": "rendered",
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-            )
+            with hold_workspace_verification_lock(tools.service.data_dir, site_id, plan_id):
+                atomic_write_text(
+                    ws_root / "artifacts" / "runtime_last_confirmation.html",
+                    str(rendered["rendered_html"]),
+                )
+                atomic_write_text(
+                    ws_root / "artifacts" / "stage_evidence_preview.json",
+                    json.dumps(
+                        {
+                            "evidence_source": "sandbox_runtime",
+                            "render_verified": True,
+                            "work_sha256": str(plan_row.get("work_sha256") or ""),
+                            "html": str(rendered["rendered_html"])[:24000],
+                            "html_sha256": str(rendered.get("rendered_sha256") or ""),
+                            "template_sha256": str(plan_row.get("work_sha256") or ""),
+                            "status": "rendered",
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                )
         except ReviewError:
             pass
     rendered["rendered_html"] = tools._scrub_bounded(site_obj, rendered.get("rendered_html") or "", max_len=1600)
@@ -1356,48 +1353,66 @@ def handle_test_purchase_flow(
             payload=payload,
         )
 
-    with hold_workspace_verification_lock(tools.service.data_dir, site_id, plan_id):
-        plan_row = ops.get(plan_id, site_id=site_id) or {}
-        comp_kind = str(plan_row.get("component_kind") or plan_row.get("kind") or "theme")
-        comp_slug = str(plan_row.get("component_slug") or plan_row.get("slug") or "azom-child")
-        work_sha = normalize_sha256(plan_row.get("work_sha256"))
-        ctx_files = _load_theme_and_plugin_context(
-            tools,
-            editor,
-            site_obj,
-            site_id=site_id,
-            actor=ctx.actor,
-            plan_id=plan_id,
+    from ecom_ops.wp_ops.tools.woo_runtime_tools import (
+        commit_workspace_evidence,
+        snapshot_verification_state,
+    )
+
+    plan_row = ops.get(plan_id, site_id=site_id) or {}
+    try:
+        ws_root = workspace_root(tools.service.data_dir, site_id, plan_id)
+    except ReviewError:
+        return ToolOutput(error_payload("ReviewPlanNotFound"), site_id)
+    snap = snapshot_verification_state(plan_row, ws_root, artifact="runtime_purchase_flow.json")
+    comp_kind = str(plan_row.get("component_kind") or plan_row.get("kind") or "theme")
+    comp_slug = str(plan_row.get("component_slug") or plan_row.get("slug") or "azom-child")
+    ctx_files = _load_theme_and_plugin_context(
+        tools,
+        editor,
+        site_obj,
+        site_id=site_id,
+        actor=ctx.actor,
+        plan_id=plan_id,
+    )
+    try:
+        # Derive the A+B and B-only controls on the server from the synthetic
+        # catalog used by the built-in confirmation template.
+        contract = plan_row.get("mission_contract") or {}
+        check_guides = any(
+            row.get("requirement_id") == "per_product_installation_guides"
+            for row in contract.get("requirements", ()) if isinstance(row, dict)
         )
+        controls = None
+        if check_guides:
+            controls = build_synthetic_order_fixture("multi_item_order")["line_items"]
+            for item in controls:
+                item["guide_url"] = {501: "/monteringsguide/volvo/", 502: "/monteringsguide/bmw-video/"}[item["product_id"]]
+        res = run_purchase_flow_matrix(
+            ctx_files["theme_files"],
+            scenarios=raw_scenarios,
+            catalog_items=controls,
+            currency=currency,
+            locale=locale,
+            require_all_sections=req_all or check_guides,
+            runtime_executor=_run_scenario_rt,
+        )
+    except ValueError as exc:
+        err = error_payload("InvalidToolArguments")
+        err["hint"] = str(exc)
+        return ToolOutput(err, site_id)
 
-        try:
-            res = run_purchase_flow_matrix(
-                ctx_files["theme_files"],
-                scenarios=raw_scenarios,
-                currency=currency,
-                locale=locale,
-                require_all_sections=req_all,
-                runtime_executor=_run_scenario_rt,
-            )
-        except ValueError as exc:
-            err = error_payload("InvalidToolArguments")
-            err["hint"] = str(exc)
-            return ToolOutput(err, site_id)
-
-        payload = _scrub_nested(tools, site_obj, res, max_len=280)
-        payload["site_id"] = site_id
-        payload["plan_id"] = plan_id
-        payload["work_sha256"] = work_sha
-        try:
-            ws_root = workspace_root(tools.service.data_dir, site_id, plan_id)
-            atomic_write_text(
-                ws_root / "artifacts" / "runtime_purchase_flow.json",
-                json.dumps(payload, ensure_ascii=False, indent=2),
-            )
-            invalidate_acceptance_verification(ws_root, trigger_artifact="runtime_purchase_flow.json")
-        except ReviewError:
-            return ToolOutput(error_payload("ReviewPlanNotFound"), site_id)
-        return ToolOutput(payload, site_id)
+    payload = _scrub_nested(tools, site_obj, res, max_len=280)
+    _ok_commit, committed = commit_workspace_evidence(
+        tools,
+        ops,
+        site_id=site_id,
+        plan_id=plan_id,
+        ws_root=ws_root,
+        rel_path="artifacts/runtime_purchase_flow.json",
+        snap=snap,
+        payload=payload,
+    )
+    return ToolOutput(committed, site_id)
 
 
 @register_tool(

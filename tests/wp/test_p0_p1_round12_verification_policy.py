@@ -188,13 +188,44 @@ def _install_fake_browser(monkeypatch: pytest.MonkeyPatch, *, ok: bool = True) -
     ) -> dict[str, Any]:
         art_dir.mkdir(parents=True, exist_ok=True)
         chosen = list(viewports or ["mobile_small", "tablet", "desktop"])
+        import re as _re
+
+        _controls: list[dict[str, Any]] = []
+        for _tok in sorted(set(_re.findall(r'class="([^"]+)"', _html or ""))):
+            for _cls in _tok.split():
+                _controls.append(
+                    {
+                        "selector": f".{_cls}",
+                        "selectors": [f".{_cls}"],
+                        "visible": bool(ok),
+                        "aligned": bool(ok),
+                        "interactive": bool(ok),
+                        "width": 120 if ok else 0,
+                        "height": 38 if ok else 0,
+                    }
+                )
+        for _idm in sorted(set(_re.findall(r'id="([^"]+)"', _html or ""))):
+            _controls.append(
+                {
+                    "selector": f"#{_idm}",
+                    "selectors": [f"#{_idm}"],
+                    "visible": bool(ok),
+                    "aligned": bool(ok),
+                    "interactive": bool(ok),
+                    "width": 120 if ok else 0,
+                    "height": 38 if ok else 0,
+                }
+            )
         vp_map: dict[str, Any] = {}
         for vp in chosen:
             vp_map[vp] = {
                 "ok": ok,
                 "width": widths.get(vp, 1280),
+                "client_width": widths.get(vp, 1280),
+                "scroll_width": widths.get(vp, 1280),
                 "horizontal_overflow": not ok,
                 "overlapping_elements": [],
+                "controls": list(_controls),
             }
         return {
             "ok": ok,

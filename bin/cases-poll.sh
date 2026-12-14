@@ -43,6 +43,11 @@ if [[ "${AZOM_USE_MOCK:-1}" != "1" ]] && [[ "${AZOM_CASES_POLL_STRICT:-0}" != "1
   fi
 fi
 
+if [[ -e "${AZOM_DATA_DIR}/.maintenance.lock" ]]; then
+  echo "cases-poll: underhållsläge aktivt (${AZOM_DATA_DIR}/.maintenance.lock) — hoppar över poll under återställning." >&2
+  exit 0
+fi
+
 # Profile log only — never auto-enable null-send (Oscar sets AZOM_NULL_SEND in .env).
 _null_raw="$(printf '%s' "${AZOM_NULL_SEND:-}" | tr '[:upper:]' '[:lower:]')"
 _null_label=off

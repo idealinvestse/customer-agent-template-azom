@@ -71,6 +71,8 @@ class SiteReadinessReport:
     total_checked: int = 0
     clean_count: int = 0
     defect_count: int = 0
+    verification_complete: bool = True
+    incomplete_surfaces: list[str] = field(default_factory=list)
     surface_coverage: dict[str, dict[str, Any]] = field(default_factory=dict)
     defect_breakdown: dict[str, int] = field(default_factory=dict)
     defects: list[dict[str, Any]] = field(default_factory=list)
@@ -88,6 +90,8 @@ class SiteReadinessReport:
             "total_checked": self.total_checked,
             "clean_count": self.clean_count,
             "defect_count": self.defect_count,
+            "verification_complete": self.verification_complete,
+            "incomplete_surfaces": list(self.incomplete_surfaces),
             "surface_coverage": dict(self.surface_coverage),
             "defect_breakdown": dict(self.defect_breakdown),
             "defects": list(self.defects),
@@ -157,6 +161,28 @@ class StagingLocalizationVerifier:
         rendered_results: list[dict[str, Any]] = []
         total_checked = 0
         clean_count = 0
+        incomplete_surfaces: list[str] = []
+
+        def _mark_incomplete(surface: str) -> None:
+            if surface not in incomplete_surfaces:
+                incomplete_surfaces.append(surface)
+
+        def _fetch_all_pages(fetch_page: Any, *, per_page: int = 100, max_pages: int = 50) -> list[Any]:
+            """Fetch every page; a failure or page cap marks the surface incomplete."""
+            rows: list[Any] = []
+            page = 1
+            while page <= max_pages:
+                try:
+                    batch = fetch_page(page=page, per_page=per_page)
+                except Exception as exc:
+                    _log.debug("verify_pagination_failed err=%s", type(exc).__name__)
+                    raise
+                batch = list(batch or [])
+                rows.extend(batch)
+                if len(batch) < per_page:
+                    return rows
+                page += 1
+            raise TimeoutError("pagination_page_cap_reached")
 
         def _record_check(
             *,
@@ -240,7 +266,7 @@ class StagingLocalizationVerifier:
             # 2a. Woo products & categories
             if self.woo is not None:
                 try:
-                    for prod in self.woo.list_products(per_page=100, page=1):
+                    for prod in _fetch_all_pages(lambda *, page, per_page: self.woo.list_products(per_page=per_page, page=page)):
                         pid = str(prod.get("id") or "")
                         for fld in ("name", "short_description", "description"):
                             val = str(prod.get(fld) or "").strip()
@@ -256,9 +282,10 @@ class StagingLocalizationVerifier:
                             )
                 except Exception as exc:
                     _log.debug("verify_woo_products_failed err=%s", type(exc).__name__)
+                    _mark_incomplete("woo_products")
                 if hasattr(self.woo, "list_product_categories"):
                     try:
-                        for cat in self.woo.list_product_categories(per_page=100, page=1):
+                        for cat in _fetch_all_pages(lambda *, page, per_page: self.woo.list_product_categories(per_page=per_page, page=page)):
                             cid = str(cat.get("id") or "")
                             for fld in ("name", "description"):
                                 val = str(cat.get(fld) or "").strip()
@@ -274,6 +301,7 @@ class StagingLocalizationVerifier:
                                 )
                     except Exception as exc:
                         _log.debug("verify_woo_categories_failed err=%s", type(exc).__name__)
+                        _mark_incomplete("woo_categories")
 
             # 2b. WP pages & posts
             if self.wp is not None:
@@ -281,7 +309,7 @@ class StagingLocalizationVerifier:
                     if not hasattr(self.wp, method):
                         continue
                     try:
-                        for doc in getattr(self.wp, method)(per_page=100, page=1):
+                        for doc in _fetch_all_pages(lambda *, page, per_page, _m=method: getattr(self.wp, _m)(per_page=per_page, page=page)):
                             raw = doc.raw if hasattr(doc, "raw") and isinstance(doc.raw, dict) else {}
                             did = str(raw.get("id") or getattr(doc, "id", "") or "")
                             title = str(getattr(doc, "title", "") or _rendered_text(raw.get("title"))).strip()
@@ -310,17 +338,28 @@ class StagingLocalizationVerifier:
                                 )
                     except Exception as exc:
                         _log.debug("verify_wp_%ss_failed err=%s", etype, type(exc).__name__)
+                        _mark_incomplete(f"wp_{etype}s")
 
             # 2c. Bridge Elementor, site-strings, catalogs, SEO entities, media alt
             if self.bridge is not None:
                 if hasattr(self.bridge, "i18n_elementor_list") and hasattr(self.bridge, "i18n_elementor_get"):
                     try:
-                        el_list = self.bridge.i18n_elementor_list(
-                            post_types=["page", "post", "product", "elementor_library"],
-                            limit=100,
-                            page=1,
-                        )
-                        for pm in list((el_list or {}).get("posts") or []):
+                        el_posts: list[Any] = []
+                        _el_page = 1
+                        while _el_page <= 50:
+                            el_list = self.bridge.i18n_elementor_list(
+                                post_types=["page", "post", "product", "elementor_library"],
+                                limit=100,
+                                page=_el_page,
+                            )
+                            _batch = list((el_list or {}).get("posts") or [])
+                            el_posts.extend(_batch)
+                            if len(_batch) < 100:
+                                break
+                            _el_page += 1
+                        else:
+                            raise TimeoutError("pagination_page_cap_reached")
+                        for pm in el_posts:
                             pid = int(pm.get("post_id") or 0)
                             if pid <= 0:
                                 continue
@@ -354,6 +393,7 @@ class StagingLocalizationVerifier:
                                 )
                     except Exception as exc:
                         _log.debug("verify_elementor_failed err=%s", type(exc).__name__)
+                        _mark_incomplete("elementor")
 
                 if hasattr(self.bridge, "i18n_site_strings_get"):
                     try:
@@ -403,6 +443,7 @@ class StagingLocalizationVerifier:
                                 )
                     except Exception as exc:
                         _log.debug("verify_site_strings_failed err=%s", type(exc).__name__)
+                        _mark_incomplete("site_strings")
 
                 if hasattr(self.bridge, "i18n_catalog_get"):
                     try:
@@ -455,11 +496,22 @@ class StagingLocalizationVerifier:
                             )
                     except Exception as exc:
                         _log.debug("verify_catalogs_failed err=%s", type(exc).__name__)
+                        _mark_incomplete("gettext_catalogs")
 
                 if hasattr(self.bridge, "seo_entities"):
                     try:
-                        res = self.bridge.seo_entities(object_type="all", limit=100, page=1)
-                        for ent in list((res or {}).get("entities") or []):
+                        seo_ents: list[Any] = []
+                        _seo_page = 1
+                        while _seo_page <= 50:
+                            res = self.bridge.seo_entities(object_type="all", limit=100, page=_seo_page)
+                            _batch = list((res or {}).get("entities") or [])
+                            seo_ents.extend(_batch)
+                            if len(_batch) < 100:
+                                break
+                            _seo_page += 1
+                        else:
+                            raise TimeoutError("pagination_page_cap_reached")
+                        for ent in seo_ents:
                             otype = str(ent.get("object_type") or "product")
                             oid = str(ent.get("object_id") or "")
                             for fld, ckind in (("meta_title", "seo_title"), ("meta_description", "seo_meta_desc")):
@@ -476,10 +528,26 @@ class StagingLocalizationVerifier:
                                 )
                     except Exception as exc:
                         _log.debug("verify_seo_entities_failed err=%s", type(exc).__name__)
+                        _mark_incomplete("seo_meta")
 
                 if hasattr(self.bridge, "seo_media_inventory"):
                     try:
-                        mres = self.bridge.seo_media_inventory(limit=100, page=1)
+                        _media_batches: list[Any] = []
+                        _med_page = 1
+                        while _med_page <= 50:
+                            mres = self.bridge.seo_media_inventory(limit=100, page=_med_page)
+                            _mb = (
+                                (mres or {}).get("media")
+                                if isinstance(mres, dict) and "media" in mres
+                                else (mres or {}).get("items")
+                            )
+                            _media_batches.extend(list(_mb or []))
+                            if len(list(_mb or [])) < 100:
+                                break
+                            _med_page += 1
+                        else:
+                            raise TimeoutError("pagination_page_cap_reached")
+                        mres = {"media": _media_batches}
                         raw_media = (
                             (mres or {}).get("media")
                             if isinstance(mres, dict) and "media" in mres
@@ -500,6 +568,7 @@ class StagingLocalizationVerifier:
                             )
                     except Exception as exc:
                         _log.debug("verify_seo_media_failed err=%s", type(exc).__name__)
+                        _mark_incomplete("media_alt")
 
         # 3. Unresolved internal links reported by applier
         for link in unresolved_links:
@@ -573,7 +642,8 @@ class StagingLocalizationVerifier:
             }
 
         defect_count = len(defects)
-        coverage_pct = round(100.0 * clean_count / max(1, total_checked), 2) if total_checked else 100.0
+        verification_complete = not incomplete_surfaces
+        coverage_pct = round(100.0 * clean_count / max(1, total_checked), 2) if total_checked else 0.0
         # Weighted readiness score: base coverage minus penalty per severe defect
         penalty = (
             defect_breakdown.get("runtime_or_render", 0) * 15.0
@@ -586,7 +656,14 @@ class StagingLocalizationVerifier:
             + defect_breakdown.get("html_or_locale", 0) * 6.0
         )
         readiness_score = round(max(0.0, min(100.0, coverage_pct - min(50.0, penalty))), 2)
-        converged = bool(defect_count == 0 and readiness_score >= float(target_readiness_score))
+        if total_checked == 0:
+            readiness_score = 0.0
+        converged = bool(
+            defect_count == 0
+            and total_checked > 0
+            and verification_complete
+            and readiness_score >= float(target_readiness_score)
+        )
 
         next_wave_items = [
             {
@@ -612,4 +689,6 @@ class StagingLocalizationVerifier:
             defects=defects,
             next_wave_items=next_wave_items,
             rendered_html_checks=rendered_results,
+            verification_complete=verification_complete,
+            incomplete_surfaces=list(incomplete_surfaces),
         )

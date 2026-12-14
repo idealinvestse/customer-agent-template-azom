@@ -51,6 +51,18 @@ def run_poll(
             ticket_id=ticket.id,
         )
 
+    from ecom_ops.maintenance import is_maintenance_active, maintenance_reason
+
+    store_dir = svc.store.path.parent if getattr(svc, "store", None) and getattr(svc.store, "path", None) else None
+    if is_maintenance_active(store_dir):
+        reason = maintenance_reason(store_dir)
+        _log.warning("cases_poll_paused_maintenance", extra={"reason": reason})
+        return IngestResult(
+            ok=False,
+            message="Underhållsläge aktivt — cases poll pausad under återställning.",
+            errors=0,
+        )
+
     mailboxes = enabled_mailboxes()
     if not mailboxes:
         if use_mock:
@@ -182,12 +194,24 @@ def run_poll(
                 created += 1
                 mb_created += 1
                 created_cases.append(result.to_dict())
-        per_mailbox.append({
+        mb_entry: dict[str, Any] = {
             "mailbox_id": mb.id,
             "status": "ok",
             "created": mb_created,
             "skipped": mb_skipped,
-        })
+        }
+        transport = getattr(client, "transport", None) or getattr(
+            client, "_transport", None
+        )
+        if transport is not None and hasattr(transport, "queue_status"):
+            try:
+                mb_entry["pop3_queue"] = transport.queue_status()
+            except Exception as exc:
+                _log.warning(
+                    "cases_pop3_queue_status_failed",
+                    extra={"mailbox_id": mb.id, "error": str(exc)[:160]},
+                )
+        per_mailbox.append(mb_entry)
 
     all_failed = mailbox_errors > 0 and mailbox_errors == len(mailboxes)
     partial = errors > 0 and not all_failed
@@ -227,16 +251,27 @@ def run_poll(
     try:
         from ecom_ops.ops_status import write_last_case_poll
 
+        pop3_queues = [
+            {
+                "mailbox_id": item.get("mailbox_id"),
+                **item["pop3_queue"],
+            }
+            for item in per_mailbox
+            if isinstance(item.get("pop3_queue"), dict)
+        ]
+        poll_extra: dict[str, Any] = {
+            "mailboxes": len(mailboxes),
+            "skipped": skipped,
+            "partial": partial,
+            "failures": error_details[:10],
+        }
+        if pop3_queues:
+            poll_extra["pop3_queues"] = pop3_queues
         write_last_case_poll(
             ok=not all_failed,
             errors=errors,
             created=created,
-            extra={
-                "mailboxes": len(mailboxes),
-                "skipped": skipped,
-                "partial": partial,
-                "failures": error_details[:10],
-            },
+            extra=poll_extra,
         )
     except Exception as exc:
         _log.warning(
@@ -280,7 +315,7 @@ def ingest_message(
     from ecom_ops.cases.service import _enrich_draft_with_order
 
     mid = (msg.message_id or msg.uid or "").strip() or None
-    if mid and svc.store.find_by_message_id(mid):
+    if mid and svc.store.find_by_message_id(mid, mailbox_id=mb.id):
         svc._best_effort_mark_read(client, msg)
         return None
 
@@ -403,10 +438,35 @@ def ingest_message(
         svc._best_effort_mark_read(client, msg)
         return case
 
+    conflict = None
+    if not threaded:
+        conflict = svc.store.find_thread_identity_conflict(
+            in_reply_to=in_reply_to,
+            references_header=references_header,
+            from_addr=from_addr,
+            mailbox_id=mb.id,
+        )
+
     status = "open"
     priority = "normal"
     escalation_id = None
-    if support.escalated and support.ticket_id:
+    if conflict is not None:
+        status = "escalated"
+        priority = "high"
+        if support.escalated and support.ticket_id:
+            escalation_id = support.ticket_id
+        else:
+            ticket = svc.escalation.escalate_critical(
+                f"Thread identity conflict on inbound mail: {subject[:80]}",
+                details={
+                    "mailbox_id": mb.id,
+                    "conflict_case_id": conflict.id,
+                    "conflict_mailbox_id": conflict.mailbox_id,
+                    "reason": "thread_identity_conflict",
+                },
+            )
+            escalation_id = ticket.id
+    elif support.escalated and support.ticket_id:
         status = "escalated"
         priority = "high"
         escalation_id = support.ticket_id
@@ -446,8 +506,21 @@ def ingest_message(
         classify_confidence=getattr(support, "confidence", None),
         classify_method=getattr(support, "classify_method", None),
         suggest_approve=bool(getattr(support, "suggest_approve", False))
-        and status != "escalated",
+        and status != "escalated"
+        and conflict is None,
     )
+    if conflict is not None:
+        svc.telemetry.record(
+            action="case_thread_identity_conflict",
+            site=mb.site,
+            case_id=case.id,
+            meta={
+                "case_id": case.id,
+                "conflict_case_id": conflict.id,
+                "mailbox_id": mb.id,
+                "conflict_mailbox_id": conflict.mailbox_id,
+            },
+        )
     svc.telemetry.record(
         action="case_created",
         site=mb.site,

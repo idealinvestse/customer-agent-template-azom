@@ -172,7 +172,7 @@ def test_scenario_1_product_price_lookup_hitl_and_readback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Scenario 1: Lookup Volvo product via real TOOL_REGISTRY, enforce HITL proposal & commercial RBAC, and verify readback."""
-    assert len(TOOL_REGISTRY) == 112
+    assert len(TOOL_REGISTRY) == 119
     _setup_env(tmp_path, monkeypatch)
     prod_woo, stg_woo = _make_woo_pair()
     _wire_woo(monkeypatch, prod_woo=prod_woo, stg_woo=stg_woo)

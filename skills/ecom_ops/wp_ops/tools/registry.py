@@ -1,4 +1,4 @@
-"""Declarative WordPress agent tool registry (single source of truth for all 100 tools).
+"""Declarative WordPress agent tool registry (single source of truth for all 119 tools).
 
 Every WordPress tool registers a frozen :class:`ToolSpec` via :func:`register_tool`.
 Schemas, tool-name sets, labels, capability groups, and outcome formatters are all
@@ -307,6 +307,9 @@ _PARALLEL_SAFE_TOOL_NAMES: frozenset[str] = frozenset(
         "wc_render_order_confirmation",
         "wp_compare_rendered_changes",
         "wp_verify_deploy_coverage",
+        "wp_analyze_change_impact",
+        "wp_verify_mission_completion",
+        "wp_get_pending_reviews",
     }
 )
 for _ps_name in _PARALLEL_SAFE_TOOL_NAMES:

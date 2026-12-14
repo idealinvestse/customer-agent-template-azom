@@ -31,6 +31,28 @@ class WpLoopController:
     dynamic: DynamicLoopController | None = None
     site_id: str | None = None
     active_plan_id: str | None = None
+    planners: dict[str, Any] = field(default_factory=dict)
+    mission_actor: str = "agent"
+
+    def mission_guidance_for(
+        self,
+        plan_id: str | None = None,
+        *,
+        actor: str = "",
+        phase: str | None = None,
+        remaining_calls: int = 4,
+    ) -> dict[str, Any] | None:
+        pid = str(plan_id or self.active_plan_id or "").strip().lower()
+        planner = self.planners.get(pid) if pid else None
+        if planner is None:
+            return None
+        eff_phase = phase or (self.dynamic.phase if self.dynamic is not None else "verification")
+        return planner.next_guidance(
+            actor=actor or self.mission_actor or "agent",
+            site_id=self.site_id or self.draft_site,
+            phase=eff_phase,
+            remaining_calls=remaining_calls,
+        )
 
     def allow_mutation(self, tool: str, site: str | None, arguments: dict[str, Any]) -> bool:
         """Reserve before dispatch: even a failed response may have changed the workspace."""
@@ -152,6 +174,12 @@ class WpLoopController:
                 plan = self.active_plan_id or (sorted(dyn.opened_plans)[-1] if dyn.opened_plans else None)
                 target = f" för {plan}" if plan else ""
                 return f"Kontrollera saknade serverkontroller{target} i dashboarden."
+            guidance = self.mission_guidance_for(self.active_plan_id)
+            if isinstance(guidance, dict) and not guidance.get("complete") and guidance.get("guidance_sv"):
+                return str(guidance["guidance_sv"])
+            unmet_mission = sorted(getattr(dyn, "unmet_mission_plans", set()) or ())
+            if unmet_mission:
+                return f"Slutför och verifiera kvarvarande uppdragskrav för {unmet_mission[-1]}."
             unverified = sorted(dyn.unverified_plans)
             if unverified:
                 return f"Förhandsvisar och kör kontroller för {unverified[-1]}."
@@ -166,11 +194,15 @@ class WpLoopController:
         return f"Inspekterar målobjekt och tema på {site}."
 
     def partial(self, reason: str | None = None, *, emit_status: bool = True) -> str:
+        dyn = self.dynamic
+        unmet_mission = sorted(getattr(dyn, "unmet_mission_plans", set()) or ()) if dyn is not None else []
         if self.require_page_preview:
             evidence = (
                 f"Sidutkastet är sparat i {self.draft_plan}, men förhandsvisningen är inte verifierad."
                 if self.draft_plan else "Inget sparat sidutkast kunde verifieras."
             )
+        elif unmet_mission:
+            evidence = f"Uppdraget i {unmet_mission[-1]} är inte färdigverifierat ännu."
         else:
             evidence = "WordPress-uppgiften kunde inte verifieras som klar."
         if emit_status:

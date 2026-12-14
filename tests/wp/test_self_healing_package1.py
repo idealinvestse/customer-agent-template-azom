@@ -118,6 +118,16 @@ def test_verify_deployment_auto_flushes_cache_and_reprobes_on_canary_miss(
             self.flushed = False
             self.canary_calls = 0
 
+        def get_snapshot(self, *, kind: str, slug: str, path: str) -> dict[str, object]:
+            import hashlib
+
+            data = (workspace_root(tmp_path, "mock-shop", plan_id) / "work" / path).read_bytes()  # type: ignore[arg-type]
+            return {
+                "exists": True,
+                "content": base64.b64encode(data).decode(),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }
+
         def health(self) -> dict[str, object]:
             return {
                 "ok": True,

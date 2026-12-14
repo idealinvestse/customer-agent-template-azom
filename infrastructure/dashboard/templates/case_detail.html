@@ -293,6 +293,13 @@
           <input type="hidden" name="q_mailbox" value="{{ q_mailbox }}" />
           <input type="hidden" name="q_category" value="{{ q_category }}" />
           {% if q_suggest %}<input type="hidden" name="q_suggest" value="1" />{% endif %}
+          {% if approval_draft_sha256 %}
+          <input type="hidden" name="expected_draft_sha256" value="{{ approval_draft_sha256 }}" />
+          <input type="hidden" name="expected_inbound_id" value="{{ approval_inbound_id or '' }}" />
+          <input type="hidden" name="approval_nonce" value="{{ approval_nonce or '' }}" />
+          <input type="hidden" name="expected_recipient" value="{{ approval_recipient or '' }}" />
+          <input type="hidden" name="expected_mailbox_id" value="{{ approval_mailbox_id or '' }}" />
+          {% endif %}
 
           <div>
             <div class="mb-1.5 flex items-center justify-between gap-2">

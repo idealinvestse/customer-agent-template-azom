@@ -103,34 +103,44 @@ def purge_jsonl(
     now: datetime | None = None,
     ts_key: str = "created_at",
 ) -> int:
-    """Drop JSONL rows older than ``retention_days``. Returns removed count."""
-    if retention_days < 1 or not path.is_file():
-        return 0
-    cutoff = ((now or datetime.now(UTC)) - timedelta(days=retention_days)).isoformat()
-    kept: list[str] = []
-    removed = 0
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
-        return 0
-    for line in text.splitlines():
-        s = line.strip()
-        if not s:
-            continue
-        try:
-            ev = json.loads(s)
-        except json.JSONDecodeError:
-            kept.append(s)
-            continue
-        ts = str(ev.get(ts_key) or ev.get("ts") or ev.get("updated_at") or "")
-        if ts and ts < cutoff:
-            removed += 1
-            continue
-        kept.append(s)
-    from ecom_ops.model_router.store import atomic_write_text
+    """Drop JSONL rows older than ``retention_days``. Returns removed count.
 
-    atomic_write_text(path, "\n".join(kept) + ("\n" if kept else ""))
-    return removed
+    The read/filter/replace cycle runs under the shared JSONL file lock, so
+    events appended by audit/telemetry/escalation writers during the purge
+    are preserved instead of being silently overwritten.
+    """
+    if retention_days < 1 or path.is_symlink() or not path.is_file():
+        return 0
+    from ecom_ops.jsonl_lock import jsonl_file_lock
+
+    with jsonl_file_lock(path):
+        if path.is_symlink() or not path.is_file():
+            return 0
+        cutoff = ((now or datetime.now(UTC)) - timedelta(days=retention_days)).isoformat()
+        kept: list[str] = []
+        removed = 0
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            return 0
+        for line in text.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                ev = json.loads(s)
+            except json.JSONDecodeError:
+                kept.append(s)
+                continue
+            ts = str(ev.get(ts_key) or ev.get("ts") or ev.get("updated_at") or "")
+            if ts and ts < cutoff:
+                removed += 1
+                continue
+            kept.append(s)
+        from ecom_ops.model_router.store import atomic_write_text
+
+        atomic_write_text(path, "\n".join(kept) + ("\n" if kept else ""))
+        return removed
 
 
 def purge_sidecar_jsonl(*, now: datetime | None = None) -> dict[str, int]:
@@ -191,6 +201,15 @@ def purge_closed_cases(
     now: datetime | None = None,
 ) -> RetentionResult:
     """Delete (or redact) closed+replied cases older than ``retention_days``."""
+    from ecom_ops.maintenance import is_maintenance_active
+
+    maint_dir = store.path.parent if store is not None and getattr(store, "path", None) else None
+    if is_maintenance_active(maint_dir):
+        _log.warning("retention_purge_paused_maintenance")
+        return RetentionResult(
+            ok=False,
+            message="Underhållsläge aktivt — retention-purge pausad under återställning.",
+        )
     days = DEFAULT_RETENTION_DAYS if retention_days is None else int(retention_days)
     if days < 1:
         return RetentionResult(ok=False, message="retention_days must be >= 1")

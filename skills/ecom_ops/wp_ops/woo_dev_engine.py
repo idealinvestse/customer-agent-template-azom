@@ -14,6 +14,7 @@ import html as html_lib
 import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
+from html.parser import HTMLParser
 from typing import Any
 
 from ecom_ops.wp_ops.html_sanitize import UNSAFE_PRODUCT_HTML_RE
@@ -325,7 +326,14 @@ def _resolve_wired_files(norm_files: Mapping[str, str]) -> tuple[set[str], list[
                     wired.add(low)
                     changed = True
     unwired_inc: list[str] = []
-    has_inc_php = [r for r in norm_files if r.lower().startswith("inc/") and r.lower().endswith(".php")]
+    # Any PHP under plain code directories that no entrypoint ever loads is
+    # dead code — it must not silently count as covered/deployable.
+    has_inc_php = [
+        r
+        for r in norm_files
+        if r.lower().endswith(".php")
+        and r.lower().startswith(("inc/", "includes/", "lib/", "src/"))
+    ]
     if has_inc_php and not entrypoints:
         # Fallback if workspace only contains partial files unless functions.php exists without require
         pass
@@ -1508,7 +1516,9 @@ def validate_block_template(template_name: str, content: str) -> dict[str, Any]:
     block_closes = 0
     stack: list[str] = []
     unbalanced = False
+    parsed_block_names: set[str] = set()
     for m in comment_re.finditer(content):
+        parsed_block_names.add(m.group(2))
         is_close, bname, body = m.group(1) == "/", m.group(2), m.group(3)
         if "<!--" in body:
             unbalanced = True
@@ -1537,7 +1547,9 @@ def validate_block_template(template_name: str, content: str) -> dict[str, Any]:
             "woocommerce/order-confirmation-summary",
             "woocommerce/order-confirmation-totals",
         )
-        missing_wc = [b for b in required_blocks if b not in content]
+        # Only real Gutenberg block comments count — a plain HTML comment that
+        # merely mentions a block name must not satisfy the requirement.
+        missing_wc = [b for b in required_blocks if b not in parsed_block_names]
         if missing_wc:
             warnings.append(f"Rekommenderade Woo-block saknas: {', '.join(missing_wc)}")
 
@@ -2078,7 +2090,7 @@ def build_synthetic_order_fixture(
     """Generate a deterministic, zero-PII synthetic WooCommerce order fixture."""
     raw = str(scenario or "paid_order").strip().lower().replace("-", "_")
     norm_scenario = _SCENARIO_ALIASES.get(raw, raw)
-    if norm_scenario not in ALL_PURCHASE_FLOW_SCENARIOS:
+    if norm_scenario not in (*ALL_PURCHASE_FLOW_SCENARIOS, "missing_order"):
         raise ValueError(f"Unsupported purchase-flow scenario: {scenario!r}")
 
     cur = str(currency or "NOK").strip().upper()[:6] or "NOK"
@@ -2138,7 +2150,7 @@ def build_synthetic_order_fixture(
     }
     order_status = status_map.get(norm_scenario, "processing")
     is_paid = order_status in {"processing", "completed"}
-    valid_key = norm_scenario != "invalid_order_key"
+    valid_key = norm_scenario not in {"invalid_order_key", "missing_order"}
     is_guest = norm_scenario == "guest_checkout"
     reload_count = 2 if norm_scenario == "reload_idempotency" else 1
     viewport = "mobile" if norm_scenario == "responsive_mobile_desktop" else "both"
@@ -2148,7 +2160,8 @@ def build_synthetic_order_fixture(
         "synthetic_data": True,
         "contains_real_pii": False,
         "side_effects_disarmed": {"payments": True, "emails": True, "live_tracking": True},
-        "order_id": 900101,
+        "missing_order": norm_scenario == "missing_order",
+        "order_id": 0 if norm_scenario == "missing_order" else 900101,
         "order_number": "AZ-TEST-900101",
         "order_key": "wc_order_synth_invalid_000" if not valid_key else "wc_order_synth_valid_900101",
         "valid_order_key": valid_key,
@@ -2190,6 +2203,83 @@ def _has_responsive_css(css_text: str) -> tuple[bool, list[str]]:
     return bool(has_media or has_fluid), issues
 
 
+ENGINE_VERSION = "azom-woo-runtime-2.0"
+
+
+def build_shared_evidence_record(
+    *,
+    site_id: str = "",
+    plan_id: str = "",
+    contract_sha256: str = "",
+    contract_revision: int = 0,
+    work_sha256: str = "",
+    evidence_generation: int = 0,
+    target: Mapping[str, Any] | str | None = None,
+    surface: str,
+    renderer: str = "classic",
+    fixture_ids: Iterable[Any] | None = None,
+    engine_version: str = ENGINE_VERSION,
+    execution_status: str = "failed",
+    evidence_source: str = "php_sandbox_runtime",
+    hook_trace: Iterable[Any] | None = None,
+    block_trace: Iterable[Any] | None = None,
+    assertions: Iterable[Mapping[str, Any]] | None = None,
+    assertions_executed: int | None = None,
+    coverage: Mapping[str, Any] | None = None,
+    failure_class: str = "",
+    recorded_at: str = "",
+) -> dict[str, Any]:
+    """Build canonical shared evidence metadata for WP/Woo surface runtimes."""
+    from ecom_ops.integrations.wp.process_env import utc_now_iso as _utc_now
+
+    norm_assertions = [dict(a) for a in (assertions or ()) if isinstance(a, Mapping)]
+    count = int(assertions_executed if assertions_executed is not None else len(norm_assertions))
+    eff_status = str(execution_status or "failed").strip().lower()
+    if eff_status not in {"passed", "failed", "unavailable", "partial", "stale"}:
+        eff_status = "failed"
+    eff_failure = str(failure_class or "").strip()
+    if eff_status == "passed" and count <= 0:
+        eff_status = "failed"
+        eff_failure = eff_failure or "zero_assertions_executed"
+    if eff_status == "passed" and any(a.get("passed") is False for a in norm_assertions):
+        eff_status = "failed"
+        eff_failure = eff_failure or "assertion_failed"
+    return {
+        "site_id": str(site_id or "").strip(),
+        "plan_id": str(plan_id or "").strip(),
+        "contract_sha256": str(contract_sha256 or "").strip(),
+        "contract_revision": int(contract_revision or 0),
+        "work_sha256": str(work_sha256 or "").strip(),
+        "evidence_generation": max(0, int(evidence_generation or 0)),
+        "target": dict(target) if isinstance(target, Mapping) else str(target or ""),
+        "surface": str(surface or "").strip(),
+        "renderer": str(renderer or "classic").strip(),
+        "fixture_ids": [str(f) for f in (fixture_ids or ()) if str(f).strip()],
+        "engine_version": str(engine_version or ENGINE_VERSION),
+        "execution_status": eff_status,
+        "evidence_source": str(evidence_source or "php_sandbox_runtime").strip(),
+        "hook_trace": list(hook_trace or ()),
+        "block_trace": list(block_trace or ()),
+        "assertions": norm_assertions,
+        "assertions_executed": count,
+        "coverage": dict(coverage) if isinstance(coverage, Mapping) else {},
+        "recorded_at": str(recorded_at or _utc_now()),
+        "failure_class": eff_failure,
+    }
+
+
+class _GuideLinks(HTMLParser):
+    """Match actual link destinations, excluding comments and plain text."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.destinations: set[str] = set()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "a":
+            self.destinations.add((dict(attrs).get("href") or "").strip())
+
+
 def render_order_confirmation_sandbox(
     workspace_files: Mapping[str, str],
     fixture: Mapping[str, Any],
@@ -2210,12 +2300,25 @@ def render_order_confirmation_sandbox(
         for rel, txt in iter_source_files(workspace_files)
     }
     lower_map = {k.lower(): k for k in norm_files}
+    wired_lower, unwired_inc = _resolve_wired_files({k.lower(): v for k, v in norm_files.items()})
+    wired_files = {
+        rel: txt
+        for rel, txt in norm_files.items()
+        if rel.lower() in wired_lower or not rel.lower().endswith(".php")
+    }
+    wired_lower_map = {k.lower(): k for k in wired_files}
     scenario = str(fixture.get("scenario") or "paid_order")
     issues: list[str] = []
     remediation_hints: list[str] = []
 
-    ov_audit = audit_overrides(norm_files)
-    static_res = run_static_checks(norm_files, component_kind="theme")
+    if unwired_inc:
+        issues.append(f"unwired_module:{','.join(unwired_inc[:3])}")
+        remediation_hints.append(
+            f"PHP-filerna {', '.join(unwired_inc[:3])} laddas aldrig via functions.php — koppla in dem eller ta bort död kod."
+        )
+
+    ov_audit = audit_overrides(wired_files)
+    static_res = run_static_checks(wired_files, component_kind="theme")
     for f in static_res.get("findings") or []:
         if isinstance(f, dict) and f.get("severity") in {"high", "medium"}:
             issues.append(f"static:{f.get('rule')}")
@@ -2224,12 +2327,12 @@ def render_order_confirmation_sandbox(
             elif f.get("rule") == "order_mutation_during_render":
                 remediation_hints.append("Ta bort $order->save() / update_meta_data() från tacksidans rendering.")
 
-    has_classic_ty = "woocommerce/checkout/thankyou.php" in lower_map
-    has_block_ty = "templates/order-confirmation.html" in lower_map
-    php_blobs = [txt for rel, txt in norm_files.items() if rel.lower().endswith(".php")]
+    has_classic_ty = "woocommerce/checkout/thankyou.php" in wired_lower_map
+    has_block_ty = "templates/order-confirmation.html" in wired_lower_map
+    php_blobs = [txt for rel, txt in wired_files.items() if rel.lower().endswith(".php")]
     joined_php = "\n".join(php_blobs)
-    css_text = "\n".join(txt for rel, txt in norm_files.items() if rel.lower().endswith(".css"))
-    all_markup = "\n".join(norm_files.values())
+    css_text = "\n".join(txt for rel, txt in wired_files.items() if rel.lower().endswith(".css"))
+    all_markup = "\n".join(wired_files.values())
 
     thankyou_hook_executed = True
     thankyou_order_id_ok = True
@@ -2261,6 +2364,12 @@ def render_order_confirmation_sandbox(
     if not has_classic_ty and not has_block_ty and not php_blobs:
         issues.append("no_dynamic_thankyou_artifact")
         remediation_hints.append("Skapa woocommerce/checkout/thankyou.php, templates/order-confirmation.html eller hook-tillägg med wp_workspace_hook_extension.")
+    # Static check when unwired dead file was the only file defining thankyou output
+    if unwired_inc and not has_classic_ty and not has_block_ty:
+        wired_joined = "\n".join(php_blobs)
+        if "woocommerce_thankyou" not in wired_joined:
+            issues.append("no_active_thankyou_callback_wired")
+            remediation_hints.append("Inga aktiva woocommerce_thankyou-callbacks laddas från functions.php.")
 
     order_st = str(fixture.get("status") or "processing").lower()
     is_paid = bool(fixture.get("is_paid", True))
@@ -2338,38 +2447,222 @@ def render_order_confirmation_sandbox(
             issues.append("missing_woocommerce_thankyou_hook")
 
         # Validate ACTUAL PHP output!
-        if not body_html.strip():
+        inner_stripped = re.sub(
+            r"^\s*<(?:main|div)\b[^>]*>\s*</(?:main|div)>\s*$",
+            "",
+            body_html.strip(),
+            flags=re.I | re.S,
+        ).strip()
+        if not body_html.strip() or not inner_stripped:
             issues.append("empty_rendered_confirmation_output")
-            remediation_hints.append("PHP-renderingen returnerade tom HTML — kontrollera tidig return eller misslyckad hook-utskrift.")
+            remediation_hints.append("PHP-renderingen returnerade tomt innehåll — kontrollera tidig return, oladdad fil eller misslyckad hook-utskrift.")
 
-        # On invalid order key, ensure no item/subtotal PII is leaked in actual output
-        if fixture.get("valid_order_key") is False:
+        _read_ops = {
+            str(r.get("op") or "")
+            for r in (rt_res.get("order_reads") or ())
+            if isinstance(r, Mapping)
+        }
+        _strict_order_truth = "order_reads" in rt_res
+
+        def _money_present(value: float) -> bool:
+            cands = {
+                f"{value:.2f}",
+                f"{value:,.2f}",
+                f"{value:,.2f}".replace(",", " "),
+                f"{value:g}",
+                str(int(value)) if float(value).is_integer() else "",
+            }
+            return any(c and c in body_html for c in cands)
+
+        def _norm_text(s: str) -> str:
+            return " ".join(
+                str(s or "").lower().replace("–", "-").replace("—", "-").split()
+            )
+
+        if "included_files" in rt_res and php_blobs:
+            _inc_files = [str(x).lower() for x in (rt_res.get("included_files") or ())]
+            if not any(x.endswith(".php") for x in _inc_files):
+                issues.append("no_workspace_code_executed")
+                remediation_hints.append("Ingen arbetsyte-PHP kördes i sandlådan — koppla in koden via functions.php eller ta bort död kod.")
+
+        if int(fixture.get("reload_count") or 1) > 1 and "reload_identical" in rt_res:
+            if rt_res.get("reload_identical") is not True:
+                issues.append("reload_not_idempotent")
+                remediation_hints.append("Tacksidan renderade olika HTML vid omladdning — gör renderingen idempotent.")
+
+        # On invalid order key / missing order, ensure no order data is leaked
+        if fixture.get("valid_order_key") is False or fixture.get("missing_order"):
             leaked_item = any(
                 str(it.get("name") or "") in body_html
                 for it in (fixture.get("line_items") or [])
                 if str(it.get("name") or "").strip()
             )
-            if leaked_item or (str(fixture.get("customer_email") or "") in body_html and fixture.get("customer_email")):
+            _leak_tokens = [
+                str(fixture.get("customer_email") or ""),
+                str(fixture.get("order_number") or ""),
+                str(fixture.get("customer_phone") or ""),
+            ]
+            if _money_present(float(fixture.get("total") or 0.0)) and float(fixture.get("total") or 0.0) > 0:
+                _leak_tokens.append("__total__")
+            leaked = leaked_item or any(
+                (tok == "__total__" and _money_present(float(fixture.get("total") or 0.0)))
+                or (tok and tok in body_html)
+                for tok in _leak_tokens
+            )
+            if leaked:
                 issues.append("invalid_order_key_pii_exposed")
                 remediation_hints.append("Skydda tacksidan med $order->key_is_valid() så inga order-/kunddetaljer visas vid ogiltig nyckel.")
+            if _strict_order_truth and php_blobs and "key_is_valid" not in _read_ops:
+                issues.append("invalid_order_key_guard_not_executed")
+                remediation_hints.append("Renderingen anropade aldrig $order->key_is_valid() — statisk HTML utan nyckelkontroll nekas.")
         elif order_st in {"failed", "cancelled", "refunded"}:
-            if not re.search(r"failed|misslyck|fullf[øo]rt|pr[øo]v igjen|support|kontakt", body_html, re.I):
+            if not re.search(
+                r"failed|misslyck|feilet|feilende|avbrutt|betalning.*miss|payment.*fail|fullf[øo]rt|pr[øo]v igjen|kunde inte|kunne ikke|inte bekr|ikke bekreft|betalningen|betalingen",
+                body_html,
+                re.I,
+            ):
                 issues.append(f"unhandled_{order_st}_order_status")
+            if _strict_order_truth and php_blobs and not (_read_ops & {"is_paid", "has_status", "get_status"}):
+                issues.append("order_status_guard_not_executed")
+                remediation_hints.append("Renderingen kontrollerade aldrig orderstatus ($order->is_paid()/has_status()).")
             if 'data-conversion-state="paid"' in body_html:
                 issues.append("paid_conversion_emitted_for_unpaid_order")
         else:
-            sections_present = {
-                "purchased_items": bool(re.search(r"azom-ty-items|order-confirmation-totals|CarPlay|<ul>", body_html, re.I)),
-                "estimated_delivery": bool(re.search(r"delivery|levering|leverans|frakt|PostNord|virkedag", body_html, re.I)),
-                "installation_guides": bool(re.search(r"guide|montering|install|video|azom-ty-guides", body_html, re.I)),
-                "accessories_upsells": bool(re.search(r"tilbeh[øo]r|tillbeh[öo]r|accessor|upsell|azom-ty-accessories", body_html, re.I)),
-                "support_cta": bool(re.search(r"support|kontakt|azom-ty-support", body_html, re.I)),
-            }
-            if order_st in {"pending", "on-hold"} and 'data-conversion-state="paid"' in body_html:
+            if _strict_order_truth:
+                _links_tmp = _GuideLinks()
+                _links_tmp.feed(body_html)
+                _links_tmp.close()
+                _hrefs = "\n".join(_links_tmp.destinations).lower()
+                _fitems = [it for it in (fixture.get("line_items") or ()) if isinstance(it, Mapping)]
+                _body_unescaped = html_lib.unescape(body_html)
+                _all_names = bool(_fitems) and all(
+                    str(it.get("name") or "") in _body_unescaped
+                    for it in _fitems
+                    if str(it.get("name") or "")
+                )
+                _total_ok = _money_present(float(fixture.get("total") or 0.0))
+                _norm_html = _norm_text(body_html)
+                _delivery_frag = _norm_text(
+                    str(fixture.get("estimated_delivery") or "").split("(")[0]
+                )
+                _ship_frag = _norm_text(str(fixture.get("shipping_method") or "").split("(")[0])
+                _guides_ok = True
+                _guide_items = [
+                    it
+                    for it in _fitems
+                    if str(it.get("guide_url") or it.get("guide_slug") or "").strip()
+                ]
+                def _guide_matches(it: Mapping[str, Any]) -> bool:
+                    g_url = str(it.get("guide_url") or "").strip().lower()
+                    if g_url:
+                        return g_url in _hrefs
+                    slug = str(it.get("guide_slug") or "").strip().lower()
+                    if not slug:
+                        return False
+                    tokens = [tok for tok in slug.split("-") if tok]
+                    candidates = {slug, slug.replace("-", "/")}
+                    for ti in range(len(tokens)):
+                        candidates.add("/".join(tokens[ti:]))
+                    return any(c and c in _hrefs for c in candidates)
+
+                if _guide_items:
+                    _guides_ok = all(_guide_matches(it) for it in _guide_items)
+                else:
+                    _guides_ok = bool(re.search(r"guide|montering|install|video", body_html, re.I)) and "<a" in body_html.lower()
+                _catalog_names = {
+                    int(prod.get("id") or prod.get("product_id") or 0): str(prod.get("name") or "")
+                    for prod in (catalog_products or ())
+                    if isinstance(prod, Mapping)
+                }
+                _acc_ok = True
+                for it in _fitems:
+                    _accs = [str(a) for a in (it.get("accessories") or ()) if str(a).strip()]
+                    _related_names = [
+                        _catalog_names.get(int(rid) or 0, "")
+                        for rid in list(it.get("cross_sell_ids") or ()) + list(it.get("upsell_ids") or ())
+                    ]
+                    _related_names = [n for n in _related_names if n]
+                    if _accs:
+                        if not all(a in _body_unescaped for a in _accs) and not any(
+                            n in _body_unescaped for n in _related_names
+                        ) and not (
+                            "get_items" in _read_ops
+                            and re.search(r"tilbeh[øo]r|tillbeh[öo]r|accessor|upsell", body_html, re.I)
+                        ):
+                            _acc_ok = False
+                    elif _related_names:
+                        if not any(n in body_html for n in _related_names):
+                            _acc_ok = False
+                    else:
+                        _acc_ok = bool(
+                            re.search(r"tilbeh[øo]r|tillbeh[öo]r|accessor|upsell", body_html, re.I)
+                        )
+                        if not _acc_ok:
+                            break
+                sections_present = {
+                    "purchased_items": bool(_all_names and (_total_ok or "get_items" in _read_ops)),
+                    "estimated_delivery": bool(
+                        (_delivery_frag and _delivery_frag in _norm_html)
+                        or (_ship_frag and _ship_frag in _norm_html)
+                        or (
+                            re.search(r"delivery|levering|leverans|frakt|virkedag", body_html, re.I)
+                            and any(
+                                tok in _norm_html
+                                for tok in (_delivery_frag + " " + _ship_frag).split()
+                                if len(tok) >= 5
+                            )
+                        )
+                    ),
+                    "installation_guides": bool(_guides_ok),
+                    "accessories_upsells": bool(_acc_ok),
+                    "support_cta": bool(
+                        re.search(r"support|kontakt|azom-ty-support", body_html, re.I)
+                        and "<a" in body_html.lower()
+                    ),
+                }
+            else:
+                sections_present = {
+                    "purchased_items": bool(re.search(r"azom-ty-items|order-confirmation-totals|CarPlay|<ul>", body_html, re.I)),
+                    "estimated_delivery": bool(re.search(r"delivery|levering|leverans|frakt|PostNord|virkedag", body_html, re.I)),
+                    "installation_guides": bool(re.search(r"guide|montering|install|video|azom-ty-guides", body_html, re.I)),
+                    "accessories_upsells": bool(re.search(r"tilbeh[øo]r|tillbeh[öo]r|accessor|upsell|azom-ty-accessories", body_html, re.I)),
+                    "support_cta": bool(re.search(r"support|kontakt|azom-ty-support", body_html, re.I)),
+                }
+            if _strict_order_truth and php_blobs and "get_items" not in _read_ops:
+                issues.append("order_items_not_read")
+                remediation_hints.append("Renderingen läste aldrig $order->get_items() — hårdkodad HTML utan orderdata nekas.")
+            paid_marker_count = len(re.findall(r'data-conversion-state\s*=\s*["\']paid["\']', body_html, re.I))
+            if paid_marker_count > 1:
+                duplicate_purchase_events = paid_marker_count - 1
+                issues.append("duplicate_paid_conversion_markers")
+                remediation_hints.append("Tacksidan renderade flera betalda konverteringsmarkörer — ta bort dubbletter.")
+            if order_st in {"pending", "on-hold"} and paid_marker_count > 0:
                 issues.append("paid_conversion_emitted_for_pending_order")
+                purchase_tracking_events = paid_marker_count
+            elif is_paid and paid_marker_count == 1:
                 purchase_tracking_events = 1
-            elif is_paid and 'data-conversion-state="paid"' in body_html:
-                purchase_tracking_events = 1
+
+            # Verify per-item guide URLs & ensure disallowed unrelated guides never leak into B-only order
+            links = _GuideLinks()
+            links.feed(body_html)
+            links.close()
+            for dis_url in (fixture.get("disallowed_guide_urls") or ()):
+                du = str(dis_url or "").strip()
+                if du and (du in body_html or du in links.destinations):
+                    issues.append("leaked_unrelated_product_guide")
+                    remediation_hints.append(f"Guidelänk från orelaterad produkt ({du}) läckte in i fel order.")
+            if require_all_sections:
+                for it in (fixture.get("line_items") or ()):
+                    if not isinstance(it, Mapping):
+                        continue
+                    g_url = str(
+                        it.get("guide_url")
+                        or (it.get("meta") or {}).get("guide_url")
+                        or ""
+                    ).strip()
+                    if g_url and g_url not in links.destinations:
+                        issues.append(f"missing_item_specific_guide:{it.get('sku') or it.get('product_id') or 'item'}")
+                        remediation_hints.append(f"Orderradens installationsguide saknas i HTML-utdatan ({g_url}).")
 
         if order_st == "pending" and 'data-conversion-state="paid"' not in body_html and not is_paid:
             purchase_tracking_events = 0
@@ -2429,21 +2722,79 @@ def render_order_confirmation_sandbox(
     issues = list(dict.fromkeys(issues))
     remediation_hints = list(dict.fromkeys(remediation_hints))
 
+    assertions: list[dict[str, Any]] = []
+    if runtime_executed:
+        assertions.extend(
+            [
+                {
+                    "id": "confirmation_rendered_non_empty",
+                    "label": "Orderbekräftelse renderar icke-tom HTML",
+                    "expected": True,
+                    "actual": "empty_rendered_confirmation_output" not in issues and bool(body_html.strip()),
+                    "passed": "empty_rendered_confirmation_output" not in issues and bool(body_html.strip()),
+                },
+                {
+                    "id": "confirmation_zero_order_mutations",
+                    "label": "Inga ordermutationer under rendering",
+                    "expected": False,
+                    "actual": order_mutated,
+                    "passed": not order_mutated,
+                },
+                {
+                    "id": "confirmation_single_paid_marker",
+                    "label": "Högst en betald konverteringsmarkör",
+                    "expected": 0,
+                    "actual": duplicate_purchase_events,
+                    "passed": duplicate_purchase_events == 0 and "duplicate_paid_conversion_markers" not in issues,
+                },
+                {
+                    "id": "confirmation_scenario_checks",
+                    "label": f"Scenario {scenario} utan avvikelser",
+                    "expected": [],
+                    "actual": issues,
+                    "passed": len(issues) == 0,
+                },
+            ]
+        )
+        for ra in (rt_res.get("assertions") or ()):
+            if isinstance(ra, Mapping):
+                assertions.append(dict(ra))
+    assertions_executed = len(assertions)
+
     static_precheck_passed = not any(
         i for i in issues if i != "runtime_unavailable"
     )
     if runtime_executed:
-        passed = len(issues) == 0
+        passed = len(issues) == 0 and assertions_executed > 0 and all(bool(a.get("passed")) for a in assertions)
         status = "passed" if passed else "failed"
         functional_approval = "approved" if passed else "failed"
         runtime_verified = True
+        exec_status = "passed" if passed else "failed"
+        ev_source = "php_sandbox_runtime"
     else:
         runtime_verified = False
         functional_approval = "blocked_runtime_unavailable" if static_precheck_passed else "failed"
         status = "unverified_runtime_unavailable" if static_precheck_passed else "failed"
         passed = bool(allow_static_only and static_precheck_passed)
+        exec_status = "unavailable"
+        ev_source = "static_fallback"
 
-    return {
+    renderer_kind = "block" if has_block_ty and not has_classic_ty else ("classic" if has_classic_ty else "classic_hooks")
+    shared = build_shared_evidence_record(
+        surface="order_confirmation",
+        renderer=renderer_kind,
+        fixture_ids=[scenario, str(fixture.get("order_id") or "")],
+        execution_status=exec_status,
+        evidence_source=ev_source,
+        hook_trace=rt_res.get("executed_hooks") or (),
+        block_trace=["templates/order-confirmation.html"] if has_block_ty else (),
+        assertions=assertions,
+        assertions_executed=assertions_executed,
+        coverage={"sections_present": dict(sections_present), "totals_consistent": totals_consistent},
+        failure_class=issues[0] if issues else ("" if exec_status == "passed" else exec_status),
+    )
+
+    out = {
         "ok": True,
         "status": status,
         "scenario": scenario,
@@ -2475,6 +2826,8 @@ def render_order_confirmation_sandbox(
         "rendered_html": body_html,
         "rendered_sha256": hashlib.sha256(body_html.encode("utf-8")).hexdigest() if body_html else "",
     }
+    out.update(shared)
+    return out
 
 
 def run_purchase_flow_matrix(
@@ -2499,7 +2852,7 @@ def run_purchase_flow_matrix(
                 chosen = list(ALL_PURCHASE_FLOW_SCENARIOS)
                 break
             mapped = _SCENARIO_ALIASES.get(low, low)
-            if mapped not in ALL_PURCHASE_FLOW_SCENARIOS:
+            if mapped not in (*ALL_PURCHASE_FLOW_SCENARIOS, "missing_order"):
                 raise ValueError(f"Unsupported scenario: {raw_sc!r}")
             if mapped not in chosen:
                 chosen.append(mapped)
@@ -2567,11 +2920,91 @@ def run_purchase_flow_matrix(
         for r in scenario_results
         if r.get("scenario") in ALL_PURCHASE_FLOW_SCENARIOS and r.get("passed")
     )
-    return {
+    all_assertions: list[dict[str, Any]] = []
+    for row in scenario_results:
+        for a in (row.get("assertions") or ()):
+            if isinstance(a, Mapping):
+                all_assertions.append({**dict(a), "scenario": row.get("scenario")})
+
+    # Optional A+B vs B-only per-item guide URL isolation check when catalog has >=2 distinct guide URLs
+    cat_list = [dict(c) for c in (catalog_items or ()) if isinstance(c, Mapping)]
+    guided_items = [
+        c
+        for c in cat_list
+        if str(c.get("guide_url") or (c.get("meta") or {}).get("guide_url") or "").strip()
+    ]
+    guide_isolation_verified: bool | None = None
+    if len(guided_items) >= 2 and runtime_verified:
+        item_a, item_b = guided_items[0], guided_items[1]
+        guide_a = str(item_a.get("guide_url") or (item_a.get("meta") or {}).get("guide_url") or "").strip()
+        guide_b = str(item_b.get("guide_url") or (item_b.get("meta") or {}).get("guide_url") or "").strip()
+        b_only_fix = build_synthetic_order_fixture(
+            "paid_order",
+            currency=currency,
+            locale=locale,
+            catalog_items=[item_b],
+        )
+        b_only_fix["disallowed_guide_urls"] = [guide_a] if guide_a and guide_a != guide_b else []
+        b_res = render_order_confirmation_sandbox(
+            workspace_files,
+            b_only_fix,
+            viewport="both",
+            require_all_sections=require_all_sections,
+            runtime_executor=runtime_executor,
+            catalog_products=cat_list,
+            allow_static_only=allow_static_only,
+        )
+        b_ok = bool(
+            guide_a != guide_b and require_all_sections
+            and b_res.get("runtime_verified") and b_res.get("passed")
+        )
+        guide_isolation_verified = b_ok
+        all_assertions.append(
+            {
+                "id": "b_only_order_guide_isolation",
+                "label": "B-only order shows only B guide and never leaks guide A",
+                "expected": True,
+                "actual": b_ok,
+                "passed": b_ok,
+                "scenario": "b_only_guide_isolation",
+            }
+        )
+        if not b_ok:
+            all_passed = False
+            full_matrix_verified = False
+            functional_approval = "failed"
+            status = "failed"
+            if "guide_isolation_b_only" not in failed_scenarios:
+                failed_scenarios.append("guide_isolation_b_only")
+            for bi in b_res.get("issues") or ():
+                if bi not in hints:
+                    hints.append(str(bi))
+
+    assertions_executed = len(all_assertions)
+    exec_status = (
+        "unavailable"
+        if not runtime_verified
+        else ("passed" if (all_passed and assertions_executed > 0) else ("partial" if is_diagnostic_subset and all_passed else "failed"))
+    )
+    shared = build_shared_evidence_record(
+        surface="purchase_flow",
+        renderer=str(scenario_results[0].get("renderer") or "classic") if scenario_results else "classic",
+        fixture_ids=chosen,
+        execution_status=exec_status,
+        evidence_source="php_sandbox_runtime" if runtime_verified else "static_fallback",
+        hook_trace=scenario_results[0].get("hook_trace") or () if scenario_results else (),
+        block_trace=scenario_results[0].get("block_trace") or () if scenario_results else (),
+        assertions=all_assertions,
+        assertions_executed=assertions_executed,
+        coverage={"scenario_coverage_ratio": f"{passed_required}/{len(ALL_PURCHASE_FLOW_SCENARIOS)}", "guide_isolation_verified": guide_isolation_verified},
+        failure_class="" if exec_status == "passed" else (failed_scenarios[0] if failed_scenarios else exec_status),
+    )
+    out = {
         "ok": True,
         "status": status,
-        "passed": all_passed and (runtime_verified or allow_static_only),
+        "passed": all_passed and (runtime_verified or allow_static_only) and assertions_executed > 0 if runtime_verified else (all_passed and allow_static_only),
         "runtime_verified": runtime_verified,
+        "runtime_executed": runtime_verified,
         "static_precheck_passed": all_static_ok,
         "evidence_class": evidence_class,
         "functional_approval": functional_approval,
@@ -2581,6 +3014,7 @@ def run_purchase_flow_matrix(
         "required_scenarios": list(ALL_PURCHASE_FLOW_SCENARIOS),
         "missing_required_scenarios": missing_required_scenarios,
         "scenario_coverage_ratio": f"{passed_required}/{len(ALL_PURCHASE_FLOW_SCENARIOS)}",
+        "guide_isolation_verified": guide_isolation_verified,
         "passed_count": passed_count,
         "total_count": len(chosen),
         "failed_scenarios": failed_scenarios,
@@ -2588,6 +3022,366 @@ def run_purchase_flow_matrix(
         "remediation_hints": hints,
         "disarmed_side_effects": {"payments": True, "emails": True, "live_tracking": True},
     }
+    out.update(shared)
+    return out
+
+
+_UNSUPPORTED_GATEWAY_OR_BUILDER_RE = re.compile(
+    r"(?:wc_blocks_register_checkout_extension|elementor/widgets/register|et_builder_ready|"
+    r"woocommerce_stripe_payment_request|klarna_payments_api|"
+    r"klarna|vipps|funnelkit|elementor|et_pb_|divi_builder|wc_blocks|"
+    r"woocommerce/blocks|register_block_type|__experimental_woocommerce|"
+    r"wp-blocks|blocks\.register)",
+    re.I,
+)
+
+
+def _run_surface_php(
+    workspace_files: Mapping[str, str],
+    *,
+    mode: str,
+    payload: Mapping[str, Any],
+    component_kind: str = "theme",
+    component_slug: str = "azom-child",
+    runtime_executor: Any = None,
+) -> tuple[dict[str, str], list[str], dict[str, Any], list[str]]:
+    norm_files = {rel.strip().replace("\\", "/"): txt for rel, txt in iter_source_files(workspace_files)}
+    wired_lower, unwired_inc = _resolve_wired_files({k.lower(): v for k, v in norm_files.items()})
+    wired_files = {
+        rel: txt for rel, txt in norm_files.items() if rel.lower() in wired_lower or not rel.lower().endswith(".php")
+    }
+    joined_wired = "\n".join(wired_files.values())
+    unsupported: list[str] = [m.group(0) for m in _UNSUPPORTED_GATEWAY_OR_BUILDER_RE.finditer(joined_wired)]
+
+    rt_res: dict[str, Any] = {}
+    if callable(runtime_executor):
+        out = runtime_executor(norm_files, mode=mode, payload=dict(payload))
+        if isinstance(out, Mapping):
+            rt_res = dict(out)
+    else:
+        from ecom_ops.integrations.wp import woo_runtime as _woo_rt
+
+        rt_res = _woo_rt.execute_woo_php_runtime(
+            norm_files,
+            mode=mode,
+            component_kind=component_kind,
+            component_slug=component_slug,
+            payload=dict(payload),
+        )
+    if isinstance(rt_res, Mapping) and rt_res.get("runtime_executed") and "included_files" in rt_res:
+        _inc = [str(x).lower() for x in (rt_res.get("included_files") or ())]
+        _has_php = any(k.lower().endswith(".php") for k in norm_files)
+        if _has_php and not any(x.endswith(".php") for x in _inc):
+            unsupported.append("no_workspace_code_executed")
+    return norm_files, unwired_inc, rt_res, list(dict.fromkeys(unsupported))
+
+
+def run_cart_flow_sandbox(
+    workspace_files: Mapping[str, str],
+    *,
+    cart_items: Iterable[Mapping[str, Any]] | None = None,
+    coupon_code: str = "AZOM10",
+    coupon_percent: float = 10.0,
+    shipping_method: str = "flat_rate",
+    shipping_cost: float = 100.0,
+    tax_rate: float = 0.25,
+    break_quantity_recalc: bool = False,
+    component_kind: str = "theme",
+    component_slug: str = "azom-child",
+    runtime_executor: Any = None,
+) -> dict[str, Any]:
+    """Execute isolated WooCommerce cart flow verification in PHP sandbox."""
+    items_list = [dict(it) for it in (cart_items or ()) if isinstance(it, Mapping)] or [
+        {"id": 501, "name": "CarPlay Volvo", "sku": "AZ-V1", "price": "1000", "in_stock": True},
+        {"id": 502, "name": "CarPlay Kabel", "sku": "AZ-K2", "price": "250", "in_stock": True},
+    ]
+    payload: dict[str, Any] = {
+        "cart_items": items_list,
+        "coupon_code": str(coupon_code or "AZOM10"),
+        "coupon_percent": float(coupon_percent),
+        "shipping_method": str(shipping_method or "flat_rate"),
+        "shipping_cost": float(shipping_cost),
+        "tax_rate": float(tax_rate),
+    }
+    if break_quantity_recalc:
+        payload["break_quantity_recalc"] = True
+
+    _norm_files, unwired_inc, rt_res, unsupported = _run_surface_php(
+        workspace_files,
+        mode="cart_flow",
+        payload=payload,
+        component_kind=component_kind,
+        component_slug=component_slug,
+        runtime_executor=runtime_executor,
+    )
+    issues: list[str] = []
+    hints: list[str] = []
+    if unwired_inc:
+        issues.append(f"unwired_module:{','.join(unwired_inc[:3])}")
+        hints.append(f"Laddas ej via functions.php: {', '.join(unwired_inc[:3])}")
+    if unsupported:
+        issues.append(f"unsupported_runtime_model:{','.join(unsupported[:2])}")
+        hints.append("Tredjepartsblock/betalmodell kan inte emuleras i PHP-sandlåda — kräver staging-kontroll.")
+
+    rt_exec = bool(rt_res.get("runtime_executed"))
+    assertions = [dict(a) for a in (rt_res.get("assertions") or ()) if isinstance(a, Mapping)]
+    rendered_html = str(rt_res.get("rendered_html") or "")
+    cart_math = dict(rt_res.get("cart_math") or {}) if isinstance(rt_res.get("cart_math"), Mapping) else {}
+
+    if not rt_exec:
+        issues.append(str(rt_res.get("reason") or "runtime_unavailable"))
+        exec_status = "unavailable"
+    elif unsupported:
+        exec_status = "unavailable"
+    else:
+        if rt_res.get("php_errors"):
+            issues.append("php_runtime_error")
+        if rt_res.get("order_mutated_during_render"):
+            issues.append("order_mutation_during_render")
+        if not rendered_html.strip():
+            issues.append("empty_cart_render")
+        for a in assertions:
+            if a.get("passed") is False:
+                issues.append(f"assertion_failed:{a.get('id') or 'cart'}")
+        if not assertions:
+            issues.append("zero_assertions_executed")
+        # Independent Python math verification against fixed fixture expectations
+        p1 = float(items_list[0].get("price") or 0.0)
+        exp_sub = round(p1 * 2.0, 2)
+        exp_disc = round(exp_sub * (float(coupon_percent) / 100.0), 2)
+        exp_ship = round(float(shipping_cost), 2)
+        exp_tax = round((exp_sub - exp_disc + exp_ship) * float(tax_rate), 2)
+        exp_tot = round(exp_sub - exp_disc + exp_ship + exp_tax, 2)
+        if abs(float(cart_math.get("subtotal") or 0.0) - exp_sub) >= 0.01 or abs(float(cart_math.get("total") or 0.0) - exp_tot) >= 0.01:
+            issues.append("cart_totals_mismatch")
+        exec_status = "passed" if not issues else "failed"
+
+    passed = exec_status == "passed"
+    shared = build_shared_evidence_record(
+        surface="cart",
+        renderer="classic",
+        fixture_ids=["cart_add_qty_remove_coupon_shipping_tax"],
+        execution_status=exec_status,
+        evidence_source="php_sandbox_runtime" if rt_exec else "static_fallback",
+        hook_trace=rt_res.get("executed_hooks") or (),
+        assertions=assertions,
+        assertions_executed=len(assertions),
+        coverage={"cart_math_verified": passed, "assertions_count": len(assertions)},
+        failure_class=issues[0] if issues else "",
+    )
+    out = {
+        "ok": True,
+        "status": exec_status,
+        "passed": passed,
+        "runtime_executed": rt_exec,
+        "runtime_verified": rt_exec and not unsupported,
+        "evidence_class": str(rt_res.get("evidence_class") or ("runtime_execution" if rt_exec else "static_precheck")),
+        "cart_math": cart_math,
+        "rendered_html": rendered_html,
+        "rendered_sha256": hashlib.sha256(rendered_html.encode("utf-8")).hexdigest() if rendered_html else "",
+        "issues": list(dict.fromkeys(issues)),
+        "remediation_hints": list(dict.fromkeys(hints)),
+    }
+    out.update(shared)
+    return out
+
+
+def run_checkout_flow_sandbox(
+    workspace_files: Mapping[str, str],
+    *,
+    required_validation_callback: str = "",
+    require_custom_field: str = "",
+    shipping_method: str = "flat_rate",
+    component_kind: str = "theme",
+    component_slug: str = "azom-child",
+    runtime_executor: Any = None,
+) -> dict[str, Any]:
+    """Execute isolated WooCommerce checkout validation, shipping & failure-isolation flow."""
+    payload: dict[str, Any] = {
+        "shipping_method": str(shipping_method or "flat_rate"),
+    }
+    if required_validation_callback.strip():
+        payload["required_validation_callback"] = required_validation_callback.strip()
+    if require_custom_field.strip():
+        payload["require_custom_field"] = require_custom_field.strip()
+
+    _norm_files, unwired_inc, rt_res, unsupported = _run_surface_php(
+        workspace_files,
+        mode="checkout_flow",
+        payload=payload,
+        component_kind=component_kind,
+        component_slug=component_slug,
+        runtime_executor=runtime_executor,
+    )
+    issues: list[str] = []
+    hints: list[str] = []
+    if unwired_inc:
+        issues.append(f"unwired_module:{','.join(unwired_inc[:3])}")
+        hints.append(f"Laddas ej via functions.php: {', '.join(unwired_inc[:3])}")
+    if unsupported:
+        issues.append(f"unsupported_runtime_model:{','.join(unsupported[:2])}")
+        hints.append("Tredjepartsblock/betalgateway kan inte emuleras fullt i PHP-sandlåda — kräver staging-kontroll.")
+
+    rt_exec = bool(rt_res.get("runtime_executed"))
+    assertions = [dict(a) for a in (rt_res.get("assertions") or ()) if isinstance(a, Mapping)]
+    rendered_html = str(rt_res.get("rendered_html") or "")
+
+    if not rt_exec:
+        issues.append(str(rt_res.get("reason") or "runtime_unavailable"))
+        exec_status = "unavailable"
+    elif unsupported:
+        exec_status = "unavailable"
+    else:
+        if rt_res.get("php_errors"):
+            issues.append("php_runtime_error")
+        if rt_res.get("order_mutated_during_render"):
+            issues.append("order_mutation_during_render")
+        if not rendered_html.strip():
+            issues.append("empty_checkout_render")
+        for a in assertions:
+            if a.get("passed") is False:
+                issues.append(f"assertion_failed:{a.get('id') or 'checkout'}")
+        if not assertions:
+            issues.append("zero_assertions_executed")
+        exec_status = "passed" if not issues else "failed"
+
+    passed = exec_status == "passed"
+    shared = build_shared_evidence_record(
+        surface="checkout",
+        renderer="classic",
+        fixture_ids=["checkout_validation_shipping_payment_fail_idempotency"],
+        execution_status=exec_status,
+        evidence_source="php_sandbox_runtime" if rt_exec else "static_fallback",
+        hook_trace=rt_res.get("executed_hooks") or (),
+        assertions=assertions,
+        assertions_executed=len(assertions),
+        coverage={"validation_errors": list(rt_res.get("validation_errors") or ())},
+        failure_class=issues[0] if issues else "",
+    )
+    out = {
+        "ok": True,
+        "status": exec_status,
+        "passed": passed,
+        "runtime_executed": rt_exec,
+        "runtime_verified": rt_exec and not unsupported,
+        "evidence_class": str(rt_res.get("evidence_class") or ("runtime_execution" if rt_exec else "static_precheck")),
+        "validation_errors": list(rt_res.get("validation_errors") or ()),
+        "shipping_options": dict(rt_res.get("shipping_options") or {}) if isinstance(rt_res.get("shipping_options"), Mapping) else {},
+        "rendered_html": rendered_html,
+        "rendered_sha256": hashlib.sha256(rendered_html.encode("utf-8")).hexdigest() if rendered_html else "",
+        "issues": list(dict.fromkeys(issues)),
+        "remediation_hints": list(dict.fromkeys(hints)),
+    }
+    out.update(shared)
+    return out
+
+
+def run_product_interactions_sandbox(
+    workspace_files: Mapping[str, str],
+    *,
+    target_product: Mapping[str, Any],
+    control_product: Mapping[str, Any] | None = None,
+    expected_sku: str = "",
+    expected_button_text: str = "",
+    expected_price: str = "",
+    quantity: int = 2,
+    component_kind: str = "theme",
+    component_slug: str = "azom-child",
+    runtime_executor: Any = None,
+) -> dict[str, Any]:
+    """Execute variation selection, SKU/stock/price, simulated cart & control-product isolation checks."""
+    ctrl_spec = dict(control_product) if isinstance(control_product, Mapping) else {
+        "id": 999991 if int(target_product.get("id") or 501) != 999991 else 999992,
+        "name": "Unrelated Control Product",
+        "sku": "AZ-CTRL",
+        "price": "990",
+        "categories": ["unrelated-control"],
+    }
+    payload: dict[str, Any] = {
+        "target_product": dict(target_product),
+        "control_product": ctrl_spec,
+        "quantity": max(1, int(quantity or 2)),
+    }
+    if expected_sku.strip():
+        payload["expected_sku"] = expected_sku.strip()
+
+    _norm_files, unwired_inc, rt_res, unsupported = _run_surface_php(
+        workspace_files,
+        mode="product_interactions",
+        payload=payload,
+        component_kind=component_kind,
+        component_slug=component_slug,
+        runtime_executor=runtime_executor,
+    )
+    issues: list[str] = []
+    hints: list[str] = []
+    if unwired_inc:
+        issues.append(f"unwired_module:{','.join(unwired_inc[:3])}")
+        hints.append(f"Laddas ej via functions.php: {', '.join(unwired_inc[:3])}")
+    if unsupported:
+        issues.append(f"unsupported_runtime_model:{','.join(unsupported[:2])}")
+
+    rt_exec = bool(rt_res.get("runtime_executed"))
+    assertions = [dict(a) for a in (rt_res.get("assertions") or ()) if isinstance(a, Mapping)]
+    rendered_html = str(rt_res.get("rendered_html") or "")
+    target_var = dict(rt_res.get("target_variation") or {}) if isinstance(rt_res.get("target_variation"), Mapping) else {}
+    ctrl_render = dict(rt_res.get("control_render") or {}) if isinstance(rt_res.get("control_render"), Mapping) else {}
+
+    if not rt_exec:
+        issues.append(str(rt_res.get("reason") or "runtime_unavailable"))
+        exec_status = "unavailable"
+    elif unsupported:
+        exec_status = "unavailable"
+    else:
+        if rt_res.get("php_errors"):
+            issues.append("php_runtime_error")
+        if rt_res.get("order_mutated_during_render"):
+            issues.append("order_mutation_during_render")
+        if not rendered_html.strip():
+            issues.append("empty_product_interactions_render")
+        for a in assertions:
+            if a.get("passed") is False:
+                issues.append(f"assertion_failed:{a.get('id') or 'product_interactions'}")
+        if not assertions:
+            issues.append("zero_assertions_executed")
+        if expected_button_text.strip() and expected_button_text.strip() not in rendered_html:
+            issues.append("expected_button_text_mismatch")
+        if expected_price.strip():
+            disp_p = str(target_var.get("display_price") or "")
+            if expected_price.strip() not in rendered_html and expected_price.strip() != disp_p:
+                issues.append("expected_price_mismatch")
+        exec_status = "passed" if not issues else "failed"
+
+    passed = exec_status == "passed"
+    shared = build_shared_evidence_record(
+        target={"product_id": target_product.get("id"), "control_product_id": ctrl_spec.get("id")},
+        surface="single_product",
+        renderer="classic",
+        fixture_ids=[f"product:{target_product.get('id')}", f"control:{ctrl_spec.get('id')}"],
+        execution_status=exec_status,
+        evidence_source="php_sandbox_runtime" if rt_exec else "static_fallback",
+        hook_trace=rt_res.get("executed_hooks") or (),
+        assertions=assertions,
+        assertions_executed=len(assertions),
+        coverage={"control_untouched": "assertion_failed:control_product_unchanged" not in issues},
+        failure_class=issues[0] if issues else "",
+    )
+    out = {
+        "ok": True,
+        "status": exec_status,
+        "passed": passed,
+        "runtime_executed": rt_exec,
+        "runtime_verified": rt_exec and not unsupported,
+        "evidence_class": str(rt_res.get("evidence_class") or ("runtime_execution" if rt_exec else "static_precheck")),
+        "target_variation": target_var,
+        "control_render": ctrl_render,
+        "rendered_html": rendered_html,
+        "rendered_sha256": hashlib.sha256(rendered_html.encode("utf-8")).hexdigest() if rendered_html else "",
+        "issues": list(dict.fromkeys(issues)),
+        "remediation_hints": list(dict.fromkeys(hints)),
+    }
+    out.update(shared)
+    return out
 
 
 def _extract_stage_digest(stage_data: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -2880,7 +3674,10 @@ def evaluate_acceptance_criteria(
     deploy_coverage: Mapping[str, Any] | None = None,
     purchase_flow_result: Mapping[str, Any] | None = None,
     confirmation_render_result: Mapping[str, Any] | None = None,
+    cart_flow_result: Mapping[str, Any] | None = None,
+    checkout_flow_result: Mapping[str, Any] | None = None,
     product_test_result: Mapping[str, Any] | None = None,
+    product_interactions_result: Mapping[str, Any] | None = None,
     browser_audit_result: Mapping[str, Any] | None = None,
     visual_regression_result: Mapping[str, Any] | None = None,
     scope_result: Mapping[str, Any] | None = None,
@@ -2902,7 +3699,10 @@ def evaluate_acceptance_criteria(
         deploy_coverage=deploy_coverage,
         purchase_flow_result=purchase_flow_result,
         confirmation_render_result=confirmation_render_result,
+        cart_flow_result=cart_flow_result,
+        checkout_flow_result=checkout_flow_result,
         product_test_result=product_test_result,
+        product_interactions_result=product_interactions_result,
         browser_audit_result=browser_audit_result,
         visual_regression_result=visual_regression_result,
         scope_result=scope_result,
@@ -2919,6 +3719,7 @@ __all__ = [
     "DEFAULT_ACCEPTANCE_CRITERIA",
     "DESIGN_OVERLAY_FIELDS",
     "DISPLAY_PRICE_FIELDS",
+    "ENGINE_VERSION",
     "HOOK_EXTENSION_PRESETS",
     "PRODUCT_SCOPED_PRESETS",
     "WOO_DATA_EDIT_FIELDS",
@@ -2926,6 +3727,7 @@ __all__ = [
     "analyze_product_edits_coverage",
     "build_block_template_starter",
     "build_hook_extension_php",
+    "build_shared_evidence_record",
     "build_synthetic_order_fixture",
     "classify_product_edit_layers",
     "compare_rendered_stages",
@@ -2937,6 +3739,9 @@ __all__ = [
     "inspect_product_layout",
     "render_order_confirmation_sandbox",
     "resolve_render_context",
+    "run_cart_flow_sandbox",
+    "run_checkout_flow_sandbox",
+    "run_product_interactions_sandbox",
     "run_purchase_flow_matrix",
     "validate_block_template",
     "verify_change_scope",

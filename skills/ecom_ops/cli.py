@@ -502,6 +502,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_cases_reply.add_argument("--id", required=True, dest="case_id")
     p_cases_reply.add_argument("--body", help="Override draft body")
+    p_cases_reply.add_argument(
+        "--expected-draft-sha256",
+        default=None,
+        help="Pin exact reviewed draft SHA-256 (fails closed if draft changed)",
+    )
+    p_cases_reply.add_argument(
+        "--expected-inbound-id",
+        default=None,
+        help="Pin latest inbound message id seen by reviewer",
+    )
+    p_cases_reply.add_argument(
+        "--approval-nonce",
+        default=None,
+        help="Pin one-time approval snapshot nonce from cases show",
+    )
 
     p_cases_close = cases_sub.add_parser("close", help="Close case without reply")
     p_cases_close.add_argument("--id", required=True, dest="case_id")
@@ -790,6 +805,24 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also roll back the staging mirror Change Vault snapshot (requires Oscar WP_OPS_ADMIN)",
     )
+    p_wp_crit_approve = wp_sub.add_parser(
+        "criterion-approve",
+        help="Record human approval for one phase-split acceptance criterion (Jonatan or Oscar)",
+    )
+    p_wp_crit_approve.add_argument("--id", default=None, dest="wp_site_id")
+    p_wp_crit_approve.add_argument("--plan", required=True, dest="plan_id")
+    p_wp_crit_approve.add_argument("--criterion", required=True, dest="criterion")
+    p_wp_crit_approve.add_argument("--work-sha256", required=True, dest="work_sha256")
+    p_wp_crit_approve.add_argument("--note", default="")
+    p_wp_crit_reject = wp_sub.add_parser(
+        "criterion-reject",
+        help="Record human rejection for one phase-split acceptance criterion (Jonatan or Oscar)",
+    )
+    p_wp_crit_reject.add_argument("--id", default=None, dest="wp_site_id")
+    p_wp_crit_reject.add_argument("--plan", required=True, dest="plan_id")
+    p_wp_crit_reject.add_argument("--criterion", required=True, dest="criterion")
+    p_wp_crit_reject.add_argument("--work-sha256", required=True, dest="work_sha256")
+    p_wp_crit_reject.add_argument("--note", default="")
     p_wp_promote = wp_sub.add_parser(
         "promote",
         help="Promote a staging-approved wr-* build to paired production (Oscar HITL)",
@@ -1874,24 +1907,45 @@ def _run_cli_command(
             print(json.dumps(payload, ensure_ascii=False, indent=2))
             return 0
         if args.cases_command == "show":
+            from ecom_ops.cases.store import draft_sha256_of
+
             case = case_svc.get(args.case_id)
             if not case:
                 print(json.dumps({"ok": False, "message": "not found"}, indent=2))
                 return 1
             msgs = [m.to_dict() for m in case_svc.store.messages(args.case_id)]
+            snap = None
+            if case.status in ("open", "escalated") and (case.draft_reply or "").strip():
+                snap = case_svc.store.record_approval_snapshot(
+                    case.id, actor=str(args.actor or "")
+                )
             print(
                 json.dumps(
-                    {"ok": True, "case": case.to_dict(), "messages": msgs},
+                    {
+                        "ok": True,
+                        "case": case.to_dict(),
+                        "messages": msgs,
+                        "draft_sha256": draft_sha256_of(case.draft_reply),
+                        "latest_inbound_id": case_svc.store.latest_inbound_id(case.id),
+                        "approval_snapshot": snap,
+                    },
                     ensure_ascii=False,
                     indent=2,
                 )
             )
             return 0
         if args.cases_command == "reply":
+            exp_sha = getattr(args, "expected_draft_sha256", None) or None
+            exp_inbound = getattr(args, "expected_inbound_id", None)
+            exp_nonce = getattr(args, "approval_nonce", None) or None
             result = case_svc.approve_and_send(
                 args.case_id,
                 actor=args.actor,
                 body_override=args.body,
+                expected_draft_sha256=exp_sha,
+                expected_inbound_id=exp_inbound,
+                approval_nonce=exp_nonce,
+                require_snapshot=bool(exp_sha or exp_inbound is not None or exp_nonce),
             )
             return _print(result)
         if args.cases_command == "close":
@@ -2428,6 +2482,21 @@ def _run_cli_command(
                     actor=args.actor,
                     note=args.note or "",
                     rollback=bool(args.rollback),
+                )
+            )
+        if cmd in {"criterion-approve", "criterion-reject"}:
+            if not args.wp_site_id:
+                parser.error("--id is required")
+                return 2
+            return _print(
+                wp.record_criterion_review(
+                    args.wp_site_id,
+                    args.plan_id,
+                    criterion=args.criterion,
+                    decision="approved" if cmd == "criterion-approve" else "rejected",
+                    work_sha256=args.work_sha256,
+                    actor=args.actor,
+                    note=args.note or "",
                 )
             )
         if cmd == "promote":

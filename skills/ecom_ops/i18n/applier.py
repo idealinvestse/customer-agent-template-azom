@@ -47,6 +47,31 @@ def _new_bridge_change_id() -> str:
     return f"chg-{uuid.uuid4().hex[:12]}"
 
 
+def _batch_failed_ids(resp: Any, requested_ids: set[str]) -> set[str]:
+    """Per-item batch validation: Woo can return HTTP 200 with per-item errors.
+
+    An id is failed when its row carries ``error`` or when a returned
+    ``update`` list does not confirm it at all.
+    """
+    if not isinstance(resp, dict):
+        return set()
+    update_rows = resp.get("update")
+    if not isinstance(update_rows, list):
+        return set()
+    failed: set[str] = set()
+    returned: set[str] = set()
+    for row in update_rows:
+        if not isinstance(row, dict):
+            continue
+        rid = str(row.get("id") or "")
+        if rid:
+            returned.add(rid)
+        if row.get("error"):
+            failed.add(rid or "?")
+    failed |= {rid for rid in requested_ids if rid not in returned}
+    return failed
+
+
 class StagingTranslationApplier:
     """Applies translated i18n job items to a staging mirror in dependency order with Change Vault."""
 
@@ -82,6 +107,11 @@ class StagingTranslationApplier:
             raise ProductionWriteRefused(
                 f"Target site {target_site_id!r} not found in site registry; refusing i18n apply."
             )
+        if target_site is not None and str(getattr(site, "id", "") or "") != str(target_site_id):
+            raise ProductionWriteRefused(
+                f"Target site mismatch: i18n job targets {target_site_id!r} but the "
+                f"client/site is {getattr(site, 'id', '?')!r}; refusing apply."
+            )
         env = str(getattr(site, "environment", "") or "").strip().lower()
         if env != "staging":
             raise ProductionWriteRefused(
@@ -89,6 +119,34 @@ class StagingTranslationApplier:
                 "Only staging sites may be written by StagingTranslationApplier."
             )
         return site
+
+    def resolve_target_entity(
+        self,
+        *,
+        source_site_id: str,
+        target_site_id: str,
+        entity_type: str,
+        source_id: str,
+        sku: str = "",
+    ) -> tuple[str, str | None]:
+        """Resolve the target-market entity id for a source entity.
+
+        An existing MarketSyncMap mapping always wins (markets diverge after
+        cloning); a conflicting stored SKU is a hard identity conflict. With
+        no mapping, the verified-clone identity (same id) is the fallback.
+        Returns ``(target_id, error)``.
+        """
+        existing = self.market_map.get_by_source(
+            source_site_id, entity_type, source_id, target_site_id
+        )
+        if existing is not None:
+            target_id = str(existing.get("target_id") or "").strip()
+            existing_sku = str(existing.get("sku") or "").strip()
+            if sku and existing_sku and sku != existing_sku:
+                return "", f"target_identity_conflict:{entity_type}:{source_id}"
+            if target_id:
+                return target_id, None
+        return str(source_id), None
 
     @staticmethod
     def _enforce_write_gates(*, dry_run: bool) -> None:
@@ -210,6 +268,8 @@ class StagingTranslationApplier:
         unresolved_links: list[str] = []
         redirect_candidates: list[dict[str, Any]] = []
         applied_item_ids: list[str] = []
+        failed_item_ids: list[str] = []
+        unknown_item_ids: list[str] = []
         skipped_locked = 0
         errors: list[str] = []
         seo_batch_id = ""
@@ -257,24 +317,35 @@ class StagingTranslationApplier:
                         fields["slug"] = dst_slug
                 if not fields:
                     continue
-                if not dry_run and hasattr(self.woo, "update_product_category"):
-                    try:
-                        self.woo.update_product_category(cid, fields)
-                    except Exception as exc:
-                        errors.append(f"woo_category_{cid}:{type(exc).__name__}")
-                        continue
-                dst_slug = str(fields.get("slug") or src_slug)
-                self.market_map.upsert_mapping(
+                target_cid, resolve_err = self.resolve_target_entity(
                     source_site_id=source_site_id,
                     target_site_id=target_site_id,
-                    source_type="product_cat",
+                    entity_type="product_cat",
                     source_id=cid,
-                    target_id=cid,
-                    source_slug=src_slug,
-                    target_slug=dst_slug,
-                    source_sha256=canonical_sha256(fields),
-                    status="translated",
                 )
+                if resolve_err:
+                    errors.append(f"woo_category_{cid}:{resolve_err}")
+                    failed_item_ids.extend(str(x["item_id"]) for x in citems)
+                    continue
+                if not dry_run and hasattr(self.woo, "update_product_category"):
+                    try:
+                        self.woo.update_product_category(target_cid, fields)
+                    except Exception as exc:
+                        errors.append(f"woo_category_{target_cid}:{type(exc).__name__}")
+                        continue
+                dst_slug = str(fields.get("slug") or src_slug)
+                if not dry_run:
+                    self.market_map.upsert_mapping(
+                        source_site_id=source_site_id,
+                        target_site_id=target_site_id,
+                        source_type="product_cat",
+                        source_id=cid,
+                        target_id=target_cid,
+                        source_slug=src_slug,
+                        target_slug=dst_slug,
+                        source_sha256=canonical_sha256(fields),
+                        status="translated",
+                    )
                 if src_slug and dst_slug and src_slug != dst_slug:
                     redirect_candidates.append(
                         {
@@ -309,22 +380,33 @@ class StagingTranslationApplier:
                         fields["slug"] = dst_slug
                 if not fields:
                     continue
-                if not dry_run and hasattr(self.woo, "update_product_tag"):
-                    try:
-                        self.woo.update_product_tag(tid, fields)
-                    except Exception as exc:
-                        errors.append(f"woo_tag_{tid}:{type(exc).__name__}")
-                        continue
-                self.market_map.upsert_mapping(
+                target_tid, resolve_err = self.resolve_target_entity(
                     source_site_id=source_site_id,
                     target_site_id=target_site_id,
-                    source_type="product_tag",
+                    entity_type="product_tag",
                     source_id=tid,
-                    target_id=tid,
-                    source_slug=src_slug,
-                    target_slug=str(fields.get("slug") or src_slug),
-                    status="translated",
                 )
+                if resolve_err:
+                    errors.append(f"woo_tag_{tid}:{resolve_err}")
+                    failed_item_ids.extend(str(x["item_id"]) for x in titems)
+                    continue
+                if not dry_run and hasattr(self.woo, "update_product_tag"):
+                    try:
+                        self.woo.update_product_tag(target_tid, fields)
+                    except Exception as exc:
+                        errors.append(f"woo_tag_{target_tid}:{type(exc).__name__}")
+                        continue
+                if not dry_run:
+                    self.market_map.upsert_mapping(
+                        source_site_id=source_site_id,
+                        target_site_id=target_site_id,
+                        source_type="product_tag",
+                        source_id=tid,
+                        target_id=target_tid,
+                        source_slug=src_slug,
+                        target_slug=str(fields.get("slug") or src_slug),
+                        status="translated",
+                    )
                 _bump("woo_tags")
                 applied_item_ids.extend(str(x["item_id"]) for x in titems)
 
@@ -405,6 +487,7 @@ class StagingTranslationApplier:
             prod_groups.setdefault(str(it["source_entity_id"]), []).append(it)
 
         prod_slugs: dict[str, tuple[str, str]] = {}
+        prod_target_ids: dict[str, str] = {}
         for pid, pitems in prod_groups.items():
             src_slug = ""
             name_val = ""
@@ -428,20 +511,34 @@ class StagingTranslationApplier:
             else:
                 dst_slug = str((existing or {}).get("target_slug") or src_slug)
             prod_slugs[pid] = (src_slug, dst_slug)
-            self.market_map.upsert_mapping(
+            target_pid, resolve_err = self.resolve_target_entity(
                 source_site_id=source_site_id,
                 target_site_id=target_site_id,
-                source_type="product",
+                entity_type="product",
                 source_id=pid,
-                target_id=pid,
                 sku=sku,
-                source_slug=src_slug,
-                source_url=f"https://{source_host}/produkt/{src_slug}/" if src_slug else "",
-                target_slug=dst_slug,
-                target_url=f"https://{resolved_target_host}/produkt/{dst_slug}/" if dst_slug else "",
-                status="mapped",
             )
-            if src_slug and dst_slug:
+            if resolve_err:
+                errors.append(f"woo_product_{pid}:{resolve_err}")
+                failed_item_ids.extend(str(x["item_id"]) for x in pitems)
+                prod_target_ids[pid] = ""
+                continue
+            prod_target_ids[pid] = target_pid
+            if not dry_run:
+                self.market_map.upsert_mapping(
+                    source_site_id=source_site_id,
+                    target_site_id=target_site_id,
+                    source_type="product",
+                    source_id=pid,
+                    target_id=target_pid,
+                    sku=sku,
+                    source_slug=src_slug,
+                    source_url=f"https://{source_host}/produkt/{src_slug}/" if src_slug else "",
+                    target_slug=dst_slug,
+                    target_url=f"https://{resolved_target_host}/produkt/{dst_slug}/" if dst_slug else "",
+                    status="mapped",
+                )
+            if src_slug and dst_slug and not dry_run:
                 self.market_map.upsert_hreflang_group(
                     f"product:{sku or pid}",
                     {
@@ -467,6 +564,7 @@ class StagingTranslationApplier:
                 wp_doc_groups.setdefault((real_type, str(it["source_entity_id"])), []).append(it)
 
         wp_doc_slugs: dict[tuple[str, str], tuple[str, str]] = {}
+        wp_target_ids: dict[tuple[str, str], str] = {}
         for (real_type, eid), ditems in wp_doc_groups.items():
             src_slug = ""
             title_val = ""
@@ -488,19 +586,32 @@ class StagingTranslationApplier:
             else:
                 dst_slug = str((existing or {}).get("target_slug") or src_slug)
             wp_doc_slugs[(real_type, eid)] = (src_slug, dst_slug)
-            self.market_map.upsert_mapping(
+            target_eid, resolve_err = self.resolve_target_entity(
                 source_site_id=source_site_id,
                 target_site_id=target_site_id,
-                source_type=real_type,
+                entity_type=real_type,
                 source_id=eid,
-                target_id=eid,
-                source_slug=src_slug,
-                source_url=f"https://{source_host}/{src_slug}/" if src_slug else "",
-                target_slug=dst_slug,
-                target_url=f"https://{resolved_target_host}/{dst_slug}/" if dst_slug else "",
-                status="mapped",
             )
-            if src_slug and dst_slug:
+            if resolve_err:
+                errors.append(f"wp_{real_type}_{eid}:{resolve_err}")
+                failed_item_ids.extend(str(x["item_id"]) for x in ditems)
+                wp_target_ids[(real_type, eid)] = ""
+                continue
+            wp_target_ids[(real_type, eid)] = target_eid
+            if not dry_run:
+                self.market_map.upsert_mapping(
+                    source_site_id=source_site_id,
+                    target_site_id=target_site_id,
+                    source_type=real_type,
+                    source_id=eid,
+                    target_id=target_eid,
+                    source_slug=src_slug,
+                    source_url=f"https://{source_host}/{src_slug}/" if src_slug else "",
+                    target_slug=dst_slug,
+                    target_url=f"https://{resolved_target_host}/{dst_slug}/" if dst_slug else "",
+                    status="mapped",
+                )
+            if src_slug and dst_slug and not dry_run:
                 self.market_map.upsert_hreflang_group(
                     f"{real_type}:{eid}",
                     {
@@ -526,7 +637,12 @@ class StagingTranslationApplier:
             prod_before_map: dict[str, dict[str, Any]] = {}
             prod_item_map: dict[str, list[str]] = {}
             for pid, pitems in prod_groups.items():
-                patch: dict[str, Any] = {"id": int(pid) if pid.isdigit() else pid}
+                target_pid = prod_target_ids.get(pid, pid)
+                if not target_pid:
+                    continue  # identity conflict already reported in STEP 2A
+                patch: dict[str, Any] = {
+                    "id": int(target_pid) if target_pid.isdigit() else target_pid
+                }
                 custom_attrs: dict[int, dict[str, Any]] = {}
                 used_ids: list[str] = []
                 for it in pitems:
@@ -597,7 +713,7 @@ class StagingTranslationApplier:
                 before_snap: dict[str, Any] = {}
                 if hasattr(self.woo, "get_product"):
                     try:
-                        before_snap = dict(self.woo.get_product(pid) or {})
+                        before_snap = dict(self.woo.get_product(target_pid) or {})
                     except Exception as exc:
                         _log.debug("woo_get_product_before_failed pid=%s err=%s", pid, type(exc).__name__)
                         before_snap = {}
@@ -622,29 +738,76 @@ class StagingTranslationApplier:
                     prod_item_map[pid] = used_ids
 
             if batch_updates:
+                target_to_source = {
+                    str(prod_target_ids.get(src_pid, src_pid)): src_pid
+                    for src_pid in prod_item_map
+                }
                 applied_patches: list[dict[str, Any]] = []
                 if dry_run:
                     applied_patches = list(batch_updates)
                 else:
                     try:
-                        self.woo.batch_products(update=batch_updates, allow_empty=True)
-                        applied_patches = list(batch_updates)
+                        resp = self.woo.batch_products(update=batch_updates, allow_empty=True)
+                        failed_ids = _batch_failed_ids(
+                            resp, {str(patch["id"]) for patch in batch_updates}
+                        )
+                        for patch in batch_updates:
+                            if str(patch["id"]) in failed_ids:
+                                src_pid = target_to_source.get(str(patch["id"]), str(patch["id"]))
+                                errors.append(f"woo_product_{patch['id']}:batch_item_rejected")
+                                failed_item_ids.extend(prod_item_map.get(src_pid, []))
+                            else:
+                                applied_patches.append(patch)
                     except Exception:
                         for single_patch in batch_updates:
                             try:
-                                self.woo.batch_products(update=[single_patch], allow_empty=True)
+                                resp = self.woo.batch_products(update=[single_patch], allow_empty=True)
+                                if str(single_patch["id"]) in _batch_failed_ids(
+                                    resp, {str(single_patch["id"])}
+                                ):
+                                    src_pid = target_to_source.get(
+                                        str(single_patch["id"]), str(single_patch["id"])
+                                    )
+                                    errors.append(f"woo_product_{single_patch['id']}:batch_item_rejected")
+                                    failed_item_ids.extend(prod_item_map.get(src_pid, []))
+                                    continue
                                 applied_patches.append(single_patch)
                             except Exception as single_exc:
+                                src_pid = target_to_source.get(
+                                    str(single_patch["id"]), str(single_patch["id"])
+                                )
+                                failed_item_ids.extend(prod_item_map.get(src_pid, []))
                                 errors.append(
                                     f"woo_product_{single_patch.get('id')}:{type(single_exc).__name__}"
                                 )
+                    # Readback: only confirmed patches count as applied.
+                    if hasattr(self.woo, "get_product"):
+                        confirmed: list[dict[str, Any]] = []
+                        for patch in applied_patches:
+                            src_pid = target_to_source.get(str(patch["id"]), str(patch["id"]))
+                            try:
+                                actual = dict(self.woo.get_product(str(patch["id"])) or {})
+                            except Exception:
+                                actual = {}
+                            mismatch = False
+                            for key in ("name", "slug", "regular_price", "sale_price"):
+                                if key in patch and str(actual.get(key) or "") != str(patch.get(key) or ""):
+                                    mismatch = True
+                                    break
+                            if mismatch:
+                                errors.append(f"woo_product_{patch['id']}:readback_mismatch")
+                                failed_item_ids.extend(prod_item_map.get(src_pid, []))
+                            else:
+                                confirmed.append(patch)
+                        applied_patches = confirmed
                 for patch in applied_patches:
-                    pid = str(patch["id"])
+                    target_pid_applied = str(patch["id"])
+                    pid = target_to_source.get(target_pid_applied, target_pid_applied)
                     if not dry_run:
                         before_data = {
                             k: prod_before_map.get(pid, {}).get(k)
                             for k in patch
-                            if k not in {"id", "sale_price"}
+                            if k != "id"
                         }
                         after_data = {k: v for k, v in patch.items() if k != "id"}
                         chg = self.ledger.record_change(
@@ -653,23 +816,28 @@ class StagingTranslationApplier:
                             category="product",
                             transport="woo_rest",
                             actor=actor,
-                            summary=f"i18n DK product #{pid}",
-                            target_ref=f"product:{pid}",
+                            summary=f"i18n DK product #{target_pid_applied}",
+                            target_ref=f"product:{target_pid_applied}",
                             before_data=before_data,
                             after_data=after_data,
-                            metadata={"job_id": job_id, "product_id": pid},
+                            metadata={
+                                "job_id": job_id,
+                                "product_id": target_pid_applied,
+                                "source_product_id": pid,
+                            },
                             batch_id=batch_id,
                         )
                         change_ids.append(chg["change_id"])
-                    self.market_map.record_translation(
-                        source_site_id,
-                        "product",
-                        pid,
-                        target_site_id,
-                        target_slug=str(patch.get("slug") or prod_slugs.get(pid, ("", ""))[1]),
-                        source_sha256=canonical_sha256(patch),
-                        status="translated",
-                    )
+                    if not dry_run:
+                        self.market_map.record_translation(
+                            source_site_id,
+                            "product",
+                            pid,
+                            target_site_id,
+                            target_slug=str(patch.get("slug") or prod_slugs.get(pid, ("", ""))[1]),
+                            source_sha256=canonical_sha256(patch),
+                            status="translated",
+                        )
                     _bump("woo_products")
                     applied_item_ids.extend(prod_item_map.get(pid, []))
 
@@ -677,6 +845,7 @@ class StagingTranslationApplier:
         if self.woo is not None and by_type.get("variation"):
             var_by_prod: dict[str, dict[str, dict[str, Any]]] = {}
             var_item_ids: list[str] = []
+            var_items_by_key: dict[tuple[str, str], list[str]] = {}
             for it in by_type["variation"]:
                 c = _ctx(it)
                 pid = str(c.get("product_id") or str(it["source_entity_id"]).split(":", 1)[0])
@@ -709,19 +878,92 @@ class StagingTranslationApplier:
                     unresolved_links.extend(unres)
                     vpatch[fp] = val
                 var_item_ids.append(str(it["item_id"]))
+                var_items_by_key.setdefault((pid, vid), []).append(str(it["item_id"]))
 
             for pid, vmap in var_by_prod.items():
                 updates = [v for v in vmap.values() if len(v) > 1]
                 if not updates:
                     continue
-                if not dry_run and hasattr(self.woo, "batch_product_variations"):
+                target_pid, resolve_err = self.resolve_target_entity(
+                    source_site_id=source_site_id,
+                    target_site_id=target_site_id,
+                    entity_type="product",
+                    source_id=pid,
+                )
+                if resolve_err or not target_pid:
+                    errors.append(f"woo_variations_{pid}:{resolve_err or 'unresolved_target'}")
+                    for vid_key in vmap:
+                        failed_item_ids.extend(var_items_by_key.get((pid, vid_key), []))
+                    continue
+                if dry_run:
+                    _bump("woo_variations", len(updates))
+                    applied_item_ids.extend(
+                        iid
+                        for vid_key in vmap
+                        for iid in var_items_by_key.get((pid, vid_key), [])
+                    )
+                    continue
+                if hasattr(self.woo, "batch_product_variations"):
+                    before_vars: dict[str, dict[str, Any]] = {}
+                    if hasattr(self.woo, "list_product_variations"):
+                        try:
+                            for vrow in self.woo.list_product_variations(target_pid) or []:
+                                before_vars[str((vrow or {}).get("id") or "")] = dict(vrow or {})
+                        except Exception:
+                            before_vars = {}
                     try:
-                        self.woo.batch_product_variations(pid, update=updates)
+                        resp = self.woo.batch_product_variations(target_pid, update=updates)
                     except Exception as exc:
-                        errors.append(f"woo_variations_{pid}:{type(exc).__name__}")
+                        # The write may or may not have landed: never claim it.
+                        errors.append(f"woo_variations_{target_pid}:{type(exc).__name__}")
+                        for vid_key in vmap:
+                            unknown_item_ids.extend(var_items_by_key.get((pid, vid_key), []))
                         continue
-                _bump("woo_variations", len(updates))
-            applied_item_ids.extend(var_item_ids)
+                    failed_vids = _batch_failed_ids(resp, {str(v["id"]) for v in updates})
+                    for vpatch_row in updates:
+                        vid_key = str(vpatch_row["id"])
+                        item_ids = var_items_by_key.get((pid, vid_key), [])
+                        if vid_key in failed_vids:
+                            errors.append(f"woo_variation_{vid_key}:batch_item_rejected")
+                            failed_item_ids.extend(item_ids)
+                            continue
+                        before_var = {
+                            k: before_vars.get(vid_key, {}).get(k)
+                            for k in vpatch_row
+                            if k != "id"
+                        }
+                        after_var = {k: v for k, v in vpatch_row.items() if k != "id"}
+                        chg = self.ledger.record_change(
+                            site_id=site.id,
+                            environment=site.environment,
+                            category="product_variation",
+                            transport="woo_rest",
+                            actor=actor,
+                            summary=f"i18n DK variation #{vid_key} (product #{target_pid})",
+                            target_ref=f"product:{target_pid}:variation:{vid_key}",
+                            before_data=before_var,
+                            after_data=after_var,
+                            metadata={
+                                "job_id": job_id,
+                                "product_id": target_pid,
+                                "variation_id": vid_key,
+                                "source_product_id": pid,
+                            },
+                            batch_id=batch_id,
+                        )
+                        change_ids.append(chg["change_id"])
+                        applied_item_ids.extend(item_ids)
+                    _bump(
+                        "woo_variations",
+                        sum(1 for v in updates if str(v["id"]) not in failed_vids),
+                    )
+                else:
+                    applied_item_ids.extend(
+                        iid
+                        for vid_key in vmap
+                        for iid in var_items_by_key.get((pid, vid_key), [])
+                    )
+                    _bump("woo_variations", len(updates))
 
         # ------------------------------------------------------------------ #
         # STEP 2C: Apply WP Pages & Posts (with link rewrite + Change Vault)
@@ -756,14 +998,17 @@ class StagingTranslationApplier:
                 if not kwargs:
                     continue
 
+                target_eid = wp_target_ids.get((real_type, eid), eid)
+                if not target_eid:
+                    continue  # identity conflict already reported in STEP 2A
                 before_doc: dict[str, Any] = {}
                 getter = self.wp.get_page if real_type == "page" else self.wp.get_post
                 updater = self.wp.update_page if real_type == "page" else self.wp.update_post
                 try:
-                    raw_obj = getter(eid, context="edit")
+                    raw_obj = getter(target_eid, context="edit")
                     raw_dict = raw_obj.raw if hasattr(raw_obj, "raw") and isinstance(raw_obj.raw, dict) else {}
                     before_doc = {
-                        "page_id" if real_type == "page" else "post_id": int(eid) if eid.isdigit() else eid,
+                        "page_id" if real_type == "page" else "post_id": int(target_eid) if target_eid.isdigit() else target_eid,
                         "title": getattr(raw_obj, "title", ""),
                         "content": (raw_dict.get("content") or {}).get("raw")
                         or (raw_dict.get("content") or {}).get("rendered")
@@ -772,13 +1017,13 @@ class StagingTranslationApplier:
                     }
                 except Exception as exc:
                     _log.debug("wp_get_before_failed type=%s id=%s err=%s", real_type, eid, type(exc).__name__)
-                    before_doc = {"page_id" if real_type == "page" else "post_id": int(eid) if eid.isdigit() else eid}
+                    before_doc = {"page_id" if real_type == "page" else "post_id": int(target_eid) if target_eid.isdigit() else target_eid}
 
                 if not dry_run:
                     try:
-                        updater(eid, **kwargs)
+                        updater(target_eid, **kwargs)
                     except Exception as exc:
-                        errors.append(f"wp_{real_type}_{eid}:{type(exc).__name__}")
+                        errors.append(f"wp_{real_type}_{target_eid}:{type(exc).__name__}")
                         continue
                     after_doc = {**before_doc, **kwargs}
                     chg = self.ledger.record_change(
@@ -787,23 +1032,28 @@ class StagingTranslationApplier:
                         category="page" if real_type == "page" else "post",
                         transport="wp_rest",
                         actor=actor,
-                        summary=f"i18n DK {real_type} #{eid}",
-                        target_ref=f"{real_type}:{eid}",
+                        summary=f"i18n DK {real_type} #{target_eid}",
+                        target_ref=f"{real_type}:{target_eid}",
                         before_data=before_doc,
                         after_data=after_doc,
-                        metadata={"job_id": job_id, f"{real_type}_id": int(eid) if eid.isdigit() else eid},
+                        metadata={
+                            "job_id": job_id,
+                            f"{real_type}_id": int(target_eid) if target_eid.isdigit() else target_eid,
+                            f"source_{real_type}_id": eid,
+                        },
                         batch_id=batch_id,
                     )
                     change_ids.append(chg["change_id"])
-                self.market_map.record_translation(
-                    source_site_id,
-                    real_type,
-                    eid,
-                    target_site_id,
-                    target_slug=dst_s,
-                    source_sha256=canonical_sha256(kwargs),
-                    status="translated",
-                )
+                if not dry_run:
+                    self.market_map.record_translation(
+                        source_site_id,
+                        real_type,
+                        eid,
+                        target_site_id,
+                        target_slug=dst_s,
+                        source_sha256=canonical_sha256(kwargs),
+                        status="translated",
+                    )
                 _bump("wp_pages" if real_type == "page" else "wp_posts")
                 applied_item_ids.extend(used_ids)
 
@@ -1214,11 +1464,20 @@ class StagingTranslationApplier:
             elif dedup_rules and dry_run:
                 _bump("redirects", len(dedup_rules))
 
-        # Mark applied items in I18nStore
-        if not dry_run and applied_item_ids:
+        # Mark applied items in I18nStore (only confirmed writes are applied;
+        # rejected batch items fail, timed-out writes stay outcome_unknown).
+        if not dry_run:
+            _failed_set = set(failed_item_ids)
+            _unknown_set = set(unknown_item_ids)
             for iid in dict.fromkeys(applied_item_ids):
-                self.store.update_item(iid, status="applied")
-            self.store.recompute_job_counts(job_id)
+                if iid not in _failed_set and iid not in _unknown_set:
+                    self.store.update_item(iid, status="applied")
+            for iid in dict.fromkeys(failed_item_ids):
+                self.store.update_item(iid, status="failed")
+            for iid in dict.fromkeys(unknown_item_ids):
+                self.store.update_item(iid, status="outcome_unknown")
+            if applied_item_ids or failed_item_ids or unknown_item_ids:
+                self.store.recompute_job_counts(job_id)
 
         dedup_unresolved = list(dict.fromkeys(unresolved_links))
         return {
@@ -1229,7 +1488,15 @@ class StagingTranslationApplier:
             "dry_run": dry_run,
             "batch_id": batch_id,
             "applied_counts": applied_counts,
-            "applied_items_count": len(dict.fromkeys(applied_item_ids)),
+            "applied_items_count": len(
+                [
+                    iid
+                    for iid in dict.fromkeys(applied_item_ids)
+                    if iid not in set(failed_item_ids) and iid not in set(unknown_item_ids)
+                ]
+            ),
+            "failed_item_ids": list(dict.fromkeys(failed_item_ids)),
+            "unknown_item_ids": list(dict.fromkeys(unknown_item_ids)),
             "change_ids": change_ids,
             "seo_batch_id": seo_batch_id,
             "redirect_plan_id": redirect_plan_id,

@@ -3275,6 +3275,26 @@ class ChangeRollbackService:
                 woo.update_product(pid, fields, **write_kwargs)
                 return {"transport": "woo_rest", "live_calls": not use_mock}
 
+            if cat == "product_variation":
+                woo = woo_client or self._woo_client(site, domain=domain, use_mock=use_mock)
+                used["woo"] = woo
+                pid = str(meta.get("product_id") or "")
+                vid = str(meta.get("variation_id") or record["target_ref"].split(":")[-1])
+                fields = {k: v for k, v in before.items() if v is not None and k != "id"}
+                if not pid or not fields:
+                    raise ValueError("MissingBeforeSnapshot")
+                sale_raw = fields.get("sale_price")
+                woo.update_product_variation(
+                    pid,
+                    vid,
+                    fields,
+                    allow_empty=True,
+                    allow_sale_price_write=bool(
+                        sale_raw is not None and str(sale_raw).strip() != ""
+                    ),
+                )
+                return {"transport": "woo_rest", "live_calls": not use_mock}
+
             if cat == "order":
                 woo = woo_client or self._woo_client(site, domain=domain, use_mock=use_mock)
                 used["woo"] = woo

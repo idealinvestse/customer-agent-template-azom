@@ -399,7 +399,7 @@ def _summarize_check_result_sv(result: dict[str, Any]) -> str:
             in {"unprovisioned", "unpaired", "live_blocked"}
         ):
             return "Kontroller: godkända i sandlådan (staging-kopian är ej aktiverad/provisionerad ännu)."
-        return "Kontroller: godkända (redo för nästa steg mot staging)."
+        return "Kontroller: godkända i sandlådan. Uppdragets krav granskas separat."
     if status == "tests_failed":
         if failed_jobs:
             return f"Kontroller: fel hittades i {', '.join(failed_jobs[:3])}."

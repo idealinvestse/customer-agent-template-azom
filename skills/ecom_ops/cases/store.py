@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
 import re
 import sqlite3
@@ -10,14 +11,15 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from email.utils import parseaddr
 from pathlib import Path
 from typing import Any
 
 from ecom_ops.profile import DEFAULT_VIEWER, load_profile
 
 # Bump when adding breaking schema changes; _migrate() applies steps in order.
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 8
 
 
 def _default_db_path() -> Path:
@@ -30,11 +32,46 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def scoped_dedupe_key(mailbox_id: str | None, message_id: str | None) -> str | None:
+    """Mailbox-scoped dedupe key: provider UIDs are only unique per mailbox."""
+    mid = str(message_id or "").strip()
+    mb = str(mailbox_id or "").strip()
+    if not mid:
+        return None
+    return f"{mb}:{mid}" if mb else mid
+
+
+def draft_sha256_of(text: str | None) -> str:
+    """SHA-256 of the exact draft text a human approves for sending."""
+    return hashlib.sha256(str(text or "").encode("utf-8")).hexdigest()
+
+
+def _normalize_email_addr(raw: str | None) -> str:
+    """Normalize an email header or bare address to lowercase email-only string."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    _, addr = parseaddr(s)
+    if addr and "@" in addr:
+        return addr.strip().lower()
+    return s.lower()
+
+
+_FORWARDED_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:re|sv|aw)\s*:\s*)*(?:fwd?|vb|vs)\s*:", re.I
+)
+
+
+def is_forwarded_subject(subject: str | None) -> bool:
+    """True when subject starts with a forward marker (Fwd:/Fw:/VB:/VS:)."""
+    return bool(_FORWARDED_PREFIX_RE.match(str(subject or "")))
+
+
 def normalize_subject(subject: str) -> str:
-    """Strip Re:/Fwd: prefixes for thread matching."""
+    """Strip reply prefixes (Re:/Sv:/Aw:) for thread matching; keep Fwd:/VB: intact."""
     s = (subject or "").strip()
     while True:
-        nxt = re.sub(r"^(re|fw|fwd)\s*:\s*", "", s, flags=re.I).strip()
+        nxt = re.sub(r"^(?:re|sv|aw)\s*:\s*", "", s, flags=re.I).strip()
         if nxt == s:
             return s.lower()
         s = nxt
@@ -197,7 +234,7 @@ class CaseStore:
                     status TEXT NOT NULL DEFAULT 'open',
                     order_id TEXT,
                     draft_reply TEXT,
-                    message_id TEXT UNIQUE,
+                    message_id TEXT,
                     site TEXT NOT NULL DEFAULT 'azom',
                     market TEXT,
                     language TEXT NOT NULL DEFAULT 'sv',
@@ -223,6 +260,7 @@ class CaseStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_cases_status ON cases(status);
                 CREATE INDEX IF NOT EXISTS idx_cases_mailbox ON cases(mailbox_id);
+                CREATE INDEX IF NOT EXISTS idx_cases_message_id ON cases(message_id);
                 CREATE INDEX IF NOT EXISTS idx_case_messages_mid ON case_messages(message_id);
                 """
             )
@@ -290,6 +328,14 @@ class CaseStore:
         if current < 6:
             self._migrate_v6_send_started(conn)
             self._record_version(conn, 6)
+            current = 6
+        if current < 7:
+            self._migrate_v7_mailbox_dedupe_and_approval(conn)
+            self._record_version(conn, 7)
+            current = 7
+        if current < 8:
+            self._migrate_v8_drop_message_id_unique(conn)
+            self._record_version(conn, 8)
 
     def _migrate_columns(self, conn: sqlite3.Connection) -> None:
         case_cols = {r[1] for r in conn.execute("PRAGMA table_info(cases)").fetchall()}
@@ -363,10 +409,141 @@ class CaseStore:
             "UPDATE cases SET send_started = 1 WHERE status = 'sending'"
         )
 
-    def find_by_message_id(self, message_id: str) -> Case | None:
+    def _migrate_v7_mailbox_dedupe_and_approval(self, conn: sqlite3.Connection) -> None:
+        """Mailbox-scoped dedupe keys + draft-hash approval snapshots."""
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(cases)").fetchall()}
+        alters: list[str] = []
+        if "dedupe_key" not in cols:
+            alters.append("ALTER TABLE cases ADD COLUMN dedupe_key TEXT")
+        for col in (
+            "approval_draft_sha256",
+            "approval_actor",
+            "approval_expires_at",
+            "approval_nonce",
+            "approval_inbound_id",
+            "approval_recipient",
+            "approval_mailbox",
+        ):
+            if col not in cols:
+                alters.append(f"ALTER TABLE cases ADD COLUMN {col} TEXT")
+        for sql in alters:
+            conn.execute(sql)
+        # Backfill scoped keys for existing rows (raw Message-IDs stay stored
+        # for thread-header matching; dedupe is per mailbox from now on).
+        conn.execute(
+            "UPDATE cases SET dedupe_key = mailbox_id || ':' || message_id "
+            "WHERE message_id IS NOT NULL AND (dedupe_key IS NULL OR dedupe_key = '')"
+        )
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_cases_dedupe_key ON cases(dedupe_key)"
+        )
+
+    @staticmethod
+    def _has_legacy_message_id_unique(conn: sqlite3.Connection) -> bool:
+        """True if ``cases`` still has a global UNIQUE constraint on ``message_id``."""
+        for idx in conn.execute("PRAGMA index_list('cases')").fetchall():
+            if not int(idx[2]):
+                continue
+            idx_name = str(idx[1]).replace('"', '""')
+            cols = [
+                str(r[2])
+                for r in conn.execute(f'PRAGMA index_info("{idx_name}")').fetchall()
+            ]
+            if cols == ["message_id"]:
+                return True
+        return False
+
+    def _migrate_v8_drop_message_id_unique(self, conn: sqlite3.Connection) -> None:
+        """Rebuild ``cases`` without the legacy global UNIQUE on ``message_id``.
+
+        Global UNIQUE(message_id) blocked creating separate cases when two
+        mailboxes emitted identical numeric UIDs (e.g. ``17`` on SE and DK).
+        Mailbox-scoped ``idx_cases_dedupe_key`` replaces it cleanly.
+        """
+        # Defensive: ensure v7 columns exist even if version table was altered manually.
+        self._migrate_v7_mailbox_dedupe_and_approval(conn)
+        if self._has_legacy_message_id_unique(conn):
+            col_rows = conn.execute("PRAGMA table_info('cases')").fetchall()
+            col_defs: list[str] = []
+            col_names: list[str] = []
+            for _cid, name, ctype, notnull, dflt_value, pk in col_rows:
+                cname = str(name)
+                safe_name = cname.replace('"', '""')
+                col_names.append(f'"{safe_name}"')
+                parts = [f'"{safe_name}"', str(ctype or "TEXT")]
+                if pk:
+                    parts.append("PRIMARY KEY")
+                if notnull and not pk:
+                    parts.append("NOT NULL")
+                if dflt_value is not None:
+                    parts.append(f"DEFAULT {dflt_value}")
+                col_defs.append(" ".join(parts))
+            cols_csv = ", ".join(col_names)
+            # PRAGMA foreign_keys only takes effect outside a transaction.
+            conn.commit()
+            conn.execute("PRAGMA foreign_keys=OFF")
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(f"CREATE TABLE cases_migrated ({', '.join(col_defs)})")
+                conn.execute(
+                    f"INSERT INTO cases_migrated ({cols_csv}) SELECT {cols_csv} FROM cases"
+                )
+                conn.execute("DROP TABLE cases")
+                conn.execute("ALTER TABLE cases_migrated RENAME TO cases")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_cases_status ON cases(status)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_cases_mailbox ON cases(mailbox_id)")
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_cases_message_id ON cases(message_id)"
+                )
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_cases_dedupe_key ON cases(dedupe_key)"
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.execute("PRAGMA foreign_keys=ON")
+            fk_errs = conn.execute("PRAGMA foreign_key_check").fetchall()
+            if fk_errs:
+                raise sqlite3.IntegrityError(
+                    f"Foreign key check failed after cases v8 migration: {fk_errs}"
+                )
+        else:
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_cases_message_id ON cases(message_id)")
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_cases_dedupe_key ON cases(dedupe_key)"
+            )
+
+    def find_by_message_id(
+        self, message_id: str, *, mailbox_id: str | None = None
+    ) -> Case | None:
         if not message_id:
             return None
         with self._conn() as conn:
+            if mailbox_id:
+                key = scoped_dedupe_key(mailbox_id, message_id)
+                row = conn.execute(
+                    "SELECT * FROM cases WHERE dedupe_key = ?", (key,)
+                ).fetchone()
+                if row:
+                    return self._row_to_case(row)
+                row = conn.execute(
+                    "SELECT * FROM cases WHERE message_id = ? AND mailbox_id = ?",
+                    (message_id, mailbox_id),
+                ).fetchone()
+                if row:
+                    return self._row_to_case(row)
+                msg = conn.execute(
+                    """
+                    SELECT c.* FROM case_messages m
+                    JOIN cases c ON c.id = m.case_id
+                    WHERE m.message_id = ? AND c.mailbox_id = ?
+                    LIMIT 1
+                    """,
+                    (message_id, mailbox_id),
+                ).fetchone()
+                return self._row_to_case(msg) if msg else None
             row = conn.execute(
                 "SELECT * FROM cases WHERE message_id = ?", (message_id,)
             ).fetchone()
@@ -384,6 +561,72 @@ class CaseStore:
                 return self._row_to_case(crow) if crow else None
         return None
 
+    @staticmethod
+    def _extract_thread_candidates(
+        in_reply_to: str | None, references_header: str | None
+    ) -> list[str]:
+        candidates: list[str] = []
+        if in_reply_to:
+            cleaned = in_reply_to.strip()
+            if cleaned:
+                candidates.append(cleaned)
+        if references_header:
+            for part in re.split(r"\s+", references_header.strip()):
+                if part and part not in candidates:
+                    candidates.append(part)
+        return candidates
+
+    def find_thread_identity_conflict(
+        self,
+        *,
+        in_reply_to: str | None,
+        references_header: str | None,
+        from_addr: str,
+        mailbox_id: str | None = None,
+    ) -> Case | None:
+        """Return existing active/replied case if thread headers match another customer or mailbox."""
+        candidates = self._extract_thread_candidates(in_reply_to, references_header)
+        if not candidates:
+            return None
+        norm_sender = _normalize_email_addr(from_addr)
+        mb = str(mailbox_id or "").strip()
+        with self._conn() as conn:
+            for mid in candidates:
+                is_rfc_mid = "@" in mid or mid.startswith("<")
+                rows: list[sqlite3.Row] = list(
+                    conn.execute(
+                        """
+                        SELECT * FROM cases
+                        WHERE message_id = ? AND status IN ('open', 'escalated', 'replied')
+                        """,
+                        (mid,),
+                    ).fetchall()
+                )
+                rows.extend(
+                    conn.execute(
+                        """
+                        SELECT c.* FROM case_messages m
+                        JOIN cases c ON c.id = m.case_id
+                        WHERE m.message_id = ?
+                          AND c.status IN ('open', 'escalated', 'replied')
+                        """,
+                        (mid,),
+                    ).fetchall()
+                )
+                for row in rows:
+                    row_mb = str(row["mailbox_id"] or "").strip()
+                    row_sender = _normalize_email_addr(row["from_addr"])
+                    same_mb = (not mb) or (row_mb == mb)
+                    if not same_mb:
+                        # Bare numeric UIDs are only unique within one mailbox; only
+                        # flag cross-mailbox conflict on RFC-style Message-IDs.
+                        if is_rfc_mid:
+                            return self._row_to_case(row)
+                        continue
+                    if not norm_sender or row_sender != norm_sender:
+                        return self._row_to_case(row)
+        return None
+
     def find_by_thread_headers(
         self,
         *,
@@ -395,63 +638,83 @@ class CaseStore:
     ) -> Case | None:
         """Find open/escalated/replied case by In-Reply-To or References.
 
-        Subject fallback only matches open/escalated (not replied) to avoid
-        merging unrelated new mail into an old replied thread.
+        Strict isolation: requires matching mailbox AND normalized customer email.
+        Forwarded emails (Fwd:/Fw:/VB:/VS:) and conflicting thread identities never
+        auto-merge into an existing thread.
         """
-        candidates: list[str] = []
-        if in_reply_to:
-            candidates.append(in_reply_to.strip())
-        if references_header:
-            for part in re.split(r"\s+", references_header.strip()):
-                if part and part not in candidates:
-                    candidates.append(part)
+        norm_sender = _normalize_email_addr(from_addr)
+        if not norm_sender or norm_sender == "unknown@unknown":
+            return None
+        mb = str(mailbox_id or "").strip()
+        candidates = self._extract_thread_candidates(in_reply_to, references_header)
 
         with self._conn() as conn:
             for mid in candidates:
-                # Match root case message_id (include replied for follow-ups)
-                row = conn.execute(
+                root_rows = conn.execute(
                     """
                     SELECT * FROM cases
                     WHERE message_id = ? AND status IN ('open', 'escalated', 'replied')
+                      AND ('' = ? OR mailbox_id = ?)
                     """,
-                    (mid,),
-                ).fetchone()
-                if row:
-                    return self._row_to_case(row)
-                # Match any message in thread
-                msg = conn.execute(
+                    (mid, mb, mb),
+                ).fetchall()
+                for row in root_rows:
+                    if _normalize_email_addr(row["from_addr"]) == norm_sender:
+                        return self._row_to_case(row)
+                msg_rows = conn.execute(
                     """
                     SELECT c.* FROM case_messages m
                     JOIN cases c ON c.id = m.case_id
                     WHERE m.message_id = ?
                       AND c.status IN ('open', 'escalated', 'replied')
-                    LIMIT 1
+                      AND ('' = ? OR c.mailbox_id = ?)
                     """,
-                    (mid,),
-                ).fetchone()
-                if msg:
-                    return self._row_to_case(msg)
+                    (mid, mb, mb),
+                ).fetchall()
+                for row in msg_rows:
+                    if _normalize_email_addr(row["from_addr"]) == norm_sender:
+                        return self._row_to_case(row)
 
-            # Fallback: same mailbox + from + normalized subject
-            norm = normalize_subject(subject)
-            sql = """
-                SELECT * FROM cases
-                WHERE status IN ('open', 'escalated')
-                  AND lower(from_addr) = lower(?)
-                ORDER BY updated_at DESC
-            """
-            params: list[Any] = [from_addr]
-            if mailbox_id:
-                sql = """
+        # If thread headers referenced a different customer/mailbox, keep separate.
+        if candidates and self.find_thread_identity_conflict(
+            in_reply_to=in_reply_to,
+            references_header=references_header,
+            from_addr=from_addr,
+            mailbox_id=mailbox_id,
+        ):
+            return None
+
+        # Forwarded mail must never be absorbed into an existing case via subject.
+        if is_forwarded_subject(subject):
+            return None
+
+        norm = normalize_subject(subject)
+        if not norm:
+            return None
+
+        with self._conn() as conn:
+            if mb:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM cases
+                    WHERE status IN ('open', 'escalated') AND mailbox_id = ?
+                    ORDER BY updated_at DESC
+                    """,
+                    (mb,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
                     SELECT * FROM cases
                     WHERE status IN ('open', 'escalated')
-                      AND mailbox_id = ?
-                      AND lower(from_addr) = lower(?)
                     ORDER BY updated_at DESC
-                """
-                params = [mailbox_id, from_addr]
-            rows = conn.execute(sql, params).fetchall()
+                    """
+                ).fetchall()
             for row in rows:
+                if _normalize_email_addr(row["from_addr"]) != norm_sender:
+                    continue
+                if is_forwarded_subject(row["subject"]):
+                    continue
                 if normalize_subject(row["subject"]) == norm:
                     return self._row_to_case(row)
         return None
@@ -572,7 +835,7 @@ class CaseStore:
         suggest_approve: bool = False,
     ) -> Case:
         if message_id:
-            existing = self.find_by_message_id(message_id)
+            existing = self.find_by_message_id(message_id, mailbox_id=mailbox_id)
             if existing:
                 return existing
         prof = load_profile()
@@ -609,7 +872,7 @@ class CaseStore:
                                     message_id, in_reply_to, references_header, now)
         except sqlite3.IntegrityError:
             if message_id:
-                existing = self.find_by_message_id(message_id)
+                existing = self.find_by_message_id(message_id, mailbox_id=mailbox_id)
                 if existing:
                     return existing
             raise
@@ -634,8 +897,8 @@ class CaseStore:
                     id, mailbox_id, subject, from_addr, category, status,
                     order_id, draft_reply, message_id, site, market, language,
                     created_at, updated_at, escalation_id, priority, assignee,
-                    classify_confidence, classify_method, suggest_approve
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    classify_confidence, classify_method, suggest_approve, dedupe_key
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     case.id,
@@ -658,6 +921,7 @@ class CaseStore:
                     case.classify_confidence,
                     case.classify_method,
                     1 if case.suggest_approve else 0,
+                    scoped_dedupe_key(case.mailbox_id, case.message_id),
                 ),
             )
             conn.execute(
@@ -725,6 +989,12 @@ class CaseStore:
             )
             sets = ["updated_at = ?"]
             params: list[Any] = [now]
+            # Any new inbound mail invalidates a previously shown approval.
+            sets.append(
+                "approval_draft_sha256 = NULL, approval_actor = NULL, approval_expires_at = NULL,"
+                " approval_nonce = NULL, approval_inbound_id = NULL, approval_recipient = NULL,"
+                " approval_mailbox = NULL"
+            )
             # Reopen replied threads when customer follows up
             sets.append("status = CASE WHEN status = 'replied' THEN 'open' ELSE status END")
             if draft_reply is not None:
@@ -758,7 +1028,14 @@ class CaseStore:
     def update_draft(self, case_id: str, draft: str) -> Case | None:
         with self._conn() as conn:
             conn.execute(
-                "UPDATE cases SET draft_reply = ?, updated_at = ? WHERE id = ?",
+                """
+                UPDATE cases SET draft_reply = ?, updated_at = ?,
+                    approval_draft_sha256 = NULL, approval_actor = NULL,
+                    approval_expires_at = NULL, approval_nonce = NULL,
+                    approval_inbound_id = NULL, approval_recipient = NULL,
+                    approval_mailbox = NULL
+                WHERE id = ?
+                """,
                 (draft, _now(), case_id),
             )
         return self.get(case_id)
@@ -843,22 +1120,267 @@ class CaseStore:
             )
         return self.get(case_id)
 
-    def claim_for_send(self, case_id: str) -> Case | None:
+    def latest_inbound_id(self, case_id: str) -> str:
+        """Row id of the newest inbound message (approval freshness anchor)."""
+        with self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT id FROM case_messages
+                WHERE case_id = ? AND direction = 'inbound'
+                ORDER BY created_at DESC, rowid DESC LIMIT 1
+                """,
+                (case_id,),
+            ).fetchone()
+        return str(row["id"]) if row else ""
+
+    def record_approval_snapshot(
+        self, case_id: str, *, actor: str, ttl_seconds: int = 1800
+    ) -> dict[str, Any] | None:
+        """Pin the exact draft a human was shown for a later atomic send claim."""
+        case = self.get(case_id)
+        if case is None or not (case.draft_reply or "").strip():
+            return None
+        snapshot = {
+            "case_id": case_id,
+            "draft_sha256": draft_sha256_of(case.draft_reply),
+            "actor": str(actor or ""),
+            "expires_at": (
+                datetime.now(UTC) + timedelta(seconds=max(60, int(ttl_seconds)))
+            ).isoformat(),
+            "nonce": str(uuid.uuid4()),
+            "inbound_id": self.latest_inbound_id(case_id),
+            "recipient": _normalize_email_addr(case.from_addr),
+            "mailbox_id": str(case.mailbox_id or ""),
+        }
+        with self._conn() as conn:
+            conn.execute(
+                """
+                UPDATE cases SET
+                    approval_draft_sha256 = ?, approval_actor = ?,
+                    approval_expires_at = ?, approval_nonce = ?,
+                    approval_inbound_id = ?, approval_recipient = ?,
+                    approval_mailbox = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    snapshot["draft_sha256"],
+                    snapshot["actor"],
+                    snapshot["expires_at"],
+                    snapshot["nonce"],
+                    snapshot["inbound_id"],
+                    snapshot["recipient"],
+                    snapshot["mailbox_id"],
+                    _now(),
+                    case_id,
+                ),
+            )
+        return snapshot
+
+    def approval_snapshot(self, case_id: str) -> dict[str, Any] | None:
+        with self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT approval_draft_sha256, approval_actor, approval_expires_at,
+                       approval_nonce, approval_inbound_id, approval_recipient,
+                       approval_mailbox
+                FROM cases WHERE id = ?
+                """,
+                (case_id,),
+            ).fetchone()
+        if row is None or not row["approval_draft_sha256"]:
+            return None
+        return {
+            "draft_sha256": str(row["approval_draft_sha256"] or ""),
+            "actor": str(row["approval_actor"] or ""),
+            "expires_at": str(row["approval_expires_at"] or ""),
+            "nonce": str(row["approval_nonce"] or ""),
+            "inbound_id": str(row["approval_inbound_id"] or ""),
+            "recipient": str(row["approval_recipient"] or ""),
+            "mailbox_id": str(row["approval_mailbox"] or ""),
+        }
+
+    def validate_approval_snapshot(
+        self,
+        case_id: str,
+        *,
+        expected_draft_sha256: str | None = None,
+        expected_inbound_id: str | None = None,
+        expected_recipient: str | None = None,
+        expected_mailbox_id: str | None = None,
+        approval_nonce: str | None = None,
+        actor: str | None = None,
+        require_snapshot: bool = False,
+        check_draft_hash: bool = True,
+    ) -> str:
+        """Return '' when sending the current draft is approval-valid, else a reason."""
+        case = self.get(case_id)
+        if case is None:
+            return "case_not_found"
+        current_sha = draft_sha256_of(case.draft_reply)
+        current_inbound = self.latest_inbound_id(case_id)
+        current_recipient = _normalize_email_addr(case.from_addr)
+        current_mailbox = str(case.mailbox_id or "")
+
+        if check_draft_hash and expected_draft_sha256 and expected_draft_sha256 != current_sha:
+            return "draft_changed"
+        if expected_inbound_id is not None and expected_inbound_id != current_inbound:
+            return "new_inbound"
+        if expected_recipient and _normalize_email_addr(expected_recipient) != current_recipient:
+            return "recipient_changed"
+        if expected_mailbox_id and str(expected_mailbox_id) != current_mailbox:
+            return "mailbox_changed"
+
+        has_pin = bool(
+            require_snapshot
+            or approval_nonce is not None
+            or expected_draft_sha256
+            or expected_inbound_id is not None
+            or expected_recipient
+            or expected_mailbox_id
+        )
+        snap = self.approval_snapshot(case_id)
+        if snap is None:
+            return "approval_invalidated" if has_pin else ""
+        if check_draft_hash and snap["draft_sha256"] != current_sha:
+            return "draft_changed"
+        expires = str(snap["expires_at"] or "")
+        try:
+            exp_dt = datetime.fromisoformat(expires.replace("Z", "+00:00"))
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=UTC)
+            if exp_dt < datetime.now(UTC):
+                return "approval_expired"
+        except ValueError:
+            return "approval_expired"
+        if current_inbound != snap["inbound_id"]:
+            return "new_inbound"
+        if (
+            _normalize_email_addr(snap["recipient"]) != current_recipient
+            or snap["mailbox_id"] != current_mailbox
+        ):
+            return "recipient_changed"
+        if approval_nonce is not None and snap["nonce"] != approval_nonce:
+            return "nonce_mismatch"
+        if actor and snap["actor"] and snap["actor"].strip().lower() != str(actor).strip().lower():
+            return "actor_mismatch"
+        return ""
+
+    def claim_for_send(
+        self,
+        case_id: str,
+        *,
+        expected_draft_sha256: str | None = None,
+        expected_inbound_id: str | None = None,
+        expected_recipient: str | None = None,
+        expected_mailbox_id: str | None = None,
+        approval_nonce: str | None = None,
+        actor: str | None = None,
+        require_snapshot: bool = False,
+        check_draft_hash: bool = True,
+    ) -> Case | None:
         """Atomically claim open/escalated case for outbound send.
 
-        Sets status to ``sending``. Returns None if another claim won or
-        the case is not active.
+        Sets status to ``sending`` and consumes any active one-time approval
+        snapshot inside ``BEGIN IMMEDIATE``. Returns None if another claim won,
+        the case is not active, or approval binding fails.
         """
         now = _now()
+        has_pin = bool(
+            require_snapshot
+            or approval_nonce is not None
+            or expected_draft_sha256
+            or expected_inbound_id is not None
+            or expected_recipient
+            or expected_mailbox_id
+        )
         with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM cases WHERE id = ?", (case_id,)
+            ).fetchone()
+            if row is None or str(row["status"]) not in ("open", "escalated"):
+                conn.rollback()
+                return None
+            # Approval binding is re-verified inside the claim transaction:
+            # the draft, latest inbound message, recipient, mailbox, actor,
+            # expiry, and one-time nonce must still match what the human reviewed.
+            current_sha = draft_sha256_of(row["draft_reply"])
+            current_recipient = _normalize_email_addr(row["from_addr"])
+            current_mailbox = str(row["mailbox_id"] or "")
+            latest_inbound = conn.execute(
+                """
+                SELECT id FROM case_messages
+                WHERE case_id = ? AND direction = 'inbound'
+                ORDER BY created_at DESC, rowid DESC LIMIT 1
+                """,
+                (case_id,),
+            ).fetchone()
+            latest_id = str(latest_inbound["id"]) if latest_inbound else ""
+
+            if check_draft_hash and expected_draft_sha256 and expected_draft_sha256 != current_sha:
+                conn.rollback()
+                return None
+            if expected_inbound_id is not None and expected_inbound_id != latest_id:
+                conn.rollback()
+                return None
+            if expected_recipient and _normalize_email_addr(expected_recipient) != current_recipient:
+                conn.rollback()
+                return None
+            if expected_mailbox_id and str(expected_mailbox_id) != current_mailbox:
+                conn.rollback()
+                return None
+
+            snap_sha = str(row["approval_draft_sha256"] or "")
+            if not snap_sha:
+                if has_pin:
+                    conn.rollback()
+                    return None
+            else:
+                if check_draft_hash and snap_sha != current_sha:
+                    conn.rollback()
+                    return None
+                exp_raw = str(row["approval_expires_at"] or "")
+                try:
+                    exp_dt = datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
+                    if exp_dt.tzinfo is None:
+                        exp_dt = exp_dt.replace(tzinfo=UTC)
+                    if exp_dt < datetime.now(UTC):
+                        conn.rollback()
+                        return None
+                except ValueError:
+                    conn.rollback()
+                    return None
+                if latest_id != str(row["approval_inbound_id"] or ""):
+                    conn.rollback()
+                    return None
+                if _normalize_email_addr(row["approval_recipient"]) != current_recipient:
+                    conn.rollback()
+                    return None
+                if str(row["approval_mailbox"] or "") != current_mailbox:
+                    conn.rollback()
+                    return None
+                if approval_nonce is not None and str(row["approval_nonce"] or "") != approval_nonce:
+                    conn.rollback()
+                    return None
+                snap_actor = str(row["approval_actor"] or "").strip().lower()
+                if actor and snap_actor and snap_actor != str(actor).strip().lower():
+                    conn.rollback()
+                    return None
+
             cur = conn.execute(
                 """
-                UPDATE cases SET status = 'sending', send_started = 0, updated_at = ?
+                UPDATE cases SET
+                    status = 'sending', send_started = 0, updated_at = ?,
+                    approval_draft_sha256 = NULL, approval_actor = NULL,
+                    approval_expires_at = NULL, approval_nonce = NULL,
+                    approval_inbound_id = NULL, approval_recipient = NULL,
+                    approval_mailbox = NULL
                 WHERE id = ? AND status IN ('open', 'escalated')
                 """,
                 (now, case_id),
             )
             if cur.rowcount != 1:
+                conn.rollback()
                 return None
         return self.get(case_id)
 
@@ -1031,6 +1553,10 @@ class CaseStore:
                 """
                 UPDATE cases SET
                     draft_reply = ?,
+                    approval_draft_sha256 = NULL, approval_actor = NULL,
+                    approval_expires_at = NULL, approval_nonce = NULL,
+                    approval_inbound_id = NULL, approval_recipient = NULL,
+                    approval_mailbox = NULL,
                     draft_before_regen = ?,
                     draft_regenerated_at = ?,
                     category = ?,
