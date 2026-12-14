@@ -317,17 +317,30 @@ def wp_prod_promote_confirm_actions(
     plan_id: str,
     *,
     review_url: str | None = None,
+    has_page_draft: bool = False,
+    allow_page_publish: bool = False,
+    is_existing_page: bool = False,
 ) -> ActionMarkup:
     """Build explicit 2nd-step SHA-pinned production promote confirmation buttons (<=3 btns, <=20 chars)."""
     from ecom_ops.bot.callback_registry import build_callback
 
     pid = _validate_wp_plan_id(plan_id)
-    rows: list[list[ActionButton]] = [
-        [
-            ActionButton(label="Bekräfta prod", payload=build_callback("wpreview_prod_promote", pid)),
-            ActionButton(label="Avbryt", payload=build_callback("wpreview_no", pid)),
+    if has_page_draft and allow_page_publish:
+        pub_label = "Uppdatera sida" if is_existing_page else "Publicera sida"
+        rows: list[list[ActionButton]] = [
+            [
+                ActionButton(label="Prod-utkast", payload=build_callback("wpreview_prod_promote", pid)),
+                ActionButton(label=pub_label, payload=build_callback("wpreview_prod_promote_publish", pid)),
+                ActionButton(label="Avbryt", payload=build_callback("wpreview_no", pid)),
+            ]
         ]
-    ]
+    else:
+        rows = [
+            [
+                ActionButton(label="Bekräfta prod", payload=build_callback("wpreview_prod_promote", pid)),
+                ActionButton(label="Avbryt", payload=build_callback("wpreview_no", pid)),
+            ]
+        ]
     if review_url:
         rows.append([ActionButton(label="Öppna granskning", url=review_url)])
     return ActionMarkup(rows=rows)
@@ -337,20 +350,37 @@ def wp_prod_promote_global_confirm_actions(
     plan_id: str,
     *,
     review_url: str | None = None,
+    has_page_draft: bool = False,
+    allow_page_publish: bool = False,
 ) -> ActionMarkup:
     """Build explicit 2nd-step global-scope production promote buttons (<=3 btns, <=20 chars)."""
     from ecom_ops.bot.callback_registry import build_callback
 
     pid = _validate_wp_plan_id(plan_id)
-    rows: list[list[ActionButton]] = [
-        [
-            ActionButton(
-                label="Bekräfta global prod",
-                payload=build_callback("wpreview_prod_promote_global", pid),
-            ),
-            ActionButton(label="Avbryt", payload=build_callback("wpreview_no", pid)),
+    if has_page_draft and allow_page_publish:
+        rows: list[list[ActionButton]] = [
+            [
+                ActionButton(
+                    label="Global prod-utkast",
+                    payload=build_callback("wpreview_prod_promote_global", pid),
+                ),
+                ActionButton(
+                    label="Global + publicera",
+                    payload=build_callback("wpreview_prod_promote_global_publish", pid),
+                ),
+            ],
+            [ActionButton(label="Avbryt", payload=build_callback("wpreview_no", pid))],
         ]
-    ]
+    else:
+        rows = [
+            [
+                ActionButton(
+                    label="Bekräfta global prod",
+                    payload=build_callback("wpreview_prod_promote_global", pid),
+                ),
+                ActionButton(label="Avbryt", payload=build_callback("wpreview_no", pid)),
+            ]
+        ]
     if review_url:
         rows.append([ActionButton(label="Öppna granskning", url=review_url)])
     return ActionMarkup(rows=rows)

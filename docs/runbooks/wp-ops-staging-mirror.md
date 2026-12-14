@@ -284,7 +284,9 @@ python -m ecom_ops --mock --actor oscar wp promote --id mock-shop --plan wr-xxxx
 ```
 
 - I webbpanelen finns samma flöde som separata, hash-låsta knappar på **`/wp/<site_id>/reviews/<plan_id>`** (Jonatan ser granskning och **Godkänn staging**; Oscar ser dessutom **Deploya till staging** och **Promovera till produktion**).
-- I Telegram/Messenger används motsvarande callback-knappar med hash-låsning (`wpreview:stg_push:<wr-*>`, `wpreview:stg_ok:<wr-*>`, `wpreview:stg_no:<wr-*>`; ingen fritext-promotion tillåts).
+- I Telegram/Messenger används motsvarande callback-knappar med hash-låsning (`wpreview:stg_push:<wr-*>`, `wpreview:stg_ok:<wr-*>`, `wpreview:stg_no:<wr-*>`, samt tvåstegspromovering `wpreview:prod_prep:<wr-*>` → `prod_promote`/`prod_prom_g` för sidutkast som `draft` eller `prod_prom_p`/`prod_prom_gp` för publicering när `AZOM_WP_ALLOW_PROD_PAGE_PUBLISH=1`; ingen fritext-promotion tillåts).
+- För paritetskontroll mellan staging och produktion via CLI: `python -m ecom_ops --mock --actor jonatan wp staging-status --id azom-no --compare-parity`. Companion Bridge tillhandahåller även `GET /azom-ops/v1/pages/read`, CAS-låst `POST /azom-ops/v1/products/conditional-update` och den strikt staging-isolerade syntetiska orderbekräftelsesviten `POST /azom-ops/v1/staging/order-confirmation-test` (vägras med 403 i produktion).
+- **Kvarstående mänsklig driftgate:** Provisionering av live `staging.azom.no`, isolerade hemligheter (`WP_SECRET_AZOM_NO_STAGING`, `WOO_SECRET_AZOM_NO_STAGING`) och live-synk via `bin/wp-staging-sync.sh --execute` är fortsatt Oscars driftansvar.
 
 ### Steg 6: Återställning (rollback) och nödstopp vid fel
 

@@ -874,7 +874,7 @@ def test_p3_doc_counts_match_registry() -> None:
     assert not wo.exists()  # typo guard: real file below
     wo = Path("docs/WORDPRESS_OPS.md").read_text(encoding="utf-8")
     assert "v2.2.0" not in wo
-    assert "52** REST" in wo or "**52** REST" in wo
+    assert "55** REST" in wo or "**55** REST" in wo
     gr = Path("docs/WP_SKILL_GUARDRAILS.md").read_text(encoding="utf-8")
     assert f"`{len(UNTRUSTED_OUTPUT_TOOLS)}` `ToolSpec`" in gr
     so = Path("docs/SYSTEM_OVERVIEW.md").read_text(encoding="utf-8")

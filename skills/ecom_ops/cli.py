@@ -761,6 +761,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--kind", default="", choices=("", "theme", "plugin", "mu_plugin")
     )
     p_wp_staging_status.add_argument("--slug", default="")
+    p_wp_staging_status.add_argument(
+        "--compare-parity", action="store_true", default=False, dest="compare_parity"
+    )
     p_wp_staging_deploy = wp_sub.add_parser(
         "staging-deploy",
         help="Deploy a verified wr-* workspace to the paired staging mirror (Oscar HITL)",
@@ -2439,6 +2442,7 @@ def _run_cli_command(
                     actor=args.actor,
                     component_kind=args.kind or "",
                     component_slug=args.slug or "",
+                    compare_parity=bool(getattr(args, "compare_parity", False)),
                 )
             )
         if cmd == "staging-deploy":

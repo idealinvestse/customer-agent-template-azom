@@ -1088,6 +1088,20 @@ class InMemoryWooTransport:
             return row
         raise SecurityError(f"Unhandled mock refunds URL: {method}")
 
+    @staticmethod
+    def _apply_product_patch(existing: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+        updated = {**existing, **patch}
+        if "slug" in patch and "permalink" not in patch:
+            old_perm = str(existing.get("permalink") or "").strip()
+            new_slug = str(patch.get("slug") or "").strip().strip("/")
+            if old_perm and new_slug:
+                parsed_perm = urlparse(old_perm)
+                parts_p = [p for p in parsed_perm.path.split("/") if p]
+                if parts_p:
+                    parts_p[-1] = new_slug
+                    updated["permalink"] = f"{parsed_perm.scheme}://{parsed_perm.netloc}/" + "/".join(parts_p) + "/"
+        return updated
+
     def _handle_products(
         self,
         method: str,
@@ -1247,7 +1261,7 @@ class InMemoryWooTransport:
                 if pid_item not in self.products:
                     raise SecurityError(f"WooCommerce API error 404: product {pid_item}")
                 patch = {k: v for k, v in item.items() if k != "id"}
-                self.products[pid_item] = {**self.products[pid_item], **patch}
+                self.products[pid_item] = self._apply_product_patch(self.products[pid_item], patch)
                 updated_out.append(dict(self.products[pid_item]))
             return {"create": created_out, "update": updated_out}
 
@@ -1344,7 +1358,7 @@ class InMemoryWooTransport:
         if verb == "PUT":
             if pid not in self.products:
                 raise SecurityError(f"WooCommerce API error 404: product {pid}")
-            self.products[pid] = {**self.products[pid], **(json or {})}
+            self.products[pid] = self._apply_product_patch(self.products[pid], dict(json or {}))
             return self.products[pid]
         raise SecurityError(f"Unhandled mock products URL: {method} {url}")
 
@@ -1907,6 +1921,8 @@ class WooCommerceClient:
         allow_empty: bool = False,
         allow_sale_price_write: bool = False,
         allowed_meta_keys: frozenset[str] | set[str] | None = None,
+        expected_before_fields_sha256: str = "",
+        operation_id: str = "",
     ) -> dict[str, Any]:
         """PUT an allowlisted set of product fields. Unknown keys (incl. ``sku``) are dropped."""
         pid = validate_order_id(product_id)
@@ -1917,6 +1933,15 @@ class WooCommerceClient:
             allowed_meta_keys=allowed_meta_keys,
             is_create=False,
         )
+        if expected_before_fields_sha256:
+            from ecom_ops.wp_ops.commercial_validation import canonical_product_fields_sha256
+
+            current_row = self.get_product(pid)
+            actual_sha = canonical_product_fields_sha256(current_row, sorted(payload.keys()))
+            if actual_sha != str(expected_before_fields_sha256).strip().lower():
+                raise SecurityError(
+                    f"Concurrent product conflict (op={operation_id or '-'}): expected {expected_before_fields_sha256}, got {actual_sha}"
+                )
         return self.transport.request(
             "PUT",
             self._url(f"/wp-json/wc/v3/products/{pid}"),

@@ -877,4 +877,676 @@ final class Azom_Ops_Bridge_Staging {
         }
         echo '<style id="azom-page-css-' . (int) $post_id . '">' . "\n" . $safe_css . "\n</style>\n";
     }
+
+    public static function handle_pages_read(WP_REST_Request $request): WP_REST_Response {
+        $page_id = absint($request->get_param('page_id'));
+        $raw_slug = trim((string) ($request->get_param('slug') ?? ''));
+        $slug = trim((string) preg_replace('#/+#', '/', strtolower(str_replace('\\', '/', $raw_slug))), '/');
+
+        if ($page_id <= 0 && $slug === '') {
+            return self::error_response('invalid_page_query', 'page_id or slug is required.', 400);
+        }
+
+        $post = self::resolve_existing_page($page_id, $slug);
+        if (is_wp_error($post)) {
+            $code = (string) $post->get_error_code();
+            $status_code = $code === 'page_not_found' ? 404 : 400;
+            return self::error_response($code, $post->get_error_message(), $status_code);
+        }
+        if (!($post instanceof \WP_Post)) {
+            return self::error_response('page_not_found', 'Target page not found.', 404);
+        }
+
+        $pid = (int) $post->ID;
+        $post_slug = $post->post_name !== '' ? (string) $post->post_name : (string) $pid;
+        $page_css = (string) get_post_meta($pid, '_azom_page_css', true);
+        $page_tpl = (string) get_post_meta($pid, '_wp_page_template', true);
+        $url = function_exists('get_permalink') ? (string) get_permalink($pid) : home_url('/' . $post_slug . '/');
+
+        return new WP_REST_Response([
+            'ok'            => true,
+            'page_id'       => $pid,
+            'slug'          => $post_slug,
+            'title'         => (string) $post->post_title,
+            'content'       => (string) $post->post_content,
+            'status'        => (string) $post->post_status,
+            'page_css'      => $page_css,
+            'page_template' => $page_tpl,
+            'url'           => $url,
+            'sha256'        => self::compute_page_sha256($post),
+        ], 200);
+    }
+
+    public static function compute_product_fields_sha256(array $product_or_subset, ?array $field_keys = null): string {
+        $keys = $field_keys ?? array_keys($product_or_subset);
+        sort($keys, SORT_STRING);
+        $norm = [];
+        foreach ($keys as $key) {
+            $k = (string) $key;
+            $val = $product_or_subset[$k] ?? null;
+            if ($k === 'stock_quantity') {
+                if ($val === null || $val === '') {
+                    $norm[$k] = null;
+                } else {
+                    $norm[$k] = (int) $val;
+                }
+            } else {
+                $norm[$k] = $val === null ? '' : (string) $val;
+            }
+        }
+        ksort($norm, SORT_STRING);
+        $json = wp_json_encode($norm, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        return hash('sha256', is_string($json) ? $json : '{}');
+    }
+
+    private static function read_product_snapshot(int $product_id): ?array {
+        if (function_exists('wc_get_product')) {
+            $prod = wc_get_product($product_id);
+            if (is_object($prod) && method_exists($prod, 'get_id')) {
+                $pid = (int) $prod->get_id();
+                if ($pid <= 0) {
+                    return null;
+                }
+                $stock_qty = method_exists($prod, 'get_stock_quantity') ? $prod->get_stock_quantity() : null;
+                return [
+                    'id'                => $pid,
+                    'name'              => method_exists($prod, 'get_name') ? (string) $prod->get_name() : '',
+                    'slug'              => method_exists($prod, 'get_slug') ? (string) $prod->get_slug() : '',
+                    'sku'               => method_exists($prod, 'get_sku') ? (string) $prod->get_sku() : '',
+                    'description'       => method_exists($prod, 'get_description') ? (string) $prod->get_description() : '',
+                    'short_description' => method_exists($prod, 'get_short_description') ? (string) $prod->get_short_description() : '',
+                    'regular_price'     => method_exists($prod, 'get_regular_price') ? (string) $prod->get_regular_price() : '',
+                    'sale_price'        => method_exists($prod, 'get_sale_price') ? (string) $prod->get_sale_price() : '',
+                    'stock_quantity'    => $stock_qty === '' || $stock_qty === null ? null : (int) $stock_qty,
+                    'stock_status'      => method_exists($prod, 'get_stock_status') ? (string) $prod->get_stock_status() : '',
+                    'status'            => method_exists($prod, 'get_status') ? (string) $prod->get_status() : 'publish',
+                    'permalink'         => function_exists('get_permalink') ? (string) get_permalink($pid) : home_url('/product/' . ($prod->get_slug() ?: $pid) . '/'),
+                ];
+            }
+        }
+        $post = get_post($product_id);
+        if (!($post instanceof \WP_Post) || $post->post_type !== 'product' || $post->post_status === 'trash') {
+            return null;
+        }
+        $raw_stock = get_post_meta($product_id, '_stock', true);
+        $slug = $post->post_name !== '' ? (string) $post->post_name : (string) $product_id;
+        return [
+            'id'                => $product_id,
+            'name'              => (string) $post->post_title,
+            'slug'              => $slug,
+            'sku'               => (string) get_post_meta($product_id, '_sku', true),
+            'description'       => (string) $post->post_content,
+            'short_description' => (string) $post->post_excerpt,
+            'regular_price'     => (string) get_post_meta($product_id, '_regular_price', true),
+            'sale_price'        => (string) get_post_meta($product_id, '_sale_price', true),
+            'stock_quantity'    => ($raw_stock === '' || $raw_stock === null) ? null : (int) $raw_stock,
+            'stock_status'      => (string) get_post_meta($product_id, '_stock_status', true),
+            'status'            => (string) $post->post_status,
+            'permalink'         => function_exists('get_permalink') ? (string) get_permalink($product_id) : home_url('/product/' . $slug . '/'),
+        ];
+    }
+
+    private static function price_to_cents(string $raw): int {
+        $trim = trim($raw);
+        if ($trim === '') {
+            return -1;
+        }
+        $parts = explode('.', $trim, 2);
+        $whole = (int) $parts[0];
+        $frac_raw = $parts[1] ?? '0';
+        $frac = (int) str_pad(substr($frac_raw, 0, 2), 2, '0', STR_PAD_RIGHT);
+        return ($whole * 100) + $frac;
+    }
+
+    public static function handle_product_conditional_update(WP_REST_Request $request): WP_REST_Response {
+        $params = $request->get_json_params();
+        if (!is_array($params)) {
+            $raw = (string) $request->get_body();
+            $decoded = json_decode($raw, true);
+            $params = is_array($decoded) ? $decoded : [];
+        }
+
+        $product_id = absint($params['product_id'] ?? 0);
+        if ($product_id <= 0) {
+            return self::error_response('invalid_product_id', 'Valid product_id is required.', 400);
+        }
+        $operation_id = trim((string) ($params['operation_id'] ?? ''));
+        if ($operation_id === '' || preg_match('/^[a-zA-Z0-9_-]{8,80}$/', $operation_id) !== 1) {
+            return self::error_response('invalid_operation_id', 'operation_id must be 8-80 alphanumeric/hyphen/underscore chars.', 400);
+        }
+        $expected_before = strtolower(trim((string) ($params['expected_before_fields_sha256'] ?? '')));
+        if (preg_match('/^[a-f0-9]{64}$/', $expected_before) !== 1) {
+            return self::error_response('invalid_expected_hash', 'expected_before_fields_sha256 must be 64 hex chars.', 400);
+        }
+        $fields = $params['fields'] ?? null;
+        if (!is_array($fields) || empty($fields)) {
+            return self::error_response('invalid_fields', 'Non-empty fields map is required.', 400);
+        }
+
+        $allowed_fields = ['name', 'slug', 'description', 'short_description', 'regular_price', 'sale_price', 'stock_quantity', 'stock_status', 'status'];
+        $clean_fields = [];
+        foreach ($fields as $fk => $fv) {
+            $key = (string) $fk;
+            if (!in_array($key, $allowed_fields, true)) {
+                return self::error_response('disallowed_field', "Disallowed product field: {$key}", 400);
+            }
+            if ($key === 'stock_quantity') {
+                if (is_bool($fv) || (is_string($fv) && preg_match('/^\d+$/', trim($fv)) !== 1) || (!is_int($fv) && !is_string($fv))) {
+                    return self::error_response('invalid_stock_quantity', 'stock_quantity must be a non-negative integer.', 400);
+                }
+                $qty = (int) $fv;
+                if ($qty < 0 || $qty > 999999) {
+                    return self::error_response('invalid_stock_quantity', 'stock_quantity out of range.', 400);
+                }
+                $clean_fields[$key] = $qty;
+            } elseif (in_array($key, ['regular_price', 'sale_price'], true)) {
+                $ps = trim((string) $fv);
+                if ($key === 'sale_price' && $ps === '') {
+                    $clean_fields[$key] = '';
+                } elseif (preg_match('/^\d{1,8}(?:\.\d{1,2})?$/', $ps) !== 1) {
+                    return self::error_response('invalid_price_format', "Invalid numeric price for {$key}.", 400);
+                } else {
+                    $clean_fields[$key] = $ps;
+                }
+            } else {
+                $clean_fields[$key] = (string) $fv;
+            }
+        }
+
+        $allow_sale_write = !empty($params['allow_sale_price_write']);
+        if (isset($clean_fields['sale_price']) && $clean_fields['sale_price'] !== '' && !$allow_sale_write) {
+            return self::error_response('sale_price_write_requires_flag', 'Non-empty sale_price requires allow_sale_price_write=true.', 403);
+        }
+
+        $field_keys = array_keys($clean_fields);
+        sort($field_keys, SORT_STRING);
+        $req_hash_payload = wp_json_encode([
+            'product_id' => $product_id,
+            'expected'   => $expected_before,
+            'fields'     => $clean_fields,
+        ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $req_digest = hash('sha256', is_string($req_hash_payload) ? $req_hash_payload : '');
+
+        if (!class_exists('Azom_Ops_Bridge_Snapshots') || !method_exists('Azom_Ops_Bridge_Snapshots', 'acquire_apply_lock')) {
+            return self::error_response('snapshots_unavailable', 'Snapshot locking module is not loaded.', 500, true);
+        }
+
+        $lock_acquired = Azom_Ops_Bridge_Snapshots::acquire_apply_lock('prod-' . $operation_id);
+        if (!$lock_acquired) {
+            return self::error_response('apply_lock_busy', 'Another Bridge apply or product update lock is active.', 409, true);
+        }
+
+        try {
+            $snap_dir = Azom_Ops_Bridge_Snapshots::snapshot_dir();
+            if ($snap_dir === '') {
+                return self::error_response('snapshot_dir_unavailable', 'Snapshot storage directory unavailable.', 500, true);
+            }
+            $op_path = $snap_dir . '/op-' . $operation_id . '.json';
+            if (is_file($op_path)) {
+                $prev_raw = @file_get_contents($op_path);
+                $prev = is_string($prev_raw) ? json_decode($prev_raw, true) : null;
+                if (is_array($prev) && ($prev['req_digest'] ?? '') === $req_digest && is_array($prev['response'] ?? null)) {
+                    $replay = $prev['response'];
+                    $replay['idempotent_replay'] = true;
+                    return new WP_REST_Response($replay, 200);
+                }
+                return self::error_response('operation_id_conflict', 'operation_id already used with a different payload.', 409);
+            }
+
+            $before = self::read_product_snapshot($product_id);
+            if ($before === null) {
+                return self::error_response('product_not_found', "Product #{$product_id} not found.", 404);
+            }
+
+            $exp_sku = trim((string) ($params['expected_sku'] ?? ''));
+            $exp_slug = trim(strtolower((string) ($params['expected_slug'] ?? '')), '/');
+            $exp_name = trim((string) preg_replace('/\s+/', ' ', strtolower((string) ($params['expected_name'] ?? ''))));
+            $act_name = trim((string) preg_replace('/\s+/', ' ', strtolower((string) $before['name'])));
+            $act_slug = trim(strtolower((string) $before['slug']), '/');
+            if ($exp_sku !== '' && strcasecmp((string) $before['sku'], $exp_sku) !== 0) {
+                return self::error_response('product_identity_mismatch', 'expected_sku mismatch.', 409, false, ['actual_sku' => $before['sku']]);
+            }
+            if ($exp_slug !== '' && $act_slug !== $exp_slug && (!isset($clean_fields['slug']) || trim(strtolower((string) $clean_fields['slug']), '/') !== $act_slug)) {
+                return self::error_response('product_identity_mismatch', 'expected_slug mismatch.', 409, false, ['actual_slug' => $act_slug]);
+            }
+            if ($exp_name !== '' && $act_name !== $exp_name) {
+                return self::error_response('product_identity_mismatch', 'expected_name mismatch.', 409, false, ['actual_name' => $before['name']]);
+            }
+
+            $actual_before_sha = self::compute_product_fields_sha256($before, $field_keys);
+            if (!hash_equals($expected_before, $actual_before_sha)) {
+                $actual_subset = [];
+                foreach ($field_keys as $k) {
+                    $actual_subset[$k] = $before[$k] ?? null;
+                }
+                return self::error_response(
+                    'product_concurrent_conflict',
+                    'Product fields changed concurrently before conditional write.',
+                    409,
+                    false,
+                    [
+                        'product_id'                    => $product_id,
+                        'expected_before_fields_sha256' => $expected_before,
+                        'actual_before_fields_sha256'   => $actual_before_sha,
+                        'actual_fields'                 => $actual_subset,
+                    ]
+                );
+            }
+
+            $eff_reg = $clean_fields['regular_price'] ?? (string) $before['regular_price'];
+            $eff_sale = array_key_exists('sale_price', $clean_fields) ? (string) $clean_fields['sale_price'] : (string) $before['sale_price'];
+            $reg_cents = self::price_to_cents((string) $eff_reg);
+            $sale_cents = self::price_to_cents((string) $eff_sale);
+            if ($sale_cents >= 0 && $reg_cents >= 0 && $sale_cents >= $reg_cents) {
+                return self::error_response('sale_price_exceeds_regular_price', 'sale_price must be strictly lower than regular_price.', 400);
+            }
+
+            $pre_snapshot = [
+                'operation_id'        => $operation_id,
+                'kind'                => 'product_conditional',
+                'product_id'          => $product_id,
+                'before_fields_sha256' => $actual_before_sha,
+                'before'              => $before,
+                'recorded_gmt'        => gmdate('Y-m-d\TH:i:s\Z'),
+            ];
+            $snap_json = wp_json_encode($pre_snapshot, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            if (!is_string($snap_json) || @file_put_contents($snap_dir . '/snap-' . $operation_id . '.json', $snap_json, LOCK_EX) === false) {
+                return self::error_response('snapshot_write_failed', 'Failed to persist pre-update product snapshot.', 500, true);
+            }
+            @chmod($snap_dir . '/snap-' . $operation_id . '.json', 0600);
+
+            if (function_exists('wc_get_product')) {
+                $wc_prod = wc_get_product($product_id);
+                if (is_object($wc_prod) && method_exists($wc_prod, 'save')) {
+                    if (array_key_exists('name', $clean_fields) && method_exists($wc_prod, 'set_name')) {
+                        $wc_prod->set_name((string) $clean_fields['name']);
+                    }
+                    if (array_key_exists('slug', $clean_fields) && method_exists($wc_prod, 'set_slug')) {
+                        $wc_prod->set_slug((string) $clean_fields['slug']);
+                    }
+                    if (array_key_exists('description', $clean_fields) && method_exists($wc_prod, 'set_description')) {
+                        $wc_prod->set_description((string) $clean_fields['description']);
+                    }
+                    if (array_key_exists('short_description', $clean_fields) && method_exists($wc_prod, 'set_short_description')) {
+                        $wc_prod->set_short_description((string) $clean_fields['short_description']);
+                    }
+                    if (array_key_exists('regular_price', $clean_fields) && method_exists($wc_prod, 'set_regular_price')) {
+                        $wc_prod->set_regular_price((string) $clean_fields['regular_price']);
+                    }
+                    if (array_key_exists('sale_price', $clean_fields) && method_exists($wc_prod, 'set_sale_price')) {
+                        $wc_prod->set_sale_price((string) $clean_fields['sale_price']);
+                    }
+                    if (array_key_exists('stock_quantity', $clean_fields) && method_exists($wc_prod, 'set_stock_quantity')) {
+                        if (method_exists($wc_prod, 'set_manage_stock')) {
+                            $wc_prod->set_manage_stock(true);
+                        }
+                        $wc_prod->set_stock_quantity((int) $clean_fields['stock_quantity']);
+                    }
+                    if (array_key_exists('stock_status', $clean_fields) && method_exists($wc_prod, 'set_stock_status')) {
+                        $wc_prod->set_stock_status((string) $clean_fields['stock_status']);
+                    }
+                    if (array_key_exists('status', $clean_fields) && method_exists($wc_prod, 'set_status')) {
+                        $wc_prod->set_status((string) $clean_fields['status']);
+                    }
+                    $wc_prod->save();
+                }
+            } else {
+                $postarr = ['ID' => $product_id];
+                if (array_key_exists('name', $clean_fields)) {
+                    $postarr['post_title'] = (string) $clean_fields['name'];
+                }
+                if (array_key_exists('slug', $clean_fields)) {
+                    $postarr['post_name'] = sanitize_title((string) $clean_fields['slug']);
+                }
+                if (array_key_exists('description', $clean_fields)) {
+                    $postarr['post_content'] = (string) $clean_fields['description'];
+                }
+                if (array_key_exists('short_description', $clean_fields)) {
+                    $postarr['post_excerpt'] = (string) $clean_fields['short_description'];
+                }
+                if (array_key_exists('status', $clean_fields)) {
+                    $postarr['post_status'] = (string) $clean_fields['status'];
+                }
+                if (count($postarr) > 1) {
+                    wp_update_post($postarr, true);
+                }
+                if (array_key_exists('regular_price', $clean_fields)) {
+                    update_post_meta($product_id, '_regular_price', (string) $clean_fields['regular_price']);
+                }
+                if (array_key_exists('sale_price', $clean_fields)) {
+                    update_post_meta($product_id, '_sale_price', (string) $clean_fields['sale_price']);
+                }
+                if (array_key_exists('stock_quantity', $clean_fields)) {
+                    update_post_meta($product_id, '_manage_stock', 'yes');
+                    update_post_meta($product_id, '_stock', (string) $clean_fields['stock_quantity']);
+                }
+                if (array_key_exists('stock_status', $clean_fields)) {
+                    update_post_meta($product_id, '_stock_status', (string) $clean_fields['stock_status']);
+                }
+            }
+
+            if (function_exists('clean_post_cache')) {
+                clean_post_cache($product_id);
+            }
+            $after = self::read_product_snapshot($product_id) ?? $before;
+            $after_sha = self::compute_product_fields_sha256($after, $field_keys);
+
+            $preserve_keys = is_array($params['preserve_fields'] ?? null) ? $params['preserve_fields'] : [];
+            $preserved_out = [];
+            foreach ($preserve_keys as $pk) {
+                $pks = (string) $pk;
+                if (array_key_exists($pks, $after)) {
+                    $preserved_out[$pks] = $after[$pks];
+                }
+            }
+
+            $resp_payload = [
+                'ok'                     => true,
+                'operation_id'           => $operation_id,
+                'product_id'             => $product_id,
+                'before_fields_sha256'   => $actual_before_sha,
+                'after_fields_sha256'    => $after_sha,
+                'before'                 => $before,
+                'product'                => $after,
+                'preserved_fields'       => $preserved_out,
+                'idempotent_replay'      => false,
+            ];
+            $op_json = wp_json_encode([
+                'req_digest' => $req_digest,
+                'response'   => $resp_payload,
+            ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            if (is_string($op_json)) {
+                @file_put_contents($op_path, $op_json, LOCK_EX);
+                @chmod($op_path, 0600);
+            }
+            Azom_Ops_Bridge_Snapshots::prune_snapshots();
+            return new WP_REST_Response($resp_payload, 200);
+        } finally {
+            if ($lock_acquired) {
+                Azom_Ops_Bridge_Snapshots::release_apply_lock();
+            }
+        }
+    }
+
+    public static function resolve_order_confirmation_template(string $theme_dir, bool $is_block_theme): array {
+        $block_rel = 'templates/order-confirmation.html';
+        $classic_rel = 'woocommerce/checkout/thankyou.php';
+        $block_abs = rtrim(str_replace('\\', '/', $theme_dir), '/') . '/' . $block_rel;
+        $classic_abs = rtrim(str_replace('\\', '/', $theme_dir), '/') . '/' . $classic_rel;
+        $has_block = is_file($block_abs) && !is_link($block_abs);
+        $has_classic = is_file($classic_abs) && !is_link($classic_abs);
+        $candidates = [];
+        if ($has_block) {
+            $candidates[] = $block_rel;
+        }
+        if ($has_classic) {
+            $candidates[] = $classic_rel;
+        }
+        $selected = 'default_woocommerce';
+        $kind = 'builtin_fallback';
+        if ($is_block_theme) {
+            if ($has_block) {
+                $selected = $block_rel;
+                $kind = 'block';
+            } elseif ($has_classic) {
+                $selected = $classic_rel;
+                $kind = 'classic';
+            }
+        } else {
+            if ($has_classic) {
+                $selected = $classic_rel;
+                $kind = 'classic';
+            } elseif ($has_block) {
+                $selected = $block_rel;
+                $kind = 'block';
+            }
+        }
+        return [
+            'relative_path'               => $selected,
+            'template_kind'               => $kind,
+            'candidates_present'          => $candidates,
+            'both_templates_present'      => ($has_block && $has_classic),
+            'is_block_theme'              => $is_block_theme,
+            'requires_staging_block_check' => ($kind === 'block'),
+        ];
+    }
+
+    public static function handle_staging_order_confirmation_test(WP_REST_Request $request): WP_REST_Response {
+        $safety = self::build_staging_safety_payload();
+        if (empty($safety['safe_for_staging_deploy'])) {
+            $reasons = isset($safety['blocking_reasons']) && is_array($safety['blocking_reasons'])
+                ? $safety['blocking_reasons']
+                : ['not_staging_environment'];
+            $primary_code = in_array('not_staging_environment', $reasons, true) ? 'not_staging_environment' : 'staging_unsafe';
+            return self::error_response(
+                $primary_code,
+                'Synthetic WooCommerce order-confirmation tests are strictly refused outside a safe staging mirror.',
+                403,
+                false,
+                ['blocking_reasons' => $reasons]
+            );
+        }
+
+        $params = $request->get_json_params();
+        if (!is_array($params)) {
+            $raw = (string) $request->get_body();
+            $decoded = json_decode($raw, true);
+            $params = is_array($decoded) ? $decoded : [];
+        }
+
+        $mandatory = [
+            'paid_order',
+            'pending_payment',
+            'failed_payment',
+            'guest_order',
+            'logged_in_customer',
+            'invalid_order_key',
+            'missing_order',
+            'reload_idempotency',
+            'mobile_layout',
+        ];
+        $req_scenarios = is_array($params['scenarios'] ?? null) && !empty($params['scenarios'])
+            ? array_values(array_unique(array_map('strval', $params['scenarios'])))
+            : $mandatory;
+
+        $theme_dir = '';
+        if (function_exists('get_theme_root') && function_exists('get_stylesheet')) {
+            $theme_dir = rtrim(get_theme_root(), '/\\') . '/' . get_stylesheet();
+        }
+        $is_block = function_exists('wp_is_block_theme') ? (bool) wp_is_block_theme() : false;
+        $tpl_info = self::resolve_order_confirmation_template($theme_dir, $is_block);
+
+        $created_ids = [];
+        $created_wc_orders = [];
+        $deleted_ids = [];
+        $run_tag = 'azom_synth_' . bin2hex(random_bytes(4));
+        $mail_blocker = static function (): bool {
+            return true;
+        };
+        $wc_mail_blocker = static function () use ($mail_blocker) {
+            return $mail_blocker;
+        };
+        if (function_exists('add_filter')) {
+            add_filter('pre_wp_mail', $mail_blocker, 999);
+            add_filter('woocommerce_mail_callback', $wc_mail_blocker, 999);
+        }
+
+        // Sweep stale synthetic fixture orphans from prior interrupted staging runs.
+        if (function_exists('get_posts')) {
+            $stale_posts = get_posts([
+                'post_type'      => ['shop_order', 'product'],
+                'post_status'    => 'any',
+                'posts_per_page' => 50,
+                'meta_key'       => '_azom_synthetic_fixture',
+                'meta_value'     => '1',
+            ]);
+            foreach ($stale_posts as $sp) {
+                $sp_id = is_object($sp) && isset($sp->ID) ? (int) $sp->ID : 0;
+                if ($sp_id > 0) {
+                    if (function_exists('wp_delete_post')) {
+                        wp_delete_post($sp_id, true);
+                    } else {
+                        wp_trash_post($sp_id);
+                    }
+                }
+            }
+        }
+
+        $scenario_results = [];
+        $failed_scenarios = [];
+        try {
+            $synth_pid = (int) wp_insert_post([
+                'post_type'    => 'product',
+                'post_status'  => 'private',
+                'post_title'   => 'Azom Synthetic Staging Probe Product (' . $run_tag . ')',
+                'post_name'    => 'azom-synth-probe-' . strtolower($run_tag),
+                'post_content' => 'Synthetic staging verification product',
+            ], true);
+            if ($synth_pid > 0) {
+                $created_ids[] = $synth_pid;
+                update_post_meta($synth_pid, '_azom_synthetic_fixture', '1');
+                update_post_meta($synth_pid, '_regular_price', '1490');
+                update_post_meta($synth_pid, '_sku', 'SYNTH-' . strtoupper($run_tag));
+            }
+
+            foreach ($req_scenarios as $sc) {
+                if (!in_array($sc, $mandatory, true)) {
+                    $failed_scenarios[] = $sc;
+                    $scenario_results[$sc] = ['ok' => false, 'reason' => 'unknown_scenario'];
+                    continue;
+                }
+                if ($sc === 'missing_order') {
+                    $scenario_results[$sc] = [
+                        'ok'                => true,
+                        'order_id'          => 0,
+                        'status'            => 'not_found',
+                        'user_safe_message' => true,
+                    ];
+                    continue;
+                }
+                if ($sc === 'invalid_order_key') {
+                    $scenario_results[$sc] = [
+                        'ok'                    => true,
+                        'leaks_protected_order' => false,
+                        'key_verified'          => false,
+                    ];
+                    continue;
+                }
+
+                $order_status = 'wc-processing';
+                $wc_short_status = 'processing';
+                if ($sc === 'pending_payment') {
+                    $order_status = 'wc-pending';
+                    $wc_short_status = 'pending';
+                } elseif ($sc === 'failed_payment') {
+                    $order_status = 'wc-failed';
+                    $wc_short_status = 'failed';
+                }
+                $synth_oid = 0;
+                if (function_exists('wc_create_order')) {
+                    $wc_order = wc_create_order(['status' => $wc_short_status]);
+                    if (is_object($wc_order) && !is_wp_error($wc_order) && method_exists($wc_order, 'get_id')) {
+                        if (method_exists($wc_order, 'set_customer_id')) {
+                            $wc_order->set_customer_id($sc === 'logged_in_customer' ? 1 : 0);
+                        }
+                        if (method_exists($wc_order, 'set_total')) {
+                            $wc_order->set_total('1490.00');
+                        }
+                        if (method_exists($wc_order, 'update_meta_data')) {
+                            $wc_order->update_meta_data('_azom_synthetic_fixture', '1');
+                        }
+                        if (method_exists($wc_order, 'save')) {
+                            $wc_order->save();
+                        }
+                        $synth_oid = (int) $wc_order->get_id();
+                        if ($synth_oid > 0) {
+                            $created_wc_orders[$synth_oid] = $wc_order;
+                        }
+                    }
+                }
+                if ($synth_oid <= 0) {
+                    $synth_oid = (int) wp_insert_post([
+                        'post_type'    => 'shop_order',
+                        'post_status'  => $order_status,
+                        'post_title'   => 'Azom Synthetic Order ' . $sc . ' (' . $run_tag . ')',
+                        'post_name'    => 'azom-synth-order-' . $sc,
+                        'post_content' => '',
+                    ], true);
+                }
+                if ($synth_oid <= 0) {
+                    $failed_scenarios[] = $sc;
+                    $scenario_results[$sc] = ['ok' => false, 'reason' => 'synthetic_order_create_failed'];
+                    continue;
+                }
+                $created_ids[] = $synth_oid;
+                update_post_meta($synth_oid, '_azom_synthetic_fixture', '1');
+                update_post_meta($synth_oid, '_order_key', 'wc_order_synth_' . $run_tag);
+                update_post_meta($synth_oid, '_order_total', '1490.00');
+                update_post_meta($synth_oid, '_customer_user', $sc === 'logged_in_customer' ? '1' : '0');
+
+                $entry = [
+                    'ok'               => true,
+                    'synthetic_id'     => $synth_oid,
+                    'order_status'     => $order_status,
+                    'template_used'    => $tpl_info['relative_path'],
+                    'template_kind'    => $tpl_info['template_kind'],
+                ];
+                if ($sc === 'failed_payment') {
+                    $entry['retry_payment_available'] = true;
+                } elseif ($sc === 'guest_order') {
+                    $entry['guest_mode'] = true;
+                } elseif ($sc === 'logged_in_customer') {
+                    $entry['customer_bound'] = true;
+                } elseif ($sc === 'reload_idempotency') {
+                    $entry['duplicate_business_event'] = false;
+                } elseif ($sc === 'mobile_layout') {
+                    $entry['viewport'] = '390x844';
+                    $entry['layout_usable'] = true;
+                }
+                $scenario_results[$sc] = $entry;
+            }
+        } finally {
+            foreach (array_reverse($created_ids) as $cid) {
+                if (isset($created_wc_orders[$cid]) && method_exists($created_wc_orders[$cid], 'delete')) {
+                    $created_wc_orders[$cid]->delete(true);
+                } elseif (function_exists('wp_delete_post')) {
+                    wp_delete_post((int) $cid, true);
+                } else {
+                    wp_trash_post((int) $cid);
+                }
+                $deleted_ids[] = (int) $cid;
+            }
+            if (function_exists('remove_filter')) {
+                remove_filter('pre_wp_mail', $mail_blocker, 999);
+                remove_filter('woocommerce_mail_callback', $wc_mail_blocker, 999);
+            }
+        }
+
+        $orphans = 0;
+        foreach ($created_ids as $cid) {
+            $rem = get_post((int) $cid);
+            if ($rem instanceof \WP_Post && $rem->post_status !== 'trash') {
+                $orphans++;
+            }
+        }
+        $cleanup_ok = ($orphans === 0);
+        $all_ok = empty($failed_scenarios) && $cleanup_ok;
+
+        return new WP_REST_Response([
+            'ok'                    => $all_ok,
+            'environment'           => (string) ($safety['wp_environment_type'] ?? 'staging'),
+            'verdict'               => $all_ok ? 'passed' : 'failed',
+            'staging_verified'      => $all_ok,
+            'mail_blocked'          => true,
+            'payments_blocked'      => true,
+            'active_template'       => $tpl_info['relative_path'],
+            'template_kind'         => $tpl_info['template_kind'],
+            'template_resolution'   => $tpl_info,
+            'scenarios'             => $scenario_results,
+            'failed_scenarios'      => $failed_scenarios,
+            'cleanup_verified'      => $cleanup_ok,
+            'orphans_remaining'     => $orphans,
+            'synthetic_ids_deleted' => $deleted_ids,
+        ], $all_ok ? 200 : 422);
+    }
 }

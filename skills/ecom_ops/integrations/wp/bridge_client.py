@@ -85,15 +85,18 @@ _BRIDGE_CAPABILITIES: tuple[str, ...] = (
     "log_summary",
     "maintenance_woo_block",
     "options_allowlist",
+    "pages_read",
     "pages_upsert",
     "performance_diagnostics",
     "plugin_lifecycle",
+    "products_conditional_update",
     "security_audit",
     "seo_batch",
     "seo_diagnostics",
     "seo_redirects",
     "shop_intel_bundle",
     "snapshots",
+    "staging_order_confirmation_test",
     "staging_safety",
     "theme_architecture",
     "translations",
@@ -479,11 +482,13 @@ def _bridge_error(
     *,
     error_code: str = "",
     retryable: bool = False,
+    details: dict[str, Any] | None = None,
 ) -> BridgeError:
     payload = (
-        response
+        dict(response)
         if response is not None
         else {
+            **dict(details or {}),
             "ok": False,
             "error_code": error_code,
             "error": message,
@@ -617,7 +622,10 @@ class InMemoryWpBridgeTransport:
             "staging" in str(site_id or "").lower() or "staging" in str(base_url or "").lower()
         )
         self.staging_safety_override: dict[str, Any] | None = None
+        self.staging_order_test_enabled: bool = self.is_staging
         self.pages_store: dict[int, dict[str, Any]] = {}
+        self.products_store: dict[int, dict[str, Any]] = {}
+        self._applied_product_ops: dict[str, dict[str, Any]] = {}
         self._next_page_id = 500
         self.maintenance_active = False
         self.maintenance_until = 0
@@ -3649,6 +3657,241 @@ class InMemoryWpBridgeTransport:
                 "canary_results": canary_results,
             }
 
+        if verb == "GET" and route == "/azom-ops/v1/pages/read":
+            q = params or {}
+            req_pid = q.get("page_id")
+            raw_slug = str(q.get("slug") or "").strip().lower().strip("/")
+            found_row: dict[str, Any] | None = None
+            if req_pid is not None and str(req_pid).strip() not in {"", "0"}:
+                found_row = self.pages_store.get(int(req_pid))
+            elif raw_slug:
+                for row in self.pages_store.values():
+                    if str(row.get("slug") or "").strip().lower().strip("/") == raw_slug:
+                        found_row = row
+                        break
+            else:
+                raise _bridge_error(400, "page_id or slug is required.", error_code="invalid_page_query")
+            if found_row is None:
+                raise _bridge_error(404, "Target page not found.", error_code="page_not_found")
+            r_pid = int(found_row["page_id"])
+            r_slug = str(found_row.get("slug") or f"page-{r_pid}")
+            r_title = str(found_row.get("title") or "")
+            r_content = str(found_row.get("content") or "")
+            r_status = str(found_row.get("status") or "draft")
+            r_css = str(found_row.get("page_css") or "")
+            r_tpl = str(found_row.get("page_template") or "")
+            canon = f"{r_title}\n{r_content}\n{r_status}\n{r_css}\n{r_tpl}"
+            return {
+                "ok": True,
+                "page_id": r_pid,
+                "slug": r_slug,
+                "title": r_title,
+                "content": r_content,
+                "status": r_status,
+                "page_css": r_css,
+                "page_template": r_tpl,
+                "url": str(found_row.get("url") or f"{self.base_url}/{r_slug}/"),
+                "sha256": hashlib.sha256(canon.encode("utf-8")).hexdigest(),
+            }
+
+        if verb == "POST" and route == "/azom-ops/v1/products/conditional-update":
+            from ecom_ops.wp_ops.commercial_validation import (
+                CommercialValidationError,
+                canonical_product_fields_sha256,
+                parse_commercial_price,
+                parse_stock_quantity,
+            )
+
+            body = payload or {}
+            try:
+                product_id = int(body.get("product_id") or 0)
+            except (TypeError, ValueError):
+                product_id = 0
+            if product_id <= 0:
+                raise _bridge_error(400, "Valid product_id is required.", error_code="invalid_product_id")
+            operation_id = str(body.get("operation_id") or "").strip()
+            if not re.fullmatch(r"[A-Za-z0-9_-]{8,80}", operation_id):
+                raise _bridge_error(400, "Invalid operation_id.", error_code="invalid_operation_id")
+            expected_before = str(body.get("expected_before_fields_sha256") or "").strip().lower()
+            if not re.fullmatch(r"[a-f0-9]{64}", expected_before):
+                raise _bridge_error(400, "expected_before_fields_sha256 must be 64 hex chars.", error_code="invalid_expected_hash")
+            raw_fields = body.get("fields")
+            if not isinstance(raw_fields, dict) or not raw_fields:
+                raise _bridge_error(400, "Non-empty fields map is required.", error_code="invalid_fields")
+
+            allowed_prod_fields = {"name", "slug", "description", "short_description", "regular_price", "sale_price", "stock_quantity", "stock_status", "status"}
+            clean_fields: dict[str, Any] = {}
+            for fk, fv in raw_fields.items():
+                key = str(fk)
+                if key not in allowed_prod_fields:
+                    raise _bridge_error(400, f"Disallowed product field: {key}", error_code="disallowed_field")
+                try:
+                    if key == "stock_quantity":
+                        clean_fields[key] = parse_stock_quantity(fv)
+                    elif key in {"regular_price", "sale_price"}:
+                        _, clean_fields[key] = parse_commercial_price(
+                            fv, field_name=key, allow_empty=(key == "sale_price"), allow_zero=True
+                        )
+                    else:
+                        clean_fields[key] = str(fv)
+                except CommercialValidationError as exc:
+                    raise _bridge_error(400, exc.message, error_code=exc.error_class.lower()) from exc
+
+            if str(clean_fields.get("sale_price") or "").strip() and not bool(body.get("allow_sale_price_write", False)):
+                raise _bridge_error(403, "Non-empty sale_price requires allow_sale_price_write=true.", error_code="sale_price_write_requires_flag")
+
+            req_digest = hashlib.sha256(
+                json.dumps(
+                    {"product_id": product_id, "expected": expected_before, "fields": clean_fields},
+                    sort_keys=True,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest()
+            prev_op = self._applied_product_ops.get(operation_id)
+            if prev_op is not None:
+                if prev_op["req_digest"] == req_digest:
+                    return {**dict(prev_op["response"]), "idempotent_replay": True}
+                raise _bridge_error(409, "operation_id already used with a different payload.", error_code="operation_id_conflict")
+
+            existing_prod = self.products_store.get(product_id)
+            if existing_prod is None:
+                raise _bridge_error(404, f"Product #{product_id} not found.", error_code="product_not_found")
+            before_snap = dict(existing_prod)
+            exp_sku = str(body.get("expected_sku") or "").strip().lower()
+            exp_slug = str(body.get("expected_slug") or "").strip().strip("/").lower()
+            exp_name = " ".join(str(body.get("expected_name") or "").split()).strip().lower()
+            act_sku = str(before_snap.get("sku") or "").strip().lower()
+            act_slug = str(before_snap.get("slug") or "").strip().strip("/").lower()
+            act_name = " ".join(str(before_snap.get("name") or "").split()).strip().lower()
+            if exp_sku and act_sku != exp_sku:
+                raise _bridge_error(409, "expected_sku mismatch.", error_code="product_identity_mismatch")
+            if exp_slug and act_slug != exp_slug and str(clean_fields.get("slug") or "").strip("/").lower() != act_slug:
+                raise _bridge_error(409, "expected_slug mismatch.", error_code="product_identity_mismatch")
+            if exp_name and act_name != exp_name:
+                raise _bridge_error(409, "expected_name mismatch.", error_code="product_identity_mismatch")
+
+            field_keys = sorted(clean_fields.keys())
+            actual_before_sha = canonical_product_fields_sha256(before_snap, field_keys)
+            if actual_before_sha != expected_before:
+                raise _bridge_error(
+                    409,
+                    "Product fields changed concurrently before conditional write.",
+                    error_code="product_concurrent_conflict",
+                    details={"actual_before_fields_sha256": actual_before_sha},
+                )
+
+            updated_prod = {**before_snap, **clean_fields}
+            if "slug" in clean_fields and "permalink" not in clean_fields:
+                old_perm = str(before_snap.get("permalink") or "").strip()
+                new_slug = str(clean_fields["slug"]).strip().strip("/")
+                if old_perm and new_slug:
+                    parsed_p = urlsplit(old_perm)
+                    p_parts = [p for p in parsed_p.path.split("/") if p]
+                    if p_parts:
+                        p_parts[-1] = new_slug
+                        updated_prod["permalink"] = f"{parsed_p.scheme}://{parsed_p.netloc}/" + "/".join(p_parts) + "/"
+                elif new_slug:
+                    updated_prod["permalink"] = f"{self.base_url}/produkt/{new_slug}/"
+            self.products_store[product_id] = updated_prod
+            after_sha = canonical_product_fields_sha256(updated_prod, field_keys)
+            preserve_keys = list(body.get("preserve_fields") or [])
+            preserved_out = {str(k): updated_prod.get(str(k)) for k in preserve_keys if str(k) in updated_prod}
+            resp_obj = {
+                "ok": True,
+                "operation_id": operation_id,
+                "product_id": product_id,
+                "before_fields_sha256": actual_before_sha,
+                "after_fields_sha256": after_sha,
+                "before": before_snap,
+                "product": dict(updated_prod),
+                "preserved_fields": preserved_out,
+                "idempotent_replay": False,
+            }
+            self._applied_product_ops[operation_id] = {"req_digest": req_digest, "response": resp_obj}
+            return resp_obj
+
+        if verb == "POST" and route == "/azom-ops/v1/staging/order-confirmation-test":
+            safety = self._mock_staging_safety_payload()
+            if not safety.get("safe_for_staging_deploy"):
+                reasons = list(safety.get("blocking_reasons") or ["not_staging_environment"])
+                err_code = "not_staging_environment" if "not_staging_environment" in reasons else "staging_unsafe"
+                raise _bridge_error(
+                    403,
+                    "Synthetic WooCommerce order-confirmation tests are strictly refused outside a safe staging mirror.",
+                    error_code=err_code,
+                    details={"blocking_reasons": reasons},
+                )
+            if not self.staging_order_test_enabled:
+                raise _bridge_error(
+                    503,
+                    "Synthetic staging order fixture capability is disabled on this mirror.",
+                    error_code="unavailable_fixture",
+                )
+            body = payload or {}
+            mandatory = (
+                "paid_order",
+                "pending_payment",
+                "failed_payment",
+                "guest_order",
+                "logged_in_customer",
+                "invalid_order_key",
+                "missing_order",
+                "reload_idempotency",
+                "mobile_layout",
+            )
+            req_scenarios = [str(s) for s in (body.get("scenarios") or mandatory)]
+            has_block_tpl = any(k.endswith("templates/order-confirmation.html") for k in self.files)
+            has_classic_tpl = any(k.endswith("woocommerce/checkout/thankyou.php") for k in self.files)
+            active_tpl = (
+                "woocommerce/checkout/thankyou.php"
+                if has_classic_tpl
+                else ("templates/order-confirmation.html" if has_block_tpl else "default_woocommerce")
+            )
+            tpl_kind = "classic" if active_tpl.endswith(".php") else ("block" if active_tpl.endswith(".html") else "builtin_fallback")
+            scenarios_out: dict[str, dict[str, Any]] = {}
+            failed_sc: list[str] = []
+            deleted_ids: list[int] = []
+            for idx, sc in enumerate(req_scenarios, start=910001):
+                if sc not in mandatory:
+                    failed_sc.append(sc)
+                    scenarios_out[sc] = {"ok": False, "reason": "unknown_scenario"}
+                    continue
+                deleted_ids.append(idx)
+                entry: dict[str, Any] = {"ok": True, "template_used": active_tpl, "template_kind": tpl_kind}
+                if sc == "failed_payment":
+                    entry["retry_payment_available"] = True
+                elif sc == "guest_order":
+                    entry["guest_mode"] = True
+                elif sc == "logged_in_customer":
+                    entry["customer_bound"] = True
+                elif sc == "invalid_order_key":
+                    entry["leaks_protected_order"] = False
+                elif sc == "missing_order":
+                    entry["user_safe_message"] = True
+                elif sc == "reload_idempotency":
+                    entry["duplicate_business_event"] = False
+                elif sc == "mobile_layout":
+                    entry["viewport"] = "390x844"
+                    entry["layout_usable"] = True
+                scenarios_out[sc] = entry
+            all_ok = not failed_sc
+            return {
+                "ok": all_ok,
+                "environment": "staging",
+                "verdict": "passed" if all_ok else "failed",
+                "staging_verified": all_ok,
+                "mail_blocked": True,
+                "payments_blocked": True,
+                "active_template": active_tpl,
+                "template_kind": tpl_kind,
+                "scenarios": scenarios_out,
+                "failed_scenarios": failed_sc,
+                "cleanup_verified": True,
+                "orphans_remaining": 0,
+                "synthetic_ids_deleted": deleted_ids,
+            }
+
         if verb == "GET" and route == "/azom-ops/v1/i18n/elementor/list":
             q = params or {}
             raw_types = q.get("post_types")
@@ -4873,6 +5116,72 @@ class WpBridgeClient:
         if change_id:
             payload["change_id"] = str(change_id)
         return self._call("POST", "/azom-ops/v1/pages/upsert", payload=payload, timeout=30.0)
+
+    def pages_read(self, *, page_id: int | None = None, slug: str = "") -> dict[str, Any]:
+        """Read back an existing WordPress page (content, title, status, CSS, template, sha256)."""
+        params: dict[str, Any] = {}
+        if page_id is not None and int(page_id) > 0:
+            params["page_id"] = int(page_id)
+        if slug:
+            params["slug"] = str(slug).strip()
+        return self._call_read_retry("GET", "/azom-ops/v1/pages/read", params=params)
+
+    def conditional_update_product(
+        self,
+        *,
+        product_id: int | str,
+        fields: dict[str, Any],
+        expected_before_fields_sha256: str,
+        operation_id: str,
+        expected_sku: str = "",
+        expected_name: str = "",
+        expected_slug: str = "",
+        allow_sale_price_write: bool = False,
+        preserve_fields: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Atomically update WooCommerce product fields via Bridge only when CAS hash matches."""
+        payload: dict[str, Any] = {
+            "product_id": int(product_id),
+            "fields": dict(fields),
+            "expected_before_fields_sha256": str(expected_before_fields_sha256).strip(),
+            "operation_id": str(operation_id).strip(),
+        }
+        if expected_sku:
+            payload["expected_sku"] = str(expected_sku).strip()
+        if expected_name:
+            payload["expected_name"] = str(expected_name).strip()
+        if expected_slug:
+            payload["expected_slug"] = str(expected_slug).strip()
+        if allow_sale_price_write:
+            payload["allow_sale_price_write"] = True
+        if preserve_fields:
+            payload["preserve_fields"] = [str(k) for k in preserve_fields]
+        return self._call(
+            "POST",
+            "/azom-ops/v1/products/conditional-update",
+            payload=payload,
+            timeout=30.0,
+        )
+
+    def staging_order_confirmation_test(
+        self,
+        *,
+        scenarios: list[str] | None = None,
+        cleanup: bool = True,
+        work_sha256: str = "",
+    ) -> dict[str, Any]:
+        """Execute synthetic order-confirmation scenario suite on paired staging mirror."""
+        payload: dict[str, Any] = {"cleanup": bool(cleanup)}
+        if scenarios is not None:
+            payload["scenarios"] = [str(s) for s in scenarios]
+        if work_sha256:
+            payload["work_sha256"] = str(work_sha256).strip()
+        return self._call(
+            "POST",
+            "/azom-ops/v1/staging/order-confirmation-test",
+            payload=payload,
+            timeout=45.0,
+        )
 
     def capabilities(self) -> dict[str, Any]:
         return self._call("GET", "/azom-ops/v1/capabilities")

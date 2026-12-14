@@ -1719,14 +1719,17 @@ function run_test(string $name, callable $fn): void {
 // 1. Plugin registration + Azom_Ops_Bridge_Auth tests
 // ---------------------------------------------------------------------------
 
-run_test('plugin_registers_56_authenticated_routes', static function (): void {
+run_test('plugin_registers_59_authenticated_routes', static function (): void {
     $GLOBALS['__wp_rest_routes'] = [];
     do_action('rest_api_init');
-    assert_same(56, count($GLOBALS['__wp_rest_routes']), 'expected 56 registered REST route entries');
+    assert_same(59, count($GLOBALS['__wp_rest_routes']), 'expected 59 registered REST route entries');
     $routes = array_column($GLOBALS['__wp_rest_routes'], 'route');
     assert_true(in_array('/azom-ops/v1/staging/safety', $routes, true), '/staging/safety registered');
     assert_true(in_array('/azom-ops/v1/files/manifest', $routes, true), '/files/manifest registered');
     assert_true(in_array('/azom-ops/v1/pages/upsert', $routes, true), '/pages/upsert registered');
+    assert_true(in_array('/azom-ops/v1/pages/read', $routes, true), '/pages/read registered');
+    assert_true(in_array('/azom-ops/v1/products/conditional-update', $routes, true), '/products/conditional-update registered');
+    assert_true(in_array('/azom-ops/v1/staging/order-confirmation-test', $routes, true), '/staging/order-confirmation-test registered');
     foreach ([
         '/azom-ops/v1/i18n/elementor/list',
         '/azom-ops/v1/i18n/elementor',
@@ -3126,6 +3129,144 @@ run_test('v2_2_0_ops_probe_canary_paths_base_url_override', static function (): 
     } finally {
         $GLOBALS['__wp_http_mock'] = null;
     }
+});
+
+run_test('round17_pages_read_endpoint', static function (): void {
+    $pid = wp_insert_post([
+        'post_type'    => 'page',
+        'post_name'    => 'round17-readback-page',
+        'post_title'   => 'Round 17 Readback Title',
+        'post_content' => '<p>Verified content block</p>',
+        'post_status'  => 'publish',
+    ], true);
+    update_post_meta($pid, '_azom_page_css', '.r17{color:#123}');
+    update_post_meta($pid, '_wp_page_template', 'templates/landing.php');
+
+    $req_by_id = new WP_REST_Request('GET', '/azom-ops/v1/pages/read');
+    $req_by_id->set_param('page_id', (string) $pid);
+    $resp_id = Azom_Ops_Bridge_Staging::handle_pages_read($req_by_id);
+    assert_same(200, $resp_id->get_status(), 'pages/read by id 200');
+    $d1 = $resp_id->get_data();
+    assert_same(true, $d1['ok'], 'pages/read ok');
+    assert_same($pid, $d1['page_id'], 'page_id matches');
+    assert_same('round17-readback-page', $d1['slug'], 'slug matches');
+    assert_same('Round 17 Readback Title', $d1['title'], 'title matches');
+    assert_same('<p>Verified content block</p>', $d1['content'], 'content matches');
+    assert_same('.r17{color:#123}', $d1['page_css'], 'page_css matches');
+    assert_same('templates/landing.php', $d1['page_template'], 'page_template matches');
+    assert_same(64, strlen((string) $d1['sha256']), 'sha256 returned');
+
+    $req_by_slug = new WP_REST_Request('GET', '/azom-ops/v1/pages/read');
+    $req_by_slug->set_param('slug', 'round17-readback-page');
+    $resp_slug = Azom_Ops_Bridge_Staging::handle_pages_read($req_by_slug);
+    assert_same(200, $resp_slug->get_status(), 'pages/read by slug 200');
+    assert_same($pid, $resp_slug->get_data()['page_id'], 'slug lookup resolves page_id');
+
+    $req_missing = new WP_REST_Request('GET', '/azom-ops/v1/pages/read');
+    $req_missing->set_param('page_id', '999999');
+    $resp_missing = Azom_Ops_Bridge_Staging::handle_pages_read($req_missing);
+    assert_same(404, $resp_missing->get_status(), 'missing page returns 404');
+    assert_same('page_not_found', $resp_missing->get_data()['error_code'] ?? '', 'missing page error code');
+});
+
+run_test('round17_products_conditional_update_cas_and_idempotency', static function (): void {
+    update_post_meta(201, '_sku', 'AZ-201');
+    update_post_meta(201, '_regular_price', '1490');
+    update_post_meta(201, '_sale_price', '');
+    update_post_meta(201, '_stock', '10');
+    update_post_meta(201, '_stock_status', 'instock');
+
+    $field_keys = ['name', 'regular_price'];
+    $before_hash = Azom_Ops_Bridge_Staging::compute_product_fields_sha256([
+        'name'          => 'CarPlay Adapter Pro',
+        'regular_price' => '1490',
+    ], $field_keys);
+
+    // 1. SKU identity mismatch fails closed with 409
+    $bad_sku_resp = Azom_Ops_Bridge_Staging::handle_product_conditional_update(
+        make_json_request('POST', '/azom-ops/v1/products/conditional-update', [
+            'product_id'                    => 201,
+            'operation_id'                  => 'r17_sku_mismatch_01',
+            'expected_before_fields_sha256' => $before_hash,
+            'expected_sku'                  => 'WRONG-SKU',
+            'fields'                        => ['name' => 'CarPlay Adapter Pro', 'regular_price' => '1390'],
+        ])
+    );
+    assert_same(409, $bad_sku_resp->get_status(), 'SKU mismatch rejected with 409');
+    assert_same('product_identity_mismatch', $bad_sku_resp->get_data()['error_code'] ?? '', 'identity mismatch error');
+
+    // 2. Concurrent CAS conflict (stale hash) returns 409 and does NOT mutate product
+    $stale_resp = Azom_Ops_Bridge_Staging::handle_product_conditional_update(
+        make_json_request('POST', '/azom-ops/v1/products/conditional-update', [
+            'product_id'                    => 201,
+            'operation_id'                  => 'r17_cas_conflict_01',
+            'expected_before_fields_sha256' => str_repeat('a', 64),
+            'expected_sku'                  => 'AZ-201',
+            'fields'                        => ['name' => 'Should Not Write', 'regular_price' => '999'],
+        ])
+    );
+    assert_same(409, $stale_resp->get_status(), 'CAS conflict rejected with 409');
+    assert_same('product_concurrent_conflict', $stale_resp->get_data()['error_code'] ?? '', 'CAS conflict code');
+    assert_same('1490', (string) get_post_meta(201, '_regular_price', true), 'price unchanged after 409');
+
+    // 3. Valid conditional update succeeds, preserves stock/SKU, and supports idempotent replay
+    $ok_payload = [
+        'product_id'                    => 201,
+        'operation_id'                  => 'r17_valid_cas_01',
+        'expected_before_fields_sha256' => $before_hash,
+        'expected_sku'                  => 'AZ-201',
+        'expected_slug'                 => 'carplay-adapter-pro',
+        'preserve_fields'               => ['stock_quantity', 'sku'],
+        'fields'                        => ['name' => 'CarPlay Adapter Pro', 'regular_price' => '1390'],
+    ];
+    $ok_resp = Azom_Ops_Bridge_Staging::handle_product_conditional_update(
+        make_json_request('POST', '/azom-ops/v1/products/conditional-update', $ok_payload)
+    );
+    assert_same(200, $ok_resp->get_status(), 'valid conditional update 200');
+    $ok_d = $ok_resp->get_data();
+    assert_same(true, $ok_d['ok'], 'conditional update ok');
+    assert_same(false, $ok_d['idempotent_replay'], 'first call not replay');
+    assert_same('1390', (string) get_post_meta(201, '_regular_price', true), 'regular_price updated');
+    assert_same('10', (string) get_post_meta(201, '_stock', true), 'stock preserved');
+    assert_same('AZ-201', (string) ($ok_d['preserved_fields']['sku'] ?? ''), 'preserved sku returned');
+
+    // Replay same operation_id + identical payload -> idempotent_replay=true without error
+    $replay_resp = Azom_Ops_Bridge_Staging::handle_product_conditional_update(
+        make_json_request('POST', '/azom-ops/v1/products/conditional-update', $ok_payload)
+    );
+    assert_same(200, $replay_resp->get_status(), 'idempotent replay returns 200');
+    assert_same(true, $replay_resp->get_data()['idempotent_replay'], 'idempotent_replay true');
+});
+
+run_test('round17_staging_order_confirmation_test_endpoint', static function (): void {
+    // 1. Must refuse fail-closed (403) when environment is production
+    $prev_env = $GLOBALS['__wp_environment_type'] ?? 'staging';
+    $GLOBALS['__wp_environment_type'] = 'production';
+    $prod_resp = Azom_Ops_Bridge_Staging::handle_staging_order_confirmation_test(
+        make_json_request('POST', '/azom-ops/v1/staging/order-confirmation-test', [])
+    );
+    assert_same(403, $prod_resp->get_status(), 'order confirmation test refused on production');
+    assert_same('not_staging_environment', $prod_resp->get_data()['error_code'] ?? '', 'not_staging_environment error');
+
+    // 2. Runs all 9 scenarios cleanly on safe staging mirror with 0 orphans remaining
+    $GLOBALS['__wp_environment_type'] = 'staging';
+    update_option('blog_public', '0');
+    $GLOBALS['wpdb']->active_webhooks_count = 0;
+    $GLOBALS['__wp_wc_gateways'] = [];
+    $stg_resp = Azom_Ops_Bridge_Staging::handle_staging_order_confirmation_test(
+        make_json_request('POST', '/azom-ops/v1/staging/order-confirmation-test', [])
+    );
+    assert_same(200, $stg_resp->get_status(), 'staging order confirmation test 200');
+    $sd = $stg_resp->get_data();
+    assert_same(true, $sd['ok'], 'staging order confirmation ok');
+    assert_same('staging', $sd['environment'], 'environment=staging reported');
+    assert_same(true, $sd['staging_verified'], 'staging_verified true');
+    assert_same(true, $sd['mail_blocked'], 'mail_blocked true');
+    assert_same(true, $sd['payments_blocked'], 'payments_blocked true');
+    assert_same(true, $sd['cleanup_verified'], 'cleanup_verified true');
+    assert_same(0, $sd['orphans_remaining'], '0 synthetic orphans remaining');
+    assert_same(9, count($sd['scenarios'] ?? []), 'all 9 mandatory scenarios executed');
+    $GLOBALS['__wp_environment_type'] = $prev_env;
 });
 
 // ---------------------------------------------------------------------------

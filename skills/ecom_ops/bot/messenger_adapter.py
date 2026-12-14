@@ -274,6 +274,8 @@ def actions_to_messenger_buttons(actions: ActionMarkup | None) -> list[dict[str,
                 "wpreview:prod_prep",
                 "wpreview:prod_promote",
                 "wpreview:prod_prom_g",
+                "wpreview:prod_prom_p",
+                "wpreview:prod_prom_gp",
             )
         ):
             return (1, 1)

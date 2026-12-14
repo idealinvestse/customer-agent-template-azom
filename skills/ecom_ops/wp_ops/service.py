@@ -2007,12 +2007,18 @@ class WpOpsService:
         actor: str,
         component_kind: str = "",
         component_slug: str = "",
+        compare_parity: bool = False,
+        bridge_client: Any = None,
+        prod_bridge_client: Any = None,
     ) -> WpOpsResult:
         return self._staging_promotion().staging_status(
             site_id,
             actor=actor,
             component_kind=component_kind,
             component_slug=component_slug,
+            compare_parity=compare_parity,
+            bridge_client=bridge_client,
+            prod_bridge_client=prod_bridge_client,
         )
 
     def deploy_to_staging(
@@ -2110,6 +2116,7 @@ class WpOpsService:
         publish_page: bool = False,
         allow_status_downgrade: bool = False,
         confirm_global_scope: bool = False,
+        confirm_large_price_change: bool = False,
         require_acceptance_criteria: bool | None = None,
         bridge_client: Any = None,
         deploy_transport: Any = None,
@@ -2129,6 +2136,7 @@ class WpOpsService:
             publish_page=publish_page,
             allow_status_downgrade=allow_status_downgrade,
             confirm_global_scope=confirm_global_scope,
+            confirm_large_price_change=confirm_large_price_change,
             require_acceptance_criteria=require_acceptance_criteria,
             bridge_client=bridge_client,
             deploy_transport=deploy_transport,
@@ -2148,6 +2156,7 @@ class WpOpsService:
         actor: str,
         bridge_client: Any = None,
         woo_client: Any = None,
+        wp_client: Any = None,
         allow_cache_flush: bool = True,
     ) -> WpOpsResult:
         return self._staging_promotion().verify_deployment(
@@ -2157,7 +2166,50 @@ class WpOpsService:
             actor=actor,
             bridge_client=bridge_client,
             woo_client=woo_client,
+            wp_client=wp_client,
             allow_cache_flush=allow_cache_flush,
+        )
+
+    def compare_staging_production(
+        self,
+        site_id: str,
+        *,
+        actor: str,
+        component_kind: str = "",
+        component_slug: str = "",
+        bridge_client: Any = None,
+        prod_bridge_client: Any = None,
+        woo_client: Any = None,
+        prod_woo_client: Any = None,
+        product_ids: list[str] | None = None,
+    ) -> WpOpsResult:
+        return self._staging_promotion().compare_staging_production(
+            site_id,
+            actor=actor,
+            component_kind=component_kind,
+            component_slug=component_slug,
+            bridge_client=bridge_client,
+            prod_bridge_client=prod_bridge_client,
+            woo_client=woo_client,
+            prod_woo_client=prod_woo_client,
+            product_ids=product_ids,
+        )
+
+    def run_staging_order_confirmation_check(
+        self,
+        site_id: str,
+        *,
+        actor: str,
+        bridge_client: Any = None,
+        cleanup: bool = True,
+        work_sha256: str = "",
+    ) -> WpOpsResult:
+        return self._staging_promotion().run_staging_order_confirmation_check(
+            site_id,
+            actor=actor,
+            bridge_client=bridge_client,
+            cleanup=cleanup,
+            work_sha256=work_sha256,
         )
 
     def get_pending_reviews(

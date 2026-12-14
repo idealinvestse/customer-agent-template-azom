@@ -211,6 +211,19 @@ def bind_staging_callback_proposals(
             chat_id,
             session_updates={"wp_prod_global_confirm_hashes": prod_pins},
         )
+    else:
+        prod_pins = dict(session.get("wp_prod_confirm_hashes") or {})
+        prod_pins[plan_id] = {
+            "site_id": site_id,
+            "base_sha256": base_sha,
+            "work_sha256": work_sha,
+            "actor": str(actor),
+            "expires_at": time.time() + float(ttl_seconds),
+        }
+        handler._update_session_atomic(
+            chat_id,
+            session_updates={"wp_prod_confirm_hashes": prod_pins},
+        )
 
 
 def bind_criterion_callback_proposals(
@@ -285,7 +298,7 @@ def _clear_staging_review_hash(handler: Any, chat_id: str | int, plan_id: str) -
     session = dict(prev.get("session") or {})
     updates: dict[str, Any] = {}
     pops: list[str] = []
-    for key in ("wp_staging_review_hashes", "wp_prod_global_confirm_hashes"):
+    for key in ("wp_staging_review_hashes", "wp_prod_global_confirm_hashes", "wp_prod_confirm_hashes"):
         pins = session.get(key)
         if not isinstance(pins, dict) or plan_id not in pins:
             continue
@@ -428,8 +441,9 @@ def _resolve_staging_callback_hashes(
                 )
             )
 
-    if not allow_human_reviewers and require_global_confirm_pending:
-        prod_pins = session.get("wp_prod_global_confirm_hashes")
+    if not allow_human_reviewers:
+        pin_key = "wp_prod_global_confirm_hashes" if require_global_confirm_pending else "wp_prod_confirm_hashes"
+        prod_pins = session.get(pin_key)
         cached_prod = prod_pins.get(plan_id) if isinstance(prod_pins, dict) else None
         if (
             isinstance(cached_prod, dict)
@@ -455,12 +469,13 @@ def _resolve_staging_callback_hashes(
             )
             _clear_staging_review_hash(handler, chat_id, plan_id)
             return resolved_pair, None
-        return None, BotReply(
-            text=(
-                f"Åtgärden avbröts (MissingApprovalHash). Låst global bekräftelse för {plan_id} "
-                f"saknas eller har gått ut — kör /wp plan {plan_id} eller promovera via dashboarden."
+        if require_global_confirm_pending:
+            return None, BotReply(
+                text=(
+                    f"Åtgärden avbröts (MissingApprovalHash). Låst global bekräftelse för {plan_id} "
+                    f"saknas eller har gått ut — kör /wp plan {plan_id} eller promovera via dashboarden."
+                )
             )
-        )
 
     pinned = resolve_pinned_hashes(
         session,
@@ -768,9 +783,22 @@ def _format_deploy_verification(ver_data: dict[str, Any]) -> list[str]:
     p_url = str(ver_data.get("page_url") or "")
     p_st = str(ver_data.get("page_status") or "")
     p_http = ver_data.get("page_http_status")
+    d_state = str(ver_data.get("delivery_state") or "")
+    if d_state in {"deployed_unverified", "verification_failed", "rollback_required"}:
+        state_sv = {
+            "deployed_unverified": "⚠️ Ej helt verifierad (deployed_unverified)",
+            "verification_failed": "❌ Verifiering misslyckades (verification_failed)",
+            "rollback_required": "❌ Återställning rekommenderas (rollback_required)",
+        }.get(d_state, d_state)
+        lines.append(f"Leveransstatus: {state_sv}")
     if p_url:
         http_txt = f" · HTTP {p_http}" if p_http is not None else (" · utkast (kräver inloggning)" if p_st == "draft" else "")
         lines.append(f"Sida ({p_st or '-'}): {p_url}{http_txt}")
+    p_ver = ver_data.get("page_verification")
+    if isinstance(p_ver, dict) and p_ver.get("ok") is False:
+        mismatches_txt = ", ".join(str(m) for m in (p_ver.get("mismatches") or []) if m)
+        if mismatches_txt:
+            lines.append(f"❌ Sidåterläsning avviker: {mismatches_txt}")
 
     batch_id = str(ver_data.get("batch_id") or "")
     change_ids = [str(c) for c in (ver_data.get("change_ids") or []) if str(c).strip()]
@@ -1600,9 +1628,12 @@ def _workspace_product_callout_lines(
     plan_id: str,
     *,
     data_dir: Path | None = None,
+    staging_deploy: dict[str, Any] | None = None,
 ) -> list[str]:
-    """Build explicit commercial-price, global-scope, and deploy-coverage warning lines for Telegram."""
+    """Build explicit commercial-price, diff/preserved-fields, global-scope, and coverage warning lines for Telegram."""
     try:
+        from ecom_ops.wp_ops.commercial_validation import build_product_diff_preview_lines
+        from ecom_ops.wp_ops.review.plans import ReviewPlans
         from ecom_ops.wp_ops.review.preview_coordinator import _load_product_edits
         from ecom_ops.wp_ops.review.workspace_io import workspace_root
         from ecom_ops.wp_ops.staging_promotion import _collect_workspace_code_files
@@ -1626,6 +1657,11 @@ def _workspace_product_callout_lines(
             if isinstance(product_edits, dict)
             else {}
         )
+        stg_dep_meta = staging_deploy
+        if stg_dep_meta is None:
+            raw_p = ReviewPlans(data_dir=resolved_data_dir).get(plan_id, site_id=site_id)
+            if isinstance(raw_p, dict) and isinstance(raw_p.get("staging_deploy"), dict):
+                stg_dep_meta = raw_p.get("staging_deploy")
     except Exception:
         return []
 
@@ -1650,6 +1686,31 @@ def _workspace_product_callout_lines(
             out.append(
                 f"💰 KOMMERSIELL PRISÄNDRING: {', '.join(parts)} — ändrar verkligt WooCommerce-pris!"
             )
+    prod_rows = [
+        r
+        for r in ((stg_dep_meta or {}).get("product_results") or [])
+        if isinstance(r, dict)
+    ]
+    for prow in prod_rows[:5]:
+        before_snap = dict(prow.get("preserved_snapshot") or {}) if isinstance(prow.get("preserved_snapshot"), dict) else {}
+        if isinstance(prow.get("before_subset"), dict):
+            before_snap.update(prow["before_subset"])
+        p_id = str(prow.get("product_id") or "?")
+        p_name = str(
+            prow.get("name")
+            or (prow.get("after_subset") or {}).get("name")
+            or (prow.get("before_subset") or {}).get("name")
+            or f"Produkt #{p_id}"
+        )
+        out.extend(
+            build_product_diff_preview_lines(
+                product_id=p_id,
+                product_name=p_name,
+                before_product=before_snap,
+                price_diff=prow.get("price_diff") if isinstance(prow.get("price_diff"), dict) else None,
+                fields=[str(f) for f in (prow.get("fields") or []) if f],
+            )
+        )
     unmapped = [str(f) for f in (cov.get("unmapped_preview_fields") or []) if f]
     ambiguous = [str(f) for f in (cov.get("ambiguous_price_fields") or []) if f]
     missing_cov = [*ambiguous, *unmapped]
@@ -1814,7 +1875,7 @@ def _handle_wpreview_prod_prep(
     *,
     actor: str,
 ) -> BotReply:
-    from ecom_ops.runtime_env import env_flag
+    from ecom_ops.runtime_env import allow_prod_page_publish, env_flag
     from ecom_ops.wp_ops.deploy_orchestrator import live_deploy_enabled
     from ecom_ops.wp_ops.review.store import check_staging_approval
     from ecom_ops.wp_ops.review_plan import ReviewPlans
@@ -1885,8 +1946,25 @@ def _handle_wpreview_prod_prep(
             owner_site,
             plan_id,
             data_dir=resolved_data_dir,
+            staging_deploy=stg_dep,
         )
     )
+    has_page_draft = "page_draft" in artifacts
+    if not has_page_draft:
+        try:
+            from ecom_ops.wp_ops.review.workspace_io import workspace_root
+
+            if resolved_data_dir is not None:
+                has_page_draft = (
+                    workspace_root(Path(resolved_data_dir), owner_site, plan_id) / "work" / "page_draft.json"
+                ).is_file()
+        except Exception as exc:
+            log.debug("page_draft check skipped in prod_prep: %s", type(exc).__name__)
+    is_existing_page = bool(
+        stg_dep.get("prod_page_before_sha256")
+        or (isinstance(raw_plan.get("draft_page"), dict) and raw_plan["draft_page"].get("id"))
+    )
+    can_publish_page = bool(has_page_draft and allow_prod_page_publish())
     lines.extend(
         _workspace_verification_summary_lines(
             owner_site,
@@ -1904,41 +1982,82 @@ def _handle_wpreview_prod_prep(
         _cancel_sibling_staging_proposal(
             handler, chat_id, f"wpreview:prod_promote:{plan_id}", actor=actor
         )
+        _cancel_sibling_staging_proposal(
+            handler, chat_id, f"wpreview:prod_prom_p:{plan_id}", actor=actor
+        )
+        bind_cbs_g: tuple[str, ...] = (
+            (f"wpreview:prod_prom_g:{plan_id}", f"wpreview:prod_prom_gp:{plan_id}")
+            if can_publish_page
+            else (f"wpreview:prod_prom_g:{plan_id}",)
+        )
         bind_staging_callback_proposals(
             handler,
             chat_id,
             plan=raw_plan,
             actor=actor,
-            callbacks=(f"wpreview:prod_prom_g:{plan_id}",),
+            callbacks=bind_cbs_g,
             allow_human_reviewers=False,
             ttl_seconds=_PROD_PROMOTE_TTL_SECONDS,
             global_scope_confirm_pending=True,
         )
         if is_high_risk:
             lines.append("⚠️ Hög risk: extra förhandsbackup tas automatiskt i Ändringsloggen före deploy.")
-        lines.append(
-            "🌍 Global butiksändring kräver uttryckligt godkännande: klicka 'Bekräfta global prod' "
-            "för att godkänna ändringen för ALLA produkter och deploya till produktion."
-        )
+        if can_publish_page:
+            lines.append(
+                "🌍 Global butiksändring kräver uttryckligt godkännande: välj 'Global prod-utkast' "
+                "(sidutkast som draft) eller 'Global + publicera' (publicerar sidan live)."
+            )
+        else:
+            if has_page_draft:
+                lines.append("📝 Sidutkast deployas som status='draft' (publik publicering kräver AZOM_WP_ALLOW_PROD_PAGE_PUBLISH=1).")
+            lines.append(
+                "🌍 Global butiksändring kräver uttryckligt godkännande: klicka 'Bekräfta global prod' "
+                "för att godkänna ändringen för ALLA produkter och deploya till produktion."
+            )
         return bot_reply(
             "\n".join(lines),
-            actions=wp_prod_promote_global_confirm_actions(plan_id, review_url=review_url),
+            actions=wp_prod_promote_global_confirm_actions(
+                plan_id,
+                review_url=review_url,
+                has_page_draft=has_page_draft,
+                allow_page_publish=can_publish_page,
+            ),
         )
+    bind_cbs: tuple[str, ...] = (
+        (f"wpreview:prod_promote:{plan_id}", f"wpreview:prod_prom_p:{plan_id}")
+        if can_publish_page
+        else (f"wpreview:prod_promote:{plan_id}",)
+    )
     bind_staging_callback_proposals(
         handler,
         chat_id,
         plan=raw_plan,
         actor=actor,
-        callbacks=(f"wpreview:prod_promote:{plan_id}",),
+        callbacks=bind_cbs,
         allow_human_reviewers=False,
         ttl_seconds=_PROD_PROMOTE_TTL_SECONDS,
     )
     if is_high_risk:
         lines.append("⚠️ Hög risk: extra förhandsbackup tas automatiskt i Ändringsloggen före deploy.")
-    lines.append("Klicka 'Bekräfta prod' för att deploya till produktion och automatiskt validera resultatet.")
+    if can_publish_page:
+        pub_btn_word = "Uppdatera sida" if is_existing_page else "Publicera sida"
+        lines.append(
+            f"Välj 'Prod-utkast' (skriver sidan som status='draft') eller '{pub_btn_word}' "
+            "(publicerar sidan direkt till produktion) — därefter körs automatisk efterkontroll."
+        )
+    else:
+        if has_page_draft:
+            lines.append("📝 Sidutkast deployas som status='draft' (publik publicering kräver AZOM_WP_ALLOW_PROD_PAGE_PUBLISH=1).")
+        lines.append("Klicka 'Bekräfta prod' för att deploya till produktion och automatiskt validera resultatet.")
     return bot_reply(
         "\n".join(lines),
-        actions=wp_prod_promote_confirm_actions(plan_id, review_url=review_url),
+        actions=wp_prod_promote_confirm_actions(
+            plan_id,
+            review_url=review_url,
+            has_page_draft=has_page_draft,
+            allow_page_publish=can_publish_page,
+            is_existing_page=is_existing_page,
+        ),
     )
 
 
@@ -1952,6 +2071,7 @@ def _handle_wpreview_prod_promote(
     base_sha: str,
     work_sha: str,
     confirm_global_scope: bool = False,
+    publish_page: bool = False,
     on_progress: ProgressCallback | None,
 ) -> BotReply:
     from ecom_ops.wp_ops.service import WpOpsService
@@ -1971,6 +2091,7 @@ def _handle_wpreview_prod_promote(
             base_sha256=base_sha,
             work_sha256=work_sha,
             actor=actor,
+            publish_page=publish_page,
             confirm_global_scope=confirm_global_scope,
         )
     except Exception:
@@ -1986,23 +2107,84 @@ def _handle_wpreview_prod_promote(
         product_results = [r for r in (data.get("product_results") or []) if isinstance(r, dict)]
         prod_url = str(data.get("prod_page_url") or "")
         prod_status = str(data.get("prod_page_status") or "")
-        tracker.complete("promoverad till prod", "Produktionsdeploy: klar.")
-        _cancel_sibling_staging_proposal(
-            handler,
-            chat_id,
-            f"wpreview:prod_promote:{plan_id}"
-            if confirm_global_scope
-            else f"wpreview:prod_prom_g:{plan_id}",
-            actor=actor,
-            all_chats=True,
+
+        executed_cb = (
+            f"wpreview:prod_prom_gp:{plan_id}"
+            if (confirm_global_scope and publish_page)
+            else (
+                f"wpreview:prod_prom_g:{plan_id}"
+                if confirm_global_scope
+                else (
+                    f"wpreview:prod_prom_p:{plan_id}"
+                    if publish_page
+                    else f"wpreview:prod_promote:{plan_id}"
+                )
+            )
         )
+        for cand_cb in (
+            f"wpreview:prod_promote:{plan_id}",
+            f"wpreview:prod_prom_g:{plan_id}",
+            f"wpreview:prod_prom_p:{plan_id}",
+            f"wpreview:prod_prom_gp:{plan_id}",
+        ):
+            if cand_cb != executed_cb:
+                _cancel_sibling_staging_proposal(
+                    handler, chat_id, cand_cb, actor=actor, all_chats=True
+                )
         _clear_staging_review_hash(handler, chat_id, plan_id)
         if hasattr(handler, "_clear_review_tracking"):
             store = getattr(handler, "store", None)
             prev = (store.get(chat_id) or {}) if store is not None else {}
             session = dict(prev.get("session") or {})
             handler._clear_review_tracking(chat_id, session, plan_id)
-        lines = [f"✅ Promoverad till produktion ({prod_site_id}) för {plan_id}."]
+
+        ver_data: dict[str, Any] = {}
+        ver_exc_name = ""
+        try:
+            ver_res = WpOpsService().verify_deployment(
+                prod_site_id, plan_id, target="production", actor=actor
+            )
+            if isinstance(ver_res.data, dict):
+                ver_data = dict(ver_res.data)
+        except Exception as ver_exc:
+            ver_exc_name = type(ver_exc).__name__
+            log.warning("Post-prod verify failed for %s (%s): %s", plan_id, prod_site_id, ver_exc_name)
+
+        if ver_exc_name:
+            ver_data = {
+                "verdict": "warn",
+                "delivery_state": "deployed_unverified",
+                "target": "production",
+                "target_site_id": prod_site_id,
+                "plan_id": plan_id,
+                "change_id": change_id,
+                "batch_id": batch_id,
+                "change_ids": change_ids,
+                "snapshot_recorded": False,
+                "issues": [],
+                "warnings": [f"Efterkontroll misslyckades ({ver_exc_name}) — leverans ej fullt verifierad."],
+            }
+
+        delivery_state = str(ver_data.get("delivery_state") or "")
+        ver_verdict = str(ver_data.get("verdict") or ("passed" if ver_data else "unverified")).lower()
+        if not delivery_state:
+            delivery_state = (
+                "rollback_required"
+                if ver_verdict == "failed" and ver_data.get("snapshot_recorded")
+                else ("verification_failed" if ver_verdict == "failed" else "deployed_verified")
+            )
+
+        if delivery_state in {"rollback_required", "verification_failed"} or ver_verdict == "failed":
+            tracker.fail("verifiering misslyckades", "Produktionsdeploy: efterkontroll misslyckades.")
+            headline = f"❌ Promoverad till produktion ({prod_site_id}) för {plan_id}, men efterkontrollen MISSLYCKADES."
+        elif delivery_state == "deployed_unverified":
+            tracker.complete("promoverad (ej verifierad)", "Produktionsdeploy: ej helt verifierad.")
+            headline = f"⚠️ Promoverad till produktion ({prod_site_id}) för {plan_id} — ej fullt verifierad."
+        else:
+            tracker.complete("promoverad till prod", "Produktionsdeploy: klar.")
+            headline = f"✅ Promoverad till produktion ({prod_site_id}) för {plan_id}."
+
+        lines = [headline]
         if change_id:
             lines.append(f"Change Vault-ID: {change_id} · Återställ med /wp rollback {change_id}")
         if batch_id and len(change_ids) > 1:
@@ -2024,22 +2206,16 @@ def _handle_wpreview_prod_promote(
             lines.append(
                 "⚠️ Produktion och staging delar backupdomän — sidan skrevs som status='draft' på samma instans."
             )
-        ver_data: dict[str, Any] = {}
-        try:
-            ver_res = WpOpsService().verify_deployment(
-                prod_site_id, plan_id, target="production", actor=actor
-            )
-            if isinstance(ver_res.data, dict):
-                ver_data = ver_res.data
-                lines.append("")
-                lines.extend(_format_deploy_verification(ver_data))
-        except Exception as ver_exc:
-            log.debug("Post-prod verify skipped (%s)", type(ver_exc).__name__)
+        if ver_data:
+            lines.append("")
+            lines.extend(_format_deploy_verification(ver_data))
         review_url = review_plan_url(site_id, plan_id)
         rb_cid = str(ver_data.get("change_id") or change_id or "")
         rb_url = (
             changes_url(prod_site_id, rb_cid)
-            if ver_data.get("verdict") == "failed" and rb_cid and ver_data.get("snapshot_recorded")
+            if (ver_data.get("verdict") == "failed" or delivery_state == "rollback_required")
+            and rb_cid
+            and ver_data.get("snapshot_recorded")
             else None
         )
         return bot_reply(
@@ -2130,9 +2306,9 @@ def _handle_wpreview_prod_promote(
             },
             actor=actor,
             callbacks=(
-                f"wpreview:prod_prom_g:{plan_id}"
+                (f"wpreview:prod_prom_gp:{plan_id}" if publish_page else f"wpreview:prod_prom_g:{plan_id}")
                 if confirm_global_scope
-                else f"wpreview:prod_promote:{plan_id}",
+                else (f"wpreview:prod_prom_p:{plan_id}" if publish_page else f"wpreview:prod_promote:{plan_id}"),
             ),
             allow_human_reviewers=False,
             ttl_seconds=_PROD_PROMOTE_TTL_SECONDS,
@@ -2364,9 +2540,20 @@ def handle_wpreview_callback(
             handler, chat_id, site_id, plan_id, actor=actor
         )
 
-    if action in {"stg_push", "stg_ok", "stg_ok_g", "stg_no", "crit_ok", "crit_no", "prod_promote", "prod_prom_g"}:
+    if action in {
+        "stg_push",
+        "stg_ok",
+        "stg_ok_g",
+        "stg_no",
+        "crit_ok",
+        "crit_no",
+        "prod_promote",
+        "prod_prom_g",
+        "prod_prom_p",
+        "prod_prom_gp",
+    }:
         is_human_staging_action = action in {"stg_ok", "stg_ok_g", "stg_no", "crit_ok", "crit_no"}
-        is_global_confirm_action = action in {"stg_ok_g", "prod_prom_g"}
+        is_global_confirm_action = action in {"stg_ok_g", "prod_prom_g", "prod_prom_gp"}
         resolved, err_reply = _resolve_staging_callback_hashes(
             handler,
             chat_id,
@@ -2397,7 +2584,7 @@ def handle_wpreview_callback(
                 callback_token=raw,
                 on_progress=on_progress,
             )
-        if action in {"prod_promote", "prod_prom_g"}:
+        if action in {"prod_promote", "prod_prom_g", "prod_prom_p", "prod_prom_gp"}:
             return _handle_wpreview_prod_promote(
                 handler,
                 chat_id,
@@ -2406,7 +2593,8 @@ def handle_wpreview_callback(
                 actor=actor,
                 base_sha=base_sha,
                 work_sha=work_sha,
-                confirm_global_scope=(action == "prod_prom_g"),
+                confirm_global_scope=(action in {"prod_prom_g", "prod_prom_gp"}),
+                publish_page=(action in {"prod_prom_p", "prod_prom_gp"}),
                 on_progress=on_progress,
             )
         if action == "stg_push":

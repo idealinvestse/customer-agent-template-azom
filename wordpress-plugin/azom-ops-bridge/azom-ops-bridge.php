@@ -414,6 +414,24 @@ add_action('rest_api_init', static function (): void {
         'permission_callback' => [Azom_Ops_Bridge_Auth::class, 'verify_request'],
     ]);
 
+    register_rest_route($namespace, '/pages/read', [
+        'methods'             => WP_REST_Server::READABLE,
+        'callback'            => [Azom_Ops_Bridge_Staging::class, 'handle_pages_read'],
+        'permission_callback' => [Azom_Ops_Bridge_Auth::class, 'verify_request'],
+    ]);
+
+    register_rest_route($namespace, '/products/conditional-update', [
+        'methods'             => WP_REST_Server::CREATABLE,
+        'callback'            => [Azom_Ops_Bridge_Staging::class, 'handle_product_conditional_update'],
+        'permission_callback' => [Azom_Ops_Bridge_Auth::class, 'verify_request'],
+    ]);
+
+    register_rest_route($namespace, '/staging/order-confirmation-test', [
+        'methods'             => WP_REST_Server::CREATABLE,
+        'callback'            => [Azom_Ops_Bridge_Staging::class, 'handle_staging_order_confirmation_test'],
+        'permission_callback' => [Azom_Ops_Bridge_Auth::class, 'verify_request'],
+    ]);
+
     register_rest_route($namespace, '/i18n/elementor/list', [
         'methods'             => WP_REST_Server::READABLE,
         'callback'            => [Azom_Ops_Bridge_I18n::class, 'handle_elementor_list'],

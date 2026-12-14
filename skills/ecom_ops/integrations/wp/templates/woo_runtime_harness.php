@@ -1071,18 +1071,70 @@ $azom_result = array(
     'boot_output_bytes'        => strlen( $azom_boot_output ),
 );
 
-if ( $azom_mode === 'inspect' ) {
-    $azom_block_path   = $azom_ws_dir . '/templates/order-confirmation.html';
-    $azom_classic_path = $azom_ws_dir . '/woocommerce/checkout/thankyou.php';
-    $azom_active_tpl   = 'default_woocommerce';
-    if ( is_file( $azom_block_path ) ) {
-        $azom_active_tpl = 'templates/order-confirmation.html';
-    } elseif ( is_file( $azom_classic_path ) ) {
-        $azom_active_tpl = 'woocommerce/checkout/thankyou.php';
+if ( ! function_exists( 'azom_resolve_order_confirmation_template' ) ) {
+    function azom_resolve_order_confirmation_template( string $ws_dir, string $theme_mode = 'auto' ): array {
+        $block_path   = $ws_dir . '/templates/order-confirmation.html';
+        $classic_path = $ws_dir . '/woocommerce/checkout/thankyou.php';
+        $has_block    = is_file( $block_path ) && ! is_link( $block_path );
+        $has_classic  = is_file( $classic_path ) && ! is_link( $classic_path );
+        $both_present = $has_block && $has_classic;
+        $norm_mode    = strtolower( trim( $theme_mode ) );
+        if ( $norm_mode !== 'block' && $norm_mode !== 'classic' ) {
+            $has_block_theme = is_file( $ws_dir . '/theme.json' ) || is_file( $ws_dir . '/templates/index.html' );
+            $norm_mode       = $has_block_theme ? 'block' : 'classic';
+        }
+        $active = 'default_woocommerce';
+        $kind   = 'default';
+        if ( $both_present ) {
+            if ( $norm_mode === 'block' ) {
+                $active = 'templates/order-confirmation.html';
+                $kind   = 'block';
+            } else {
+                $active = 'woocommerce/checkout/thankyou.php';
+                $kind   = 'classic';
+            }
+        } elseif ( $has_block ) {
+            $active = 'templates/order-confirmation.html';
+            $kind   = 'block';
+        } elseif ( $has_classic ) {
+            $active = 'woocommerce/checkout/thankyou.php';
+            $kind   = 'classic';
+        }
+        $conflict_warning = '';
+        if ( $both_present ) {
+            $conflict_warning = ( $kind === 'block' )
+                ? 'Både templates/order-confirmation.html och woocommerce/checkout/thankyou.php finns; blocktema prioriterar templates/order-confirmation.html (verifiera full blockrendering på staging).'
+                : 'Både templates/order-confirmation.html och woocommerce/checkout/thankyou.php finns; klassiskt tema prioriterar woocommerce/checkout/thankyou.php.';
+        }
+        return array(
+            'active_confirmation_template' => $active,
+            'template_kind'                => $kind,
+            'theme_mode'                   => $norm_mode,
+            'has_block_confirmation'       => $has_block,
+            'has_classic_thankyou'         => $has_classic,
+            'both_templates_present'       => $both_present,
+            'conflict_warning'             => $conflict_warning,
+            'requires_staging_block_render'=> ( $kind === 'block' ),
+            'block_path'                   => $block_path,
+            'classic_path'                 => $classic_path,
+        );
     }
-    $azom_result['active_confirmation_template'] = $azom_active_tpl;
-    $azom_result['has_block_confirmation']       = is_file( $azom_block_path );
-    $azom_result['has_classic_thankyou']         = is_file( $azom_classic_path );
+}
+
+$azom_tpl_resolution = azom_resolve_order_confirmation_template(
+    $azom_ws_dir,
+    (string) ( $azom_payload['theme_mode'] ?? 'auto' )
+);
+
+if ( $azom_mode === 'inspect' ) {
+    $azom_result['active_confirmation_template'] = $azom_tpl_resolution['active_confirmation_template'];
+    $azom_result['template_kind']                = $azom_tpl_resolution['template_kind'];
+    $azom_result['theme_mode']                   = $azom_tpl_resolution['theme_mode'];
+    $azom_result['has_block_confirmation']       = $azom_tpl_resolution['has_block_confirmation'];
+    $azom_result['has_classic_thankyou']         = $azom_tpl_resolution['has_classic_thankyou'];
+    $azom_result['both_templates_present']       = $azom_tpl_resolution['both_templates_present'];
+    $azom_result['conflict_warning']             = $azom_tpl_resolution['conflict_warning'];
+    $azom_result['requires_staging_block_render']= $azom_tpl_resolution['requires_staging_block_render'];
 } elseif ( $azom_mode === 'trace_hooks' ) {
     $azom_targets = isset( $azom_payload['hooks'] ) && is_array( $azom_payload['hooks'] )
         ? $azom_payload['hooks']
@@ -1162,17 +1214,18 @@ if ( $azom_mode === 'inspect' ) {
         ? 'wc_order_synth_invalid_000'
         : (string) ( $azom_fix['order_key'] ?? 'wc_order_synth_valid_900101' );
 
-    $azom_block_path                 = $azom_ws_dir . '/templates/order-confirmation.html';
-    $azom_classic_path               = $azom_ws_dir . '/woocommerce/checkout/thankyou.php';
-    $azom_render_once                = static function () use ( $order, $azom_classic_path, $azom_block_path ): array {
+    $azom_render_once = static function () use ( $order, $azom_tpl_resolution ): array {
         ob_start();
         $template_used = 'hooks_only';
-        $oid = $order instanceof WC_Order ? $order->get_id() : 0;
-        if ( is_file( $azom_classic_path ) && ! is_link( $azom_classic_path ) ) {
-            include $azom_classic_path;
+        $oid           = $order instanceof WC_Order ? $order->get_id() : 0;
+        $kind          = (string) ( $azom_tpl_resolution['template_kind'] ?? 'default' );
+        $classic_path  = (string) ( $azom_tpl_resolution['classic_path'] ?? '' );
+        $block_path    = (string) ( $azom_tpl_resolution['block_path'] ?? '' );
+        if ( $kind === 'classic' && is_file( $classic_path ) && ! is_link( $classic_path ) ) {
+            include $classic_path;
             $template_used = 'woocommerce/checkout/thankyou.php';
-        } elseif ( is_file( $azom_block_path ) && ! is_link( $azom_block_path ) ) {
-            $azom_block_src = (string) file_get_contents( $azom_block_path );
+        } elseif ( $kind === 'block' && is_file( $block_path ) && ! is_link( $block_path ) ) {
+            $azom_block_src = (string) file_get_contents( $block_path );
             echo '<div class="wp-site-blocks azom-block-order-confirmation">';
             if ( ! ( $order instanceof WC_Order ) || ! $order->key_is_valid( $_GET['key'] ?? '' ) ) {
                 echo '<section class="azom-ty-notice"><p>' . esc_html__( 'Logg inn eller bruk gyldig ordrelenke for ordredetaljer.', 'azom' ) . '</p></section>';
@@ -1201,6 +1254,13 @@ if ( $azom_mode === 'inspect' ) {
         $azom_template_used                  = $azom_template_used_second;
     }
     $GLOBALS['azom_track_mutations'] = false;
+
+    $azom_result['template_kind']                = $azom_tpl_resolution['template_kind'];
+    $azom_result['theme_mode']                   = $azom_tpl_resolution['theme_mode'];
+    $azom_result['active_confirmation_template'] = $azom_tpl_resolution['active_confirmation_template'];
+    $azom_result['both_templates_present']       = $azom_tpl_resolution['both_templates_present'];
+    $azom_result['conflict_warning']             = $azom_tpl_resolution['conflict_warning'];
+    $azom_result['requires_staging_block_render']= $azom_tpl_resolution['requires_staging_block_render'];
 
     $azom_css_chunks = array();
     foreach ( glob( $azom_ws_dir . '/*.css' ) ?: array() as $azom_css_file ) {

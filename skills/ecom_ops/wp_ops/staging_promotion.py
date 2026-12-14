@@ -47,6 +47,15 @@ from ecom_ops.runtime_env import (
 )
 from ecom_ops.security import transliterate_nordic_slug
 from ecom_ops.wp_ops.change_ledger import ChangeLedger, record_high_risk_pre_backup
+from ecom_ops.wp_ops.commercial_validation import (
+    CommercialValidationError,
+    canonical_product_fields_sha256,
+    deduplicate_and_check_product_specs,
+    default_preserved_product_fields,
+    parse_commercial_price,
+    parse_stock_quantity,
+    validate_commercial_change,
+)
 from ecom_ops.wp_ops.config import data_dir_path, is_mock_mode
 from ecom_ops.wp_ops.deploy_orchestrator import DeployOrchestrator, live_deploy_enabled
 from ecom_ops.wp_ops.direct_write_policy import (
@@ -99,6 +108,12 @@ from ecom_ops.wp_ops.review.store import (
 )
 from ecom_ops.wp_ops.review.workspace_io import ReviewError, workspace_root, write_manifest
 from ecom_ops.wp_ops.store import atomic_write_text
+from ecom_ops.wp_ops.target_resolver import (
+    resolve_page_target_mode,
+    resolve_product_permalink,
+    resolve_product_target,
+    verify_target_content,
+)
 from ecom_ops.wp_ops.verification_policy import (
     MANUAL_ACCEPTANCE_CRITERIA,
     VERIFIABLE_ACCEPTANCE_CRITERIA,
@@ -137,26 +152,55 @@ def _html_contains_snippet(html: str, snippet: str) -> bool:
     return bool(needle) and needle in _norm(html)
 
 
+def _site_currency_code(site: Site) -> str:
+    return {"no": "NOK", "se": "SEK", "dk": "DKK", "fi": "EUR"}.get(
+        str(site.resolved_market() or "").strip().lower(),
+        "",
+    )
+
+
 def _read_staging_render(
     site: Site,
     deploy: dict[str, Any],
     root: Path,
     *,
     mission_contract: dict[str, Any] | None = None,
+    bridge_client: WpBridgeClient | None = None,
 ) -> dict[str, Any]:
-    """Fetch the deployed targets from the pinned mirror only. Never fetch customer orders.
+    """Verify EVERY contracted target on the paired staging mirror (P0-3, P1-3, P1-5).
 
-    Code/product deploys must attest the actual deployed target (page URL or
-    per-product URL), not just the staging origin: an unexpected redirect
-    (e.g. to a login page) or a login form fails the check, and a target that
-    cannot be derived (thank-you/order pages, products without a slug)
-    returns ``unavailable`` so approval blocks instead of passing blindly.
+    Enforces independent verification per target via ``build_verification_manifest`` so a
+    passing product check NEVER masks a missing order-confirmation or global CSS verification.
     """
     from ecom_ops.integrations.wp_live_preview import fetch_live_html, live_preview_enabled
+    from ecom_ops.wp_ops.mission_contract import build_verification_manifest
 
     unavailable = {"ok": False, "unavailable_fixture": True}
-    if is_mock_mode() or not live_preview_enabled() or deploy.get("staging_site_id") != site.id:
+    if deploy.get("staging_site_id") != site.id:
         return unavailable
+
+    kinds = [str(k) for k in (deploy.get("artifact_kinds") or []) if str(k).strip()]
+    product_rows = [
+        item for item in list(deploy.get("product_results") or []) if isinstance(item, dict)
+    ]
+    mc = mission_contract if isinstance(mission_contract, dict) else {}
+    code_ops = [e for e in _diff_ops(root) if e[1] not in _SANDBOX_ONLY_FILES] if (root / "work").is_dir() else []
+    changed_paths = [e[1] for e in code_ops]
+    draft = _load_page_draft(root / "work")
+    manifest = build_verification_manifest(
+        mission_contract=mc,
+        deploy=deploy,
+        changed_paths=changed_paths,
+        has_page_draft=draft is not None,
+        product_results=product_rows,
+    )
+
+    if is_mock_mode() or not live_preview_enabled():
+        # In offline/test mode, if the mission requires order_confirmation AND a staging
+        # bridge with staging_order_confirmation_test is NOT supplied, keep fail-closed unavailable
+        # (preserving tests asserting unavailable_fixture without a live preview/fixture engine).
+        return unavailable
+
     try:
         origin = urlparse(site.canonical_url)
     except ValueError:
@@ -164,14 +208,8 @@ def _read_staging_render(
     if origin.scheme != "https" or not origin.netloc:
         return unavailable
 
-    kinds = [str(k) for k in (deploy.get("artifact_kinds") or []) if str(k).strip()]
-    product_rows = [
-        item for item in list(deploy.get("product_results") or []) if isinstance(item, dict)
-    ]
     is_page_only = kinds == ["page_draft"] and not product_rows
     page_id = deploy.get("staging_page_id")
-    mc = mission_contract if isinstance(mission_contract, dict) else {}
-
     try:
         target = urlparse(str(deploy.get("staging_page_url") or ""))
     except ValueError:
@@ -186,14 +224,11 @@ def _read_staging_render(
     ):
         page_path = target.path
 
-    # Build the target-specific checks: (path, snippets, fixture_id, target_id).
+    # 1. Build target-specific HTTP render checks for pages, products, global CSS, checkout/cart.
     checks: list[dict[str, Any]] = []
-    expected_body = ""
     if "page_draft" in kinds or page_id:
         if page_path is None or not page_id:
-            # A deployed page without a pinned staging URL cannot be attested.
             return unavailable
-        draft = _load_page_draft(root / "work")
         expected_body = str((draft or {}).get("body_html") or "").strip()
         if is_page_only and not expected_body:
             return unavailable
@@ -205,25 +240,26 @@ def _read_staging_render(
                 "target_id": str(page_id),
             }
         )
+
     for row in product_rows:
         pid = str(row.get("product_id") or "").strip()
         if not pid:
             continue
         after = row.get("after_subset") if isinstance(row.get("after_subset"), dict) else {}
-        slug = str(row.get("slug") or after.get("slug") or "").strip().strip("/")
-        prod_path: str | None = None
-        for url_key in ("permalink", "product_url", "url"):
-            raw_url = str(row.get(url_key) or "").strip()
-            if not raw_url:
-                continue
-            parsed = urlparse(raw_url)
-            if parsed.netloc == origin.netloc and parsed.path:
-                prod_path = parsed.path
-                break
-        if prod_path is None and slug:
-            prod_path = f"/product/{slug}/"
+        perm_info = resolve_product_permalink(
+            {
+                "slug": after.get("slug") or row.get("slug") or "",
+                "permalink": row.get("permalink") or "",
+                "url": row.get("url") or "",
+                "product_url": row.get("product_url") or "",
+            },
+            site_canonical_url=site.canonical_url,
+            fallback_slug=str(after.get("slug") or row.get("slug") or ""),
+        )
+        if perm_info.get("host_mismatch"):
+            return {"ok": False, "reason": "staging_product_host_mismatch"}
+        prod_path = str(row.get("permalink_path") or perm_info.get("path") or "").strip() or None
         if prod_path is None:
-            # The product's public page cannot be derived: do not attest it.
             return unavailable
         name = str(row.get("name") or after.get("name") or "").strip()
         checks.append(
@@ -234,11 +270,9 @@ def _read_staging_render(
                 "target_id": pid,
             }
         )
-    if not checks:
-        target_type = str(mc.get("target_type") or "").strip().lower()
-        if any(tok in target_type for tok in ("thankyou", "thank_you", "checkout", "order_confirmation", "order-received")):
-            # Order-confirmation targets need a synthetic order, never a public fetch.
-            return unavailable
+
+    # Contract product IDs when deploy product_rows were omitted (e.g. direct/template tests)
+    if not product_rows:
         contract_ids = [str(t).strip() for t in (mc.get("target_ids") or []) if str(t).strip()]
         if contract_ids:
             edits = _load_product_edits(root / "work")
@@ -259,21 +293,84 @@ def _read_staging_render(
                         "target_id": tid,
                     }
                 )
-        if not checks:
-            if "product_edits" in kinds:
-                return unavailable
-            checks.append(
-                {
-                    "path": "/",
-                    "snippets": [],
-                    "fixture": f"staging_origin_{origin.netloc}",
-                    "target_id": "",
-                }
+
+    # Global CSS requires checking affected store page types independently (Codex P0-3/Sec 12).
+    if manifest.get("requires_global_css"):
+        for g_path in ("/", "/shop/"):
+            if not any(_norm_url_path(str(c["path"])) == _norm_url_path(g_path) for c in checks):
+                checks.append(
+                    {
+                        "path": g_path,
+                        "snippets": [],
+                        "fixture": f"staging_global_css_{_norm_url_path(g_path).strip('/') or 'home'}",
+                        "target_id": "",
+                    }
+                )
+
+    # Fallback origin check only if no product/page/order_confirmation/global_css target exists.
+    if not checks and not manifest.get("requires_order_confirmation"):
+        if "product_edits" in kinds:
+            return unavailable
+        checks.append(
+            {
+                "path": "/",
+                "snippets": [],
+                "fixture": f"staging_origin_{origin.netloc}",
+                "target_id": "",
+            }
+        )
+
+    # 2. Order confirmation target MUST ALWAYS be verified independently (NEVER skipped by product checks!)
+    fixture_ids: list[str] = []
+    order_conf_result: dict[str, Any] | None = None
+    if manifest.get("requires_order_confirmation"):
+        if bridge_client is None or not callable(getattr(bridge_client, "staging_order_confirmation_test", None)):
+            return unavailable
+        try:
+            oc_res = bridge_client.staging_order_confirmation_test(
+                work_sha256=str(deploy.get("work_sha256") or ""),
             )
+        except BridgeError as exc:
+            if exc.error_code in {"unavailable_fixture", "not_staging_environment"} or exc.status in {404, 503}:
+                return unavailable
+            return {
+                "ok": False,
+                "reason": exc.error_code or "staging_order_confirmation_failed",
+                "target_results": {"order_confirmation": {"ok": False, "error": str(exc)[:180]}},
+            }
+        if not isinstance(oc_res, dict) or not oc_res.get("ok"):
+            return {
+                "ok": False,
+                "reason": "order_confirmation_scenarios_failed",
+                "failed_scenarios": list((oc_res or {}).get("failed_scenarios") or []),
+                "target_results": {"order_confirmation": oc_res},
+            }
+        if not oc_res.get("cleanup_verified") or int(oc_res.get("orphans_remaining") or 0) != 0:
+            return {
+                "ok": False,
+                "reason": "synthetic_order_cleanup_incomplete",
+                "target_results": {"order_confirmation": oc_res},
+            }
+        if not oc_res.get("mail_blocked") or not oc_res.get("payments_blocked"):
+            return {
+                "ok": False,
+                "reason": "staging_isolation_not_enforced",
+                "target_results": {"order_confirmation": oc_res},
+            }
+        fixture_ids.append("staging_synthetic_order_confirmation")
+        order_conf_result = oc_res
 
     html_parts: list[str] = []
-    fixture_ids: list[str] = []
     checked_targets: list[dict[str, str]] = []
+    target_results: dict[str, Any] = {}
+    if order_conf_result is not None:
+        target_results["order_confirmation"] = {
+            "ok": True,
+            "active_template": order_conf_result.get("active_template"),
+            "template_kind": order_conf_result.get("template_kind"),
+            "scenarios_passed": len(order_conf_result.get("scenarios") or {}),
+            "cleanup_verified": True,
+        }
     try:
         for check in checks:
             fetched = fetch_live_html(site, str(check["path"]), use_cache=False)
@@ -282,7 +379,6 @@ def _read_staging_render(
             if final.scheme != "https" or final.netloc != origin.netloc:
                 return {"ok": False, "reason": "staging_target_mismatch"}
             if _norm_url_path(final.path) != _norm_url_path(str(check["path"])):
-                # Unexpected redirect (login, home, wrong page): not the target.
                 return {"ok": False, "reason": "staging_target_redirect"}
             if fetched.get("status") != 200 or not html.strip():
                 return {"ok": False, "reason": "staging_target_mismatch"}
@@ -298,6 +394,8 @@ def _read_staging_render(
             checked_targets.append(
                 {"path": str(check["path"]), "target_id": str(check["target_id"])}
             )
+            t_key = str(check["fixture"])
+            target_results[t_key] = {"ok": True, "path": str(check["path"])}
     except (ReviewError, OSError, ValueError, RuntimeError):
         return unavailable
     target_ids = [t["target_id"] for t in checked_targets if t["target_id"]]
@@ -306,6 +404,9 @@ def _read_staging_render(
         "fixture_ids": fixture_ids,
         "target_ids": target_ids,
         "checked_targets": checked_targets,
+        "verification_manifest": manifest,
+        "target_results": target_results,
+        "order_confirmation": order_conf_result,
         "render_sha256": hashlib.sha256("\n".join(html_parts).encode("utf-8")).hexdigest(),
     }
 
@@ -362,7 +463,6 @@ def _load_staging_observation(
         return None, "staging_observation_site_mismatch"
     return raw, ""
 
-_PRICE_NUM_RE = re.compile(r"\d+(?:[.,]\d{1,2})?")
 _ALLOWED_PAGE_STATUSES = frozenset({"draft", "publish", "private"})
 _PROMOTION_LOCK_TIMEOUT_S = 120.0
 _PARTIAL_BLOCKED = "blocked"
@@ -476,22 +576,22 @@ def _promotion_partial_block(plan: dict[str, Any], *, plan_id: str, site_id: str
     )
 
 
-def _normalize_price(raw: Any) -> str:
-    text = str(raw or "").strip().replace(" ", "").replace("\u00a0", "")
-    match = _PRICE_NUM_RE.search(text)
-    if not match:
-        return ""
-    return match.group(0).replace(",", ".")
-
-
-def _extract_woo_product_updates(raw_edits: dict[str, Any]) -> list[dict[str, Any]]:
-    """Normalize ``work/product_edits.json`` into a list of WooCommerce REST update specs."""
+def _extract_woo_product_updates(
+    raw_edits: dict[str, Any],
+    *,
+    currency: str = "",
+) -> list[dict[str, Any]]:
+    """Normalize and strictly validate ``work/product_edits.json`` into WooCommerce REST specs."""
     rows: list[dict[str, Any]] = []
     if isinstance(raw_edits.get("products"), list):
         candidates = [item for item in raw_edits["products"] if isinstance(item, dict)]
     else:
         candidates = [raw_edits]
+    root_allow_zero = bool(raw_edits.get("allow_zero_price", False))
+    root_confirm_large = bool(raw_edits.get("confirm_large_price_change", False))
     for item in candidates:
+        item_allow_zero = bool(item.get("allow_zero_price", root_allow_zero))
+        item_confirm_large = bool(item.get("confirm_large_price_change", root_confirm_large))
         fields: dict[str, Any] = {}
         if item.get("name") is not None:
             fields["name"] = str(item["name"])
@@ -501,25 +601,26 @@ def _extract_woo_product_updates(raw_edits: dict[str, Any]) -> list[dict[str, An
             fields["description"] = str(item["description"])
         if item.get("short_description") is not None:
             fields["short_description"] = str(item["short_description"])
-        if item.get("regular_price") is not None:
-            norm = _normalize_price(item["regular_price"])
-            if norm:
-                fields["regular_price"] = norm
-        if item.get("sale_price") is not None:
-            if str(item["sale_price"]).strip() == "":
-                fields["sale_price"] = ""
-            else:
-                norm_sale = _normalize_price(item["sale_price"])
-                if norm_sale:
-                    fields["sale_price"] = norm_sale
-        if item.get("stock_quantity") is not None:
-            raw_qty = item["stock_quantity"]
-            if isinstance(raw_qty, bool):
-                raise ValueError("stock_quantity must be an integer")
-            qty = int(raw_qty)
-            if qty < 0 or qty > 999999:
-                raise ValueError("stock_quantity out of range")
-            fields["stock_quantity"] = qty
+        if "regular_price" in item and item.get("regular_price") is not None:
+            _, norm_reg = parse_commercial_price(
+                item["regular_price"],
+                field_name="regular_price",
+                currency=currency,
+                allow_empty=False,
+                allow_zero=item_allow_zero,
+            )
+            fields["regular_price"] = norm_reg
+        if "sale_price" in item and item.get("sale_price") is not None:
+            _, norm_sale = parse_commercial_price(
+                item["sale_price"],
+                field_name="sale_price",
+                currency=currency,
+                allow_empty=True,
+                allow_zero=item_allow_zero,
+            )
+            fields["sale_price"] = norm_sale
+        if "stock_quantity" in item and item.get("stock_quantity") is not None:
+            fields["stock_quantity"] = parse_stock_quantity(item["stock_quantity"])
         if item.get("stock_status") is not None:
             fields["stock_status"] = str(item["stock_status"])
         if item.get("status") is not None:
@@ -536,6 +637,8 @@ def _extract_woo_product_updates(raw_edits: dict[str, Any]) -> list[dict[str, An
                 "expected_slug": str(item.get("expected_slug") or "").strip(),
                 "expected_name": str(item.get("expected_name") or "").strip(),
                 "expected_before_sha256": str(item.get("expected_before_sha256") or "").strip(),
+                "allow_zero_price": item_allow_zero,
+                "confirm_large_price_change": item_confirm_large,
                 "fields": fields,
             }
         )
@@ -591,8 +694,9 @@ def _validate_product_edits(
     raw_edits: dict[str, Any],
     *,
     workspace_files: dict[str, str] | None = None,
+    currency: str = "",
 ) -> tuple[list[dict[str, Any]] | None, WpOpsResult | None]:
-    """Validate PII, deploy-coverage, commercial price clarity, and Woo REST specs before mutation."""
+    """Validate PII, deploy-coverage, commercial price clarity, and duplicate conflicts before mutation."""
     from ecom_ops.wp_ops.woo_dev_engine import analyze_product_edits_coverage
 
     if contains_real_pii(raw_edits):
@@ -602,7 +706,18 @@ def _validate_product_edits(
             executed=False,
         )
     try:
-        specs = _extract_woo_product_updates(raw_edits)
+        specs = _extract_woo_product_updates(raw_edits, currency=currency)
+        if specs:
+            specs = deduplicate_and_check_product_specs(specs)
+    except CommercialValidationError as exc:
+        err_cls = "InvalidProductEdits" if exc.error_class == "InvalidStockQuantity" else exc.error_class
+        return None, fail_result(
+            err_cls,
+            exc.message,
+            executed=False,
+            field=exc.field,
+            validation_error_class=exc.error_class,
+        )
     except (ValueError, TypeError):
         return None, fail_result(
             "InvalidProductEdits",
@@ -776,6 +891,62 @@ def _compute_manifest_parity(
         "changed_files": changed,
         "truncated": bool(prod_manifest.get("truncated") or staging_manifest.get("truncated")),
     }
+
+
+def _normalize_page_for_verify(obj: Any) -> dict[str, Any]:
+    if not isinstance(obj, dict):
+        return {}
+    out = dict(obj)
+    for k in ("title", "content"):
+        v = obj.get(k)
+        if isinstance(v, dict):
+            out[k] = str(v.get("raw") if v.get("raw") is not None else v.get("rendered", ""))
+    if "page_template" not in out and "template" in out:
+        out["page_template"] = str(out.get("template") or "")
+    if "page_id" not in out and "id" in out:
+        out["page_id"] = out.get("id")
+    return out
+
+
+def _compare_preserved_fields(
+    preserved_snapshot: dict[str, Any] | None,
+    expected_after: dict[str, Any] | None,
+    actual_prod: dict[str, Any],
+) -> list[str]:
+    if not isinstance(preserved_snapshot, dict) or not preserved_snapshot:
+        return []
+    edited_keys = set(expected_after.keys()) if isinstance(expected_after, dict) else set()
+    drifts: list[str] = []
+    for key, exp_val in preserved_snapshot.items():
+        if key in edited_keys:
+            continue
+        act_val = actual_prod.get(key)
+        if key in {"regular_price", "sale_price"}:
+            exp_s = str(exp_val if exp_val is not None else "").strip()
+            act_s = str(act_val if act_val is not None else "").strip()
+            if exp_s == act_s:
+                continue
+            try:
+                if exp_s and act_s and (
+                    parse_commercial_price(exp_s, allow_empty=True, allow_zero=True)[0]
+                    == parse_commercial_price(act_s, allow_empty=True, allow_zero=True)[0]
+                ):
+                    continue
+            except CommercialValidationError:
+                pass
+            drifts.append(f"{key} ({exp_s!r} -> {act_s!r})")
+        elif key == "stock_quantity":
+            if exp_val == act_val or (exp_val is None and act_val in (None, "")):
+                continue
+            if str(exp_val).strip() == str(act_val if act_val is not None else "").strip():
+                continue
+            drifts.append(f"{key} ({exp_val!r} -> {act_val!r})")
+        else:
+            exp_s = str(exp_val if exp_val is not None else "").strip()
+            act_s = str(act_val if act_val is not None else "").strip()
+            if exp_s != act_s:
+                drifts.append(f"{key} ({exp_s!r} -> {act_s!r})")
+    return drifts
 
 
 def _collect_bridge_readback_verification(
@@ -1296,6 +1467,7 @@ class StagingPromotionService:
         allow_status_downgrade: bool,
         pinned_before_sha256: str,
         bridge_client: WpBridgeClient | None,
+        wp_client: Any = None,
     ) -> tuple[dict[str, Any] | None, WpOpsResult | None]:
         """Inspect target page via dry-run and enforce create/update/downgrade/drift locks."""
         target_mode = str(draft_data.get("target_mode") or "create_new").strip().lower()
@@ -1312,6 +1484,25 @@ class StagingPromotionService:
         clear_tpl = bool(draft_data.get("clear_page_template", False))
 
         if bridge_client is None or not isinstance(bridge_client, WpBridgeClient):
+            resolved_pid = target_pid
+            if target_mode == "update_existing" and not resolved_pid:
+                if wp_client is not None and callable(getattr(wp_client, "list_pages", None)):
+                    try:
+                        matched_pages = wp_client.list_pages(slug=effective_slug, per_page=5) or []
+                        for mp in matched_pages:
+                            mp_id = int(getattr(mp, "id", None) or (mp.get("id") if isinstance(mp, dict) else 0) or 0)
+                            if mp_id > 0:
+                                resolved_pid = mp_id
+                                break
+                    except Exception as exc:
+                        _LOG.debug("WP REST update_existing slug lookup failed: %s", type(exc).__name__)
+                if not resolved_pid:
+                    return None, fail_result(
+                        "PageNotFound",
+                        f"Målsida '/{effective_slug}/' hittades inte på {target_site.id} för target_mode='update_existing'.",
+                        executed=False,
+                        live_calls=not is_mock_mode(),
+                    )
             send_css: str | None = (
                 draft_data["page_css"] if (draft_data.get("page_css") or clear_css or not preserve_meta) else None
             )
@@ -1322,9 +1513,9 @@ class StagingPromotionService:
             )
             return {
                 "effective_slug": effective_slug,
-                "target_page_id": target_pid,
-                "action": "update" if target_pid else "create",
-                "mode": "upsert",
+                "target_page_id": resolved_pid,
+                "action": "update" if resolved_pid else "create",
+                "mode": "update_only" if resolved_pid else "upsert",
                 "expected_before_sha256": explicit_before_sha,
                 "before_sha256": explicit_before_sha,
                 "page_css": send_css,
@@ -1402,31 +1593,32 @@ class StagingPromotionService:
             before_status = str(before_obj.get("status") or before_obj.get("post_status") or "").strip().lower()
             current_before_sha = str(dry_res.get("before_sha256") or "").strip().lower()
 
-        if (
-            target_mode == "create_new"
-            or (target_mode == "auto" and before_status == "publish")
-        ) and existing_page_id is None and action == "update":
+        mode_err = resolve_page_target_mode(
+            target_mode=target_mode,
+            action=action,
+            existing_page_id=existing_page_id,
+            found_pid=found_pid,
+            before_status=before_status,
+            effective_slug=effective_slug,
+            site_id=target_site.id,
+            requested_page_id=int(target_pid) if target_pid else None,
+            current_before_sha=current_before_sha,
+        )
+        if mode_err is not None:
+            err_cls, err_msg = mode_err
+            extra_kw: dict[str, Any] = {}
+            if err_cls == "PageSlugConflict":
+                extra_kw = {
+                    "existing_page_id": found_pid,
+                    "existing_status": before_status,
+                    "before_sha256": current_before_sha,
+                }
             return None, fail_result(
-                "PageSlugConflict",
-                (
-                    f"Sidan '/{effective_slug}/' finns redan på {target_site.id} "
-                    f"(ID #{found_pid or '?'}, status={before_status or 'okänd'}). "
-                    "Skapande av ny sida får inte skriva över en befintlig sida — använd "
-                    "target_mode='update_existing' med expected_before_sha256 eller target_mode='review_copy'."
-                ),
+                err_cls,
+                err_msg,
                 executed=False,
                 live_calls=bridge_client.is_live,
-                existing_page_id=found_pid,
-                existing_status=before_status,
-                before_sha256=current_before_sha,
-            )
-
-        if target_mode == "update_existing" and existing_page_id is None and action == "create" and target_pid:
-            return None, fail_result(
-                "PageNotFound",
-                f"Målsida #{target_pid} hittades inte på {target_site.id} för target_mode='update_existing'.",
-                executed=False,
-                live_calls=bridge_client.is_live,
+                **extra_kw,
             )
 
         if action == "update" and before_status == "publish" and status != "publish" and not effective_allow_downgrade:
@@ -1519,6 +1711,7 @@ class StagingPromotionService:
                 allow_status_downgrade=allow_status_downgrade,
                 pinned_before_sha256=pinned_before_sha256,
                 bridge_client=bridge_client,
+                wp_client=wp_client,
             )
             if pre_err is not None or page_ctx is None:
                 return None, pre_err
@@ -2306,9 +2499,10 @@ class StagingPromotionService:
         staging_identities: list[dict[str, Any]] | None = None,
         prior_baselines: dict[str, str] | None = None,
     ) -> tuple[list[dict[str, Any]] | None, WpOpsResult | None]:
-        """Validate all products in a batch (resolution, complete snapshots, identity, drift) before writing."""
+        """Validate all products in a batch (resolution, complete snapshots, identity, commercial diff, drift) before writing."""
         live_calls = not is_mock_mode()
         ident_list = [row for row in (staging_identities or []) if isinstance(row, dict)]
+        site_currency = _site_currency_code(target_site)
         prepared: list[dict[str, Any]] = []
         for spec in specs:
             pid = self._resolve_product_id(woo, spec)
@@ -2354,84 +2548,53 @@ class StagingPromotionService:
                     live_calls=live_calls,
                 )
 
-            actual_slug = str(before_prod.get("slug") or "").strip().lower()
-            actual_sku = str(before_prod.get("sku") or "").strip().lower()
-            exp_sku = str(spec.get("sku") or "").strip().lower()
-            path_slug = str(spec.get("product_path") or "").strip().strip("/").rsplit("/", 1)[-1].lower()
-            exp_slug = str(spec.get("expected_slug") or "").strip().lower() or path_slug
-
-            if require_staging_identity:
-                matches: list[dict[str, Any]] = []
-                for row in ident_list:
-                    r_pid = str(row.get("product_id") or "").strip()
-                    r_sku = str(row.get("sku") or "").strip().lower()
-                    r_slug = str(row.get("slug") or "").strip().lower()
-                    if (
-                        r_pid == pid
-                        or (actual_sku and r_sku and r_sku == actual_sku)
-                        or (actual_slug and r_slug and r_slug == actual_slug)
-                    ):
-                        matches.append(row)
-                if not matches:
-                    return None, fail_result(
-                        "ProductIdentityMissing",
-                        f"Produkt #{pid} saknar kopplat godkänt staging-underlag — promotion nekas.",
-                        executed=False,
-                        live_calls=live_calls,
-                    )
-                if len(matches) > 1:
-                    return None, fail_result(
-                        "ProductIdentityAmbiguous",
-                        f"Produkt #{pid} matchar flera godkända staging-poster — promotion nekas.",
-                        executed=False,
-                        live_calls=live_calls,
-                    )
-                stg_row = matches[0]
-                stg_slug = str(stg_row.get("slug") or "").strip().lower()
-                stg_sku = str(stg_row.get("sku") or "").strip().lower()
-                if not (stg_slug or stg_sku) or not (actual_slug or actual_sku):
-                    return None, fail_result(
-                        "ProductIdentityMissing",
-                        f"Produkt #{pid} saknar obligatorisk produktidentitet (slug/SKU) i staging eller produktion — promotion nekas.",
-                        executed=False,
-                        live_calls=live_calls,
-                    )
-                if stg_slug and actual_slug != stg_slug:
-                    return None, fail_result(
-                        "ProductIdentityMismatch",
-                        f"Produkt #{pid} på {target_site.id} har slug '{actual_slug}' men staging hade '{stg_slug}'.",
-                        executed=False,
-                        live_calls=live_calls,
-                    )
-                if stg_sku and actual_sku != stg_sku:
-                    return None, fail_result(
-                        "ProductIdentityMismatch",
-                        f"Produkt #{pid} på {target_site.id} har SKU '{actual_sku}' men staging hade '{stg_sku}'.",
-                        executed=False,
-                        live_calls=live_calls,
-                    )
-
-            if exp_slug and actual_slug and actual_slug != exp_slug and str(spec["fields"].get("slug") or "").lower() != actual_slug:
+            resolved_identity, id_err = resolve_product_target(
+                spec=spec,
+                current_product=before_prod,
+                site_id=target_site.id,
+                pid=pid,
+                staging_identities=ident_list,
+                require_staging_identity=require_staging_identity,
+            )
+            if id_err is not None or resolved_identity is None:
+                err_cls, err_msg = id_err or ("ProductIdentityMismatch", f"Produkt #{pid} identitetskontroll misslyckades.")
                 return None, fail_result(
-                    "ProductIdentityMismatch",
-                    f"Produkt #{pid} ({actual_slug}) matchar inte förväntad produktsökväg ({exp_slug}).",
-                    executed=False,
-                    live_calls=live_calls,
-                )
-            if exp_sku and actual_sku != exp_sku:
-                return None, fail_result(
-                    "ProductIdentityMismatch",
-                    f"Produkt #{pid} SKU '{actual_sku}' matchar inte förväntat SKU '{exp_sku}'.",
+                    err_cls,
+                    err_msg,
                     executed=False,
                     live_calls=live_calls,
                 )
 
-            before_core = {k: before_prod.get(k) for k in field_keys}
-            before_fields_sha256 = hashlib.sha256(
-                json.dumps(before_core, sort_keys=True, ensure_ascii=False).encode("utf-8")
-            ).hexdigest()
+            actual_slug = str(resolved_identity["actual_slug"])
+            actual_sku = str(resolved_identity["actual_sku"])
+            stg_row = resolved_identity.get("staging_row")
 
-            if require_staging_identity:
+            try:
+                price_diff = validate_commercial_change(
+                    before_product=before_prod,
+                    proposed_fields=spec["fields"],
+                    currency=site_currency,
+                    allow_zero_price=bool(spec.get("allow_zero_price", False)),
+                    confirm_large_price_change=bool(spec.get("confirm_large_price_change", False)),
+                )
+            except CommercialValidationError as exc:
+                return None, fail_result(
+                    exc.error_class,
+                    exc.message,
+                    executed=False,
+                    field=exc.field,
+                    live_calls=live_calls,
+                )
+
+            before_fields_sha256 = canonical_product_fields_sha256(before_prod, field_keys)
+            preserve_keys = default_preserved_product_fields(field_keys)
+            preserved_snapshot = {
+                pk: before_prod.get(pk)
+                for pk in preserve_keys
+                if pk in before_prod and before_prod.get(pk) is not None
+            }
+
+            if require_staging_identity and isinstance(stg_row, dict):
                 stg_base_sha = str(
                     stg_row.get("baseline_before_fields_sha256")
                     or stg_row.get("before_fields_sha256")
@@ -2471,6 +2634,9 @@ class StagingPromotionService:
                     "actual_sku": actual_sku,
                     "before_fields_sha256": before_fields_sha256,
                     "baseline_sha": (prior_baselines or {}).get(pid) or before_fields_sha256,
+                    "price_diff": price_diff,
+                    "preserve_fields": list(preserve_keys),
+                    "preserved_snapshot": preserved_snapshot,
                 }
             )
         return prepared, None
@@ -2488,6 +2654,7 @@ class StagingPromotionService:
         woo_client: Any,
         specs: list[dict[str, Any]] | None = None,
         resolved_woo: Any = None,
+        bridge_client: WpBridgeClient | None = None,
         batch_id: str | None = None,
         staging_identities: list[dict[str, Any]] | None = None,
         prior_baselines: dict[str, str] | None = None,
@@ -2495,7 +2662,7 @@ class StagingPromotionService:
         require_staging_identity: bool = False,
     ) -> tuple[list[dict[str, Any]], WpOpsResult | None]:
         if specs is None and preflight_items is None:
-            specs, val_err = _validate_product_edits(raw_edits)
+            specs, val_err = _validate_product_edits(raw_edits, currency=_site_currency_code(target_site))
             if val_err is not None or specs is None:
                 return [], val_err or fail_result(
                     "InvalidProductEdits",
@@ -2532,6 +2699,15 @@ class StagingPromotionService:
                 return [], pre_err
 
         live_calls = not is_mock_mode()
+        bridge_caps: set[str] = set()
+        if bridge_client is not None and not is_mock_mode() and callable(getattr(bridge_client, "health", None)):
+            try:
+                bh = bridge_client.health()
+                if isinstance(bh, dict):
+                    bridge_caps = {str(c) for c in (bh.get("capabilities") or []) if str(c)}
+            except Exception:
+                bridge_caps = set()
+
         applied_rows: list[dict[str, Any]] = []
         for item in items:
             spec = item["spec"]
@@ -2543,6 +2719,9 @@ class StagingPromotionService:
             actual_sku = str(item["actual_sku"])
             before_fields_sha256 = str(item["before_fields_sha256"])
             baseline_sha = str(item["baseline_sha"])
+            price_diff = dict(item.get("price_diff") or {})
+            preserve_fields = list(item.get("preserve_fields") or [])
+            preserved_snapshot = dict(item.get("preserved_snapshot") or {})
 
             try:
                 prep_row = self.ledger.prepare_change(
@@ -2564,6 +2743,9 @@ class StagingPromotionService:
                         "sku": actual_sku,
                         "before_fields_sha256": before_fields_sha256,
                         "fields": field_keys,
+                        "preserve_fields": preserve_fields,
+                        "preserved_snapshot": preserved_snapshot,
+                        "price_diff": price_diff,
                         "intended_after": dict(spec["fields"]),
                     },
                 )
@@ -2580,11 +2762,22 @@ class StagingPromotionService:
             reconciled_after_exc = False
             readback_prod: Any = None
             rb_res = None
+            op_id = f"op-{change_id or uuid.uuid4().hex[:12]}"
+            use_bridge_cas = bool(
+                bridge_client is not None
+                and callable(getattr(bridge_client, "conditional_update_product", None))
+                and (
+                    ("products_conditional_update" in bridge_caps)
+                    or (
+                        is_mock_mode()
+                        and pid.isdigit()
+                        and int(pid) in getattr(getattr(bridge_client, "transport", None), "products_store", {})
+                    )
+                )
+            )
             try:
-                write_kwargs: dict[str, Any] = {}
-                if "sale_price" in spec["fields"] and str(spec["fields"].get("sale_price") or "").strip():
-                    # Choose the call signature BEFORE writing: retrying a mutating call after
-                    # TypeError could double-write if the error was raised after the request was sent.
+                has_sale_write = "sale_price" in spec["fields"] and str(spec["fields"].get("sale_price") or "").strip()
+                if has_sale_write and not use_bridge_cas:
                     if not accepts_kwarg(woo.update_product, "allow_sale_price_write"):
                         return applied_rows, fail_result(
                             "SalePriceWriteUnsupported",
@@ -2593,9 +2786,139 @@ class StagingPromotionService:
                             executed=bool(applied_rows),
                             live_calls=live_calls,
                         )
-                    write_kwargs["allow_sale_price_write"] = True
-                woo.update_product(pid, spec["fields"], **write_kwargs)
+                if use_bridge_cas and bridge_client is not None:
+                    cas_res = bridge_client.conditional_update_product(
+                        product_id=int(pid),
+                        fields=spec["fields"],
+                        expected_before_fields_sha256=before_fields_sha256,
+                        operation_id=op_id,
+                        expected_sku=actual_sku,
+                        expected_name=str(spec.get("expected_name") or ""),
+                        expected_slug=actual_slug,
+                        allow_sale_price_write=bool(has_sale_write),
+                        preserve_fields=preserve_fields,
+                    )
+                    if isinstance(cas_res, dict) and isinstance(cas_res.get("product"), dict):
+                        readback_prod = dict(cas_res["product"])
+                else:
+                    # Immediate pre-write CAS check before WooCommerce write (P0-2)
+                    try:
+                        live_pre = woo.get_product(pid)
+                    except Exception as pre_exc:
+                        if change_id:
+                            self.ledger.finalize_change(
+                                target_site.id,
+                                change_id,
+                                status="write_failed",
+                                verification_status="write_failed",
+                                metadata_updates={"write_accepted": False, "error_class": type(pre_exc).__name__},
+                            )
+                        return applied_rows, fail_result(
+                            "SnapshotFailed",
+                            f"Kunde inte bekräfta produktens tillstånd före skrivning (#{pid}): {type(pre_exc).__name__}",
+                            executed=bool(applied_rows),
+                            failed_product_id=pid,
+                            live_calls=live_calls,
+                        )
+                    live_pre_sha = canonical_product_fields_sha256(live_pre, field_keys)
+                    if live_pre_sha != before_fields_sha256:
+                        if change_id:
+                            self.ledger.finalize_change(
+                                target_site.id,
+                                change_id,
+                                status="write_failed",
+                                verification_status="write_failed",
+                                metadata_updates={
+                                    "write_accepted": False,
+                                    "error_class": "ProductConcurrentConflict",
+                                    "actual_before_fields_sha256": live_pre_sha,
+                                },
+                            )
+                        return applied_rows, fail_result(
+                            "ProductConcurrentConflict",
+                            (
+                                f"Samtidig ändring upptäcktes på produkt #{pid} ({target_site.id}) mellan "
+                                "förkontroll och skrivning — uppdateringen stoppades utan att skriva över data."
+                            ),
+                            executed=bool(applied_rows),
+                            failed_product_id=pid,
+                            expected_before_fields_sha256=before_fields_sha256,
+                            actual_before_fields_sha256=live_pre_sha,
+                            live_calls=live_calls,
+                        )
+                    write_kwargs: dict[str, Any] = {}
+                    if has_sale_write:
+                        write_kwargs["allow_sale_price_write"] = True
+                    if accepts_kwarg(woo.update_product, "expected_before_fields_sha256"):
+                        write_kwargs["expected_before_fields_sha256"] = before_fields_sha256
+                    if accepts_kwarg(woo.update_product, "operation_id"):
+                        write_kwargs["operation_id"] = op_id
+                    woo.update_product(pid, spec["fields"], **write_kwargs)
+            except BridgeError as bexc:
+                err_c = str(bexc.error_code or "BridgeProductUpdateFailed")
+                is_conflict = err_c in {"product_concurrent_conflict", "product_identity_mismatch", "operation_id_conflict"} or bexc.status == 409
+                if is_conflict or is_definitive_write_rejection(bexc):
+                    mapped_cls = "ProductConcurrentConflict" if err_c == "product_concurrent_conflict" else ("ProductIdentityMismatch" if err_c == "product_identity_mismatch" else err_c)
+                    if change_id:
+                        self.ledger.finalize_change(
+                            target_site.id,
+                            change_id,
+                            status="write_failed",
+                            verification_status="write_failed",
+                            metadata_updates={"write_accepted": False, "error_class": mapped_cls},
+                        )
+                    return applied_rows, fail_result(
+                        mapped_cls,
+                        str(bexc)[:180],
+                        executed=bool(applied_rows),
+                        failed_product_id=pid,
+                        failed_change_id=change_id,
+                        live_calls=live_calls,
+                    )
+                if change_id:
+                    self.ledger.finalize_change(
+                        target_site.id,
+                        change_id,
+                        status="write_outcome_unknown",
+                        after_data={"id": pid, "write_error": err_c},
+                        verification_status="write_outcome_unknown",
+                        metadata_updates={
+                            "write_accepted": None,
+                            "write_outcome_unknown": True,
+                            "manual_review_required": True,
+                            "rollback_required": True,
+                            "error_class": err_c,
+                        },
+                    )
+                return applied_rows, fail_result(
+                    "WriteOutcomeUnknown",
+                    f"Utfallet av villkorad Bridge-skrivning för produkt #{pid} är okänt ({err_c}). Change Vault-ID: {change_id}.",
+                    executed=True,
+                    change_id=change_id,
+                    failed_product_id=pid,
+                    failed_change_id=change_id,
+                    verification_status="write_outcome_unknown",
+                    rollback_required=True,
+                    live_calls=live_calls,
+                )
             except Exception as exc:
+                if "Concurrent product conflict" in str(exc):
+                    if change_id:
+                        self.ledger.finalize_change(
+                            target_site.id,
+                            change_id,
+                            status="write_failed",
+                            verification_status="write_failed",
+                            metadata_updates={"write_accepted": False, "error_class": "ProductConcurrentConflict"},
+                        )
+                    return applied_rows, fail_result(
+                        "ProductConcurrentConflict",
+                        str(exc)[:180],
+                        executed=bool(applied_rows),
+                        failed_product_id=pid,
+                        failed_change_id=change_id,
+                        live_calls=live_calls,
+                    )
                 outcome_kind, rec_res, rec_curr = reconcile_product_write_exception(
                     exc=exc,
                     expected_fields=spec["fields"],
@@ -2690,7 +3013,7 @@ class StagingPromotionService:
                         live_calls=live_calls,
                     )
 
-            if not reconciled_after_exc:
+            if not reconciled_after_exc and readback_prod is None:
                 rb_err: Exception | None = None
                 try:
                     candidate_rb = woo.get_product(pid)
@@ -2702,11 +3025,24 @@ class StagingPromotionService:
                 rb_res = verify_independent_product_readback(
                     spec["fields"], readback_prod, readback_error=rb_err
                 )
+            elif not reconciled_after_exc and readback_prod is not None:
+                rb_err = None
+                rb_res = verify_independent_product_readback(
+                    spec["fields"], readback_prod, readback_error=None
+                )
             verified_src = readback_prod if isinstance(readback_prod, dict) and readback_prod else {}
             observed_after = (
                 {k: verified_src.get(k) for k in field_keys}
                 if verified_src
                 else {"readback_error": "EmptyReadback" if reconciled_after_exc else (type(rb_err).__name__ if rb_err else "EmptyReadback")}
+            )
+            verified_slug = str(
+                verified_src.get("slug") or spec["fields"].get("slug") or actual_slug
+            ).strip().lower()
+            perm_info = resolve_product_permalink(
+                verified_src,
+                site_canonical_url=target_site.canonical_url,
+                fallback_slug=verified_slug,
             )
             if not reconciled_after_exc and change_id:
                 self.ledger.finalize_change(
@@ -2717,6 +3053,9 @@ class StagingPromotionService:
                     verification_status=rb_res.status,
                     metadata_updates={
                         "write_accepted": True,
+                        "slug": verified_slug,
+                        "previous_slug": actual_slug,
+                        "permalink": perm_info.get("permalink") or "",
                         "mismatches": list(rb_res.mismatches),
                         "rollback_required": not rb_res.verified,
                         "error_class": rb_res.error_class or "",
@@ -2727,10 +3066,17 @@ class StagingPromotionService:
                 "product_id": pid,
                 "change_id": change_id,
                 "batch_id": batch_id or "",
-                "slug": actual_slug,
+                "slug": verified_slug,
+                "previous_slug": actual_slug,
+                "permalink": str(perm_info.get("permalink") or ""),
+                "permalink_path": str(perm_info.get("path") or ""),
+                "permalink_host_mismatch": bool(perm_info.get("host_mismatch")),
                 "sku": actual_sku,
                 "name": str(verified_src.get("name") or before_prod.get("name") or pid),
                 "fields": field_keys,
+                "preserve_fields": preserve_fields,
+                "preserved_snapshot": preserved_snapshot,
+                "price_diff": price_diff,
                 "before_subset": before_subset,
                 "before_fields_sha256": before_fields_sha256,
                 "baseline_before_fields_sha256": baseline_sha,
@@ -2921,6 +3267,7 @@ class StagingPromotionService:
         actor: str,
         component_kind: str = "",
         component_slug: str = "",
+        compare_parity: bool = False,
         bridge_client: WpBridgeClient | None = None,
         prod_bridge_client: WpBridgeClient | None = None,
     ) -> WpOpsResult:
@@ -3088,6 +3435,19 @@ class StagingPromotionService:
             if len(active_plan_statuses_sv) >= 5:
                 break
 
+        environment_parity: dict[str, Any] | None = None
+        if compare_parity and prod_site is not None and staging_site is not None:
+            environment_parity = self._build_environment_parity(
+                prod_site=prod_site,
+                staging_site=staging_site,
+                prod_bc=prod_bc,
+                stg_bc=stg_bc,
+                component_kind=clean_kind,
+                component_slug=clean_slug,
+            )
+            if environment_parity.get("live_calls"):
+                live_calls = True
+
         return ok_result(
             "Staging-status hämtad.",
             site_id=site.id,
@@ -3110,6 +3470,7 @@ class StagingPromotionService:
             staging_safety=safety_payload,
             safety_error=safety_error,
             parity=parity,
+            environment_parity=environment_parity,
             pending_staging_review=pending_review,
             ready_for_promotion=ready_promote,
             recent_deployed=recent_deployed,
@@ -3324,7 +3685,9 @@ class StagingPromotionService:
                 from ecom_ops.wp_ops.woo_dev_engine import analyze_product_edits_coverage
 
                 product_specs, prod_val_err = _validate_product_edits(
-                    product_edits, workspace_files=workspace_code_files
+                    product_edits,
+                    workspace_files=workspace_code_files,
+                    currency=_site_currency_code(target_staging),
                 )
                 if prod_val_err is not None:
                     return prod_val_err
@@ -3723,6 +4086,7 @@ class StagingPromotionService:
                     batch_id=batch_id,
                     prior_baselines=prior_stg_product_baselines,
                     preflight_items=preflight_products,
+                    bridge_client=stg_bc,
                 )
                 seen_pids: set[str] = set()
                 for row in prod_rows:
@@ -4363,6 +4727,7 @@ class StagingPromotionService:
         publish_page: bool = False,
         allow_status_downgrade: bool = False,
         confirm_global_scope: bool = False,
+        confirm_large_price_change: bool = False,
         require_acceptance_criteria: bool | None = None,
         bridge_client: WpBridgeClient | None = None,
         deploy_transport: Any = None,
@@ -4564,7 +4929,9 @@ class StagingPromotionService:
                 from ecom_ops.wp_ops.woo_dev_engine import analyze_product_edits_coverage
 
                 product_specs, prod_val_err = _validate_product_edits(
-                    product_edits, workspace_files=workspace_code_files
+                    product_edits,
+                    workspace_files=workspace_code_files,
+                    currency=_site_currency_code(prod_site),
                 )
                 if prod_val_err is not None:
                     return prod_val_err
@@ -4658,6 +5025,29 @@ class StagingPromotionService:
                 )
                 if pf_prod_err is not None or preflight_prod_items is None:
                     return pf_prod_err
+                large_price_deltas = [
+                    {
+                        "product_id": pf["pid"],
+                        **dict(pf.get("price_diff") or {}),
+                    }
+                    for pf in preflight_prod_items
+                    if isinstance(pf.get("price_diff"), dict)
+                    and pf["price_diff"].get("requires_large_price_confirmation")
+                ]
+                if large_price_deltas and not confirm_large_price_change:
+                    first_lp = large_price_deltas[0]
+                    return fail_result(
+                        "LargePriceChangeConfirmationRequired",
+                        (
+                            f"Prisändring på produkt #{first_lp['product_id']} överstiger säkerhetströskeln "
+                            "och kräver uttrycklig bekräftelse (confirm_large_price_change=True)."
+                        ),
+                        executed=False,
+                        site_id=prod_site.id,
+                        plan_id=plan_id,
+                        large_price_changes=large_price_deltas,
+                        live_calls=live_calls,
+                    )
 
             # Preflight prod page draft (slug collision, status downgrade, expected_before_sha256 drift) BEFORE any production mutation!
             preflight_prod_page: dict[str, Any] | None = None
@@ -4870,6 +5260,7 @@ class StagingPromotionService:
                     "slug": str(page_info["slug"]),
                     "title": str(page_info["title"]),
                     "status": prod_page_status,
+                    "after_sha256": str(page_info.get("after_sha256") or ""),
                     "link": prod_page_url,
                     "edit_url": str(page_info["edit_url"]),
                     "pushed_at": self._now().isoformat(),
@@ -4894,6 +5285,7 @@ class StagingPromotionService:
                     staging_identities=staging_product_identities,
                     preflight_items=preflight_prod_items,
                     require_staging_identity=True,
+                    bridge_client=prod_bc,
                 )
                 seen_prod_pids: set[str] = set()
                 for row in prod_rows:
@@ -5010,8 +5402,10 @@ class StagingPromotionService:
                 "canary_ok": canary_ok,
                 "canary_results": canary_results,
                 "prod_page_id": prod_page_id,
+                "prod_page_slug": str((draft_page_record or {}).get("slug") or ""),
                 "prod_page_url": prod_page_url,
                 "prod_page_status": prod_page_status,
+                "prod_page_after_sha256": str((draft_page_record or {}).get("after_sha256") or ""),
                 "commercial_price_changes": commercial_price_changes,
                 "global_scope_components": global_scope_components,
                 "global_scope_confirmed": bool(confirm_global_scope),
@@ -5561,6 +5955,287 @@ class StagingPromotionService:
             executed=False,
         )
 
+    def _build_environment_parity(
+        self,
+        *,
+        prod_site: Site,
+        staging_site: Site,
+        prod_bc: WpBridgeClient | None,
+        stg_bc: WpBridgeClient | None,
+        prod_woo: Any = None,
+        stg_woo: Any = None,
+        component_kind: str = "",
+        component_slug: str = "",
+        product_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Compare software versions, theme, component files, and optional products across staging & prod."""
+        mismatches: list[str] = []
+        live_calls = False
+        prod_health: dict[str, Any] = {}
+        stg_health: dict[str, Any] = {}
+        if prod_bc is not None:
+            live_calls = live_calls or bool(getattr(prod_bc, "is_live", False))
+            try:
+                prod_health = dict(prod_bc.health() or {})
+            except Exception as exc:
+                mismatches.append(f"prod_bridge_health_error:{type(exc).__name__}")
+        else:
+            mismatches.append("prod_bridge_unconfigured")
+        if stg_bc is not None:
+            live_calls = live_calls or bool(getattr(stg_bc, "is_live", False))
+            try:
+                stg_health = dict(stg_bc.health() or {})
+            except Exception as exc:
+                mismatches.append(f"staging_bridge_health_error:{type(exc).__name__}")
+        else:
+            mismatches.append("staging_bridge_unconfigured")
+
+        def _extract_summary(site_obj: Site, h: dict[str, Any]) -> dict[str, str]:
+            return {
+                "site_id": site_obj.id,
+                "wp_version": str(h.get("wordpress_version") or h.get("wp_version") or site_obj.wordpress_version or ""),
+                "woo_version": str(h.get("woocommerce_version") or h.get("woo_version") or site_obj.woo_version or ""),
+                "php_version": str(h.get("php_version") or site_obj.php_version or ""),
+                "active_theme": str(h.get("active_theme") or ""),
+                "bridge_version": str(h.get("version") or ""),
+            }
+
+        p_sum = _extract_summary(prod_site, prod_health)
+        s_sum = _extract_summary(staging_site, stg_health)
+        if prod_health and stg_health:
+            for field in ("wp_version", "woo_version", "php_version", "active_theme"):
+                pv = p_sum[field]
+                sv = s_sum[field]
+                if pv and sv and pv != sv:
+                    mismatches.append(f"{field}_mismatch:{sv}!={pv}")
+
+        comp_parity: dict[str, Any] | None = None
+        if component_kind and component_slug and prod_bc is not None and stg_bc is not None:
+            try:
+                p_man = prod_bc.files_manifest(kind=component_kind, slug=component_slug)
+                s_man = stg_bc.files_manifest(kind=component_kind, slug=component_slug)
+                comp_parity = {
+                    "kind": component_kind,
+                    "slug": component_slug,
+                    **_compute_manifest_parity(p_man, s_man),
+                }
+                if not comp_parity.get("in_sync"):
+                    mismatches.append(f"component_drift:{component_kind}/{component_slug}")
+            except Exception as exc:
+                comp_parity = {"kind": component_kind, "slug": component_slug, "in_sync": None, "error": str(exc)[:160]}
+                mismatches.append(f"component_manifest_error:{type(exc).__name__}")
+
+        product_parity: list[dict[str, Any]] = []
+        clean_pids = [str(x).strip() for x in (product_ids or []) if str(x).strip()]
+        if clean_pids and prod_woo is not None and stg_woo is not None:
+            for pid in clean_pids:
+                try:
+                    p_obj = prod_woo.get_product(pid)
+                    s_obj = stg_woo.get_product(pid)
+                    diff_fields: list[str] = []
+                    for fk in ("name", "sku", "slug", "regular_price", "sale_price", "stock_status", "status"):
+                        if str(p_obj.get(fk) or "") != str(s_obj.get(fk) or ""):
+                            diff_fields.append(fk)
+                    if diff_fields:
+                        mismatches.append(f"product_parity:{pid}:{','.join(diff_fields)}")
+                    product_parity.append({"product_id": pid, "in_sync": not diff_fields, "diff_fields": diff_fields})
+                except Exception as exc:
+                    mismatches.append(f"product_parity_error:{pid}:{type(exc).__name__}")
+                    product_parity.append({"product_id": pid, "in_sync": False, "error": str(exc)[:120]})
+
+        return {
+            "in_sync": len(mismatches) == 0,
+            "mismatches": list(dict.fromkeys(mismatches)),
+            "production": p_sum,
+            "staging": s_sum,
+            "component_parity": comp_parity,
+            "product_parity": product_parity,
+            "live_calls": live_calls,
+        }
+
+    def compare_staging_production(
+        self,
+        site_id: str,
+        *,
+        actor: str,
+        component_kind: str = "",
+        component_slug: str = "",
+        bridge_client: WpBridgeClient | None = None,
+        prod_bridge_client: WpBridgeClient | None = None,
+        woo_client: Any = None,
+        prod_woo_client: Any = None,
+        product_ids: list[str] | None = None,
+    ) -> WpOpsResult:
+        """Compare environment parity between paired staging and production stores (read-only)."""
+        denied = self._require(actor, Permission.WP_OPS_READ, action="wp_staging_prod_parity")
+        if denied is not None:
+            return denied
+
+        site, prod_site, staging_site, err = self._resolve_pair(site_id)
+        if err is not None or site is None:
+            return err or fail_result("UnknownSite", "Okänd webbplats.", executed=False)
+        if prod_site is None or staging_site is None:
+            return fail_result(
+                "StagingPairNotConfigured",
+                f"Webbplats '{site.id}' saknar konfigurerat staging/produktionspar.",
+                executed=False,
+                site_id=site.id,
+            )
+
+        prod_bc = self._bridge_for(prod_site, override=prod_bridge_client)
+        stg_bc = self._bridge_for(staging_site, override=bridge_client)
+        p_woo = self._woo_for(prod_site, override=prod_woo_client) if product_ids else None
+        s_woo = self._woo_for(staging_site, override=woo_client) if product_ids else None
+        report = self._build_environment_parity(
+            prod_site=prod_site,
+            staging_site=staging_site,
+            prod_bc=prod_bc,
+            stg_bc=stg_bc,
+            prod_woo=p_woo,
+            stg_woo=s_woo,
+            component_kind=str(component_kind or "").strip().lower(),
+            component_slug=str(component_slug or "").strip(),
+            product_ids=product_ids,
+        )
+        msg = (
+            f"Miljöparitet ({staging_site.id} <-> {prod_site.id}): i synk."
+            if report["in_sync"]
+            else f"Miljöparitet ({staging_site.id} <-> {prod_site.id}): avvikelse ({', '.join(report['mismatches'][:5])})."
+        )
+        return ok_result(
+            msg,
+            site_id=site.id,
+            staging_site_id=staging_site.id,
+            production_site_id=prod_site.id,
+            in_sync=report["in_sync"],
+            mismatches=report["mismatches"],
+            parity_report=report,
+            live_calls=bool(report.get("live_calls")),
+        )
+
+    def run_staging_order_confirmation_check(
+        self,
+        site_id: str,
+        *,
+        actor: str,
+        bridge_client: WpBridgeClient | None = None,
+        cleanup: bool = True,
+        work_sha256: str = "",
+    ) -> WpOpsResult:
+        """Run the staging-only synthetic 9-scenario order-confirmation test with fail-closed cleanup."""
+        denied = self._require(
+            actor, Permission.WP_OPS_OPERATE, action="wp_staging_order_confirmation_test"
+        )
+        if denied is not None:
+            return denied
+
+        site, prod_site, staging_site, err = self._resolve_pair(site_id)
+        if err is not None or site is None:
+            return err or fail_result("UnknownSite", "Okänd webbplats.", executed=False)
+        if staging_site is None:
+            return fail_result(
+                "ProductionOrderTestRefused",
+                f"Syntetiskt ordertest vägras: '{site.id}' saknar isolerat staging-par.",
+                executed=False,
+                site_id=site.id,
+            )
+
+        stg_host = (urlparse(str(staging_site.canonical_url or "")).hostname or "").strip().lower()
+        prod_host = (
+            (urlparse(str(prod_site.canonical_url or "")).hostname or "").strip().lower()
+            if prod_site is not None
+            else ""
+        )
+        if staging_site.environment == "production" or (
+            prod_host and stg_host == prod_host and staging_site.id == (prod_site.id if prod_site else "")
+        ):
+            return fail_result(
+                "ProductionOrderTestRefused",
+                "Syntetiskt ordertest får ALDRIG köras mot produktionsmiljön.",
+                executed=False,
+                site_id=site.id,
+            )
+
+        bc = self._bridge_for(staging_site, override=bridge_client)
+        if bc is None:
+            u_reason, u_env, u_flags, u_msg = _staging_unprovisioned_details(staging_site)
+            return fail_result(
+                "StagingUnprovisioned",
+                u_msg,
+                executed=False,
+                site_id=staging_site.id,
+                unprovisioned_reason=u_reason,
+                missing_env=u_env,
+                missing_flags=u_flags,
+            )
+
+        live_called = bool(getattr(bc, "is_live", False))
+        try:
+            res = bc.staging_order_confirmation_test(
+                cleanup=cleanup,
+                work_sha256=work_sha256,
+            )
+        except BridgeError as exc:
+            err_code = str(exc.error_code or "StagingOrderTestFailed")
+            return fail_result(
+                err_code,
+                str(exc)[:220],
+                executed=False,
+                site_id=staging_site.id,
+                live_calls=live_called,
+            )
+
+        if not isinstance(res, dict):
+            return fail_result(
+                "StagingOrderTestFailed",
+                "Ogiltigt svar från staging order-confirmation-test.",
+                executed=False,
+                site_id=staging_site.id,
+                live_calls=live_called,
+            )
+        if str(res.get("environment") or "").strip().lower() != "staging":
+            return fail_result(
+                "ProductionOrderTestRefused",
+                "Bridge-svaret bekräftade inte staging-miljö.",
+                executed=False,
+                site_id=staging_site.id,
+                live_calls=live_called,
+                **res,
+            )
+        if int(res.get("orphans_remaining") or 0) != 0 or (cleanup and not res.get("cleanup_verified")):
+            return fail_result(
+                "StagingOrderTestOrphansRemaining",
+                "Syntetisk testorder städades inte upp fullständigt på staging.",
+                executed=False,
+                site_id=staging_site.id,
+                live_calls=live_called,
+                **res,
+            )
+        if not res.get("mail_blocked") or not res.get("payments_blocked"):
+            return fail_result(
+                "StagingUnsafe",
+                "Staging-isolering (mail/betalning) ej bekräftad vid syntetiskt ordertest.",
+                executed=False,
+                site_id=staging_site.id,
+                live_calls=live_called,
+                **res,
+            )
+        if not res.get("ok"):
+            return fail_result(
+                "StagingOrderTestFailed",
+                f"Order-confirmation testscenarier misslyckades ({', '.join(res.get('failed_scenarios') or [])}).",
+                executed=False,
+                site_id=staging_site.id,
+                live_calls=live_called,
+                **res,
+            )
+        return ok_result(
+            f"Syntetiskt order-confirmation test (9/9 scenarier) godkänt på {staging_site.id} utan kvarvarande testordrar.",
+            site_id=staging_site.id,
+            live_calls=live_called,
+            **res,
+        )
+
     def verify_staging_render(
         self,
         site_id: str,
@@ -5634,15 +6309,32 @@ class StagingPromotionService:
         if not origin_distinct:
             blocking.append("origin_matches_production")
 
+        bc = self._bridge_for(target_staging, bridge_client)
+        _mc_probe = plan.get("mission_contract") if isinstance(plan.get("mission_contract"), dict) else None
         if not is_mock_mode():
             # Only the paired staging origin may supply live evidence.
-            _mc_probe = plan.get("mission_contract") if isinstance(plan.get("mission_contract"), dict) else None
-            render_probe = _read_staging_render(target_staging, sd, root, mission_contract=_mc_probe)
+            render_probe = _read_staging_render(
+                target_staging,
+                sd,
+                root,
+                mission_contract=_mc_probe,
+                bridge_client=bc,
+            )
             rendered_samples = None
             fixture_ids = None
         probe = dict(render_probe) if isinstance(render_probe, dict) else {}
         samples = dict(rendered_samples) if isinstance(rendered_samples, dict) else {}
         fixtures = [str(f).strip() for f in (fixture_ids or probe.get("fixture_ids") or ["staging_synthetic_paid_order"]) if str(f).strip()]
+
+        from ecom_ops.wp_ops.mission_contract import build_verification_manifest
+
+        _v_manifest = build_verification_manifest(
+            mission_contract=_mc_probe,
+            deploy=sd,
+            changed_paths=[e[1] for e in code_ops],
+            has_page_draft=(_load_page_draft(root / "work") is not None),
+            product_results=list(sd.get("product_results") or []),
+        )
 
         no_prod_redirect = True
         redirect_url = str(probe.get("redirect_url") or "").strip()
@@ -5653,7 +6345,6 @@ class StagingPromotionService:
                 blocking.append("redirect_to_production")
 
         # Bridge health & safety check
-        bc = self._bridge_for(target_staging, bridge_client)
         reported_theme = str(probe.get("active_theme") or "").strip()
         if bc is not None:
             try:
@@ -5739,6 +6430,13 @@ class StagingPromotionService:
                         prod_blocking.append(
                             f"staging_product_mismatch:{pid}:{','.join(bad_fields)}"
                         )
+                    preserved_drifts = _compare_preserved_fields(
+                        erow.get("preserved_snapshot"), expected_after, actual_prod
+                    )
+                    if preserved_drifts:
+                        prod_blocking.append(
+                            f"staging_product_preserve_drift:{pid}:{','.join(preserved_drifts)}"
+                        )
                     fresh_rows.append(erow)
                 fresh_product_rows = fresh_rows
             product_readback = {
@@ -5790,6 +6488,13 @@ class StagingPromotionService:
             blocking.append("unchanged_default_template")
         if probe.get("ok") is False and not blocking:
             blocking.append(str(probe.get("reason") or "staging_render_probe_failed"))
+        if _v_manifest.get("requires_order_confirmation"):
+            _tr_map = probe.get("target_results") if isinstance(probe.get("target_results"), dict) else None
+            if probe.get("only_product_verified") is True or (
+                _tr_map is not None and (_tr_map.get("order_confirmation") or {}).get("ok") is not True
+            ):
+                if "order_confirmation_unverified" not in blocking:
+                    blocking.append("order_confirmation_unverified")
 
         verdict = "unavailable" if verdict_unavailable else ("passed" if not blocking else "failed")
         mc = plan.get("mission_contract") if isinstance(plan.get("mission_contract"), dict) else {}
@@ -5834,6 +6539,8 @@ class StagingPromotionService:
                     "verdict": verdict,
                     "blocking_reasons": list(dict.fromkeys(blocking)),
                     "warnings": warnings,
+                    "verification_manifest": _v_manifest,
+                    "target_results": probe.get("target_results") if isinstance(probe.get("target_results"), dict) else None,
                     "verified_at": now_iso,
                     "verified_by": actor,
                     "evidence_source": "independent_staging_observation",
@@ -5915,6 +6622,7 @@ class StagingPromotionService:
         actor: str,
         bridge_client: Any = None,
         woo_client: Any = None,
+        wp_client: Any = None,
         allow_cache_flush: bool = True,
     ) -> WpOpsResult:
         """Read-only post-deploy verification (Bridge health, canary funnel, HTTP page check, ledger)."""
@@ -5998,6 +6706,9 @@ class StagingPromotionService:
             change_id = str(deploy_meta.get("change_id") or "")
             page_url = str(deploy_meta.get("prod_page_url") or "")
             page_status = str(deploy_meta.get("prod_page_status") or "")
+            deploy_page_id = deploy_meta.get("prod_page_id")
+            deploy_page_slug = str(deploy_meta.get("prod_page_slug") or "")
+            deploy_page_after_sha = str(deploy_meta.get("prod_page_after_sha256") or "")
             shared_warn = bool(deploy_meta.get("shared_backup_domain_warning"))
         else:
             target_site = stg_site or site
@@ -6005,7 +6716,11 @@ class StagingPromotionService:
             change_id = str(deploy_meta.get("change_id") or "")
             page_url = str(deploy_meta.get("staging_page_url") or deploy_meta.get("preview_url") or "")
             page_status = str(deploy_meta.get("staging_page_status") or "")
+            deploy_page_id = deploy_meta.get("staging_page_id")
+            deploy_page_slug = ""
+            deploy_page_after_sha = str(deploy_meta.get("staging_page_after_sha256") or "")
             shared_warn = False
+        primary_transport = str(deploy_meta.get("transport") or "")
         batch_id = str(deploy_meta.get("batch_id") or "")
         all_change_ids = [
             str(cid).strip()
@@ -6036,16 +6751,23 @@ class StagingPromotionService:
             warnings.append("Ingen verifierad rollback-snapshot hittades i Change Vault.")
 
         is_standalone = False
+        sanitized_pd: dict[str, Any] | None = None
         try:
             ws = workspace_root(self.data_dir, owner_site_id, clean_pid)
-            pd_data = _load_page_draft(ws)
+            pd_data = _load_page_draft(ws / "work")
             if isinstance(pd_data, dict):
+                sanitized_pd, _pd_err = _prepare_sanitized_page_draft(pd_data, target_site)
+                if not deploy_page_slug and isinstance(sanitized_pd, dict):
+                    deploy_page_slug = str(sanitized_pd.get("slug") or "")
                 changed_paths = {
-                    p.name
-                    for p in (ws / "work").rglob("*")
-                    if p.is_file()
+                    rel
+                    for _op, rel, _nb, _ib in _diff_ops(ws)
+                    if rel not in _SANDBOX_ONLY_FILES
                 }
-                is_standalone = changed_paths == {"page_draft.json"}
+                is_standalone = (
+                    not changed_paths
+                    and not (ws / "work" / "product_edits.json").is_file()
+                )
         except Exception as exc:
             _LOG.debug("Workspace page_draft inspection skipped: %s", type(exc).__name__)
 
@@ -6239,6 +6961,60 @@ class StagingPromotionService:
                             )
                         max_latency_ms = max(max_latency_ms, int((time.monotonic() - t2) * 1000))
 
+        # Independent page content readback (P1-2): check title/slug/content/status/CSS via Bridge or wp_client.
+        page_verification: dict[str, Any] | None = None
+        if sanitized_pd is not None and (deploy_page_id or deploy_page_slug or "page_draft" in artifact_kinds):
+            actual_page_row: dict[str, Any] | None = None
+            page_read_error = ""
+            if wp_client is not None and callable(getattr(wp_client, "get_page", None)) and deploy_page_id:
+                try:
+                    actual_page_row = _normalize_page_for_verify(wp_client.get_page(int(deploy_page_id)))
+                except Exception as exc:
+                    page_read_error = f"WP REST sidläsning misslyckades ({type(exc).__name__})."
+            elif (
+                primary_transport == "bridge"
+                and bc is not None
+                and callable(getattr(bc, "pages_read", None))
+                and (deploy_page_id or deploy_page_slug)
+            ):
+                try:
+                    raw_p_read = bc.pages_read(
+                        page_id=int(deploy_page_id) if deploy_page_id else None,
+                        slug=deploy_page_slug,
+                    )
+                    if isinstance(raw_p_read, dict):
+                        actual_page_row = _normalize_page_for_verify(raw_p_read)
+                except BridgeError as exc:
+                    if exc.status == 404 or exc.error_code == "page_not_found":
+                        page_read_error = f"Sida #{deploy_page_id or deploy_page_slug} hittades inte på {target_site.id}."
+                        page_check_status = "page_not_found"
+                    else:
+                        page_read_error = f"Bridge sidåterläsning misslyckades ({exc.error_code or type(exc).__name__})."
+                except Exception as exc:
+                    page_read_error = f"Bridge sidåterläsning misslyckades ({type(exc).__name__})."
+
+            if page_read_error:
+                page_verification = {"ok": False, "checked": True, "mismatches": ["page_unreadable"]}
+                if page_check_status in {"ok", "none", "draft_requires_login"}:
+                    page_check_status = "content_mismatch"
+                issues.append(page_read_error)
+            elif actual_page_row is not None:
+                page_verification = verify_target_content(
+                    expected_page=sanitized_pd,
+                    actual_page=actual_page_row,
+                    expected_page_id=int(deploy_page_id) if deploy_page_id else None,
+                    expected_slug=deploy_page_slug,
+                    expected_status=page_status,
+                    expected_after_sha256=deploy_page_after_sha,
+                    target_site_url=target_site.canonical_url,
+                )
+                if not page_verification.get("ok"):
+                    page_check_status = "content_mismatch"
+                    mismatches_txt = ", ".join(page_verification.get("mismatches") or ["innehållsavvikelse"])
+                    issues.append(
+                        f"Sidinnehåll på {target_site.id} avviker från förväntat utkast ({mismatches_txt})."
+                    )
+
         product_verification: dict[str, Any] | None = None
         expected_prod_rows = [
             r for r in (deploy_meta.get("product_results") or []) if isinstance(r, dict)
@@ -6284,6 +7060,13 @@ class StagingPromotionService:
                             m_msg = f"Produkt #{pid} avviker efter deploy ({', '.join(bad_fields)})."
                             prod_mismatches.append(m_msg)
                             issues.append(m_msg)
+                        preserved_drifts = _compare_preserved_fields(
+                            erow.get("preserved_snapshot"), expected_after, actual_prod
+                        )
+                        if preserved_drifts:
+                            p_msg = f"Produkt #{pid} bevarade fält ändrades oväntat ({', '.join(preserved_drifts)})."
+                            prod_mismatches.append(p_msg)
+                            issues.append(p_msg)
             else:
                 for erow in expected_prod_rows:
                     checked_count += 1
@@ -6353,6 +7136,32 @@ class StagingPromotionService:
                     )
 
         verdict = "failed" if issues else ("warn" if warnings else "passed")
+        if verdict == "failed":
+            delivery_state = "rollback_required" if snapshot_recorded else "verification_failed"
+        elif verdict == "warn" and (
+            page_check_status in {"bridge_unavailable", "fetch_error", "host_mismatch"}
+            or bridge_ok is None
+            or (bool(all_change_ids) and not snapshot_recorded)
+        ):
+            delivery_state = "deployed_unverified"
+        else:
+            delivery_state = "deployed_verified"
+        rb_target = batch_id if len(all_change_ids) > 1 and batch_id else change_id
+        recovery_plan: dict[str, Any] | None = None
+        if delivery_state in {"rollback_required", "verification_failed", "deployed_unverified"}:
+            recovery_plan = {
+                "delivery_state": delivery_state,
+                "rollback_available": bool(snapshot_recorded and rb_target),
+                "rollback_target": rb_target,
+                "cli_command": (
+                    f"python -m ecom_ops --actor oscar wp rollback --id {target_site.id} --change {rb_target} --confirm"
+                    if rb_target
+                    else ""
+                ),
+                "bot_command": f"/wp rollback {rb_target}" if rb_target else "",
+                "issues": list(issues),
+                "warnings": list(warnings),
+            }
         verified_at = self._now().isoformat()
         verification_stages = {
             "write_accepted": bool(all_change_ids),
@@ -6360,11 +7169,13 @@ class StagingPromotionService:
                 snapshot_recorded
                 and (product_verification is None or product_verification.get("ok") is True)
                 and (file_verification is None or file_verification.get("ok") is True)
+                and (page_verification is None or page_verification.get("ok") is True)
             ),
             "result_verified": verdict == "passed",
         }
         ver_summary = {
             "verdict": verdict,
+            "delivery_state": delivery_state,
             "target": resolved_target,
             "target_site_id": target_site.id,
             "bridge_ok": bridge_ok,
@@ -6375,12 +7186,14 @@ class StagingPromotionService:
             "page_status": page_status,
             "page_http_status": page_http_status,
             "page_check_status": page_check_status,
+            "page_verification": page_verification,
             "batch_id": batch_id,
             "change_id": change_id,
             "change_ids": all_change_ids,
             "snapshot_recorded": snapshot_recorded,
             "product_verification": product_verification,
             "file_verification": file_verification,
+            "recovery_plan": recovery_plan,
             "verification_stages": verification_stages,
             "verified_at": verified_at,
             "verified_by": str(actor or ""),
@@ -6465,8 +7278,11 @@ class StagingPromotionService:
                 "change_id": change_id,
                 "change_ids": all_change_ids,
                 "snapshot_recorded": snapshot_recorded,
+                "delivery_state": delivery_state,
+                "page_verification": page_verification,
                 "product_verification": product_verification,
                 "file_verification": file_verification,
+                "recovery_plan": recovery_plan,
                 "verification_stages": verification_stages,
                 "artifact_kinds": artifact_kinds,
                 "bridge_ok": bridge_ok,

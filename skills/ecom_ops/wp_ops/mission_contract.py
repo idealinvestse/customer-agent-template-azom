@@ -251,6 +251,51 @@ def _canonical_requirement(entry: Mapping[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def _canonical_target(entry: Mapping[str, Any]) -> dict[str, Any] | None:
+    from ecom_ops.wp_ops.commercial_validation import default_preserved_product_fields
+
+    t_type = str(entry.get("type") or "").strip().lower()
+    if t_type not in {"product", "page", "order_confirmation", "checkout", "cart", "theme_style", "plugin_hook", "global_css"}:
+        return None
+    t_id = sanitize_mission_text(entry.get("id") or "", max_len=64)
+    changes = sorted(
+        dict.fromkeys(
+            sanitize_mission_text(c, max_len=64)
+            for c in (entry.get("changes") or ())
+            if str(c or "").strip()
+        )
+    )
+    raw_preserve = entry.get("preserve")
+    if raw_preserve is None and t_type == "product":
+        preserve = sorted(default_preserved_product_fields(changes))
+    else:
+        preserve = sorted(
+            dict.fromkeys(
+                sanitize_mission_text(p, max_len=64)
+                for p in (raw_preserve or ())
+                if str(p or "").strip()
+            )
+        )
+    req_checks = sorted(
+        dict.fromkeys(
+            sanitize_mission_text(c, max_len=64)
+            for c in (entry.get("required_checks") or ())
+            if str(c or "").strip()
+        )
+    )
+    out_t: dict[str, Any] = {
+        "type": t_type,
+        "id": t_id,
+        "expected_sku": sanitize_mission_text(entry.get("expected_sku") or "", max_len=64),
+        "expected_name": sanitize_mission_text(entry.get("expected_name") or "", max_len=120),
+        "expected_slug": sanitize_mission_text(entry.get("expected_slug") or "", max_len=80),
+        "changes": changes,
+        "preserve": preserve,
+        "required_checks": req_checks,
+    }
+    return out_t
+
+
 def compute_contract_sha256(contract: Mapping[str, Any]) -> str:
     """Compute canonical SHA-256 over immutable mission contract semantics."""
     reqs = []
@@ -260,6 +305,13 @@ def compute_contract_sha256(contract: Mapping[str, Any]) -> str:
             if c_r is not None:
                 reqs.append(c_r)
     reqs.sort(key=lambda r: (str(r["requirement_id"]), str(r["target_ref"])))
+    canonical_targets: list[dict[str, Any]] = []
+    for raw_t in contract.get("targets") or ():
+        if isinstance(raw_t, Mapping):
+            c_t = _canonical_target(raw_t)
+            if c_t is not None:
+                canonical_targets.append(c_t)
+    canonical_targets.sort(key=lambda t: (str(t["type"]), str(t["id"])))
     canonical_obj = {
         "schema_version": int(contract.get("schema_version") or MISSION_CONTRACT_SCHEMA_VERSION),
         "policy_version": str(contract.get("policy_version") or MISSION_POLICY_VERSION),
@@ -287,6 +339,8 @@ def compute_contract_sha256(contract: Mapping[str, Any]) -> str:
         "legacy_reconstructed": bool(contract.get("legacy_reconstructed")),
         "requires_scope_confirmation": bool(contract.get("requires_scope_confirmation")),
     }
+    if canonical_targets:
+        canonical_obj["targets"] = canonical_targets
     encoded = json.dumps(canonical_obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
@@ -414,6 +468,15 @@ def canonicalize_mission_contract(contract: Mapping[str, Any]) -> dict[str, Any]
         "summary_sv": sanitize_mission_text(contract.get("summary_sv") or _default_summary_sv(site_id, target_type, reqs), max_len=240),
         "updated_at": str(contract.get("updated_at") or utc_now_iso())[:40],
     }
+    canon_targets: list[dict[str, Any]] = []
+    for raw_t in contract.get("targets") or ():
+        if isinstance(raw_t, Mapping):
+            ct = _canonical_target(raw_t)
+            if ct is not None:
+                canon_targets.append(ct)
+    if canon_targets:
+        canon_targets.sort(key=lambda t: (str(t["type"]), str(t["id"])))
+        out["targets"] = canon_targets
     out["contract_sha256"] = compute_contract_sha256(out)
     return out
 
@@ -861,10 +924,192 @@ def implied_profiles_and_criteria(contract: Mapping[str, Any] | None) -> tuple[l
     return profiles, criteria, list(dict.fromkeys(blocks))
 
 
+def build_verification_manifest(
+    *,
+    mission_contract: Mapping[str, Any] | None,
+    deploy: Mapping[str, Any],
+    changed_paths: Sequence[str] | None = None,
+    has_page_draft: bool = False,
+    product_results: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build explicit per-target verification requirements across code, pages, products, CSS, and checkout/thankyou."""
+    from ecom_ops.wp_ops.commercial_validation import default_preserved_product_fields
+
+    mc = mission_contract if isinstance(mission_contract, Mapping) else {}
+    kinds = {str(k).strip() for k in (deploy.get("artifact_kinds") or ()) if str(k).strip()}
+    target_type = str(mc.get("target_type") or "").strip().lower()
+    paths = [str(p).strip().replace("\\", "/").lower() for p in (changed_paths or ()) if str(p).strip()]
+    targets_out: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+
+    def _add(entry: dict[str, Any]) -> None:
+        key = str(entry["target_key"])
+        if key not in seen_keys:
+            seen_keys.add(key)
+            targets_out.append(entry)
+
+    # 1. Explicit page target
+    page_id = deploy.get("staging_page_id") or deploy.get("prod_page_id")
+    if has_page_draft or "page_draft" in kinds or page_id:
+        _add(
+            {
+                "target_key": f"page:{page_id or 'draft'}",
+                "type": "page",
+                "id": str(page_id or ""),
+                "required_checks": ["page_readback", "page_render", "content_hash_match"],
+                "preserve": [],
+            }
+        )
+
+    # 2. Explicit product targets from deployed product rows + contracted product targets
+    contract_prod_by_id: dict[str, Mapping[str, Any]] = {}
+    for ct in mc.get("targets") or ():
+        if isinstance(ct, Mapping) and str(ct.get("type") or "").lower() == "product":
+            cid = str(ct.get("id") or "").strip()
+            if cid:
+                contract_prod_by_id[cid] = ct
+
+    for row in product_results or ():
+        if not isinstance(row, Mapping):
+            continue
+        pid = str(row.get("product_id") or "").strip()
+        if not pid:
+            continue
+        fields = [str(f) for f in (row.get("fields") or ()) if str(f)]
+        ct_match = contract_prod_by_id.get(pid)
+        preserve = (
+            list(ct_match.get("preserve") or ())
+            if isinstance(ct_match, Mapping) and ct_match.get("preserve")
+            else list(default_preserved_product_fields(fields))
+        )
+        checks = (
+            list(ct_match.get("required_checks") or ())
+            if isinstance(ct_match, Mapping) and ct_match.get("required_checks")
+            else ["product_readback", "product_render", "preserve_fields"]
+        )
+        _add(
+            {
+                "target_key": f"product:{pid}",
+                "type": "product",
+                "id": pid,
+                "changes": fields,
+                "preserve": preserve,
+                "required_checks": checks,
+            }
+        )
+
+    for cid, ct in contract_prod_by_id.items():
+        if f"product:{cid}" not in seen_keys:
+            changes = list(ct.get("changes") or ())
+            preserve = list(ct.get("preserve") or default_preserved_product_fields(changes))
+            checks = list(ct.get("required_checks") or ["product_readback", "product_render", "preserve_fields"])
+            _add(
+                {
+                    "target_key": f"product:{cid}",
+                    "type": "product",
+                    "id": cid,
+                    "changes": changes,
+                    "preserve": preserve,
+                    "required_checks": checks,
+                }
+            )
+
+    # 3. Order confirmation / thankyou / checkout / cart targets (NEVER skipped because products passed!)
+    req_profiles = set()
+    for raw_r in mc.get("requirements") or ():
+        if isinstance(raw_r, Mapping):
+            meta = MISSION_REQUIREMENT_CATALOG.get(str(raw_r.get("requirement_id") or "").strip().lower())
+            if meta and meta.get("profile"):
+                req_profiles.add(meta["profile"])
+
+    contract_target_types = {
+        str(ct.get("type") or "").strip().lower()
+        for ct in (mc.get("targets") or ())
+        if isinstance(ct, Mapping)
+    }
+
+    needs_thankyou = (
+        any(tok in target_type for tok in ("thankyou", "thank_you", "order_confirmation", "order-received"))
+        or "thankyou_page" in req_profiles
+        or "order_confirmation" in contract_target_types
+        or any("thankyou" in p or "order-confirmation" in p for p in paths)
+    )
+    if needs_thankyou:
+        _add(
+            {
+                "target_key": "order_confirmation",
+                "type": "order_confirmation",
+                "id": "order_confirmation",
+                "required_checks": [
+                    "active_template",
+                    "staging_order_confirmation_suite",
+                    "paid_order",
+                    "pending_payment",
+                    "failed_payment",
+                    "guest_order",
+                    "logged_in_customer",
+                    "invalid_order_key",
+                    "missing_order",
+                    "reload_idempotency",
+                    "mobile_layout",
+                ],
+                "preserve": ["mail_blocked", "payments_blocked", "cleanup_verified"],
+            }
+        )
+
+    if target_type == "checkout" or "checkout" in req_profiles or "checkout" in contract_target_types:
+        _add(
+            {
+                "target_key": "checkout",
+                "type": "checkout",
+                "id": "checkout",
+                "required_checks": ["checkout_render", "checkout_field_validation", "mobile_layout"],
+                "preserve": ["payments_blocked"],
+            }
+        )
+
+    if target_type == "cart" or "cart" in req_profiles or "cart" in contract_target_types:
+        _add(
+            {
+                "target_key": "cart",
+                "type": "cart",
+                "id": "cart",
+                "required_checks": ["cart_render", "cart_totals", "mobile_layout"],
+                "preserve": [],
+            }
+        )
+
+    # 4. Global CSS target affecting multiple store page types
+    global_css_paths = [
+        p for p in paths if p.endswith(".css") and any(name in p for name in ("style.css", "custom.css", "global", "theme"))
+    ]
+    if global_css_paths or "global_css" in contract_target_types:
+        _add(
+            {
+                "target_key": "global_css",
+                "type": "global_css",
+                "id": "global_css",
+                "paths": global_css_paths,
+                "affected_page_types": ["/", "/shop/", "/product/"],
+                "required_checks": ["affected_page_types_render", "mobile_layout"],
+                "preserve": ["header", "nav"],
+            }
+        )
+
+    return {
+        "targets": targets_out,
+        "requires_order_confirmation": any(t["type"] == "order_confirmation" for t in targets_out),
+        "requires_global_css": any(t["type"] == "global_css" for t in targets_out),
+        "requires_page": any(t["type"] == "page" for t in targets_out),
+        "product_count": sum(1 for t in targets_out if t["type"] == "product"),
+    }
+
+
 __all__ = [
     "MISSION_CONTRACT_SCHEMA_VERSION",
     "MISSION_POLICY_VERSION",
     "MISSION_REQUIREMENT_CATALOG",
+    "build_verification_manifest",
     "canonicalize_mission_contract",
     "compute_contract_sha256",
     "implied_profiles_and_criteria",

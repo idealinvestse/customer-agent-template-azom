@@ -57,6 +57,9 @@ def _page_draft_outcome(data: dict[str, Any], _reads: int | None) -> str:
             "plan_id": {"type": "string", "description": "Arbetsyte-ID på formatet 'wr-<12 hextecken>'."},
             "product_path": {"type": "string", "description": "Publik produktsökväg (t.ex. '/produkt/carplay-adapter/')."},
             "product_id": {"type": ["integer", "string"], "description": "Valfritt WooCommerce produkt-ID (positivt heltal)."},
+            "expected_sku": {"type": "string", "description": "Bindande SKU-krav: stoppar skrivning om målproduktens SKU avviker (max 64 tecken)."},
+            "expected_name": {"type": "string", "description": "Bindande namnkrav: stoppar skrivning om målproduktens nuvarande namn avviker (max 200 tecken)."},
+            "expected_slug": {"type": "string", "description": "Bindande slug-krav: stoppar skrivning om målproduktens nuvarande slug avviker (max 120 tecken)."},
             "title": {"type": "string", "description": "Ny produkttitel (Produktdata i WooCommerce, max 200 tecken)."},
             "short_description": {"type": "string", "description": "Ny kort beskrivning/HTML (Produktdata i WooCommerce, max 2000 tecken)."},
             "description": {"type": "string", "description": "Ny fullständig produktbeskrivning/HTML (Produktdata i WooCommerce, max 8000 tecken)."},
@@ -81,6 +84,18 @@ def _page_draft_outcome(data: dict[str, Any], _reads: int | None) -> str:
             "sale_price": {
                 "type": "string",
                 "description": "KOMMERSIELL KAMPANJPRISÄNDRING: Nytt verkligt kampanjpris i WooCommerce (max 64 tecken).",
+            },
+            "stock_quantity": {
+                "type": ["integer", "string"],
+                "description": "KOMMERSIELL LAGERÄNDRING: Nytt lagersaldo som icke-negativt heltal (0–999999).",
+            },
+            "allow_zero_price": {
+                "type": "boolean",
+                "description": "Uttrycklig flagga som krävs för att spara pris 0 på ordinarie pris eller kampanjpris.",
+            },
+            "confirm_large_price_change": {
+                "type": "boolean",
+                "description": "Uttrycklig bekräftelse vid mycket stor prisförändring (>=40 % sänkning eller >=100 % höjning).",
             },
             "button_text": {
                 "type": "string",
@@ -159,6 +174,31 @@ def handle_workspace_product_edit(
         if product_id is None:
             return ToolOutput(error_payload("InvalidToolArguments"), site_id)
 
+    from ecom_ops.wp_ops.commercial_validation import (
+        CommercialValidationError,
+        parse_commercial_price,
+        parse_stock_quantity,
+        validate_price_pair,
+    )
+
+    site_model_pre = tools._site_model(site_id)
+    market_cur = {"no": "NOK", "se": "SEK", "dk": "DKK", "fi": "EUR"}.get(
+        str(site_model_pre.resolved_market() if site_model_pre is not None else "").lower(),
+        "",
+    )
+    allow_zero_price = bool(arguments.get("allow_zero_price", False))
+    confirm_large_price = bool(arguments.get("confirm_large_price_change", False))
+
+    identity_hints: dict[str, str] = {}
+    for id_key, max_id_len in (("expected_sku", 64), ("expected_name", 200), ("expected_slug", 120)):
+        if id_key in arguments and arguments[id_key] is not None:
+            raw_id_val = arguments[id_key]
+            if not isinstance(raw_id_val, str) or "\x00" in raw_id_val or len(raw_id_val) > max_id_len:
+                return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+            clean_id_val = raw_id_val.strip()
+            if clean_id_val:
+                identity_hints[id_key] = clean_id_val
+
     updates: dict[str, Any] = {}
     for field_name, max_len in PRODUCT_EDIT_LIMITS.items():
         if field_name not in arguments:
@@ -179,6 +219,35 @@ def handle_workspace_product_edit(
             err["hint"] = f"Fältet '{field_name}' får inte innehålla <script>, <iframe> eller inline event-handlers."
             return ToolOutput(err, site_id)
         updates[field_name] = val
+
+    try:
+        reg_dec = None
+        sale_dec = None
+        if "regular_price" in updates:
+            reg_dec, updates["regular_price"] = parse_commercial_price(
+                updates["regular_price"],
+                field_name="regular_price",
+                currency=market_cur,
+                allow_empty=False,
+                allow_zero=allow_zero_price,
+            )
+        if "sale_price" in updates:
+            sale_dec, updates["sale_price"] = parse_commercial_price(
+                updates["sale_price"],
+                field_name="sale_price",
+                currency=market_cur,
+                allow_empty=True,
+                allow_zero=allow_zero_price,
+            )
+        validate_price_pair(reg_dec, sale_dec)
+        if "stock_quantity" in arguments:
+            updates["stock_quantity"] = parse_stock_quantity(arguments["stock_quantity"])
+    except CommercialValidationError as exc:
+        err = error_payload(exc.error_class)
+        err["hint"] = exc.message
+        if exc.field:
+            err["field"] = exc.field
+        return ToolOutput(err, site_id)
 
     if "replacements" in arguments:
         raw_reps = arguments["replacements"]
@@ -213,7 +282,7 @@ def handle_workspace_product_edit(
         err = error_payload("InvalidToolArguments")
         err["hint"] = (
             "Ange minst ett ändringsfält (title, short_description, description, regular_price, "
-            "sale_price, display_price_text, price, button_text, badge_text eller replacements)."
+            "sale_price, stock_quantity, display_price_text, price, button_text, badge_text eller replacements)."
         )
         return ToolOutput(err, site_id)
 
@@ -246,6 +315,12 @@ def handle_workspace_product_edit(
 
     if product_id is not None:
         merged["product_id"] = product_id
+    for id_key, id_val in identity_hints.items():
+        merged[id_key] = id_val
+    if allow_zero_price:
+        merged["allow_zero_price"] = True
+    if confirm_large_price:
+        merged["confirm_large_price_change"] = True
 
     for field_name, val in updates.items():
         if field_name == "replacements":
