@@ -35,15 +35,39 @@ def detect_image_format(data: bytes) -> tuple[str, str] | None:
     return None
 
 
-def encode_image_data_url(
+def validate_image_bytes(data: bytes) -> tuple[str, str]:
+    """Strictly validate PNG/JPEG/WEBP structure so truncated/corrupt files never reach providers."""
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 12:
+        raise ValueError("Image data is truncated or too small")
+    raw = bytes(data)
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        if len(raw) < 33 or raw[12:16] != b"IHDR":
+            raise ValueError("Corrupt PNG image missing IHDR header")
+        width = int.from_bytes(raw[16:20], "big")
+        height = int.from_bytes(raw[20:24], "big")
+        if width <= 0 or height <= 0:
+            raise ValueError("Corrupt PNG image has non-positive dimensions")
+        if b"IEND" not in raw[24:]:
+            raise ValueError("Truncated PNG image missing IEND trailer")
+        return "image/png", ".png"
+    if raw[:3] == b"\xff\xd8\xff":
+        tail = raw[-12:].rstrip(b"\x00\r\n\t ")
+        if b"\xff\xd9" not in raw[-12:] and not tail.endswith(b"\xff\xd9"):
+            raise ValueError("Truncated JPEG image missing EOI marker")
+        return "image/jpeg", ".jpg"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        if len(raw) < 20:
+            raise ValueError("Truncated WEBP image")
+        return "image/webp", ".webp"
+    raise ValueError("Unsupported image format; only PNG, JPEG, and WEBP are allowed")
+
+
+def validate_image_path(
     image_path: str | Path,
     *,
     max_bytes: int = MAX_MULTIMODAL_IMAGE_BYTES,
-) -> str:
-    """Read and validate a local image file and return a ``data:<mime>;base64,...`` URI.
-
-    Never includes file bytes or base64 content in raised errors.
-    """
+) -> tuple[bytes, str, str]:
+    """Read and structurally validate a local image file, returning ``(bytes, mime, ext)``."""
     if max_bytes <= 0:
         raise ValueError("max_bytes must be positive")
     raw_path = str(image_path or "").strip()
@@ -68,10 +92,78 @@ def encode_image_data_url(
         raise ValueError("Unable to read image file") from exc
     if len(data) <= 0 or len(data) > max_bytes:
         raise ValueError("Image file is empty or exceeds size limit")
-    fmt = detect_image_format(data)
-    if fmt is None:
-        raise ValueError("Unsupported image format; only PNG, JPEG, and WEBP are allowed")
-    mime, _ext = fmt
+    mime, ext = validate_image_bytes(data)
+    return data, mime, ext
+
+
+def sanitize_messages_images(
+    messages: list[dict[str, Any]],
+    *,
+    max_bytes: int = MAX_MULTIMODAL_IMAGE_BYTES,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Validate and strip invalid local image paths / empty image parts before model calls."""
+    cleaned: list[dict[str, Any]] = []
+    dropped: list[str] = []
+    for msg in messages or ():
+        if not isinstance(msg, dict):
+            continue
+        item = dict(msg)
+        raw_images = item.get("images")
+        if isinstance(raw_images, (list, tuple)):
+            kept_imgs: list[str] = []
+            for p in raw_images:
+                raw_p = str(p or "").strip()
+                if not raw_p:
+                    continue
+                try:
+                    validate_image_path(raw_p, max_bytes=max_bytes)
+                    kept_imgs.append(raw_p)
+                except (ValueError, OSError):
+                    dropped.append(Path(raw_p).name or "invalid_image")
+            if kept_imgs:
+                item["images"] = kept_imgs
+            else:
+                item.pop("images", None)
+        content = item.get("content")
+        if isinstance(content, list):
+            new_parts: list[Any] = []
+            for part in content:
+                if not isinstance(part, dict):
+                    new_parts.append(part)
+                    continue
+                if part.get("type") in {"image_url", "input_image"}:
+                    img_v = part.get("image_url")
+                    url_s = img_v.get("url", "") if isinstance(img_v, dict) else str(img_v or "")
+                    url_s = str(url_s or "").strip()
+                    if url_s.startswith("data:") and ";base64," in url_s:
+                        try:
+                            b64_part = url_s.split(";base64,", 1)[1]
+                            raw_b = base64.b64decode(b64_part, validate=True)
+                            validate_image_bytes(raw_b)
+                            new_parts.append(part)
+                        except Exception:
+                            dropped.append("inline_image")
+                    elif url_s:
+                        new_parts.append(part)
+                    else:
+                        dropped.append("empty_image")
+                else:
+                    new_parts.append(part)
+            item["content"] = new_parts
+        cleaned.append(item)
+    return cleaned, dropped
+
+
+def encode_image_data_url(
+    image_path: str | Path,
+    *,
+    max_bytes: int = MAX_MULTIMODAL_IMAGE_BYTES,
+) -> str:
+    """Read and validate a local image file and return a ``data:<mime>;base64,...`` URI.
+
+    Never includes file bytes or base64 content in raised errors.
+    """
+    data, mime, _ext = validate_image_path(image_path, max_bytes=max_bytes)
     encoded = base64.b64encode(data).decode("ascii")
     return f"data:{mime};base64,{encoded}"
 

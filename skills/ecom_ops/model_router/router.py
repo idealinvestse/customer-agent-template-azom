@@ -678,6 +678,9 @@ class ModelRouter:
                     attempt_index=attempts,
                     tools_supplied=(request.tools is not None),
                 )
+                self._reset_partial_stream(request)
+                if isinstance(exc, ModelConfigError) and str(getattr(exc, "code", "") or "") == "invalid_image":
+                    raise
                 circuit_breaker.record_failure(
                     norm_rid,
                     chosen_model,
@@ -685,7 +688,6 @@ class ModelRouter:
                     auth_epoch=auth_epoch,
                     batch_mode=batch_mode,
                 )
-                self._reset_partial_stream(request)
                 errors.append(f"{norm_rid}/{slot.slot_id}: {type(exc).__name__}")
                 if not allow_fallback:
                     raise
@@ -891,6 +893,19 @@ class ModelRouter:
                 raw_res = route.complete(wrapped, telemetry=tel)
             except (ModelRateLimitError, ModelAuthError, ModelConfigError, ModelUnavailableError) as exc:
                 elapsed = int((time.monotonic() - started) * 1000)
+                if isinstance(exc, ModelConfigError) and getattr(exc, "code", "") == "invalid_image":
+                    self._reset_partial_stream(request)
+                    self._record_error(
+                        tel,
+                        eff_req,
+                        route_id=route_id,
+                        exc=exc,
+                        model=model_name,
+                        latency_ms=elapsed,
+                        attempt_index=attempts,
+                        tools_supplied=(request.tools is not None),
+                    )
+                    raise
                 if not primary_error_class:
                     primary_error_class = type(exc).__name__
                     primary_error_code = exc.code

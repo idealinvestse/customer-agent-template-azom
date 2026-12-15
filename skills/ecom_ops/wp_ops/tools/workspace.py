@@ -2326,7 +2326,17 @@ def handle_workspace_run_checks(tools: Any, ctx: ToolContext, arguments: dict[st
         "retryable": retryable,
         "non_retryable_reasons": non_retryable_reasons,
         "unavailable_jobs": unavailable_jobs,
+        "environment_fingerprint": str(
+            cdata.get("environment_fingerprint") or check_run.get("environment_fingerprint") or ""
+        ),
+        "host_capabilities": dict(cdata.get("host_capabilities") or {}),
+        "missing_capabilities": list(cdata.get("missing_capabilities") or []),
+        "rerun_jobs": list(cdata.get("rerun_jobs") or []),
+        "reused_jobs": list(cdata.get("reused_jobs") or []),
     }
+    from ecom_ops.wp_ops.verdict_contract import extract_tool_verdict
+
+    summary_data["verdict"] = extract_tool_verdict("wp_workspace_run_checks", summary_data)
     if not retryable:
         summary_data["do_not_rerun"] = True
         summary_data["hint"] = (

@@ -29,7 +29,15 @@ if ( is_file( $azom_payload_path ) ) {
 if ( basename( __FILE__ ) === '_azom_harness.php' ) {
     @unlink( __FILE__ );
 }
-$azom_emit_result = static function ( array $result ) use ( $azom_result_nonce ): void {
+$azom_result_emitted = false;
+$azom_emit_result = static function ( array $result ) use ( $azom_result_nonce, &$azom_result_emitted ): void {
+    if ( $azom_result_emitted ) {
+        return;
+    }
+    $azom_result_emitted = true;
+    while ( ob_get_level() > 0 ) {
+        @ob_get_clean();
+    }
     $json = json_encode( $result, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE );
     if ( $azom_result_nonce !== '' ) {
         echo 'AZOM_RUNTIME_RESULT_V1:' . hash( 'sha256', $azom_result_nonce . '|' . (string) $json ) . "\n";
@@ -37,6 +45,38 @@ $azom_emit_result = static function ( array $result ) use ( $azom_result_nonce )
     echo $json;
 };
 unset( $azom_result_nonce );
+
+register_shutdown_function(
+    static function () use ( &$azom_result_emitted, $azom_emit_result ): void {
+        if ( $azom_result_emitted ) {
+            return;
+        }
+        $last = error_get_last();
+        if ( is_array( $last ) && in_array( (int) ( $last['type'] ?? 0 ), array( E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR, E_RECOVERABLE_ERROR ), true ) ) {
+            $GLOBALS['azom_php_errors'][] = array(
+                'severity' => (int) ( $last['type'] ?? E_ERROR ),
+                'message'  => substr( (string) ( $last['message'] ?? 'Fatal PHP error' ), 0, 240 ),
+                'file'     => basename( (string) ( $last['file'] ?? '' ) ),
+                'line'     => (int) ( $last['line'] ?? 0 ),
+            );
+        }
+        $azom_emit_result(
+            array(
+                'ok'                        => false,
+                'runtime_executed'          => true,
+                'rendered_html'             => '',
+                'php_errors'                => $GLOBALS['azom_php_errors'] ?? array(),
+                'executed_hooks'            => $GLOBALS['azom_executed_hooks'] ?? array(),
+                'assertions'                => $GLOBALS['azom_assertions'] ?? array(),
+                'assertions_executed'       => count( $GLOBALS['azom_assertions'] ?? array() ),
+                'order_mutations'           => $GLOBALS['azom_order_mutations'] ?? array(),
+                'order_mutated_during_render' => count( $GLOBALS['azom_order_mutations'] ?? array() ) > 0,
+                'order_reads'               => $GLOBALS['azom_order_reads'] ?? array(),
+                'inline_css_text'           => implode( "\n", $GLOBALS['azom_inline_styles'] ?? array() ),
+            )
+        );
+    }
+);
 
 $azom_ws_dir = isset( $azom_payload['workspace_dir'] ) ? realpath( (string) $azom_payload['workspace_dir'] ) : false;
 if ( $azom_ws_dir === false || ! is_dir( $azom_ws_dir ) ) {
@@ -70,9 +110,14 @@ $GLOBALS['azom_php_errors']       = array();
 $GLOBALS['azom_assertions']       = array();
 $GLOBALS['azom_orders_store']     = array();
 $GLOBALS['azom_products_store']   = array();
+$GLOBALS['azom_attachments_store']= array();
+$GLOBALS['azom_inline_styles']    = array();
 $GLOBALS['azom_query_vars']       = array();
 $GLOBALS['azom_track_mutations']  = false;
 $GLOBALS['azom_current_product']  = null;
+$GLOBALS['azom_current_user_id']  = 0;
+$GLOBALS['azom_locale']           = 'nb_NO';
+$GLOBALS['azom_currency']         = 'NOK';
 $GLOBALS['azom_options_store']    = isset( $azom_payload['options'] ) && is_array( $azom_payload['options'] )
     ? $azom_payload['options']
     : array(
@@ -394,8 +439,234 @@ function wc_get_product_term_ids( $product_id, $taxonomy = 'product_cat' ) {
     return array();
 }
 
-function wc_price( $price ) {
-    return '<span class="woocommerce-Price-amount amount"><bdi>' . number_format( (float) $price, 2, '.', '' ) . ' kr</bdi></span>';
+function wc_price( $price, $args = array() ) {
+    $args     = is_array( $args ) ? $args : array();
+    $currency = strtoupper( trim( (string) ( $args['currency'] ?? get_woocommerce_currency() ) ) );
+    if ( $currency === '' ) {
+        $currency = 'NOK';
+    }
+    $symbol = get_woocommerce_currency_symbol( $currency );
+    $num    = number_format( (float) $price, 2, '.', '' );
+    return '<span class="woocommerce-Price-amount amount" data-currency="' . esc_attr( $currency ) . '"><bdi>' . $num . ' ' . esc_html( $symbol ) . '</bdi></span>';
+}
+
+function get_locale(): string {
+    $loc = trim( (string) ( $GLOBALS['azom_locale'] ?? 'nb_NO' ) );
+    return $loc !== '' ? $loc : 'nb_NO';
+}
+
+function get_woocommerce_currency(): string {
+    $cur = strtoupper( trim( (string) ( $GLOBALS['azom_options_store']['woocommerce_currency'] ?? $GLOBALS['azom_currency'] ?? 'NOK' ) ) );
+    return $cur !== '' ? $cur : 'NOK';
+}
+
+function get_woocommerce_currency_symbol( $currency = '' ): string {
+    $cur = strtoupper( trim( (string) ( $currency !== '' ? $currency : get_woocommerce_currency() ) ) );
+    $map = array(
+        'DKK' => 'kr.',
+        'NOK' => 'kr',
+        'SEK' => 'kr',
+        'EUR' => '€',
+        'USD' => '$',
+        'GBP' => '£',
+    );
+    return $map[ $cur ] ?? $cur;
+}
+
+function get_current_user_id(): int {
+    return max( 0, (int) ( $GLOBALS['azom_current_user_id'] ?? 0 ) );
+}
+
+function is_user_logged_in(): bool {
+    return get_current_user_id() > 0;
+}
+
+function wp_get_current_user() {
+    $uid = get_current_user_id();
+    return (object) array(
+        'ID'           => $uid,
+        'user_login'   => $uid > 0 ? 'synth_customer_' . $uid : '',
+        'display_name' => $uid > 0 ? 'Test Kunde #' . $uid : '',
+        'user_email'   => $uid > 0 ? 'test@example.invalid' : '',
+    );
+}
+
+function current_user_can( $capability, ...$args ): bool {
+    return false;
+}
+
+function home_url( $path = '', $scheme = null ): string {
+    $p = '/' . ltrim( (string) $path, '/' );
+    return 'https://azom.example.test' . ( $path === '' ? '/' : $p );
+}
+
+function esc_url_raw( $url ): string {
+    $u = trim( (string) $url );
+    if ( $u === '' ) {
+        return '';
+    }
+    $low = strtolower( $u );
+    if ( str_starts_with( $low, 'javascript:' ) || str_starts_with( $low, 'data:' ) || str_starts_with( $low, 'vbscript:' ) ) {
+        return '';
+    }
+    return $u;
+}
+
+function sanitize_title( $title ): string {
+    $slug = strtolower( trim( strip_tags( (string) $title ) ) );
+    $slug = preg_replace( '/[^a-z0-9_-]+/', '-', $slug ) ?? '';
+    return trim( $slug, '-' );
+}
+
+function number_format_i18n( $number, $decimals = 0 ): string {
+    return number_format( (float) $number, max( 0, (int) $decimals ), '.', '' );
+}
+
+function date_i18n( $format, $timestamp_with_offset = false, $gmt = false ): string {
+    $ts = ( $timestamp_with_offset === false || $timestamp_with_offset === null ) ? 1765742400 : (int) $timestamp_with_offset;
+    return gmdate( (string) $format, $ts );
+}
+
+function wc_format_decimal( $number, $dp = 2, $trim_zeros = false ): string {
+    $decimals = is_int( $dp ) ? max( 0, $dp ) : 2;
+    return number_format( (float) $number, $decimals, '.', '' );
+}
+
+function wc_format_datetime( $date, $format = '' ): string {
+    $fmt = trim( (string) $format ) !== '' ? (string) $format : 'Y-m-d H:i';
+    if ( is_object( $date ) && method_exists( $date, 'date_i18n' ) ) {
+        return (string) $date->date_i18n( $fmt );
+    }
+    return gmdate( $fmt, 1765742400 );
+}
+
+function wc_get_order_status_name( $status ): string {
+    $clean = ltrim( strtolower( trim( (string) $status ) ), 'wc-' );
+    $map   = array(
+        'pending'    => 'Pending payment',
+        'processing' => 'Processing',
+        'on-hold'    => 'On hold',
+        'completed'  => 'Completed',
+        'cancelled'  => 'Cancelled',
+        'refunded'   => 'Refunded',
+        'failed'     => 'Failed',
+    );
+    return $map[ $clean ] ?? ucfirst( $clean );
+}
+
+function wc_get_order_id_by_order_key( $order_key ): int {
+    $needle = (string) $order_key;
+    if ( $needle === '' ) {
+        return 0;
+    }
+    foreach ( $GLOBALS['azom_orders_store'] as $oid => $ord ) {
+        if ( $ord instanceof WC_Order && hash_equals( $ord->get_order_key(), $needle ) ) {
+            return (int) $oid;
+        }
+    }
+    return 0;
+}
+
+function is_order_received_page(): bool {
+    return (int) ( $GLOBALS['azom_query_vars']['order-received'] ?? 0 ) > 0;
+}
+
+function is_wc_endpoint_url( $endpoint = '' ): bool {
+    if ( $endpoint === '' || $endpoint === 'order-received' ) {
+        return is_order_received_page();
+    }
+    return false;
+}
+
+function is_checkout(): bool {
+    return is_order_received_page() || ( (string) ( $GLOBALS['azom_active_mode'] ?? '' ) === 'checkout_flow' );
+}
+
+function is_cart(): bool {
+    return (string) ( $GLOBALS['azom_active_mode'] ?? '' ) === 'cart_flow';
+}
+
+function is_product(): bool {
+    return (string) ( $GLOBALS['azom_active_mode'] ?? '' ) === 'test_product';
+}
+
+function wp_enqueue_style( $handle, $src = '', $deps = array(), $ver = false, $media = 'all' ): void {
+    // No-op in isolated harness.
+}
+
+function wp_add_inline_style( $handle, $data ): bool {
+    $css = trim( (string) $data );
+    if ( $css !== '' ) {
+        $GLOBALS['azom_inline_styles'][] = $css;
+    }
+    return true;
+}
+
+function wp_get_attachment_image_src( $attachment_id, $size = 'thumbnail', $icon = false ) {
+    $aid = (int) $attachment_id;
+    if ( $aid <= 0 || ! isset( $GLOBALS['azom_attachments_store'][ $aid ] ) ) {
+        return false;
+    }
+    $meta = $GLOBALS['azom_attachments_store'][ $aid ];
+    $url  = trim( (string) ( $meta['url'] ?? '' ) );
+    if ( $url === '' ) {
+        return false;
+    }
+    return array( $url, (int) ( $meta['width'] ?? 300 ), (int) ( $meta['height'] ?? 300 ), false );
+}
+
+function wp_get_attachment_image_url( $attachment_id, $size = 'thumbnail', $icon = false ) {
+    $src = wp_get_attachment_image_src( $attachment_id, $size, $icon );
+    return is_array( $src ) ? (string) $src[0] : false;
+}
+
+function wp_get_attachment_image( $attachment_id, $size = 'thumbnail', $icon = false, $attr = '' ): string {
+    $aid = (int) $attachment_id;
+    $src = wp_get_attachment_image_src( $aid, $size, $icon );
+    if ( ! is_array( $src ) ) {
+        return '';
+    }
+    $meta      = $GLOBALS['azom_attachments_store'][ $aid ] ?? array();
+    $alt       = (string) ( $meta['alt'] ?? '' );
+    $extra_cls = '';
+    if ( is_array( $attr ) ) {
+        if ( isset( $attr['alt'] ) ) {
+            $alt = (string) $attr['alt'];
+        }
+        if ( isset( $attr['class'] ) ) {
+            $extra_cls = ' ' . trim( (string) $attr['class'] );
+        }
+    }
+    $size_tok = is_string( $size ) ? sanitize_key( $size ) : 'thumbnail';
+    return '<img src="' . esc_url( $src[0] ) . '" alt="' . esc_attr( $alt ) . '" width="' . (int) $src[1] . '" height="' . (int) $src[2] . '" class="attachment-' . esc_attr( $size_tok ) . esc_attr( $extra_cls ) . '" />';
+}
+
+function wc_placeholder_img_src( $size = 'woocommerce_thumbnail' ): string {
+    return 'https://azom.example.test/wp-content/uploads/woocommerce-placeholder.png';
+}
+
+function wc_placeholder_img( $size = 'woocommerce_thumbnail', $attr = '' ): string {
+    $alt = is_array( $attr ) && isset( $attr['alt'] ) ? (string) $attr['alt'] : 'Placeholder';
+    return '<img src="' . esc_url( wc_placeholder_img_src( $size ) ) . '" alt="' . esc_attr( $alt ) . '" class="woocommerce-placeholder wp-post-image" />';
+}
+
+class WC_DateTime {
+    private int $ts;
+    public function __construct( int $ts = 1765742400 ) {
+        $this->ts = $ts;
+    }
+    public function getTimestamp(): int {
+        return $this->ts;
+    }
+    public function format( string $format ): string {
+        return gmdate( $format, $this->ts );
+    }
+    public function date_i18n( string $format = 'Y-m-d H:i' ): string {
+        return date_i18n( $format, $this->ts );
+    }
+    public function __toString(): string {
+        return gmdate( 'c', $this->ts );
+    }
 }
 
 function wc_get_is_paid_statuses() {
@@ -644,6 +915,12 @@ class WC_Order_Item_Product {
     public function __construct( array $data ) {
         $this->data = $data;
     }
+    public function get_id(): int {
+        return (int) ( $this->data['item_id'] ?? $this->data['id'] ?? $this->get_product_id() );
+    }
+    public function get_order_id(): int {
+        return (int) ( $this->data['order_id'] ?? 0 );
+    }
     public function get_product_id(): int {
         return (int) ( $this->data['product_id'] ?? 0 );
     }
@@ -656,8 +933,43 @@ class WC_Order_Item_Product {
     public function get_quantity(): int {
         return max( 1, (int) ( $this->data['quantity'] ?? 1 ) );
     }
+    public function get_subtotal(): string {
+        return (string) ( $this->data['line_subtotal'] ?? $this->data['line_total'] ?? '0' );
+    }
+    public function get_subtotal_tax(): string {
+        return (string) ( $this->data['subtotal_tax'] ?? $this->data['line_tax'] ?? '0' );
+    }
     public function get_total(): string {
         return (string) ( $this->data['line_total'] ?? '0' );
+    }
+    public function get_total_tax(): string {
+        return (string) ( $this->data['line_tax'] ?? '0' );
+    }
+    public function get_taxes(): array {
+        $tax = (float) $this->get_total_tax();
+        $sub = (float) $this->get_subtotal_tax();
+        return array( 'total' => array( 1 => $tax ), 'subtotal' => array( 1 => $sub ) );
+    }
+    public function get_tax_class(): string {
+        return (string) ( $this->data['tax_class'] ?? '' );
+    }
+    public function get_tax_status(): string {
+        return (string) ( $this->data['tax_status'] ?? 'taxable' );
+    }
+    public function get_meta( $key, $single = true ) {
+        $k    = (string) $key;
+        $meta = is_array( $this->data['meta'] ?? null ) ? $this->data['meta'] : array();
+        if ( array_key_exists( $k, $meta ) ) {
+            $val = $meta[ $k ];
+        } elseif ( array_key_exists( $k, $this->data ) ) {
+            $val = $this->data[ $k ];
+        } else {
+            $val = '';
+        }
+        return $single ? $val : ( $val === '' ? array() : array( $val ) );
+    }
+    public function get_formatted_meta_data( $hideprefix = '_', $include_all = false ): array {
+        return array();
     }
     public function get_product() {
         $pid = $this->get_product_id();
@@ -666,16 +978,23 @@ class WC_Order_Item_Product {
         }
         return new WC_Product(
             array(
-                'id'            => $pid,
-                'name'          => $this->get_name(),
-                'sku'           => (string) ( $this->data['sku'] ?? '' ),
-                'categories'    => $this->data['categories'] ?? array(),
-                'cross_sell_ids'=> $this->data['cross_sell_ids'] ?? array(),
-                'upsell_ids'    => $this->data['upsell_ids'] ?? array(),
-                'attributes'    => $this->data['attributes'] ?? array(),
-                'meta'          => $this->data['meta'] ?? array(),
-                'in_stock'      => $this->data['in_stock'] ?? true,
-                'backorder'     => $this->data['backorder'] ?? false,
+                'id'             => $pid,
+                'name'           => $this->get_name(),
+                'sku'            => (string) ( $this->data['sku'] ?? '' ),
+                'slug'           => (string) ( $this->data['slug'] ?? 'product-' . $pid ),
+                'permalink'      => (string) ( $this->data['permalink'] ?? '/produkt/' . (string) ( $this->data['slug'] ?? 'product-' . $pid ) . '/' ),
+                'price'          => (string) ( $this->data['unit_price'] ?? $this->data['price'] ?? $this->get_total() ),
+                'regular_price'  => (string) ( $this->data['regular_price'] ?? $this->data['unit_price'] ?? $this->get_total() ),
+                'sale_price'     => (string) ( $this->data['sale_price'] ?? '' ),
+                'image_id'       => array_key_exists( 'image_id', $this->data ) ? (int) $this->data['image_id'] : 0,
+                'image_url'      => (string) ( $this->data['image_url'] ?? '' ),
+                'categories'     => $this->data['categories'] ?? array(),
+                'cross_sell_ids' => $this->data['cross_sell_ids'] ?? array(),
+                'upsell_ids'     => $this->data['upsell_ids'] ?? array(),
+                'attributes'     => $this->data['attributes'] ?? array(),
+                'meta'           => $this->data['meta'] ?? array(),
+                'in_stock'       => $this->data['in_stock'] ?? true,
+                'backorder'      => $this->data['backorder'] ?? false,
             )
         );
     }
@@ -714,6 +1033,7 @@ class WC_Order {
         return (string) ( $this->data['order_number'] ?? $this->get_id() );
     }
     public function get_order_key(): string {
+        $this->record_read( 'get_order_key' );
         return (string) ( $this->data['order_key'] ?? '' );
     }
     public function key_is_valid( $key ): bool {
@@ -721,7 +1041,7 @@ class WC_Order {
         if ( array_key_exists( 'valid_order_key', $this->data ) && $this->data['valid_order_key'] === false ) {
             return false;
         }
-        return (string) $key !== '' && hash_equals( $this->get_order_key(), (string) $key );
+        return (string) $key !== '' && hash_equals( (string) ( $this->data['order_key'] ?? '' ), (string) $key );
     }
     public function get_status(): string {
         $this->record_read( 'get_status' );
@@ -739,15 +1059,36 @@ class WC_Order {
         $this->record_read( 'is_paid' );
         return in_array( $this->get_status(), wc_get_is_paid_statuses(), true );
     }
-    public function get_items(): array {
+    public function needs_payment(): bool {
+        return in_array( $this->get_status(), array( 'pending', 'failed' ), true );
+    }
+    public function get_items( $types = 'line_item' ): array {
         $this->record_read( 'get_items' );
+        $want_types = is_array( $types ) ? $types : array( (string) $types );
+        if ( ! in_array( 'line_item', $want_types, true ) ) {
+            if ( in_array( 'shipping', $want_types, true ) ) {
+                return $this->get_shipping_methods();
+            }
+            return array();
+        }
         $out = array();
+        $oid = $this->get_id();
         foreach ( ( $this->data['line_items'] ?? array() ) as $row ) {
             if ( is_array( $row ) ) {
+                if ( ! isset( $row['order_id'] ) ) {
+                    $row['order_id'] = $oid;
+                }
                 $out[] = new WC_Order_Item_Product( $row );
             }
         }
         return $out;
+    }
+    public function get_item_count(): int {
+        $cnt = 0;
+        foreach ( $this->get_items() as $item ) {
+            $cnt += $item->get_quantity();
+        }
+        return $cnt;
     }
     public function get_shipping_methods(): array {
         $raw = $this->data['shipping_methods'] ?? array();
@@ -775,8 +1116,14 @@ class WC_Order {
     public function get_shipping_country(): string {
         return (string) ( $this->data['shipping_country'] ?? 'NO' );
     }
+    public function get_shipping_city(): string {
+        return (string) ( $this->data['shipping_city'] ?? 'Testbyen' );
+    }
+    public function get_shipping_postcode(): string {
+        return (string) ( $this->data['shipping_postcode'] ?? '0000' );
+    }
     public function get_currency(): string {
-        return (string) ( $this->data['currency'] ?? 'NOK' );
+        return (string) ( $this->data['currency'] ?? get_woocommerce_currency() );
     }
     public function get_subtotal(): float {
         $this->record_read( 'get_subtotal' );
@@ -788,12 +1135,150 @@ class WC_Order {
     public function get_shipping_total(): float {
         return (float) ( $this->data['shipping_total'] ?? 0.0 );
     }
+    public function get_total_tax(): float {
+        return (float) ( $this->data['tax_total'] ?? 0.0 );
+    }
+    public function get_shipping_tax(): float {
+        return (float) ( $this->data['shipping_tax'] ?? 0.0 );
+    }
+    public function get_discount_tax(): float {
+        return (float) ( $this->data['discount_tax'] ?? 0.0 );
+    }
+    public function get_cart_tax(): float {
+        return max( 0.0, $this->get_total_tax() - $this->get_shipping_tax() );
+    }
+    public function get_tax_totals(): array {
+        $tax = $this->get_total_tax();
+        if ( $tax <= 0.0 ) {
+            return array();
+        }
+        return array(
+            'MVA-1' => (object) array(
+                'id'               => 1,
+                'rate_id'          => 1,
+                'is_compound'      => false,
+                'label'            => 'Moms (inkl.)',
+                'amount'           => $tax,
+                'formatted_amount' => wc_price( $tax, array( 'currency' => $this->get_currency() ) ),
+            ),
+        );
+    }
     public function get_total(): float {
         $this->record_read( 'get_total' );
         return (float) ( $this->data['total'] ?? 0.0 );
     }
-    public function get_user_id(): int {
+    public function get_subtotal_to_display(): string {
+        return wc_price( $this->get_subtotal(), array( 'currency' => $this->get_currency() ) );
+    }
+    public function get_discount_to_display(): string {
+        return '-' . wc_price( $this->get_discount_total(), array( 'currency' => $this->get_currency() ) );
+    }
+    public function get_shipping_to_display(): string {
+        $ship = $this->get_shipping_total();
+        if ( $ship <= 0.0 ) {
+            return esc_html( $this->get_shipping_method() );
+        }
+        return wc_price( $ship, array( 'currency' => $this->get_currency() ) ) . ' via ' . esc_html( $this->get_shipping_method() );
+    }
+    public function get_formatted_order_total(): string {
+        return wc_price( $this->get_total(), array( 'currency' => $this->get_currency() ) );
+    }
+    public function get_item_subtotal( $item, bool $inc_tax = false, bool $round = true ): float {
+        $qty = $item instanceof WC_Order_Item_Product ? $item->get_quantity() : 1;
+        $sub = $item instanceof WC_Order_Item_Product ? (float) $item->get_subtotal() : 0.0;
+        $val = $sub / max( 1, $qty );
+        return $round ? round( $val, 2 ) : $val;
+    }
+    public function get_item_total( $item, bool $inc_tax = false, bool $round = true ): float {
+        $qty = $item instanceof WC_Order_Item_Product ? $item->get_quantity() : 1;
+        $tot = $item instanceof WC_Order_Item_Product ? (float) $item->get_total() : 0.0;
+        $val = $tot / max( 1, $qty );
+        return $round ? round( $val, 2 ) : $val;
+    }
+    public function get_line_subtotal( $item, bool $inc_tax = false, bool $round = true ): float {
+        $val = $item instanceof WC_Order_Item_Product ? (float) $item->get_subtotal() : 0.0;
+        return $round ? round( $val, 2 ) : $val;
+    }
+    public function get_line_total( $item, bool $inc_tax = false, bool $round = true ): float {
+        $val = $item instanceof WC_Order_Item_Product ? (float) $item->get_total() : 0.0;
+        return $round ? round( $val, 2 ) : $val;
+    }
+    public function get_formatted_line_subtotal( $item ): string {
+        $amt = $item instanceof WC_Order_Item_Product ? (float) $item->get_total() : 0.0;
+        return wc_price( $amt, array( 'currency' => $this->get_currency() ) );
+    }
+    public function get_order_item_totals(): array {
+        $cur  = $this->get_currency();
+        $rows = array(
+            'cart_subtotal' => array( 'label' => 'Subtotal:', 'value' => $this->get_subtotal_to_display() ),
+        );
+        if ( $this->get_discount_total() > 0.0 ) {
+            $rows['discount'] = array( 'label' => 'Discount:', 'value' => $this->get_discount_to_display() );
+        }
+        $rows['shipping'] = array( 'label' => 'Shipping:', 'value' => $this->get_shipping_to_display() );
+        if ( $this->get_total_tax() > 0.0 ) {
+            $rows['tax'] = array( 'label' => 'Tax:', 'value' => wc_price( $this->get_total_tax(), array( 'currency' => $cur ) ) );
+        }
+        $rows['payment_method'] = array( 'label' => 'Payment method:', 'value' => esc_html( $this->get_payment_method_title() ) );
+        $rows['order_total']    = array( 'label' => 'Total:', 'value' => $this->get_formatted_order_total() );
+        return $rows;
+    }
+    public function get_coupon_codes(): array {
+        $code = trim( (string) ( $this->data['coupon_code'] ?? '' ) );
+        return $code !== '' ? array( $code ) : array();
+    }
+    public function get_customer_id(): int {
+        $this->record_read( 'get_customer_id' );
         return (int) ( $this->data['customer_id'] ?? 0 );
+    }
+    public function get_user_id(): int {
+        return $this->get_customer_id();
+    }
+    public function get_billing_first_name(): string {
+        $full = trim( (string) ( $this->data['customer_name'] ?? 'Test Kunde' ) );
+        $parts = preg_split( '/\s+/', $full );
+        return (string) ( $parts[0] ?? 'Test' );
+    }
+    public function get_billing_last_name(): string {
+        $full = trim( (string) ( $this->data['customer_name'] ?? 'Test Kunde' ) );
+        $parts = preg_split( '/\s+/', $full, 2 );
+        return (string) ( $parts[1] ?? 'Kunde' );
+    }
+    public function get_billing_email(): string {
+        return (string) ( $this->data['customer_email'] ?? 'test@example.invalid' );
+    }
+    public function get_billing_phone(): string {
+        return (string) ( $this->data['customer_phone'] ?? '+1 555 0100' );
+    }
+    public function get_billing_city(): string {
+        return (string) ( $this->data['shipping_city'] ?? 'Testbyen' );
+    }
+    public function get_billing_country(): string {
+        return $this->get_shipping_country();
+    }
+    public function get_formatted_billing_address(): string {
+        return esc_html( $this->get_billing_first_name() . ' ' . $this->get_billing_last_name() . ', ' . $this->get_billing_city() );
+    }
+    public function get_formatted_shipping_address(): string {
+        return esc_html( $this->get_billing_first_name() . ' ' . $this->get_billing_last_name() . ', ' . $this->get_shipping_city() );
+    }
+    public function get_payment_method(): string {
+        return (string) ( $this->data['payment_method'] ?? 'azom_synth_card' );
+    }
+    public function get_payment_method_title(): string {
+        return (string) ( $this->data['payment_method_title'] ?? 'Kortbetaling' );
+    }
+    public function get_date_created(): WC_DateTime {
+        return new WC_DateTime();
+    }
+    public function get_checkout_order_received_url(): string {
+        return home_url( '/checkout/order-received/' . $this->get_id() . '/?key=' . rawurlencode( (string) ( $this->data['order_key'] ?? '' ) ) );
+    }
+    public function get_checkout_payment_url( $on_checkout = false ): string {
+        return home_url( '/checkout/order-pay/' . $this->get_id() . '/?pay_for_order=true&key=' . rawurlencode( (string) ( $this->data['order_key'] ?? '' ) ) );
+    }
+    public function get_view_order_url(): string {
+        return home_url( '/my-account/view-order/' . $this->get_id() . '/' );
     }
     public function get_variation_attributes(): array {
         return is_array( $this->data['variation_attributes'] ?? null ) ? $this->data['variation_attributes'] : array();
@@ -924,7 +1409,30 @@ class WC_Product {
         return is_array( $this->data['variation_attributes'] ?? null ) ? $this->data['variation_attributes'] : array();
     }
     public function get_image_id(): int {
-        return (int) ( $this->data['image_id'] ?? 100 );
+        if ( array_key_exists( 'image_id', $this->data ) ) {
+            return max( 0, (int) ( $this->data['image_id'] ?? 0 ) );
+        }
+        return 100;
+    }
+    public function get_image( $size = 'woocommerce_thumbnail', $attr = array(), bool $placeholder = true ): string {
+        $img_id = $this->get_image_id();
+        if ( $img_id > 0 ) {
+            $html = wp_get_attachment_image( $img_id, $size, false, $attr );
+            if ( $html !== '' ) {
+                return $html;
+            }
+        }
+        $direct_url = trim( (string) ( $this->data['image_url'] ?? '' ) );
+        if ( $direct_url !== '' ) {
+            return '<img src="' . esc_url( $direct_url ) . '" alt="' . esc_attr( $this->get_name() ) . '" class="wp-post-image" />';
+        }
+        return $placeholder ? wc_placeholder_img( $size, $attr ) : '';
+    }
+    public function get_gallery_image_ids(): array {
+        return array_map( 'intval', (array) ( $this->data['gallery_image_ids'] ?? array() ) );
+    }
+    public function is_visible(): bool {
+        return ! array_key_exists( 'visible', $this->data ) || (bool) $this->data['visible'];
     }
     public function get_stock_quantity(): ?int {
         return isset( $this->data['stock_quantity'] ) ? (int) $this->data['stock_quantity'] : null;
@@ -933,8 +1441,15 @@ class WC_Product {
         return is_array( $this->data['variations'] ?? null ) ? $this->data['variations'] : array();
     }
     public function get_meta( $key, $single = true ) {
+        $k    = (string) $key;
         $meta = is_array( $this->data['meta'] ?? null ) ? $this->data['meta'] : array();
-        $val  = $meta[ (string) $key ] ?? '';
+        if ( array_key_exists( $k, $meta ) ) {
+            $val = $meta[ $k ];
+        } elseif ( array_key_exists( $k, $this->data ) ) {
+            $val = $this->data[ $k ];
+        } else {
+            $val = '';
+        }
         return $single ? $val : ( $val === '' ? array() : array( $val ) );
     }
     public function azom_all_meta(): array {
@@ -989,7 +1504,23 @@ function wc_get_products( $args = array() ): array {
 
 foreach ( (array) ( $azom_payload['catalog_products'] ?? array() ) as $azom_p ) {
     if ( is_array( $azom_p ) && isset( $azom_p['id'] ) ) {
-        $GLOBALS['azom_products_store'][ (int) $azom_p['id'] ] = new WC_Product( $azom_p );
+        $azom_cp_id  = (int) $azom_p['id'];
+        $azom_cp_url = trim( (string) ( $azom_p['image_url'] ?? '' ) );
+        $azom_cp_iid = array_key_exists( 'image_id', $azom_p )
+            ? max( 0, (int) $azom_p['image_id'] )
+            : ( $azom_cp_url !== '' ? ( 5000 + $azom_cp_id ) : 0 );
+        if ( $azom_cp_iid > 0 && $azom_cp_url !== '' ) {
+            $GLOBALS['azom_attachments_store'][ $azom_cp_iid ] = array(
+                'url'    => $azom_cp_url,
+                'alt'    => (string) ( $azom_p['name'] ?? 'Product' ),
+                'width'  => 300,
+                'height' => 300,
+            );
+            if ( ! array_key_exists( 'image_id', $azom_p ) ) {
+                $azom_p['image_id'] = $azom_cp_iid;
+            }
+        }
+        $GLOBALS['azom_products_store'][ $azom_cp_id ] = new WC_Product( $azom_p );
     }
 }
 
@@ -1029,7 +1560,17 @@ ob_start();
 ( static function () use ( $azom_entry_candidates ): void {
     foreach ( $azom_entry_candidates as $azom_entry_file ) {
         if ( is_file( $azom_entry_file ) && ! is_link( $azom_entry_file ) ) {
-            require_once $azom_entry_file;
+            try {
+                require_once $azom_entry_file;
+            } catch ( Throwable $e ) {
+                $GLOBALS['azom_php_errors'][] = array(
+                    'severity'        => E_ERROR,
+                    'exception_class' => get_class( $e ),
+                    'message'         => substr( $e->getMessage(), 0, 240 ),
+                    'file'            => basename( $e->getFile() ),
+                    'line'            => (int) $e->getLine(),
+                );
+            }
             break;
         }
     }
@@ -1061,6 +1602,7 @@ foreach ( $GLOBALS['azom_wp_filters'] as $azom_hook_name => $azom_prios ) {
 }
 
 $azom_mode   = (string) ( $azom_payload['mode'] ?? 'inspect' );
+$GLOBALS['azom_active_mode'] = $azom_mode;
 $azom_result = array(
     'ok'                       => true,
     'runtime_executed'         => true,
@@ -1150,12 +1692,33 @@ if ( $azom_mode === 'inspect' ) {
         );
     if ( isset( $azom_payload['fixture'] ) && is_array( $azom_payload['fixture'] ) ) {
         $azom_fix = $azom_payload['fixture'];
+        if ( ! empty( $azom_fix['currency'] ) ) {
+            $GLOBALS['azom_currency'] = strtoupper( (string) $azom_fix['currency'] );
+            $GLOBALS['azom_options_store']['woocommerce_currency'] = $GLOBALS['azom_currency'];
+        }
+        if ( ! empty( $azom_fix['locale'] ) ) {
+            $GLOBALS['azom_locale'] = (string) $azom_fix['locale'];
+        }
+        if ( array_key_exists( 'current_user_id', $azom_fix ) ) {
+            $GLOBALS['azom_current_user_id'] = max( 0, (int) $azom_fix['current_user_id'] );
+        } elseif ( ! empty( $azom_fix['is_guest'] ) || ( $azom_fix['valid_order_key'] ?? true ) === false || ! empty( $azom_fix['missing_order'] ) ) {
+            $GLOBALS['azom_current_user_id'] = 0;
+        } else {
+            $GLOBALS['azom_current_user_id'] = max( 0, (int) ( $azom_fix['customer_id'] ?? 0 ) );
+        }
         $azom_oid = (int) ( $azom_fix['order_id'] ?? 900101 );
         $GLOBALS['azom_orders_store'][ $azom_oid ] = new WC_Order( $azom_fix );
         $GLOBALS['azom_query_vars']['order-received'] = $azom_oid;
-        $_GET['key'] = ( ( $azom_fix['valid_order_key'] ?? true ) === false )
-            ? 'wc_order_invalid_000'
-            : (string) ( $azom_fix['order_key'] ?? 'wc_order_synth_valid_900101' );
+        $azom_stored_key = (string) ( $azom_fix['order_key'] ?? 'wc_order_synth_valid_900101' );
+        if ( isset( $azom_fix['request_order_key'] ) && (string) $azom_fix['request_order_key'] !== '' ) {
+            $_GET['key'] = (string) $azom_fix['request_order_key'];
+        } elseif ( ( $azom_fix['valid_order_key'] ?? true ) === false ) {
+            $_GET['key'] = ( $azom_stored_key === 'wc_order_synth_invalid_request_999' )
+                ? 'wc_order_synth_invalid_request_999_mismatch'
+                : 'wc_order_synth_invalid_request_999';
+        } else {
+            $_GET['key'] = $azom_stored_key;
+        }
     }
     if ( isset( $azom_payload['product'] ) && is_array( $azom_payload['product'] ) ) {
         $azom_pr = new WC_Product( $azom_payload['product'] );
@@ -1182,23 +1745,58 @@ if ( $azom_mode === 'inspect' ) {
     $azom_fix = isset( $azom_payload['fixture'] ) && is_array( $azom_payload['fixture'] )
         ? $azom_payload['fixture']
         : array( 'order_id' => 900101, 'status' => 'processing', 'order_key' => 'wc_order_synth_valid_900101' );
+    if ( ! empty( $azom_fix['currency'] ) ) {
+        $GLOBALS['azom_currency'] = strtoupper( (string) $azom_fix['currency'] );
+        $GLOBALS['azom_options_store']['woocommerce_currency'] = $GLOBALS['azom_currency'];
+    }
+    if ( ! empty( $azom_fix['locale'] ) ) {
+        $GLOBALS['azom_locale'] = (string) $azom_fix['locale'];
+    }
+    if ( array_key_exists( 'current_user_id', $azom_fix ) ) {
+        $GLOBALS['azom_current_user_id'] = max( 0, (int) $azom_fix['current_user_id'] );
+    } elseif ( ! empty( $azom_fix['is_guest'] ) || ( $azom_fix['valid_order_key'] ?? true ) === false || ! empty( $azom_fix['missing_order'] ) ) {
+        $GLOBALS['azom_current_user_id'] = 0;
+    } else {
+        $GLOBALS['azom_current_user_id'] = max( 0, (int) ( $azom_fix['customer_id'] ?? 0 ) );
+    }
     $azom_oid = (int) ( $azom_fix['order_id'] ?? 900101 );
     foreach ( (array) ( $azom_fix['line_items'] ?? array() ) as $azom_li ) {
         if ( is_array( $azom_li ) && isset( $azom_li['product_id'] ) ) {
             $azom_lpid = (int) $azom_li['product_id'];
-            if ( $azom_lpid > 0 && ! isset( $GLOBALS['azom_products_store'][ $azom_lpid ] ) ) {
+            $azom_img_id = array_key_exists( 'image_id', $azom_li ) ? max( 0, (int) $azom_li['image_id'] ) : 0;
+            $azom_img_url = trim( (string) ( $azom_li['image_url'] ?? '' ) );
+            if ( $azom_img_id === 0 && $azom_img_url !== '' ) {
+                $azom_img_id = 5000 + max( 1, $azom_lpid );
+            }
+            if ( $azom_img_id > 0 && $azom_img_url !== '' ) {
+                $GLOBALS['azom_attachments_store'][ $azom_img_id ] = array(
+                    'url'    => $azom_img_url,
+                    'alt'    => (string) ( $azom_li['name'] ?? 'Product' ),
+                    'width'  => 300,
+                    'height' => 300,
+                );
+            }
+            if ( $azom_lpid > 0 && ( ! empty( $azom_fix['missing_image'] ) || ! isset( $GLOBALS['azom_products_store'][ $azom_lpid ] ) ) ) {
+                $azom_slug = (string) ( $azom_li['slug'] ?? 'product-' . $azom_lpid );
                 $GLOBALS['azom_products_store'][ $azom_lpid ] = new WC_Product(
                     array(
-                        'id'            => $azom_lpid,
-                        'name'          => (string) ( $azom_li['name'] ?? 'Product' ),
-                        'sku'           => (string) ( $azom_li['sku'] ?? '' ),
-                        'categories'    => $azom_li['categories'] ?? array(),
-                        'cross_sell_ids'=> $azom_li['cross_sell_ids'] ?? array(),
-                        'upsell_ids'    => $azom_li['upsell_ids'] ?? array(),
-                        'attributes'    => $azom_li['attributes'] ?? array(),
-                        'meta'          => $azom_li['meta'] ?? array(),
-                        'in_stock'      => $azom_li['in_stock'] ?? true,
-                        'backorder'     => $azom_li['backorder'] ?? false,
+                        'id'             => $azom_lpid,
+                        'name'           => (string) ( $azom_li['name'] ?? 'Product' ),
+                        'sku'            => (string) ( $azom_li['sku'] ?? '' ),
+                        'slug'           => $azom_slug,
+                        'permalink'      => (string) ( $azom_li['permalink'] ?? '/produkt/' . $azom_slug . '/' ),
+                        'price'          => (string) ( $azom_li['unit_price'] ?? $azom_li['price'] ?? $azom_li['line_total'] ?? '0' ),
+                        'regular_price'  => (string) ( $azom_li['regular_price'] ?? $azom_li['unit_price'] ?? $azom_li['line_total'] ?? '0' ),
+                        'sale_price'     => (string) ( $azom_li['sale_price'] ?? '' ),
+                        'image_id'       => $azom_img_id,
+                        'image_url'      => $azom_img_url,
+                        'categories'     => $azom_li['categories'] ?? array(),
+                        'cross_sell_ids' => $azom_li['cross_sell_ids'] ?? array(),
+                        'upsell_ids'     => $azom_li['upsell_ids'] ?? array(),
+                        'attributes'     => $azom_li['attributes'] ?? array(),
+                        'meta'           => $azom_li['meta'] ?? array(),
+                        'in_stock'       => $azom_li['in_stock'] ?? true,
+                        'backorder'      => $azom_li['backorder'] ?? false,
                     )
                 );
             }
@@ -1207,39 +1805,183 @@ if ( $azom_mode === 'inspect' ) {
     $azom_missing_order = ! empty( $azom_fix['missing_order'] );
     $order = $azom_missing_order ? false : new WC_Order( $azom_fix );
     if ( $order instanceof WC_Order ) {
-        $GLOBALS['azom_orders_store'][ $azom_oid ]     = $order;
+        $GLOBALS['azom_orders_store'][ $azom_oid ] = $order;
     }
     $GLOBALS['azom_query_vars']['order-received'] = $azom_missing_order ? 0 : $azom_oid;
-    $_GET['key'] = ( ( $azom_fix['valid_order_key'] ?? true ) === false || $azom_missing_order )
-        ? 'wc_order_synth_invalid_000'
-        : (string) ( $azom_fix['order_key'] ?? 'wc_order_synth_valid_900101' );
+    $azom_stored_key = $order instanceof WC_Order ? $order->get_order_key() : (string) ( $azom_fix['order_key'] ?? 'wc_order_synth_valid_900101' );
+    if ( isset( $azom_fix['request_order_key'] ) && (string) $azom_fix['request_order_key'] !== '' ) {
+        $_GET['key'] = (string) $azom_fix['request_order_key'];
+    } elseif ( ( $azom_fix['valid_order_key'] ?? true ) === false || $azom_missing_order ) {
+        $_GET['key'] = ( $azom_stored_key === 'wc_order_synth_invalid_request_999' )
+            ? 'wc_order_synth_invalid_request_999_mismatch'
+            : 'wc_order_synth_invalid_request_999';
+    } else {
+        $_GET['key'] = $azom_stored_key;
+    }
 
-    $azom_render_once = static function () use ( $order, $azom_tpl_resolution ): array {
+function azom_render_woo_core_order_details( WC_Order $order ): string {
+    $prev_track                      = ! empty( $GLOBALS['azom_track_mutations'] );
+    $GLOBALS['azom_track_mutations'] = false;
+    try {
+        $cur = $order->get_currency();
+        $out = '<section class="woocommerce-order-details" data-currency="' . esc_attr( $cur ) . '">';
+        $out .= '<ul class="woocommerce-order-overview woocommerce-thankyou-order-details order_details">';
+        $out .= '<li class="woocommerce-order-overview__order order">Ordernr: <strong>' . esc_html( $order->get_order_number() ) . '</strong></li>';
+        $out .= '<li class="woocommerce-order-overview__total total">Totalt: <strong>' . $order->get_formatted_order_total() . '</strong></li>';
+        $out .= '</ul>';
+        $out .= '<h2 class="woocommerce-order-details__title">Ordredetaljer</h2>';
+        $out .= '<table class="woocommerce-table woocommerce-table--order-details shop_table order_details"><tbody>';
+        foreach ( $order->get_items() as $item ) {
+            if ( ! ( $item instanceof WC_Order_Item_Product ) ) {
+                continue;
+            }
+            $qty_html = ' <strong class="product-quantity">&times;&nbsp;' . (int) $item->get_quantity() . '</strong>';
+            $out     .= '<tr class="woocommerce-table__line-item order_item">';
+            $out     .= '<td class="woocommerce-table__product-name product-name">' . esc_html( $item->get_name() ) . $qty_html . '</td>';
+            $out     .= '<td class="woocommerce-table__product-total product-total">' . $order->get_formatted_line_subtotal( $item ) . '</td>';
+            $out     .= '</tr>';
+        }
+        $out .= '</tbody><tfoot>';
+        $out .= '<tr class="cart-subtotal"><th>Subtotal:</th><td>' . $order->get_subtotal_to_display() . '</td></tr>';
+        if ( $order->get_discount_total() > 0.0 ) {
+            $out .= '<tr class="cart-discount"><th>Rabat:</th><td>' . $order->get_discount_to_display() . '</td></tr>';
+        }
+        if ( $order->get_shipping_total() > 0.0 ) {
+            $out .= '<tr class="shipping"><th>Fragt:</th><td>' . $order->get_shipping_to_display() . '</td></tr>';
+        }
+        if ( $order->get_total_tax() > 0.0 ) {
+            $out .= '<tr class="tax-total"><th>Moms:</th><td>' . wc_price( $order->get_total_tax(), array( 'currency' => $cur ) ) . '</td></tr>';
+        }
+        $out .= '<tr class="order-total"><th>Totalt:</th><td>' . $order->get_formatted_order_total() . '</td></tr>';
+        $out .= '</tfoot></table></section>';
+        return $out;
+    } finally {
+        $GLOBALS['azom_track_mutations'] = $prev_track;
+    }
+}
+
+function azom_render_woo_confirmation_blocks( string $block_html, $order, array &$executed_blocks ): string {
+    $prev_track                      = ! empty( $GLOBALS['azom_track_mutations'] );
+    $GLOBALS['azom_track_mutations'] = false;
+    try {
+        $render_cb = static function ( array $m ) use ( $order, &$executed_blocks ): string {
+            $blk = 'woocommerce/' . strtolower( (string) $m[1] );
+            if ( ! in_array( $blk, $executed_blocks, true ) ) {
+                $executed_blocks[] = $blk;
+            }
+            if ( ! ( $order instanceof WC_Order ) ) {
+                return '';
+            }
+            if ( $blk === 'woocommerce/order-confirmation-status' ) {
+                return '<div class="wc-block-order-confirmation-status"><p>Tack! Order #' . esc_html( $order->get_order_number() ) . ' (' . esc_html( $order->get_status() ) . ')</p></div>';
+            }
+            if ( $blk === 'woocommerce/order-confirmation-summary' ) {
+                return '<div class="wc-block-order-confirmation-summary"><ul><li>Order: #' . esc_html( $order->get_order_number() ) . '</li><li>Totalt: ' . $order->get_formatted_order_total() . '</li></ul></div>';
+            }
+            if ( $blk === 'woocommerce/order-confirmation-totals' ) {
+                return '<div class="wc-block-order-confirmation-totals">' . azom_render_woo_core_order_details( $order ) . '</div>';
+            }
+            if ( $blk === 'woocommerce/order-confirmation-shipping-address' ) {
+                return '<div class="wc-block-order-confirmation-shipping-address"><address>' . $order->get_formatted_shipping_address() . '</address></div>';
+            }
+            if ( $blk === 'woocommerce/order-confirmation-billing-address' ) {
+                return '<div class="wc-block-order-confirmation-billing-address"><address>' . $order->get_formatted_billing_address() . '</address></div>';
+            }
+            if ( $blk === 'woocommerce/order-confirmation-downloads' ) {
+                return '<div class="wc-block-order-confirmation-downloads"></div>';
+            }
+            if ( $blk === 'woocommerce/order-confirmation-additional-information' ) {
+                return '<div class="wc-block-order-confirmation-additional-information"></div>';
+            }
+            return '';
+        };
+        $expanded = (string) preg_replace_callback(
+            '/<!--\s*wp:woocommerce\/(order-confirmation-[a-z0-9_-]+)(?:\s+\{.*?\})?\s*(?:\/-->|-->.*?<!--\s*\/wp:woocommerce\/\1\s*-->)/is',
+            $render_cb,
+            $block_html
+        );
+        return do_shortcode( $expanded );
+    } finally {
+        $GLOBALS['azom_track_mutations'] = $prev_track;
+    }
+}
+
+    $azom_woo_core_rendered = false;
+    $azom_executed_blocks   = array();
+    $azom_render_once       = static function () use ( $order, $azom_tpl_resolution, $azom_fix, &$azom_woo_core_rendered, &$azom_executed_blocks ): array {
         ob_start();
         $template_used = 'hooks_only';
         $oid           = $order instanceof WC_Order ? $order->get_id() : 0;
         $kind          = (string) ( $azom_tpl_resolution['template_kind'] ?? 'default' );
         $classic_path  = (string) ( $azom_tpl_resolution['classic_path'] ?? '' );
         $block_path    = (string) ( $azom_tpl_resolution['block_path'] ?? '' );
-        if ( $kind === 'classic' && is_file( $classic_path ) && ! is_link( $classic_path ) ) {
-            include $classic_path;
-            $template_used = 'woocommerce/checkout/thankyou.php';
-        } elseif ( $kind === 'block' && is_file( $block_path ) && ! is_link( $block_path ) ) {
-            $azom_block_src = (string) file_get_contents( $block_path );
-            echo '<div class="wp-site-blocks azom-block-order-confirmation">';
-            if ( ! ( $order instanceof WC_Order ) || ! $order->key_is_valid( $_GET['key'] ?? '' ) ) {
-                echo '<section class="azom-ty-notice"><p>' . esc_html__( 'Logg inn eller bruk gyldig ordrelenke for ordredetaljer.', 'azom' ) . '</p></section>';
+        try {
+            if ( $kind === 'classic' && is_file( $classic_path ) && ! is_link( $classic_path ) ) {
+                include $classic_path;
+                $template_used = 'woocommerce/checkout/thankyou.php';
+            } elseif ( $kind === 'block' && is_file( $block_path ) && ! is_link( $block_path ) ) {
+                $azom_block_src = (string) file_get_contents( $block_path );
+                $prev_track     = ! empty( $GLOBALS['azom_track_mutations'] );
+                $GLOBALS['azom_track_mutations'] = false;
+                $block_key_ok  = ( $order instanceof WC_Order ) && $order->key_is_valid( $_GET['key'] ?? '' );
+                $block_cust_id = ( $order instanceof WC_Order ) ? $order->get_customer_id() : 0;
+                $block_own_ok  = empty( $azom_fix['wrong_customer'] ) && ( $block_cust_id === 0 || $block_cust_id === get_current_user_id() );
+                $block_st      = ( $order instanceof WC_Order ) ? $order->get_status() : '';
+                $GLOBALS['azom_track_mutations'] = $prev_track;
+                echo '<div class="wp-site-blocks azom-block-order-confirmation">';
+                if ( ! ( $order instanceof WC_Order ) || ! $block_key_ok || ! $block_own_ok ) {
+                    echo '<section class="azom-ty-notice"><p>' . esc_html__( 'Logg inn eller bruk gyldig ordrelenke for ordredetaljer.', 'azom' ) . '</p></section>';
+                } elseif ( in_array( $block_st, array( 'failed', 'cancelled', 'refunded' ), true ) ) {
+                    echo '<section class="azom-ty-notice woocommerce-notice--error"><p>Betaling mislykket / annullert. Prøv igen.</p></section>';
+                } else {
+                    $azom_rendered_blocks = azom_render_woo_confirmation_blocks( $azom_block_src, $order, $azom_executed_blocks );
+                    echo $azom_rendered_blocks;
+                }
+                do_action( 'woocommerce_thankyou', $oid );
+                echo '</div>';
+                $template_used = 'templates/order-confirmation.html';
             } else {
-                $azom_rendered_blocks = do_shortcode( $azom_block_src );
-                echo wp_kses_post( $azom_rendered_blocks );
+                ob_start();
+                do_action( 'woocommerce_thankyou', $oid );
+                $hook_out = (string) ob_get_clean();
+
+                $prev_track                      = ! empty( $GLOBALS['azom_track_mutations'] );
+                $GLOBALS['azom_track_mutations'] = false;
+                $hook_key_ok  = ( $order instanceof WC_Order ) && $order->key_is_valid( $_GET['key'] ?? '' );
+                $hook_cust_id = ( $order instanceof WC_Order ) ? $order->get_customer_id() : 0;
+                $hook_own_ok  = empty( $azom_fix['wrong_customer'] ) && ( $hook_cust_id === 0 || $hook_cust_id === get_current_user_id() );
+                $hook_st      = ( $order instanceof WC_Order ) ? $order->get_status() : '';
+                $GLOBALS['azom_track_mutations'] = $prev_track;
+
+                $already_has_totals = (
+                    stripos( $hook_out, 'order-total' ) !== false
+                    || stripos( $hook_out, 'woocommerce-order-details' ) !== false
+                    || stripos( $hook_out, 'azom-ty-totals' ) !== false
+                );
+                echo '<main class="woocommerce-order">';
+                if (
+                    $order instanceof WC_Order
+                    && empty( $GLOBALS['azom_php_errors'] )
+                    && trim( $hook_out ) !== ''
+                    && $hook_key_ok
+                    && $hook_own_ok
+                    && ! in_array( $hook_st, array( 'failed', 'cancelled', 'refunded' ), true )
+                    && ! $already_has_totals
+                ) {
+                    echo azom_render_woo_core_order_details( $order );
+                    $azom_woo_core_rendered = true;
+                }
+                echo $hook_out;
+                echo '</main>';
             }
-            do_action( 'woocommerce_thankyou', $oid );
-            echo '</div>';
-            $template_used = 'templates/order-confirmation.html';
-        } else {
-            echo '<main class="woocommerce-order">';
-            do_action( 'woocommerce_thankyou', $oid );
-            echo '</main>';
+        } catch ( Throwable $e ) {
+            $GLOBALS['azom_php_errors'][] = array(
+                'severity'        => E_ERROR,
+                'exception_class' => get_class( $e ),
+                'message'         => substr( $e->getMessage(), 0, 240 ),
+                'file'            => basename( $e->getFile() ),
+                'line'            => (int) $e->getLine(),
+            );
         }
         return array( (string) ob_get_clean(), $template_used );
     };
@@ -1274,15 +2016,21 @@ if ( $azom_mode === 'inspect' ) {
         }
     }
 
-    $azom_result['template_used']  = $azom_template_used;
-    $azom_result['rendered_html']  = $azom_rendered;
-    $azom_result['rendered_sha256']= hash( 'sha256', $azom_rendered );
-    $azom_result['css_text']       = implode( "\n", $azom_css_chunks );
-    $azom_result['missing_order']  = $azom_missing_order;
-    $azom_result['order_id']       = $order instanceof WC_Order ? $order->get_id() : 0;
-    $azom_result['order_status']   = $order instanceof WC_Order ? $order->get_status() : '';
-    $azom_result['is_paid']        = $order instanceof WC_Order ? $order->is_paid() : false;
-    $azom_result['valid_order_key']= $order instanceof WC_Order ? $order->key_is_valid( $_GET['key'] ?? '' ) : false;
+    $azom_result['template_used']                  = $azom_template_used;
+    $azom_result['woo_core_order_details_rendered'] = $azom_woo_core_rendered;
+    $azom_result['executed_blocks']                = array_values( array_unique( $azom_executed_blocks ) );
+    $azom_result['rendered_html']                  = $azom_rendered;
+    $azom_result['rendered_sha256'] = hash( 'sha256', $azom_rendered );
+    $azom_result['css_text']        = implode( "\n", $azom_css_chunks );
+    $azom_result['inline_css_text'] = implode( "\n", $GLOBALS['azom_inline_styles'] );
+    $azom_result['missing_order']   = $azom_missing_order;
+    $azom_result['order_id']        = $order instanceof WC_Order ? $order->get_id() : 0;
+    $azom_result['order_status']    = $order instanceof WC_Order ? $order->get_status() : '';
+    $azom_result['is_paid']         = $order instanceof WC_Order ? $order->is_paid() : false;
+    $azom_result['valid_order_key'] = $order instanceof WC_Order ? $order->key_is_valid( $_GET['key'] ?? '' ) : false;
+    $azom_result['currency']        = get_woocommerce_currency();
+    $azom_result['locale']          = get_locale();
+    $azom_result['current_user_id'] = get_current_user_id();
 } elseif ( $azom_mode === 'test_product' ) {
     $azom_run_single_product = static function ( array $pdata ): array {
         $prod = new WC_Product( $pdata );
@@ -1572,6 +2320,15 @@ $azom_result['assertions_executed']        = count( $GLOBALS['azom_assertions'] 
 $azom_result['order_mutations']            = $GLOBALS['azom_order_mutations'];
 $azom_result['order_mutated_during_render']= count( $GLOBALS['azom_order_mutations'] ) > 0;
 $azom_result['php_errors']                 = $GLOBALS['azom_php_errors'];
+$azom_result['inline_css_text']            = $azom_result['inline_css_text'] ?? implode( "\n", $GLOBALS['azom_inline_styles'] );
+if ( count( $GLOBALS['azom_php_errors'] ) > 0 ) {
+    foreach ( $GLOBALS['azom_php_errors'] as $azom_err_row ) {
+        if ( in_array( (int) ( $azom_err_row['severity'] ?? 0 ), array( E_ERROR, E_PARSE, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR ), true ) ) {
+            $azom_result['ok'] = false;
+            break;
+        }
+    }
+}
 
 $azom_result['order_reads']                 = $GLOBALS['azom_order_reads'] ?? array();
 // Refresh included files after mode rendering (classic templates load late).

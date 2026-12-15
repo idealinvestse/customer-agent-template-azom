@@ -1641,40 +1641,75 @@ def _process_job(
                         on_checkpoint=checkpoint,
                     )
                 )
-            elif payload.get("type") == "callback":
-                reply = as_reply(
-                    _call_supported(
-                        handler.handle_callback,
-                        chat_id,
-                        str(payload.get("data") or ""),
-                        on_progress=progress,
-                        on_text_delta=live.on_text_delta,
-                        on_text_reset=live.on_text_reset,
-                        on_stream_clear=live.on_stream_clear,
-                        on_phase_change=live.on_phase_change,
-                        on_checkpoint=checkpoint,
-                        task_id=job.get("task_id"),
-                    )
-                )
             else:
-                reply = as_reply(
-                    _call_supported(
-                        handler.handle,
-                        chat_id,
-                        str(payload.get("text") or ""),
-                        on_progress=progress,
-                        on_text_delta=live.on_text_delta,
-                        on_text_reset=live.on_text_reset,
-                        on_stream_clear=live.on_stream_clear,
-                        on_phase_change=live.on_phase_change,
-                        on_checkpoint=checkpoint,
-                        task_id=job.get("task_id"),
-                        image_paths=job_image_paths or None,
-                        quoted_reply_text=(
-                            str(payload.get("reply_to_text") or "").strip() or None
-                        ),
-                    )
-                )
+                chat_lock_key = f"wp_chat:{chat_id}"
+                acquire_lock = getattr(store, "acquire_resource_lock", None)
+                release_lock = getattr(store, "release_resource_lock", None)
+                with _action_lock(chat_lock_key):
+                    checkpoint()
+                    chat_db_lock_acquired = False
+                    if callable(acquire_lock):
+                        chat_deadline = time.monotonic() + 30.0
+                        while not chat_db_lock_acquired:
+                            checkpoint()
+                            chat_db_lock_acquired = bool(
+                                _invoke_resource_lock_fn(acquire_lock, chat_lock_key, job_id)
+                            )
+                            if chat_db_lock_acquired or time.monotonic() >= chat_deadline:
+                                break
+                            time.sleep(0.05)
+                    try:
+                        if callable(acquire_lock) and not chat_db_lock_acquired:
+                            reply = BotReply(
+                                text=(
+                                    "En annan körning i samma chatt pågår redan. "
+                                    "Försök igen om en stund."
+                                )
+                            )
+                        elif payload.get("type") == "callback":
+                            reply = as_reply(
+                                _call_supported(
+                                    handler.handle_callback,
+                                    chat_id,
+                                    str(payload.get("data") or ""),
+                                    on_progress=progress,
+                                    on_text_delta=live.on_text_delta,
+                                    on_text_reset=live.on_text_reset,
+                                    on_stream_clear=live.on_stream_clear,
+                                    on_phase_change=live.on_phase_change,
+                                    on_checkpoint=checkpoint,
+                                    task_id=job.get("task_id"),
+                                )
+                            )
+                        else:
+                            reply = as_reply(
+                                _call_supported(
+                                    handler.handle,
+                                    chat_id,
+                                    str(payload.get("text") or ""),
+                                    on_progress=progress,
+                                    on_text_delta=live.on_text_delta,
+                                    on_text_reset=live.on_text_reset,
+                                    on_stream_clear=live.on_stream_clear,
+                                    on_phase_change=live.on_phase_change,
+                                    on_checkpoint=checkpoint,
+                                    task_id=job.get("task_id"),
+                                    image_paths=job_image_paths or None,
+                                    quoted_reply_text=(
+                                        str(payload.get("reply_to_text") or "").strip() or None
+                                    ),
+                                )
+                            )
+                    finally:
+                        if chat_db_lock_acquired and callable(release_lock):
+                            try:
+                                _invoke_resource_lock_fn(release_lock, chat_lock_key, job_id)
+                            except Exception as exc:
+                                log.warning(
+                                    "release_resource_lock failed for %s (%s)",
+                                    chat_lock_key,
+                                    type(exc).__name__,
+                                )
             cancelled = store.cancel_requested(job_id)
             if cancelled:
                 reply = BotReply(text="Arbetet avbröts vid en säker kontrollpunkt.")

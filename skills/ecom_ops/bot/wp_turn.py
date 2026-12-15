@@ -1557,7 +1557,10 @@ def prepare_wp_turn(
             )
             from ecom_ops.wp_ops.review.plans import ReviewPlans
 
-            is_pure_continue = bool(WP_AFFIRMATIVE_CONTINUE_RE.fullmatch(user_message or ""))
+            is_pure_continue = bool(
+                force_wp_continuation
+                or WP_AFFIRMATIVE_CONTINUE_RE.fullmatch(user_message or "")
+            )
             # Turn-2 clarify answers carry Turn-1 requirements in the clarification
             # context (original request + picks); never drop them from the contract.
             _mc_text = "\n".join(
@@ -1590,12 +1593,25 @@ def prepare_wp_turn(
                         else:
                             mission_contract = existing_row["mission_contract"]
             if mission_contract is None and _mc_text.strip() and not is_pure_continue:
+                from ecom_ops.wp_ops.woo_dev_engine import infer_site_locale_currency
+
+                site_obj_mc = None
+                with __import__("contextlib").suppress(Exception):
+                    site_obj_mc, _ = ReviewPlans()._site(site_id)
+                st_locale, st_currency, cur_ver = infer_site_locale_currency(
+                    site_obj_mc, site_id=site_id
+                )
                 mission_contract = propose_mission_contract(
                     _mc_text,
                     site_id=site_id,
                     plan_id=active_pid,
                     actor=actor,
                     channel=channel or "telegram",
+                    chat_locale="sv",
+                    store_locale=st_locale,
+                    store_currency=st_currency,
+                    currency_verified=cur_ver,
+                    currency_source="site_inferred" if st_currency else "default",
                     model_extract_fn=_mission_model_extract_fn(),
                 )
                 if active_pid:
@@ -1966,6 +1982,11 @@ def append_wp_context_blocks(tool_block: str, state: WpTurnState) -> str:
         tool_block = f"{tool_block}\n\n{act_note}".strip() if tool_block else act_note
     mc = getattr(state, "mission_contract", None)
     if isinstance(mc, dict) and mc.get("requirements"):
+        from ecom_ops.wp_ops.verification_policy import (
+            format_upfront_policy_summary_sv,
+            resolve_verification_profile,
+        )
+
         req_labels = ", ".join(
             str(r.get("requirement_id") or "")
             for r in (mc.get("requirements") or ())[:6]
@@ -1977,9 +1998,14 @@ def append_wp_context_blocks(tool_block: str, state: WpTurnState) -> str:
             if amb.get("needs_clarification") and amb.get("question_sv")
             else ""
         )
+        policy_line = ""
+        with __import__("contextlib").suppress(Exception):
+            pinfo = resolve_verification_profile(mission_contract=mc)
+            policy_line = format_upfront_policy_summary_sv(mc, pinfo)
+        policy_suffix = f" Policy: {policy_line}" if policy_line else ""
         mc_note = (
             f"Aktivt uppdragskontrakt ({mc.get('target_type')}, rev={mc.get('contract_revision')}, "
-            f"sha={str(mc.get('contract_sha256') or '')[:12]}): {mc.get('summary_sv') or req_labels}.{amb_txt}"
+            f"sha={str(mc.get('contract_sha256') or '')[:12]}): {mc.get('summary_sv') or req_labels}.{policy_suffix}{amb_txt}"
         )
         tool_block = f"{tool_block}\n\n{mc_note}".strip() if tool_block else mc_note
     live_plan_id = (
@@ -2234,6 +2260,8 @@ class WpLoopOutcome:
     max_tool_ms: int = 0
     check_outcomes: dict[str, int] | None = None
     non_retryable_blocker: str | None = None
+    blocker_decision: dict[str, Any] | None = None
+    visual_check_open: bool = False
 
 
 _SAFE_TOOL_TIMING_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]")
@@ -2836,6 +2864,20 @@ def dispatch_wp_tool_loop(
                 break
     if not non_retryable_blocker and str(getattr(wp_loop, "stop_reason", None) or "").strip().lower() == "host_check_unavailable":
         non_retryable_blocker = "host_check_unavailable"
+    raw_blocker_decision = getattr(wp_loop, "blocker_decision", None)
+    blocker_decision: dict[str, Any] | None = (
+        dict(raw_blocker_decision)
+        if isinstance(raw_blocker_decision, dict) and raw_blocker_decision.get("blocked")
+        else None
+    )
+    if blocker_decision is None and non_retryable_blocker:
+        blocker_decision = {
+            "blocked": True,
+            "blocker_kind": "environment_missing",
+            "reason_code": non_retryable_blocker,
+            "retryable": False,
+            "next_allowed_action": "rerun_missing_checks",
+        }
 
     if stored_context is not None:
         discovered = _extract_wp_discovery_state(
@@ -2912,6 +2954,19 @@ def dispatch_wp_tool_loop(
                 pending_kwargs["draft_plan_id"] = getattr(wp_loop, "draft_plan_id", None)
             if non_retryable_blocker and accepts_kwarg(build_pending_fn, "non_retryable_blocker"):
                 pending_kwargs["non_retryable_blocker"] = non_retryable_blocker
+            if blocker_decision and accepts_kwarg(build_pending_fn, "blocker_decision"):
+                enriched_bd = dict(blocker_decision)
+                if not enriched_bd.get("site_id"):
+                    enriched_bd["site_id"] = stored_context["site_id"]
+                if not enriched_bd.get("plan_id") and discovered.get("plan_id"):
+                    enriched_bd["plan_id"] = discovered["plan_id"]
+                if not enriched_bd.get("environment_fingerprint"):
+                    for row in reversed(list(getattr(wp_loop, "results", ()) or ())):
+                        if isinstance(row, dict) and row.get("environment_fingerprint"):
+                            enriched_bd["environment_fingerprint"] = str(row["environment_fingerprint"])
+                            break
+                pending_kwargs["blocker_decision"] = enriched_bd
+                blocker_decision = enriched_bd
             for opt_key in (
                 "completed_tools",
                 "plan_id",
@@ -3181,6 +3236,8 @@ def dispatch_wp_tool_loop(
         max_tool_ms=max_tool_ms,
         check_outcomes=check_outcomes,
         non_retryable_blocker=non_retryable_blocker or None,
+        blocker_decision=blocker_decision,
+        visual_check_open=bool(getattr(wp_loop, "visual_check_open", False)),
     )
 
 

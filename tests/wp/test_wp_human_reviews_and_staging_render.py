@@ -85,9 +85,32 @@ def _install_p5_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
             html = "<section>Betaling misslyckades — kontakt support</section>"
         else:
             conv = 'data-conversion-state="paid"' if fx.get("is_paid", True) else 'data-conversion-state="unpaid"'
+            cur = str(fx.get("currency") or "NOK")
+            items_html = "".join(
+                f"<li>{it.get('name')} &times; {int(it.get('quantity') or 1)} — "
+                f"{float(it.get('line_total') or it.get('unit_price') or 0.0):.2f} {cur}</li>"
+                for it in (fx.get("line_items") or [])
+            )
+            total_val = float(fx.get("total") or 0.0)
+            disc_val = float(fx.get("discount_total") or 0.0)
+            ship_val = float(fx.get("shipping_total") or 0.0)
+            tax_val = float(fx.get("tax_total") or 0.0)
+            breakdown_rows = ""
+            if disc_val > 0:
+                breakdown_rows += f"<span>Rabat: {disc_val:.2f} {cur}</span>"
+            if ship_val > 0:
+                breakdown_rows += f"<span>Frakt: {ship_val:.2f} {cur}</span>"
+            if tax_val > 0:
+                breakdown_rows += f"<span>Moms: {tax_val:.2f} {cur}</span>"
+            totals_html = (
+                "<table class='order-total'>"
+                f"<tr><th>Totalt</th><td><strong>{total_val:.2f} {cur}</strong></td></tr>"
+                "</table>"
+            )
             html = (
                 f"<div class='azom-ty-dashboard' {conv}>"
-                "<section class='azom-ty-items'><ul><li>CarPlay</li></ul></section>"
+                f"<section class='azom-ty-items'><ul>{items_html}</ul></section>"
+                f"<section class='azom-ty-totals'>{breakdown_rows}{totals_html}</section>"
                 "<section class='azom-ty-delivery'>Estimert levering 2-4 virkedager</section>"
                 "<section class='azom-ty-guides'>Monteringsguide</section>"
                 "<section class='azom-ty-accessories'>Kompatibelt tilbehør</section>"

@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -250,6 +250,30 @@ def _normalize_non_retryable_blocker(raw: Any) -> str | None:
     return clean
 
 
+def _normalize_blocker_decision(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping) or raw.get("blocked") is not True:
+        return None
+    clean: dict[str, Any] = {
+        "blocked": True,
+        "blocker_kind": str(raw.get("blocker_kind") or "environment_missing").strip()[:48] or "environment_missing",
+        "reason_code": str(raw.get("reason_code") or "").strip()[:80],
+        "reason_sv": str(raw.get("reason_sv") or "").strip()[:240],
+        "step_id": str(raw.get("step_id") or "").strip()[:48],
+        "plan_id": _normalize_wp_plan_id(raw.get("plan_id")),
+        "site_id": str(raw.get("site_id") or "").strip()[:64],
+        "work_sha256": str(raw.get("work_sha256") or "").strip().lower()[:64],
+        "environment_fingerprint": str(raw.get("environment_fingerprint") or "").strip().lower()[:64],
+        "retryable": bool(raw.get("retryable", False)),
+        "next_allowed_action": str(raw.get("next_allowed_action") or "").strip()[:48],
+    }
+    raw_missing = raw.get("missing_capabilities")
+    if isinstance(raw_missing, (list, tuple)):
+        clean["missing_capabilities"] = [
+            str(m).strip()[:48] for m in raw_missing if isinstance(m, str) and str(m).strip()
+        ][:8]
+    return clean
+
+
 def build_pending_wp_task(
     *,
     site_id: str,
@@ -268,6 +292,7 @@ def build_pending_wp_task(
     read_files: Sequence[str] | None = None,
     discovery_notes: Sequence[str] | None = None,
     non_retryable_blocker: str | None = None,
+    blocker_decision: Mapping[str, Any] | None = None,
     unlocked_capabilities: Sequence[str] = (),
     partial_batch_id: str | None = None,
 ) -> dict[str, Any] | None:
@@ -300,6 +325,9 @@ def build_pending_wp_task(
     clean_blocker = _normalize_non_retryable_blocker(non_retryable_blocker)
     if clean_blocker:
         task["non_retryable_blocker"] = clean_blocker
+    clean_bd = _normalize_blocker_decision(blocker_decision)
+    if clean_bd is not None:
+        task["blocker_decision"] = clean_bd
     return task
 
 
@@ -345,6 +373,9 @@ def valid_pending_wp_task(
     clean_blocker = _normalize_non_retryable_blocker(task.get("non_retryable_blocker"))
     if clean_blocker:
         out["non_retryable_blocker"] = clean_blocker
+    clean_bd = _normalize_blocker_decision(task.get("blocker_decision"))
+    if clean_bd is not None:
+        out["blocker_decision"] = clean_bd
     return out
 
 

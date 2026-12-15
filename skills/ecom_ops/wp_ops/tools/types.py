@@ -197,6 +197,9 @@ class ToolLoopResult:
     max_tool_ms: int = 0
     check_outcomes: dict[str, int] | None = None
     non_retryable_blocker: str | None = None
+    blocker_decision: dict[str, Any] | None = None
+    visual_check_open: bool = False
+    reconciliation_state: str = ""
 
 
 __all__ = [

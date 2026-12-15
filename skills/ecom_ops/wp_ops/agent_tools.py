@@ -567,6 +567,7 @@ class WpAgentTools:
         conversation_id: str = "",
         mission_contract: dict[str, Any] | None = None,
         chat_binding: str = "",
+        bound_plan_id: str | None = None,
     ) -> ToolOutput:
         raw_output = self._execute(
             name,
@@ -577,6 +578,7 @@ class WpAgentTools:
             conversation_id=conversation_id,
             mission_contract=mission_contract,
             chat_binding=chat_binding,
+            bound_plan_id=bound_plan_id,
         )
         spec_for_enrich = TOOL_REGISTRY.get(name)
         output = _enrich_invalid_tool_arguments(
@@ -703,6 +705,8 @@ class WpAgentTools:
         *,
         site_canonical_url: str | None = None,
         site_aliases: tuple[str, ...] = (),
+        bound_plan_id: str | None = None,
+        allow_plan_auto_bind: bool = False,
     ) -> tuple[dict[str, Any] | None, ToolOutput | None]:
         raw_kind = str(arguments.get("kind") or "").strip().lower() if isinstance(arguments, dict) else ""
         raw_slug = str(arguments.get("slug") or "").strip() if isinstance(arguments, dict) else ""
@@ -739,8 +743,16 @@ class WpAgentTools:
             if "slug" in arguments and arguments.get("slug") is not None:
                 cleaned_args["slug"] = raw_slug or str(arguments["slug"])
         allowed_keys = set(schema.get("properties", {}))
-        unexpected = sorted(set(cleaned_args) - allowed_keys)
         required_list = list(schema.get("required", []))
+        if (
+            allow_plan_auto_bind
+            and isinstance(bound_plan_id, str)
+            and _REVIEW_PLAN.fullmatch(bound_plan_id.strip())
+            and "plan_id" not in cleaned_args
+            and ("plan_id" in required_list or "plan_id" in allowed_keys)
+        ):
+            cleaned_args["plan_id"] = bound_plan_id.strip().lower()
+        unexpected = sorted(set(cleaned_args) - allowed_keys)
         missing = [key for key in required_list if key not in cleaned_args]
         if unexpected or missing:
             return None, self._invalid_tool_args(
@@ -762,6 +774,7 @@ class WpAgentTools:
         conversation_id: str = "",
         mission_contract: dict[str, Any] | None = None,
         chat_binding: str = "",
+        bound_plan_id: str | None = None,
     ) -> ToolOutput:
         if not isinstance(arguments, dict):
             return ToolOutput(_error("InvalidToolRequest"))
@@ -778,6 +791,7 @@ class WpAgentTools:
                 conversation_id=conversation_id,
                 mission_contract=mission_contract,
                 chat_binding=chat_binding,
+                bound_plan_id=bound_plan_id,
             )
         eff_contract = (
             mission_contract
@@ -848,6 +862,7 @@ class WpAgentTools:
         conversation_id: str = "",
         mission_contract: dict[str, Any] | None = None,
         chat_binding: str = "",
+        bound_plan_id: str | None = None,
     ) -> ToolOutput:
         spec = TOOL_REGISTRY.get(name)
         if spec is None or not spec.in_file_schemas:
@@ -866,16 +881,34 @@ class WpAgentTools:
         site_url_hint, site_aliases_hint = self._site_url_and_aliases_hint(
             arguments, sticky_site_id=sticky_site_id, actor=actor
         )
+        had_explicit_plan_arg = any(
+            k in arguments and arguments.get(k) is not None
+            for k in ("plan_id", "workspace_id", "review_id", "base_plan_id", "source_plan_id", "from_plan_id")
+        )
+        allow_auto_bind = (
+            spec.plan_kind != "fe"
+            and (
+                "plan_id" in (schema.get("required") or [])
+                or bool(spec.workspace_tool)
+            )
+        )
         cleaned_args, invalid_out = self._validate_and_normalize_args(
             name,
             arguments,
             schema,
             site_canonical_url=site_url_hint,
             site_aliases=site_aliases_hint,
+            bound_plan_id=bound_plan_id,
+            allow_plan_auto_bind=allow_auto_bind,
         )
         if invalid_out is not None:
             return invalid_out
         assert cleaned_args is not None
+        auto_bound_pid = (
+            cleaned_args.get("plan_id")
+            if (allow_auto_bind and not had_explicit_plan_arg and isinstance(cleaned_args.get("plan_id"), str))
+            else None
+        )
         if "plan_id" in cleaned_args:
             plan_id = cleaned_args.get("plan_id")
             expected_plan = _FILE_PLAN if spec.plan_kind == "fe" else _REVIEW_PLAN
@@ -929,6 +962,11 @@ class WpAgentTools:
             res_out = spec.handler(self, ctx, cleaned_args, ops=self._review_plans())
         else:
             res_out = spec.handler(self, ctx, cleaned_args)
+        if (
+            auto_bound_pid
+            and isinstance(res_out.data, dict)
+        ):
+            res_out.data["auto_bound_plan_id"] = auto_bound_pid
         if (
             resolved_workspace_site_id
             and isinstance(res_out.data, dict)

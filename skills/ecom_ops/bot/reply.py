@@ -642,18 +642,22 @@ def quick_reply_actions(
 
     if isinstance(qr_set, dict):
         raw_options = list(qr_set.get("options") or ())
+        qr_source = str(qr_set.get("source") or "").strip()
     else:
         raw_options = list(getattr(qr_set, "options", ()) or ())
+        qr_source = str(getattr(qr_set, "source", "") or "").strip()
 
+    opt_cap = 3 if qr_source == "blocker_recovery" else 2
+    valid_ids = {"1", "2", "3"} if qr_source == "blocker_recovery" else {"1", "2"}
     buttons: list[ActionButton] = []
-    for idx, opt in enumerate(raw_options[:2], start=1):
+    for idx, opt in enumerate(raw_options[:opt_cap], start=1):
         if isinstance(opt, dict):
             raw_id = str(opt.get("id") or idx).strip()
             raw_label = str(opt.get("label") or "").strip()
         else:
             raw_id = str(getattr(opt, "id", idx) or idx).strip()
             raw_label = str(getattr(opt, "label", "") or "").strip()
-        opt_id = raw_id if raw_id in {"1", "2"} else str(idx)
+        opt_id = raw_id if raw_id in valid_ids else str(idx)
         payload = f"qr:{qid}:{opt_id}"
         encoded_len = len(payload.encode("utf-8"))
         if encoded_len != 20 or encoded_len > 64:
@@ -666,8 +670,13 @@ def quick_reply_actions(
     if not buttons:
         raise ValueError("quick_reply_actions requires at least 1 valid option")
 
-    if len(buttons) == 2 and (len(buttons[0].label) + len(buttons[1].label)) <= 28:
-        rows: list[list[ActionButton]] = [[buttons[0], buttons[1]]]
+    if len(buttons) == 3:
+        if (len(buttons[0].label) + len(buttons[1].label)) <= 28:
+            rows = [[buttons[0], buttons[1]], [buttons[2]]]
+        else:
+            rows = [[btn] for btn in buttons]
+    elif len(buttons) == 2 and (len(buttons[0].label) + len(buttons[1].label)) <= 28:
+        rows = [[buttons[0], buttons[1]]]
     else:
         rows = [[btn] for btn in buttons]
 

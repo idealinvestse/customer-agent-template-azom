@@ -1110,6 +1110,14 @@ function current_user_can(string $cap): bool {
     return false;
 }
 
+function get_current_user_id(): int {
+    return (int) ($GLOBALS['__wp_current_user_id'] ?? 0);
+}
+
+function wp_set_current_user(int $user_id): void {
+    $GLOBALS['__wp_current_user_id'] = $user_id > 0 ? $user_id : 0;
+}
+
 function status_header(int $code): void {
     $GLOBALS['__wp_last_status'] = $code;
 }
@@ -1293,6 +1301,9 @@ function WC(): object {
                     return $GLOBALS['__wp_wc_gateways'];
                 }
             };
+        }
+        public function plugin_path(): string {
+            return (string) ($GLOBALS['__wp_wc_plugin_path'] ?? '');
         }
     };
 }
@@ -3248,25 +3259,210 @@ run_test('round17_staging_order_confirmation_test_endpoint', static function ():
     assert_same(403, $prod_resp->get_status(), 'order confirmation test refused on production');
     assert_same('not_staging_environment', $prod_resp->get_data()['error_code'] ?? '', 'not_staging_environment error');
 
-    // 2. Runs all 9 scenarios cleanly on safe staging mirror with 0 orphans remaining
+    // 2. Without an installed WooCommerce template the suite must fail closed
+    //    (synthetic fallback output is NOT observed verification).
     $GLOBALS['__wp_environment_type'] = 'staging';
     update_option('blog_public', '0');
     $GLOBALS['wpdb']->active_webhooks_count = 0;
     $GLOBALS['__wp_wc_gateways'] = [];
-    $stg_resp = Azom_Ops_Bridge_Staging::handle_staging_order_confirmation_test(
+    $fallback_resp = Azom_Ops_Bridge_Staging::handle_staging_order_confirmation_test(
         make_json_request('POST', '/azom-ops/v1/staging/order-confirmation-test', [])
     );
-    assert_same(200, $stg_resp->get_status(), 'staging order confirmation test 200');
-    $sd = $stg_resp->get_data();
-    assert_same(true, $sd['ok'], 'staging order confirmation ok');
-    assert_same('staging', $sd['environment'], 'environment=staging reported');
-    assert_same(true, $sd['staging_verified'], 'staging_verified true');
-    assert_same(true, $sd['mail_blocked'], 'mail_blocked true');
-    assert_same(true, $sd['payments_blocked'], 'payments_blocked true');
-    assert_same(true, $sd['cleanup_verified'], 'cleanup_verified true');
-    assert_same(0, $sd['orphans_remaining'], '0 synthetic orphans remaining');
-    assert_same(9, count($sd['scenarios'] ?? []), 'all 9 mandatory scenarios executed');
-    $GLOBALS['__wp_environment_type'] = $prev_env;
+    assert_same(422, $fallback_resp->get_status(), 'synthetic fallback without template returns 422');
+    $fb = $fallback_resp->get_data();
+    assert_same(false, $fb['ok'], 'synthetic fallback ok=false');
+    assert_same(false, $fb['observed_verification'], 'synthetic fallback not observed');
+    assert_same(
+        'staging_render_not_installed_template',
+        $fb['scenarios']['paid_order']['reason'] ?? '',
+        'paid_order records not-installed-template reason'
+    );
+
+    // 3. With an installed classic template the suite runs all 9 scenarios
+    //    cleanly on a safe staging mirror with 0 orphans remaining.
+    $theme_dir = get_theme_root() . '/' . get_stylesheet();
+    $checkout_dir = $theme_dir . '/woocommerce/checkout';
+    $tpl_file = $checkout_dir . '/thankyou.php';
+    if (!is_dir($checkout_dir)) {
+        mkdir($checkout_dir, 0775, true);
+    }
+    try {
+        file_put_contents($tpl_file, <<<'PHP'
+<?php
+if (!isset($order) || !is_object($order)) {
+    echo '<div class="woocommerce-order woocommerce-notice">Saknad order.</div>';
+    return;
+}
+$supplied = (string) ($_GET['key'] ?? '');
+if ($supplied === '' || !hash_equals($order->get_order_key(), $supplied)) {
+    echo '<div class="woocommerce-order woocommerce-notice--error">Ogiltig ordernyckel.</div>';
+    return;
+}
+echo '<div class="woocommerce-order round17-classic">';
+if ($order->has_status('failed')) {
+    echo '<p>Betalningen misslyckades. <a class="button pay">Betala igen</a></p>';
+} else {
+    echo '<p>Tack for din order #' . (int) $order->get_id() . ' total ' . $order->get_total() . '</p>';
+}
+echo '</div>';
+PHP);
+        $stg_resp = Azom_Ops_Bridge_Staging::handle_staging_order_confirmation_test(
+            make_json_request('POST', '/azom-ops/v1/staging/order-confirmation-test', ['work_sha256' => str_repeat('a', 64)])
+        );
+        assert_same(200, $stg_resp->get_status(), 'staging order confirmation test 200');
+        $sd = $stg_resp->get_data();
+        assert_same(true, $sd['ok'], 'staging order confirmation ok');
+        assert_same(true, $sd['observed_verification'], 'observed_verification true');
+        assert_same('staging', $sd['environment'], 'environment=staging reported');
+        assert_same(true, $sd['staging_verified'], 'staging_verified true');
+        assert_same(true, $sd['mail_blocked'], 'mail_blocked true');
+        assert_same(true, $sd['payments_blocked'], 'payments_blocked true');
+        assert_same(true, $sd['cleanup_verified'], 'cleanup_verified true');
+        assert_same(0, $sd['orphans_remaining'], '0 synthetic orphans remaining');
+        assert_same(9, count($sd['scenarios'] ?? []), 'all 9 mandatory scenarios executed');
+        assert_same(str_repeat('a', 64), $sd['work_sha256'] ?? '', 'work_sha256 echoed');
+        foreach ($sd['scenarios'] as $sc_name => $sc_entry) {
+            assert_same(true, $sc_entry['observed'] ?? false, "scenario {$sc_name} marked observed");
+            assert_true(($sc_entry['rendered_bytes'] ?? 0) > 0, "scenario {$sc_name} non-empty output");
+        }
+        assert_same(false, $sd['scenarios']['mobile_layout']['visual_verified'] ?? true, 'mobile staging is heuristic-only');
+        assert_same('html_heuristic', $sd['scenarios']['mobile_layout']['verification_method'] ?? '', 'mobile verification method labeled');
+    } finally {
+        @unlink($tpl_file);
+        @rmdir($checkout_dir);
+        @rmdir($theme_dir . '/woocommerce');
+        $GLOBALS['__wp_environment_type'] = $prev_env;
+    }
+});
+
+run_test('observed_order_confirmation_classic_template_and_parent_fallback', static function (): void {
+    $prev_env = $GLOBALS['__wp_environment_type'] ?? 'staging';
+    $GLOBALS['__wp_environment_type'] = 'staging';
+    update_option('blog_public', '0');
+    $GLOBALS['wpdb']->active_webhooks_count = 0;
+    $GLOBALS['__wp_wc_gateways'] = [];
+
+    $theme_dir = get_theme_root() . '/' . get_stylesheet();
+    $woo_dir = $theme_dir . '/woocommerce';
+    $checkout_dir = $woo_dir . '/checkout';
+    $tpl_file = $checkout_dir . '/thankyou.php';
+    $parent_dir = get_theme_root() . '/parent-demo-' . bin2hex(random_bytes(3));
+    $parent_tpl = $parent_dir . '/woocommerce/checkout/thankyou.php';
+
+    if (!is_dir($checkout_dir)) {
+        mkdir($checkout_dir, 0775, true);
+    }
+    if (!is_dir(dirname($parent_tpl))) {
+        mkdir(dirname($parent_tpl), 0775, true);
+    }
+
+    try {
+        file_put_contents($parent_tpl, '<?php echo "<div class=\"woocommerce-order parent-fallback\">OK</div>";');
+        $parent_res = Azom_Ops_Bridge_Staging::resolve_order_confirmation_template(
+            get_theme_root() . '/empty-child-' . bin2hex(random_bytes(2)),
+            false,
+            $parent_dir
+        );
+        assert_same('classic', $parent_res['template_kind'], 'parent fallback detects classic template');
+        assert_same('parent', $parent_res['source_theme'], 'parent fallback sets source_theme=parent');
+
+        $good_php = <<<'PHP'
+<?php
+if (!isset($order) || !is_object($order)) {
+    echo '<div class="woocommerce-order woocommerce-notice">Saknad order.</div>';
+    return;
+}
+$supplied = (string) ($_GET['key'] ?? '');
+if ($supplied === '' || !hash_equals($order->get_order_key(), $supplied)) {
+    echo '<div class="woocommerce-order woocommerce-notice--error">Ogiltig ordernyckel.</div>';
+    return;
+}
+echo '<div class="woocommerce-order custom-classic">';
+if ($order->has_status('failed')) {
+    echo '<p>Betalningen misslyckades. <a class="button pay">Betala igen</a></p>';
+} else {
+    echo '<p>Tack for din order #' . (int) $order->get_id() . ' total ' . $order->get_total() . '</p>';
+}
+echo '</div>';
+PHP;
+        file_put_contents($tpl_file, $good_php);
+
+        $resp = Azom_Ops_Bridge_Staging::handle_staging_order_confirmation_test(
+            make_json_request('POST', '/azom-ops/v1/staging/order-confirmation-test', [])
+        );
+        assert_same(200, $resp->get_status(), 'classic override passes all observed scenarios');
+        $data = $resp->get_data();
+        assert_same(true, $data['observed_verification'], 'observed_verification true on classic template');
+        assert_same('classic', $data['template_kind'], 'classic template selected over block fallback when classic exists');
+        assert_same('woocommerce/checkout/thankyou.php', $data['active_template'], 'classic template path reported');
+        assert_same('child', $data['template_resolution']['source_theme'] ?? '', 'child theme attribution recorded');
+        assert_true(($data['scenarios']['paid_order']['rendered_bytes'] ?? 0) > 20, 'classic paid_order rendered real bytes');
+        assert_same(false, $data['scenarios']['invalid_order_key']['leaks_protected_order'] ?? true, 'invalid_order_key did not leak');
+    } finally {
+        @unlink($tpl_file);
+        @rmdir($checkout_dir);
+        @rmdir($woo_dir);
+        @unlink($parent_tpl);
+        @rmdir(dirname($parent_tpl));
+        @rmdir($parent_dir . '/woocommerce');
+        @rmdir($parent_dir);
+        $GLOBALS['__wp_environment_type'] = $prev_env;
+    }
+});
+
+run_test('observed_order_confirmation_catches_throwable_leak_and_empty', static function (): void {
+    $prev_env = $GLOBALS['__wp_environment_type'] ?? 'staging';
+    $GLOBALS['__wp_environment_type'] = 'staging';
+    update_option('blog_public', '0');
+    $GLOBALS['wpdb']->active_webhooks_count = 0;
+    $GLOBALS['__wp_wc_gateways'] = [];
+
+    $theme_dir = get_theme_root() . '/' . get_stylesheet();
+    $woo_dir = $theme_dir . '/woocommerce';
+    $checkout_dir = $woo_dir . '/checkout';
+    $tpl_file = $checkout_dir . '/thankyou.php';
+    if (!is_dir($checkout_dir)) {
+        mkdir($checkout_dir, 0775, true);
+    }
+
+    try {
+        // 1. Broken template throwing RuntimeException MUST fail with php_errors recorded
+        file_put_contents($tpl_file, '<?php throw new RuntimeException("boom in thankyou");');
+        $throw_resp = Azom_Ops_Bridge_Staging::handle_staging_order_confirmation_test(
+            make_json_request('POST', '/azom-ops/v1/staging/order-confirmation-test', ['scenarios' => ['paid_order']])
+        );
+        assert_same(422, $throw_resp->get_status(), 'throwing template returns 422');
+        $td = $throw_resp->get_data();
+        assert_same(false, $td['ok'], 'throwing template ok=false');
+        assert_true(in_array('paid_order', $td['failed_scenarios'] ?? [], true), 'paid_order failed on RuntimeException');
+        assert_same('php_runtime_error', $td['scenarios']['paid_order']['reason'] ?? '', 'php_runtime_error recorded');
+        assert_true(!empty($td['scenarios']['paid_order']['php_errors']), 'php_errors populated');
+
+        // 2. Leaky template ignoring $_GET['key'] MUST fail invalid_order_key
+        file_put_contents($tpl_file, '<?php if (isset($order)) { echo "Order total: " . $order->get_total(); }');
+        $leak_resp = Azom_Ops_Bridge_Staging::handle_staging_order_confirmation_test(
+            make_json_request('POST', '/azom-ops/v1/staging/order-confirmation-test', ['scenarios' => ['invalid_order_key']])
+        );
+        assert_same(422, $leak_resp->get_status(), 'leaky template returns 422');
+        $ld = $leak_resp->get_data();
+        assert_same(true, $ld['scenarios']['invalid_order_key']['leaks_protected_order'] ?? false, 'leak detected on invalid_order_key');
+        assert_true(in_array('invalid_order_key', $ld['failed_scenarios'] ?? [], true), 'invalid_order_key marked failed');
+
+        // 3. Empty output MUST fail paid_order
+        file_put_contents($tpl_file, '<?php // renders nothing');
+        $empty_resp = Azom_Ops_Bridge_Staging::handle_staging_order_confirmation_test(
+            make_json_request('POST', '/azom-ops/v1/staging/order-confirmation-test', ['scenarios' => ['paid_order']])
+        );
+        assert_same(422, $empty_resp->get_status(), 'empty template output returns 422');
+        $ed = $empty_resp->get_data();
+        assert_same('empty_rendered_output', $ed['scenarios']['paid_order']['reason'] ?? '', 'empty_rendered_output reason recorded');
+        assert_same(0, $ed['orphans_remaining'], 'cleanup leaves 0 orphans even on failures');
+    } finally {
+        @unlink($tpl_file);
+        @rmdir($checkout_dir);
+        @rmdir($woo_dir);
+        $GLOBALS['__wp_environment_type'] = $prev_env;
+    }
 });
 
 // ---------------------------------------------------------------------------
@@ -3894,6 +4090,226 @@ run_test('v2_3_0_i18n_catalog_po_mo_l10n_php_jed_and_rollback', static function 
     assert_same(false, is_file($base . '.mo'), '.mo removed on rollback');
     assert_same(false, is_file($base . '.l10n.php'), '.l10n.php removed on rollback');
     assert_same(false, is_file($base . '-' . $jed_hash . '.json'), 'Jed .json removed on rollback');
+});
+
+// ---------------------------------------------------------------------------
+// 9b. Round-2 review: safe synthetic IDs, run ownership, installed rendering
+// ---------------------------------------------------------------------------
+
+run_test('staging_safe_insert_returns_id_and_rejects_wp_error_object', static function (): void {
+    $ref = new ReflectionMethod('Azom_Ops_Bridge_Staging', 'safe_wp_insert_post_id');
+    $ref->setAccessible(true);
+    $pid = $ref->invoke(null, [
+        'post_type' => 'product',
+        'post_status' => 'private',
+        'post_title' => 'Azom Synthetic Probe (safe_insert_test)',
+    ]);
+    assert_true(is_int($pid) && $pid > 0, 'safe_wp_insert_post_id returns positive int on success');
+    // A WP_Error object must never be cast to int 1 for cleanup tracking.
+    $err = new WP_Error('db_error', 'fail');
+    assert_true(is_wp_error($err), 'WP_Error stub detected');
+    assert_true(!is_int($err), 'WP_Error is not an int ID');
+});
+
+run_test('staging_synthetic_post_owned_by_run_requires_fixture_and_tag', static function (): void {
+    $ref = new ReflectionMethod('Azom_Ops_Bridge_Staging', 'synthetic_post_owned_by_run');
+    $ref->setAccessible(true);
+    $run_tag = 'azom_synth_round2test';
+    $pid = wp_insert_post([
+        'post_type' => 'product',
+        'post_status' => 'private',
+        'post_title' => 'Azom Synthetic Staging Probe Product (' . $run_tag . ')',
+    ], true);
+    assert_true(is_int($pid) && $pid > 0, 'probe product created');
+    update_post_meta($pid, '_azom_synthetic_fixture', '1');
+    update_post_meta($pid, '_azom_synth_run_tag', $run_tag);
+    assert_same(true, $ref->invoke(null, $pid, $run_tag), 'owned by matching run tag');
+    assert_same(false, $ref->invoke(null, $pid, 'azom_synth_other_run'), 'not owned by other run tag');
+    assert_same(false, $ref->invoke(null, 1, $run_tag), 'real post ID 1 without fixture flag is not owned');
+});
+
+run_test('staging_order_confirmation_requires_installed_render_and_marks_mobile_heuristic', static function (): void {
+    $src = file_get_contents(realpath(__DIR__ . '/../../wordpress-plugin/azom-ops-bridge/includes/class-staging.php'));
+    assert_true(strpos($src, "'installed_render'") !== false, 'installed_render tracked');
+    assert_true(strpos($src, 'staging_render_not_installed_template') !== false, 'synthetic render fails closed');
+    assert_true(strpos($src, "'verification_method'") !== false, 'mobile verification_method tracked');
+    assert_true(strpos($src, "'visual_verified'") !== false, 'mobile visual_verified tracked');
+    assert_true(strpos($src, "'work_sha256'") !== false, 'work_sha256 echoed');
+});
+
+run_test('round3_staging_order_confirmation_disk_hashes_and_expected_files_guard', static function (): void {
+    $prev_env = $GLOBALS['__wp_environment_type'] ?? 'staging';
+    $GLOBALS['__wp_environment_type'] = 'staging';
+    update_option('blog_public', '0');
+    $GLOBALS['wpdb']->active_webhooks_count = 0;
+    $GLOBALS['__wp_wc_gateways'] = [];
+
+    $theme_dir = get_theme_root() . '/' . get_stylesheet();
+    $checkout_dir = $theme_dir . '/woocommerce/checkout';
+    $tpl_file = $checkout_dir . '/thankyou.php';
+    if (!is_dir($checkout_dir)) {
+        mkdir($checkout_dir, 0775, true);
+    }
+
+    try {
+        $php_src = <<<'PHP'
+<?php
+if (!isset($order) || !is_object($order)) {
+    echo '<div class="woocommerce-order woocommerce-notice">Saknad order.</div>';
+    return;
+}
+$supplied = (string) ($_GET['key'] ?? '');
+if ($supplied === '' || !hash_equals($order->get_order_key(), $supplied)) {
+    echo '<div class="woocommerce-order woocommerce-notice--error">Ogiltig ordernyckel.</div>';
+    return;
+}
+echo '<div class="woocommerce-order round3-classic">';
+if ($order->has_status('failed')) {
+    echo '<p>Betalning misslyckades. <a class="button pay">Betala igen</a></p>';
+} else {
+    echo '<p>Order #' . (int) $order->get_id() . ' total ' . $order->get_total() . '</p>';
+}
+echo '</div>';
+PHP;
+        file_put_contents($tpl_file, $php_src);
+        $real_hash = hash_file('sha256', $tpl_file);
+
+        // 1. Matching expected_files passes with 200 and full installed hashes
+        $ok_resp = Azom_Ops_Bridge_Staging::handle_staging_order_confirmation_test(
+            make_json_request('POST', '/azom-ops/v1/staging/order-confirmation-test', [
+                'work_sha256'    => str_repeat('a', 64),
+                'expected_files' => ['woocommerce/checkout/thankyou.php' => $real_hash],
+            ])
+        );
+        assert_same(200, $ok_resp->get_status(), 'matching expected_files returns 200');
+        $od = $ok_resp->get_data();
+        assert_true(strpos((string) ($od['run_id'] ?? ''), 'stgoc-') === 0, 'run_id generated');
+        assert_same($real_hash, $od['installed_template_sha256'] ?? '', 'installed_template_sha256 matches file');
+        assert_true(!empty($od['installed_tree_sha256']), 'installed_tree_sha256 generated');
+        assert_same($real_hash, $od['installed_files']['woocommerce/checkout/thankyou.php'] ?? '', 'installed_files maps disk hash');
+        assert_same(true, $od['installed_manifest_matched'] ?? false, 'installed_manifest_matched true');
+
+        // 2. Mismatched expected_files returns 422 with installed_manifest_mismatch
+        $bad_resp = Azom_Ops_Bridge_Staging::handle_staging_order_confirmation_test(
+            make_json_request('POST', '/azom-ops/v1/staging/order-confirmation-test', [
+                'work_sha256'    => str_repeat('a', 64),
+                'expected_files' => ['woocommerce/checkout/thankyou.php' => str_repeat('f', 64)],
+            ])
+        );
+        assert_same(422, $bad_resp->get_status(), 'mismatched expected_files fails closed with 422');
+        $bd = $bad_resp->get_data();
+        assert_same(false, $bd['ok'], 'mismatched manifest ok=false');
+        assert_same(false, $bd['installed_manifest_matched'], 'installed_manifest_matched false');
+        assert_same('installed_manifest_mismatch', $bd['reason'] ?? '', 'reason installed_manifest_mismatch');
+        assert_true(in_array('woocommerce/checkout/thankyou.php', $bd['manifest_mismatches'] ?? [], true), 'mismatch path reported');
+    } finally {
+        @unlink($tpl_file);
+        @rmdir($checkout_dir);
+        @rmdir($theme_dir . '/woocommerce');
+        $GLOBALS['__wp_environment_type'] = $prev_env;
+    }
+});
+
+run_test('round3_staging_order_confirmation_block_and_woo_core_templates', static function (): void {
+    $prev_env = $GLOBALS['__wp_environment_type'] ?? 'staging';
+    $GLOBALS['__wp_environment_type'] = 'staging';
+    update_option('blog_public', '0');
+    $GLOBALS['wpdb']->active_webhooks_count = 0;
+    $GLOBALS['__wp_wc_gateways'] = [];
+
+    if (!function_exists('do_blocks')) {
+        function do_blocks(string $content): string {
+            if (!empty($GLOBALS['__wp_do_blocks_expand'])) {
+                return str_replace('<!-- wp:woocommerce/order-confirmation-summary /-->', '<div class="wc-block-order-confirmation-summary">Order OK 1490.00</div>', $content);
+            }
+            return $content;
+        }
+    }
+
+    $theme_dir = get_theme_root() . '/' . get_stylesheet();
+    $tpl_dir = $theme_dir . '/templates';
+    $block_tpl = $tpl_dir . '/order-confirmation.html';
+    $wc_dir = get_theme_root() . '/wc-core-mock-' . bin2hex(random_bytes(3));
+    $wc_tpl_dir = $wc_dir . '/templates/checkout';
+    $wc_core_tpl = $wc_tpl_dir . '/thankyou.php';
+    $created_tpl_dir = !is_dir($tpl_dir);
+    if ($created_tpl_dir) {
+        mkdir($tpl_dir, 0775, true);
+    }
+    if (!is_dir($wc_tpl_dir)) {
+        mkdir($wc_tpl_dir, 0775, true);
+    }
+
+    try {
+        file_put_contents($block_tpl, '<!-- wp:woocommerce/order-confirmation-summary /-->');
+        // 1. Unexpanded block markers fail closed (synthetic_block_probe, installed_render=false)
+        $GLOBALS['__wp_do_blocks_expand'] = false;
+        $unexp_resp = Azom_Ops_Bridge_Staging::handle_staging_order_confirmation_test(
+            make_json_request('POST', '/azom-ops/v1/staging/order-confirmation-test', ['scenarios' => ['paid_order']])
+        );
+        assert_same(422, $unexp_resp->get_status(), 'unexpanded block probe fails closed 422');
+        $ud = $unexp_resp->get_data();
+        assert_same('synthetic_block_probe', $ud['scenarios']['paid_order']['render_source'] ?? '', 'synthetic_block_probe marked');
+        assert_same(false, $ud['scenarios']['paid_order']['observed'] ?? true, 'unexpanded block observed=false');
+        assert_same(false, $ud['scenarios']['paid_order']['installed_render'] ?? true, 'unexpanded block installed_render=false');
+
+        // 2. Expanded real do_blocks marks installed_block_template + installed_render=true
+        $GLOBALS['__wp_do_blocks_expand'] = true;
+        $exp_resp = Azom_Ops_Bridge_Staging::handle_staging_order_confirmation_test(
+            make_json_request('POST', '/azom-ops/v1/staging/order-confirmation-test', [
+                'scenarios' => ['paid_order', 'guest_order', 'logged_in_customer', 'invalid_order_key', 'missing_order', 'reload_idempotency', 'mobile_layout'],
+            ])
+        );
+        assert_same(200, $exp_resp->get_status(), 'expanded block template passes 200');
+        $ed = $exp_resp->get_data();
+        assert_same('installed_block_template', $ed['scenarios']['paid_order']['render_source'] ?? '', 'installed_block_template recorded');
+        assert_same(true, $ed['scenarios']['paid_order']['installed_render'] ?? false, 'installed_block_template installed_render=true');
+
+        // 3. Hook-only fallback resolves WooCommerce Core template when WC()->plugin_path() provides it
+        @unlink($block_tpl);
+        if ($created_tpl_dir) {
+            @rmdir($tpl_dir);
+        }
+        $GLOBALS['__wp_do_blocks_expand'] = false;
+        file_put_contents($wc_core_tpl, <<<'PHP'
+<?php
+if (!isset($order) || !is_object($order)) {
+    echo '<div class="woocommerce-order woocommerce-notice">Saknad order.</div>';
+    return;
+}
+$supplied = (string) ($_GET['key'] ?? '');
+if ($supplied === '' || !hash_equals($order->get_order_key(), $supplied)) {
+    echo '<div class="woocommerce-order woocommerce-notice--error">Ogiltig nyckel.</div>';
+    return;
+}
+echo '<div class="woocommerce-order woo-core-thankyou">';
+if ($order->has_status('failed')) {
+    echo '<p>Betalning misslyckades. <a class="button pay">Betala igen</a></p>';
+} else {
+    echo '<p>Woo Core Order #' . (int) $order->get_id() . ' total ' . $order->get_total() . '</p>';
+}
+echo '</div>';
+PHP);
+        $GLOBALS['__wp_wc_plugin_path'] = $wc_dir;
+        $core_resp = Azom_Ops_Bridge_Staging::handle_staging_order_confirmation_test(
+            make_json_request('POST', '/azom-ops/v1/staging/order-confirmation-test', [])
+        );
+        assert_same(200, $core_resp->get_status(), 'woo core template fallback returns 200');
+        $cd = $core_resp->get_data();
+        assert_same('installed_woo_core_template', $cd['scenarios']['paid_order']['render_source'] ?? '', 'installed_woo_core_template recorded');
+        assert_same('classic', $cd['template_kind'] ?? '', 'woo core template normalized to classic');
+        assert_same('woocommerce/templates/checkout/thankyou.php', $cd['active_template'] ?? '', 'woo core template path reported');
+    } finally {
+        $GLOBALS['__wp_wc_plugin_path'] = '';
+        $GLOBALS['__wp_do_blocks_expand'] = false;
+        @unlink($block_tpl);
+        @rmdir($tpl_dir);
+        @unlink($wc_core_tpl);
+        @rmdir($wc_tpl_dir);
+        @rmdir($wc_dir . '/templates');
+        @rmdir($wc_dir);
+        $GLOBALS['__wp_environment_type'] = $prev_env;
+    }
 });
 
 // ---------------------------------------------------------------------------

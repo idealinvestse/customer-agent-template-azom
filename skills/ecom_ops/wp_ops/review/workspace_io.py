@@ -117,7 +117,7 @@ def tree_hash(folder: Path) -> str:
             if path.is_symlink() or not path.is_file():
                 continue
             relative = path.relative_to(folder).as_posix()
-            if relative == "preview_overlay.json":
+            if relative in {"preview_overlay.json", ".azom_theme_cache_manifest.json"}:
                 continue
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
             rows.append(f"{relative} {digest}")

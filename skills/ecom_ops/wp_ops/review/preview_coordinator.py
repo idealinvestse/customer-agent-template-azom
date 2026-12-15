@@ -143,6 +143,10 @@ def _load_page_draft(work_dir: Path) -> dict[str, Any] | None:
     return load_workspace_json(work_dir, "page_draft.json")
 
 
+def _load_design_reference(art_dir: Path) -> dict[str, Any] | None:
+    return load_workspace_json(art_dir, "design_reference.json")
+
+
 def _load_preview_shim(root: Path) -> dict[str, Any] | None:
     """Load sandbox-only ``preview_overlay.json`` from ``artifacts/`` (preferred) or ``work/``."""
     art_shim = load_workspace_json(root / "artifacts", PREVIEW_OVERLAY_SHIM_FILE, max_bytes=_SHIM_MAX_JSON_BYTES)
@@ -938,33 +942,41 @@ def build_overlay_html(
         origin_dir = root / "origin"
         product_edits = _load_product_edits(work_dir)
         page_draft = _load_page_draft(work_dir)
+        design_ref = None if page_draft is not None else _load_design_reference(root / "artifacts")
+        active_draft = page_draft if page_draft is not None else design_ref
+        is_design_ref = page_draft is None and design_ref is not None
         raw_path_clean = "" if path is None else str(path).strip()
 
         use_standalone = False
-        if page_draft is not None:
-            draft_slug = str(page_draft.get("slug") or "").strip("/")
-            draft_shell = str(page_draft.get("shell_path") or "/").strip() or "/"
+        if active_draft is not None:
+            draft_slug = str(active_draft.get("slug") or "").strip("/")
+            draft_shell = str(active_draft.get("shell_path") or "/").strip() or "/"
             draft_candidates = {"", "/", draft_shell, f"/{draft_slug}", f"/{draft_slug}/"}
             if raw_path_clean in draft_candidates:
                 use_standalone = True
 
-        if use_standalone and page_draft is not None:
-            shell_path = validate_preview_path(str(page_draft.get("shell_path") or "/"))
+        if use_standalone and active_draft is not None:
+            shell_path = validate_preview_path(str(active_draft.get("shell_path") or "/"))
             fetched = _call_with_supported_kwargs(
                 fetch_live_html, site, shell_path, optional_kwargs=fetch_opt
             )
             extra_css = collect_extra_css_files(work_dir, base_dir, include_style_css=True)
             site_host = (urlparse(str(site.canonical_url or "")).hostname or "").lower()
             allowed_hosts = _allowed_site_hosts(site_host) | _STATIC_ASSET_HOSTS
-            page_css_text = str(page_draft.get("page_css") or "")
+            page_css_text = str(active_draft.get("page_css") or "")
+            banner_text = (
+                "Visuell designreferens (ej deployerbar WooCommerce-kod — bygg riktig PHP-/blockmall för leverans)"
+                if is_design_ref
+                else "Förhandsvisning av ny sida i sandlåda med syntetisk exempeldata (inga ändringar på live)"
+            )
             overlay = compose_standalone_page(
                 str(fetched.get("html") or ""),
-                title=str(page_draft.get("title") or "Ny sida"),
-                body_html=str(page_draft.get("body_html") or ""),
+                title=str(active_draft.get("title") or "Ny sida"),
+                body_html=str(active_draft.get("body_html") or ""),
                 page_css=page_css_text,
                 extra_css_files=extra_css,
                 allowed_hosts=allowed_hosts,
-                synthetic_banner="Förhandsvisning av ny sida i sandlåda med syntetisk exempeldata (inga ändringar på live)",
+                synthetic_banner=banner_text,
             )
             standalone_css_texts = [body for _lbl, body in extra_css if body]
             if page_css_text.strip():
@@ -978,8 +990,9 @@ def build_overlay_html(
                     "fetched": fetched,
                     "live_html": str(fetched.get("html") or ""),
                     "overlay": overlay,
-                    "mode": "standalone_page",
-                    "page_draft": page_draft,
+                    "mode": "design_reference" if is_design_ref else "standalone_page",
+                    "design_reference_only": is_design_ref,
+                    "page_draft": active_draft,
                     "shell_path": shell_path,
                     "new_unpreviewed_files": [],
                     "injected_css_texts": standalone_css_texts,
@@ -1324,7 +1337,9 @@ def live_preview(
     fetched = built["fetched"]
     live_html = str(built.get("live_html") if "live_html" in built else (fetched.get("html") or ""))
     overlay = built["overlay"]
-    is_standalone = built.get("mode") == "standalone_page"
+    mode = str(built.get("mode") or "")
+    is_design_ref = mode == "design_reference" or bool(built.get("design_reference_only"))
+    is_standalone = mode in {"standalone_page", "design_reference"}
     new_unpreviewed_files = list(built.get("new_unpreviewed_files") or [])
     injected_css_texts = [str(c) for c in (built.get("injected_css_texts") or []) if isinstance(c, str) and c]
     has_product_edits = bool(built.get("has_product_edits"))
@@ -1542,7 +1557,7 @@ def live_preview(
     except ReviewError as exc:
         return _fail(exc.error_class, exc.error_class)
 
-    if is_standalone and draft_summary is not None:
+    if is_standalone and not is_design_ref and draft_summary is not None:
         _write_standalone_meta(artifact_dir, draft_summary)
 
     # Persist freshly rendered live baseline PNGs into cross-plan cache for sibling plans.
@@ -1631,7 +1646,12 @@ def live_preview(
                 if clean_selector and str(fresh.get("focus_selector") or "") != clean_selector:
                     fresh["focus_selector"] = clean_selector
                     meta_changed = True
-                if is_standalone and draft_summary is not None and fresh.get("page_draft") != draft_summary:
+                if (
+                    is_standalone
+                    and not is_design_ref
+                    and draft_summary is not None
+                    and fresh.get("page_draft") != draft_summary
+                ):
                     fresh["page_draft"] = draft_summary
                     meta_changed = True
                 if meta_changed:
@@ -1667,17 +1687,25 @@ def live_preview(
     needs_visual_fix = (not preview_rendered_changes) or (not visual_health_ok)
     self_check_rel = self_check_image_relpath(site_id, plan_id, artifact_dir, ordered_shots)
     preview_mode = (
-        "standalone_page"
-        if is_standalone
-        else ("sandbox_html_css_shim" if shim_applied else "live_overlay")
+        "design_reference"
+        if is_design_ref
+        else (
+            "standalone_page"
+            if is_standalone
+            else ("sandbox_html_css_shim" if shim_applied else "live_overlay")
+        )
     )
     preview_disclaimer = (
-        SHIM_DISCLAIMER_SV
-        if shim_applied
+        "Visuell designreferens endast: ej kopplad till live WooCommerce-order eller deployerbar page_draft.json."
+        if is_design_ref
         else (
             SHIM_DISCLAIMER_SV
-            if (not is_standalone and (counts["php_skipped"] > 0 or bool(new_unpreviewed_files)))
-            else None
+            if shim_applied
+            else (
+                SHIM_DISCLAIMER_SV
+                if (not is_standalone and (counts["php_skipped"] > 0 or bool(new_unpreviewed_files)))
+                else None
+            )
         )
     )
     preview_hint: str | None = None
@@ -1756,7 +1784,10 @@ def live_preview(
         pixel_diff_advisory=pixel_diff_advisory,
         self_check_image_path=self_check_rel,
         synthetic_data=is_standalone,
-        page_draft=draft_summary,
+        design_reference_only=is_design_ref,
+        deliverable=not is_design_ref,
+        render_verified=False if is_design_ref else None,
+        page_draft=None if is_design_ref else draft_summary,
         overlay={
             "counts": counts,
             "injected_css_bytes": overlay.injected_css_bytes,
@@ -1764,17 +1795,25 @@ def live_preview(
             "hunks": hunk_excerpts,
         },
         blocked_counts=safe_blocked,
-        preview_kind="standalone_page" if is_standalone else "live_overlay",
+        preview_kind=(
+            "design_reference"
+            if is_design_ref
+            else ("standalone_page" if is_standalone else "live_overlay")
+        ),
         live_calls=True,
         note=(
-            "Sandlådeförhandsvisning av ny sida inbäddad i sajtens riktiga skal (header/footer/CSS) "
-            "med syntetisk exempeldata — inga ändringar på staging eller live."
-            if is_standalone
+            "Visuell designreferens i sandlådans skal (ej deployerbar WooCommerce-kod eller riktig orderrendering)."
+            if is_design_ref
             else (
-                f"{SHIM_DISCLAIMER_SV}. Sandlådeshim applicerad på live-HTML — inga ändringar på staging eller live."
-                if shim_applied
-                else "Förhandsvisning = live-HTML från sajten (GET, utan cookies) + statiska "
-                "mallfragment/CSS från arbetsytan. PHP-logik körs inte."
+                "Sandlådeförhandsvisning av ny sida inbäddad i sajtens riktiga skal (header/footer/CSS) "
+                "med syntetisk exempeldata — inga ändringar på staging eller live."
+                if is_standalone
+                else (
+                    f"{SHIM_DISCLAIMER_SV}. Sandlådeshim applicerad på live-HTML — inga ändringar på staging eller live."
+                    if shim_applied
+                    else "Förhandsvisning = live-HTML från sajten (GET, utan cookies) + statiska "
+                    "mallfragment/CSS från arbetsytan. PHP-logik körs inte."
+                )
             )
         ),
     )

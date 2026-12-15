@@ -25,6 +25,7 @@ RAW_CONTENT_ARG_KEYS = frozenset(
         "changes",
         "content",
         "css",
+        "custom_php",
         "description",
         "diff",
         "edits",
@@ -58,6 +59,8 @@ _URL_PATH_TOOLS = frozenset(
         "wp_preview_page",
         "wp_get_product",
         "wp_get_page",
+        "wp_resolve_render_context",
+        "wp_runtime_inspect",
     }
 )
 
@@ -242,6 +245,85 @@ _TOOL_ALIASES: dict[str, dict[str, str]] = {
         "theme": "theme_slug",
         "component_slug": "theme_slug",
         "theme_name": "theme_slug",
+    },
+    "wp_resolve_render_context": {
+        "url": "path",
+        "page_url": "path",
+        "endpoint": "path",
+        "context": "page_type",
+        "type": "page_type",
+        "template_type": "page_type",
+        "theme": "theme_slug",
+        "component_slug": "theme_slug",
+        "theme_name": "theme_slug",
+    },
+    "wp_runtime_inspect": {
+        "url": "path",
+        "page_url": "path",
+        "endpoint": "path",
+    },
+    "wc_inspect_checkout_flow": {
+        "theme": "theme_slug",
+        "component_slug": "theme_slug",
+        "slug": "theme_slug",
+        "plugins": "include_plugins",
+    },
+    "wc_runtime_render_confirmation": {
+        "scenarios": "scenario",
+        "order": "order_id",
+        "require_sections": "require_all_sections",
+    },
+    "wc_render_order_confirmation": {
+        "scenarios": "scenario",
+        "require_sections": "require_all_sections",
+    },
+    "wc_test_purchase_flow": {
+        "scenario": "scenarios",
+        "require_sections": "require_all_sections",
+    },
+    "wp_verify_acceptance_criteria": {
+        "criterion": "criteria",
+        "criterion_id": "criteria",
+        "criteria_id": "criteria",
+    },
+    "wp_verify_staging_render": {
+        "fixture": "fixture_ids",
+        "fixture_id": "fixture_ids",
+        "probe": "render_probe",
+        "samples": "rendered_samples",
+    },
+    "wp_browser_interact": {
+        "viewport": "viewports",
+        "styles": "css",
+        "page_css": "css",
+        "body_html": "html",
+    },
+    "wp_runtime_trace_hooks": {
+        "hook": "hooks",
+        "hook_name": "hooks",
+    },
+    "wp_workspace_hook_extension": {
+        "php": "custom_php",
+        "code": "custom_php",
+        "content": "custom_php",
+        "body": "custom_php",
+        "priority": "hook_priority",
+        "slug": "module_slug",
+    },
+    "wp_workspace_block_template": {
+        "html": "content",
+        "code": "content",
+        "body": "content",
+        "new_text": "content",
+        "template": "template_name",
+        "slug": "template_name",
+        "name": "template_name",
+        "sections": "include_sections",
+    },
+    "wp_workspace_copy_woo_template": {
+        "template_name": "template",
+        "path": "template",
+        "slug": "template",
     },
 }
 
@@ -546,11 +628,15 @@ def _coerce_by_schema(cleaned: dict[str, Any], schema: dict[str, Any]) -> dict[s
                     cleaned[key] = False
         elif prop_type == "array":
             items_schema = prop.get("items")
-            if isinstance(items_schema, dict) and items_schema.get("type") == "string":
-                if isinstance(val, str):
-                    stripped = val.strip()
-                    if stripped:
-                        cleaned[key] = [stripped]
+            item_type = items_schema.get("type") if isinstance(items_schema, dict) else None
+            if isinstance(val, str) and (item_type in {None, "string"}):
+                stripped = val.strip()
+                if stripped:
+                    cleaned[key] = [stripped]
+            elif isinstance(val, dict) and (item_type in {None, "object"}):
+                cleaned[key] = [val]
+            elif type(val) is int and item_type == "integer":
+                cleaned[key] = [val]
     return cleaned
 
 

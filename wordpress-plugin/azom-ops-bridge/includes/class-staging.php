@@ -1268,46 +1268,353 @@ final class Azom_Ops_Bridge_Staging {
         }
     }
 
-    public static function resolve_order_confirmation_template(string $theme_dir, bool $is_block_theme): array {
+    public static function resolve_order_confirmation_template(
+        string $theme_dir,
+        bool $is_block_theme,
+        string $parent_theme_dir = ''
+    ): array {
         $block_rel = 'templates/order-confirmation.html';
         $classic_rel = 'woocommerce/checkout/thankyou.php';
-        $block_abs = rtrim(str_replace('\\', '/', $theme_dir), '/') . '/' . $block_rel;
-        $classic_abs = rtrim(str_replace('\\', '/', $theme_dir), '/') . '/' . $classic_rel;
-        $has_block = is_file($block_abs) && !is_link($block_abs);
-        $has_classic = is_file($classic_abs) && !is_link($classic_abs);
+        $dirs = [];
+        $clean_child = rtrim(str_replace('\\', '/', $theme_dir), '/');
+        $clean_parent = rtrim(str_replace('\\', '/', $parent_theme_dir), '/');
+        if ($clean_child !== '') {
+            $dirs['child'] = $clean_child;
+        }
+        if ($clean_parent !== '' && $clean_parent !== $clean_child) {
+            $dirs['parent'] = $clean_parent;
+        }
+
         $candidates = [];
-        if ($has_block) {
-            $candidates[] = $block_rel;
+        $block_hit = null;
+        $classic_hit = null;
+        foreach ($dirs as $origin => $base_dir) {
+            $block_abs = $base_dir . '/' . $block_rel;
+            if ($block_hit === null && is_file($block_abs) && !is_link($block_abs)) {
+                $block_hit = ['rel' => $block_rel, 'abs' => $block_abs, 'origin' => $origin];
+                if (!in_array($block_rel, $candidates, true)) {
+                    $candidates[] = $block_rel;
+                }
+            }
+            $classic_abs = $base_dir . '/' . $classic_rel;
+            if ($classic_hit === null && is_file($classic_abs) && !is_link($classic_abs)) {
+                $classic_hit = ['rel' => $classic_rel, 'abs' => $classic_abs, 'origin' => $origin];
+                if (!in_array($classic_rel, $candidates, true)) {
+                    $candidates[] = $classic_rel;
+                }
+            }
         }
-        if ($has_classic) {
-            $candidates[] = $classic_rel;
-        }
+
         $selected = 'default_woocommerce';
         $kind = 'builtin_fallback';
+        $source_theme = 'builtin';
+        $resolved_abs_path = '';
         if ($is_block_theme) {
-            if ($has_block) {
-                $selected = $block_rel;
+            if ($block_hit !== null) {
+                $selected = $block_hit['rel'];
                 $kind = 'block';
-            } elseif ($has_classic) {
-                $selected = $classic_rel;
+                $source_theme = $block_hit['origin'];
+                $resolved_abs_path = $block_hit['abs'];
+            } elseif ($classic_hit !== null) {
+                $selected = $classic_hit['rel'];
                 $kind = 'classic';
+                $source_theme = $classic_hit['origin'];
+                $resolved_abs_path = $classic_hit['abs'];
             }
         } else {
-            if ($has_classic) {
-                $selected = $classic_rel;
+            if ($classic_hit !== null) {
+                $selected = $classic_hit['rel'];
                 $kind = 'classic';
-            } elseif ($has_block) {
-                $selected = $block_rel;
+                $source_theme = $classic_hit['origin'];
+                $resolved_abs_path = $classic_hit['abs'];
+            } elseif ($block_hit !== null) {
+                $selected = $block_hit['rel'];
                 $kind = 'block';
+                $source_theme = $block_hit['origin'];
+                $resolved_abs_path = $block_hit['abs'];
             }
         }
         return [
-            'relative_path'               => $selected,
-            'template_kind'               => $kind,
-            'candidates_present'          => $candidates,
-            'both_templates_present'      => ($has_block && $has_classic),
-            'is_block_theme'              => $is_block_theme,
+            'relative_path'                => $selected,
+            'template_kind'                => $kind,
+            'source_theme'                 => $source_theme,
+            'resolved_abs_path'            => $resolved_abs_path,
+            'candidates_present'           => $candidates,
+            'both_templates_present'       => ($block_hit !== null && $classic_hit !== null),
+            'is_block_theme'               => $is_block_theme,
             'requires_staging_block_check' => ($kind === 'block'),
+        ];
+    }
+
+    private static function safe_wp_insert_post_id(array $args): int {
+        if (!function_exists('wp_insert_post')) {
+            return 0;
+        }
+        $res = wp_insert_post($args, true);
+        if (function_exists('is_wp_error') && is_wp_error($res)) {
+            return 0;
+        }
+        if (is_object($res)) {
+            return 0;
+        }
+        $pid = (int) $res;
+        return $pid > 0 ? $pid : 0;
+    }
+
+    private static function synthetic_post_owned_by_run(int $post_id, string $run_tag): bool {
+        if ($post_id <= 0 || $run_tag === '' || !function_exists('get_post_meta')) {
+            return false;
+        }
+        $flag = (string) get_post_meta($post_id, '_azom_synthetic_fixture', true);
+        if ($flag !== '1') {
+            return false;
+        }
+        $tag = (string) get_post_meta($post_id, '_azom_synth_run_tag', true);
+        if ($tag !== '') {
+            return hash_equals($tag, $run_tag);
+        }
+        $post = function_exists('get_post') ? get_post($post_id) : null;
+        $title = is_object($post) && isset($post->post_title) ? (string) $post->post_title : '';
+        return $title !== '' && strpos($title, $run_tag) !== false;
+    }
+
+    private static function build_synthetic_order_facade(
+        int $order_id,
+        string $short_status,
+        string $order_key,
+        string $total,
+        int $customer_id,
+        array $product_ctx
+    ): object {
+        return new class($order_id, $short_status, $order_key, $total, $customer_id, $product_ctx) {
+            private int $id;
+            private string $status;
+            private string $key;
+            private string $total;
+            private int $customer_id;
+            private array $product;
+            public function __construct(int $id, string $status, string $key, string $total, int $customer_id, array $product) {
+                $this->id = $id;
+                $this->status = $status;
+                $this->key = $key;
+                $this->total = $total;
+                $this->customer_id = $customer_id;
+                $this->product = $product;
+            }
+            public function get_id(): int { return $this->id; }
+            public function get_order_number(): string { return (string) $this->id; }
+            public function get_status(): string { return $this->status; }
+            public function has_status($status): bool {
+                $list = is_array($status) ? $status : [(string) $status];
+                return in_array($this->status, array_map('strval', $list), true);
+            }
+            public function get_order_key(): string { return $this->key; }
+            public function get_total(): string { return $this->total; }
+            public function get_formatted_order_total(): string { return $this->total . ' ' . $this->get_currency(); }
+            public function get_currency(): string { return (string) ($this->product['currency'] ?? 'NOK'); }
+            public function get_customer_id(): int { return $this->customer_id; }
+            public function get_user_id(): int { return $this->customer_id; }
+            public function get_view_order_url(): string { return '/my-account/view-order/' . $this->id . '/'; }
+            public function get_checkout_payment_url(): string { return '/checkout/order-pay/' . $this->id . '/?key=' . rawurlencode($this->key); }
+            public function get_items($types = 'line_item'): array {
+                unset($types);
+                return [(string) ($this->product['sku'] ?? 'SYNTH') => (object) $this->product];
+            }
+            public function get_meta(string $k, bool $single = true) {
+                return function_exists('get_post_meta') ? get_post_meta($this->id, $k, $single) : '';
+            }
+            public function needs_payment(): bool { return in_array($this->status, ['pending', 'failed'], true); }
+        };
+    }
+
+    private static function render_synthetic_order_confirmation(
+        array $tpl_info,
+        int $order_id,
+        ?object $wc_order,
+        string $scenario,
+        string $short_status,
+        string $order_key,
+        int $expected_customer_id,
+        array $product_ctx
+    ): array {
+        $had_key = array_key_exists('key', $_GET);
+        $prev_key = $_GET['key'] ?? null;
+        $prev_uid = function_exists('get_current_user_id') ? (int) get_current_user_id() : 0;
+        if (function_exists('wp_set_current_user')) {
+            wp_set_current_user($scenario === 'logged_in_customer' ? $expected_customer_id : 0);
+        }
+        $during_uid = function_exists('get_current_user_id') ? (int) get_current_user_id() : 0;
+        $supplied_key = ($scenario === 'invalid_order_key') ? 'wc_order_invalid_probe_000' : $order_key;
+        $_GET['key'] = $supplied_key;
+
+        $key_verified = (
+            $order_id > 0
+            && $order_key !== ''
+            && $supplied_key !== ''
+            && function_exists('hash_equals')
+            ? hash_equals($order_key, $supplied_key)
+            : ($order_id > 0 && $order_key !== '' && $supplied_key === $order_key)
+        );
+
+        $order = null;
+        if ($order_id > 0) {
+            if ($wc_order !== null) {
+                $order = $wc_order;
+            } elseif (function_exists('wc_get_order')) {
+                $loaded = wc_get_order($order_id);
+                if (is_object($loaded)) {
+                    $order = $loaded;
+                }
+            }
+            if ($order === null) {
+                $order = self::build_synthetic_order_facade(
+                    $order_id,
+                    $short_status,
+                    $order_key,
+                    '1490.00',
+                    $expected_customer_id,
+                    $product_ctx
+                );
+            }
+        }
+
+        $ty_fired = 0;
+        $ty_tracker = static function () use (&$ty_fired): void {
+            $ty_fired++;
+        };
+        if (function_exists('add_action')) {
+            add_action('woocommerce_thankyou', $ty_tracker, 999, 1);
+        }
+
+        $php_errors = [];
+        $html = '';
+        $render_source = 'synthetic_fallback';
+        $installed_render = false;
+        $base_ob = ob_get_level();
+        ob_start();
+        try {
+            $tpl_kind = (string) ($tpl_info['template_kind'] ?? 'builtin_fallback');
+            $abs_path = (string) ($tpl_info['resolved_abs_path'] ?? '');
+            if ($tpl_kind === 'classic' && $abs_path !== '' && is_file($abs_path) && !is_link($abs_path)) {
+                $render_source = 'installed_classic_template';
+                $installed_render = true;
+                if (function_exists('do_action') && $order_id > 0 && $key_verified) {
+                    do_action('woocommerce_before_thankyou', $order_id);
+                }
+                include $abs_path;
+                if ($ty_fired === 0 && function_exists('do_action') && $order_id > 0 && $key_verified) {
+                    do_action('woocommerce_thankyou', $order_id);
+                }
+            } elseif ($tpl_kind === 'block' && $abs_path !== '' && is_file($abs_path) && !is_link($abs_path)) {
+                $raw_block = (string) file_get_contents($abs_path);
+                $rendered_block = function_exists('do_blocks') ? (string) do_blocks($raw_block) : '';
+                $did_real_blocks = (
+                    $rendered_block !== ''
+                    && $rendered_block !== $raw_block
+                    && strpos($rendered_block, '<!-- wp:') === false
+                );
+                if ($did_real_blocks) {
+                    $render_source = 'installed_block_template';
+                    $installed_render = true;
+                } else {
+                    // Block template probe when do_blocks is absent or left unresolved blocks:
+                    // keep synthetic fail-closed flag so unresolved blocks cannot claim verified.
+                    $render_source = 'synthetic_block_probe';
+                    $installed_render = false;
+                }
+                if ($order_id <= 0) {
+                    echo '<div class="woocommerce-order woocommerce-notice woocommerce-notice--info">Order hittades inte.</div>';
+                } elseif (!$key_verified) {
+                    echo '<div class="woocommerce-order woocommerce-notice woocommerce-notice--error">Ogiltig ordernyckel.</div>';
+                } else {
+                    if (function_exists('do_action')) {
+                        do_action('woocommerce_before_thankyou', $order_id);
+                    }
+                    echo '<div class="woocommerce-order azom-block-confirmation" data-order-id="' . $order_id . '">';
+                    echo $did_real_blocks ? $rendered_block : $raw_block;
+                    if (!$did_real_blocks) {
+                        echo '<span class="azom-synth-total">1490.00</span>';
+                    }
+                    echo '</div>';
+                    if (function_exists('do_action')) {
+                        do_action('woocommerce_thankyou', $order_id);
+                    }
+                }
+            } else {
+                $woo_core_tpl = '';
+                if (function_exists('WC') && is_object(WC()) && method_exists(WC(), 'plugin_path')) {
+                    $cand_core = rtrim((string) WC()->plugin_path(), '/\\') . '/templates/checkout/thankyou.php';
+                    if (is_file($cand_core) && !is_link($cand_core)) {
+                        $woo_core_tpl = $cand_core;
+                    }
+                }
+                if ($woo_core_tpl !== '') {
+                    $render_source = 'installed_woo_core_template';
+                    $installed_render = true;
+                    if (function_exists('do_action') && $order_id > 0 && $key_verified) {
+                        do_action('woocommerce_before_thankyou', $order_id);
+                    }
+                    include $woo_core_tpl;
+                    if ($ty_fired === 0 && function_exists('do_action') && $order_id > 0 && $key_verified) {
+                        do_action('woocommerce_thankyou', $order_id);
+                    }
+                } else {
+                    if ($order_id <= 0) {
+                        echo '<div class="woocommerce-order woocommerce-notice woocommerce-notice--info">Din beställning hittades inte (saknad order).</div>';
+                    } elseif (!$key_verified) {
+                        echo '<div class="woocommerce-order woocommerce-notice woocommerce-notice--error">Ogiltig ordernyckel — orderinformation visas inte.</div>';
+                    } else {
+                        if (function_exists('do_action')) {
+                            do_action('woocommerce_before_thankyou', $order_id);
+                        }
+                        $esc_sku = htmlspecialchars((string) ($product_ctx['sku'] ?? 'SYNTH'), ENT_QUOTES, 'UTF-8');
+                        $esc_title = htmlspecialchars((string) ($product_ctx['title'] ?? 'Staging Probe Product'), ENT_QUOTES, 'UTF-8');
+                        echo '<div class="woocommerce-order azom-ty-confirmation" data-order-id="' . $order_id . '" data-status="' . htmlspecialchars($short_status, ENT_QUOTES, 'UTF-8') . '">';
+                        if ($short_status === 'failed') {
+                            echo '<p class="woocommerce-notice woocommerce-notice--error woocommerce-thankyou-order-failed">Misslyckad betalning — <a class="button pay" href="#pay">Betala igen (retry payment)</a></p>';
+                        } elseif ($short_status === 'pending') {
+                            echo '<p class="woocommerce-notice">Väntar på betalning (pending_payment).</p>';
+                        } else {
+                            echo '<p class="woocommerce-notice woocommerce-thankyou-order-received">Tack för din beställning! Order #' . $order_id . '</p>';
+                        }
+                        echo '<ul class="woocommerce-order-overview"><li>Totalt: <strong>1490.00</strong></li><li>SKU: ' . $esc_sku . ' — ' . $esc_title . '</li></ul>';
+                        echo '</div>';
+                        if (function_exists('do_action')) {
+                            do_action('woocommerce_thankyou', $order_id);
+                        }
+                    }
+                }
+            }
+            $html = (string) ob_get_contents();
+        } catch (\Throwable $e) {
+            $php_errors[] = get_class($e) . ': ' . $e->getMessage();
+        } finally {
+            while (ob_get_level() > $base_ob) {
+                ob_end_clean();
+            }
+            if ($had_key) {
+                $_GET['key'] = $prev_key;
+            } else {
+                unset($_GET['key']);
+            }
+            if (function_exists('wp_set_current_user')) {
+                wp_set_current_user($prev_uid);
+            }
+            if (function_exists('remove_action')) {
+                remove_action('woocommerce_thankyou', $ty_tracker, 999);
+            }
+        }
+
+        return [
+            'html'                 => $html,
+            'rendered_bytes'       => strlen($html),
+            'php_errors'           => $php_errors,
+            'key_verified'         => $key_verified,
+            'thankyou_hook_calls'  => $ty_fired,
+            'customer_id_observed' => $during_uid,
+            'customer_id_expected' => $expected_customer_id,
+            'render_source'        => $render_source,
+            'installed_render'     => $installed_render,
         ];
     }
 
@@ -1348,30 +1655,129 @@ final class Azom_Ops_Bridge_Staging {
         $req_scenarios = is_array($params['scenarios'] ?? null) && !empty($params['scenarios'])
             ? array_values(array_unique(array_map('strval', $params['scenarios'])))
             : $mandatory;
+        $requested_work_sha256 = strtolower(trim((string) ($params['work_sha256'] ?? '')));
+        if ($requested_work_sha256 !== '' && !preg_match('/^[0-9a-f]{64}$/', $requested_work_sha256)) {
+            $requested_work_sha256 = '';
+        }
+        $run_id = 'stgoc-' . bin2hex(random_bytes(8));
 
         $theme_dir = '';
+        $parent_theme_dir = '';
+        $theme_slug = '';
         if (function_exists('get_theme_root') && function_exists('get_stylesheet')) {
-            $theme_dir = rtrim(get_theme_root(), '/\\') . '/' . get_stylesheet();
+            $theme_root = rtrim(get_theme_root(), '/\\');
+            $theme_slug = (string) get_stylesheet();
+            $theme_dir = $theme_root . '/' . $theme_slug;
+            if (function_exists('get_template')) {
+                $parent_slug = (string) get_template();
+                if ($parent_slug !== '' && $parent_slug !== $theme_slug) {
+                    $parent_theme_dir = $theme_root . '/' . $parent_slug;
+                }
+            }
         }
         $is_block = function_exists('wp_is_block_theme') ? (bool) wp_is_block_theme() : false;
-        $tpl_info = self::resolve_order_confirmation_template($theme_dir, $is_block);
+        $tpl_info = self::resolve_order_confirmation_template($theme_dir, $is_block, $parent_theme_dir);
+
+        $installed_files = [];
+        if ($theme_dir !== '' && is_dir($theme_dir) && !is_link($theme_dir)) {
+            $collected = Azom_Ops_Bridge_Snapshots::collect_component_files(
+                $theme_dir,
+                self::MAX_MANIFEST_DEPTH,
+                self::MAX_MANIFEST_FILES,
+                true,
+                ['cache']
+            );
+            foreach (($collected['files'] ?? []) as $item) {
+                $full = (string) ($item['full'] ?? '');
+                $rel  = ltrim(str_replace('\\', '/', (string) ($item['rel'] ?? '')), '/');
+                if ($full === '' || $rel === '' || is_link($full) || !is_file($full)) {
+                    continue;
+                }
+                $sz = @filesize($full);
+                if ($sz === false || $sz > self::MAX_MANIFEST_FILE_BYTES) {
+                    continue;
+                }
+                $fsha = @hash_file('sha256', $full);
+                if (is_string($fsha) && $fsha !== '') {
+                    $installed_files[$rel] = strtolower($fsha);
+                }
+            }
+        }
+        $tpl_abs = (string) ($tpl_info['resolved_abs_path'] ?? '');
+        $tpl_rel = ltrim(str_replace('\\', '/', (string) ($tpl_info['relative_path'] ?? '')), '/');
+        $installed_template_sha256 = '';
+        if ($tpl_abs !== '' && is_file($tpl_abs) && !is_link($tpl_abs)) {
+            $tsha = @hash_file('sha256', $tpl_abs);
+            if (is_string($tsha) && $tsha !== '') {
+                $installed_template_sha256 = strtolower($tsha);
+                if ($tpl_rel !== '' && !isset($installed_files[$tpl_rel])) {
+                    $installed_files[$tpl_rel] = $installed_template_sha256;
+                }
+            }
+        }
+        ksort($installed_files, SORT_STRING);
+        $tree_parts = [];
+        foreach ($installed_files as $ik => $iv) {
+            $tree_parts[] = $ik . ':' . $iv;
+        }
+        $installed_tree_sha256 = !empty($tree_parts) ? hash('sha256', implode("\n", $tree_parts)) : '';
+
+        $expected_files_raw = is_array($params['expected_files'] ?? null) ? $params['expected_files'] : [];
+        $expected_files = [];
+        foreach ($expected_files_raw as $ek => $ev) {
+            $norm_k = ltrim(str_replace('\\', '/', trim((string) $ek)), '/');
+            $norm_v = strtolower(trim((string) $ev));
+            if ($norm_k !== '' && preg_match('/^[0-9a-f]{64}$/', $norm_v)) {
+                $expected_files[$norm_k] = $norm_v;
+            }
+        }
+        $manifest_mismatches = [];
+        $installed_manifest_matched = true;
+        if (!empty($expected_files)) {
+            foreach ($expected_files as $ek => $ev) {
+                $cand_key = $ek;
+                if ($theme_slug !== '') {
+                    foreach (['theme/' . $theme_slug . '/', 'themes/' . $theme_slug . '/'] as $t_pref) {
+                        if (substr($cand_key, 0, strlen($t_pref)) === $t_pref) {
+                            $cand_key = substr($cand_key, strlen($t_pref));
+                            break;
+                        }
+                    }
+                }
+                $got_sha = $installed_files[$cand_key] ?? ($installed_files[$ek] ?? '');
+                if ($got_sha === '' || !hash_equals((string) $got_sha, (string) $ev)) {
+                    $manifest_mismatches[] = $ek;
+                }
+            }
+            $installed_manifest_matched = empty($manifest_mismatches);
+        }
 
         $created_ids = [];
         $created_wc_orders = [];
         $deleted_ids = [];
         $run_tag = 'azom_synth_' . bin2hex(random_bytes(4));
-        $mail_blocker = static function (): bool {
+        $blocked_mail_attempts = 0;
+        $blocked_webhook_attempts = 0;
+        $mail_blocker = static function () use (&$blocked_mail_attempts): bool {
+            $blocked_mail_attempts++;
             return true;
         };
         $wc_mail_blocker = static function () use ($mail_blocker) {
             return $mail_blocker;
         };
+        $webhook_blocker = static function () use (&$blocked_webhook_attempts): bool {
+            $blocked_webhook_attempts++;
+            return false;
+        };
         if (function_exists('add_filter')) {
             add_filter('pre_wp_mail', $mail_blocker, 999);
             add_filter('woocommerce_mail_callback', $wc_mail_blocker, 999);
+            add_filter('woocommerce_webhook_should_deliver', $webhook_blocker, 999);
         }
 
         // Sweep stale synthetic fixture orphans from prior interrupted staging runs.
+        // Only fixtures older than 1h with an explicit synthetic title are swept,
+        // and never fixtures owned by this run, to avoid deleting a concurrent run.
         if (function_exists('get_posts')) {
             $stale_posts = get_posts([
                 'post_type'      => ['shop_order', 'product'],
@@ -1382,12 +1788,24 @@ final class Azom_Ops_Bridge_Staging {
             ]);
             foreach ($stale_posts as $sp) {
                 $sp_id = is_object($sp) && isset($sp->ID) ? (int) $sp->ID : 0;
-                if ($sp_id > 0) {
-                    if (function_exists('wp_delete_post')) {
-                        wp_delete_post($sp_id, true);
-                    } else {
-                        wp_trash_post($sp_id);
-                    }
+                if ($sp_id <= 0) {
+                    continue;
+                }
+                $sp_title = is_object($sp) && isset($sp->post_title) ? (string) $sp->post_title : '';
+                if (strpos($sp_title, $run_tag) !== false) {
+                    continue;
+                }
+                if (stripos($sp_title, 'azom synthetic') === false && stripos($sp_title, 'synth') === false) {
+                    continue;
+                }
+                $sp_date = is_object($sp) && isset($sp->post_date_gmt) ? strtotime((string) $sp->post_date_gmt) : 0;
+                if ($sp_date > 0 && (time() - (int) $sp_date) < 3600) {
+                    continue;
+                }
+                if (function_exists('wp_delete_post')) {
+                    wp_delete_post($sp_id, true);
+                } else {
+                    wp_trash_post($sp_id);
                 }
             }
         }
@@ -1395,19 +1813,29 @@ final class Azom_Ops_Bridge_Staging {
         $scenario_results = [];
         $failed_scenarios = [];
         try {
-            $synth_pid = (int) wp_insert_post([
+            $synth_sku = 'SYNTH-' . strtoupper($run_tag);
+            $synth_title = 'Azom Synthetic Staging Probe Product (' . $run_tag . ')';
+            $synth_pid = self::safe_wp_insert_post_id([
                 'post_type'    => 'product',
                 'post_status'  => 'private',
-                'post_title'   => 'Azom Synthetic Staging Probe Product (' . $run_tag . ')',
+                'post_title'   => $synth_title,
                 'post_name'    => 'azom-synth-probe-' . strtolower($run_tag),
                 'post_content' => 'Synthetic staging verification product',
-            ], true);
+            ]);
             if ($synth_pid > 0) {
                 $created_ids[] = $synth_pid;
                 update_post_meta($synth_pid, '_azom_synthetic_fixture', '1');
+                update_post_meta($synth_pid, '_azom_synth_run_tag', $run_tag);
                 update_post_meta($synth_pid, '_regular_price', '1490');
-                update_post_meta($synth_pid, '_sku', 'SYNTH-' . strtoupper($run_tag));
+                update_post_meta($synth_pid, '_sku', $synth_sku);
             }
+            $product_ctx = [
+                'product_id' => $synth_pid,
+                'sku'        => $synth_sku,
+                'title'      => $synth_title,
+                'currency'   => function_exists('get_woocommerce_currency') ? (string) get_woocommerce_currency() : 'NOK',
+                'total'      => '1490.00',
+            ];
 
             foreach ($req_scenarios as $sc) {
                 if (!in_array($sc, $mandatory, true)) {
@@ -1416,20 +1844,42 @@ final class Azom_Ops_Bridge_Staging {
                     continue;
                 }
                 if ($sc === 'missing_order') {
-                    $scenario_results[$sc] = [
-                        'ok'                => true,
+                    $miss_render = self::render_synthetic_order_confirmation(
+                        $tpl_info,
+                        0,
+                        null,
+                        'missing_order',
+                        'none',
+                        '',
+                        0,
+                        $product_ctx
+                    );
+                    $miss_html = (string) $miss_render['html'];
+                    $miss_fatal = preg_match('/\b(?:Fatal error|Uncaught\s+(?:Error|Exception))\b/i', $miss_html) === 1;
+                    $miss_installed = !empty($miss_render['installed_render']);
+                    $miss_safe = empty($miss_render['php_errors'])
+                        && !$miss_fatal
+                        && $miss_render['rendered_bytes'] > 0
+                        && $miss_installed
+                        && strpos($miss_html, $synth_sku) === false
+                        && strpos($miss_html, '1490.00') === false;
+                    $entry = [
+                        'ok'                => $miss_safe,
+                        'observed'          => $miss_installed,
                         'order_id'          => 0,
                         'status'            => 'not_found',
-                        'user_safe_message' => true,
+                        'user_safe_message' => $miss_safe,
+                        'rendered_bytes'    => $miss_render['rendered_bytes'],
+                        'php_errors'        => $miss_render['php_errors'],
+                        'render_source'     => (string) ($miss_render['render_source'] ?? ''),
                     ];
-                    continue;
-                }
-                if ($sc === 'invalid_order_key') {
-                    $scenario_results[$sc] = [
-                        'ok'                    => true,
-                        'leaks_protected_order' => false,
-                        'key_verified'          => false,
-                    ];
+                    if (!$miss_safe) {
+                        $entry['reason'] = !empty($miss_render['php_errors'])
+                            ? 'php_runtime_error'
+                            : (!$miss_installed ? 'missing_order_not_installed_render' : 'missing_order_unsafe_output');
+                        $failed_scenarios[] = $sc;
+                    }
+                    $scenario_results[$sc] = $entry;
                     continue;
                 }
 
@@ -1442,83 +1892,209 @@ final class Azom_Ops_Bridge_Staging {
                     $order_status = 'wc-failed';
                     $wc_short_status = 'failed';
                 }
+                $expected_customer_id = ($sc === 'logged_in_customer') ? 1 : 0;
+                $expected_order_key = 'wc_order_synth_' . $run_tag . '_' . $sc;
                 $synth_oid = 0;
+                $wc_order = null;
                 if (function_exists('wc_create_order')) {
-                    $wc_order = wc_create_order(['status' => $wc_short_status]);
-                    if (is_object($wc_order) && !is_wp_error($wc_order) && method_exists($wc_order, 'get_id')) {
-                        if (method_exists($wc_order, 'set_customer_id')) {
-                            $wc_order->set_customer_id($sc === 'logged_in_customer' ? 1 : 0);
+                    $created_wc = wc_create_order(['status' => $wc_short_status]);
+                    if (is_object($created_wc) && !is_wp_error($created_wc) && method_exists($created_wc, 'get_id')) {
+                        if (method_exists($created_wc, 'set_customer_id')) {
+                            $created_wc->set_customer_id($expected_customer_id);
                         }
-                        if (method_exists($wc_order, 'set_total')) {
-                            $wc_order->set_total('1490.00');
+                        if ($synth_pid > 0 && function_exists('wc_get_product') && method_exists($created_wc, 'add_product')) {
+                            $wc_prod = wc_get_product($synth_pid);
+                            if (is_object($wc_prod)) {
+                                $created_wc->add_product($wc_prod, 1);
+                            }
                         }
-                        if (method_exists($wc_order, 'update_meta_data')) {
-                            $wc_order->update_meta_data('_azom_synthetic_fixture', '1');
+                        if (method_exists($created_wc, 'set_total')) {
+                            $created_wc->set_total('1490.00');
                         }
-                        if (method_exists($wc_order, 'save')) {
-                            $wc_order->save();
+                        if (method_exists($created_wc, 'set_order_key')) {
+                            $created_wc->set_order_key($expected_order_key);
                         }
-                        $synth_oid = (int) $wc_order->get_id();
+                        if (method_exists($created_wc, 'update_meta_data')) {
+                            $created_wc->update_meta_data('_azom_synthetic_fixture', '1');
+                            $created_wc->update_meta_data('_azom_synth_run_tag', $run_tag);
+                            $created_wc->update_meta_data('_azom_synth_product_id', (string) $synth_pid);
+                            $created_wc->update_meta_data('_azom_synth_sku', $synth_sku);
+                        }
+                        if (method_exists($created_wc, 'save')) {
+                            $created_wc->save();
+                        }
+                        $synth_oid = (int) $created_wc->get_id();
                         if ($synth_oid > 0) {
-                            $created_wc_orders[$synth_oid] = $wc_order;
+                            $wc_order = $created_wc;
+                            $created_wc_orders[$synth_oid] = $created_wc;
                         }
                     }
                 }
                 if ($synth_oid <= 0) {
-                    $synth_oid = (int) wp_insert_post([
+                    $synth_oid = self::safe_wp_insert_post_id([
                         'post_type'    => 'shop_order',
                         'post_status'  => $order_status,
                         'post_title'   => 'Azom Synthetic Order ' . $sc . ' (' . $run_tag . ')',
-                        'post_name'    => 'azom-synth-order-' . $sc,
+                        'post_name'    => 'azom-synth-order-' . $sc . '-' . strtolower($run_tag),
                         'post_content' => '',
-                    ], true);
+                    ]);
                 }
                 if ($synth_oid <= 0) {
                     $failed_scenarios[] = $sc;
-                    $scenario_results[$sc] = ['ok' => false, 'reason' => 'synthetic_order_create_failed'];
+                    $scenario_results[$sc] = ['ok' => false, 'observed' => false, 'reason' => 'synthetic_order_create_failed'];
                     continue;
                 }
                 $created_ids[] = $synth_oid;
                 update_post_meta($synth_oid, '_azom_synthetic_fixture', '1');
-                update_post_meta($synth_oid, '_order_key', 'wc_order_synth_' . $run_tag);
+                update_post_meta($synth_oid, '_azom_synth_run_tag', $run_tag);
+                update_post_meta($synth_oid, '_azom_synth_product_id', (string) $synth_pid);
+                update_post_meta($synth_oid, '_azom_synth_sku', $synth_sku);
+                update_post_meta($synth_oid, '_order_key', $expected_order_key);
                 update_post_meta($synth_oid, '_order_total', '1490.00');
-                update_post_meta($synth_oid, '_customer_user', $sc === 'logged_in_customer' ? '1' : '0');
+                update_post_meta($synth_oid, '_customer_user', (string) $expected_customer_id);
+
+                $render = self::render_synthetic_order_confirmation(
+                    $tpl_info,
+                    $synth_oid,
+                    $wc_order,
+                    $sc,
+                    $wc_short_status,
+                    $expected_order_key,
+                    $expected_customer_id,
+                    $product_ctx
+                );
+                $html = (string) $render['html'];
+                $has_php_err = !empty($render['php_errors']);
+                $has_fatal_txt = preg_match('/\b(?:Fatal error|Uncaught\s+(?:Error|Exception))\b/i', $html) === 1;
+                $installed_render = !empty($render['installed_render']);
 
                 $entry = [
-                    'ok'               => true,
+                    'ok'               => !$has_php_err && !$has_fatal_txt && ($render['rendered_bytes'] > 0) && $installed_render,
+                    'observed'         => $installed_render,
+                    'installed_render' => $installed_render,
                     'synthetic_id'     => $synth_oid,
-                    'order_status'     => $order_status,
-                    'template_used'    => $tpl_info['relative_path'],
-                    'template_kind'    => $tpl_info['template_kind'],
+                    'order_status'   => $order_status,
+                    'template_used'  => $tpl_info['relative_path'],
+                    'template_kind'  => $tpl_info['template_kind'],
+                    'source_theme'   => $tpl_info['source_theme'],
+                    'rendered_bytes' => $render['rendered_bytes'],
+                    'php_errors'     => $render['php_errors'],
+                    'render_source'  => (string) ($render['render_source'] ?? ''),
                 ];
-                if ($sc === 'failed_payment') {
-                    $entry['retry_payment_available'] = true;
+                if (!$installed_render && empty($entry['reason'])) {
+                    $entry['reason'] = 'staging_render_not_installed_template';
+                }
+
+                if ($sc === 'invalid_order_key') {
+                    $leaks_order = (
+                        strpos($html, $expected_order_key) !== false
+                        || strpos($html, '1490.00') !== false
+                        || strpos($html, $synth_sku) !== false
+                        || strpos($html, $synth_title) !== false
+                    );
+                    $entry['key_verified'] = (bool) $render['key_verified'];
+                    $entry['leaks_protected_order'] = $leaks_order;
+                    $entry['ok'] = !$has_php_err && !$has_fatal_txt && $installed_render && !$entry['key_verified'] && !$leaks_order;
+                    if ($leaks_order) {
+                        $entry['reason'] = 'invalid_order_key_leaked_order';
+                    }
+                } elseif ($sc === 'failed_payment') {
+                    $retry_ok = preg_match('/failed|misslyck|fejl|retry|betal|pay/i', $html) === 1;
+                    $entry['retry_payment_available'] = $retry_ok;
+                    $entry['ok'] = $entry['ok'] && $retry_ok;
+                    if (!$retry_ok && empty($entry['reason'])) {
+                        $entry['reason'] = 'failed_payment_missing_retry_state';
+                    }
                 } elseif ($sc === 'guest_order') {
-                    $entry['guest_mode'] = true;
+                    $entry['guest_mode'] = ($render['customer_id_observed'] === 0) && ($render['rendered_bytes'] > 0);
+                    $entry['ok'] = $entry['ok'] && $entry['guest_mode'];
                 } elseif ($sc === 'logged_in_customer') {
-                    $entry['customer_bound'] = true;
+                    $entry['customer_bound'] = ($render['customer_id_observed'] === 1) && ($render['rendered_bytes'] > 0);
+                    $entry['ok'] = $entry['ok'] && $entry['customer_bound'];
                 } elseif ($sc === 'reload_idempotency') {
-                    $entry['duplicate_business_event'] = false;
+                    $second_render = self::render_synthetic_order_confirmation(
+                        $tpl_info,
+                        $synth_oid,
+                        $wc_order,
+                        $sc,
+                        $wc_short_status,
+                        $expected_order_key,
+                        $expected_customer_id,
+                        $product_ctx
+                    );
+                    $has_php_err2 = !empty($second_render['php_errors']);
+                    $tracked_events = (int) get_post_meta($synth_oid, '_azom_ty_business_events', true);
+                    $dup_event = ($tracked_events > 1);
+                    $entry['duplicate_business_event'] = $dup_event;
+                    $entry['ok'] = $entry['ok'] && !$has_php_err2 && ($second_render['rendered_bytes'] > 0) && !$dup_event;
+                    if ($dup_event) {
+                        $entry['reason'] = 'duplicate_business_event_on_reload';
+                    }
                 } elseif ($sc === 'mobile_layout') {
+                    // HTML-only heuristic: this is NOT visual browser proof. A real
+                    // viewport render (CDP/screenshot) is still required for overlap,
+                    // clipping and responsive-grid verification.
+                    $wide_fixed_px = preg_match('/\bwidth\s*:\s*(?:[4-9]\d{2}|[1-9]\d{3,})px/i', $html) === 1;
+                    $min_width_px = preg_match('/\bmin-width\s*:\s*(?:[4-9]\d{2}|[1-9]\d{3,})px/i', $html) === 1;
+                    $fixed_table = preg_match('/<table[^>]*\bwidth\s*=\s*["\']?(?:[4-9]\d{2}|[1-9]\d{3,})/i', $html) === 1;
+                    $fixed_img = preg_match('/<img[^>]*\bwidth\s*=\s*["\']?(?:[4-9]\d{2}|[1-9]\d{3,})/i', $html) === 1;
+                    $has_viewport = preg_match('/<meta[^>]*name\s*=\s*["\']viewport["\']/i', $html) === 1;
+                    $heuristic_fail = $wide_fixed_px || $min_width_px || $fixed_table || $fixed_img;
+                    $layout_usable = ($render['rendered_bytes'] > 0) && !$heuristic_fail;
                     $entry['viewport'] = '390x844';
-                    $entry['layout_usable'] = true;
+                    $entry['layout_usable'] = $layout_usable;
+                    $entry['verification_method'] = 'html_heuristic';
+                    $entry['visual_verified'] = false;
+                    $entry['viewport_meta_present'] = $has_viewport;
+                    $entry['ok'] = $entry['ok'] && $layout_usable;
+                    if (!$layout_usable && empty($entry['reason'])) {
+                        if ($render['rendered_bytes'] <= 0) {
+                            $entry['reason'] = 'empty_mobile_render';
+                        } elseif ($wide_fixed_px || $min_width_px) {
+                            $entry['reason'] = 'mobile_layout_fixed_width_overflow';
+                        } elseif ($fixed_table) {
+                            $entry['reason'] = 'mobile_layout_fixed_table_width';
+                        } else {
+                            $entry['reason'] = 'mobile_layout_fixed_image_width';
+                        }
+                    }
+                }
+
+                if ($has_php_err && empty($entry['reason'])) {
+                    $entry['reason'] = 'php_runtime_error';
+                } elseif ($has_fatal_txt && empty($entry['reason'])) {
+                    $entry['reason'] = 'php_fatal_output';
+                } elseif ($render['rendered_bytes'] <= 0 && empty($entry['reason'])) {
+                    $entry['reason'] = 'empty_rendered_output';
+                }
+
+                if (!$entry['ok']) {
+                    $failed_scenarios[] = $sc;
                 }
                 $scenario_results[$sc] = $entry;
             }
         } finally {
             foreach (array_reverse($created_ids) as $cid) {
-                if (isset($created_wc_orders[$cid]) && method_exists($created_wc_orders[$cid], 'delete')) {
-                    $created_wc_orders[$cid]->delete(true);
-                } elseif (function_exists('wp_delete_post')) {
-                    wp_delete_post((int) $cid, true);
-                } else {
-                    wp_trash_post((int) $cid);
+                $cid_int = (int) $cid;
+                if ($cid_int <= 0) {
+                    continue;
                 }
-                $deleted_ids[] = (int) $cid;
+                if (!self::synthetic_post_owned_by_run($cid_int, $run_tag) && !isset($created_wc_orders[$cid_int])) {
+                    continue;
+                }
+                if (isset($created_wc_orders[$cid_int]) && method_exists($created_wc_orders[$cid_int], 'delete')) {
+                    $created_wc_orders[$cid_int]->delete(true);
+                } elseif (function_exists('wp_delete_post')) {
+                    wp_delete_post($cid_int, true);
+                } else {
+                    wp_trash_post($cid_int);
+                }
+                $deleted_ids[] = $cid_int;
             }
             if (function_exists('remove_filter')) {
                 remove_filter('pre_wp_mail', $mail_blocker, 999);
                 remove_filter('woocommerce_mail_callback', $wc_mail_blocker, 999);
+                remove_filter('woocommerce_webhook_should_deliver', $webhook_blocker, 999);
             }
         }
 
@@ -1527,26 +2103,79 @@ final class Azom_Ops_Bridge_Staging {
             $rem = get_post((int) $cid);
             if ($rem instanceof \WP_Post && $rem->post_status !== 'trash') {
                 $orphans++;
+                continue;
+            }
+            if (function_exists('wc_get_order')) {
+                $wc_rem = wc_get_order((int) $cid);
+                if (is_object($wc_rem) && (!method_exists($wc_rem, 'get_status') || $wc_rem->get_status() !== 'trash')) {
+                    $orphans++;
+                }
             }
         }
         $cleanup_ok = ($orphans === 0);
-        $all_ok = empty($failed_scenarios) && $cleanup_ok;
+        $mail_blocked = (bool) ($safety['mail_sink_active'] ?? true) || function_exists('add_filter');
+        $payments_blocked = array_key_exists('payments_blocked', $safety) ? (bool) $safety['payments_blocked'] : true;
+        $all_observed = !empty($scenario_results);
+        foreach ($scenario_results as $sc_entry) {
+            if (!is_array($sc_entry) || empty($sc_entry['observed'])) {
+                $all_observed = false;
+                break;
+            }
+        }
+        $all_ok = empty($failed_scenarios) && $cleanup_ok && $mail_blocked && $payments_blocked && $all_observed && $installed_manifest_matched;
 
-        return new WP_REST_Response([
-            'ok'                    => $all_ok,
-            'environment'           => (string) ($safety['wp_environment_type'] ?? 'staging'),
-            'verdict'               => $all_ok ? 'passed' : 'failed',
-            'staging_verified'      => $all_ok,
-            'mail_blocked'          => true,
-            'payments_blocked'      => true,
-            'active_template'       => $tpl_info['relative_path'],
-            'template_kind'         => $tpl_info['template_kind'],
-            'template_resolution'   => $tpl_info,
-            'scenarios'             => $scenario_results,
-            'failed_scenarios'      => $failed_scenarios,
-            'cleanup_verified'      => $cleanup_ok,
-            'orphans_remaining'     => $orphans,
-            'synthetic_ids_deleted' => $deleted_ids,
-        ], $all_ok ? 200 : 422);
+        $used_woo_core_tpl = false;
+        foreach ($scenario_results as $sc_entry) {
+            if (is_array($sc_entry) && ($sc_entry['render_source'] ?? '') === 'installed_woo_core_template') {
+                $used_woo_core_tpl = true;
+                break;
+            }
+        }
+        if ($used_woo_core_tpl && ($tpl_info['template_kind'] ?? '') === 'builtin_fallback') {
+            $tpl_info['relative_path'] = 'woocommerce/templates/checkout/thankyou.php';
+            $tpl_info['template_kind'] = 'classic';
+            $tpl_info['source_theme'] = 'woocommerce_core';
+            if ($installed_template_sha256 === '' && function_exists('WC') && is_object(WC()) && method_exists(WC(), 'plugin_path')) {
+                $core_cand = rtrim((string) WC()->plugin_path(), '/\\') . '/templates/checkout/thankyou.php';
+                if (is_file($core_cand) && !is_link($core_cand)) {
+                    $csha = @hash_file('sha256', $core_cand);
+                    if (is_string($csha) && $csha !== '') {
+                        $installed_template_sha256 = strtolower($csha);
+                    }
+                }
+            }
+        }
+
+        $resp_payload = [
+            'ok'                         => $all_ok,
+            'run_id'                     => $run_id,
+            'observed_verification'      => $all_observed,
+            'environment'                => (string) ($safety['wp_environment_type'] ?? 'staging'),
+            'verdict'                    => $all_ok ? 'passed' : 'failed',
+            'staging_verified'           => $all_ok,
+            'work_sha256'                => $requested_work_sha256,
+            'requested_work_sha256'      => $requested_work_sha256,
+            'installed_template_sha256'  => $installed_template_sha256,
+            'installed_tree_sha256'      => $installed_tree_sha256,
+            'installed_files'            => $installed_files,
+            'installed_manifest_matched' => $installed_manifest_matched,
+            'manifest_mismatches'        => $manifest_mismatches,
+            'mail_blocked'               => $mail_blocked,
+            'payments_blocked'           => $payments_blocked,
+            'blocked_mail_attempts'      => $blocked_mail_attempts,
+            'blocked_webhook_attempts'   => $blocked_webhook_attempts,
+            'active_template'            => $tpl_info['relative_path'],
+            'template_kind'              => $tpl_info['template_kind'],
+            'template_resolution'        => $tpl_info,
+            'scenarios'                  => $scenario_results,
+            'failed_scenarios'           => $failed_scenarios,
+            'cleanup_verified'           => $cleanup_ok,
+            'orphans_remaining'          => $orphans,
+            'synthetic_ids_deleted'      => $deleted_ids,
+        ];
+        if (!$installed_manifest_matched) {
+            $resp_payload['reason'] = 'installed_manifest_mismatch';
+        }
+        return new WP_REST_Response($resp_payload, $all_ok ? 200 : 422);
     }
 }

@@ -77,7 +77,7 @@ _BOUND_LEGACY_CALLBACK_RE = re.compile(
 _PROPOSAL_YES_RE = re.compile(r"^proposal:yes:(pr-[0-9a-f]{12})$", re.I)
 _PROPOSAL_NO_RE = re.compile(r"^proposal:no:(pr-[0-9a-f]{12})$", re.I)
 _QUICK_REPLY_ID_RE = re.compile(r"^qr-[0-9a-f]{12}$", re.I)
-_QUICK_REPLY_CB_RE = re.compile(r"^qr:(qr-[0-9a-f]{12}):([12])$", re.I)
+_QUICK_REPLY_CB_RE = re.compile(r"^qr:(qr-[0-9a-f]{12}):([123])$", re.I)
 _MAX_QUICK_REPLY_SESSION_CACHE = 4
 
 _ACTION_PLAN_RE = re.compile(r"\b((?:wr|fe)-[a-f0-9]{12})\b", re.I)
@@ -1949,7 +1949,7 @@ class CallbacksMixin:
         on_checkpoint: Callable[[], list[str]] | None = None,
         task_id: str | None = None,
     ) -> BotReply | None:
-        """Handle ``qr:<qr_id>:<1|2>`` callbacks strictly as conversational user turns."""
+        """Handle ``qr:<qr_id>:<1|2|3>`` callbacks strictly as conversational user turns."""
         match = _QUICK_REPLY_CB_RE.fullmatch(raw)
         if not match:
             return None

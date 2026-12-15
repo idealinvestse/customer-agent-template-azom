@@ -15,12 +15,13 @@ import binascii
 import contextlib
 import functools
 import hashlib
+import inspect
 import json
 import logging
 import re
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -157,6 +158,127 @@ def _site_currency_code(site: Site) -> str:
         str(site.resolved_market() or "").strip().lower(),
         "",
     )
+
+
+REQUIRED_STAGING_ORDER_SCENARIOS: tuple[str, ...] = (
+    "paid_order",
+    "pending_payment",
+    "failed_payment",
+    "guest_order",
+    "logged_in_customer",
+    "invalid_order_key",
+    "missing_order",
+    "reload_idempotency",
+    "mobile_layout",
+)
+
+
+def _validate_staging_order_confirmation(
+    oc_res: Any,
+    *,
+    expected_work_sha256: str = "",
+    expected_files: Mapping[str, str] | None = None,
+    allow_builtin_fallback: bool = False,
+) -> tuple[bool, str, list[str]]:
+    """Fail-closed validation of the Bridge order-confirmation verdict.
+
+    Every mandatory scenario, explicit observed verification, resolved template,
+    current code/disk hash and verified cleanup is required. Missing fields block.
+    """
+    if not isinstance(oc_res, dict):
+        return False, "order_confirmation_scenarios_failed", []
+    if oc_res.get("installed_manifest_matched") is False or oc_res.get("manifest_mismatches"):
+        raw_mm = oc_res.get("manifest_mismatches")
+        mm_list = [str(x) for x in raw_mm] if isinstance(raw_mm, list) else []
+        return False, "installed_manifest_mismatch", mm_list
+    if oc_res.get("ok") is not True:
+        if str(oc_res.get("reason") or "").strip() == "installed_manifest_mismatch":
+            raw_mm = oc_res.get("manifest_mismatches")
+            return False, "installed_manifest_mismatch", ([str(x) for x in raw_mm] if isinstance(raw_mm, list) else [])
+        failed = oc_res.get("failed_scenarios")
+        failed_list = list(failed) if isinstance(failed, list) else []
+        return False, "order_confirmation_scenarios_failed", [str(x) for x in failed_list]
+    if oc_res.get("observed_verification") is not True:
+        return False, "order_confirmation_not_observed", []
+    if oc_res.get("staging_verified") is not True:
+        return False, "order_confirmation_not_observed", []
+    if str(oc_res.get("environment") or "").strip().lower() == "production":
+        return False, "staging_target_mismatch", []
+    active_template = str(oc_res.get("active_template") or "").strip()
+    template_kind = str(oc_res.get("template_kind") or "").strip()
+    allowed_kinds = {"classic", "block", "builtin_fallback"} if allow_builtin_fallback else {"classic", "block"}
+    if not active_template or template_kind not in allowed_kinds:
+        return False, "order_confirmation_template_unresolved", []
+    expected_sha = str(expected_work_sha256 or "").strip().lower()
+    if expected_sha:
+        got_sha = str(oc_res.get("work_sha256") or "").strip().lower()
+        if not got_sha:
+            return False, "order_confirmation_work_sha_missing", []
+        if got_sha != expected_sha:
+            return False, "order_confirmation_work_sha_mismatch", []
+    if expected_files:
+        installed_files = oc_res.get("installed_files")
+        tree_sha = str(oc_res.get("installed_tree_sha256") or "").strip().lower()
+        tpl_sha = str(oc_res.get("installed_template_sha256") or "").strip().lower()
+        has_valid_hash = (len(tree_sha) == 64 and all(c in "0123456789abcdef" for c in tree_sha)) or (
+            len(tpl_sha) == 64 and all(c in "0123456789abcdef" for c in tpl_sha)
+        )
+        if isinstance(installed_files, Mapping):
+            norm_installed = {
+                str(k).strip().lstrip("/").replace("\\", "/"): str(v).strip().lower()
+                for k, v in installed_files.items()
+            }
+            mismatched: list[str] = []
+            for rel, exp_sha in expected_files.items():
+                norm_rel = str(rel).strip().lstrip("/").replace("\\", "/")
+                clean_exp = str(exp_sha or "").strip().lower()
+                if not norm_rel or not clean_exp:
+                    continue
+                got_file_sha = norm_installed.get(norm_rel)
+                if got_file_sha is None:
+                    suffix_hits = [v for k, v in norm_installed.items() if k.endswith("/" + norm_rel)]
+                    if len(suffix_hits) == 1:
+                        got_file_sha = suffix_hits[0]
+                if got_file_sha != clean_exp:
+                    mismatched.append(norm_rel)
+            if mismatched:
+                return False, "installed_manifest_mismatch", mismatched
+        elif not (oc_res.get("installed_manifest_matched") is True and has_valid_hash):
+            return False, "order_confirmation_installed_hash_missing", []
+    scenarios_map = oc_res.get("scenarios")
+    if not isinstance(scenarios_map, dict):
+        return False, "order_confirmation_scenarios_failed", list(REQUIRED_STAGING_ORDER_SCENARIOS)
+    missing = [sc for sc in REQUIRED_STAGING_ORDER_SCENARIOS if sc not in scenarios_map]
+    if missing:
+        return False, "order_confirmation_scenarios_failed", missing
+    failed_observed: list[str] = []
+    for sc_name in REQUIRED_STAGING_ORDER_SCENARIOS:
+        sc_val = scenarios_map.get(sc_name)
+        if not isinstance(sc_val, dict):
+            failed_observed.append(sc_name)
+            continue
+        try:
+            rendered_bytes = int(sc_val.get("rendered_bytes") or 0)
+        except (TypeError, ValueError):
+            rendered_bytes = 0
+        if sc_val.get("ok") is not True or sc_val.get("observed") is not True or rendered_bytes <= 0:
+            failed_observed.append(sc_name)
+    if failed_observed:
+        return False, "order_confirmation_scenarios_failed", failed_observed
+    if "cleanup_verified" not in oc_res or "orphans_remaining" not in oc_res:
+        return False, "synthetic_order_cleanup_incomplete", []
+    try:
+        orphans = int(oc_res.get("orphans_remaining") or 0)
+    except (TypeError, ValueError):
+        return False, "synthetic_order_cleanup_incomplete", []
+    if oc_res.get("cleanup_verified") is not True or orphans != 0:
+        return False, "synthetic_order_cleanup_incomplete", []
+    if oc_res.get("mail_blocked") is not True or oc_res.get("payments_blocked") is not True:
+        return False, "staging_isolation_not_enforced", []
+    failed_tail = oc_res.get("failed_scenarios")
+    if isinstance(failed_tail, list) and failed_tail:
+        return False, "order_confirmation_scenarios_failed", [str(x) for x in failed_tail]
+    return True, "", []
 
 
 def _read_staging_render(
@@ -323,13 +445,27 @@ def _read_staging_render(
     # 2. Order confirmation target MUST ALWAYS be verified independently (NEVER skipped by product checks!)
     fixture_ids: list[str] = []
     order_conf_result: dict[str, Any] | None = None
+    expected_code_files: dict[str, str] = {
+        rel: hashlib.sha256(new_bytes).hexdigest()
+        for op, rel, new_bytes, _in_base in code_ops
+        if op != "delete" and new_bytes is not None
+    }
     if manifest.get("requires_order_confirmation"):
         if bridge_client is None or not callable(getattr(bridge_client, "staging_order_confirmation_test", None)):
             return unavailable
         try:
-            oc_res = bridge_client.staging_order_confirmation_test(
-                work_sha256=str(deploy.get("work_sha256") or ""),
-            )
+            oc_fn = bridge_client.staging_order_confirmation_test
+            oc_kwargs: dict[str, Any] = {"work_sha256": str(deploy.get("work_sha256") or "")}
+            try:
+                sig_params = inspect.signature(oc_fn).parameters
+                if expected_code_files and (
+                    "expected_files" in sig_params
+                    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+                ):
+                    oc_kwargs["expected_files"] = expected_code_files
+            except (TypeError, ValueError):
+                pass
+            oc_res = oc_fn(**oc_kwargs)
         except BridgeError as exc:
             if exc.error_code in {"unavailable_fixture", "not_staging_environment"} or exc.status in {404, 503}:
                 return unavailable
@@ -338,23 +474,16 @@ def _read_staging_render(
                 "reason": exc.error_code or "staging_order_confirmation_failed",
                 "target_results": {"order_confirmation": {"ok": False, "error": str(exc)[:180]}},
             }
-        if not isinstance(oc_res, dict) or not oc_res.get("ok"):
+        valid_oc, valid_reason, valid_failed = _validate_staging_order_confirmation(
+            oc_res,
+            expected_work_sha256=str(deploy.get("work_sha256") or ""),
+            expected_files=expected_code_files or None,
+        )
+        if not valid_oc:
             return {
                 "ok": False,
-                "reason": "order_confirmation_scenarios_failed",
-                "failed_scenarios": list((oc_res or {}).get("failed_scenarios") or []),
-                "target_results": {"order_confirmation": oc_res},
-            }
-        if not oc_res.get("cleanup_verified") or int(oc_res.get("orphans_remaining") or 0) != 0:
-            return {
-                "ok": False,
-                "reason": "synthetic_order_cleanup_incomplete",
-                "target_results": {"order_confirmation": oc_res},
-            }
-        if not oc_res.get("mail_blocked") or not oc_res.get("payments_blocked"):
-            return {
-                "ok": False,
-                "reason": "staging_isolation_not_enforced",
+                "reason": valid_reason or "order_confirmation_scenarios_failed",
+                "failed_scenarios": valid_failed,
                 "target_results": {"order_confirmation": oc_res},
             }
         fixture_ids.append("staging_synthetic_order_confirmation")
@@ -364,12 +493,22 @@ def _read_staging_render(
     checked_targets: list[dict[str, str]] = []
     target_results: dict[str, Any] = {}
     if order_conf_result is not None:
+        _mobile_entry = {}
+        _sc_map = order_conf_result.get("scenarios")
+        if isinstance(_sc_map, dict) and isinstance(_sc_map.get("mobile_layout"), dict):
+            _mobile_entry = _sc_map.get("mobile_layout") or {}
         target_results["order_confirmation"] = {
             "ok": True,
             "active_template": order_conf_result.get("active_template"),
             "template_kind": order_conf_result.get("template_kind"),
-            "scenarios_passed": len(order_conf_result.get("scenarios") or {}),
+            "scenarios_passed": len(REQUIRED_STAGING_ORDER_SCENARIOS),
+            "scenarios_required": list(REQUIRED_STAGING_ORDER_SCENARIOS),
             "cleanup_verified": True,
+            "work_sha256": str(order_conf_result.get("work_sha256") or ""),
+            "mobile_visual_verified": bool(_mobile_entry.get("visual_verified") is True),
+            "mobile_verification_method": str(
+                _mobile_entry.get("verification_method") or "html_heuristic"
+            ),
         }
     try:
         for check in checks:
@@ -3674,6 +3813,28 @@ class StagingPromotionService:
             # Pre-validate ALL artifacts BEFORE mutating any remote system!
             sanitized_page: dict[str, Any] | None = None
             if page_draft is not None:
+                from ecom_ops.wp_ops.mission_contract import has_dynamic_surface_page_draft_conflict
+
+                plan_mc = plan.get("mission_contract") if isinstance(plan.get("mission_contract"), dict) else None
+                explicit_mc = bool(plan_mc and not plan_mc.get("legacy_reconstructed"))
+                changed_code_map = {
+                    rel: data.decode("utf-8", errors="ignore")
+                    for op, rel, data, _ex in code_ops
+                    if op != "delete" and data is not None
+                }
+                if has_dynamic_surface_page_draft_conflict(
+                    changed_code_map,
+                    has_page_draft=True,
+                    mission_contract=plan_mc,
+                    is_explicit_contract=explicit_mc,
+                ):
+                    return fail_result(
+                        "dynamic_surface_static_page_draft_conflict",
+                        "Konflikt: work/page_draft.json kan inte skickas till staging för en dynamisk WooCommerce-yta; "
+                        "spara den som artifacts/design_reference.json och leverera riktiga tema-/hookfiler.",
+                        executed=False,
+                        plan_id=plan_id,
+                    )
                 sanitized_page, draft_err = _prepare_sanitized_page_draft(page_draft, target_staging)
                 if draft_err is not None:
                     return draft_err
@@ -6220,13 +6381,30 @@ class StagingPromotionService:
                 live_calls=live_called,
                 **res,
             )
-        if not res.get("ok"):
+        if res.get("observed_verification") is False:
             return fail_result(
-                "StagingOrderTestFailed",
-                f"Order-confirmation testscenarier misslyckades ({', '.join(res.get('failed_scenarios') or [])}).",
+                "StagingOrderTestNotObserved",
+                "Staging order-confirmation testet saknar verklig observerad rendering.",
                 executed=False,
                 site_id=staging_site.id,
                 live_calls=live_called,
+                **res,
+            )
+        valid_oc, valid_reason, valid_failed = _validate_staging_order_confirmation(
+            res,
+            expected_work_sha256=work_sha256,
+            allow_builtin_fallback=not bool(work_sha256),
+        )
+        if not valid_oc:
+            err_cls = "StagingOrderTestNotObserved" if valid_reason == "order_confirmation_not_observed" else "StagingOrderTestFailed"
+            detail_items = valid_failed or list(res.get("failed_scenarios") or [])
+            return fail_result(
+                err_cls,
+                f"Order-confirmation-verifiering misslyckades ({valid_reason}{': ' + ', '.join(detail_items) if detail_items else ''}).",
+                executed=False,
+                site_id=staging_site.id,
+                live_calls=live_called,
+                validation_reason=valid_reason,
                 **res,
             )
         return ok_result(

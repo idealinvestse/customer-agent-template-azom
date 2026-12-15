@@ -711,11 +711,33 @@ def test_p1_all_12_tools_rbac_zero_pii_10_scenarios_and_compare_coverage(
             conv = 'data-conversion-state="paid"' if fx.get("is_paid", True) else 'data-conversion-state="unpaid"'
             ty_code = ws_files.get("inc/azom-thankyou_sections.php", "")
             has_sec = bool(ty_code and "woocommerce_thankyou" in ty_code)
-            items_html = "".join(f"<li>{it.get('name')}</li>" for it in (fx.get("line_items") or []))
+            cur = str(fx.get("currency") or "NOK")
+            items_html = "".join(
+                f"<li>{it.get('name')} &times; {int(it.get('quantity') or 1)} — "
+                f"{float(it.get('line_total') or it.get('unit_price') or 0.0):.2f} {cur}</li>"
+                for it in (fx.get("line_items") or [])
+            )
+            total_val = float(fx.get("total") or 0.0)
+            disc_val = float(fx.get("discount_total") or 0.0)
+            ship_val = float(fx.get("shipping_total") or 0.0)
+            tax_val = float(fx.get("tax_total") or 0.0)
+            breakdown_rows = ""
+            if disc_val > 0:
+                breakdown_rows += f"<span>Rabat: {disc_val:.2f} {cur}</span>"
+            if ship_val > 0:
+                breakdown_rows += f"<span>Frakt: {ship_val:.2f} {cur}</span>"
+            if tax_val > 0:
+                breakdown_rows += f"<span>Moms: {tax_val:.2f} {cur}</span>"
+            totals_html = (
+                "<table class='order-total'>"
+                f"<tr><th>Totalt</th><td><strong>{total_val:.2f} {cur}</strong></td></tr>"
+                "</table>"
+            )
             if has_sec:
                 html = (
                     f"<div class='azom-ty-dashboard' {conv}>"
                     f"<div class='azom-ty-items'><ul>{items_html}</ul></div>"
+                    f"<div class='azom-ty-totals'>{breakdown_rows}{totals_html}</div>"
                     "<div class='azom-ty-delivery'>PostNord 2-4 virkedager</div>"
                     "<div class='azom-ty-guides'>Monteringsguide</div>"
                     "<div class='azom-ty-accessories'>Tilbehør &amp; upsells</div>"

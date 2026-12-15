@@ -20,9 +20,10 @@ from typing import Any
 
 from ecom_ops.rbac import Permission
 from ecom_ops.wp_ops.config import is_mock_mode
-from ecom_ops.wp_ops.file_transport import LocalTree
 from ecom_ops.wp_ops.models import WpOpsResult
+from ecom_ops.wp_ops.review.capabilities import probe_host_capabilities
 from ecom_ops.wp_ops.review.checks import (
+    JOBS,
     PROFILE,
     PROFILE_VERSION,
     bind_artifacts,
@@ -30,6 +31,7 @@ from ecom_ops.wp_ops.review.checks import (
     requirements,
     run_catalog,
     run_is_publishable,
+    run_job,
     stamp_run,
     suite_status,
 )
@@ -228,23 +230,33 @@ def run_sandbox_catalog(
     try:
         if kind == "theme":
             from ecom_ops.integrations.wp_browser_smoke import run_vertical_theme_render
+            from ecom_ops.wp_ops.review.theme_cache import resolve_or_cache_parent_theme
 
             parent_theme_slug: str | None = None
             parent_theme_dir: Path | None = None
+            pt_info: dict[str, Any] = {}
             if plan.get("theme_relationship") == "child" or (root / "base" / "style.css").is_file():
                 resolved_parent = _resolve_parent_theme(root, slug, None)
                 if resolved_parent:
                     parent_theme_slug = resolved_parent
                     transport = plans_obj._transport(site)
-                    if isinstance(transport, LocalTree):
-                        themes_dir = (transport.local_root / "wp-content" / "themes").resolve()
-                        candidate = (themes_dir / resolved_parent).resolve()
-                        if (
-                            candidate.parent == themes_dir
-                            and not candidate.is_symlink()
-                            and candidate.is_dir()
-                        ):
-                            parent_theme_dir = candidate
+                    bridge_cli = None
+                    try:
+                        from ecom_ops.integrations.wp.bridge_client import bridge_client_for_site
+
+                        bridge_cli = bridge_client_for_site(site)
+                    except Exception:
+                        bridge_cli = None
+                    pt_info = resolve_or_cache_parent_theme(
+                        plans_obj.data_dir,
+                        site,
+                        resolved_parent,
+                        transport=transport,
+                        bridge_client=bridge_cli,
+                        fetch=True,
+                    )
+                    if pt_info.get("available") and pt_info.get("path") is not None:
+                        parent_theme_dir = Path(pt_info["path"])
             kwargs: dict[str, Any] = {
                 "site": site,
                 "site_id": site_id,
@@ -260,7 +272,16 @@ def run_sandbox_catalog(
                 if parent_theme_dir is not None:
                     kwargs["parent_theme_dir"] = parent_theme_dir
             outcome = run_vertical_theme_render(**kwargs)
-            return list(outcome["checks"])
+            rows = list(outcome["checks"])
+            if parent_theme_slug is not None and pt_info:
+                for row in rows:
+                    if isinstance(row, dict) and row.get("job") == "browser_smoke":
+                        row["parent_theme_origin"] = str(pt_info.get("source") or "none")
+                        if pt_info.get("sha256"):
+                            row["parent_theme_sha256"] = str(pt_info["sha256"])
+                        if pt_info.get("reason"):
+                            row["parent_theme_reason"] = str(pt_info["reason"])
+            return rows
         if kind == "plugin":
             from ecom_ops.integrations.wp_browser_smoke import run_vertical_plugin_smoke
 
@@ -386,23 +407,52 @@ def execute_checks(
         existing_run = plan.get("check_run") if isinstance(plan.get("check_run"), dict) else {}
         existing_checks = list(plan.get("checks") or [])
         cur_sandbox = sandbox_enabled()
-        if (
+        site_pre, _ = plans_obj._site(site_id)
+        parent_slug_pre = ""
+        if kind == "theme" and (
+            plan.get("theme_relationship") == "child" or (root / "base" / "style.css").is_file()
+        ):
+            parent_slug_pre = str(_resolve_parent_theme(root, str(plan.get("slug") or ""), None) or "")
+        req_jobs_pre = [j for j, lvl in policy.items() if lvl == "required"]
+        cap_report = probe_host_capabilities(
+            site=site_pre,
+            parent_theme_slug=parent_slug_pre,
+            data_dir=plans_obj.data_dir,
+            transport=plans_obj._transport(site_pre) if site_pre is not None else None,
+            required_jobs=req_jobs_pre,
+        )
+        cur_env_fp = str(cap_report.get("environment_fingerprint") or "")
+        cur_per_job_fp = dict(cap_report.get("per_job_fingerprints") or {})
+        prev_env_fp = str(existing_run.get("environment_fingerprint") or "")
+        prev_per_job_fp = (
+            dict(existing_run.get("per_job_fingerprints"))
+            if isinstance(existing_run.get("per_job_fingerprints"), dict)
+            else {}
+        )
+        same_snapshot = (
             not force
             and cur_status in {"tests_passed", "tests_failed", "checks_incomplete"}
-            and existing_checks
-            and existing_run.get("run_id")
+            and bool(existing_checks)
+            and bool(existing_run.get("run_id"))
             and existing_run.get("site_id") == site_id
             and existing_run.get("plan_id") == plan_id
             and existing_run.get("base_sha256") == base_now_pre
             and existing_run.get("work_sha256") == work_now_pre
             and existing_run.get("policy") == policy
             and bool(existing_run.get("sandbox_enabled", cur_sandbox)) == cur_sandbox
-        ):
+        )
+        env_matches = (prev_env_fp == cur_env_fp) if prev_env_fp else True
+        if same_snapshot and env_matches:
             artifact_dir = root / "artifacts"
             cached_shots = list_artifact_pngs(artifact_dir)[:4]
             retryable, non_retryable_reasons, unavailable_jobs = _classify_check_retryability(
                 cur_status, existing_checks
             )
+            reused_ok = [
+                str(r.get("job"))
+                for r in existing_checks
+                if isinstance(r, dict) and r.get("status") == "passed" and r.get("job")
+            ]
             cached_hit = {
                 "plan_id": plan_id,
                 "site_id": site_id,
@@ -418,8 +468,33 @@ def execute_checks(
                 "retryable": retryable,
                 "non_retryable_reasons": non_retryable_reasons,
                 "unavailable_jobs": unavailable_jobs,
+                "environment_fingerprint": cur_env_fp,
+                "per_job_fingerprints": cur_per_job_fp,
+                "host_capabilities": dict(cap_report.get("capabilities") or {}),
+                "missing_capabilities": list(cap_report.get("missing_capabilities") or []),
+                "rerun_jobs": [],
+                "reused_jobs": reused_ok,
             }
         else:
+            targeted_affected: set[str] = set()
+            targeted_reused_rows: dict[str, dict[str, Any]] = {}
+            if same_snapshot and not env_matches:
+                for row in existing_checks:
+                    if not isinstance(row, dict):
+                        continue
+                    jname = str(row.get("job") or "")
+                    if not jname:
+                        continue
+                    changed_fp = bool(
+                        prev_per_job_fp and cur_per_job_fp.get(jname) != prev_per_job_fp.get(jname)
+                    )
+                    if changed_fp or row.get("status") == "unavailable":
+                        targeted_affected.add(jname)
+                    elif row.get("status") in {"passed", "not_applicable"}:
+                        targeted_reused_rows[jname] = dict(row)
+                for jname in policy:
+                    if jname not in targeted_reused_rows:
+                        targeted_affected.add(jname)
             generation = _generation(plan) + 1
             run_id = "cr-" + secrets.token_hex(6)
             snapshot = {
@@ -430,6 +505,8 @@ def execute_checks(
                 "work_sha256": work_now_pre,
                 "policy": policy,
                 "sandbox_enabled": cur_sandbox,
+                "environment_fingerprint": cur_env_fp,
+                "per_job_fingerprints": cur_per_job_fp,
                 "profile": PROFILE,
                 "profile_version": PROFILE_VERSION,
                 "started_at": plans_obj._now().isoformat(),
@@ -439,23 +516,86 @@ def execute_checks(
             plan["check_generation"] = generation
             plan["status"] = "checks_running"
             plan["check_run"] = snapshot
+            plan["host_capabilities"] = dict(cap_report.get("capabilities") or {})
+            plan["missing_capabilities"] = list(cap_report.get("missing_capabilities") or [])
             plans_obj._replace(plan)
             artifact_dir = root / "artifacts"
 
     if cached_hit is not None:
         return _ok("Kontrollerna är redan aktuella för denna revision (cache).", **cached_hit)
 
+    rerun_jobs: list[str] = []
+    reused_jobs: list[str] = []
     try:
-        if page_draft_only:
+        if targeted_affected and targeted_reused_rows:
+            needs_sandbox = bool(
+                sandbox_enabled()
+                and not page_draft_only
+                and ({"browser_smoke", "egress_probe"} & targeted_affected)
+            )
+            cat_fn = resolve_run_catalog()
+            if needs_sandbox:
+                fresh_rows = plans_obj._run_sandbox_catalog(plan, root, kind, files, risk, artifact_dir)
+                by_job = {
+                    str(r.get("job")): dict(r)
+                    for r in fresh_rows
+                    if isinstance(r, dict) and r.get("job")
+                }
+            elif cat_fn is not run_catalog:
+                fresh_rows = cat_fn(kind, files, risk, artifact_dir=artifact_dir)
+                by_job = {
+                    str(r.get("job")): dict(r)
+                    for r in fresh_rows
+                    if isinstance(r, dict) and r.get("job")
+                }
+            else:
+                from ecom_ops.integrations.wp.local_runtime import runtime_dir_from_env
+
+                rt_dir = runtime_dir_from_env()
+                rt_arg = rt_dir if rt_dir.exists() else None
+                by_job = {}
+                for job in JOBS:
+                    if job in targeted_affected:
+                        by_job[job] = run_job(
+                            job, kind, files, risk, artifact_dir=artifact_dir, runtime_dir=rt_arg
+                        )
+            results = []
+            for job in JOBS:
+                if job in targeted_reused_rows and job not in targeted_affected:
+                    results.append(dict(targeted_reused_rows[job]))
+                    reused_jobs.append(job)
+                elif job in by_job:
+                    results.append(by_job[job])
+                    rerun_jobs.append(job)
+                else:
+                    results.append(run_job(job, kind, files, risk, artifact_dir=artifact_dir))
+                    rerun_jobs.append(job)
+        elif page_draft_only:
             results = resolve_run_catalog()(kind, files, risk, artifact_dir=artifact_dir)
+            rerun_jobs = [str(r.get("job")) for r in results if isinstance(r, dict) and r.get("job")]
         elif sandbox_enabled():
             results = plans_obj._run_sandbox_catalog(plan, root, kind, files, risk, artifact_dir)
+            rerun_jobs = [str(r.get("job")) for r in results if isinstance(r, dict) and r.get("job")]
         else:
             results = resolve_run_catalog()(kind, files, risk, artifact_dir=artifact_dir)
+            rerun_jobs = [str(r.get("job")) for r in results if isinstance(r, dict) and r.get("job")]
         crashed = False
     except Exception:
         results = []
         crashed = True
+
+    if not crashed and cur_sandbox and not page_draft_only and parent_slug_pre:
+        # Refresh capability fingerprint in case _run_sandbox_catalog just cached parent_theme.
+        refreshed = probe_host_capabilities(
+            site=site_pre,
+            parent_theme_slug=parent_slug_pre,
+            data_dir=plans_obj.data_dir,
+            transport=None,
+            required_jobs=req_jobs_pre,
+        )
+        cap_report = refreshed
+        snapshot["environment_fingerprint"] = str(refreshed.get("environment_fingerprint") or cur_env_fp)
+        snapshot["per_job_fingerprints"] = dict(refreshed.get("per_job_fingerprints") or cur_per_job_fp)
 
     with plans_obj._locks(site_id, plan_id):
         plan = plans_obj._row(site_id, plan_id)
@@ -513,6 +653,8 @@ def execute_checks(
         plan["base_sha256"] = base_now
         plan["work_sha256"] = work_now
         plan["error_class"] = "RevisionChanged" if moved else ""
+        plan["host_capabilities"] = dict(cap_report.get("capabilities") or {})
+        plan["missing_capabilities"] = list(cap_report.get("missing_capabilities") or [])
         write_diff(root, _unified(root))
         write_manifest(root, plan)
         plans_obj._replace(plan)
@@ -600,6 +742,12 @@ def execute_checks(
         "retryable": retryable,
         "non_retryable_reasons": non_retryable_reasons,
         "unavailable_jobs": unavailable_jobs,
+        "environment_fingerprint": str(snapshot.get("environment_fingerprint") or cur_env_fp),
+        "per_job_fingerprints": dict(snapshot.get("per_job_fingerprints") or cur_per_job_fp),
+        "host_capabilities": dict(cap_report.get("capabilities") or {}),
+        "missing_capabilities": list(cap_report.get("missing_capabilities") or []),
+        "rerun_jobs": rerun_jobs,
+        "reused_jobs": reused_jobs,
     }
     if sandbox_error_code is not None:
         out_extra["sandbox_error_code"] = sandbox_error_code

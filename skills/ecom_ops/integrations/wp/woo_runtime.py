@@ -564,6 +564,12 @@ def run_sandbox_browser_audit(
     egress_attempts: list[dict[str, str]] = []
     screenshots: list[str] = []
     diag: dict[str, Any] = {"doc_status": None}
+    header_overlap_viewports: list[str] = []
+    visible_totals_texts: list[str] = []
+    browser_self_healed = False
+    browser_restart_attempts = 0
+
+    from ecom_ops.integrations.wp.sandbox_self_heal import is_transient_browser_fault
 
     try:
         serve_dir = Path(tempfile.mkdtemp(prefix="azom-woo-web-")).resolve()
@@ -578,100 +584,133 @@ def run_sandbox_browser_audit(
         url = f"http://127.0.0.1:{port}/index.html"
         assert_loopback_http_url(url)
 
-        with HeadlessBrowserSession(
-            binary,
-            extra_flags=SANDBOX_CHROME_FLAGS,
-            profile_prefix="azom-woo-audit-",
-            timeout_s=timeout_s,
-            cdp_timeout_s=timeout_s,
-        ) as session:
-            cdp = session.cdp
-            cdp.events.clear()
-            cdp.call("Network.setCacheDisabled", {"cacheDisabled": True})
-            nav = cdp.call("Page.navigate", {"url": url})
-            frame_id = str(nav.get("frameId") or "")
-            loaded = cdp.wait_for_event("Page.loadEventFired", timeout_s=min(15.0, timeout_s))
-            cdp.drain_events(duration_s=0.25)
+        for attempt in (1, 2):
+            viewports_out.clear()
+            console_errors.clear()
+            js_exceptions.clear()
+            network_errors.clear()
+            egress_attempts.clear()
+            screenshots.clear()
+            header_overlap_viewports.clear()
+            visible_totals_texts.clear()
+            diag = {"doc_status": None}
+            try:
+                with HeadlessBrowserSession(
+                    binary,
+                    extra_flags=SANDBOX_CHROME_FLAGS,
+                    profile_prefix="azom-woo-audit-",
+                    timeout_s=timeout_s,
+                    cdp_timeout_s=timeout_s,
+                ) as session:
+                    cdp = session.cdp
+                    cdp.events.clear()
+                    cdp.call("Network.setCacheDisabled", {"cacheDisabled": True})
+                    nav = cdp.call("Page.navigate", {"url": url})
+                    frame_id = str(nav.get("frameId") or "")
+                    loaded = cdp.wait_for_event("Page.loadEventFired", timeout_s=min(15.0, timeout_s))
+                    cdp.drain_events(duration_s=0.25)
 
-            diag = collect_cdp_diagnostics(
-                cdp.events,
-                frame_id=frame_id,
-                ignore_blocked_by_client=False,
-                track_egress_source="browser_sandbox",
-                max_msg_len=280,
-                max_url_len=220,
-            )
-            console_errors.extend(diag["console_errors"])
-            js_exceptions.extend(diag["js_exceptions"])
-            network_errors.extend(diag["network_errors"])
-            egress_attempts.extend(diag["egress_attempts"])
-
-            for vp_name, width, height, is_mobile in vp_list:
-                cdp.events.clear()
-                cdp.call(
-                    "Emulation.setDeviceMetricsOverride",
-                    {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": is_mobile},
-                )
-                cdp.eval_json(resize_and_raf_script())
-                audit_raw = cdp.eval_json(
-                    responsive_audit_script(
-                        interactions=interactions if vp_name == vp_list[0][0] else None,
-                        expected_width=width,
+                    diag = collect_cdp_diagnostics(
+                        cdp.events,
+                        frame_id=frame_id,
+                        ignore_blocked_by_client=False,
+                        track_egress_source="browser_sandbox",
+                        max_msg_len=280,
+                        max_url_len=220,
                     )
-                )
-                cdp.eval_json(two_raf_script())
+                    console_errors.extend(diag["console_errors"])
+                    js_exceptions.extend(diag["js_exceptions"])
+                    network_errors.extend(diag["network_errors"])
+                    egress_attempts.extend(diag["egress_attempts"])
 
-                shot = cdp.call("Page.captureScreenshot", {"format": "png"})
-                png_bytes = base64.b64decode(str(shot.get("data") or ""))
-                shot_name = f"{label}-{vp_name}.png"
-                shot_path = art_dir / shot_name
-                shot_path.write_bytes(png_bytes)
-                dims = png_dimensions(png_bytes)
+                    for vp_name, width, height, is_mobile in vp_list:
+                        cdp.events.clear()
+                        cdp.call(
+                            "Emulation.setDeviceMetricsOverride",
+                            {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": is_mobile},
+                        )
+                        cdp.eval_json(resize_and_raf_script())
+                        audit_raw = cdp.eval_json(
+                            responsive_audit_script(
+                                interactions=interactions if vp_name == vp_list[0][0] else None,
+                                expected_width=width,
+                            )
+                        )
+                        cdp.eval_json(two_raf_script())
 
-                vp_diag = collect_cdp_diagnostics(
-                    cdp.events,
-                    frame_id=frame_id,
-                    ignore_blocked_by_client=False,
-                    track_egress_source=f"browser_{vp_name}",
-                    max_msg_len=280,
-                    max_url_len=220,
-                )
-                console_errors.extend(vp_diag["console_errors"])
-                js_exceptions.extend(vp_diag["js_exceptions"])
-                network_errors.extend(vp_diag["network_errors"])
-                egress_attempts.extend(vp_diag["egress_attempts"])
+                        shot = cdp.call("Page.captureScreenshot", {"format": "png"})
+                        png_bytes = base64.b64decode(str(shot.get("data") or ""))
+                        shot_name = f"{label}-{vp_name}.png"
+                        shot_path = art_dir / shot_name
+                        shot_path.write_bytes(png_bytes)
+                        dims = png_dimensions(png_bytes)
 
-                layout_ok = bool(audit_raw.get("ok"))
-                vp_ok = (
-                    loaded
-                    and (diag["doc_status"] == 200)
-                    and (dims == (width, height))
-                    and layout_ok
-                    and not console_errors
-                    and not js_exceptions
-                    and not network_errors
-                )
-                screenshots.append(str(shot_path))
-                viewports_out[vp_name] = {
-                    "ok": vp_ok,
-                    "width": width,
-                    "height": height,
-                    "mobile": is_mobile,
-                    "horizontal_overflow": bool(audit_raw.get("horizontal_overflow")),
-                    "overflow_selectors": list(audit_raw.get("overflow_selectors") or []),
-                    "overlapping_elements": list(audit_raw.get("overlapping_elements") or []),
-                    "small_buttons": list(audit_raw.get("small_buttons") or []),
-                    "body_font_size_px": audit_raw.get("body_font_size_px"),
-                    "readability_ok": bool(audit_raw.get("readability_ok", True)),
-                    "broken_or_oversized_images": list(audit_raw.get("broken_or_oversized_images") or []),
-                    "interaction_results": list(audit_raw.get("interaction_results") or []),
-                    "controls": list(audit_raw.get("controls") or []),
-                    "client_width": audit_raw.get("expected_width") or width,
-                    "scroll_width": audit_raw.get("scroll_width") or width,
-                    "screenshot_path": str(shot_path),
-                    "screenshot_sha256": hashlib.sha256(png_bytes).hexdigest(),
-                    "screenshot_dimensions": list(dims) if dims else None,
-                }
+                        vp_diag = collect_cdp_diagnostics(
+                            cdp.events,
+                            frame_id=frame_id,
+                            ignore_blocked_by_client=False,
+                            track_egress_source=f"browser_{vp_name}",
+                            max_msg_len=280,
+                            max_url_len=220,
+                        )
+                        console_errors.extend(vp_diag["console_errors"])
+                        js_exceptions.extend(vp_diag["js_exceptions"])
+                        network_errors.extend(vp_diag["network_errors"])
+                        egress_attempts.extend(vp_diag["egress_attempts"])
+
+                        hdr_ov = (
+                            dict(audit_raw.get("header_overlap"))
+                            if isinstance(audit_raw.get("header_overlap"), Mapping)
+                            else {"detected": False}
+                        )
+                        if hdr_ov.get("detected"):
+                            header_overlap_viewports.append(vp_name)
+                        for vt in audit_raw.get("visible_totals_texts") or ():
+                            s_vt = str(vt or "").strip()
+                            if s_vt and s_vt not in visible_totals_texts:
+                                visible_totals_texts.append(s_vt)
+
+                        layout_ok = bool(audit_raw.get("ok")) and not bool(hdr_ov.get("detected"))
+                        vp_ok = (
+                            loaded
+                            and (diag["doc_status"] == 200)
+                            and (dims == (width, height))
+                            and layout_ok
+                            and not console_errors
+                            and not js_exceptions
+                            and not network_errors
+                        )
+                        screenshots.append(str(shot_path))
+                        viewports_out[vp_name] = {
+                            "ok": vp_ok,
+                            "width": width,
+                            "height": height,
+                            "mobile": is_mobile,
+                            "horizontal_overflow": bool(audit_raw.get("horizontal_overflow")),
+                            "overflow_selectors": list(audit_raw.get("overflow_selectors") or []),
+                            "overlapping_elements": list(audit_raw.get("overlapping_elements") or []),
+                            "header_overlap": hdr_ov,
+                            "visible_totals_texts": list(audit_raw.get("visible_totals_texts") or [])[:6],
+                            "small_buttons": list(audit_raw.get("small_buttons") or []),
+                            "body_font_size_px": audit_raw.get("body_font_size_px"),
+                            "readability_ok": bool(audit_raw.get("readability_ok", True)),
+                            "broken_or_oversized_images": list(audit_raw.get("broken_or_oversized_images") or []),
+                            "interaction_results": list(audit_raw.get("interaction_results") or []),
+                            "controls": list(audit_raw.get("controls") or []),
+                            "client_width": audit_raw.get("expected_width") or width,
+                            "scroll_width": audit_raw.get("scroll_width") or width,
+                            "screenshot_path": str(shot_path),
+                            "screenshot_sha256": hashlib.sha256(png_bytes).hexdigest(),
+                            "screenshot_dimensions": list(dims) if dims else None,
+                        }
+                if attempt == 2:
+                    browser_self_healed = True
+                break
+            except Exception as exc:
+                if attempt == 1 and is_transient_browser_fault(exc):
+                    browser_restart_attempts = 1
+                    continue
+                raise
     finally:
         try:
             if server is not None:
@@ -684,7 +723,7 @@ def run_sandbox_browser_audit(
         finally:
             sem.release()
 
-    all_ok = bool(viewports_out) and all(v.get("ok") is True for v in viewports_out.values())
+    all_ok = bool(viewports_out) and all(v.get("ok") is True for v in viewports_out.values()) and not header_overlap_viewports
     result = {
         "ok": all_ok,
         "browser_verified": True,
@@ -692,6 +731,10 @@ def run_sandbox_browser_audit(
         "availability": "available",
         "doc_status": diag["doc_status"] if viewports_out else None,
         "viewports": viewports_out,
+        "header_overlap_viewports": list(dict.fromkeys(header_overlap_viewports)),
+        "visible_totals_texts": visible_totals_texts[:8],
+        "browser_self_healed": browser_self_healed,
+        "browser_restart_attempts": browser_restart_attempts,
         "screenshots": screenshots,
         "console_errors": list(dict.fromkeys(console_errors)),
         "js_exceptions": list(dict.fromkeys(js_exceptions)),

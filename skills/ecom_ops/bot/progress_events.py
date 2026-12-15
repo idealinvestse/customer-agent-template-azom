@@ -476,8 +476,22 @@ class LiveStatusBoard:
         self.time_budget_s: int | None = None
         self._has_wp_tool_activity: bool = False
         self._has_tool_activity: bool = False
+        self.repair_note: str = ""
+        self.checklist_summary: str = ""
         self.terminal_line: str = ""
         self.finished_ok: bool | None = None
+
+    def set_supervisor_progress(
+        self,
+        *,
+        repair_note: str = "",
+        checklist_summary: str = "",
+    ) -> None:
+        """Store sanitized checklist & self-healing note for the live Telegram card."""
+        if checklist_summary is not None:
+            self.checklist_summary = sanitize_status_fragment(checklist_summary, max_len=160)
+        if repair_note is not None:
+            self.repair_note = sanitize_status_fragment(repair_note, max_len=160)
 
     def _refresh_step_totals(self, old_total: int, new_total: int) -> None:
         """Re-render stored active-run step lines when ``step_total`` grows dynamically."""
@@ -889,6 +903,11 @@ class LiveStatusBoard:
             lines.append(
                 f"💡 Svara (reply) på kortet för att styra · /cancel {self.job_id} för att avbryta"
             )
+
+        if not self.terminal_line and self.checklist_summary:
+            lines.append(f"📋 {self.checklist_summary}")
+        if not self.terminal_line and self.repair_note:
+            lines.append(f"🩹 {self.repair_note}")
 
         if self.terminal_line:
             lines.append(self.terminal_line)

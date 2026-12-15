@@ -30,6 +30,7 @@ from ecom_ops.bot.dialog_state import is_review_plan_staging_locked
 from ecom_ops.wp_ops.pii import contains_real_pii
 
 MAX_QUICK_REPLIES = 2
+MAX_BLOCKER_QUICK_REPLIES = 3
 MAX_LABEL_CHARS = 20
 MAX_REPLY_TEXT_CHARS = 240
 QUICK_REPLIES_TTL_SECONDS = 3600
@@ -162,8 +163,8 @@ class QuickReplyOption:
         if not isinstance(raw, dict):
             return None
         oid = str(raw.get("id") or default_id).strip()
-        if oid not in {"1", "2"}:
-            oid = default_id if default_id in {"1", "2"} else "1"
+        if oid not in {"1", "2", "3"}:
+            oid = default_id if default_id in {"1", "2", "3"} else "1"
         label = sanitize_label(raw.get("label"))
         reply_text = sanitize_reply_text(
             raw.get("reply_text") if "reply_text" in raw else raw.get("reply")
@@ -201,8 +202,10 @@ class QuickReplySet:
         raw_opts = raw.get("options")
         if not isinstance(raw_opts, (list, tuple)):
             return None
+        source = str(raw.get("source") or "unknown").strip()[:64] or "unknown"
+        max_opts = MAX_BLOCKER_QUICK_REPLIES if source == "blocker_recovery" else MAX_QUICK_REPLIES
         parsed: list[QuickReplyOption] = []
-        for idx, item in enumerate(raw_opts[:MAX_QUICK_REPLIES], start=1):
+        for idx, item in enumerate(raw_opts[:max_opts], start=1):
             opt = QuickReplyOption.from_dict(item, default_id=str(idx))
             if opt is not None:
                 parsed.append(
@@ -215,7 +218,6 @@ class QuickReplySet:
                 )
         if not parsed:
             return None
-        source = str(raw.get("source") or "unknown").strip()[:64] or "unknown"
         plan_id = str(raw.get("plan_id") or "").strip() or None
         site_id = str(raw.get("site_id") or "").strip() or None
         return cls(
@@ -465,6 +467,7 @@ def build_fallback_quick_replies(
     visual_health_ok: bool | None = None,
     photo_only_wait: bool = False,
     malformed_clarify: bool = False,
+    blocker_decision: dict[str, Any] | None = None,
 ) -> QuickReplySet | None:
     """Build deterministic server-side fallback buttons ONLY for concrete actionable states.
 
@@ -473,6 +476,86 @@ def build_fallback_quick_replies(
     """
     if _is_error_or_denied_text(text):
         return None
+
+    eff_blocker: dict[str, Any] | None = (
+        dict(blocker_decision)
+        if isinstance(blocker_decision, dict) and blocker_decision.get("blocked")
+        else None
+    )
+    if (
+        eff_blocker is None
+        and isinstance(pending_wp_task, dict)
+        and isinstance(pending_wp_task.get("blocker_decision"), dict)
+        and pending_wp_task["blocker_decision"].get("blocked")
+    ):
+        eff_blocker = dict(pending_wp_task["blocker_decision"])
+
+    if eff_blocker is not None and actor_can_wp_operate:
+        b_plan_id = (
+            _safe_plan_id((pending_wp_task or {}).get("plan_id"))
+            or _safe_plan_id(eff_blocker.get("plan_id"))
+            or (
+                _safe_plan_id(active_wp_review.get("latest_plan_id"))
+                if isinstance(active_wp_review, dict)
+                else None
+            )
+        )
+        b_site_id = (
+            str(
+                (pending_wp_task or {}).get("site_id")
+                or eff_blocker.get("site_id")
+                or (active_wp_review.get("site_id") if isinstance(active_wp_review, dict) else "")
+                or ""
+            ).strip()
+            or None
+        )
+        if not is_review_plan_staging_locked(
+            pending_wp_task, plan_id=b_plan_id, site_id=b_site_id
+        ) and not is_review_plan_staging_locked(
+            active_wp_review if isinstance(active_wp_review, dict) else None,
+            plan_id=b_plan_id,
+            site_id=b_site_id,
+        ):
+            design_reply = (
+                f"Visa aktuell design och förhandsvisning för {b_plan_id}"
+                if b_plan_id
+                else "Visa aktuell design och förhandsvisning"
+            )
+            diag_reply = (
+                f"Visa teknisk diagnos och saknade kontroller för {b_plan_id}"
+                if b_plan_id
+                else "Visa teknisk diagnos och saknade kontroller"
+            )
+            recheck_reply = (
+                f"Kolla servermiljön och kör om saknade kontroller för {b_plan_id}"
+                if b_plan_id
+                else "Kolla servermiljön och kör om saknade kontroller"
+            )
+            return QuickReplySet(
+                options=(
+                    QuickReplyOption(
+                        id="1",
+                        label="🎨 Visa design",
+                        reply_text=design_reply,
+                        kind="reply",
+                    ),
+                    QuickReplyOption(
+                        id="2",
+                        label="🔧 Teknisk diagnos",
+                        reply_text=diag_reply,
+                        kind="reply",
+                    ),
+                    QuickReplyOption(
+                        id="3",
+                        label="🔄 Kolla miljön igen",
+                        reply_text=recheck_reply,
+                        kind="reply",
+                    ),
+                ),
+                source="blocker_recovery",
+                plan_id=b_plan_id,
+                site_id=b_site_id,
+            )
 
     # 1. Resumable pending_wp_task (requires WP_OPS_OPERATE)
     if isinstance(pending_wp_task, dict) and pending_wp_task and actor_can_wp_operate:
@@ -582,7 +665,7 @@ def build_fallback_quick_replies(
                         QuickReplyOption(
                             id="2",
                             label="📊 Visa planstatus",
-                            reply_text=f"/wp plan {plan_id}",
+                            reply_text=f"Visa planstatus för {plan_id}",
                             kind="reply",
                         ),
                     ),
@@ -657,6 +740,7 @@ def build_fallback_quick_replies(
 
 
 __all__ = [
+    "MAX_BLOCKER_QUICK_REPLIES",
     "MAX_LABEL_CHARS",
     "MAX_QUICK_REPLIES",
     "MAX_REPLY_TEXT_CHARS",

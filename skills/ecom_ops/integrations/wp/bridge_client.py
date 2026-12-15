@@ -19,6 +19,7 @@ import os
 import re
 import secrets
 import time
+from collections.abc import Mapping
 from typing import Any, Protocol
 from urllib.parse import quote, urlsplit
 
@@ -623,6 +624,7 @@ class InMemoryWpBridgeTransport:
         )
         self.staging_safety_override: dict[str, Any] | None = None
         self.staging_order_test_enabled: bool = self.is_staging
+        self.staging_order_test_faults: dict[str, str] = {}
         self.pages_store: dict[int, dict[str, Any]] = {}
         self.products_store: dict[int, dict[str, Any]] = {}
         self._applied_product_ops: dict[str, dict[str, Any]] = {}
@@ -3841,6 +3843,13 @@ class InMemoryWpBridgeTransport:
                 "mobile_layout",
             )
             req_scenarios = [str(s) for s in (body.get("scenarios") or mandatory)]
+            requested_work_sha256 = str(body.get("work_sha256") or "").strip().lower()
+            if requested_work_sha256 and (
+                len(requested_work_sha256) != 64
+                or not all(c in "0123456789abcdef" for c in requested_work_sha256)
+            ):
+                requested_work_sha256 = ""
+            run_id = "stgoc-" + hashlib.sha256(str(len(self.calls)).encode("utf-8")).hexdigest()[:12]
             has_block_tpl = any(k.endswith("templates/order-confirmation.html") for k in self.files)
             has_classic_tpl = any(k.endswith("woocommerce/checkout/thankyou.php") for k in self.files)
             active_tpl = (
@@ -3849,16 +3858,81 @@ class InMemoryWpBridgeTransport:
                 else ("templates/order-confirmation.html" if has_block_tpl else "default_woocommerce")
             )
             tpl_kind = "classic" if active_tpl.endswith(".php") else ("block" if active_tpl.endswith(".html") else "builtin_fallback")
+
+            # Compute component-relative disk hashes mimicking active theme resolution in PHP.
+            installed_files: dict[str, str] = {}
+            theme_slugs: list[str] = []
+            for full_key in sorted(self.files):
+                norm_k = str(full_key).strip().lstrip("/").replace("\\", "/")
+                if norm_k.startswith("theme/"):
+                    parts = norm_k.split("/", 2)
+                    if len(parts) == 3 and parts[1] not in theme_slugs:
+                        theme_slugs.append(parts[1])
+                elif norm_k.startswith("themes/"):
+                    parts = norm_k.split("/", 2)
+                    if len(parts) == 3 and parts[1] not in theme_slugs:
+                        theme_slugs.append(parts[1])
+            chosen_theme = next((s for s in theme_slugs if s != "twentytwentyfive"), theme_slugs[0] if theme_slugs else "")
+            for full_key, raw_bytes in sorted(self.files.items()):
+                norm_k = str(full_key).strip().lstrip("/").replace("\\", "/")
+                fsha = hashlib.sha256(raw_bytes).hexdigest()
+                if chosen_theme and norm_k.startswith((f"theme/{chosen_theme}/", f"themes/{chosen_theme}/")):
+                    rel_k = norm_k.split("/", 2)[2]
+                    installed_files[rel_k] = fsha
+                elif not chosen_theme or not norm_k.startswith(("theme/", "themes/", "mu_plugin/")):
+                    installed_files[norm_k] = fsha
+            installed_template_sha256 = installed_files.get(active_tpl, "")
+            installed_tree_sha256 = (
+                hashlib.sha256(
+                    "\n".join(f"{k}:{v}" for k, v in sorted(installed_files.items())).encode("utf-8")
+                ).hexdigest()
+                if installed_files
+                else ""
+            )
+            raw_expected = body.get("expected_files")
+            manifest_mismatches: list[str] = []
+            installed_manifest_matched = True
+            if isinstance(raw_expected, Mapping) and raw_expected:
+                for ek, ev in raw_expected.items():
+                    norm_ek = str(ek or "").strip().lstrip("/").replace("\\", "/")
+                    norm_ev = str(ev or "").strip().lower()
+                    if not norm_ek or len(norm_ev) != 64:
+                        continue
+                    got = installed_files.get(norm_ek)
+                    if got != norm_ev:
+                        manifest_mismatches.append(norm_ek)
+                installed_manifest_matched = not manifest_mismatches
             scenarios_out: dict[str, dict[str, Any]] = {}
             failed_sc: list[str] = []
             deleted_ids: list[int] = []
             for idx, sc in enumerate(req_scenarios, start=910001):
                 if sc not in mandatory:
                     failed_sc.append(sc)
-                    scenarios_out[sc] = {"ok": False, "reason": "unknown_scenario"}
+                    scenarios_out[sc] = {"ok": False, "observed": True, "reason": "unknown_scenario"}
                     continue
                 deleted_ids.append(idx)
-                entry: dict[str, Any] = {"ok": True, "template_used": active_tpl, "template_kind": tpl_kind}
+                fault = str((self.staging_order_test_faults or {}).get(sc) or "").strip()
+                if fault:
+                    failed_sc.append(sc)
+                    scenarios_out[sc] = {
+                        "ok": False,
+                        "observed": True,
+                        "reason": fault,
+                        "rendered_bytes": 0 if fault == "empty_rendered_output" else 128,
+                        "php_errors": ["RuntimeException: injected test fault"] if fault == "php_runtime_error" else [],
+                        "leaks_protected_order": fault == "invalid_order_key_leaked_order",
+                        "template_used": active_tpl,
+                        "template_kind": tpl_kind,
+                    }
+                    continue
+                entry: dict[str, Any] = {
+                    "ok": True,
+                    "observed": True,
+                    "rendered_bytes": 384,
+                    "php_errors": [],
+                    "template_used": active_tpl,
+                    "template_kind": tpl_kind,
+                }
                 if sc == "failed_payment":
                     entry["retry_payment_available"] = True
                 elif sc == "guest_order":
@@ -3866,6 +3940,7 @@ class InMemoryWpBridgeTransport:
                 elif sc == "logged_in_customer":
                     entry["customer_bound"] = True
                 elif sc == "invalid_order_key":
+                    entry["key_verified"] = False
                     entry["leaks_protected_order"] = False
                 elif sc == "missing_order":
                     entry["user_safe_message"] = True
@@ -3875,22 +3950,41 @@ class InMemoryWpBridgeTransport:
                     entry["viewport"] = "390x844"
                     entry["layout_usable"] = True
                 scenarios_out[sc] = entry
-            all_ok = not failed_sc
-            return {
+            all_ok = (not failed_sc) and installed_manifest_matched
+            resp_out: dict[str, Any] = {
                 "ok": all_ok,
+                "run_id": run_id,
+                "observed_verification": True,
                 "environment": "staging",
                 "verdict": "passed" if all_ok else "failed",
                 "staging_verified": all_ok,
+                "work_sha256": requested_work_sha256,
+                "requested_work_sha256": requested_work_sha256,
+                "installed_template_sha256": installed_template_sha256,
+                "installed_tree_sha256": installed_tree_sha256,
+                "installed_files": installed_files,
+                "installed_manifest_matched": installed_manifest_matched,
+                "manifest_mismatches": manifest_mismatches,
                 "mail_blocked": True,
                 "payments_blocked": True,
+                "blocked_mail_attempts": 0,
+                "blocked_webhook_attempts": 0,
                 "active_template": active_tpl,
                 "template_kind": tpl_kind,
+                "template_resolution": {
+                    "relative_path": active_tpl,
+                    "template_kind": tpl_kind,
+                    "source_theme": "child" if active_tpl != "default_woocommerce" else "builtin",
+                },
                 "scenarios": scenarios_out,
                 "failed_scenarios": failed_sc,
                 "cleanup_verified": True,
                 "orphans_remaining": 0,
                 "synthetic_ids_deleted": deleted_ids,
             }
+            if not installed_manifest_matched:
+                resp_out["reason"] = "installed_manifest_mismatch"
+            return resp_out
 
         if verb == "GET" and route == "/azom-ops/v1/i18n/elementor/list":
             q = params or {}
@@ -5169,6 +5263,7 @@ class WpBridgeClient:
         scenarios: list[str] | None = None,
         cleanup: bool = True,
         work_sha256: str = "",
+        expected_files: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         """Execute synthetic order-confirmation scenario suite on paired staging mirror."""
         payload: dict[str, Any] = {"cleanup": bool(cleanup)}
@@ -5176,6 +5271,12 @@ class WpBridgeClient:
             payload["scenarios"] = [str(s) for s in scenarios]
         if work_sha256:
             payload["work_sha256"] = str(work_sha256).strip()
+        if isinstance(expected_files, Mapping) and expected_files:
+            payload["expected_files"] = {
+                str(k).strip(): str(v).strip().lower()
+                for k, v in expected_files.items()
+                if str(k).strip() and str(v).strip()
+            }
         return self._call(
             "POST",
             "/azom-ops/v1/staging/order-confirmation-test",

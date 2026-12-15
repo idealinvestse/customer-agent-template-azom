@@ -29,6 +29,7 @@ from ecom_ops.wp_ops.locks import hold_mutation_locks
 from ecom_ops.wp_ops.mission_contract import (
     MISSION_REQUIREMENT_CATALOG,
     canonicalize_mission_contract,
+    has_dynamic_surface_page_draft_conflict,
     implied_profiles_and_criteria,
     reconstruct_legacy_mission_contract,
 )
@@ -60,11 +61,17 @@ REQUIRED_PURCHASE_FLOW_SCENARIOS: tuple[str, ...] = (
     "reload_idempotency",
     "responsive_mobile_desktop",
 )
+REQUIRED_PRICING_SCENARIOS: tuple[str, ...] = (
+    "paid_order",
+    "multi_item_order",
+    "coupon_and_shipping",
+)
 REQUIRED_VIEWPORT_CLASSES: tuple[str, ...] = ("mobile", "tablet", "desktop")
 
 EVIDENCE_ARTIFACT_FILES: tuple[str, ...] = (
     "runtime_purchase_flow.json",
     "runtime_order_confirmation.json",
+    "stage_evidence_preview.json",
     "runtime_cart_flow.json",
     "runtime_checkout_flow.json",
     "runtime_product_test.json",
@@ -109,6 +116,14 @@ VERIFIABLE_ACCEPTANCE_CRITERIA: dict[str, dict[str, str]] = {
     },
     "dynamic_guides_and_accessories": {
         "title": "Dynamiska monteringsguider & kompatibla tillbehör verifierade utan falsk spårning",
+        "kind": "runtime_php",
+    },
+    "order_pricing_and_totals_verified": {
+        "title": "Enhetspriser, radsummor, moms/frakt/rabatt och totalsumma verifierade i PHP-körning",
+        "kind": "runtime_php",
+    },
+    "order_product_images_verified": {
+        "title": "Produktbilder/tumnaglar renderas giltigt med fallback när bild saknas",
         "kind": "runtime_php",
     },
     "product_runtime_verified": {
@@ -522,6 +537,7 @@ def classify_viewport_coverage(browser_audit: Mapping[str, Any] | None) -> dict[
     tested: list[str] = []
     passing: list[str] = []
     failed: list[str] = []
+    header_overlap_vps: list[str] = []
     covered_set: set[str] = set()
     for vp_name, vp_data in raw_vps.items():
         name_str = str(vp_name or "").strip()
@@ -530,10 +546,14 @@ def classify_viewport_coverage(browser_audit: Mapping[str, Any] | None) -> dict[
         tested.append(name_str)
         raw_w = vp_data.get("width")
         w_int = int(raw_w) if isinstance(raw_w, (int, float)) and not isinstance(raw_w, bool) else None
+        has_hdr_ov = isinstance(vp_data.get("header_overlap"), Mapping) and bool(vp_data["header_overlap"].get("detected"))
+        if has_hdr_ov:
+            header_overlap_vps.append(name_str)
         vp_ok = (
             vp_data.get("ok") is True
             and not bool(vp_data.get("horizontal_overflow"))
             and not bool(vp_data.get("overlapping_elements"))
+            and not has_hdr_ov
         )
         if vp_ok:
             passing.append(name_str)
@@ -543,12 +563,20 @@ def classify_viewport_coverage(browser_audit: Mapping[str, Any] | None) -> dict[
         else:
             failed.append(name_str)
 
+    for hov in browser_audit.get("header_overlap_viewports") or ():
+        s_hov = str(hov or "").strip()
+        if s_hov and s_hov not in header_overlap_vps:
+            header_overlap_vps.append(s_hov)
+            if s_hov not in failed:
+                failed.append(s_hov)
+
     covered = [cls for cls in REQUIRED_VIEWPORT_CLASSES if cls in covered_set]
     missing = [cls for cls in REQUIRED_VIEWPORT_CLASSES if cls not in covered_set]
     return {
         "tested_viewports": tested,
         "passing_viewports": passing,
         "failed_viewports": failed,
+        "header_overlap_viewports": header_overlap_vps,
         "covered_classes": covered,
         "missing_classes": missing,
         "full_responsive_coverage": len(missing) == 0 and len(failed) == 0 and bool(passing),
@@ -597,6 +625,20 @@ _PROFILE_PRIORITY: tuple[str, ...] = (
 )
 
 
+def _explicit_mission_contract(
+    ws_root: Path | None,
+    explicit_contract: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    if isinstance(explicit_contract, Mapping) and explicit_contract:
+        return None if explicit_contract.get("legacy_reconstructed") else canonicalize_mission_contract(explicit_contract)
+    if ws_root is not None:
+        manifest = read_manifest(Path(ws_root))
+        mc = manifest.get("mission_contract")
+        if isinstance(mc, Mapping) and mc and not mc.get("legacy_reconstructed"):
+            return canonicalize_mission_contract(mc)
+    return None
+
+
 def _load_mission_contract(
     ws_root: Path | None,
     explicit_contract: Mapping[str, Any] | None = None,
@@ -629,6 +671,8 @@ _NEXT_ACTION_BY_CRITERION: dict[str, str] = {
     "purchase_flow_runtime_verified": "wc_test_purchase_flow",
     "order_confirmation_sections": "wc_runtime_render_confirmation",
     "dynamic_guides_and_accessories": "wc_test_purchase_flow",
+    "order_pricing_and_totals_verified": "wc_test_purchase_flow",
+    "order_product_images_verified": "wc_runtime_render_confirmation",
     "cart_flow_verified": "wc_test_cart_flow",
     "checkout_flow_verified": "wc_test_checkout_flow",
     "product_runtime_verified": "wc_test_product_interactions",
@@ -651,6 +695,8 @@ _EVIDENCE_REF_BY_CRITERION: dict[str, str] = {
     "purchase_flow_runtime_verified": "artifacts/runtime_purchase_flow.json",
     "order_confirmation_sections": "artifacts/runtime_order_confirmation.json",
     "dynamic_guides_and_accessories": "artifacts/runtime_purchase_flow.json",
+    "order_pricing_and_totals_verified": "artifacts/runtime_purchase_flow.json",
+    "order_product_images_verified": "artifacts/runtime_order_confirmation.json",
     "cart_flow_verified": "artifacts/runtime_cart_flow.json",
     "checkout_flow_verified": "artifacts/runtime_checkout_flow.json",
     "product_runtime_verified": "artifacts/runtime_product_test.json",
@@ -683,6 +729,7 @@ def resolve_verification_profile(
         product_edits=product_edits,
     )
     loaded_mc = _load_mission_contract(ws_root, mission_contract)
+    explicit_mc = _explicit_mission_contract(ws_root, mission_contract)
     mc_profiles, mc_criteria, mc_blocks = implied_profiles_and_criteria(loaded_mc)
 
     detected = [p for p in impact.detected_profiles if p in VERIFICATION_PROFILES]
@@ -736,6 +783,14 @@ def resolve_verification_profile(
         merged_criteria.append("change_scope_verified")
 
     all_blocks = list(dict.fromkeys([*impact.blocking_reasons, *mc_blocks]))
+    has_pd_conflict = has_dynamic_surface_page_draft_conflict(
+        impact.changed_text_files or workspace_files,
+        has_page_draft=impact.has_page_draft or isinstance(page_draft, Mapping),
+        mission_contract=explicit_mc,
+        is_explicit_contract=explicit_mc is not None,
+    )
+    if has_pd_conflict and "dynamic_surface_static_page_draft_conflict" not in all_blocks:
+        all_blocks.append("dynamic_surface_static_page_draft_conflict")
     title = (
         primary_prof.title
         if len(detected) == 1
@@ -1011,8 +1066,40 @@ def _evaluate_purchase_flow_criterion(
     pf: Mapping[str, Any] | None,
     pf_present: bool,
     pf_sha_ok: bool,
+    conf: Mapping[str, Any] | None = None,
+    conf_present: bool = False,
+    conf_sha_ok: bool = False,
 ) -> tuple[str, bool, str]:
+    if crit in {"order_confirmation_sections", "dynamic_guides_and_accessories"}:
+        # Prefer confirmation_render_result when current and executed, or combine with paid_order in purchase_flow.
+        if (
+            crit == "order_confirmation_sections"
+            and conf_present
+            and conf_sha_ok
+            and isinstance(conf, Mapping)
+            and conf.get("runtime_executed") is True
+            and conf.get("simulated") is not True
+        ):
+            conf_sec = dict(conf.get("sections_present") or {})
+            req_keys = (
+                "purchased_items",
+                "estimated_delivery",
+                "installation_guides",
+                "accessories_upsells",
+                "support_cta",
+            )
+            if bool(conf.get("passed")) and all(bool(conf_sec.get(k)) for k in req_keys):
+                return "passed", True, "Alla dynamiska tacksidesektioner verifierade via PHP-orderrendering"
+            if conf.get("passed") is False:
+                return (
+                    "failed",
+                    False,
+                    f"Orderbekräftelserendering misslyckades ({conf.get('issues') or conf.get('php_errors') or 'sections_missing'})",
+                )
+
     if not pf_present or not isinstance(pf, Mapping):
+        if crit == "order_confirmation_sections" and conf_present and isinstance(conf, Mapping) and not conf_sha_ok:
+            return "stale", False, "Orderbekräftelserendering gäller en äldre arbetsyterevision"
         return "unverified", False, "wc_test_purchase_flow har inte körts"
     if not pf_sha_ok:
         detail = (
@@ -1073,6 +1160,217 @@ def _evaluate_purchase_flow_criterion(
             f"Diagnostiskt deltest räcker inte — kräver samtliga {len(REQUIRED_PURCHASE_FLOW_SCENARIOS)} köpscenarier (saknas/fel: {missing_req})",
         )
     return "passed", True, f"Samtliga {len(REQUIRED_PURCHASE_FLOW_SCENARIOS)}/{len(REQUIRED_PURCHASE_FLOW_SCENARIOS)} köpscenarier godkända i isolerad PHP-körning"
+
+
+def _evaluate_pricing_or_images_criterion(
+    crit: str,
+    *,
+    pf: Mapping[str, Any] | None,
+    pf_present: bool,
+    pf_sha_ok: bool,
+    conf: Mapping[str, Any] | None,
+    conf_present: bool,
+    conf_sha_ok: bool,
+    expected_currency: str = "",
+) -> tuple[str, bool, str]:
+    candidates: list[Mapping[str, Any]] = []
+    if conf_present and conf_sha_ok and isinstance(conf, Mapping):
+        candidates.append(conf)
+    if pf_present and pf_sha_ok and isinstance(pf, Mapping):
+        candidates.append(pf)
+
+    if not candidates:
+        if (conf_present and not conf_sha_ok) or (pf_present and not pf_sha_ok):
+            return "stale", False, "Pris-/bildverifiering gäller en äldre eller ändrad arbetsyterevision"
+        return "unverified", False, "wc_test_purchase_flow eller wc_runtime_render_confirmation har inte körts"
+
+    rt_cands = [
+        c
+        for c in candidates
+        if (c.get("runtime_verified") is True or c.get("runtime_executed") is True)
+        and c.get("simulated") is not True
+    ]
+    if not rt_cands:
+        return "unavailable", False, "Kräver verklig PHP-exekvering för att verifiera priser och bilder"
+
+    if crit == "order_pricing_and_totals_verified":
+        _pricing_fail_markers = (
+            "totals_mismatch",
+            "totals_not_in_scoped",
+            "conflicting_total",
+            "totals_block_missing",
+            "line_item_total_missing",
+            "line_item_name_missing",
+            "discount_total_not_rendered",
+            "shipping_total_not_rendered",
+            "tax_total_not_rendered",
+            "currency_mismatch",
+            "order_totals_mismatch",
+        )
+        exp_cur = str(expected_currency or "").strip().upper()
+        pf_exec_cands = [
+            c
+            for c in rt_cands
+            if isinstance(c.get("scenario_results"), list)
+        ]
+        if crit == "order_pricing_and_totals_verified":
+            for src in rt_cands:
+                issues = [str(x) for x in (src.get("issues") or ()) if str(x).strip()]
+                if any(any(m in i for m in _pricing_fail_markers) for i in issues):
+                    return "failed", False, f"Pris-/summamatchning misslyckades ({', '.join(issues[:3])})"
+                src_cur = str(src.get("currency") or "").strip().upper()
+                if exp_cur and src_cur and src_cur != exp_cur:
+                    return "failed", False, f"Valutaavvikelse ({src_cur} != {exp_cur}) i prisbevis"
+                if src.get("pricing_verified") is False:
+                    return "failed", False, "Priskontroll misslyckades i enskild rendering"
+
+            if not pf_exec_cands:
+                return (
+                    "unverified",
+                    False,
+                    "Kräver komplett prisverifiering via wc_test_purchase_flow (paid_order, multi_item_order, coupon_and_shipping)",
+                )
+
+            all_verified_matrices = False
+            for src in pf_exec_cands:
+                scen_rows = list(src.get("scenario_results") or ())
+                if not scen_rows:
+                    return "unverified", False, "Köpflödesmatrisen saknar scenariorader"
+                seen_names: list[str] = []
+                by_name: dict[str, Mapping[str, Any]] = {}
+                for row in scen_rows:
+                    if not isinstance(row, Mapping):
+                        continue
+                    sname = str(row.get("scenario") or "").strip()
+                    if not sname:
+                        continue
+                    if sname in by_name:
+                        return "failed", False, f"Dubblett av prisscenario i matrisen: {sname}"
+                    by_name[sname] = row
+                    seen_names.append(sname)
+
+                missing = [req for req in REQUIRED_PRICING_SCENARIOS if req not in by_name]
+                paid_rows = [by_name[req] for req in REQUIRED_PRICING_SCENARIOS if req in by_name]
+                # If all paid rows present are hook_only_no_pricing_rendered, return explicit non-passing status.
+                if paid_rows and all(
+                    isinstance(r.get("pricing_evidence"), Mapping)
+                    and r["pricing_evidence"].get("reason") == "hook_only_no_pricing_rendered"
+                    for r in paid_rows
+                ):
+                    return (
+                        "pending_staging_pricing",
+                        False,
+                        "Hook-tillägg utan egen prismall måste verifieras mot installerad WooCommerce på staging",
+                    )
+                if missing:
+                    # Check any present row for hard failures first before reporting missing coverage.
+                    for row in by_name.values():
+                        r_issues = [str(x) for x in (row.get("issues") or ()) if str(x).strip()]
+                        if any(any(m in i for m in _pricing_fail_markers) for i in r_issues):
+                            return (
+                                "failed",
+                                False,
+                                f"Pris-/summamatchning misslyckades i {row.get('scenario')} ({', '.join(r_issues[:3])})",
+                            )
+                    return (
+                        "unverified",
+                        False,
+                        f"Saknar obligatoriska prisscenarier: {', '.join(missing)}",
+                    )
+                src_runtime_ok = (
+                    (src.get("runtime_verified") is True or src.get("runtime_executed") is True)
+                    and src.get("simulated") is not True
+                )
+                for req in REQUIRED_PRICING_SCENARIOS:
+                    row = by_name[req]
+                    row_cur = str(row.get("currency") or "").strip().upper()
+                    if exp_cur and row_cur and row_cur != exp_cur:
+                        return "failed", False, f"Valutaavvikelse i {req} ({row_cur} != {exp_cur})"
+                    row_issues = [str(x) for x in (row.get("issues") or ()) if str(x).strip()]
+                    if any(any(m in i for m in _pricing_fail_markers) for i in row_issues):
+                        return (
+                            "failed",
+                            False,
+                            f"Pris-/summamatchning misslyckades i {req} ({', '.join(row_issues[:3])})",
+                        )
+                    evidence = row.get("pricing_evidence") if isinstance(row.get("pricing_evidence"), Mapping) else {}
+                    if evidence and evidence.get("scoped") is False:
+                        return "failed", False, f"Prisverifiering saknar scoped totalblock-bevis i {req}"
+                    if row.get("pricing_verified") is False or row.get("passed") is False:
+                        return (
+                            "failed",
+                            False,
+                            f"Prisverifiering misslyckades i {req}",
+                        )
+                    has_explicit_row_rt = ("runtime_executed" in row) or ("runtime_verified" in row)
+                    row_runtime_ok = (
+                        (row.get("runtime_executed") is True or row.get("runtime_verified") is True)
+                        if has_explicit_row_rt
+                        else src_runtime_ok
+                    ) and row.get("simulated") is not True
+                    if not row_runtime_ok:
+                        return "unverified", False, f"Prisscenario {req} saknar verklig PHP-exekvering"
+                    if row.get("pricing_verified") is not True or row.get("passed") is not True:
+                        return (
+                            "failed",
+                            False,
+                            f"Prisverifiering saknas eller misslyckades i {req}",
+                        )
+                all_verified_matrices = True
+            if all_verified_matrices:
+                return (
+                    "passed",
+                    True,
+                    "Priser, radsummor, moms/frakt/rabatt och totalsumma verifierade i synligt totalblock över samtliga betalscenarier",
+                )
+            return "unverified", False, "Renderutdata saknar bevisad pris-, valuta- och totalbeloppsverifiering"
+
+    # order_product_images_verified
+    for src in rt_cands:
+        img_issues = [str(x) for x in (src.get("image_issues") or ()) if str(x).strip()]
+        issues = [str(x) for x in (src.get("issues") or ()) if str(x).strip()]
+        if "missing_product_image_data" in img_issues or "missing_product_image_data" in issues:
+            return "unverified", False, "Produktbildsdata saknas i orderfixturen (missing_product_image_data)"
+        if img_issues:
+            return "failed", False, f"Produktbildskontroll misslyckades ({', '.join(img_issues[:3])})"
+        if src.get("images_verified") is True:
+            return "passed", True, "Produktbilder/tumnaglar med fallback för saknad bild verifierade i PHP-körning"
+    return "unverified", False, "Produktbilder har ännu inte verifierats i renderad PHP-output"
+
+
+def format_upfront_policy_summary_sv(
+    contract: Mapping[str, Any] | None,
+    profile_info: Mapping[str, Any] | None = None,
+) -> str:
+    """Build a concise Swedish upfront policy summary before authoring starts."""
+    if not isinstance(contract, Mapping) or not contract:
+        return ""
+    store_loc = str(contract.get("store_locale") or contract.get("locale") or "sv")
+    store_cur = str(contract.get("store_currency") or "")
+    cur_ver = bool(contract.get("currency_verified"))
+    cur_note = ""
+    if store_cur:
+        cur_note = f"{store_cur} ({'verifierad' if cur_ver else 'härledd'})"
+    else:
+        cur_note = "ej observerad ännu"
+    reqs = [
+        str(r.get("label_sv") or r.get("requirement_id") or "")
+        for r in (contract.get("requirements") or ())
+        if isinstance(r, Mapping) and r.get("requirement_id")
+    ]
+    crits: list[str] = []
+    if isinstance(profile_info, Mapping):
+        crits = [str(c) for c in (profile_info.get("mandatory_criteria") or ()) if str(c)]
+    parts = [
+        f"Butiksspråk: {store_loc}",
+        f"Butiksvaluta: {cur_note}",
+        f"Dialogspråk: {contract.get('chat_locale') or 'sv'}",
+    ]
+    if reqs:
+        parts.append("Krav: " + "; ".join(reqs[:6]))
+    if crits:
+        parts.append("Obligatoriska kontroller före staging: " + ", ".join(crits[:8]))
+    return " | ".join(parts)
 
 
 class VerificationPolicyService:
@@ -1260,8 +1558,10 @@ class VerificationPolicyService:
             label="product_interactions",
             blocking_reasons=blocking_reasons,
         )
+        conf_present = False
+        conf_sha_ok = False
         if isinstance(confirmation_render_result, Mapping):
-            _check_evidence_sha(
+            conf_present, conf_sha_ok = _check_evidence_sha(
                 confirmation_render_result,
                 expected_work_sha=norm_work_sha,
                 expected_contract_sha=expected_contract_sha,
@@ -1367,6 +1667,23 @@ class VerificationPolicyService:
                 st = "passed" if ok else "failed"
                 msg = "Ingen ordermutation vid rendering" if ok else "Ordermutation upptäckt vid rendering"
             elif crit in {
+                "order_pricing_and_totals_verified",
+                "order_product_images_verified",
+            }:
+                exp_mc_currency = str(
+                    (loaded_mc.get("store_currency") if isinstance(loaded_mc, Mapping) else "") or ""
+                ).strip().upper()
+                st, ok, msg = _evaluate_pricing_or_images_criterion(
+                    crit,
+                    pf=purchase_flow_result,
+                    pf_present=pf_present,
+                    pf_sha_ok=pf_sha_ok,
+                    conf=confirmation_render_result,
+                    conf_present=conf_present,
+                    conf_sha_ok=conf_sha_ok,
+                    expected_currency=exp_mc_currency,
+                )
+            elif crit in {
                 "purchase_flow_runtime_verified",
                 "order_confirmation_sections",
                 "dynamic_guides_and_accessories",
@@ -1376,6 +1693,9 @@ class VerificationPolicyService:
                     pf=purchase_flow_result,
                     pf_present=pf_present,
                     pf_sha_ok=pf_sha_ok,
+                    conf=confirmation_render_result,
+                    conf_present=conf_present,
+                    conf_sha_ok=conf_sha_ok,
                 )
                 if ok and crit == "dynamic_guides_and_accessories" and any(
                     req.get("requirement_id") == "per_product_installation_guides"
@@ -1450,6 +1770,9 @@ class VerificationPolicyService:
                     st, ok, msg = "failed", False, detail
                 elif not browser_audit_result.get("browser_verified"):
                     st, ok, msg = "unverified", False, "Riktig webbläsare saknades"
+                elif browser_audit_result.get("header_overlap_viewports") or vp_cov.get("header_overlap_viewports"):
+                    ov_list = list(dict.fromkeys([*(browser_audit_result.get("header_overlap_viewports") or ()), *(vp_cov.get("header_overlap_viewports") or ())]))
+                    st, ok, msg = "failed", False, f"Sticky/fixed sidhuvud överlappar innehåll i viewport: {', '.join(ov_list)}"
                 elif not browser_audit_result.get("ok"):
                     st, ok, msg = "failed", False, "Responsiv layout- eller konsolavvikelse upptäckt"
                 elif browser_audit_result.get("console_errors") or browser_audit_result.get("js_exceptions") or browser_audit_result.get("network_errors"):
@@ -1494,7 +1817,14 @@ class VerificationPolicyService:
                 st = "passed" if ok else "failed"
                 msg = "100 % deploy-täckning verifierad" if ok else f"Blockerad: {cov.get('blocking_reasons')}"
             elif crit == "page_draft_verified":
-                ok, msg = _validate_page_draft_data(page_draft)
+                if "dynamic_surface_static_page_draft_conflict" in blocking_reasons:
+                    ok = False
+                    msg = (
+                        "Konflikt: work/page_draft.json kan inte användas som levererbar fil för en dynamisk "
+                        "WooCommerce-sida; flytta designen till artifacts/design_reference.json."
+                    )
+                else:
+                    ok, msg = _validate_page_draft_data(page_draft)
                 st = "passed" if ok else "failed"
             elif crit == "product_catalog_fields_verified":
                 ok, msg = _validate_product_catalog_data(product_edits, workspace_files=norm_files)
@@ -1526,6 +1856,23 @@ class VerificationPolicyService:
             if not ok and crit in VERIFIABLE_ACCEPTANCE_CRITERIA | MANUAL_ACCEPTANCE_CRITERIA:
                 blocking_reasons.append(f"{crit}:{st}")
             results.append({"criterion": crit, "status": st, "ok": ok, "detail": msg})
+
+        if isinstance(plan_row, Mapping):
+            p_run = plan_row.get("check_run") if isinstance(plan_row.get("check_run"), Mapping) else {}
+            run_matches_sha = bool(p_run) and normalize_sha256(p_run.get("work_sha256")) == norm_work_sha
+            p_status = str(plan_row.get("status") or "").strip().lower()
+            if run_matches_sha and p_status in {"checks_incomplete", "tests_failed"}:
+                if p_status not in blocking_reasons:
+                    blocking_reasons.append(p_status)
+                for crow in plan_row.get("checks") or ():
+                    if (
+                        isinstance(crow, Mapping)
+                        and crow.get("policy") == "required"
+                        and crow.get("status") in {"unavailable", "failed"}
+                    ):
+                        c_reason = f"check_{crow['status']}:{crow.get('job')}"
+                        if c_reason not in blocking_reasons:
+                            blocking_reasons.append(c_reason)
 
         if not norm_work_sha or explicit_empty or not results:
             all_met = False
@@ -1975,22 +2322,27 @@ class VerificationPolicyService:
         if not norm_sha and isinstance(acc_doc, dict):
             norm_sha = normalize_sha256(acc_doc.get("work_sha256"))
 
-        def _read_unfiltered(fname: str) -> dict[str, Any] | None:
+        def _read_current(fname: str) -> dict[str, Any] | None:
             p = art_dir / fname
             if not p.is_file() or p.is_symlink():
                 return None
             try:
                 d = json.loads(p.read_text(encoding="utf-8"))
-                return d if isinstance(d, dict) else None
+                if not isinstance(d, dict):
+                    return None
+                doc_sha = normalize_sha256(d.get("work_sha256"))
+                if norm_sha and doc_sha and doc_sha != norm_sha:
+                    return None
+                return d
             except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 return None
 
-        pf = _read_unfiltered("runtime_purchase_flow.json")
-        cf = _read_unfiltered("runtime_cart_flow.json")
-        chk = _read_unfiltered("runtime_checkout_flow.json")
-        pi = _read_unfiltered("runtime_product_interactions.json")
-        br = _read_unfiltered("runtime_browser_audit.json")
-        vr = _read_unfiltered("runtime_visual_regression.json")
+        pf = _read_current("runtime_purchase_flow.json")
+        cf = _read_current("runtime_cart_flow.json")
+        chk = _read_current("runtime_checkout_flow.json")
+        pi = _read_current("runtime_product_interactions.json")
+        br = _read_current("runtime_browser_audit.json")
+        vr = _read_current("runtime_visual_regression.json")
 
         acc_stale = bool(
             isinstance(acc_doc, dict)
@@ -2097,6 +2449,7 @@ __all__ = [
     "compute_evidence_digests",
     "criterion_earliest_phase",
     "criterion_short_code",
+    "format_upfront_policy_summary_sv",
     "hold_workspace_verification_lock",
     "invalidate_acceptance_verification",
     "is_valid_sha256_hex",

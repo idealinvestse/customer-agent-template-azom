@@ -508,12 +508,16 @@ def _compact_assistant_message(content: str) -> str:
 
 
 def _strip_old_multimodal_images(messages: list[dict[str, Any]], *, keep_recent_images: int = 2) -> None:
-    """Replace base64 ``image_url`` blocks in already-reviewed older user messages."""
+    """Replace base64 ``image_url`` blocks and stale ``images`` lists in older messages."""
     cutoff = max(1, len(messages) - keep_recent_images)
     for idx in range(1, cutoff):
         msg = messages[idx]
         if not isinstance(msg, dict):
             continue
+        if isinstance(msg.get("images"), (list, tuple)) and msg["images"]:
+            msg.pop("images", None)
+            if isinstance(msg.get("content"), str) and _COMPACTED_IMAGE_PLACEHOLDER not in msg["content"]:
+                msg["content"] = f"{msg['content']}\n{_COMPACTED_IMAGE_PLACEHOLDER}".strip()
         content = msg.get("content")
         if not isinstance(content, list):
             continue
@@ -652,8 +656,37 @@ class LoopPolicy:
     hard_max_wall_seconds: float | None = None
 
 
-_BULKY_LIST_FIELDS = ("products", "pages", "items", "matches", "entries", "hits", "files")
-_BULKY_TEXT_FIELDS = ("html", "outer_html", "html_excerpt", "excerpt", "content", "unified_diff")
+_BULKY_LIST_FIELDS = (
+    "products",
+    "pages",
+    "items",
+    "matches",
+    "entries",
+    "hits",
+    "files",
+    "scenario_results",
+    "checks",
+    "findings",
+    "root_causes",
+    "criteria_results",
+    "thankyou_hooks",
+    "checkout_hooks",
+)
+_BULKY_TEXT_FIELDS = (
+    "html",
+    "outer_html",
+    "html_excerpt",
+    "excerpt",
+    "content",
+    "unified_diff",
+    "rendered_html",
+    "diff",
+    "stdout",
+    "stderr",
+    "css",
+    "body_html",
+    "page_css",
+)
 _BULKY_ITEM_TEXT_FIELDS = (
     "description",
     "short_description",
@@ -685,7 +718,51 @@ def _truncate_text_preserving_untrusted_close(raw_val: str, cap: int) -> str:
     return raw_val[:cap] + "…"
 
 
-_PRESERVED_PAYLOAD_KEYS = frozenset({"ok", "site_id", "plan_id", "status", "error_class", "hint"})
+_PRESERVED_PAYLOAD_KEYS = frozenset(
+    {
+        "ok",
+        "site_id",
+        "plan_id",
+        "status",
+        "error_class",
+        "hint",
+        "verdict",
+        "php_errors",
+        "failed_scenarios",
+        "root_cause",
+        "missing_capabilities",
+        "environment_fingerprint",
+        "artifact_path",
+    }
+)
+
+
+def _compact_diagnostic_fallback(data: dict[str, Any], max_allowed: int) -> tuple[dict[str, Any], str, int] | None:
+    """Return a slim diagnostic payload preserving key verdict/error fields when ``ok=False`` still overflows."""
+    if data.get("ok") is not False:
+        return None
+    slim: dict[str, Any] = {"truncated": True}
+    for key in sorted(_PRESERVED_PAYLOAD_KEYS):
+        if key not in data or data[key] is None:
+            continue
+        val = data[key]
+        if isinstance(val, str) and len(val) > 240:
+            slim[key] = val[:240] + "…"
+        elif isinstance(val, list):
+            slim[key] = [
+                (str(item)[:160] + "…" if isinstance(item, str) and len(item) > 160 else item)
+                for item in val[:8]
+            ]
+        else:
+            slim[key] = val
+    encoded, size = _encode_json_bytes(slim)
+    if size <= max_allowed:
+        return slim, encoded, size
+    for list_k in ("php_errors", "failed_scenarios", "missing_capabilities"):
+        if isinstance(slim.get(list_k), list):
+            slim[list_k] = slim[list_k][:2]
+    encoded, size = _encode_json_bytes(slim)
+    return (slim, encoded, size) if size <= max_allowed else None
 
 
 def _compact_nested_value(
@@ -724,7 +801,9 @@ def _compact_oversized_payload(
     data: dict[str, Any], max_allowed: int
 ) -> tuple[dict[str, Any], str, int] | None:
     """Compact known bulky list/text fields (with recursive nested fallback) to fit ``max_allowed``."""
-    if data.get("ok") is not True:
+    is_ok_true = data.get("ok") is True
+    is_ok_false = data.get("ok") is False
+    if not (is_ok_true or is_ok_false):
         return None
     present_text = [k for k in _BULKY_TEXT_FIELDS if isinstance(data.get(k), str) and data.get(k)]
     present_lists = [k for k in _BULKY_LIST_FIELDS if isinstance(data.get(k), list) and data.get(k)]
@@ -783,7 +862,7 @@ def _compact_oversized_payload(
         if k not in _PRESERVED_PAYLOAD_KEYS and isinstance(v, (list, dict)) and v
     ]
     if not container_keys:
-        return None
+        return _compact_diagnostic_fallback(data, max_allowed)
     for str_cap, list_cap in ((2000, 25), (800, 12), (300, 6), (120, 3), (60, 2)):
         candidate: dict[str, Any] = {}
         for k, v in data.items():
@@ -796,7 +875,7 @@ def _compact_oversized_payload(
         encoded, size = _encode_json_bytes(candidate)
         if size <= max_allowed:
             return candidate, encoded, size
-    return None
+    return _compact_diagnostic_fallback(data, max_allowed)
 
 
 @dataclass
@@ -1128,6 +1207,10 @@ class FileLoopState:
     discovery_notes: list[str] = field(default_factory=list)
     cache_hits: int = 0
     timeout_count: int = 0
+    reconciliation_state: str = ""
+    reconcile_error: str = ""
+    ambiguous_write_targets: dict[str, set[str]] = field(default_factory=dict)
+    verified_progress_bonus_used: int = 0
 
     def get_cached(self, key: tuple[Any, ...] | None) -> ToolOutput | None:
         if key is None:
@@ -1722,6 +1805,10 @@ class LoopResultBuilder:
     discovery_notes: list[str] = field(default_factory=list)
     cache_hits: int = 0
     timeout_count: int = 0
+    reconciliation_state: str = ""
+    reconcile_error: str = ""
+    ambiguous_write_targets: dict[str, set[str]] = field(default_factory=dict)
+    verified_progress_bonus_used: int = 0
     tool_timings_ms: list[dict[str, Any]] = field(default_factory=list)
     tool_error_count: int = 0
     tool_error_classes: dict[str, int] = field(default_factory=dict)
@@ -1729,6 +1816,9 @@ class LoopResultBuilder:
     max_tool_ms: int = 0
     check_outcomes: dict[str, int] = field(default_factory=dict)
     non_retryable_blocker: str | None = None
+    blocker_decision: dict[str, Any] | None = None
+    visual_check_open: bool = False
+    reconciliation_state: str = ""
 
     @property
     def safe_site_id(self) -> str | None:
@@ -1853,6 +1943,8 @@ class LoopResultBuilder:
             self.non_retryable_blocker
             or (getattr(dyn, "non_retryable_blocker", None) if dyn is not None else None)
         )
+        blocker_decision = dict(self.blocker_decision) if isinstance(self.blocker_decision, dict) else None
+        visual_check_open = bool(self.visual_check_open)
         if not self.include_file_fields:
             return ToolLoopResult(
                 handled,
@@ -1887,6 +1979,9 @@ class LoopResultBuilder:
                 max_tool_ms=max_tool_ms,
                 check_outcomes=check_outcomes,
                 non_retryable_blocker=non_retryable_blocker,
+                blocker_decision=blocker_decision,
+                visual_check_open=visual_check_open,
+                reconciliation_state=str(self.reconciliation_state or ""),
             )
         return ToolLoopResult(
             handled,
@@ -1929,6 +2024,9 @@ class LoopResultBuilder:
             max_tool_ms=max_tool_ms,
             check_outcomes=check_outcomes,
             non_retryable_blocker=non_retryable_blocker,
+            blocker_decision=blocker_decision,
+            visual_check_open=visual_check_open,
+            reconciliation_state=str(self.reconciliation_state or ""),
         )
 
 

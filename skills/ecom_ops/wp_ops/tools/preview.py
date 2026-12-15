@@ -538,8 +538,12 @@ def handle_inspect_element(tools: Any, ctx: ToolContext, arguments: dict[str, An
             err_cls = str(((err.data if err is not None else None) or {}).get("error_class") or "")
             if err_cls in {"PreviewPathRefused", "LiveFetchFailed", "InvalidPreviewPath"}:
                 try:
-                    ws_draft_file = workspace_root(tools.service.data_dir, site_id, plan_id) / "work" / "page_draft.json"
-                    has_draft_file = ws_draft_file.is_file() and not ws_draft_file.is_symlink()
+                    ws_obj = workspace_root(tools.service.data_dir, site_id, plan_id)
+                    ws_draft_file = ws_obj / "work" / "page_draft.json"
+                    ws_ref_file = ws_obj / "artifacts" / "design_reference.json"
+                    has_draft_file = (ws_draft_file.is_file() and not ws_draft_file.is_symlink()) or (
+                        ws_ref_file.is_file() and not ws_ref_file.is_symlink()
+                    )
                 except ReviewError:
                     has_draft_file = False
                 plan_meta = ops.get(plan_id, site_id=site_id) if hasattr(ops, "get") else None
@@ -562,9 +566,11 @@ def handle_inspect_element(tools: Any, ctx: ToolContext, arguments: dict[str, An
             if isinstance(built.get("page_draft"), dict)
             else (plan_row.get("page_draft") if isinstance(plan_row.get("page_draft"), dict) else None)
         )
-        is_standalone_draft = built.get("mode") == "standalone_page" or draft_obj is not None
+        is_standalone_draft = built.get("mode") in {"standalone_page", "design_reference"} or draft_obj is not None
         if is_standalone_draft:
-            preview_kind_out = "standalone_page"
+            preview_kind_out = (
+                "design_reference" if built.get("mode") == "design_reference" else "standalone_page"
+            )
         if not clean_selector and not clean_selectors and not clean_text:
             stored_sel = ""
             for cand_sel in (
@@ -817,6 +823,17 @@ def handle_preview_page(tools: Any, ctx: ToolContext, arguments: dict[str, Any])
                     f"Utelämna 'path' (eller ange publik shell_path '{shell_p}') så renderas "
                     "work/page_draft.json som fristående förhandsvisning i sajtens skal."
                 )
+            else:
+                try:
+                    ws_ref = workspace_root(tools.service.data_dir, site_id, str(plan_id)) / "artifacts" / "design_reference.json"
+                    if ws_ref.is_file() and not ws_ref.is_symlink():
+                        err_payload["hint"] = (
+                            "Kassasökvägar (/checkout, /cart, /varukorg m.fl.) är blockerade för live-hämtning. "
+                            "Utelämna 'path' (eller ange '/') så renderas artifacts/design_reference.json som "
+                            "visuell designreferens i sajtens skal."
+                        )
+                except ReviewError:
+                    pass
         return ToolOutput(err_payload, site_id)
 
     focus_kwargs: dict[str, Any] = {
@@ -958,6 +975,13 @@ def handle_preview_page(tools: Any, ctx: ToolContext, arguments: dict[str, Any])
             "self_check_image_path": safe_self_check,
             "reused_live_baseline": bool(pdata.get("reused_live_baseline")),
             "synthetic_data": bool(pdata.get("synthetic_data")),
+            "design_reference_only": bool(pdata.get("design_reference_only")),
+            "deliverable": bool(pdata.get("deliverable", not pdata.get("design_reference_only"))),
+            "render_verified": (
+                False
+                if pdata.get("design_reference_only")
+                else pdata.get("render_verified")
+            ),
             "page_draft": pdata.get("page_draft"),
             "screenshots": list(pdata.get("screenshots") or []) if rendered_changes else [],
             "attachments_count": len(validated_paths),
@@ -978,6 +1002,9 @@ def handle_preview_page(tools: Any, ctx: ToolContext, arguments: dict[str, Any])
             "note": note,
             "live_calls": bool(pdata.get("live_calls", True)),
         }
+        from ecom_ops.wp_ops.verdict_contract import extract_tool_verdict
+
+        payload["verdict"] = extract_tool_verdict("wp_preview_page", payload)
         return ToolOutput(payload, site_id=site_id, attachments=validated_paths)
 
     site_obj, denied_out = site_for_preview(tools, site_id, ctx.actor)

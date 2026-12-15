@@ -17,6 +17,10 @@ from ecom_ops.integrations.wp.bridge_client import BridgeError
 from ecom_ops.wp_ops.file_paths import sensitive_relative
 from ecom_ops.wp_ops.pii import contains_real_pii
 from ecom_ops.wp_ops.registry import load_sites, site_by_id
+from ecom_ops.wp_ops.review.theme_cache import (
+    read_cached_parent_theme_files,
+    resolve_or_cache_parent_theme,
+)
 from ecom_ops.wp_ops.review_workspace import ReviewError, iter_files, workspace_root
 from ecom_ops.wp_ops.store import atomic_write_text
 from ecom_ops.wp_ops.tools.components import (
@@ -42,6 +46,8 @@ from ecom_ops.wp_ops.woo_dev_engine import (
     build_hook_extension_php,
     build_synthetic_order_fixture,
     compare_rendered_stages,
+    confirmation_render_is_verified,
+    infer_site_locale_currency,
     inspect_active_hooks,
     inspect_checkout_flow,
     inspect_page_builder,
@@ -216,11 +222,15 @@ def _load_theme_and_plugin_context(
         tools, site_id, actor, site_obj, explicit_slug=explicit_theme_slug
     )
     theme_files: dict[str, str] = {}
+    file_sources: dict[str, str] = {}
     source = "none"
     if target_theme:
         try:
             installed, _ = read_installed_index_files(site_obj, "theme", target_theme, "", editor)
-            theme_files.update(installed)
+            for rel, txt in installed.items():
+                norm_rel = str(rel).strip().replace("\\", "/")
+                theme_files[norm_rel] = txt
+                file_sources[norm_rel] = "installed_child"
             if installed:
                 source = "installed_theme"
         except Exception as exc:
@@ -228,18 +238,51 @@ def _load_theme_and_plugin_context(
         if not theme_files:
             bridged = _read_bridge_component_files(tools, site_id, "theme", target_theme, actor)
             if bridged:
-                theme_files.update(bridged)
+                for rel, txt in bridged.items():
+                    norm_rel = str(rel).strip().replace("\\", "/")
+                    theme_files[norm_rel] = txt
+                    file_sources[norm_rel] = "installed_child"
                 source = "wp_bridge"
     if parent_theme and parent_theme != target_theme:
+        parent_files: dict[str, str] = {}
         try:
             parent_files, _ = read_installed_index_files(site_obj, "theme", parent_theme, "", editor)
-            for rel, txt in parent_files.items():
-                theme_files.setdefault(rel, txt)
         except Exception as exc:
             _LOG.debug("Skipping parent theme index read for %s/%s: %s", site_id, parent_theme, type(exc).__name__)
+        if not parent_files:
+            try:
+                plans_svc = tools._review_plans()
+                transport = plans_svc._transport(site_obj) if hasattr(plans_svc, "_transport") else None
+                bridge_cli = None
+                try:
+                    from ecom_ops.integrations.wp.bridge_client import bridge_client_for_site
+
+                    bridge_cli = bridge_client_for_site(site_obj)
+                except Exception:
+                    bridge_cli = None
+                cached = resolve_or_cache_parent_theme(
+                    tools.service.data_dir,
+                    site_obj,
+                    parent_theme,
+                    transport=transport,
+                    bridge_client=bridge_cli,
+                    fetch=False,
+                )
+                if cached.get("available") and cached.get("path") is not None:
+                    parent_files = read_cached_parent_theme_files(Path(cached["path"]))
+            except Exception as exc:
+                _LOG.debug("Parent theme cache read skipped for %s/%s: %s", site_id, parent_theme, type(exc).__name__)
+        for rel, txt in parent_files.items():
+            norm_rel = str(rel).strip().replace("\\", "/")
+            if norm_rel not in theme_files:
+                theme_files[norm_rel] = txt
+                file_sources[norm_rel] = "parent_theme"
     if plan_id:
         ws_files, _ = read_workspace_text_files(tools, site_id, plan_id, site_obj=site_obj)
-        theme_files.update(ws_files)
+        for rel, txt in ws_files.items():
+            norm_rel = str(rel).strip().replace("\\", "/")
+            theme_files[norm_rel] = txt
+            file_sources[norm_rel] = "workspace"
         if not target_theme:
             target_theme = "workspace"
         source = "workspace"
@@ -266,6 +309,7 @@ def _load_theme_and_plugin_context(
         "theme_slug": target_theme or "",
         "parent_theme_slug": parent_theme or "",
         "theme_files": theme_files,
+        "file_sources": file_sources,
         "active_plugins": active_plugins,
         "plugin_files": plugin_files,
         "source": source,
@@ -504,6 +548,7 @@ def handle_resolve_render_context(tools: Any, ctx: ToolContext, arguments: dict[
         theme_slug=ctx_data["theme_slug"] or None,
         theme_files=ctx_data["theme_files"],
         active_plugins=ctx_data["active_plugins"],
+        source=str(ctx_data.get("source") or "installed_theme"),
     )
     payload = _scrub_nested(tools, site_obj, resolved, max_len=360)
     payload["ok"] = True
@@ -642,10 +687,21 @@ def handle_inspect_checkout_flow(tools: Any, ctx: ToolContext, arguments: dict[s
         woo_version=site_obj.woo_version or None,
     )
     payload = _scrub_nested(tools, site_obj, res, max_len=280)
+    from ecom_ops.wp_ops.woo_dev_engine import canonicalize_render_engine
+
+    canon = canonicalize_render_engine(
+        str(res.get("order_confirmation_mode") or ""),
+        checkout_mode=str(res.get("checkout_mode") or ""),
+        source=str(ctx_data.get("source") or "installed_theme"),
+    )
     payload["ok"] = True
     payload["status"] = "inspected"
     payload["site_id"] = site_id
     payload["theme_slug"] = ctx_data["theme_slug"]
+    payload["source"] = ctx_data["source"]
+    payload["renderer"] = canon["renderer"]
+    payload["renderer_resolved"] = canon["resolved"]
+    payload["builder_name"] = canon["builder_name"]
     return ToolOutput(payload, site_id)
 
 
@@ -1202,14 +1258,15 @@ def handle_render_order_confirmation(
     req_all = arguments.get("require_all_sections", False)
     if type(req_all) is not bool:
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
-    raw_cur = arguments.get("currency", "NOK")
-    raw_loc = arguments.get("locale", "nb_NO")
+    inferred_locale, inferred_currency, _cur_verified = infer_site_locale_currency(site_obj, site_id=site_id)
+    raw_cur = arguments.get("currency")
+    raw_loc = arguments.get("locale")
     if (raw_cur is not None and not isinstance(raw_cur, str)) or (
         raw_loc is not None and not isinstance(raw_loc, str)
     ):
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
-    currency = str(raw_cur or "NOK").strip().upper()[:6]
-    locale = str(raw_loc or "nb_NO").strip()[:16]
+    currency = str(raw_cur or inferred_currency).strip().upper()[:6]
+    locale = str(raw_loc or inferred_locale).strip()[:16]
 
     try:
         fixture = build_synthetic_order_fixture(scenario, currency=currency, locale=locale)
@@ -1242,8 +1299,10 @@ def handle_render_order_confirmation(
         viewport=viewport,
         require_all_sections=req_all,
         runtime_result=rt_res,
+        file_sources=ctx_files.get("file_sources"),
     )
     if rendered.get("runtime_executed") and rendered.get("rendered_html"):
+        render_verified = confirmation_render_is_verified(rendered)
         try:
             ws_root = workspace_root(tools.service.data_dir, site_id, plan_id)
             with hold_workspace_verification_lock(tools.service.data_dir, site_id, plan_id):
@@ -1256,12 +1315,13 @@ def handle_render_order_confirmation(
                     json.dumps(
                         {
                             "evidence_source": "sandbox_runtime",
-                            "render_verified": True,
+                            "render_verified": render_verified,
                             "work_sha256": str(plan_row.get("work_sha256") or ""),
                             "html": str(rendered["rendered_html"])[:24000],
                             "html_sha256": str(rendered.get("rendered_sha256") or ""),
                             "template_sha256": str(plan_row.get("work_sha256") or ""),
-                            "status": "rendered",
+                            "status": "rendered" if render_verified else "failed",
+                            "issues": list(rendered.get("issues") or [])[:10],
                         },
                         ensure_ascii=False,
                         indent=2,
@@ -1275,6 +1335,9 @@ def handle_render_order_confirmation(
     payload["status"] = str(rendered.get("status") or ("passed" if rendered.get("passed") else "failed"))
     payload["site_id"] = site_id
     payload["plan_id"] = plan_id
+    from ecom_ops.wp_ops.verdict_contract import extract_tool_verdict
+
+    payload["verdict"] = extract_tool_verdict("wc_render_order_confirmation", payload)
     return ToolOutput(payload, site_id)
 
 
@@ -1335,14 +1398,15 @@ def handle_test_purchase_flow(
     req_all = arguments.get("require_all_sections", False)
     if type(req_all) is not bool:
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
-    raw_cur = arguments.get("currency", "NOK")
-    raw_loc = arguments.get("locale", "nb_NO")
+    inferred_locale, inferred_currency, _cur_verified = infer_site_locale_currency(site_obj, site_id=site_id)
+    raw_cur = arguments.get("currency")
+    raw_loc = arguments.get("locale")
     if (raw_cur is not None and not isinstance(raw_cur, str)) or (
         raw_loc is not None and not isinstance(raw_loc, str)
     ):
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
-    currency = str(raw_cur or "NOK").strip().upper()[:6]
-    locale = str(raw_loc or "nb_NO").strip()[:16]
+    currency = str(raw_cur or inferred_currency).strip().upper()[:6]
+    locale = str(raw_loc or inferred_locale).strip()[:16]
 
     def _run_scenario_rt(ws_files: Any, *, mode: str, payload: Any) -> dict[str, Any]:
         return _woo_rt.execute_woo_php_runtime(
@@ -1395,6 +1459,7 @@ def handle_test_purchase_flow(
             locale=locale,
             require_all_sections=req_all or check_guides,
             runtime_executor=_run_scenario_rt,
+            file_sources=ctx_files.get("file_sources"),
         )
     except ValueError as exc:
         err = error_payload("InvalidToolArguments")
@@ -1402,6 +1467,9 @@ def handle_test_purchase_flow(
         return ToolOutput(err, site_id)
 
     payload = _scrub_nested(tools, site_obj, res, max_len=280)
+    from ecom_ops.wp_ops.verdict_contract import extract_tool_verdict
+
+    payload["verdict"] = extract_tool_verdict("wc_test_purchase_flow", payload)
     _ok_commit, committed = commit_workspace_evidence(
         tools,
         ops,

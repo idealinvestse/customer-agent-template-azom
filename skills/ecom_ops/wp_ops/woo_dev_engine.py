@@ -12,8 +12,10 @@ from __future__ import annotations
 import hashlib
 import html as html_lib
 import json
+import math
 import re
 from collections.abc import Iterable, Mapping, Sequence
+from decimal import Decimal, InvalidOperation
 from html.parser import HTMLParser
 from typing import Any
 
@@ -132,6 +134,11 @@ ALL_PURCHASE_FLOW_SCENARIOS: tuple[str, ...] = (
     "reload_idempotency",
     "responsive_mobile_desktop",
 )
+EXTENDED_PURCHASE_FLOW_SCENARIOS: tuple[str, ...] = (
+    "wrong_customer",
+    "missing_image",
+    "missing_order",
+)
 _SCENARIO_ALIASES: dict[str, str] = {
     "paid": "paid_order",
     "pending": "pending_order",
@@ -149,7 +156,50 @@ _SCENARIO_ALIASES: dict[str, str] = {
     "idempotency": "reload_idempotency",
     "mobile": "responsive_mobile_desktop",
     "responsive": "responsive_mobile_desktop",
+    "wrong_user": "wrong_customer",
+    "unauthorized_customer": "wrong_customer",
+    "missing_img": "missing_image",
+    "no_image": "missing_image",
 }
+
+_MARKET_LOCALE_CURRENCY: dict[str, tuple[str, str]] = {
+    "dk": ("da_DK", "DKK"),
+    "no": ("nb_NO", "NOK"),
+    "se": ("sv_SE", "SEK"),
+    "fi": ("fi_FI", "EUR"),
+}
+
+
+def infer_site_locale_currency(
+    site_obj: Any = None,
+    *,
+    site_id: str = "",
+) -> tuple[str, str, bool]:
+    """Infer ``(store_locale, store_currency, verified)`` from site metadata without guessing prod verification."""
+    market = ""
+    if site_obj is not None:
+        rm = getattr(site_obj, "resolved_market", None)
+        if callable(rm):
+            try:
+                market = str(rm() or "").strip().lower()
+            except Exception:
+                market = ""
+        if not market:
+            market = str(getattr(site_obj, "market", "") or "").strip().lower()
+        if not market:
+            url_txt = str(getattr(site_obj, "canonical_url", "") or "").strip().lower()
+            for tok in ("dk", "no", "se", "fi"):
+                if f".{tok}" in url_txt or f"azom-{tok}" in url_txt or f"azom{tok}" in url_txt:
+                    market = tok
+                    break
+    if not market and site_id:
+        low_id = str(site_id).strip().lower()
+        for tok in ("dk", "no", "se", "fi"):
+            if f"-{tok}" in low_id or low_id.endswith(tok):
+                market = tok
+                break
+    loc, cur = _MARKET_LOCALE_CURRENCY.get(market, ("nb_NO", "NOK"))
+    return loc, cur, False
 
 HOOK_EXTENSION_PRESETS: frozenset[str] = frozenset(
     {
@@ -1064,6 +1114,75 @@ def _detect_theme_architecture(
     }
 
 
+def canonicalize_render_engine(
+    render_engine: str = "",
+    *,
+    checkout_mode: str = "",
+    active_builders: Iterable[str] = (),
+    source: str = "installed_theme",
+) -> dict[str, Any]:
+    """Normalize diverse render engine / checkout mode strings into canonical renderer categories."""
+    low_eng = str(render_engine or "").strip().lower()
+    low_mode = str(checkout_mode or "").strip().lower()
+    src = str(source or "installed_theme").strip().lower()
+    builders = [str(b or "").strip().lower() for b in (active_builders or ()) if str(b or "").strip()]
+
+    builder_name = ""
+    for prefix in ("funnelkit", "klarna", "elementor", "bricks", "divi", "beaver"):
+        if any(prefix in tok for tok in (low_eng, low_mode, *builders)):
+            builder_name = prefix
+            break
+
+    if low_eng == "unknown" or low_mode == "unknown" or (src == "none" and not low_eng and not low_mode):
+        return {
+            "renderer": "unknown",
+            "render_engine": "unknown",
+            "resolved": False,
+            "builder_name": "",
+        }
+    if builder_name or low_mode == "builder" or low_eng == "builder":
+        return {
+            "renderer": "builder",
+            "render_engine": str(render_engine or checkout_mode or builder_name or "builder"),
+            "resolved": True,
+            "builder_name": builder_name or "third_party_builder",
+        }
+    if low_eng in {"woo_block_template", "gutenberg_block_template", "block", "blocks", "block_checkout"} or low_mode in {
+        "block",
+        "blocks",
+        "block_checkout",
+        "gutenberg",
+        "fse",
+    }:
+        return {
+            "renderer": "block",
+            "render_engine": str(render_engine or checkout_mode or "woo_block_template"),
+            "resolved": True,
+            "builder_name": "",
+        }
+    if low_eng in {
+        "woo_classic_php_override",
+        "woo_core_classic_or_hook",
+        "woo_core_hook_extensible",
+        "classic_php_template",
+        "classic_php_override",
+        "classic",
+        "hybrid",
+    } or low_mode in {"classic", "classic_checkout", "hybrid", "php"}:
+        return {
+            "renderer": "classic",
+            "render_engine": str(render_engine or checkout_mode or "classic_php_template"),
+            "resolved": True,
+            "builder_name": "",
+        }
+    return {
+        "renderer": "unknown",
+        "render_engine": str(render_engine or checkout_mode or "unknown"),
+        "resolved": False,
+        "builder_name": "",
+    }
+
+
 def resolve_render_context(
     *,
     path: str | None = None,
@@ -1074,6 +1193,7 @@ def resolve_render_context(
     theme_slug: str | None = None,
     theme_files: Mapping[str, str] | None = None,
     active_plugins: Iterable[str] | None = None,
+    source: str = "installed_theme",
 ) -> dict[str, Any]:
     """Identify the exact render engine, template chain, and edit strategy for a URL/page."""
     context = _infer_context_from_inputs(
@@ -1109,7 +1229,16 @@ def resolve_render_context(
     matched = list(dict.fromkeys(matched))
 
     warnings: list[str] = []
-    if context == "woo_order_confirmation":
+    clean_src = str(source or "installed_theme").strip().lower()
+    unresolved_no_source = clean_src == "none" and not arch["norm_files"] and not plugin_set
+    needs_theme_inspection = unresolved_no_source
+    if unresolved_no_source:
+        theme_arch = "unknown"
+        render_engine = "unknown"
+        warnings.append(
+            "Kunde inte läsa aktiva tema- eller pluginfiler (source='none') — renderare är okänd."
+        )
+    elif context == "woo_order_confirmation":
         if "funnel-builder" in plugin_set or "funnel-builder-pro" in plugin_set:
             render_engine = "funnelkit_wffn_ty"
             if "woocommerce/checkout/thankyou.php" in lower_paths:
@@ -1129,6 +1258,11 @@ def resolve_render_context(
     else:
         render_engine = "classic_php_template"
 
+    canon = canonicalize_render_engine(
+        render_engine,
+        active_builders=builders,
+        source=source,
+    )
     dynamic_woo_contexts = {
         "woo_order_confirmation",
         "woo_checkout",
@@ -1140,7 +1274,12 @@ def resolve_render_context(
         "woo_account",
     }
     do_not_use_page_draft = context in dynamic_woo_contexts
-    if context == "woo_order_confirmation":
+    if unresolved_no_source:
+        strategy = (
+            "Renderaren kunde inte avgöras eftersom tema- och pluginfiler saknades (source='none'). "
+            "Kör wp_list_themes / wp_search_component / wp_inspect_page_builder innan du redigerar mallar."
+        )
+    elif context == "woo_order_confirmation":
         if render_engine == "woo_block_template":
             strategy = (
                 "Använd wp_workspace_block_template på templates/order-confirmation.html samt "
@@ -1169,6 +1308,10 @@ def resolve_render_context(
         "theme_slug": str(theme_slug or ""),
         "theme_architecture": theme_arch,
         "render_engine": render_engine,
+        "renderer": canon["renderer"],
+        "renderer_resolved": canon["resolved"],
+        "builder_name": canon["builder_name"],
+        "needs_theme_inspection": needs_theme_inspection,
         "active_builders": builders,
         "matched_theme_files": matched,
         "woo_core_fallback": not matched and context.startswith("woo_"),
@@ -2080,6 +2223,34 @@ def wire_entrypoint_require(existing_content: str, rel_module_path: str) -> tupl
     return f"{base}{sep}{guard_line.lstrip()}", True
 
 
+def _parse_fixture_price(raw: Any) -> float:
+    """Parse synthetic or catalog product prices safely without raising on formatted strings."""
+    if raw is None or isinstance(raw, bool):
+        return 0.0
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val if math.isfinite(val) else 0.0
+    txt = re.sub(r"[^\d.,-]", "", str(raw).strip())
+    if not txt:
+        return 0.0
+    if "," in txt and "." in txt:
+        if txt.rfind(",") > txt.rfind("."):
+            txt = txt.replace(".", "").replace(",", ".")
+        else:
+            txt = txt.replace(",", "")
+    elif "," in txt:
+        parts = txt.split(",")
+        if len(parts) == 2 and len(parts[1]) <= 2:
+            txt = f"{parts[0]}.{parts[1]}"
+        else:
+            txt = txt.replace(",", "")
+    try:
+        val = float(txt)
+        return val if math.isfinite(val) else 0.0
+    except ValueError:
+        return 0.0
+
+
 def build_synthetic_order_fixture(
     scenario: str = "paid_order",
     *,
@@ -2090,11 +2261,12 @@ def build_synthetic_order_fixture(
     """Generate a deterministic, zero-PII synthetic WooCommerce order fixture."""
     raw = str(scenario or "paid_order").strip().lower().replace("-", "_")
     norm_scenario = _SCENARIO_ALIASES.get(raw, raw)
-    if norm_scenario not in (*ALL_PURCHASE_FLOW_SCENARIOS, "missing_order"):
+    if norm_scenario not in (*ALL_PURCHASE_FLOW_SCENARIOS, *EXTENDED_PURCHASE_FLOW_SCENARIOS):
         raise ValueError(f"Unsupported purchase-flow scenario: {scenario!r}")
 
     cur = str(currency or "NOK").strip().upper()[:6] or "NOK"
     loc = str(locale or "nb_NO").strip()[:16] or "nb_NO"
+    missing_image_mode = norm_scenario == "missing_image"
 
     items = [
         dict(row)
@@ -2108,12 +2280,18 @@ def build_synthetic_order_fixture(
                 "name": "Trådløs CarPlay-skjerm Volvo XC60",
                 "sku": "AZ-VOLVO-XC60",
                 "slug": "carplay-skjerm-volvo-xc60",
+                "permalink": "/produkt/carplay-skjerm-volvo-xc60/",
+                "image_id": 0 if missing_image_mode else 5010,
+                "image_url": "" if missing_image_mode else "https://azom.example.test/wp-content/uploads/carplay-volvo-xc60.jpg",
                 "categories": ["carplay", "volvo"],
                 "cross_sell_ids": [503],
                 "upsell_ids": [504],
                 "quantity": 1,
                 "unit_price": 3490.0,
+                "line_subtotal": 3490.0,
                 "line_total": 3490.0,
+                "line_tax": round(3490.0 * 0.20, 2),
+                "subtotal_tax": round(3490.0 * 0.20, 2),
                 "in_stock": True,
                 "backorder": False,
                 "guide_slug": "monteringsguide-volvo",
@@ -2124,18 +2302,58 @@ def build_synthetic_order_fixture(
                 "name": "BMW CarPlay Modul & Kabelsett Pro",
                 "sku": "AZ-BMW-PRO",
                 "slug": "bmw-carplay-modul",
+                "permalink": "/produkt/bmw-carplay-modul/",
+                "image_id": 0 if missing_image_mode else 5020,
+                "image_url": "" if missing_image_mode else "https://azom.example.test/wp-content/uploads/bmw-carplay-pro.jpg",
                 "categories": ["carplay", "bmw"],
                 "cross_sell_ids": [503],
                 "upsell_ids": [],
                 "quantity": 1,
                 "unit_price": 490.0,
+                "line_subtotal": 490.0,
                 "line_total": 490.0,
+                "line_tax": round(490.0 * 0.20, 2),
+                "subtotal_tax": round(490.0 * 0.20, 2),
                 "in_stock": True,
                 "backorder": False,
                 "guide_slug": "bmw-video",
                 "accessories": ["USB-C hurtiglader"],
             },
         ]
+    else:
+        for idx, row in enumerate(items):
+            if not row.get("product_id"):
+                raw_id = row.get("id")
+                try:
+                    pid = int(raw_id) if raw_id is not None and int(raw_id) > 0 else 0
+                except (TypeError, ValueError):
+                    pid = 0
+                if pid > 0:
+                    row["product_id"] = pid
+            try:
+                qty = max(1, int(row.get("quantity") or 1))
+            except (TypeError, ValueError):
+                qty = 1
+            row["quantity"] = qty
+            unit_p = (
+                _parse_fixture_price(row.get("unit_price"))
+                or _parse_fixture_price(row.get("price"))
+                or _parse_fixture_price(row.get("regular_price"))
+            )
+            lt = _parse_fixture_price(row.get("line_total")) or round(unit_p * qty, 2)
+            row.setdefault("unit_price", unit_p)
+            row.setdefault("line_total", lt)
+            row.setdefault("line_subtotal", lt)
+            row.setdefault("line_tax", round(lt * 0.20, 2))
+            row.setdefault("subtotal_tax", round(lt * 0.20, 2))
+            if missing_image_mode:
+                row["image_id"] = 0
+                row["image_url"] = ""
+            else:
+                if "image_id" not in row:
+                    row["image_id"] = 5010 + idx
+                if "image_url" not in row:
+                    row["image_url"] = f"https://azom.example.test/wp-content/uploads/synth-{row.get('product_id') or (501 + idx)}.jpg"
 
     selected_items = items[:1] if norm_scenario not in {"multi_item_order", "coupon_and_shipping"} else items[:3]
     subtotal = round(sum(float(it.get("line_total") or it.get("unit_price") or 0.0) for it in selected_items), 2)
@@ -2152,8 +2370,11 @@ def build_synthetic_order_fixture(
     is_paid = order_status in {"processing", "completed"}
     valid_key = norm_scenario not in {"invalid_order_key", "missing_order"}
     is_guest = norm_scenario == "guest_checkout"
+    is_wrong_customer = norm_scenario == "wrong_customer"
     reload_count = 2 if norm_scenario == "reload_idempotency" else 1
     viewport = "mobile" if norm_scenario == "responsive_mobile_desktop" else "both"
+    customer_id = 0 if is_guest else 42
+    current_user_id = 0 if (is_guest or not valid_key) else (99 if is_wrong_customer else 42)
 
     return {
         "scenario": norm_scenario,
@@ -2161,16 +2382,20 @@ def build_synthetic_order_fixture(
         "contains_real_pii": False,
         "side_effects_disarmed": {"payments": True, "emails": True, "live_tracking": True},
         "missing_order": norm_scenario == "missing_order",
+        "wrong_customer": is_wrong_customer,
+        "missing_image": missing_image_mode,
         "order_id": 0 if norm_scenario == "missing_order" else 900101,
         "order_number": "AZ-TEST-900101",
-        "order_key": "wc_order_synth_invalid_000" if not valid_key else "wc_order_synth_valid_900101",
+        "order_key": "wc_order_synth_valid_900101",
+        "request_order_key": "wc_order_synth_invalid_request_999" if not valid_key else "wc_order_synth_valid_900101",
         "valid_order_key": valid_key,
         "status": order_status,
         "is_paid": is_paid,
         "is_guest": is_guest,
-        "customer_id": 0 if is_guest else 42,
-        "customer_name": "Test Kunde" if valid_key else "Redacted Customer",
-        "customer_email": "test@example.invalid" if valid_key else "private-customer@example.invalid",
+        "customer_id": customer_id,
+        "current_user_id": current_user_id,
+        "customer_name": "Test Kunde" if (valid_key and not is_wrong_customer) else "Redacted Customer",
+        "customer_email": "test@example.invalid" if (valid_key and not is_wrong_customer) else "private-customer@example.invalid",
         "customer_phone": "+1 555 0100",
         "shipping_city": "Testbyen",
         "currency": cur,
@@ -2188,6 +2413,37 @@ def build_synthetic_order_fixture(
         "viewport": viewport,
         "support_email": "support@azom.no",
     }
+
+
+_INLINE_STYLE_TAG_RE = re.compile(r"<style\b[^>]*>([\s\S]*?)</style>", re.I)
+
+
+def _extract_inline_style_blocks(texts: Iterable[str]) -> str:
+    blocks: list[str] = []
+    for txt in texts:
+        for m in _INLINE_STYLE_TAG_RE.finditer(str(txt or "")):
+            body = m.group(1).strip()
+            if body:
+                blocks.append(body)
+    return "\n".join(blocks)
+
+
+def confirmation_render_is_verified(rendered: Mapping[str, Any]) -> bool:
+    """Return True only when real PHP executed, non-empty inner confirmation HTML rendered, and checks passed."""
+    if not isinstance(rendered, Mapping) or not rendered.get("runtime_executed"):
+        return False
+    if rendered.get("passed") is False or rendered.get("php_errors"):
+        return False
+    html = str(rendered.get("rendered_html") or "").strip()
+    if not html:
+        return False
+    inner = re.sub(
+        r"^\s*<(?:main|div)\b[^>]*>\s*</(?:main|div)>\s*$",
+        "",
+        html,
+        flags=re.I | re.S,
+    ).strip()
+    return bool(inner)
 
 
 def _has_responsive_css(css_text: str) -> tuple[bool, list[str]]:
@@ -2290,6 +2546,7 @@ def render_order_confirmation_sandbox(
     runtime_executor: Any = None,
     catalog_products: Iterable[Mapping[str, Any]] | None = None,
     allow_static_only: bool = False,
+    file_sources: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Verify and (when runtime is available) execute order-confirmation code against a synthetic fixture.
 
@@ -2319,13 +2576,40 @@ def render_order_confirmation_sandbox(
 
     ov_audit = audit_overrides(wired_files)
     static_res = run_static_checks(wired_files, component_kind="theme")
+    source_lookup = {str(k).strip().replace("\\", "/"): str(v) for k, v in (file_sources or {}).items()}
+    static_findings: list[dict[str, Any]] = []
+    inherited_static_findings: list[dict[str, Any]] = []
     for f in static_res.get("findings") or []:
-        if isinstance(f, dict) and f.get("severity") in {"high", "medium"}:
-            issues.append(f"static:{f.get('rule')}")
-            if f.get("rule") == "early_empty_return":
-                remediation_hints.append("Ta bort tidig tom return i tacksidans PHP-funktion som gör renderingskoden onåbar.")
-            elif f.get("rule") == "order_mutation_during_render":
-                remediation_hints.append("Ta bort $order->save() / update_meta_data() från tacksidans rendering.")
+        if not isinstance(f, dict):
+            continue
+        f_path = str(f.get("path") or "").strip().replace("\\", "/")
+        f_source = source_lookup.get(f_path, "workspace")
+        enriched = {
+            "rule": str(f.get("rule") or ""),
+            "severity": str(f.get("severity") or ""),
+            "path": f_path,
+            "line": int(f.get("line") or 0),
+            "source": f_source,
+            "message": str(f.get("message") or ""),
+        }
+        if f_source == "workspace":
+            static_findings.append(enriched)
+            if enriched["severity"] in {"high", "medium"}:
+                issues.append(f"static:{enriched['rule']}")
+                if enriched["rule"] == "early_empty_return":
+                    remediation_hints.append(
+                        f"Ta bort tidig tom return i {f_path}:{enriched['line']} som gör renderingskoden onåbar."
+                    )
+                elif enriched["rule"] == "order_mutation_during_render":
+                    remediation_hints.append(
+                        f"Ta bort $order->save() / update_meta_data() i {f_path}:{enriched['line']} — tacksidan ska vara skrivskyddad."
+                    )
+                elif enriched["rule"] == "unguarded_woo_call":
+                    remediation_hints.append(
+                        f"Skydda WooCommerce-anrop i {f_path}:{enriched['line']} med function_exists()/class_exists('WooCommerce')."
+                    )
+        else:
+            inherited_static_findings.append(enriched)
 
     has_classic_ty = "woocommerce/checkout/thankyou.php" in wired_lower_map
     has_block_ty = "templates/order-confirmation.html" in wired_lower_map
@@ -2387,15 +2671,6 @@ def render_order_confirmation_sandbox(
     if not totals_consistent:
         issues.append("order_totals_mismatch")
 
-    # Mobile & desktop responsive CSS check
-    has_resp_css, css_issues = _has_responsive_css(css_text)
-    if css_issues:
-        issues.extend(css_issues)
-        remediation_hints.append("Byt fasta bredder (>420px) mot max-width: 100% och flex/grid med @media-brytpunkt.")
-    if viewport in {"mobile", "both"} and css_text.strip() and not has_resp_css:
-        issues.append("missing_mobile_responsive_css")
-        remediation_hints.append("Lägg till @media (max-width: 768px) eller responsiva grid/flex-regler i CSS.")
-
     # Resolve real PHP runtime result (explicitly supplied, callable executor, or none)
     rt_res: dict[str, Any] = dict(runtime_result) if isinstance(runtime_result, Mapping) else {}
     if not rt_res and callable(runtime_executor):
@@ -2407,12 +2682,34 @@ def render_order_confirmation_sandbox(
         if isinstance(rt_out, Mapping):
             rt_res = dict(rt_out)
 
+    # Mobile & desktop responsive CSS check (inspect .css files + inline <style> in PHP/rendered HTML)
+    inline_php_css = _extract_inline_style_blocks(php_blobs)
+    rt_inline_css = str(rt_res.get("inline_css_text") or "")
+    rt_html_style_css = _extract_inline_style_blocks([str(rt_res.get("rendered_html") or "")])
+    effective_css = "\n".join(
+        chunk for chunk in (css_text, inline_php_css, rt_inline_css, rt_html_style_css) if chunk.strip()
+    )
+    has_resp_css, css_issues = _has_responsive_css(effective_css)
+    if css_issues:
+        issues.extend(css_issues)
+        remediation_hints.append("Byt fasta bredder (>420px) mot max-width: 100% och flex/grid med @media-brytpunkt.")
+    if viewport in {"mobile", "both"} and effective_css.strip() and not has_resp_css:
+        issues.append("missing_mobile_responsive_css")
+        remediation_hints.append("Lägg till @media (max-width: 768px) eller responsiva grid/flex-regler i CSS.")
+
     runtime_executed = bool(rt_res.get("runtime_executed"))
     body_html = ""
+    php_errors: list[dict[str, Any]] = [
+        dict(e) for e in (rt_res.get("php_errors") or ()) if isinstance(e, Mapping)
+    ]
     order_mutated = False
     order_mutations: list[dict[str, Any]] = []
     purchase_tracking_events = 0
     duplicate_purchase_events = 0
+    pricing_verified: bool | None = None
+    pricing_evidence: dict[str, Any] = {}
+    images_verified: bool | None = None
+    image_issues: list[str] = []
     sections_present = {
         "purchased_items": False,
         "estimated_delivery": False,
@@ -2430,7 +2727,6 @@ def render_order_confirmation_sandbox(
             issues.append("order_mutation_during_render")
             remediation_hints.append("Ta bort $order->save() / update_meta_data() från renderingen — tacksidan ska vara skrivskyddad.")
 
-        php_errors = [e for e in (rt_res.get("php_errors") or []) if isinstance(e, Mapping)]
         if php_errors:
             issues.append("php_runtime_error")
             remediation_hints.append(f"Åtgärda PHP-fel vid körning: {php_errors[0].get('message', '')[:120]}")
@@ -2440,11 +2736,17 @@ def render_order_confirmation_sandbox(
         if ty_runs:
             thankyou_hook_executed = any(int(h.get("callbacks_run") or 0) > 0 for h in ty_runs) or not has_classic_ty
             thankyou_order_id_ok = any(bool(h.get("has_order_id")) for h in ty_runs)
-            if not thankyou_order_id_ok:
+            if not thankyou_order_id_ok and not fixture.get("missing_order"):
                 issues.append("missing_thankyou_order_id_arg")
         elif has_classic_ty:
             thankyou_hook_executed = False
             issues.append("missing_woocommerce_thankyou_hook")
+
+        is_denied_scenario = bool(
+            fixture.get("valid_order_key") is False
+            or fixture.get("missing_order")
+            or fixture.get("wrong_customer")
+        )
 
         # Validate ACTUAL PHP output!
         inner_stripped = re.sub(
@@ -2453,7 +2755,9 @@ def render_order_confirmation_sandbox(
             body_html.strip(),
             flags=re.I | re.S,
         ).strip()
-        if not body_html.strip() or not inner_stripped:
+        if (not body_html.strip() or not inner_stripped) and not (
+            fixture.get("missing_order") or fixture.get("wrong_customer")
+        ):
             issues.append("empty_rendered_confirmation_output")
             remediation_hints.append("PHP-renderingen returnerade tomt innehåll — kontrollera tidig return, oladdad fil eller misslyckad hook-utskrift.")
 
@@ -2464,15 +2768,530 @@ def render_order_confirmation_sandbox(
         }
         _strict_order_truth = "order_reads" in rt_res
 
-        def _money_present(value: float) -> bool:
+        def _money_variants(value: float) -> set[str]:
+            us_fmt = f"{value:,.2f}"
+            eu_dot_comma = us_fmt.replace(",", "_").replace(".", ",").replace("_", ".")
+            eu_space_comma = us_fmt.replace(",", " ").replace(".", ",")
             cands = {
                 f"{value:.2f}",
-                f"{value:,.2f}",
-                f"{value:,.2f}".replace(",", " "),
+                f"{value:.2f}".replace(".", ","),
+                us_fmt,
+                us_fmt.replace(",", " "),
+                eu_dot_comma,
+                eu_space_comma,
                 f"{value:g}",
                 str(int(value)) if float(value).is_integer() else "",
             }
-            return any(c and c in body_html for c in cands)
+            return {c for c in cands if c}
+
+        def _money_present(value: float) -> bool:
+            return any(c in body_html for c in _money_variants(value))
+
+        def _value_in_text(value: float, text: str) -> bool:
+            return any(c in text for c in _money_variants(value))
+
+        _TOTAL_LABEL_RE = re.compile(
+            r"(totalt|total|order\s*total|grand\s*total|att\s*betala|belopp\s*att\s*betala|"
+            r"summa|slutsumma|totalsumma|inkl\.?\s*moms|including\s*tax|"
+            r"subtotal|delsumma|rabat|discount|frakt|shipping|moms|\btax\b|\bvat\b)",
+            re.I,
+        )
+        _GRAND_LABEL_RE = re.compile(
+            r"(?<!sub)(?<!del)totalt\b|(?<!sub)total\b(?!.*subtotal)|order\s*total|"
+            r"grand\s*total|att\s*betala|belopp\s*att\s*betala|slutsumma|totalsumma|"
+            r"\bi\s*alt\b|\bialt\b",
+            re.I,
+        )
+        _TOTAL_CLASS_RE = re.compile(
+            r"(order-total|order_total|cart-total|cart_total|wc-order-total|"
+            r"woocommerce-order-total|azom-ty-total|order-confirmation-total|azom-ty-totals)",
+            re.I,
+        )
+        _GRAND_CLASS_RE = re.compile(
+            r"(order-total|order_total|wc-order-total|woocommerce-order-total|"
+            r"azom-ty-total|order-confirmation-total|woocommerce-order-overview__total)",
+            re.I,
+        )
+
+        _VOID_HTML_TAGS: frozenset[str] = frozenset(
+            {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+        )
+        _IGNORE_TEXT_TAGS: frozenset[str] = frozenset({"script", "style", "template", "noscript", "head"})
+        _HIDDEN_CLASS_TOKENS: frozenset[str] = frozenset(
+            {"hidden", "sr-only", "screen-reader-text", "d-none", "visually-hidden", "is-hidden"}
+        )
+        _INLINE_HIDE_RE = re.compile(
+            r"(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?\s*(?:;|$)|"
+            r"font-size\s*:\s*0(?:px|em|rem)?\s*(?:;|$)|clip\s*:\s*rect\(\s*0)",
+            re.I,
+        )
+
+        def _extract_css_hidden_selectors(styles_text: str) -> tuple[set[str], set[str]]:
+            hidden_classes: set[str] = set()
+            hidden_ids: set[str] = set()
+            for sel, body in re.findall(r"([^{}]+)\{([^{}]+)\}", styles_text or "", flags=re.S):
+                if not _INLINE_HIDE_RE.search(body):
+                    continue
+                for cls_m in re.findall(r"\.([a-zA-Z0-9_-]+)", sel):
+                    hidden_classes.add(cls_m.lower())
+                for id_m in re.findall(r"#([a-zA-Z0-9_-]+)", sel):
+                    hidden_ids.add(id_m.lower())
+            return hidden_classes, hidden_ids
+
+        class _DomNode:
+            __slots__ = ("tag", "classes", "el_id", "data_currency", "is_hidden", "parts", "children", "has_img")
+
+            def __init__(
+                self,
+                tag: str,
+                *,
+                classes: set[str],
+                el_id: str,
+                data_currency: str,
+                is_hidden: bool,
+            ) -> None:
+                self.tag = tag
+                self.classes = classes
+                self.el_id = el_id
+                self.data_currency = data_currency
+                self.is_hidden = is_hidden
+                self.parts: list[str] = []
+                self.children: list[_DomNode] = []
+                self.has_img = False
+
+            def visible_text(self) -> str:
+                if self.is_hidden:
+                    return ""
+                chunks: list[str] = []
+                for p in self.parts:
+                    if p:
+                        chunks.append(p)
+                for ch in self.children:
+                    sub = ch.visible_text()
+                    if sub:
+                        chunks.append(sub)
+                return " ".join(" ".join(chunks).split()).strip()
+
+            def visible_segmented_text(self) -> str:
+                if self.is_hidden:
+                    return ""
+                chunks: list[str] = []
+                for p in self.parts:
+                    cleaned = " ".join(p.split()).strip()
+                    if cleaned:
+                        chunks.append(cleaned)
+                for ch in self.children:
+                    sub = ch.visible_segmented_text()
+                    if sub:
+                        chunks.append(sub)
+                if not chunks:
+                    return ""
+                _cur_cont = re.compile(r"^(?:[.,€$£]|(?:kr\.?|dkk|nok|sek|eur|usd|gbp)\b)", re.I)
+                _cur_prefix = re.compile(r"(?:[€$£]|(?:kr\.?|dkk|nok|sek|eur|usd|gbp))$", re.I)
+                out = chunks[0]
+                for part in chunks[1:]:
+                    sep = " " if (_cur_cont.match(part) or _cur_prefix.search(out)) else " | "
+                    out = f"{out}{sep}{part}"
+                return out.strip()
+
+            def hidden_text(self) -> str:
+                chunks: list[str] = []
+                if self.is_hidden:
+                    chunks.extend(p for p in self.parts if p)
+                for ch in self.children:
+                    if self.is_hidden:
+                        raw = ch.raw_text()
+                        if raw:
+                            chunks.append(raw)
+                    else:
+                        sub = ch.hidden_text()
+                        if sub:
+                            chunks.append(sub)
+                return " ".join(" ".join(chunks).split()).strip()
+
+            def raw_text(self) -> str:
+                chunks = [p for p in self.parts if p]
+                for ch in self.children:
+                    sub = ch.raw_text()
+                    if sub:
+                        chunks.append(sub)
+                return " ".join(" ".join(chunks).split()).strip()
+
+            def visible_currencies(self) -> list[str]:
+                if self.is_hidden:
+                    return []
+                out = [self.data_currency.upper()] if self.data_currency else []
+                for ch in self.children:
+                    out.extend(ch.visible_currencies())
+                return [c for c in out if c]
+
+        class _VisibleDomExtractor(HTMLParser):
+            def __init__(self, html_src: str) -> None:
+                super().__init__(convert_charrefs=True)
+                pre_styles = _extract_inline_style_blocks([html_src])
+                self.css_hidden_classes, self.css_hidden_ids = _extract_css_hidden_selectors(pre_styles)
+                self.root = _DomNode("root", classes=set(), el_id="", data_currency="", is_hidden=False)
+                self.stack: list[_DomNode] = [self.root]
+                self.all_nodes: list[_DomNode] = []
+                self.hidden_blocks: list[_DomNode] = []
+                self._ignore_depth = 0
+
+            def _make_node(self, tag: str, attrs: list[tuple[str, str | None]]) -> _DomNode:
+                attr_map = {str(k or "").lower(): str(v or "") for k, v in attrs}
+                classes = {c.strip().lower() for c in attr_map.get("class", "").split() if c.strip()}
+                el_id = attr_map.get("id", "").strip().lower()
+                style_val = attr_map.get("style", "")
+                parent_hidden = self.stack[-1].is_hidden
+                aria_hidden = attr_map.get("aria-hidden", "").strip().lower() == "true"
+                has_hidden_attr = "hidden" in attr_map
+                hidden_by_cls = bool(classes & (_HIDDEN_CLASS_TOKENS | self.css_hidden_classes))
+                hidden_by_id = bool(el_id and el_id in self.css_hidden_ids)
+                hidden_by_style = bool(style_val and _INLINE_HIDE_RE.search(style_val))
+                node_hidden = bool(
+                    parent_hidden
+                    or self._ignore_depth > 0
+                    or tag in _IGNORE_TEXT_TAGS
+                    or aria_hidden
+                    or has_hidden_attr
+                    or hidden_by_cls
+                    or hidden_by_id
+                    or hidden_by_style
+                )
+                return _DomNode(
+                    tag,
+                    classes=classes,
+                    el_id=el_id,
+                    data_currency=attr_map.get("data-currency", "").strip(),
+                    is_hidden=node_hidden,
+                )
+
+            def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                low_tag = str(tag or "").lower()
+                if low_tag in _IGNORE_TEXT_TAGS:
+                    self._ignore_depth += 1
+                node = self._make_node(low_tag, attrs)
+                if low_tag == "img" and not node.is_hidden:
+                    for anc in self.stack:
+                        anc.has_img = True
+                if low_tag in _VOID_HTML_TAGS:
+                    return
+                self.stack[-1].children.append(node)
+                self.stack.append(node)
+                self.all_nodes.append(node)
+                if node.is_hidden and node.tag not in _IGNORE_TEXT_TAGS:
+                    self.hidden_blocks.append(node)
+
+            def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                low_tag = str(tag or "").lower()
+                node = self._make_node(low_tag, attrs)
+                if low_tag == "img" and not node.is_hidden:
+                    for anc in self.stack:
+                        anc.has_img = True
+
+            def handle_endtag(self, tag: str) -> None:
+                low_tag = str(tag or "").lower()
+                if low_tag in _IGNORE_TEXT_TAGS and self._ignore_depth > 0:
+                    self._ignore_depth -= 1
+                if low_tag in _VOID_HTML_TAGS:
+                    return
+                for idx in range(len(self.stack) - 1, 0, -1):
+                    if self.stack[idx].tag == low_tag:
+                        del self.stack[idx:]
+                        break
+
+            def handle_data(self, data: str) -> None:
+                if self._ignore_depth > 0 or not data:
+                    return
+                self.stack[-1].parts.append(data)
+
+        _NON_MONEY_CLEANUP_RE = re.compile(
+            r"(?:"
+            r"\B#\d{2,}"
+            r"|\b\d{4}-\d{2}-\d{2}\b"
+            r"|\+\d[\d\s-]{6,}\d"
+            r"|\b\d{1,2}\.?\s*(?:jan|feb|mar|apr|maj|may|jun|jul|aug|sep|okt|oct|nov|dec|january|february|march|april|june|july|august|september|october|november|december|januar|februar|mars|april|juni|juli|august|oktober|desember)\s+\d{4}\b"
+            r")",
+            re.I,
+        )
+        _BARE_YEAR_RE = re.compile(
+            r"(?<![.,\d])(?:19|20)\d{2}(?![.,\d]|\s*(?:kr\.?|dkk|nok|sek|eur|usd|gbp|€|\$|£))",
+            re.I,
+        )
+        _MONEY_DECIMAL_OR_CUR_RE = re.compile(
+            r"(?:"
+            r"(?<!\d)\d{1,3}(?:[.\s\u00a0]\d{3})+[,.]\d{2}(?!\d)"
+            r"|(?<!\d)\d+[,.]\d{2}(?!\d)"
+            r"|(?:\b(?:dkk|nok|sek|eur|usd|gbp|kr\.?)|[€$£])\s*(?:\d{1,3}(?:[.\s\u00a0]\d{3})+(?:[,.]\d{2})?(?!\d)|\d+(?:[,.]\d{2})?(?!\d))"
+            r"|(?<!\d)(?:\d{1,3}(?:[.\s\u00a0]\d{3})+(?:[,.]\d{2})?|\d+(?:[,.]\d{2})?)(?!\d)\s*(?:kr\.?\b|(?:dkk|nok|sek|eur|usd|gbp)\b|[€$£])"
+            r"|(?<!\d)\d{1,3}(?:[.\s\u00a0]\d{3})+(?![\d.,])"
+            r")",
+            re.I,
+        )
+        _MONEY_WITH_INT_RE = re.compile(
+            r"(?:"
+            r"(?<!\d)\d{1,3}(?:[.\s\u00a0]\d{3})+[,.]\d{2}(?!\d)"
+            r"|(?<!\d)\d+[,.]\d{2}(?!\d)"
+            r"|(?<!\d)\d{1,3}(?:[.\s\u00a0]\d{3})+(?![\d.,])"
+            r"|(?<!\d)\d+(?!\d)"
+            r")",
+        )
+
+        def _parse_money_to_cents(raw_num: str) -> int | None:
+            s = re.sub(r"[^\d.,]", "", str(raw_num or "").replace("\u00a0", " "))
+            if not s:
+                return None
+            try:
+                if "," in s and "." in s:
+                    if s.rfind(",") > s.rfind("."):
+                        s = s.replace(".", "").replace(",", ".")
+                    else:
+                        s = s.replace(",", "")
+                elif "," in s:
+                    parts = s.split(",")
+                    if len(parts) == 2 and len(parts[1]) == 2:
+                        s = f"{parts[0]}.{parts[1]}"
+                    else:
+                        s = s.replace(",", "")
+                elif "." in s:
+                    parts = s.split(".")
+                    if not (len(parts) == 2 and len(parts[1]) <= 2):
+                        s = s.replace(".", "")
+                dec = Decimal(s)
+                if not dec.is_finite():
+                    return None
+                return int((dec * Decimal("100")).to_integral_value())
+            except (InvalidOperation, ValueError):
+                return None
+
+        def _extract_money_cents(text: str, *, allow_bare_integers: bool = False) -> list[int]:
+            cleaned = _NON_MONEY_CLEANUP_RE.sub(" ", str(text or "").replace("\u00a0", " "))
+            cleaned = _BARE_YEAR_RE.sub(" ", cleaned)
+            pat = _MONEY_WITH_INT_RE if allow_bare_integers else _MONEY_DECIMAL_OR_CUR_RE
+            out: list[int] = []
+            for m in pat.finditer(cleaned):
+                cents = _parse_money_to_cents(m.group(0))
+                if cents is not None and cents > 0:
+                    out.append(cents)
+            return out
+
+        def _currency_family(code_or_sym: str) -> str:
+            tok = str(code_or_sym or "").strip().lower().rstrip(".")
+            if tok in {"nok", "sek", "dkk", "kr"}:
+                return "nordic_kr" if tok == "kr" else tok
+            if tok in {"eur", "€"}:
+                return "eur"
+            if tok in {"usd", "$"}:
+                return "usd"
+            if tok in {"gbp", "£"}:
+                return "gbp"
+            return tok
+
+        def _text_explicit_currencies(text: str, data_currencies: Sequence[str] = ()) -> set[str]:
+            found: set[str] = {_currency_family(dc) for dc in data_currencies if dc}
+            for m in re.finditer(r"(?:\b(DKK|NOK|SEK|EUR|USD|GBP|kr\.?)|([€$£]))", text or "", flags=re.I):
+                tok = m.group(1) or m.group(2) or ""
+                if tok:
+                    found.add(_currency_family(tok))
+            return found
+
+        def _currency_matches(expected_cur: str, found_tokens: set[str]) -> bool:
+            if not expected_cur or not found_tokens:
+                return True
+            exp = _currency_family(expected_cur)
+            for tok in found_tokens:
+                if tok == "nordic_kr" and exp in {"dkk", "nok", "sek"}:
+                    continue
+                if tok != exp:
+                    return False
+            return True
+
+        def _build_dom(html: str) -> _VisibleDomExtractor:
+            parser = _VisibleDomExtractor(html)
+            parser.feed(html or "")
+            parser.close()
+            return parser
+
+        def _split_row_chunks(html: str) -> list[str]:
+            return [
+                chunk[:2000]
+                for chunk in re.split(
+                    r"(?i)(?=<(tr|li|div|p|tfoot|span|strong|td|th|dd|dt)[^>]*>)", html
+                )
+                if chunk and len(chunk) >= 8
+            ]
+
+        def _total_scoped_blocks(html: str) -> list[str]:
+            dom = _build_dom(html)
+            blocks: list[str] = []
+            for node in dom.all_nodes:
+                if node.is_hidden:
+                    continue
+                vtxt = node.visible_text()
+                if vtxt and (_TOTAL_LABEL_RE.search(vtxt) or _TOTAL_CLASS_RE.search(" ".join(node.classes))):
+                    blocks.append(vtxt[:2000])
+            return blocks
+
+        def _grand_total_nodes(dom: _VisibleDomExtractor) -> tuple[list[_DomNode], int]:
+            candidates: list[_DomNode] = []
+            hidden_count = 0
+            for hb in dom.hidden_blocks:
+                htxt = hb.hidden_text()
+                if htxt and (
+                    (_GRAND_LABEL_RE.search(htxt) or any(_GRAND_CLASS_RE.search(c) for c in hb.classes))
+                    and _extract_money_cents(htxt, allow_bare_integers=True)
+                ):
+                    hidden_count += 1
+            row_tags = {"tr", "li", "p", "div", "section", "dd", "strong", "span", "td"}
+            matched_with_money: list[_DomNode] = []
+            for node in dom.all_nodes:
+                if node.is_hidden or node.tag not in row_tags:
+                    continue
+                vtxt = node.visible_text()
+                if not vtxt:
+                    continue
+                has_cls = any(_GRAND_CLASS_RE.search(c) for c in node.classes)
+                has_lbl = bool(_GRAND_LABEL_RE.search(vtxt))
+                if not (has_cls or has_lbl):
+                    continue
+                if _extract_money_cents(node.visible_segmented_text(), allow_bare_integers=True):
+                    matched_with_money.append(node)
+            matched_ids = {id(n) for n in matched_with_money}
+
+            def _has_matching_descendant(parent: _DomNode) -> bool:
+                for ch in parent.children:
+                    if id(ch) in matched_ids or _has_matching_descendant(ch):
+                        return True
+                return False
+
+            for node in matched_with_money:
+                if not _has_matching_descendant(node):
+                    candidates.append(node)
+            return candidates, hidden_count
+
+        def _scoped_total_check(
+            expected: float, html: str, *, currency: str = ""
+        ) -> tuple[bool, str, dict[str, Any]]:
+            exp_cents = int((Decimal(str(round(expected, 2))) * Decimal("100")).to_integral_value())
+            dom = _build_dom(html)
+            grand_nodes, hidden_ignored = _grand_total_nodes(dom)
+            meta: dict[str, Any] = {
+                "expected_total_cents": exp_cents,
+                "observed_visible_totals_cents": [],
+                "hidden_total_ignored_count": hidden_ignored,
+                "currency_ok": True,
+                "dom_visibility_checked": True,
+            }
+            if not grand_nodes:
+                return False, "totals_block_missing", meta
+
+            observed_cents: list[int] = []
+            currency_ok = True
+            for node in grand_nodes:
+                vtxt = node.visible_text()
+                seg_txt = node.visible_segmented_text()
+                # Check strict amounts first (with decimals/currency/thousands) then fallback bare integers inside row.
+                row_cents = _extract_money_cents(seg_txt, allow_bare_integers=False)
+                if not row_cents:
+                    row_cents = _extract_money_cents(seg_txt, allow_bare_integers=True)
+                observed_cents.extend(row_cents)
+                cur_tokens = _text_explicit_currencies(vtxt, node.visible_currencies())
+                if not _currency_matches(currency, cur_tokens):
+                    currency_ok = False
+            meta["observed_visible_totals_cents"] = observed_cents
+            meta["currency_ok"] = currency_ok
+
+            if not observed_cents:
+                return False, "totals_not_in_scoped_total_block", meta
+            if not currency_ok:
+                return False, "currency_mismatch", meta
+
+            matching = [c for c in observed_cents if abs(c - exp_cents) <= 1]
+            conflicting = [c for c in observed_cents if abs(c - exp_cents) > 1]
+            if not matching:
+                return False, "totals_not_in_scoped_total_block", meta
+            if conflicting:
+                return False, "conflicting_total_in_total_block", meta
+            return True, "", meta
+
+        _BREAKDOWN_LABELS: dict[str, re.Pattern[str]] = {
+            "discount": re.compile(r"(rabat|discount|coupon|kupong)", re.I),
+            "shipping": re.compile(r"(frakt|fragt|shipping|porto)", re.I),
+            "tax": re.compile(r"(moms|\btax\b|\bvat\b|mva)", re.I),
+        }
+
+        def _breakdown_amount_ok(kind: str, expected: float, html: str, *, currency: str = "") -> bool:
+            if expected <= 0:
+                return True
+            exp_cents = int((Decimal(str(round(expected, 2))) * Decimal("100")).to_integral_value())
+            dom = _build_dom(html)
+            pattern = _BREAKDOWN_LABELS.get(kind)
+            row_tags = {"tr", "li", "p", "div", "span", "dd"}
+            for node in dom.all_nodes:
+                if node.is_hidden or node.tag not in row_tags:
+                    continue
+                vtxt = node.visible_text()
+                if not vtxt:
+                    continue
+                if pattern is not None and not pattern.search(vtxt):
+                    continue
+                row_cents = _extract_money_cents(node.visible_segmented_text(), allow_bare_integers=True)
+                if any(abs(c - exp_cents) <= 1 for c in row_cents):
+                    cur_tokens = _text_explicit_currencies(vtxt, node.visible_currencies())
+                    if _currency_matches(currency, cur_tokens):
+                        return True
+            # Fallback to visible totals container when label wording differs (e.g. "Delivery")
+            for node in dom.all_nodes:
+                if node.is_hidden or not any(_TOTAL_CLASS_RE.search(c) for c in node.classes):
+                    continue
+                seg_txt = node.visible_segmented_text()
+                if any(abs(c - exp_cents) <= 1 for c in _extract_money_cents(seg_txt, allow_bare_integers=True)):
+                    return True
+            return False
+
+        def _line_item_scoped_ok(
+            item: Mapping[str, Any], html: str, *, currency: str = ""
+        ) -> tuple[bool, str]:
+            name = str(item.get("name") or "").strip()
+            amount = float(item.get("line_total") or item.get("unit_price") or 0.0)
+            if not name or amount <= 0:
+                return True, ""
+            exp_cents = int((Decimal(str(round(amount, 2))) * Decimal("100")).to_integral_value())
+            qty = max(1, int(item.get("quantity") or 1))
+            dom = _build_dom(html)
+            full_vis = dom.root.visible_text()
+            if name not in full_vis:
+                return False, f"line_item_name_missing:{item.get('sku') or item.get('product_id') or 'item'}"
+            row_tags = {"tr", "li", "div", "p", "section"}
+            matching_rows = [
+                n
+                for n in dom.all_nodes
+                if not n.is_hidden and n.tag in row_tags and name in n.visible_text()
+            ]
+            # Prefer innermost row containing the line item name + amount
+            matching_ids = {id(n) for n in matching_rows}
+            minimal_rows = [
+                n
+                for n in matching_rows
+                if not any(
+                    id(ch) in matching_ids
+                    or any(id(desc) in matching_ids for desc in ch.children)
+                    for ch in n.children
+                )
+            ]
+            for row in (minimal_rows or matching_rows):
+                rtxt = row.visible_text()
+                seg_txt = row.visible_segmented_text()
+                qty_cleaned = re.sub(r"(?:×|\bx)\s*\d+\b", " | ", seg_txt, flags=re.I)
+                cents = _extract_money_cents(qty_cleaned, allow_bare_integers=False)
+                if not cents:
+                    cents = _extract_money_cents(qty_cleaned, allow_bare_integers=True)
+                if any(abs(c - exp_cents) <= 1 for c in cents):
+                    if qty > 1 and not re.search(rf"\b{qty}\b|×\s*{qty}|x\s*{qty}", rtxt, re.I):
+                        continue
+                    cur_tokens = _text_explicit_currencies(rtxt, row.visible_currencies())
+                    if _currency_matches(currency, cur_tokens):
+                        return True, ""
+            return False, f"line_item_total_missing:{item.get('sku') or item.get('product_id') or 'item'}"
 
         def _norm_text(s: str) -> str:
             return " ".join(
@@ -2490,8 +3309,8 @@ def render_order_confirmation_sandbox(
                 issues.append("reload_not_idempotent")
                 remediation_hints.append("Tacksidan renderade olika HTML vid omladdning — gör renderingen idempotent.")
 
-        # On invalid order key / missing order, ensure no order data is leaked
-        if fixture.get("valid_order_key") is False or fixture.get("missing_order"):
+        # On invalid order key / missing order / wrong logged-in customer, ensure no order data is leaked
+        if is_denied_scenario:
             leaked_item = any(
                 str(it.get("name") or "") in body_html
                 for it in (fixture.get("line_items") or [])
@@ -2510,14 +3329,25 @@ def render_order_confirmation_sandbox(
                 for tok in _leak_tokens
             )
             if leaked:
-                issues.append("invalid_order_key_pii_exposed")
-                remediation_hints.append("Skydda tacksidan med $order->key_is_valid() så inga order-/kunddetaljer visas vid ogiltig nyckel.")
-            if _strict_order_truth and php_blobs and "key_is_valid" not in _read_ops:
-                issues.append("invalid_order_key_guard_not_executed")
-                remediation_hints.append("Renderingen anropade aldrig $order->key_is_valid() — statisk HTML utan nyckelkontroll nekas.")
+                if fixture.get("wrong_customer"):
+                    issues.append("wrong_customer_order_exposed")
+                    remediation_hints.append("Kontrollera $order->get_customer_id() === get_current_user_id() innan orderdetaljer visas för inloggad kund.")
+                else:
+                    issues.append("invalid_order_key_pii_exposed")
+                    remediation_hints.append("Skydda tacksidan med $order->key_is_valid() så inga order-/kunddetaljer visas vid ogiltig nyckel.")
+            if fixture.get("valid_order_key") is False and not fixture.get("missing_order"):
+                if _strict_order_truth and php_blobs and not (_read_ops & {"key_is_valid", "get_order_key"}):
+                    issues.append("invalid_order_key_guard_not_executed")
+                    remediation_hints.append("Renderingen anropade aldrig $order->key_is_valid() / get_order_key() — statisk HTML utan nyckelkontroll nekas.")
+            if fixture.get("wrong_customer"):
+                if _strict_order_truth and php_blobs and not (_read_ops & {"get_customer_id", "get_user_id"}):
+                    issues.append("customer_ownership_guard_not_executed")
+                    remediation_hints.append("Renderingen kontrollerade aldrig orderägaren ($order->get_customer_id()).")
+            if 'data-conversion-state="paid"' in body_html:
+                issues.append("paid_conversion_emitted_for_unpaid_order")
         elif order_st in {"failed", "cancelled", "refunded"}:
             if not re.search(
-                r"failed|misslyck|feilet|feilende|avbrutt|betalning.*miss|payment.*fail|fullf[øo]rt|pr[øo]v igjen|kunde inte|kunne ikke|inte bekr|ikke bekreft|betalningen|betalingen",
+                r"failed|misslyck|mislykk|feilet|feilende|fejlet|avbrutt|annulleret|betalning.*miss|betaling.*mislykk|payment.*fail|fullf[øo]rt|gennemf[øo]rt|pr[øo]v ig(?:j)?en|kunde inte|kunne ikke|inte bekr|ikke bekreft|betalningen|betalingen",
                 body_html,
                 re.I,
             ):
@@ -2605,11 +3435,20 @@ def render_order_confirmation_sandbox(
                         (_delivery_frag and _delivery_frag in _norm_html)
                         or (_ship_frag and _ship_frag in _norm_html)
                         or (
-                            re.search(r"delivery|levering|leverans|frakt|virkedag", body_html, re.I)
-                            and any(
-                                tok in _norm_html
-                                for tok in (_delivery_frag + " " + _ship_frag).split()
-                                if len(tok) >= 5
+                            re.search(r"delivery|levering|leverans|frakt|virkedag|hverdag|vardag", body_html, re.I)
+                            and (
+                                any(
+                                    tok in _norm_html
+                                    for tok in (_delivery_frag + " " + _ship_frag).split()
+                                    if len(tok) >= 5
+                                )
+                                or bool(
+                                    re.search(
+                                        r"\b\d+\s*[–-]\s*\d+\s*(?:hverdage?|virkedage?r?|vardagar?|dage?r?|business\s+days?)\b",
+                                        body_html,
+                                        re.I,
+                                    )
+                                )
                             )
                         )
                     ),
@@ -2669,18 +3508,122 @@ def render_order_confirmation_sandbox(
         elif is_paid and fixture.get("valid_order_key", True) and not issues:
             purchase_tracking_events = 1
 
-        # Also validate missing sections against ACTUAL rendered output for paid/normal orders
-        if fixture.get("valid_order_key", True) and order_st not in {"failed", "cancelled", "refunded"}:
+        # Also validate missing sections & pricing/image fidelity against ACTUAL rendered output for paid/normal orders
+        if not is_denied_scenario and order_st not in {"failed", "cancelled", "refunded"}:
             missing_sections = [k for k, present in sections_present.items() if not present]
             if require_all_sections and missing_sections:
                 issues.append(f"missing_sections:{','.join(missing_sections)}")
                 remediation_hints.append(f"Faktisk PHP-utdata saknar sektioner: {', '.join(missing_sections)}.")
+            _fitems_chk = [it for it in (fixture.get("line_items") or ()) if isinstance(it, Mapping)]
+            _cur_str = str(fixture.get("currency") or "")
+            _pricing_evidence: dict[str, Any] = {
+                "totals_consistent": bool(totals_consistent),
+                "scoped": True,
+                "line_items": [],
+                "totals_block_found": False,
+            }
+            _core_or_block_rendered = bool(
+                rt_res.get("woo_core_order_details_rendered") or rt_res.get("executed_blocks")
+            )
+            _has_template = bool(has_classic_ty or has_block_ty or _core_or_block_rendered)
+            _vis_dom = _build_dom(body_html)
+            _grand_nodes_pre, _ = _grand_total_nodes(_vis_dom)
+            _grand_present = bool(_grand_nodes_pre)
+            _skip_pricing = not _has_template and not _grand_present
+            if _skip_pricing:
+                # Hook-only workspace without pricing rendering: Woo core/theme
+                # owns totals in production, so sandbox cannot verify pricing.
+                # Defer to staging instead of failing the workspace for prices
+                # outside its control. Template workspaces are always strict,
+                # as is any workspace whose output contains a grand-total block.
+                pricing_verified = None
+                pricing_evidence = {
+                    "reason": "hook_only_no_pricing_rendered",
+                    "scoped": True,
+                    "totals_consistent": bool(totals_consistent),
+                    "has_template": False,
+                }
+            else:
+                _item_prices_ok = True
+                for _it in _fitems_chk:
+                    _ok, _code = _line_item_scoped_ok(_it, body_html, currency=_cur_str)
+                    _pricing_evidence["line_items"].append(
+                        {
+                            "sku": str(_it.get("sku") or _it.get("product_id") or ""),
+                            "name_present": _code.startswith("line_item_total_missing") or _ok,
+                            "amount_scoped_ok": bool(_ok),
+                            "issue": "" if _ok else _code,
+                        }
+                    )
+                    if not _ok:
+                        _item_prices_ok = False
+                        issues.append(_code)
+                        remediation_hints.append(
+                            "Rendera varje orderrad med produktnamn, antal och radsumma i samma synliga block."
+                        )
+                _expected_total = float(fixture.get("total") or 0.0)
+                _grand_total_ok, _grand_code, _grand_meta = _scoped_total_check(
+                    _expected_total, body_html, currency=_cur_str
+                )
+                _pricing_evidence["totals_block_found"] = _grand_code != "totals_block_missing"
+                _pricing_evidence["grand_total_scoped_ok"] = bool(_grand_total_ok)
+                _pricing_evidence["grand_total_issue"] = "" if _grand_total_ok else _grand_code
+                _pricing_evidence["expected_total"] = _expected_total
+                _pricing_evidence.update(_grand_meta)
+                if not _grand_total_ok:
+                    issues.append(_grand_code or "totals_mismatch")
+                    remediation_hints.append(
+                        "Rendera totalsumman synligt i ett märkt totalblock (t.ex. Totalt/order-total) utan dolda eller motstridiga belopp."
+                    )
+                _disc_val = float(fixture.get("discount_total") or 0.0)
+                _ship_val = float(fixture.get("shipping_total") or 0.0)
+                _tax_val = float(fixture.get("tax_total") or 0.0)
+                _disc_ok = _breakdown_amount_ok("discount", _disc_val, body_html, currency=_cur_str)
+                _ship_ok = _breakdown_amount_ok("shipping", _ship_val, body_html, currency=_cur_str)
+                _tax_ok = _breakdown_amount_ok("tax", _tax_val, body_html, currency=_cur_str)
+                _pricing_evidence.update(
+                    {
+                        "discount_scoped_ok": bool(_disc_ok),
+                        "shipping_scoped_ok": bool(_ship_ok),
+                        "tax_scoped_ok": bool(_tax_ok),
+                    }
+                )
+                if not _disc_ok:
+                    issues.append("discount_total_not_rendered")
+                if not _ship_ok:
+                    issues.append("shipping_total_not_rendered")
+                if not _tax_ok:
+                    issues.append("tax_total_not_rendered")
+                pricing_verified = bool(
+                    totals_consistent and _item_prices_ok and _grand_total_ok and _disc_ok and _ship_ok and _tax_ok
+                )
+                if not totals_consistent:
+                    _pricing_evidence["issue"] = "order_totals_mismatch"
+                pricing_evidence = dict(_pricing_evidence)
+            if _fitems_chk:
+                if fixture.get("missing_image") or any(
+                    not str(it.get("image_url") or "").strip() and int(it.get("image_id") or 0) <= 0
+                    for it in _fitems_chk
+                ):
+                    images_verified = False
+                    image_issues.append("missing_product_image_data")
+                else:
+                    expected_urls = [str(it.get("image_url") or "").strip() for it in _fitems_chk if str(it.get("image_url") or "").strip()]
+                    images_verified = bool("<img" in body_html.lower() and (not expected_urls or all(u in body_html for u in expected_urls)))
+                    if not images_verified:
+                        image_issues.append("product_images_not_rendered")
         else:
             missing_sections = []
     else:
         # Static precheck ONLY — NEVER pretend PHP rendered HTML!
         evidence_class = "static_precheck"
-        remediation_hints.append("PHP-sandlåda (AZOM_WP_SANDBOX=1) kördes inte — endast statisk förkontroll utförd.")
+        if rt_res.get("availability") == "error":
+            err_msg = str(rt_res.get("stderr_excerpt") or rt_res.get("reason") or "php_runtime_error")[:200]
+            issues.append("php_runtime_error")
+            php_errors.append({"severity": "E_ERROR", "message": err_msg, "file": "", "line": 0})
+            remediation_hints.append(f"PHP-körning avbröts med fel: {err_msg}")
+        else:
+            remediation_hints.append("PHP-sandlåda (AZOM_WP_SANDBOX=1) kördes inte — endast statisk förkontroll utförd.")
         if rt_res.get("reason") == "sandbox_policy_violation":
             issues.append("sandbox_policy_violation")
             remediation_hints.append(
@@ -2713,7 +3656,8 @@ def render_order_confirmation_sandbox(
         ]
         if require_all_sections and missing_sections:
             issues.append(f"missing_sections:{','.join(missing_sections)}")
-        issues.append("runtime_unavailable")
+        if rt_res.get("availability") != "error":
+            issues.append("runtime_unavailable")
 
     pii_leaks = detect_pii_kinds(body_html) if body_html else []
     if pii_leaks:
@@ -2819,6 +3763,15 @@ def render_order_confirmation_sandbox(
         "sections_present": sections_present,
         "missing_sections": missing_sections,
         "mobile_responsive_ok": not any("mobile" in i or "fixed_width" in i for i in issues),
+        "pricing_verified": pricing_verified,
+        "pricing_evidence": pricing_evidence,
+        "images_verified": images_verified,
+        "image_issues": image_issues,
+        "currency": str(fixture.get("currency") or "NOK"),
+        "locale": str(fixture.get("locale") or "nb_NO"),
+        "php_errors": php_errors[:10],
+        "static_findings": static_findings[:20],
+        "inherited_static_findings": inherited_static_findings[:20],
         "pii_leaks": pii_leaks,
         "issues": issues,
         "remediation_hints": remediation_hints,
@@ -2840,19 +3793,25 @@ def run_purchase_flow_matrix(
     require_all_sections: bool = False,
     runtime_executor: Any = None,
     allow_static_only: bool = False,
+    file_sources: Mapping[str, str] | None = None,
+    include_extended: bool = False,
 ) -> dict[str, Any]:
     """Execute the isolated 10-scenario synthetic WooCommerce purchase-flow suite."""
     if scenarios is None:
         chosen = list(ALL_PURCHASE_FLOW_SCENARIOS)
+        if include_extended:
+            chosen.extend(sc for sc in EXTENDED_PURCHASE_FLOW_SCENARIOS if sc not in chosen)
     else:
         chosen = []
         for raw_sc in scenarios:
             low = str(raw_sc or "").strip().lower().replace("-", "_")
             if low == "all":
                 chosen = list(ALL_PURCHASE_FLOW_SCENARIOS)
+                if include_extended:
+                    chosen.extend(sc for sc in EXTENDED_PURCHASE_FLOW_SCENARIOS if sc not in chosen)
                 break
             mapped = _SCENARIO_ALIASES.get(low, low)
-            if mapped not in (*ALL_PURCHASE_FLOW_SCENARIOS, "missing_order"):
+            if mapped not in (*ALL_PURCHASE_FLOW_SCENARIOS, *EXTENDED_PURCHASE_FLOW_SCENARIOS):
                 raise ValueError(f"Unsupported scenario: {raw_sc!r}")
             if mapped not in chosen:
                 chosen.append(mapped)
@@ -2862,6 +3821,8 @@ def run_purchase_flow_matrix(
     scenario_results: list[dict[str, Any]] = []
     failed_scenarios: list[str] = []
     hints: list[str] = []
+    php_errors_all: list[dict[str, Any]] = []
+    seen_php_err_keys: set[tuple[str, str, int]] = set()
     any_runtime = False
     all_runtime = True
     all_static_ok = True
@@ -2881,6 +3842,7 @@ def run_purchase_flow_matrix(
             runtime_executor=runtime_executor,
             catalog_products=catalog_items,
             allow_static_only=allow_static_only,
+            file_sources=file_sources,
         )
         if res.get("runtime_executed"):
             any_runtime = True
@@ -2888,6 +3850,12 @@ def run_purchase_flow_matrix(
             all_runtime = False
         if not res.get("static_precheck_passed"):
             all_static_ok = False
+        for err in res.get("php_errors") or ():
+            if isinstance(err, Mapping):
+                ek = (str(err.get("message") or ""), str(err.get("file") or ""), int(err.get("line") or 0))
+                if ek not in seen_php_err_keys:
+                    seen_php_err_keys.add(ek)
+                    php_errors_all.append(dict(err))
         row = {k: v for k, v in res.items() if k != "rendered_html"}
         scenario_results.append(row)
         if not res["passed"]:
@@ -2986,6 +3954,16 @@ def run_purchase_flow_matrix(
         if not runtime_verified
         else ("passed" if (all_passed and assertions_executed > 0) else ("partial" if is_diagnostic_subset and all_passed else "failed"))
     )
+    root_cause_token = ""
+    if php_errors_all:
+        first_msg = str(php_errors_all[0].get("message") or "php_runtime_error")
+        root_cause_token = f"php_runtime_error:{first_msg[:96]}"
+    elif failed_scenarios:
+        first_fail_row = next((r for r in scenario_results if not r.get("passed")), {})
+        first_issues = [str(i) for i in (first_fail_row.get("issues") or ()) if str(i).strip()]
+        root_cause_token = first_issues[0] if first_issues else failed_scenarios[0]
+    elif exec_status != "passed":
+        root_cause_token = exec_status
     shared = build_shared_evidence_record(
         surface="purchase_flow",
         renderer=str(scenario_results[0].get("renderer") or "classic") if scenario_results else "classic",
@@ -2997,7 +3975,7 @@ def run_purchase_flow_matrix(
         assertions=all_assertions,
         assertions_executed=assertions_executed,
         coverage={"scenario_coverage_ratio": f"{passed_required}/{len(ALL_PURCHASE_FLOW_SCENARIOS)}", "guide_isolation_verified": guide_isolation_verified},
-        failure_class="" if exec_status == "passed" else (failed_scenarios[0] if failed_scenarios else exec_status),
+        failure_class="" if exec_status == "passed" else root_cause_token,
     )
     out = {
         "ok": True,
@@ -3019,6 +3997,11 @@ def run_purchase_flow_matrix(
         "total_count": len(chosen),
         "failed_scenarios": failed_scenarios,
         "scenario_results": scenario_results,
+        "php_errors": php_errors_all[:10],
+        "root_cause": root_cause_token,
+        "reason": root_cause_token,
+        "currency": str(currency or "NOK").strip().upper()[:6],
+        "locale": str(locale or "nb_NO").strip()[:16],
         "remediation_hints": hints,
         "disarmed_side_effects": {"payments": True, "emails": True, "live_tracking": True},
     }
@@ -3729,6 +4712,7 @@ __all__ = [
     "build_hook_extension_php",
     "build_shared_evidence_record",
     "build_synthetic_order_fixture",
+    "canonicalize_render_engine",
     "classify_product_edit_layers",
     "compare_rendered_stages",
     "detect_global_scope_components",

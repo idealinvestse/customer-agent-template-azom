@@ -43,6 +43,27 @@ def resolve_php_binary(*, runtime_dir: Path | None = None) -> str | None:
     return shutil_mod.which("php")
 
 
+def probe_php_version(php_bin: str) -> str:
+    """Return PHP_VERSION string from a resolved PHP binary, or empty string on error."""
+    if not str(php_bin or "").strip():
+        return ""
+    try:
+        proc = subprocess.run(
+            [str(php_bin), "-r", "echo PHP_VERSION;"],
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            env=probe_subprocess_env(),
+        )
+        if proc.returncode == 0:
+            return str(proc.stdout or "").strip()[:32]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
 def run_php_lint(
     files: list[tuple[str, str]],
     artifact_dir: Path | None = None,

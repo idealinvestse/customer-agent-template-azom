@@ -6,8 +6,11 @@ previews to ``review.preview_coordinator``, and HITL deploys to ``review.deploy`
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import difflib
+import hashlib
+import json
 from collections.abc import Callable, Iterator
 from datetime import datetime
 from pathlib import Path
@@ -69,6 +72,8 @@ from ecom_ops.wp_ops.review.workspace_io import (
     ReviewError,
     VerifiedPlugin,
     VerifiedTheme,
+    _prune_empty_dirs,
+    _resolve_work_target,
     copy_research_dir,
     iter_files,
     new_plan_id,
@@ -93,6 +98,66 @@ from ecom_ops.wp_ops.review.workspace_ops import (
     theme_json_work,
     work_diff,
 )
+from ecom_ops.wp_ops.store import atomic_write_text
+
+_LAST_AGENT_EDIT_MAX_BYTES = 256 * 1024
+
+
+def _write_last_agent_edit_snapshot(
+    root: Path,
+    *,
+    action: str,
+    actor: str,
+    before_work_sha256: str,
+    after_work_sha256: str,
+    pre_files: dict[str, bytes],
+    post_files: dict[str, bytes],
+) -> None:
+    """Persist a bounded per-edit undo snapshot under ``artifacts/last_agent_edit.json``."""
+    snap_path = root / "artifacts" / "last_agent_edit.json"
+    snap_path.parent.mkdir(parents=True, exist_ok=True)
+    touched: list[dict[str, Any]] = []
+    total_bytes = 0
+    oversized = False
+    for rel in sorted(set(pre_files) | set(post_files)):
+        old_b = pre_files.get(rel)
+        new_b = post_files.get(rel)
+        if old_b == new_b:
+            continue
+        if old_b is None:
+            touched.append(
+                {
+                    "path": rel,
+                    "existed": False,
+                    "content_b64": "",
+                    "sha256": "",
+                }
+            )
+            continue
+        total_bytes += len(old_b)
+        if total_bytes > _LAST_AGENT_EDIT_MAX_BYTES:
+            oversized = True
+            break
+        touched.append(
+            {
+                "path": rel,
+                "existed": True,
+                "content_b64": base64.b64encode(old_b).decode("ascii"),
+                "sha256": hashlib.sha256(old_b).hexdigest(),
+            }
+        )
+    payload: dict[str, Any] = {
+        "version": 1,
+        "action": str(action),
+        "actor": str(actor),
+        "before_work_sha256": before_work_sha256,
+        "after_work_sha256": after_work_sha256,
+        "rolled_back": False,
+        "rollback_available": not oversized and bool(touched),
+        "reason": "snapshot_exceeds_256kib" if oversized else ("" if touched else "no_changes"),
+        "touched_files": [] if oversized else touched,
+    }
+    atomic_write_text(snap_path, json.dumps(payload, ensure_ascii=False, indent=2))
 
 
 def _redact_pii_text(txt: str) -> str:
@@ -617,6 +682,8 @@ class ReviewPlans:
             assert plan is not None
             try:
                 root = workspace_root(self.data_dir, site_id, plan_id)
+                pre_files = dict(iter_files(root / "work"))
+                before_work_sha = tree_hash(root / "work")
                 outcome, err = mutate(plan, root)
             except ReviewError as exc:
                 return _fail(exc.error_class, str(exc) if use_str_error else exc.error_class)
@@ -626,6 +693,19 @@ class ReviewPlans:
             did_refresh = should_refresh(outcome) if should_refresh is not None else True
             if did_refresh:
                 plan = self._refresh_locked(plan, actor=actor)
+                if (
+                    action != "wp_review_last_edit_rollback"
+                    and str(plan.get("work_sha256") or "") != before_work_sha
+                ):
+                    _write_last_agent_edit_snapshot(
+                        root,
+                        action=action,
+                        actor=actor,
+                        before_work_sha256=before_work_sha,
+                        after_work_sha256=str(plan.get("work_sha256") or ""),
+                        pre_files=pre_files,
+                        post_files=dict(iter_files(root / "work")),
+                    )
         if did_refresh or audit_on_noop:
             self._audit(actor, plan, action, True, **outcome.get("audit", {}))
         return _ok(
@@ -1942,6 +2022,124 @@ class ReviewPlans:
             site_id=site_id,
             status="rolled_back",
             restore="not_called",
+        )
+
+    def rollback_last_sandbox_edit(
+        self,
+        site_id: str,
+        plan_id: str,
+        *,
+        expected_work_sha256: str,
+        actor: str,
+    ) -> WpOpsResult:
+        """Undo only the files touched by the most recent agent sandbox edit."""
+        denied = self._need(
+            actor,
+            Permission.WP_OPS_OPERATE,
+            action="wp_review_last_edit_rollback",
+        )
+        if denied is not None:
+            return denied
+        clean_expected = str(expected_work_sha256 or "").strip().lower()
+        with self._locks(site_id, plan_id):
+            plan, blocked = self._load_editable_locked(site_id, plan_id)
+            if blocked is not None:
+                return blocked
+            assert plan is not None
+            root = workspace_root(self.data_dir, site_id, plan_id)
+            snap_path = root / "artifacts" / "last_agent_edit.json"
+            if snap_path.is_symlink() or not snap_path.is_file():
+                return _fail("SnapshotUnavailable", "Ingen återställningspunkt för senaste redigeringen.")
+            try:
+                snapshot = json.loads(snap_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, UnicodeError):
+                return _fail("SnapshotUnavailable", "Återställningspunkten kunde inte läsas.")
+            if not isinstance(snapshot, dict) or snapshot.get("rolled_back") is True:
+                return _fail("SnapshotUnavailable", "Senaste redigeringen är redan återställd.")
+            if snapshot.get("rollback_available") is not True:
+                reason = str(snapshot.get("reason") or "snapshot_unavailable")
+                return _fail("SnapshotUnavailable", reason)
+
+            current_work_sha = tree_hash(root / "work")
+            snap_after_sha = str(snapshot.get("after_work_sha256") or "").strip().lower()
+            if (
+                not clean_expected
+                or current_work_sha != clean_expected
+                or snap_after_sha != clean_expected
+            ):
+                return _fail(
+                    "RevisionStale",
+                    "Arbetsytan har ändrats sedan den senaste redigeringen.",
+                    current_work_sha256=current_work_sha,
+                    expected_work_sha256=clean_expected,
+                )
+
+            raw_touched = snapshot.get("touched_files")
+            if not isinstance(raw_touched, list) or not raw_touched:
+                return _fail("SnapshotUnavailable", "Inga ändrade filer finns registrerade i återställningspunkten.")
+
+            validated_ops: list[tuple[str, bool, bytes | None]] = []
+            for entry in raw_touched:
+                if not isinstance(entry, dict):
+                    return _fail("SnapshotUnavailable", "Ogiltig filpost i återställningspunkten.")
+                rel = str(entry.get("path") or "").strip()
+                existed = bool(entry.get("existed"))
+                if not rel:
+                    return _fail("SnapshotUnavailable", "Tom filsökväg i återställningspunkten.")
+                if not existed:
+                    validated_ops.append((rel, False, None))
+                    continue
+                b64 = entry.get("content_b64")
+                expected_file_sha = str(entry.get("sha256") or "").strip().lower()
+                if not isinstance(b64, str) or len(expected_file_sha) != 64:
+                    return _fail("SnapshotUnavailable", "Ogiltig innehållssignatur i återställningspunkten.")
+                try:
+                    raw_bytes = base64.b64decode(b64.encode("ascii"), validate=True)
+                except Exception:
+                    return _fail("SnapshotUnavailable", "Kunde inte avkoda återställningsdata.")
+                if hashlib.sha256(raw_bytes).hexdigest() != expected_file_sha:
+                    return _fail("SnapshotUnavailable", "Kontrollsumma för återställningsfil stämmer inte.")
+                validated_ops.append((rel, True, raw_bytes))
+
+            try:
+                for rel, existed, raw_bytes in validated_ops:
+                    if not existed:
+                        work_dir, dest, clean_rel = _resolve_work_target(root, rel)
+                        if dest.is_symlink():
+                            raise ReviewError("PathRejected")
+                        if dest.is_file():
+                            dest.unlink()
+                            _prune_empty_dirs(work_dir, clean_rel.split("/"))
+                    else:
+                        assert raw_bytes is not None
+                        place_work_file(root, rel, raw_bytes)
+                plan = self._refresh_locked(plan, actor=actor)
+            except ReviewError as exc:
+                return _fail(exc.error_class, exc.error_class)
+
+            snapshot["rolled_back"] = True
+            snapshot["rolled_back_at"] = self._now().isoformat()
+            snapshot["rolled_back_work_sha256"] = str(plan.get("work_sha256") or "")
+            atomic_write_text(snap_path, json.dumps(snapshot, ensure_ascii=False, indent=2))
+            restored_files = [rel for rel, _ex, _b in validated_ops]
+
+        self._audit(
+            actor,
+            plan,
+            "wp_review_last_edit_rollback",
+            True,
+            restored_files=restored_files,
+            before_work_sha256=snapshot.get("before_work_sha256"),
+        )
+        return _ok(
+            "Senaste sandlådeändringen återställdes.",
+            plan_id=plan_id,
+            site_id=site_id,
+            status=plan["status"],
+            work_sha256=plan["work_sha256"],
+            base_sha256=plan["base_sha256"],
+            before_work_sha256=snapshot.get("before_work_sha256"),
+            restored_files=restored_files,
         )
 
     def extend(self, site_id: str, plan_id: str, *, actor: str) -> WpOpsResult:

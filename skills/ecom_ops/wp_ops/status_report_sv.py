@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -378,8 +378,67 @@ def format_status_pages_sv(report: Mapping[str, Any], *, max_chars: int = 900) -
     return pages
 
 
+def format_autonomous_mission_progress_sv(
+    *,
+    plan_id: str,
+    site_id: str,
+    steps: Sequence[Mapping[str, Any]] = (),
+    diagnosis: Mapping[str, Any] | None = None,
+    verified_progress_count: int = 0,
+    last_known_good_sha: str = "",
+    repair_note: str = "",
+) -> dict[str, Any]:
+    """Build sanitized Swedish autonomous mission checklist & repair summary for Telegram cards."""
+    step_list = [dict(s) for s in (steps or ()) if isinstance(s, Mapping)]
+    total = len(step_list)
+    passed = sum(1 for s in step_list if str(s.get("state") or "") == "passed")
+    failed = [str(s.get("step_id") or "") for s in step_list if str(s.get("state") or "") == "failed"]
+    blocked = [str(s.get("step_id") or "") for s in step_list if str(s.get("state") or "") == "blocked"]
+
+    diag = dict(diagnosis or {})
+    clean_repair = _clean_text(
+        repair_note or diag.get("repair_hypothesis") or diag.get("recommended_strategy") or "",
+        max_len=140,
+    )
+    if blocked:
+        badge = "blockerad"
+    elif failed:
+        badge = "självläker"
+    elif total > 0 and passed == total:
+        badge = "verifierad"
+    else:
+        badge = "pågår"
+
+    checklist_line = (
+        f"Checklista {plan_id} ({site_id}): {passed}/{total} steg klara"
+        if total > 0
+        else f"Uppdrag {plan_id} ({site_id})"
+    )
+    if verified_progress_count > 0:
+        checklist_line += f" · verifierade framsteg: {int(verified_progress_count)}"
+    if last_known_good_sha:
+        checklist_line += f" · senast kända godkända: {str(last_known_good_sha)[:8]}"
+
+    summary_sv = checklist_line if not clean_repair else f"{checklist_line}\nNästa åtgärd: {clean_repair}"
+    return {
+        "plan_id": _clean_text(plan_id, max_len=24),
+        "site_id": _clean_text(site_id, max_len=48),
+        "passed_steps": passed,
+        "total_steps": total,
+        "failed_steps": failed[:8],
+        "blocked_steps": blocked[:8],
+        "verified_progress_count": max(0, int(verified_progress_count or 0)),
+        "last_known_good_sha": str(last_known_good_sha or "")[:16],
+        "status_badge": badge,
+        "repair_note": clean_repair,
+        "checklist_summary": _clean_text(checklist_line, max_len=160),
+        "summary_sv": _clean_text(summary_sv, max_len=280),
+    }
+
+
 __all__ = [
     "MISSION_STATUS_STATES",
     "build_mission_status_report_sv",
+    "format_autonomous_mission_progress_sv",
     "format_status_pages_sv",
 ]

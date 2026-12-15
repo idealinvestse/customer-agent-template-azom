@@ -488,6 +488,10 @@ def handle_workspace_product_edit(
                 "type": "boolean",
                 "description": "Tillåt uttrycklig nedgradering från publish till draft vid uppdatering (standard false).",
             },
+            "design_reference_only": {
+                "type": "boolean",
+                "description": "Om true sparas sidutkastet endast som visuell designreferens i artifacts/design_reference.json och inkluderas aldrig i staging/prod-deploy.",
+            },
         },
         "required": ["plan_id", "slug", "title", "body_html"],
         "additionalProperties": False,
@@ -737,6 +741,125 @@ def handle_workspace_page_draft(
         err = error_payload("FileTooLarge")
         err["hint"] = "Sammanlagd page_draft.json överskrider 64 KiB; korta ned body_html eller page_css."
         return ToolOutput(err, site_id)
+
+    plan_row: dict[str, Any] | None = None
+    with __import__("contextlib").suppress(Exception):
+        plan_row = ops.get(plan_id, site_id=site_id)
+    has_dynamic_contract = False
+    has_dynamic_woo_code = False
+    if isinstance(plan_row, dict) and isinstance(plan_row.get("mission_contract"), dict):
+        mc_obj = plan_row["mission_contract"]
+        if not mc_obj.get("legacy_reconstructed"):
+            mc_ttype = str(mc_obj.get("target_type") or "").strip().lower()
+            has_dynamic_contract = mc_ttype in {"thankyou_page", "checkout", "cart", "single_product"}
+    try:
+        from ecom_ops.wp_ops.mission_contract import is_dynamic_woo_code_file
+        from ecom_ops.wp_ops.review.workspace_io import tree_hash, workspace_root
+        from ecom_ops.wp_ops.store import atomic_write_text
+
+        ws_root_obj = workspace_root(tools.service.data_dir, site_id, plan_id)
+        work_dir_obj = ws_root_obj / "work"
+        base_dir_obj = ws_root_obj / "base"
+        if work_dir_obj.is_dir():
+            for fp in sorted(work_dir_obj.rglob("*")):
+                if fp.is_symlink() or not fp.is_file():
+                    continue
+                rel_fp = fp.relative_to(work_dir_obj).as_posix()
+                base_fp = base_dir_obj / rel_fp
+                try:
+                    cur_bytes = fp.read_bytes()
+                    if base_fp.is_file() and not base_fp.is_symlink() and base_fp.read_bytes() == cur_bytes:
+                        continue
+                    txt_fp = cur_bytes.decode("utf-8", errors="ignore") if b"\x00" not in cur_bytes else ""
+                except OSError:
+                    continue
+                if is_dynamic_woo_code_file(rel_fp, txt_fp):
+                    has_dynamic_woo_code = True
+                    break
+    except ReviewError:
+        ws_root_obj = None
+
+    raw_design_ref = arguments.get("design_reference_only")
+    if raw_design_ref is not None and type(raw_design_ref) is not bool:
+        err = error_payload("InvalidToolArguments")
+        err["hint"] = "design_reference_only måste vara true eller false."
+        return ToolOutput(err, site_id)
+    route_to_design_ref = bool(raw_design_ref) or has_dynamic_contract or has_dynamic_woo_code
+
+    if route_to_design_ref and ws_root_obj is not None and isinstance(plan_row, dict):
+        fresh_err = ops._fresh(plan_row) if hasattr(ops, "_fresh") else None
+        if fresh_err is not None:
+            return tools._file_result(fresh_err, site_id)
+        art_dir = ws_root_obj / "artifacts"
+        if art_dir.is_symlink():
+            return ToolOutput(error_payload("PathRejected"), site_id)
+        art_dir.mkdir(parents=True, exist_ok=True)
+        dest = art_dir / "design_reference.json"
+        if dest.is_symlink():
+            return ToolOutput(error_payload("PathRejected"), site_id)
+        design_payload = {
+            **draft_obj,
+            "design_reference_only": True,
+            "deliverable": False,
+        }
+        atomic_write_text(dest, json.dumps(design_payload, ensure_ascii=False, indent=2) + "\n")
+        cur_work_sha = tree_hash(ws_root_obj / "work")
+        cur_base_sha = tree_hash(ws_root_obj / "base")
+        draft_summary = {
+            "slug": slug,
+            "title": title,
+            "page_type": raw_type,
+            "shell_path": shell_path,
+            "template_file": template_file,
+            "target_mode": target_mode,
+            "synthetic_data": True,
+            "design_reference_only": True,
+        }
+        if target_page_id is not None:
+            draft_summary["target_page_id"] = target_page_id
+        readiness = staging_push_readiness(
+            tools.service,
+            site_model,
+            site_lookup=getattr(tools, "_site_model", None),
+        )
+        ref_out: dict[str, Any] = {
+            "ok": True,
+            "status": "design_reference_saved",
+            "plan_id": plan_id,
+            "site_id": site_id,
+            "path": "artifacts/design_reference.json",
+            "design_reference_only": True,
+            "deliverable": False,
+            "page_draft_saved": False,
+            "page_draft": draft_summary,
+            "target_mode": target_mode,
+            "focus_selector": clean_focus,
+            "work_sha256": cur_work_sha,
+            "base_sha256": cur_base_sha,
+            "risk": str(plan_row.get("risk") or "low"),
+            "staging_ready": bool(readiness.get("staging_ready")),
+            "staging_deploy_enabled": bool(readiness.get("staging_deploy_enabled")),
+            "staging_mirror_state": str(readiness.get("staging_mirror_state") or ""),
+            "review_path": f"/wp/{site_id}/reviews/{plan_id}",
+            "login_required": True,
+            "synthetic_data": True,
+            "contains_real_pii": False,
+            "executed": False,
+            "live_calls": False,
+            "recommended_dynamic_tools": [
+                "wc_inspect_checkout_flow",
+                "wp_resolve_render_context",
+                "wp_workspace_block_template",
+                "wp_workspace_hook_extension",
+                "wc_test_purchase_flow",
+            ],
+            "note": (
+                "Sparad som visuell designreferens i artifacts/design_reference.json (ej deployerbar page_draft.json). "
+                "Kör wp_preview_page(plan_id=...) för visuell förhandsvisning, men bygg den riktiga dynamiska "
+                "WooCommerce-tacksidan via wp_workspace_block_template / wp_workspace_hook_extension + wc_test_purchase_flow."
+            ),
+        }
+        return ToolOutput(ref_out, site_id=site_id)
 
     write_res = upsert_workspace_json(
         ops,

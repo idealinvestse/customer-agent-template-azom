@@ -437,6 +437,17 @@ def _finalize_vertical_run(
                 rows.append(run_job(job, kind, prepared.work_files, risk))
         elif job == "egress_probe":
             rows.append(egress_row)
+        elif job == "wpcs_php":
+            rows.append(
+                run_job(
+                    job,
+                    kind,
+                    prepared.work_files,
+                    risk,
+                    artifact_dir=prepared.artifact_dir,
+                    runtime_dir=getattr(prepared, "resolved_runtime", None),
+                )
+            )
         else:
             rows.append(run_job(job, kind, prepared.work_files, risk, artifact_dir=prepared.artifact_dir))
 

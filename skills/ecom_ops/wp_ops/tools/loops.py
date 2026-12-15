@@ -243,16 +243,11 @@ def _resolve_safe_workspace_image(raw_path: Any) -> Path | None:
         except OSError:
             return None
     try:
-        from ecom_ops.model_router.base import MAX_MULTIMODAL_IMAGE_BYTES, detect_image_format
+        from ecom_ops.model_router.base import MAX_MULTIMODAL_IMAGE_BYTES, validate_image_path
 
-        size = resolved.stat().st_size
-        if size <= 0 or size > MAX_MULTIMODAL_IMAGE_BYTES:
-            return None
-        head = resolved.read_bytes()[:16]
-        if detect_image_format(head) is None:
-            return None
+        validate_image_path(resolved, max_bytes=MAX_MULTIMODAL_IMAGE_BYTES)
         return resolved
-    except OSError:
+    except (ValueError, OSError):
         return None
 
 
@@ -352,6 +347,8 @@ def _execute_with_timeout(
     if timeout_s is None:
         try:
             return fn(), False
+        except TimeoutError:
+            return _timeout_error_output(tool_name, timeout_s=0.0, site_id=site_id), True
         except Exception:
             return ToolOutput(error_payload("ToolFailed"), site_id=site_id), False
     executor = ThreadPoolExecutor(max_workers=1)
@@ -658,6 +655,17 @@ def _file_loop_policy(profile: str = "wp_file") -> LoopPolicy:
     )
 
 
+def _fn_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    """Return True if ``fn`` accepts keyword argument ``kwarg`` or ``**kwargs``."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if kwarg in params:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 class _PhaseCompleter:
     """Promotes a file-tool turn from the router profile to the deep code profile once."""
 
@@ -667,12 +675,48 @@ class _PhaseCompleter:
         complete_deep: Completer | None,
         on_phase_change: Callable[[dict[str, Any]], None] | None,
         complete_final: Completer | None = None,
+        on_visual_check_open: Callable[[], None] | None = None,
     ) -> None:
         self._complete = complete
         self._complete_deep = complete_deep
         self._complete_final = complete_final
         self._on_phase_change = on_phase_change
+        self._on_visual_check_open = on_visual_check_open
         self.in_deep_phase = False
+
+    def _wrap_image_safe(self, fn: Completer) -> Completer:
+        def _run(messages: list[dict[str, Any]]) -> tuple[str, float]:
+            from ecom_ops.model_router.base import sanitize_messages_images
+            from ecom_ops.model_router.errors import ModelConfigError
+
+            cleaned_msgs, dropped_imgs = sanitize_messages_images(messages)
+            if dropped_imgs and self._on_visual_check_open is not None:
+                self._on_visual_check_open()
+            try:
+                return fn(cleaned_msgs)
+            except ModelConfigError as exc:
+                if str(getattr(exc, "code", "") or "") != "invalid_image":
+                    raise
+                if self._on_visual_check_open is not None:
+                    self._on_visual_check_open()
+                text_only_msgs: list[dict[str, Any]] = []
+                for msg in cleaned_msgs:
+                    if not isinstance(msg, dict):
+                        continue
+                    item = {k: v for k, v in msg.items() if k != "images"}
+                    content = item.get("content")
+                    if isinstance(content, list):
+                        new_parts = []
+                        for part in content:
+                            if isinstance(part, dict) and part.get("type") in {"image_url", "input_image"}:
+                                new_parts.append({"type": "text", "text": "[bild otillgänglig — textläge]"})
+                            else:
+                                new_parts.append(part)
+                        item["content"] = new_parts
+                    text_only_msgs.append(item)
+                return fn(text_only_msgs)
+
+        return _run
 
     def select(
         self,
@@ -706,6 +750,24 @@ class _PhaseCompleter:
                 except Exception as exc:
                     logger.debug("on_phase_change callback failed: %s", type(exc).__name__)
         return self._complete_deep if self.in_deep_phase else self._complete
+
+    def select_safe(
+        self,
+        last_tool_name: str = "",
+        *,
+        reads: int = 0,
+        calls: int = 0,
+        is_final: bool = False,
+    ) -> Completer:
+        """Select phase completer and wrap it with single-turn image fallback protection."""
+        return self._wrap_image_safe(
+            self.select(
+                last_tool_name,
+                reads=reads,
+                calls=calls,
+                is_final=is_final,
+            )
+        )
 
 
 def _apply_steers(
@@ -920,7 +982,7 @@ def _finish_file_on_budget(
         }
     )
     try:
-        final, cost = phase_completer.select(
+        final, cost = phase_completer.select_safe(
             reads=builder.budget.reads,
             calls=builder.budget.calls,
             is_final=True,
@@ -1121,6 +1183,8 @@ def _execute_file_tool_step(
     cache_hit_out: list[bool] | None = None,
     timed_out_out: list[bool] | None = None,
     on_tool_executed: Callable[[str, dict[str, Any]], None] | None = None,
+    bound_plan_id: str | None = None,
+    reconcile_timeout_fn: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> tuple[ToolOutput, float]:
     """Authorize, optionally serve from within-turn cache, execute with bounded timeout, and account for one file tool."""
     if name != "wp_playbook":
@@ -1187,21 +1251,45 @@ def _execute_file_tool_step(
             cache_hit_out.append(True)
     else:
         started = _monotonic()
+        def _invoke_single_tool() -> ToolOutput:
+            kw: dict[str, Any] = {
+                "actor": actor,
+                "sticky_site_id": safe_site,
+                "channel": channel,
+                "conversation_id": conversation_id,
+            }
+            if bound_plan_id and _fn_accepts_kwarg(loop_tools.execute, "bound_plan_id"):
+                kw["bound_plan_id"] = bound_plan_id
+            return loop_tools.execute(name, arguments, **kw)
+
         output, timed_out = _execute_with_timeout(
-            lambda: loop_tools.execute(
-                name,
-                arguments,
-                actor=actor,
-                sticky_site_id=safe_site,
-                channel=channel,
-                conversation_id=conversation_id,
-            ),
+            _invoke_single_tool,
             timeout_s=timeout_s,
             site_id=safe_site,
             tool_name=name,
         )
         elapsed = max(0.0, _monotonic() - started)
+        if timed_out and name in READ_ONLY_TOOLS and (timeout_s is None or timeout_s >= 2.0):
+            retry_started = _monotonic()
+            retry_output, retry_timed_out = _execute_with_timeout(
+                _invoke_single_tool,
+                timeout_s=timeout_s,
+                site_id=safe_site,
+                tool_name=name,
+            )
+            elapsed += max(0.0, _monotonic() - retry_started)
+            output = retry_output
+            timed_out = retry_timed_out
+        elif timed_out and name not in READ_ONLY_TOOLS:
+            err_to = dict(output.data)
+            err_to["hint"] = (
+                f"Verktyget {name} fick timeout. Kör inte skrivningen blint igen — "
+                "kontrollera först med wp_workspace_status eller work_sha256 om ändringar eller artefakter redan sparats."
+            )
+            output = ToolOutput(err_to, site_id=output.site_id)
         if timed_out:
+            if reconcile_timeout_fn is not None:
+                reconcile_timeout_fn(name, arguments)
             if loop_state is not None:
                 loop_state.timeout_count += 1
             if timed_out_out is not None:
@@ -1461,7 +1549,13 @@ def run_bounded_file_tool_loop(
         read_files=loop_state.read_files,
         discovery_notes=loop_state.discovery_notes,
     )
-    phase_completer = _PhaseCompleter(complete, complete_deep, on_phase_change, complete_final=complete_final)
+    phase_completer = _PhaseCompleter(
+        complete,
+        complete_deep,
+        on_phase_change,
+        complete_final=complete_final,
+        on_visual_check_open=lambda: setattr(builder, "visual_check_open", True),
+    )
     next_content = content
     malformed_retries = 0
     verify_nudge_sent = False
@@ -1469,9 +1563,14 @@ def run_bounded_file_tool_loop(
     prev_streak_tool = ""
     same_tool_streak = 0
     last_strategy_hint = ""
+    rollback_steering_note = ""
     step_retries: dict[int, int] = {}
     loop_state.active_planners = controller.planners
     unavailable_runtime_reasons: list[str] = []
+    prior_failure_cause_by_plan: dict[str, str] = {}
+    edit_base_cause_by_plan: dict[str, str] = {}
+    edited_work_sha_by_plan: dict[str, str] = {}
+    auto_rolled_back_shas: set[tuple[str, str]] = set()
 
     def _sync_mission_state(
         plan_id: str | None,
@@ -1563,6 +1662,113 @@ def run_bounded_file_tool_loop(
             return outcome
         return None
 
+    def _single_active_plan_id() -> str | None:
+        pids = [p for p in builder.review_meta.plan_ids if REVIEW_PLAN_RE.fullmatch(p)]
+        if len(pids) == 1:
+            return pids[0]
+        if len(pids) == 0 and controller.active_plan_id and REVIEW_PLAN_RE.fullmatch(controller.active_plan_id):
+            return controller.active_plan_id
+        return None
+
+    def _reconcile_timeout_artifacts(tool_name: str = "", args: Mapping[str, Any] | None = None) -> None:
+        raw_pid = (args or {}).get("plan_id") or _single_active_plan_id() or controller.active_plan_id or ""
+        clean_pid = str(raw_pid).strip().lower()
+        if not clean_pid or not REVIEW_PLAN_RE.fullmatch(clean_pid):
+            return
+        eff_site = str(
+            (args or {}).get("site_id") or builder.safe_site_id or memory.get("site_id") or ""
+        ).strip().lower()
+        if not validate_downstream_identifiers(site_id=eff_site, plan_id=clean_pid):
+            return
+        ws_root, plan_row = _infer_plan_ws_root(loop_tools, eff_site, clean_pid)
+        planner = loop_state.active_planners.get(clean_pid)
+        if ws_root is None or planner is None:
+            return
+        prev_sha = str(loop_state.plan_work_shas.get(clean_pid) or "").strip().lower()
+        cur_sha = str((plan_row or {}).get("work_sha256") or prev_sha or "").strip().lower()
+        if cur_sha and validate_downstream_identifiers(work_sha256=cur_sha):
+            loop_state.plan_work_shas[clean_pid] = cur_sha
+        is_mutating_timeout = bool(
+            tool_name
+            and tool_name != "resume_reconcile"
+            and (tool_name in WORKSPACE_MUTATING_TOOLS or tool_name not in READ_ONLY_TOOLS)
+        )
+        if is_mutating_timeout:
+            if cur_sha and prev_sha and cur_sha != prev_sha:
+                loop_state.invalidate_plan(clean_pid)
+                loop_state.plan_work_shas[clean_pid] = cur_sha
+                loop_state.reconciliation_state = "reconciled"
+                amb = loop_state.ambiguous_write_targets.get(clean_pid)
+                if isinstance(amb, set):
+                    amb.discard(tool_name)
+                    if not amb:
+                        loop_state.ambiguous_write_targets.pop(clean_pid, None)
+            else:
+                loop_state.reconciliation_state = "ambiguous_write"
+                loop_state.ambiguous_write_targets.setdefault(clean_pid, set()).add(tool_name)
+        elif not loop_state.reconciliation_state:
+            loop_state.reconciliation_state = "reconciled"
+        try:
+            planner.reconcile(work_sha256=cur_sha)
+            planner.save()
+        except (OSError, RuntimeError, ValueError) as exc:
+            loop_state.reconciliation_state = "reconcile_failed"
+            loop_state.reconcile_error = type(exc).__name__
+            logger.debug("Timeout artifact reconcile failed for %s (%s)", clean_pid, type(exc).__name__)
+        builder.reconciliation_state = loop_state.reconciliation_state
+
+    def _sync_blocker_to_builder() -> None:
+        active_pid = _single_active_plan_id() or controller.active_plan_id or ""
+        planner = loop_state.active_planners.get(active_pid) if active_pid else None
+        if planner is None and loop_state.active_planners:
+            planner = next(reversed(list(loop_state.active_planners.values())), None)
+        if loop_state.reconciliation_state:
+            builder.reconciliation_state = loop_state.reconciliation_state
+        if planner is not None:
+            try:
+                planner.next_guidance(
+                    actor=actor or "agent",
+                    site_id=builder.safe_site_id or getattr(planner, "site_id", None),
+                    phase=dynamic.phase if dynamic is not None else "verification",
+                    remaining_calls=max(0, builder.budget.effective_max_calls - builder.budget.calls),
+                )
+            except (OSError, RuntimeError, ValueError) as exc:
+                loop_state.reconciliation_state = "reconcile_failed"
+                loop_state.reconcile_error = type(exc).__name__
+                builder.reconciliation_state = "reconcile_failed"
+                logger.debug("Planner guidance sync failed for %s (%s)", active_pid, type(exc).__name__)
+            p_blocker = getattr(planner, "blocked_decision", None)
+            if isinstance(p_blocker, dict) and p_blocker.get("blocked"):
+                builder.blocker_decision = dict(p_blocker)
+                if not builder.non_retryable_blocker and p_blocker.get("reason_code"):
+                    builder.non_retryable_blocker = str(p_blocker["reason_code"])
+                return
+        if loop_state.reconciliation_state == "reconcile_failed":
+            builder.non_retryable_blocker = builder.non_retryable_blocker or "reconcile_failed"
+            builder.blocker_decision = {
+                "blocked": True,
+                "blocker_kind": "reconcile_failed",
+                "reason_code": "reconcile_failed",
+                "reason_sv": (
+                    "Avstämning efter timeout/omstart misslyckades "
+                    f"({loop_state.reconcile_error or 'StateError'}). Kontrollera arbetsytan innan fler ändringar."
+                ),
+                "work_sha256": loop_state.plan_work_shas.get(active_pid, ""),
+                "retryable": False,
+                "next_allowed_action": "show_diagnosis",
+            }
+            return
+        reason = non_retryable_blocker_seen or builder.non_retryable_blocker
+        if reason:
+            builder.blocker_decision = {
+                "blocked": True,
+                "blocker_kind": "environment_missing",
+                "reason_code": str(reason),
+                "work_sha256": loop_state.plan_work_shas.get(active_pid, ""),
+                "retryable": False,
+                "next_allowed_action": "rerun_missing_checks",
+            }
+
     # Reconcile resumed plans before executing the first call so completed disk writes are preserved.
     initial_plan = str(
         (task_scratchpad.get("plan_id") if isinstance(task_scratchpad, dict) else "")
@@ -1582,6 +1788,7 @@ def run_bounded_file_tool_loop(
         _sync_mission_state(initial_plan, site=init_site)
         if initial_plan in loop_state.active_planners:
             controller.active_plan_id = initial_plan
+        _reconcile_timeout_artifacts("resume_reconcile", {"plan_id": initial_plan, "site_id": init_site})
     clarify_rejections = 0
     read_budget_rejections = 0
     server_blocker_seen = False
@@ -1739,14 +1946,36 @@ def run_bounded_file_tool_loop(
         controller.emit_budget_extension(ext)
         return True
 
+    def _can_continue_on_verified_progress() -> bool:
+        if loop_state.reconciliation_state in {"ambiguous_write", "reconcile_failed"}:
+            return False
+        if non_retryable_blocker_seen or dynamic.breaker_tripped is not None:
+            return False
+        if loop_state.verified_progress_bonus_used >= 2:
+            return False
+        hard_cap = min(FILE_LOOP_HARD_MAX_CALLS, dynamic.hard_max_calls or FILE_LOOP_HARD_MAX_CALLS)
+        if builder.budget.calls >= hard_cap:
+            return False
+        if builder.budget.tool_seconds > builder.budget.effective_max_seconds:
+            return False
+        if _sync_wall_elapsed() > builder.budget.effective_max_wall_seconds:
+            return False
+        for pl in loop_state.active_planners.values():
+            if getattr(pl, "blocked_decision", None):
+                continue
+            if int(getattr(pl, "verified_progress_count", 0) or 0) > 0 and not pl.is_mission_complete():
+                return True
+        return False
+
     def _partial(stop_reason: str, reason: str | None = None, exc: Exception | None = None) -> ToolLoopResult:
+        _sync_blocker_to_builder()
         if controller.draft_site:
             builder.site_id = controller.draft_site
         elif not builder.site_id and stop_reason != "cancelled":
             reason = "Ange vilken WordPress-sajt uppgiften gäller." + (f" {reason}" if reason else "")
         if builder.review_stage_plan_id in dynamic.unmet_mission_plans:
             builder.review_stage_plan_id = None
-        text = controller.partial(reason)
+        text = controller.partial(reason, blocker_decision=builder.blocker_decision)
         return builder.build(
             True, format_file_results_sv(builder.results, text),
             append_review_notice=True, stop_reason=stop_reason, model_error=exc is not None, exc=exc,
@@ -1760,6 +1989,7 @@ def run_bounded_file_tool_loop(
         stop_reason_override: str | None = None,
         emit_status: bool = True,
     ) -> ToolLoopResult:
+        _sync_blocker_to_builder()
         if builder.review_stage_plan_id in dynamic.unmet_mission_plans:
             builder.review_stage_plan_id = None
         fb_reason = reason
@@ -1769,7 +1999,11 @@ def run_bounded_file_tool_loop(
                 builder.site_id = controller.draft_site
             elif not builder.site_id:
                 fb_reason = "Ange vilken WordPress-sajt uppgiften gäller." + (f" {reason}" if reason else "")
-            fb_reason = controller.partial(fb_reason, emit_status=emit_status and not is_breaker)
+            fb_reason = controller.partial(
+                fb_reason,
+                emit_status=emit_status and not is_breaker,
+                blocker_decision=builder.blocker_decision,
+            )
         return _finish_file_on_budget(
             builder=builder,
             messages=messages,
@@ -1840,7 +2074,7 @@ def run_bounded_file_tool_loop(
                 builder=builder,
                 messages=messages,
                 next_content=next_content,
-                completer=phase_completer.select(reads=builder.budget.reads, calls=builder.budget.calls),
+                completer=phase_completer.select_safe(reads=builder.budget.reads, calls=builder.budget.calls),
                 on_progress=on_progress,
                 step_prefix=policy.step_prefix,
                 error_formatter=format_file_results_sv,
@@ -1854,7 +2088,7 @@ def run_bounded_file_tool_loop(
         return steered, revised, error
 
     def _record_post_tool(cname: str, cargs: dict[str, Any], output: ToolOutput) -> None:
-        nonlocal last_tool_name, prev_streak_tool, same_tool_streak, last_strategy_hint, server_blocker_seen, non_retryable_blocker_seen
+        nonlocal last_tool_name, prev_streak_tool, same_tool_streak, last_strategy_hint, rollback_steering_note, server_blocker_seen, non_retryable_blocker_seen
         builder.update_from_output(cname, output, track_stage_plans=True)
         if getattr(dynamic, "non_retryable_blocker", None):
             non_retryable_blocker_seen = str(dynamic.non_retryable_blocker)
@@ -1897,6 +2131,12 @@ def run_bounded_file_tool_loop(
         ok_flag = output.data.get("ok") is True
         if ok_flag:
             loop_state.record_completed(cname)
+            if cname in {"wp_workspace_status", "wp_workspace_read_file", "wp_workspace_diff", "wp_workspace_list_files"}:
+                chk_pid = str(output.data.get("plan_id") or cargs.get("plan_id") or controller.active_plan_id or "").strip().lower()
+                if chk_pid and chk_pid in loop_state.ambiguous_write_targets:
+                    loop_state.ambiguous_write_targets.pop(chk_pid, None)
+                    loop_state.reconciliation_state = "reconciled"
+                    builder.reconciliation_state = "reconciled"
             if on_tool_executed is not None and isinstance(output.data, dict):
                 try:
                     on_tool_executed(cname, dict(output.data))
@@ -1928,6 +2168,22 @@ def run_bounded_file_tool_loop(
                     loop_state.patched_plan_id = mut_plan
                     loop_state.preview_ran = False
                     loop_state.checks_ran = False
+                    mut_sha = str(output.data.get("work_sha256") or "").strip().lower()
+                    if mut_sha:
+                        prior_c = prior_failure_cause_by_plan.get(mut_plan, "")
+                        if not prior_c and mut_plan in loop_state.active_planners:
+                            planner_obj = loop_state.active_planners.get(mut_plan)
+                            if planner_obj is not None:
+                                prior_c = next(
+                                    (
+                                        str(s.get("last_failure_signature") or "")
+                                        for s in getattr(planner_obj, "steps", ())
+                                        if s.get("last_failure_signature")
+                                    ),
+                                    "",
+                                )
+                        edit_base_cause_by_plan[mut_plan] = prior_c
+                        edited_work_sha_by_plan[mut_plan] = mut_sha
         elif ok_flag and cname == "wp_workspace_run_checks":
             loop_state.checks_ran = True
             if output.attachments:
@@ -1965,6 +2221,136 @@ def run_bounded_file_tool_loop(
             data=output.data,
             site=output.site_id or builder.safe_site_id,
         )
+        if (
+            sync_pid
+            and isinstance(sync_outcome, dict)
+            and not sync_outcome.get("effective_pass")
+            and cname not in WORKSPACE_MUTATING_TOOLS
+        ):
+            verdict_d = output.data.get("verdict") if isinstance(output.data.get("verdict"), dict) else {}
+            cur_cause = str(
+                verdict_d.get("failure_class")
+                or sync_outcome.get("failure_signature")
+                or output.data.get("error_class")
+                or ""
+            ).strip()
+            raw_issues = output.data.get("issues") if isinstance(output.data.get("issues"), list) else []
+            has_php_err = bool(output.data.get("php_errors")) or any(
+                tok in cur_cause.lower() for tok in ("php_runtime_error", "syntax_error", "php_syntax")
+            ) or any(
+                str(it or "").strip().lower() in {"php_runtime_error", "syntax_error"}
+                for it in raw_issues
+            )
+            cur_work_sha = str(
+                output.data.get("work_sha256") or loop_state.plan_work_shas.get(sync_pid) or ""
+            ).strip().lower()
+            expected_edit_sha = edited_work_sha_by_plan.get(sync_pid, "")
+            prior_cause = edit_base_cause_by_plan.get(sync_pid, "")
+            prior_was_php = any(
+                tok in prior_cause.lower() for tok in ("php_runtime_error", "syntax_error", "php_syntax")
+            )
+            is_new_php_regression = has_php_err and bool(prior_cause) and not prior_was_php
+            is_repeated_cap = (
+                bool(sync_outcome.get("repair_cap_reached"))
+                and bool(prior_cause)
+                and bool(cur_cause)
+                and cur_cause == prior_cause
+            )
+            eff_site_rb = str(output.site_id or builder.safe_site_id or "").strip().lower()
+            if (
+                cur_work_sha
+                and expected_edit_sha
+                and cur_work_sha == expected_edit_sha
+                and (sync_pid, cur_work_sha) not in auto_rolled_back_shas
+                and (is_new_php_regression or is_repeated_cap)
+                and callable(review_plans_fn)
+                and eff_site_rb
+            ):
+                auto_rolled_back_shas.add((sync_pid, cur_work_sha))
+                try:
+                    rb_res = review_plans_fn().rollback_last_sandbox_edit(
+                        eff_site_rb,
+                        sync_pid,
+                        expected_work_sha256=cur_work_sha,
+                        actor=actor,
+                    )
+                except Exception as exc:
+                    rb_res = None
+                    logger.debug("Auto-rollback failed for %s: %s", sync_pid, type(exc).__name__)
+                if rb_res is not None and rb_res.ok:
+                    loop_state.invalidate_plan(sync_pid)
+                    restored_sha = str((rb_res.data or {}).get("work_sha256") or "").strip().lower()
+                    if restored_sha:
+                        loop_state.plan_work_shas[sync_pid] = restored_sha
+                        rb_planner = loop_state.active_planners.get(sync_pid)
+                        if rb_planner is not None:
+                            rb_planner.reconcile(work_sha256=restored_sha)
+                            rb_planner.save()
+                    edited_work_sha_by_plan.pop(sync_pid, None)
+                    rollback_steering_note = (
+                        f"Automatisk återställning i {sync_pid}: senaste sandlådeändringen orsakade "
+                        f"eller upprepade felet '{cur_cause or 'runtime_error'}' och återställdes. "
+                        "Prova en alternativ strategi i stället för att upprepa samma ändring."
+                    )
+                    last_strategy_hint = rollback_steering_note
+                    try:
+                        from ecom_ops.wp_ops.config import data_dir_path
+                        from ecom_ops.wp_ops.repair_memory import RepairMemoryStore
+                        from ecom_ops.wp_ops.verdict_contract import _normalize_failure_class
+
+                        mem_root = getattr(getattr(tools, "service", None), "data_dir", None) or data_dir_path()
+                        RepairMemoryStore(mem_root).record_episode(
+                            site_id=eff_site_rb,
+                            failure_signature=cur_cause or "php_runtime_error",
+                            failure_family=_normalize_failure_class(cur_cause or "php_runtime_error"),
+                            strategy_id=f"patch:{cname}",
+                            outcome="rolled_back",
+                            verified=False,
+                        )
+                    except Exception:
+                        pass
+            if cur_cause:
+                prior_failure_cause_by_plan[sync_pid] = cur_cause
+                try:
+                    from ecom_ops.wp_ops.config import data_dir_path
+                    from ecom_ops.wp_ops.repair_memory import RepairMemoryStore
+                    from ecom_ops.wp_ops.verdict_contract import _normalize_failure_class
+
+                    mem_root = getattr(getattr(tools, "service", None), "data_dir", None) or data_dir_path()
+                    RepairMemoryStore(mem_root).record_episode(
+                        site_id=str(output.site_id or builder.safe_site_id or ""),
+                        failure_signature=str(sync_outcome.get("failure_signature") or cur_cause),
+                        failure_family=_normalize_failure_class(cur_cause),
+                        strategy_id=str(output.data.get("recommended_strategy") or cname),
+                        outcome="failed",
+                        verified=False,
+                    )
+                except Exception:
+                    pass
+        elif (
+            sync_pid
+            and isinstance(sync_outcome, dict)
+            and sync_outcome.get("effective_pass")
+            and cname not in WORKSPACE_MUTATING_TOOLS
+            and prior_failure_cause_by_plan.get(sync_pid)
+        ):
+            prior_c = prior_failure_cause_by_plan.pop(sync_pid, "")
+            try:
+                from ecom_ops.wp_ops.config import data_dir_path
+                from ecom_ops.wp_ops.repair_memory import RepairMemoryStore
+                from ecom_ops.wp_ops.verdict_contract import _normalize_failure_class
+
+                mem_root = getattr(getattr(tools, "service", None), "data_dir", None) or data_dir_path()
+                RepairMemoryStore(mem_root).record_episode(
+                    site_id=str(output.site_id or builder.safe_site_id or ""),
+                    failure_signature=prior_c,
+                    failure_family=_normalize_failure_class(prior_c),
+                    strategy_id=f"resolved_before:{cname}",
+                    outcome="passed",
+                    verified=True,
+                )
+            except Exception:
+                pass
         if output.data.get("availability") == "unavailable":
             rt_reason = str(output.data.get("reason") or f"{cname}_unavailable").strip()
             if rt_reason and rt_reason not in unavailable_runtime_reasons:
@@ -2028,7 +2414,7 @@ def run_bounded_file_tool_loop(
                 retried, next_content, malformed_retries = _retry_malformed_tool_call(
                     messages=messages,
                     next_content=next_content,
-                    completer=phase_completer.select(reads=builder.budget.reads, calls=builder.budget.calls),
+                    completer=phase_completer.select_safe(reads=builder.budget.reads, calls=builder.budget.calls),
                     builder=builder,
                     malformed_retries=malformed_retries,
                     max_calls=builder.budget.effective_max_calls,
@@ -2113,7 +2499,7 @@ def run_bounded_file_tool_loop(
                         append_review_notice=True,
                     )
                 try:
-                    next_content, cost = phase_completer.select(
+                    next_content, cost = phase_completer.select_safe(
                         last_tool_name,
                         reads=builder.budget.reads,
                         calls=builder.budget.calls,
@@ -2134,6 +2520,7 @@ def run_bounded_file_tool_loop(
 
             is_chunk_cont = dynamic.is_continuation_read(name, arguments, site_id=builder.safe_site_id)
             using_preview_bonus = False
+            using_verified_progress_bonus = False
             if builder.budget.calls >= builder.budget.effective_max_calls:
                 _try_extend_budget("calls")
             if builder.budget.calls >= builder.budget.effective_max_calls:
@@ -2146,6 +2533,9 @@ def run_bounded_file_tool_loop(
                 ):
                     loop_state.preview_bonus_used = True
                     using_preview_bonus = True
+                elif _can_continue_on_verified_progress():
+                    loop_state.verified_progress_bonus_used += 1
+                    using_verified_progress_bonus = True
                 elif not (
                     is_chunk_cont
                     and builder.budget.calls < dynamic.hard_max_calls
@@ -2270,7 +2660,7 @@ def run_bounded_file_tool_loop(
                     )
                     _append_file_tool_message(messages, next_content=next_content, name=name, encoded=encoded)
                     try:
-                        next_content, cost = phase_completer.select(
+                        next_content, cost = phase_completer.select_safe(
                             last_tool_name,
                             reads=builder.budget.reads,
                             calls=builder.budget.calls,
@@ -2311,7 +2701,7 @@ def run_bounded_file_tool_loop(
                     allowed_names=_ALL_WP_TOOL_NAMES,
                     max_batch=min(4, max(remaining_calls, 1)),
                 )
-                if not using_preview_bonus
+                if not using_preview_bonus and not using_verified_progress_bonus
                 else []
             )
             runnable_batch: list[tuple[str, dict[str, Any]]] = []
@@ -2621,14 +3011,16 @@ def run_bounded_file_tool_loop(
                                         retry_i = step_retries.get(step_nums[idx], 0)
                                     return idx, out_item, encoded_item, elapsed_item, reads_snap, dec_denied, retry_i, False
                             try:
-                                out_item = loop_tools.execute(
-                                    cname,
-                                    cargs,
-                                    actor=actor,
-                                    sticky_site_id=item_site,
-                                    channel=channel,
-                                    conversation_id=conversation_id,
-                                )
+                                b_kw: dict[str, Any] = {
+                                    "actor": actor,
+                                    "sticky_site_id": item_site,
+                                    "channel": channel,
+                                    "conversation_id": conversation_id,
+                                }
+                                auto_pid = _single_active_plan_id()
+                                if auto_pid and _fn_accepts_kwarg(loop_tools.execute, "bound_plan_id"):
+                                    b_kw["bound_plan_id"] = auto_pid
+                                out_item = loop_tools.execute(cname, cargs, **b_kw)
                             except Exception:
                                 out_item = ToolOutput(error_payload("ToolFailed"))
                             elapsed_item = max(0.0, _monotonic() - started_item)
@@ -2786,6 +3178,7 @@ def run_bounded_file_tool_loop(
                                 loop_state.timeout_count += 1
                                 builder.timeout_count += 1
                                 out_to = _timeout_error_output(cname, timeout_s=item_to, site_id=safe_site)
+                                _reconcile_timeout_artifacts(cname, cargs)
                                 wall_now = _sync_wall_elapsed()
                                 dec_to = dynamic.record_call(
                                     cname,
@@ -2865,6 +3258,10 @@ def run_bounded_file_tool_loop(
                 for idx, (cname, cargs) in enumerate(runnable_batch):
                     out_item, encoded_item, _elapsed_item, _reads_snap, dec_i = completed_file_items[idx]
                     _record_post_tool(cname, cargs, out_item)
+                    if rollback_steering_note:
+                        if rollback_steering_note not in injected_hints:
+                            injected_hints.append(rollback_steering_note)
+                        rollback_steering_note = ""
                     if out_item.data.get("ok") is not True:
                         batch_all_ok = False
                     messages.append(_file_tool_result_message(cname, _strip_internal_image_path(encoded_item)))
@@ -2961,11 +3358,41 @@ def run_bounded_file_tool_loop(
                         }
                     ) and not controller.allow_mutation(name, safe_site, arguments)
                 ) or resumed_already_applied
+                ambiguous_pending = bool(
+                    arg_pid_single
+                    and name in loop_state.ambiguous_write_targets.get(str(arg_pid_single).strip().lower(), set())
+                )
                 decision_sink: list[CallDecision] = []
                 single_cache_hit_sink: list[bool] = []
                 single_timed_out_sink: list[bool] = []
                 wall_before_step = _sync_wall_elapsed()
-                if duplicate:
+                if ambiguous_pending:
+                    output = ToolOutput({
+                        **error_payload("AmbiguousWritePendingReconcile", site_id=safe_site),
+                        "plan_id": arg_pid_single,
+                        "hint": (
+                            f"Skrivningen {name} fick tidigare timeout med okänd effekt i {arg_pid_single}. "
+                            "Kontrollera först med wp_workspace_status eller wp_workspace_read_file innan fler skrivningar."
+                        ),
+                    }, site_id=safe_site)
+                    elapsed = 0.0
+                    builder.budget.calls += 1
+                    decision_sink.append(
+                        dynamic.record_call(
+                            name,
+                            arguments,
+                            ok=False,
+                            error_class="AmbiguousWritePendingReconcile",
+                            data=output.data,
+                            site_id=safe_site,
+                            is_read_only=False,
+                            is_mutating=True,
+                            using_preview_bonus=using_preview_bonus,
+                            wall_elapsed_s=wall_before_step,
+                            tool_elapsed_s=builder.budget.tool_seconds,
+                        )
+                    )
+                elif duplicate:
                     next_guide = controller.mission_guidance_for(arg_pid_single, actor=actor, phase=dynamic.phase, remaining_calls=max(0, eff_calls - builder.budget.calls))
                     resume_hint = (
                         f"Redan sparat på disk för aktuell revision — kör nästa steg istället: {next_guide.get('guidance_sv')}"
@@ -3034,6 +3461,8 @@ def run_bounded_file_tool_loop(
                         timeout_s=single_timeout,
                         cache_hit_out=single_cache_hit_sink,
                         timed_out_out=single_timed_out_sink,
+                        bound_plan_id=_single_active_plan_id(),
+                        reconcile_timeout_fn=_reconcile_timeout_artifacts,
                     )
                 single_cache_hit = bool(single_cache_hit_sink)
                 if single_cache_hit:
@@ -3122,6 +3551,10 @@ def run_bounded_file_tool_loop(
                 if sem_breaker in {"anti_loop", "stagnation", "hard_ceiling"}:
                     return _finish_breaker(sem_breaker, dynamic.breaker_detail)
                 injected_single: set[str] = set()
+                if rollback_steering_note:
+                    messages.append({"role": "system", "content": rollback_steering_note})
+                    injected_single.add(rollback_steering_note)
+                    rollback_steering_note = ""
                 if same_tool_streak >= 2 and last_strategy_hint:
                     messages.append({"role": "system", "content": last_strategy_hint})
                     injected_single.add(last_strategy_hint)
@@ -3216,7 +3649,7 @@ def run_bounded_file_tool_loop(
                 continue
             compact_file_loop_messages(messages, calls=builder.budget.calls)
             try:
-                next_content, cost = phase_completer.select(
+                next_content, cost = phase_completer.select_safe(
                     last_tool_name,
                     reads=builder.budget.reads,
                     calls=builder.budget.calls,
@@ -3310,7 +3743,7 @@ def run_bounded_file_tool_loop(
                 messages.append({"role": "assistant", "content": (next_content or "")[:16000]})
                 messages.append({"role": "user", "content": verify_prompt})
                 try:
-                    nudged, cost = phase_completer.select(
+                    nudged, cost = phase_completer.select_safe(
                         last_tool_name,
                         reads=builder.budget.reads,
                         calls=builder.budget.calls,
@@ -3405,7 +3838,7 @@ def run_bounded_file_tool_loop(
                     )
                 messages.append({"role": "user", "content": nudge_prompt})
                 try:
-                    nudged, cost = phase_completer.select(
+                    nudged, cost = phase_completer.select_safe(
                         last_tool_name,
                         reads=builder.budget.reads,
                         calls=builder.budget.calls,
@@ -3466,6 +3899,7 @@ def run_bounded_file_tool_loop(
         if builder.budget.calls >= builder.budget.effective_max_calls:
             return _partial("call_budget", unmet_reason or "Verktygsgränsen är nådd.")
         return _partial("incomplete", unmet_reason)
+    _sync_blocker_to_builder()
     if not (next_content or "").strip():
         return builder.build(
             True,

@@ -87,6 +87,8 @@ _PUBLIC = (
     "criterion_reviews",
     "criterion_review_history",
     "production_promotion",
+    "host_capabilities",
+    "missing_capabilities",
 )
 _VARIANT_GROUP_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _TERMINAL = frozenset({"rejected", "denied", "expired", "fork_not_approved", "not_resumable"})
@@ -366,7 +368,16 @@ def public_plan(plan: dict[str, Any]) -> dict[str, Any]:
     }
     if "sandbox_enabled" in raw_run:
         clean_run["sandbox_enabled"] = raw_run.get("sandbox_enabled") is True
+    if raw_run.get("environment_fingerprint"):
+        clean_run["environment_fingerprint"] = str(raw_run.get("environment_fingerprint"))[:64]
+    if isinstance(raw_run.get("per_job_fingerprints"), dict):
+        clean_run["per_job_fingerprints"] = {
+            str(k)[:32]: str(v)[:64]
+            for k, v in raw_run["per_job_fingerprints"].items()
+            if isinstance(k, str) and isinstance(v, str)
+        }
     clean["check_run"] = clean_run
+    clean["environment_fingerprint"] = str(raw_run.get("environment_fingerprint") or "")[:64]
     clean["check_generation"] = _generation(plan)
     sandbox = dict(plan.get("sandbox") or {})
     clean["sandbox"] = {

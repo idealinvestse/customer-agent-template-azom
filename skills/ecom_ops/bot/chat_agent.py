@@ -4191,6 +4191,333 @@ def run_chat(
             **_base(),
         )
 
+    pending_task_early = wp_state.pending_wp_task if isinstance(wp_state.pending_wp_task, dict) else None
+    pending_bd_early = (
+        dict(pending_task_early["blocker_decision"])
+        if isinstance(pending_task_early, dict)
+        and isinstance(pending_task_early.get("blocker_decision"), dict)
+        and pending_task_early["blocker_decision"].get("blocked") is True
+        else None
+    )
+    if pending_bd_early is not None and not wp_state.site_switch and not wp_state.is_new_page_request:
+        try:
+            actor_can_wp_early = bool(resolve_actor(actor).has(Permission.WP_OPS_OPERATE))
+        except Exception:
+            actor_can_wp_early = False
+        if actor_can_wp_early:
+            bd_plan_id = str(pending_bd_early.get("plan_id") or pending_task_early.get("plan_id") or "").strip()
+            bd_site_id = str(pending_bd_early.get("site_id") or pending_task_early.get("site_id") or site_id or "").strip()
+            is_env_recheck = bool(re.search(r"(?i)kolla\s+(?:server)?milj[öo]n", user_message or ""))
+            is_pure_cont_early = (
+                bool(force_wp_continuation or wp_turn.WP_AFFIRMATIVE_CONTINUE_RE.fullmatch((user_message or "").strip()))
+                and not inbound_images
+                and not is_env_recheck
+            )
+            if is_env_recheck or is_pure_cont_early:
+                from ecom_ops.wp_ops.review.capabilities import probe_host_capabilities_for_wp_plan
+                from ecom_ops.wp_ops.review.plans import ReviewPlans
+
+                if bd_plan_id and bd_site_id:
+                    cur_caps = probe_host_capabilities_for_wp_plan(bd_site_id, bd_plan_id)
+                else:
+                    from ecom_ops.wp_ops.review.capabilities import probe_host_capabilities
+
+                    cur_caps = probe_host_capabilities()
+                cur_env_fp = str(cur_caps.get("environment_fingerprint") or "")
+                cur_missing = [
+                    str(m.get("job") or m.get("capability") or "").strip()
+                    if isinstance(m, dict)
+                    else str(m).strip()
+                    for m in (cur_caps.get("missing_capabilities") or ())
+                ]
+                cur_missing = [x for x in cur_missing if x]
+                cur_work_sha = ""
+                if bd_plan_id and bd_site_id:
+                    try:
+                        prow = ReviewPlans().get(bd_plan_id, site_id=bd_site_id)
+                        if isinstance(prow, dict):
+                            cur_work_sha = str(prow.get("work_sha256") or "").strip().lower()
+                    except Exception:
+                        cur_work_sha = ""
+                prev_sha = str(pending_bd_early.get("work_sha256") or "").strip().lower()
+                prev_fp = str(pending_bd_early.get("environment_fingerprint") or "").strip().lower()
+                if is_env_recheck:
+                    blocker_kind = str(pending_bd_early.get("blocker_kind") or "").strip().lower()
+                    is_env_blocker = blocker_kind in {
+                        "",
+                        "environment_missing",
+                        "host_check_unavailable",
+                        "unavailable_runtime",
+                    }
+                    env_changed = bool(prev_fp and cur_env_fp and cur_env_fp != prev_fp) or (
+                        bool(pending_bd_early.get("missing_capabilities")) and not cur_missing
+                    )
+                    if bd_plan_id and bd_site_id and env_changed and not cur_missing and is_env_blocker:
+                        from ecom_ops.wp_ops.review.workspace_io import ReviewError, workspace_root
+
+                        plans_mgr = ReviewPlans()
+                        try:
+                            chk_res = plans_mgr.run_checks(bd_site_id, bd_plan_id, actor=actor)
+                        except Exception:
+                            chk_res = None
+                        chk_data = (
+                            dict(chk_res.data)
+                            if chk_res is not None and isinstance(chk_res.data, dict)
+                            else {}
+                        )
+                        try:
+                            fresh_plan = plans_mgr.get(bd_plan_id, site_id=bd_site_id)
+                        except Exception:
+                            fresh_plan = None
+                        auth_doc = fresh_plan if isinstance(fresh_plan, dict) else chk_data
+                        chk_status = str(chk_data.get("status") or auth_doc.get("status") or "").strip()
+                        chk_work_sha = str(chk_data.get("work_sha256") or "").strip().lower()
+                        auth_work_sha = str(auth_doc.get("work_sha256") or chk_work_sha).strip().lower()
+                        chk_env_fp = str(chk_data.get("environment_fingerprint") or "").strip().lower()
+                        chk_missing = list(chk_data.get("missing_capabilities") or [])
+                        chk_unavailable = list(chk_data.get("unavailable_jobs") or [])
+                        raw_checks = list(chk_data.get("checks") or auth_doc.get("checks") or [])
+                        chk_failed = [
+                            str(r.get("job"))
+                            for r in raw_checks
+                            if isinstance(r, dict) and r.get("status") == "failed" and r.get("job")
+                        ]
+                        bad_check_rows = [
+                            str(r.get("job") or "unknown")
+                            for r in raw_checks
+                            if isinstance(r, dict)
+                            and (
+                                r.get("status") not in {"passed", "not_applicable"}
+                                or r.get("simulated") is True
+                                or r.get("executed") is False
+                            )
+                        ]
+                        check_run = auth_doc.get("check_run") if isinstance(auth_doc.get("check_run"), dict) else (
+                            chk_data.get("check_run") if isinstance(chk_data.get("check_run"), dict) else {}
+                        )
+                        run_published = bool(check_run.get("published") is True)
+                        run_plan_ok = str(check_run.get("plan_id") or bd_plan_id).strip() == bd_plan_id
+                        run_site_ok = str(check_run.get("site_id") or bd_site_id).strip() == bd_site_id
+                        run_sha = str(check_run.get("work_sha256") or chk_work_sha).strip().lower()
+                        sha_ok = (
+                            bool(chk_work_sha)
+                            and (not prev_sha or chk_work_sha == prev_sha or (auth_work_sha and chk_work_sha == auth_work_sha))
+                            and (not auth_work_sha or chk_work_sha == auth_work_sha)
+                            and (not run_sha or run_sha == chk_work_sha)
+                        ) if (prev_sha or auth_work_sha) else bool(chk_work_sha or not raw_checks)
+
+                        disk_ev_err = None
+                        try:
+                            ws_dir = workspace_root(plans_mgr.data_dir, bd_site_id, bd_plan_id)
+                        except (AttributeError, ReviewError, TypeError, OSError):
+                            ws_dir = None
+                        if ws_dir is not None and (ws_dir / "work").is_dir() and (ws_dir / "base").is_dir():
+                            try:
+                                if isinstance(fresh_plan, dict):
+                                    disk_ev_err = plans_mgr.verify_current_evidence(fresh_plan)
+                            except Exception as exc:
+                                disk_ev_err = exc
+
+                        checks_passed = (
+                            chk_res is not None
+                            and chk_res.ok
+                            and chk_status == "tests_passed"
+                            and run_published
+                            and run_plan_ok
+                            and run_site_ok
+                            and not bad_check_rows
+                            and not chk_missing
+                            and not chk_unavailable
+                            and not chk_failed
+                            and sha_ok
+                            and disk_ev_err is None
+                        )
+                        if checks_passed:
+                            if ws_dir is not None and (ws_dir / "artifacts").is_dir():
+                                try:
+                                    from ecom_ops.wp_ops.mission_planner import MissionStepPlanner
+
+                                    pl = MissionStepPlanner.load_or_build(
+                                        ws_dir,
+                                        plan_id=bd_plan_id,
+                                        site_id=bd_site_id,
+                                        work_sha256=auth_work_sha or chk_work_sha,
+                                    )
+                                    pl.reconcile(
+                                        work_sha256=auth_work_sha or chk_work_sha,
+                                        environment_fingerprint=chk_env_fp or cur_env_fp,
+                                    )
+                                    pl.save()
+                                except Exception:
+                                    pass
+                            if isinstance(wp_ops_context, dict):
+                                wp_ops_context = dict(wp_ops_context)
+                                ptask = dict(pending_task_early)
+                                ptask.pop("blocker_decision", None)
+                                ptask.pop("non_retryable_blocker", None)
+                                ptask["stop_reason"] = ""
+                                wp_ops_context["pending_wp_task"] = ptask
+                            text = (
+                                f"Miljön för {bd_plan_id} ({bd_site_id}) är nu omkontrollerad och saknade "
+                                "kontroller gick igenom utan blockering."
+                            )
+                            return ChatResult(
+                                text=text,
+                                messages=_with_turn(text),
+                                new_messages=_turn_messages(text),
+                                cost_usd=0.0,
+                                **_base(),
+                            )
+                        if chk_res is not None:
+                            # Preserve the blocker and report the actual check outcome;
+                            # a successful tool call with tests_failed/checks_incomplete
+                            # must never clear the blocker or claim green.
+                            updated_fail_bd = dict(pending_bd_early)
+                            updated_fail_bd["environment_fingerprint"] = chk_env_fp or cur_env_fp
+                            if chk_missing:
+                                updated_fail_bd["missing_capabilities"] = [
+                                    str(m.get("job") or m.get("capability") or "").strip()
+                                    if isinstance(m, dict)
+                                    else str(m).strip()
+                                    for m in chk_missing
+                                ][:8]
+                            if chk_work_sha:
+                                updated_fail_bd["work_sha256"] = chk_work_sha
+                            updated_fail_bd["last_check_status"] = chk_status or "unknown"
+                            if chk_failed:
+                                updated_fail_bd["last_failed_jobs"] = chk_failed[:8]
+                            if chk_unavailable:
+                                updated_fail_bd["last_unavailable_jobs"] = [
+                                    str(x) for x in chk_unavailable
+                                ][:8]
+                            if isinstance(wp_ops_context, dict):
+                                wp_ops_context = dict(wp_ops_context)
+                                ptask_fail = dict(pending_task_early)
+                                ptask_fail["blocker_decision"] = updated_fail_bd
+                                wp_ops_context["pending_wp_task"] = ptask_fail
+                            else:
+                                ptask_fail = dict(pending_task_early)
+                                ptask_fail["blocker_decision"] = updated_fail_bd
+                            fail_jobs_txt = (
+                                f" Misslyckade kontroller: {', '.join(chk_failed[:6])}."
+                                if chk_failed
+                                else ""
+                            )
+                            unavail_txt = (
+                                f" Otillgängliga kontroller: {', '.join(str(x) for x in chk_unavailable[:6])}."
+                                if chk_unavailable
+                                else ""
+                            )
+                            status_sv = {
+                                "tests_failed": "misslyckades",
+                                "checks_incomplete": "är ofullständiga",
+                            }.get(chk_status, f"har status {chk_status or 'okänd'}")
+                            text = (
+                                f"⛔ Miljön för {bd_plan_id} ({bd_site_id}) är omkontrollerad men kontrollerna "
+                                f"{status_sv} — blockeringen kvarstår.{fail_jobs_txt}{unavail_txt} "
+                                "Åtgärda felen eller välj «🔧 Teknisk diagnos»."
+                            ).strip()
+                            if callable(build_fallback_quick_replies):
+                                quick_replies_out = build_fallback_quick_replies(
+                                    text=text,
+                                    actor_can_wp_operate=True,
+                                    pending_wp_task=ptask_fail,
+                                    active_wp_review=active_wp_review_out,
+                                    blocker_decision=updated_fail_bd,
+                                )
+                            return ChatResult(
+                                text=text,
+                                messages=_with_turn(text),
+                                new_messages=_turn_messages(text),
+                                cost_usd=0.0,
+                                **_base(),
+                            )
+                    updated_bd = dict(pending_bd_early)
+                    updated_bd["environment_fingerprint"] = cur_env_fp
+                    if cur_missing:
+                        updated_bd["missing_capabilities"] = cur_missing[:8]
+                    if cur_work_sha:
+                        updated_bd["work_sha256"] = cur_work_sha
+                    if isinstance(wp_ops_context, dict):
+                        wp_ops_context = dict(wp_ops_context)
+                        ptask = dict(pending_task_early)
+                        ptask["blocker_decision"] = updated_bd
+                        wp_ops_context["pending_wp_task"] = ptask
+                    else:
+                        ptask = dict(pending_task_early)
+                    miss_txt = (
+                        f" Saknade serverkontroller: {', '.join(cur_missing)}."
+                        if cur_missing
+                        else ""
+                    )
+                    plan_lbl = f"Arbetsyta {bd_plan_id}" if bd_plan_id else "Uppgiften"
+                    text = (
+                        f"⛔ {plan_lbl} har fortfarande en aktiv blockering "
+                        f"({updated_bd.get('reason_code') or 'miljöspärr'}).{miss_txt} "
+                        f"{str(updated_bd.get('reason_sv') or '').strip()}".strip()
+                    )
+                    if callable(build_fallback_quick_replies):
+                        quick_replies_out = build_fallback_quick_replies(
+                            text=text,
+                            actor_can_wp_operate=True,
+                            pending_wp_task=ptask,
+                            active_wp_review=active_wp_review_out,
+                            blocker_decision=updated_bd,
+                        )
+                    return ChatResult(
+                        text=text,
+                        messages=_with_turn(text),
+                        new_messages=_turn_messages(text),
+                        cost_usd=0.0,
+                        **_base(),
+                    )
+                sha_unchanged = (not prev_sha) or (not cur_work_sha) or (cur_work_sha == prev_sha)
+                env_unchanged = (
+                    (cur_env_fp == prev_fp)
+                    if prev_fp
+                    else (
+                        pending_bd_early.get("blocker_kind") == "repair_cap_reached"
+                        or any(m in str(pending_bd_early.get("reason_code") or "") for m in cur_missing)
+                        or bool(cur_missing)
+                    )
+                )
+                if sha_unchanged and env_unchanged:
+                    plan_lbl = f"Arbetsyta {bd_plan_id}" if bd_plan_id else "Uppgiften"
+                    miss_list = [
+                        str(m.get("job") or m.get("capability") or "").strip()
+                        if isinstance(m, dict)
+                        else str(m).strip()
+                        for m in (pending_bd_early.get("missing_capabilities") or cur_missing)
+                    ]
+                    miss_list = [x for x in miss_list if x]
+                    miss_txt = (
+                        f" Saknade serverkontroller: {', '.join(miss_list[:6])}."
+                        if miss_list
+                        else ""
+                    )
+                    reason_sv = str(pending_bd_early.get("reason_sv") or "").strip()
+                    text = (
+                        f"⛔ {plan_lbl} är tekniskt blockerad och körs inte om eftersom varken arbetsytan "
+                        f"eller servermiljön har ändrats ({pending_bd_early.get('reason_code') or 'blockerad'}).{miss_txt} "
+                        f"{reason_sv}\n"
+                        "Välj «🎨 Visa design», «🔧 Teknisk diagnos» eller «🔄 Kolla miljön igen»."
+                    ).strip()
+                    if callable(build_fallback_quick_replies):
+                        quick_replies_out = build_fallback_quick_replies(
+                            text=text,
+                            actor_can_wp_operate=True,
+                            pending_wp_task=pending_task_early,
+                            active_wp_review=active_wp_review_out,
+                            blocker_decision=pending_bd_early,
+                        )
+                    return ChatResult(
+                        text=text,
+                        messages=_with_turn(text),
+                        new_messages=_turn_messages(text),
+                        cost_usd=0.0,
+                        **_base(),
+                    )
+
     router = get_model_router()
     sticky_for_cont = pref.sticky_order_id or sticky_order_id
     sticky_case_for_cont = pref.sticky_case_id8 or sticky_case_id8 or case_id8
@@ -4563,24 +4890,64 @@ def run_chat(
         use_stream = bool(on_text_delta) and not suppress_text_delta
         stream = _SafeTextStream(on_text_delta, on_text_reset, clear_stream) if use_stream else None
         prev_res = get_last_result()
-        content, cost = chat_completion(
-            dynamic_messages,
-            model=model,
-            route_id=route_id,
-            max_tokens=chosen_max,
-            temperature=chosen_temp,
-            timeout=timeout,
-            telemetry=tel,
-            site=site,
-            actor=actor,
-            on_text_delta=stream.push if stream is not None else None,
-            on_text_reset=stream.reset if stream is not None else None,
-            **extra_eff,
-            **extra_ht,
-            **extra_tools,
-            **_profile_kwargs(chosen_profile, pin=session_pin),
-            **_phase_kwargs(),
-        )
+        from ecom_ops.model_router.base import sanitize_messages_images
+        from ecom_ops.model_router.errors import ModelConfigError
+
+        safe_msgs, _dropped_imgs = sanitize_messages_images(dynamic_messages)
+        try:
+            content, cost = chat_completion(
+                safe_msgs,
+                model=model,
+                route_id=route_id,
+                max_tokens=chosen_max,
+                temperature=chosen_temp,
+                timeout=timeout,
+                telemetry=tel,
+                site=site,
+                actor=actor,
+                on_text_delta=stream.push if stream is not None else None,
+                on_text_reset=stream.reset if stream is not None else None,
+                **extra_eff,
+                **extra_ht,
+                **extra_tools,
+                **_profile_kwargs(chosen_profile, pin=session_pin),
+                **_phase_kwargs(),
+            )
+        except ModelConfigError as img_exc:
+            if str(getattr(img_exc, "code", "") or "") != "invalid_image":
+                raise
+            text_only_msgs = []
+            for m in safe_msgs:
+                if not isinstance(m, dict):
+                    continue
+                item = {k: v for k, v in m.items() if k != "images"}
+                c = item.get("content")
+                if isinstance(c, list):
+                    item["content"] = [
+                        {"type": "text", "text": "[bild otillgänglig — textläge]"}
+                        if isinstance(p, dict) and p.get("type") in {"image_url", "input_image"}
+                        else p
+                        for p in c
+                    ]
+                text_only_msgs.append(item)
+            content, cost = chat_completion(
+                text_only_msgs,
+                model=model,
+                route_id=route_id,
+                max_tokens=chosen_max,
+                temperature=chosen_temp,
+                timeout=timeout,
+                telemetry=tel,
+                site=site,
+                actor=actor,
+                on_text_delta=stream.push if stream is not None else None,
+                on_text_reset=stream.reset if stream is not None else None,
+                **extra_eff,
+                **extra_ht,
+                **extra_tools,
+                **_profile_kwargs(chosen_profile, pin=session_pin),
+                **_phase_kwargs(),
+            )
         if stream is not None:
             stream.finish(content)
         if native_tools_enabled():
@@ -4647,24 +5014,55 @@ def run_chat(
             else {}
         )
         prev_res = get_last_result()
-        content, added = chat_completion(
-            prompt_messages,
-            model=None,
-            route_id=route_id,
-            max_tokens=min(_max_tokens(session), 500),
-            temperature=0.2,
-            timeout=_TOOL_ROUND_IDLE,
-            telemetry=tel,
-            site=site,
-            actor=actor,
-            on_text_delta=stream.push if on_text_delta else None,
-            on_text_reset=stream.reset if on_text_delta else None,
-            reasoning_effort=_FAST_TOOL_EFFORT if _xai_round() else (_think_effort(session) or "low"),
-            hard_timeout=_TOOL_ROUND_HARD if _xai_round() else None,
-            **extra_fast_tools,
-            **_profile_kwargs("chat_fast_tools", pin=session_pin),
-            **_phase_kwargs(),
-        )
+        from ecom_ops.model_router.base import sanitize_messages_images
+        from ecom_ops.model_router.errors import ModelConfigError
+
+        safe_fast_msgs, _dropped_fast = sanitize_messages_images(prompt_messages)
+        try:
+            content, added = chat_completion(
+                safe_fast_msgs,
+                model=None,
+                route_id=route_id,
+                max_tokens=min(_max_tokens(session), 500),
+                temperature=0.2,
+                timeout=_TOOL_ROUND_IDLE,
+                telemetry=tel,
+                site=site,
+                actor=actor,
+                on_text_delta=stream.push if on_text_delta else None,
+                on_text_reset=stream.reset if on_text_delta else None,
+                reasoning_effort=_FAST_TOOL_EFFORT if _xai_round() else (_think_effort(session) or "low"),
+                hard_timeout=_TOOL_ROUND_HARD if _xai_round() else None,
+                **extra_fast_tools,
+                **_profile_kwargs("chat_fast_tools", pin=session_pin),
+                **_phase_kwargs(),
+            )
+        except ModelConfigError as img_exc:
+            if str(getattr(img_exc, "code", "") or "") != "invalid_image":
+                raise
+            text_fast_msgs = [
+                {k: v for k, v in m.items() if k != "images"}
+                for m in safe_fast_msgs
+                if isinstance(m, dict)
+            ]
+            content, added = chat_completion(
+                text_fast_msgs,
+                model=None,
+                route_id=route_id,
+                max_tokens=min(_max_tokens(session), 500),
+                temperature=0.2,
+                timeout=_TOOL_ROUND_IDLE,
+                telemetry=tel,
+                site=site,
+                actor=actor,
+                on_text_delta=stream.push if on_text_delta else None,
+                on_text_reset=stream.reset if on_text_delta else None,
+                reasoning_effort=_FAST_TOOL_EFFORT if _xai_round() else (_think_effort(session) or "low"),
+                hard_timeout=_TOOL_ROUND_HARD if _xai_round() else None,
+                **extra_fast_tools,
+                **_profile_kwargs("chat_fast_tools", pin=session_pin),
+                **_phase_kwargs(),
+            )
         stream.finish(content)
         if native_tools_enabled():
             cur_res = get_last_result()
@@ -5100,8 +5498,45 @@ def run_chat(
         or case_id8
         or suggest_ids
     )
+    pending_for_qr = (
+        wp_ops_context.get("pending_wp_task")
+        if isinstance(wp_ops_context, dict)
+        else None
+    )
+    active_blocker_decision = (
+        getattr(wp_loop, "blocker_decision", None)
+        if wp_loop.handled and isinstance(getattr(wp_loop, "blocker_decision", None), dict)
+        else (
+            pending_for_qr.get("blocker_decision")
+            if isinstance(pending_for_qr, dict)
+            and isinstance(pending_for_qr.get("blocker_decision"), dict)
+            else None
+        )
+    )
     if has_special_buttons:
         quick_replies_out = None
+    elif (
+        isinstance(active_blocker_decision, dict)
+        and active_blocker_decision.get("blocked") is True
+        and callable(build_fallback_quick_replies)
+    ):
+        try:
+            actor_can_wp_operate = bool(resolve_actor(actor).has(Permission.WP_OPS_OPERATE))
+        except Exception:
+            actor_can_wp_operate = False
+        try:
+            quick_replies_out = build_fallback_quick_replies(
+                text=content,
+                actor_can_wp_operate=actor_can_wp_operate,
+                pending_wp_task=pending_for_qr if isinstance(pending_for_qr, dict) else None,
+                active_wp_review=active_wp_review_out,
+                preview_rendered_changes=wp_preview_rendered_changes,
+                visual_health_ok=wp_visual_health_ok,
+                malformed_clarify=malformed_clarify,
+                blocker_decision=active_blocker_decision,
+            )
+        except Exception:
+            quick_replies_out = None
     elif extracted_qr is not None:
         quick_replies_out = extracted_qr
     elif callable(build_fallback_quick_replies):
@@ -5109,11 +5544,6 @@ def run_chat(
             actor_can_wp_operate = bool(resolve_actor(actor).has(Permission.WP_OPS_OPERATE))
         except Exception:
             actor_can_wp_operate = False
-        pending_for_qr = (
-            wp_ops_context.get("pending_wp_task")
-            if isinstance(wp_ops_context, dict)
-            else None
-        )
         try:
             quick_replies_out = build_fallback_quick_replies(
                 text=content,

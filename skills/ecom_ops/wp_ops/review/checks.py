@@ -155,6 +155,23 @@ def _php_lint(files: list[tuple[str, str]], artifact_dir: Path | None) -> dict:
     return run_php_lint(_php(files), artifact_dir)
 
 
+def _wpcs_php(
+    files: list[tuple[str, str]],
+    artifact_dir: Path | None,
+    *,
+    runtime_dir: Path | None = None,
+) -> dict:
+    from ecom_ops.integrations.wp.wpcs_check import run_wpcs_php
+
+    outcome = run_wpcs_php(files, artifact_dir, runtime_dir=runtime_dir)
+    if outcome.get("available") is False:
+        return _unavailable(
+            "wpcs_php",
+            str(outcome.get("reason") or _UNAVAILABLE["wpcs_php"]),
+        )
+    return outcome
+
+
 def _woo_static(
     files: list[tuple[str, str]],
     artifact_dir: Path | None,
@@ -293,6 +310,7 @@ def run_job(
     risk: str,
     *,
     artifact_dir: Path | None = None,
+    runtime_dir: Path | None = None,
 ) -> dict:
     """Return process evidence. No unavailable or simulated check can pass."""
     if job not in JOBS:
@@ -302,6 +320,8 @@ def run_job(
         return _row(job, "not_applicable", summary=f"{job} not applicable", reason="no_matching_files")
     if job == "php_lint":
         return _php_lint(files, artifact_dir)
+    if job == "wpcs_php":
+        return _wpcs_php(files, artifact_dir, runtime_dir=runtime_dir)
     if job == "woo_static":
         return _woo_static(files, artifact_dir, kind=kind)
     if job == "page_draft_validate":

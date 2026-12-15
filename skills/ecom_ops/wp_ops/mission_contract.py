@@ -26,7 +26,16 @@ _CONTROL_TAG_RE = re.compile(r"<\s*/?\s*(?:tool_calls?|clarify|quick_replies)\b[
 _EMAIL_REDACT_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,24}")
 _ORDER_KEY_RE = re.compile(r"\bwc_order_[A-Za-z0-9_]+\b", re.I)
 _SKU_ID_RE = re.compile(r"\b(?:sku[-_:\s]*([A-Za-z0-9_-]{2,32})|produkt(?:_?id)?\s*#?\s*(\d{1,10})|#(\d{2,10}))\b", re.I)
-_SUPPORTED_LOCALES = frozenset({"sv", "sv_SE", "nb", "nb_NO", "nn", "da", "da_DK", "en", "en_US"})
+_SUPPORTED_LOCALES = frozenset(
+    {"sv", "sv_SE", "nb", "nb_NO", "nn", "da", "da_DK", "fi", "fi_FI", "en", "en_US"}
+)
+_SUPPORTED_CURRENCIES = frozenset({"SEK", "NOK", "DKK", "EUR", "USD"})
+_CURRENCY_SOURCES = frozenset({"woo_observed", "site_inferred", "user_specified", "default"})
+_DYNAMIC_WOO_TARGET_TYPES = frozenset({"thankyou_page", "checkout", "cart", "single_product"})
+_DYNAMIC_WOO_HOOK_RE = re.compile(
+    r"\bwoocommerce_(?:thankyou|checkout_|before_cart|after_cart|single_product_summary|order_details_)\w*\b|\bwc_get_order\s*\(",
+    re.I,
+)
 
 # Every supported mission requirement maps to a registered verification criterion
 # or named human review (never arbitrary unverified prose).
@@ -35,6 +44,34 @@ MISSION_REQUIREMENT_CATALOG: dict[str, dict[str, str]] = {
         "label_sv": "Visa köpta produkter och antal per orderrad",
         "profile": "thankyou_page",
         "criterion": "purchase_flow_runtime_verified",
+        "verification_method": "verifiable_criterion",
+        "earliest_phase": "sandbox",
+    },
+    "order_prices_and_totals": {
+        "label_sv": "Visa enhetspriser, radpriser, delsumma och totalsumma i butikens valuta",
+        "profile": "thankyou_page",
+        "criterion": "order_pricing_and_totals_verified",
+        "verification_method": "verifiable_criterion",
+        "earliest_phase": "sandbox",
+    },
+    "order_discount_tax_shipping_breakdown": {
+        "label_sv": "Visa moms, frakt och rabattuppdelning korrekt på orderbekräftelsen",
+        "profile": "thankyou_page",
+        "criterion": "order_pricing_and_totals_verified",
+        "verification_method": "verifiable_criterion",
+        "earliest_phase": "sandbox",
+    },
+    "product_images_displayed": {
+        "label_sv": "Visa produktbilder/tumnaglar med fallback när bild saknas",
+        "profile": "thankyou_page",
+        "criterion": "order_product_images_verified",
+        "verification_method": "verifiable_criterion",
+        "earliest_phase": "sandbox",
+    },
+    "multi_order_product_isolation": {
+        "label_sv": "Verifiera att två olika ordrar visar separata produkter och summor utan läcka",
+        "profile": "thankyou_page",
+        "criterion": "order_pricing_and_totals_verified",
         "verification_method": "verifiable_criterion",
         "earliest_phase": "sandbox",
     },
@@ -325,6 +362,11 @@ def compute_contract_sha256(contract: Mapping[str, Any]) -> str:
             str(t).strip() for t in (contract.get("control_target_ids") or ()) if str(t).strip()
         ),
         "locale": str(contract.get("locale") or "sv"),
+        "chat_locale": str(contract.get("chat_locale") or "sv"),
+        "store_locale": str(contract.get("store_locale") or contract.get("locale") or "sv"),
+        "store_currency": str(contract.get("store_currency") or "").upper(),
+        "currency_verified": bool(contract.get("currency_verified")),
+        "currency_source": str(contract.get("currency_source") or "default"),
         "renderer": str(contract.get("renderer") or "unknown"),
         "protected_regions": sorted(
             str(r).strip().lower() for r in (contract.get("protected_regions") or ()) if str(r).strip()
@@ -350,9 +392,22 @@ def canonicalize_mission_contract(contract: Mapping[str, Any]) -> dict[str, Any]
     site_id = str(contract.get("site_id") or "").strip().lower()
     plan_id = str(contract.get("plan_id") or "").strip().lower()
     rev = max(1, int(contract.get("contract_revision") or 1))
-    locale = str(contract.get("locale") or "sv").strip()
+    locale = str(contract.get("locale") or contract.get("store_locale") or "sv").strip()
     if locale not in _SUPPORTED_LOCALES:
         locale = "sv"
+    chat_locale = str(contract.get("chat_locale") or "sv").strip()
+    if chat_locale not in _SUPPORTED_LOCALES:
+        chat_locale = "sv"
+    store_locale = str(contract.get("store_locale") or locale).strip()
+    if store_locale not in _SUPPORTED_LOCALES:
+        store_locale = locale
+    store_currency = str(contract.get("store_currency") or "").strip().upper()
+    if store_currency not in _SUPPORTED_CURRENCIES:
+        store_currency = ""
+    currency_verified = bool(contract.get("currency_verified"))
+    currency_source = str(contract.get("currency_source") or "default").strip().lower()
+    if currency_source not in _CURRENCY_SOURCES:
+        currency_source = "default"
     renderer = str(contract.get("renderer") or "unknown").strip().lower()
     if renderer not in _RENDERER_VALUES:
         renderer = "unknown"
@@ -453,6 +508,11 @@ def canonicalize_mission_contract(contract: Mapping[str, Any]) -> dict[str, Any]
         "target_ids": target_ids,
         "control_target_ids": control_ids,
         "locale": locale,
+        "chat_locale": chat_locale,
+        "store_locale": store_locale,
+        "store_currency": store_currency,
+        "currency_verified": currency_verified,
+        "currency_source": currency_source,
         "renderer": renderer,
         "protected_regions": protected_regions,
         "allowed_regions": allowed_regions,
@@ -503,8 +563,9 @@ def _default_summary_sv(site_id: str, target_type: str, reqs: Sequence[Mapping[s
     return f"{target_lbl} ({site_id or '-'})"
 
 
-def _deterministic_extract_intents(text: str) -> dict[str, Any]:
+def _deterministic_extract_intents(text: str, *, existing_target_type: str = "") -> dict[str, Any]:
     low = " ".join(str(text or "").lower().split())
+    clean_existing_tt = str(existing_target_type or "").strip().lower()
     req_ids: list[str] = []
     protected: list[str] = []
     allowed: list[str] = []
@@ -532,12 +593,64 @@ def _deterministic_extract_intents(text: str) -> dict[str, Any]:
             target_ids.append(token)
 
     is_thankyou = any(
-        k in low for k in ("tacksida", "tack-sida", "orderbekräftelse", "order received", "thankyou", "thank you", "ordrebekreftelse")
+        k in low
+        for k in (
+            "tacksida",
+            "tack-sida",
+            "orderbekräftelse",
+            "order received",
+            "thankyou",
+            "thank you",
+            "ordrebekreftelse",
+            "ordrebekræftelse",
+            "takkeside",
+        )
     )
+    has_thankyou_context = is_thankyou or clean_existing_tt == "thankyou_page"
     is_cart = any(k in low for k in ("varukorg", "handlekurv", "kurv", "mini-cart", "minikorg", "cart"))
     is_checkout = any(k in low for k in ("kassa", "checkout", "kassen", "betalningssteg", "leveransfält"))
     is_product = any(k in low for k in ("produktsida", "produktkort", "produktvy", "sku", "variant", "köpknapp", "lägg i varukorg"))
     is_content_page = any(k in low for k in ("landningssida", "ny sida", "kampanjsida", "informationssida", "faq-sida"))
+
+    has_price_cues = any(
+        k in low
+        for k in (
+            "pris",
+            "priser",
+            "priset",
+            "summa",
+            "totalsumma",
+            "totalbelopp",
+            "totalbeløb",
+            "belopp",
+            "beløb",
+            "delsumma",
+            "subtotal",
+            "dkk",
+            "order_prices",
+        )
+    )
+    has_tax_discount_shipping_cues = any(
+        k in low
+        for k in ("moms", "skatt", "vat", "frakt", "fragt", "leveransavgift", "rabatt", "rabat", "kupong")
+    )
+    has_image_cues = any(
+        k in low
+        for k in (
+            "bild",
+            "bilder",
+            "produktbild",
+            "produktbilder",
+            "billede",
+            "billeder",
+            "produktbilleder",
+            "tumnagel",
+            "thumbnail",
+        )
+    )
+    has_multi_order_cues = any(
+        k in low for k in ("två ordrar", "flera ordrar", "to ordrer", "isolering mellan ordrar", "multi_order")
+    )
 
     if is_thankyou:
         surfaces.append("thankyou_page")
@@ -552,6 +665,39 @@ def _deterministic_extract_intents(text: str) -> dict[str, Any]:
         if any(k in low for k in ("kontaktknapp", "kontakta", "supportknapp", "kundservice", "kontakt")):
             _add("support_contact_cta")
         allowed.append(".azom-ty-dashboard")
+
+    if has_thankyou_context:
+        if has_price_cues or has_tax_discount_shipping_cues:
+            _add("order_prices_and_totals")
+            if "thankyou_page" not in surfaces and clean_existing_tt == "thankyou_page":
+                surfaces.append("thankyou_page")
+        if has_tax_discount_shipping_cues:
+            _add("order_discount_tax_shipping_breakdown")
+            if "thankyou_page" not in surfaces and clean_existing_tt == "thankyou_page":
+                surfaces.append("thankyou_page")
+        if has_image_cues:
+            _add("product_images_displayed")
+            if "thankyou_page" not in surfaces and clean_existing_tt == "thankyou_page":
+                surfaces.append("thankyou_page")
+        if has_multi_order_cues:
+            _add("multi_order_product_isolation")
+            if "thankyou_page" not in surfaces and clean_existing_tt == "thankyou_page":
+                surfaces.append("thankyou_page")
+
+    store_locale_hint = ""
+    store_currency_hint = ""
+    if any(k in low for k in ("azom.dk", "dansk", "danmark", "på danska", "dkk")):
+        store_locale_hint = "da_DK"
+        store_currency_hint = "DKK"
+    elif any(k in low for k in ("azom.no", "norsk", "norge", "på norska", "nok")):
+        store_locale_hint = "nb_NO"
+        store_currency_hint = "NOK"
+    elif any(k in low for k in ("azom.fi", "finsk", "finland")):
+        store_locale_hint = "fi_FI"
+        store_currency_hint = "EUR"
+    elif any(k in low for k in ("azom.se", "sverige", "sek")):
+        store_locale_hint = "sv_SE"
+        store_currency_hint = "SEK"
 
     if is_cart:
         surfaces.append("cart")
@@ -638,6 +784,8 @@ def _deterministic_extract_intents(text: str) -> dict[str, Any]:
         "target_type": target_type,
         "target_ids": target_ids,
         "ambiguity": ambiguity,
+        "store_locale_hint": store_locale_hint,
+        "store_currency_hint": store_currency_hint,
     }
 
 
@@ -649,6 +797,11 @@ def propose_mission_contract(
     actor: str = "jonatan",
     channel: str = "telegram",
     locale: str = "sv",
+    chat_locale: str = "sv",
+    store_locale: str = "",
+    store_currency: str = "",
+    currency_verified: bool = False,
+    currency_source: str = "",
     renderer: str = "unknown",
     model_extract_fn: Callable[[str], Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -659,6 +812,37 @@ def propose_mission_contract(
 
     det = _deterministic_extract_intents(user_text)
     req_ids = list(det["requirement_ids"])
+
+    eff_store_locale = str(store_locale or "").strip()
+    eff_store_currency = str(store_currency or "").strip().upper()
+    eff_cur_verified = bool(currency_verified)
+    eff_cur_source = str(currency_source or "").strip().lower()
+
+    if not eff_store_locale and det.get("store_locale_hint"):
+        eff_store_locale = str(det["store_locale_hint"])
+        eff_cur_source = eff_cur_source or "user_specified"
+    if not eff_store_currency and det.get("store_currency_hint"):
+        eff_store_currency = str(det["store_currency_hint"])
+        eff_cur_source = eff_cur_source or "user_specified"
+
+    if not eff_store_locale and any(
+        f"-{t}" in clean_site or clean_site.endswith(t) for t in ("dk", "no", "se", "fi")
+    ):
+        from ecom_ops.wp_ops.woo_dev_engine import infer_site_locale_currency
+
+        inf_loc, inf_cur, inf_ver = infer_site_locale_currency(site_id=clean_site)
+        eff_store_locale = inf_loc
+        if not eff_store_currency:
+            eff_store_currency = inf_cur
+        eff_cur_verified = eff_cur_verified or inf_ver
+        eff_cur_source = eff_cur_source or "site_inferred"
+
+    if not eff_store_locale:
+        eff_store_locale = locale or "sv"
+    if not eff_cur_source:
+        eff_cur_source = "woo_observed" if eff_cur_verified else ("user_specified" if eff_store_currency else "default")
+    eff_locale = eff_store_locale if (store_locale or det.get("store_locale_hint") or any(f"-{t}" in clean_site or clean_site.endswith(t) for t in ("dk", "no", "se", "fi"))) else locale
+
     extraction_source = "deterministic"
     route_status = "ok"
 
@@ -697,7 +881,12 @@ def propose_mission_contract(
             "actor": actor,
             "target_type": det["target_type"],
             "target_ids": det["target_ids"],
-            "locale": locale,
+            "locale": eff_locale,
+            "chat_locale": chat_locale,
+            "store_locale": eff_store_locale,
+            "store_currency": eff_store_currency,
+            "currency_verified": eff_cur_verified,
+            "currency_source": eff_cur_source,
             "renderer": renderer,
             "protected_regions": det["protected_regions"],
             "allowed_regions": det["allowed_regions"],
@@ -756,6 +945,11 @@ def merge_mission_update(
     channel: str,
     site_id: str,
     from_user: bool = True,
+    store_locale: str = "",
+    store_currency: str = "",
+    currency_verified: bool | None = None,
+    currency_source: str = "",
+    renderer: str = "",
 ) -> dict[str, Any]:
     """Refine or extend an existing MissionContract while blocking unauthorized drops."""
     clean_site = str(site_id or "").strip().lower()
@@ -769,7 +963,8 @@ def merge_mission_update(
 
     base_reqs = [dict(r) for r in (existing.get("requirements") or ()) if isinstance(r, Mapping)]
     current_ids = [str(r.get("requirement_id") or "") for r in base_reqs]
-    det = _deterministic_extract_intents(user_text)
+    existing_target_type = str(existing.get("target_type") or "")
+    det = _deterministic_extract_intents(user_text, existing_target_type=existing_target_type)
 
     added: list[str] = []
     removed: list[str] = []
@@ -803,9 +998,25 @@ def merge_mission_update(
     allowed = list(dict.fromkeys([*(existing.get("allowed_regions") or ()), *det["allowed_regions"]]))
     target_ids = list(dict.fromkeys([*(existing.get("target_ids") or ()), *det["target_ids"]]))
 
+    next_locale = str(store_locale or det.get("store_locale_hint") or existing.get("store_locale") or existing.get("locale") or "sv").strip()
+    next_currency = str(store_currency or det.get("store_currency_hint") or existing.get("store_currency") or "").strip().upper()
+    next_renderer = str(renderer or existing.get("renderer") or "unknown").strip().lower()
+    next_cur_verified = (
+        bool(currency_verified) if currency_verified is not None else bool(existing.get("currency_verified"))
+    )
+    next_cur_source = str(currency_source or "").strip().lower() or str(existing.get("currency_source") or "default")
+    if (store_currency or det.get("store_currency_hint")) and not currency_source and next_currency != str(existing.get("store_currency") or ""):
+        next_cur_source = "user_specified"
+
+    locale_changed = bool(next_locale and next_locale != str(existing.get("store_locale") or existing.get("locale") or ""))
+    currency_changed = bool(next_currency and next_currency != str(existing.get("store_currency") or ""))
+    renderer_changed = bool(next_renderer and next_renderer != str(existing.get("renderer") or "unknown"))
+    protected_changed = any(r not in (existing.get("protected_regions") or ()) for r in protected)
+    target_ids_changed = any(t not in (existing.get("target_ids") or ()) for t in target_ids)
+
     rev = int(existing.get("contract_revision") or 1)
     history = list(existing.get("revision_history") or ())
-    if added or removed or any(r not in (existing.get("protected_regions") or ()) for r in protected):
+    if added or removed or protected_changed or target_ids_changed or locale_changed or currency_changed or renderer_changed:
         rev += 1
         history.append(
             {
@@ -824,6 +1035,12 @@ def merge_mission_update(
             "contract_revision": rev,
             "channel": channel or existing.get("channel") or "telegram",
             "actor": actor,
+            "locale": next_locale if locale_changed else existing.get("locale", next_locale),
+            "store_locale": next_locale,
+            "store_currency": next_currency,
+            "currency_verified": next_cur_verified,
+            "currency_source": next_cur_source,
+            "renderer": next_renderer,
             "protected_regions": protected,
             "allowed_regions": allowed,
             "target_ids": target_ids,
@@ -922,6 +1139,59 @@ def implied_profiles_and_criteria(contract: Mapping[str, Any] | None) -> tuple[l
         blocks.append("legacy_mission_scope_unconfirmed")
 
     return profiles, criteria, list(dict.fromkeys(blocks))
+
+
+def is_dynamic_woo_code_file(rel_path: str, text: str = "") -> bool:
+    """Return True when ``rel_path``/``text`` implements dynamic WooCommerce template or hook logic."""
+    norm = str(rel_path or "").strip().replace("\\", "/").lower()
+    if not norm or norm in {"page_draft.json", "product_edits.json", "preview_overlay.json"}:
+        return False
+    if norm.startswith("woocommerce/") or "/woocommerce/" in norm:
+        return True
+    if norm in {
+        "templates/order-confirmation.html",
+        "templates/checkout.html",
+        "templates/cart.html",
+        "templates/single-product.html",
+    } or norm.endswith(
+        (
+            "/templates/order-confirmation.html",
+            "/templates/checkout.html",
+            "/templates/cart.html",
+            "/templates/single-product.html",
+        )
+    ):
+        return True
+    if re.search(r"(?:^|/)inc/azom-[a-z0-9_-]*\.php$", norm):
+        return True
+    if norm.endswith(".php") and text and _DYNAMIC_WOO_HOOK_RE.search(text) is not None:
+        return True
+    return False
+
+
+def has_dynamic_surface_page_draft_conflict(
+    workspace_files: Mapping[str, str] | Sequence[str] | None = None,
+    *,
+    has_page_draft: bool = False,
+    mission_contract: Mapping[str, Any] | None = None,
+    is_explicit_contract: bool = True,
+) -> bool:
+    """Detect conflicting deliverable ``work/page_draft.json`` on a dynamic WooCommerce mission/code surface."""
+    if not has_page_draft:
+        return False
+    if is_explicit_contract and isinstance(mission_contract, Mapping):
+        ttype = str(mission_contract.get("target_type") or "").strip().lower()
+        if ttype in _DYNAMIC_WOO_TARGET_TYPES:
+            return True
+    if isinstance(workspace_files, Mapping):
+        for rel, txt in workspace_files.items():
+            if is_dynamic_woo_code_file(str(rel), str(txt or "")):
+                return True
+    elif isinstance(workspace_files, Sequence) and not isinstance(workspace_files, (str, bytes)):
+        for rel in workspace_files:
+            if is_dynamic_woo_code_file(str(rel), ""):
+                return True
+    return False
 
 
 def build_verification_manifest(
@@ -1096,12 +1366,23 @@ def build_verification_manifest(
             }
         )
 
+    conflicts: list[str] = []
+    if has_dynamic_surface_page_draft_conflict(
+        paths,
+        has_page_draft=bool(has_page_draft or "page_draft" in kinds),
+        mission_contract=mc,
+        is_explicit_contract=bool(mc),
+    ):
+        conflicts.append("dynamic_surface_static_page_draft_conflict")
+
     return {
         "targets": targets_out,
         "requires_order_confirmation": any(t["type"] == "order_confirmation" for t in targets_out),
         "requires_global_css": any(t["type"] == "global_css" for t in targets_out),
         "requires_page": any(t["type"] == "page" for t in targets_out),
         "product_count": sum(1 for t in targets_out if t["type"] == "product"),
+        "conflicts": conflicts,
+        "blocked_by_conflict": bool(conflicts),
     }
 
 
@@ -1112,7 +1393,9 @@ __all__ = [
     "build_verification_manifest",
     "canonicalize_mission_contract",
     "compute_contract_sha256",
+    "has_dynamic_surface_page_draft_conflict",
     "implied_profiles_and_criteria",
+    "is_dynamic_woo_code_file",
     "merge_mission_update",
     "propose_mission_contract",
     "reconstruct_legacy_mission_contract",

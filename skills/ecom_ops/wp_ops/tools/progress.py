@@ -428,7 +428,8 @@ def format_file_results_sv(results: list[dict[str, Any]], reason: str) -> str:
     sites: list[str] = []
     plan_ids: list[str] = []
     edited_paths: list[str] = []
-    has_page_draft = False
+    observed_work_shas: dict[str, str] = {}
+    has_confirmed_edit = False
     has_preview = False
     inspected_count = 0
     latest_check_result: dict[str, Any] | None = None
@@ -446,8 +447,30 @@ def format_file_results_sv(results: list[dict[str, Any]], reason: str) -> str:
         if plan_id and REVIEW_PLAN_RE.fullmatch(plan_id) and plan_id not in plan_ids:
             plan_ids.append(plan_id)
 
+        cur_work_sha = str(result.get("work_sha256") or "").strip().lower()
+        if plan_id and cur_work_sha:
+            prev_sha = observed_work_shas.get(plan_id)
+            if prev_sha is not None and prev_sha != cur_work_sha:
+                has_confirmed_edit = True
+            observed_work_shas[plan_id] = cur_work_sha
+
         plan = result.get("plan")
-        if isinstance(plan, dict):
+        is_confirmed_mutation = bool(
+            result.get("ok") is True
+            and (
+                result.get("page_draft_saved") is True
+                or result.get("design_reference_saved") is True
+                or result.get("created")
+                or result.get("updated")
+                or result.get("replaced")
+                or result.get("changed_paths")
+                or int(result.get("files_changed") or 0) > 0
+                or result.get("restored_files")
+            )
+        )
+        if is_confirmed_mutation:
+            has_confirmed_edit = True
+        if isinstance(plan, dict) and is_confirmed_mutation:
             rel = str(plan.get("relative_path") or "").strip()
             if rel and rel not in edited_paths:
                 edited_paths.append(rel)
@@ -459,10 +482,6 @@ def format_file_results_sv(results: list[dict[str, Any]], reason: str) -> str:
             latest_check_result = result
         if status == "preview" or result.get("preview_html_ready") is True or result.get("screenshots"):
             has_preview = True
-        if result.get("page_draft") or result.get("page_draft_saved") or (
-            status == "validated" and plan_id
-        ):
-            has_page_draft = True
         if status in {"inspected", "read", "listed", "hierarchy", "ok", "built"} and result.get("ok") is True:
             inspected_count += 1
 
@@ -484,7 +503,7 @@ def format_file_results_sv(results: list[dict[str, Any]], reason: str) -> str:
     # Bullet 1: Workspace / plans / inspection summary
     if plan_ids:
         state_bits: list[str] = []
-        if has_page_draft:
+        if has_confirmed_edit:
             state_bits.append("utkast uppdaterat")
         if edited_paths:
             state_bits.append(f"filer: {', '.join(edited_paths[:2])}")

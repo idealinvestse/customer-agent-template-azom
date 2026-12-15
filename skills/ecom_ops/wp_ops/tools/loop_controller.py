@@ -193,20 +193,50 @@ class WpLoopController:
             return f"Inspekterar målobjekt och tema på {site}."
         return f"Inspekterar målobjekt och tema på {site}."
 
-    def partial(self, reason: str | None = None, *, emit_status: bool = True) -> str:
+    def partial(
+        self,
+        reason: str | None = None,
+        *,
+        emit_status: bool = True,
+        blocker_decision: dict[str, Any] | None = None,
+    ) -> str:
         dyn = self.dynamic
         unmet_mission = sorted(getattr(dyn, "unmet_mission_plans", set()) or ()) if dyn is not None else []
+        eff_blocker = dict(blocker_decision) if isinstance(blocker_decision, dict) else None
+        if eff_blocker is None and dyn is not None and getattr(dyn, "non_retryable_blocker", None):
+            eff_blocker = {"blocked": True, "reason_code": str(dyn.non_retryable_blocker)}
+        if eff_blocker is None and self.active_plan_id and self.active_plan_id in self.planners:
+            pl_blocker = getattr(self.planners[self.active_plan_id], "blocked_decision", None)
+            if isinstance(pl_blocker, dict) and pl_blocker.get("blocked"):
+                eff_blocker = dict(pl_blocker)
+        is_blocked = bool(eff_blocker and eff_blocker.get("blocked"))
         if self.require_page_preview:
             evidence = (
                 f"Sidutkastet är sparat i {self.draft_plan}, men förhandsvisningen är inte verifierad."
                 if self.draft_plan else "Inget sparat sidutkast kunde verifieras."
             )
         elif unmet_mission:
-            evidence = f"Uppdraget i {unmet_mission[-1]} är inte färdigverifierat ännu."
+            evidence = (
+                f"Uppdraget i {unmet_mission[-1]} är tekniskt blockerat och kan inte verifieras som klart."
+                if is_blocked
+                else f"Uppdraget i {unmet_mission[-1]} är inte färdigverifierat ännu."
+            )
         else:
-            evidence = "WordPress-uppgiften kunde inte verifieras som klar."
+            evidence = (
+                "WordPress-uppgiften stoppades av en teknisk blockering."
+                if is_blocked
+                else "WordPress-uppgiften kunde inte verifieras som klar."
+            )
         if emit_status:
             self.status("failed", "Uppgiften inte klar", f"Nästa: {self.next_step}")
+        if is_blocked:
+            reason_line = str((eff_blocker or {}).get("reason_sv") or "").strip()
+            closing = reason_line or "⛔ Uppgiften är tekniskt blockerad tills felet eller servermiljön är åtgärdad."
+            return (
+                f"{evidence}{' ' + reason if reason else ''}\n"
+                f"Nästa steg: {self.next_step}\n"
+                f"{closing}"
+            )
         return (
             f"{evidence}{' ' + reason if reason else ''}\n"
             f"Nästa steg: {self.next_step}\n"

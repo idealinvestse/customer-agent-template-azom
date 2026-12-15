@@ -130,13 +130,35 @@ def _setup_autonomous_env(
             html = "<section class='azom-ty-failed'>Betaling ikke fullført — kontakt support.</section>"
         else:
             conv = 'data-conversion-state="paid"' if fx.get("is_paid", True) else 'data-conversion-state="unpaid"'
-            items_html = "".join(f"<li>{it.get('name')}</li>" for it in (fx.get("line_items") or []))
+            cur = str(fx.get("currency") or "NOK")
+            items_html = "".join(
+                f"<li>{it.get('name')} &times; {int(it.get('quantity') or 1)} — "
+                f"{float(it.get('line_total') or it.get('unit_price') or 0.0):.2f} {cur}</li>"
+                for it in (fx.get("line_items") or [])
+            )
+            total_val = float(fx.get("total") or 0.0)
+            disc_val = float(fx.get("discount_total") or 0.0)
+            ship_val = float(fx.get("shipping_total") or 0.0)
+            tax_val = float(fx.get("tax_total") or 0.0)
+            breakdown_rows = ""
+            if disc_val > 0:
+                breakdown_rows += f"<span>Rabat: {disc_val:.2f} {cur}</span>"
+            if ship_val > 0:
+                breakdown_rows += f"<span>Frakt: {ship_val:.2f} {cur}</span>"
+            if tax_val > 0:
+                breakdown_rows += f"<span>Moms: {tax_val:.2f} {cur}</span>"
+            totals_html = (
+                "<table class='order-total'>"
+                f"<tr><th>Totalt</th><td><strong>{total_val:.2f} {cur}</strong></td></tr>"
+                "</table>"
+            )
             product_ids = {it.get("product_id") for it in fx.get("line_items") or []}
             volvo_li = "<li><a href='/monteringsguide/volvo/'>Volvo guide</a></li>" if 501 in product_ids else ""
             bmw_li = "<li><a href='/monteringsguide/bmw-video/'>BMW installasjonsvideo</a></li>" if has_bmw and 502 in product_ids else ""
             html = (
                 f"<main><div class='azom-ty-dashboard' {conv}>"
                 f"<section class='azom-ty-items'><h3>Dine varer</h3><ul>{items_html}</ul></section>"
+                f"<section class='azom-ty-totals'>{breakdown_rows}{totals_html}</section>"
                 "<section class='azom-ty-delivery'>Estimert levering 2-4 virkedager (PostNord)</section>"
                 f"<section class='azom-ty-guides'><ul>{volvo_li}{bmw_li}</ul></section>"
                 "<section class='azom-ty-accessories'>Tilbehør &amp; upsells</section>"

@@ -38,6 +38,8 @@ from ecom_ops.wp_ops.woo_dev_engine import (
     COMPONENT_SCOPES,
     analyze_deploy_coverage,
     build_synthetic_order_fixture,
+    confirmation_render_is_verified,
+    infer_site_locale_currency,
     render_order_confirmation_sandbox,
     resolve_render_context,
     run_cart_flow_sandbox,
@@ -728,10 +730,22 @@ def handle_runtime_render_confirmation(
             err = error_payload("NotFound")
             err["hint"] = f"Syntetisk order #{arguments['order_id']} saknas — skapa med wc_runtime_create_order."
             return ToolOutput(err, site_id)
+    fixture_self_healed = False
+    fixture_repairs: list[str] = []
+    inf_loc, inf_cur, _ = infer_site_locale_currency(site_obj, site_id=site_id)
+    if fixture is not None:
+        from ecom_ops.integrations.wp.sandbox_self_heal import heal_corrupt_order_fixture
+
+        fixture, fixture_self_healed, fixture_repairs = heal_corrupt_order_fixture(
+            fixture,
+            scenario=str(arguments.get("scenario") or fixture.get("scenario") or "paid_order"),
+            currency=inf_cur,
+            locale=inf_loc,
+        )
     if fixture is None:
         scenario = str(arguments.get("scenario") or "paid_order").strip().lower()
         try:
-            fixture = build_synthetic_order_fixture(scenario)
+            fixture = build_synthetic_order_fixture(scenario, currency=inf_cur, locale=inf_loc)
         except ValueError as exc:
             err = error_payload("InvalidToolArguments")
             err["hint"] = str(exc)
@@ -755,22 +769,25 @@ def handle_runtime_render_confirmation(
         viewport="both",
         require_all_sections=req_all,
         runtime_result=rt_res,
+        file_sources=ctx_files.get("file_sources"),
     )
     extra_texts: list[tuple[str, str]] = []
     extra_jsons: list[tuple[str, dict[str, Any]]] = []
     if rendered.get("runtime_executed") and rendered.get("rendered_html"):
+        render_verified = confirmation_render_is_verified(rendered)
         extra_texts.append(("artifacts/runtime_last_confirmation.html", str(rendered["rendered_html"])))
         extra_jsons.append(
             (
                 "artifacts/stage_evidence_preview.json",
                 {
                     "evidence_source": "sandbox_runtime",
-                    "render_verified": True,
+                    "render_verified": render_verified,
                     "work_sha256": work_sha,
                     "html": str(rendered["rendered_html"])[:24000],
                     "html_sha256": str(rendered.get("rendered_sha256") or ""),
                     "template_sha256": work_sha,
-                    "status": "rendered",
+                    "status": "rendered" if render_verified else "failed",
+                    "issues": list(rendered.get("issues") or [])[:10],
                 },
             )
         )
@@ -782,6 +799,12 @@ def handle_runtime_render_confirmation(
     payload["site_id"] = site_id
     payload["plan_id"] = plan_id
     payload["work_sha256"] = work_sha
+    if fixture_self_healed:
+        payload["fixture_self_healed"] = True
+        payload["fixture_repairs"] = fixture_repairs[:8]
+    from ecom_ops.wp_ops.verdict_contract import extract_tool_verdict
+
+    payload["verdict"] = extract_tool_verdict("wc_runtime_render_confirmation", payload)
     confirm_art = {k: v for k, v in payload.items() if k != "rendered_html"}
     ok_commit, committed = commit_workspace_evidence(
         tools,
@@ -1571,7 +1594,24 @@ def handle_verify_acceptance_criteria(
             plan_row=plan_row,
         )
         ev_digests, ev_bundle = compute_evidence_digests(ws_root)
+        from ecom_ops.wp_ops.quality_review import run_independent_quality_review
+
+        mc_eval = plan_row.get("mission_contract") if isinstance(plan_row.get("mission_contract"), dict) else None
+        qrev = run_independent_quality_review(
+            workspace_files=ws_files,
+            mission_contract=mc_eval,
+            purchase_flow_result=pf_res,
+            confirmation_render_result=conf_res,
+            browser_audit_result=br_res,
+            site_id=site_id,
+        )
+        evaluated["quality_review"] = qrev
+        if qrev.get("blocking_findings"):
+            merged_blocks = list(dict.fromkeys([*(evaluated.get("blocking_reasons") or ()), *qrev["blocking_findings"]]))
+            evaluated["blocking_reasons"] = merged_blocks
+            evaluated["ready_for_staging"] = False
         payload = _scrub(tools, site_obj, evaluated, max_len=240)
+        payload["quality_review"] = qrev
         payload["site_id"] = site_id
         payload["plan_id"] = plan_id
         payload["mode"] = "verify_and_persist" if should_persist else "inspect_only"
@@ -1581,6 +1621,9 @@ def handle_verify_acceptance_criteria(
         payload["evidence_bundle_sha256"] = ev_bundle
         if should_persist:
             _write_artifact_json(ws_root, "artifacts/acceptance_verification.json", payload)
+    from ecom_ops.wp_ops.verdict_contract import extract_tool_verdict
+
+    payload["verdict"] = extract_tool_verdict("wp_verify_acceptance_criteria", payload)
     if should_persist and payload.get("ready_for_staging") is False:
         resolved_ops = ops or tools._review_plans()
         store = getattr(resolved_ops, "store", None) or getattr(tools.service, "plans", None)
@@ -1638,6 +1681,9 @@ def handle_runtime_diagnose(
     rt_prod = _read_artifact_json(ws_root, "artifacts/runtime_product_test.json", expected_work_sha=work_sha)
     rt_pi = _read_artifact_json(ws_root, "artifacts/runtime_product_interactions.json", expected_work_sha=work_sha)
     pf_res = _read_artifact_json(ws_root, "artifacts/runtime_purchase_flow.json", expected_work_sha=work_sha)
+    conf_res = _read_artifact_json(ws_root, "artifacts/runtime_order_confirmation.json", expected_work_sha=work_sha)
+    acc_res = _read_artifact_json(ws_root, "artifacts/acceptance_verification.json", expected_work_sha=work_sha)
+    prev_ev = _read_artifact_json(ws_root, "artifacts/stage_evidence_preview.json", expected_work_sha=work_sha)
     cf_res = _read_artifact_json(ws_root, "artifacts/runtime_cart_flow.json", expected_work_sha=work_sha)
     chk_res = _read_artifact_json(ws_root, "artifacts/runtime_checkout_flow.json", expected_work_sha=work_sha)
     br_res = _read_artifact_json(ws_root, "artifacts/runtime_browser_audit.json", expected_work_sha=work_sha)
@@ -1652,6 +1698,58 @@ def handle_runtime_diagnose(
 
     root_causes: list[dict[str, str]] = []
     next_actions: list[str] = []
+    php_errors_out: list[str] = []
+    static_findings_out: list[dict[str, Any]] = []
+    failed_scenarios_out: list[str] = []
+    check_rows = [r for r in (plan_row.get("checks") or ()) if isinstance(r, dict)]
+    for crow in check_rows:
+        cjob = str(crow.get("job") or "")
+        cst = str(crow.get("status") or "").lower()
+        if cst == "failed":
+            c_finds = [str(x) for x in (crow.get("findings") or ()) if str(x).strip()]
+            c_errs = [e for e in (crow.get("errors") or ()) if isinstance(e, dict)]
+            if c_errs:
+                for ce in c_errs[:10]:
+                    static_findings_out.append(
+                        {
+                            "job": cjob,
+                            "file": str(ce.get("file") or ""),
+                            "line": int(ce.get("line") or 0),
+                            "source": str(ce.get("source") or ""),
+                            "message": str(ce.get("message") or ""),
+                        }
+                    )
+            root_causes.append(
+                {
+                    "layer": f"check_{cjob}",
+                    "rule": str(crow.get("reason") or "check_failed"),
+                    "path": str(c_errs[0].get("file") if c_errs else cjob),
+                    "detail": c_finds[0] if c_finds else str(crow.get("summary") or f"{cjob} failed"),
+                }
+            )
+            next_actions.append(f"Åtgärda misslyckad kontroll '{cjob}': {c_finds[0] if c_finds else crow.get('summary') or ''}.")
+        elif cst == "unavailable":
+            rsn = str(crow.get("reason") or "runtime_unavailable")
+            root_causes.append(
+                {
+                    "layer": "host_environment",
+                    "rule": rsn,
+                    "path": cjob,
+                    "detail": str(crow.get("summary") or f"{cjob} unavailable: {rsn}"),
+                }
+            )
+            next_actions.append(f"Hostmiljön saknar '{cjob}' ({rsn}) — använd 'Kolla miljön igen' efter installation.")
+
+    from ecom_ops.wp_ops.review.capabilities import probe_host_capabilities
+
+    req_jobs = [str(r.get("job")) for r in check_rows if r.get("policy") == "required" and r.get("job")]
+    cap_report = probe_host_capabilities(
+        site=site_obj,
+        data_dir=tools.service.data_dir,
+        required_jobs=req_jobs or None,
+    )
+    missing_caps = list(cap_report.get("missing_capabilities") or [])
+
     for viol in _woo_rt.scan_php_sandbox_violations(code_files):
         root_causes.append(
             {
@@ -1664,13 +1762,58 @@ def handle_runtime_diagnose(
         next_actions.append("Ta bort förbjudna PHP-anrop (shell, nätverk, filskrivning, eval) — de körs aldrig i sandlådan.")
     for f in static_res.get("findings") or ():
         if isinstance(f, dict) and f.get("severity") in {"high", "medium"}:
+            static_findings_out.append(
+                {
+                    "job": "woo_static",
+                    "file": str(f.get("path") or ""),
+                    "line": int(f.get("line") or 0),
+                    "source": str(f.get("rule") or ""),
+                    "message": str(f.get("message") or ""),
+                }
+            )
             root_causes.append(
                 {"layer": "static_php", "rule": str(f.get("rule")), "path": str(f.get("path")), "detail": str(f.get("message"))}
             )
+
+    for cname, cdoc in (("purchase_flow", pf_res), ("order_confirmation", conf_res)):
+        if isinstance(cdoc, dict):
+            for perr in cdoc.get("php_errors") or ():
+                s_err = str(perr).strip()
+                if s_err and s_err not in php_errors_out:
+                    php_errors_out.append(s_err)
+            for sc in cdoc.get("failed_scenarios") or ():
+                s_sc = str(sc).strip()
+                if s_sc and s_sc not in failed_scenarios_out:
+                    failed_scenarios_out.append(s_sc)
+            if not cdoc.get("passed"):
+                for perr in cdoc.get("php_errors") or ():
+                    root_causes.append(
+                        {"layer": cname, "rule": "php_runtime_error", "path": "woocommerce", "detail": str(perr)}
+                    )
+                for iss in cdoc.get("issues") or ():
+                    root_causes.append(
+                        {"layer": cname, "rule": str(iss), "path": "woocommerce", "detail": f"{cname}: {iss}"}
+                    )
+                next_actions.extend(str(h) for h in (cdoc.get("remediation_hints") or ()))
+
     if isinstance(pf_res, dict) and not pf_res.get("passed"):
         for sc in pf_res.get("failed_scenarios") or ():
             root_causes.append({"layer": "purchase_flow", "rule": str(sc), "path": "woocommerce", "detail": f"Scenario '{sc}' misslyckades"})
         next_actions.extend(str(h) for h in (pf_res.get("remediation_hints") or ()))
+    if isinstance(prev_ev, dict) and prev_ev.get("render_verified") is False:
+        root_causes.append(
+            {
+                "layer": "stage_preview_evidence",
+                "rule": "render_not_verified",
+                "path": "artifacts/stage_evidence_preview.json",
+                "detail": f"Förhandsvisningsrendering ej verifierad: {prev_ev.get('issues') or prev_ev.get('status')}",
+            }
+        )
+    if isinstance(acc_res, dict) and acc_res.get("ready_for_staging") is False:
+        for br in acc_res.get("blocking_reasons") or ():
+            root_causes.append(
+                {"layer": "acceptance", "rule": str(br), "path": "artifacts/acceptance_verification.json", "detail": f"Acceptanskriterium blockerat: {br}"}
+            )
     for layer_name, art_doc in (
         ("cart_flow", cf_res),
         ("checkout_flow", chk_res),
@@ -1708,6 +1851,59 @@ def handle_runtime_diagnose(
         page_draft=page_draft,
         product_edits=product_edits,
     )
+    from ecom_ops.wp_ops.quality_review import run_independent_quality_review
+    from ecom_ops.wp_ops.repair_memory import RepairMemoryStore
+    from ecom_ops.wp_ops.self_healing import diagnose_minimum_discriminator
+
+    qrev_diag = run_independent_quality_review(
+        workspace_files=ws_files,
+        mission_contract=plan_row.get("mission_contract") if isinstance(plan_row.get("mission_contract"), dict) else None,
+        purchase_flow_result=pf_res,
+        confirmation_render_result=conf_res,
+        browser_audit_result=br_res,
+        site_id=site_id,
+    )
+
+    base_diag = diagnose_minimum_discriminator(
+        root_causes=root_causes,
+        php_errors=php_errors_out,
+        static_findings=static_findings_out,
+        failed_scenarios=failed_scenarios_out,
+        missing_capabilities=missing_caps,
+        browser_audit=br_res if isinstance(br_res, dict) else None,
+    )
+    mem_ranked: list[str] = []
+    avoid_strats: list[str] = []
+    try:
+        mem_store = RepairMemoryStore(tools.service.data_dir)
+        fam_candidates = [base_diag.recommended_strategy, *base_diag.alternative_strategies]
+        mem_ranked = mem_store.rank_strategies(
+            failure_family=base_diag.failure_family,
+            candidates=fam_candidates,
+            site_id=site_id,
+            theme_arch=str(plan_row.get("theme_architecture") or ""),
+        )
+        avoid_strats = mem_store.failed_strategies(
+            failure_family=base_diag.failure_family,
+        )
+    except Exception:
+        mem_ranked = []
+        avoid_strats = []
+    diag_res = diagnose_minimum_discriminator(
+        root_causes=root_causes,
+        php_errors=php_errors_out,
+        static_findings=static_findings_out,
+        failed_scenarios=failed_scenarios_out,
+        missing_capabilities=missing_caps,
+        browser_audit=br_res if isinstance(br_res, dict) else None,
+        tried_strategies=avoid_strats,
+        memory_ranked_strategies=mem_ranked,
+    )
+    diag_summary = (
+        "Inga blockerande fel hittades i sandlåda eller hostkontroller."
+        if not root_causes
+        else "; ".join(f"{rc['layer']}:{rc['rule']} ({rc['detail'][:80]})" for rc in root_causes[:3])
+    )
     payload = _scrub(
         tools,
         site_obj,
@@ -1719,11 +1915,25 @@ def handle_runtime_diagnose(
             "work_sha256": normalize_sha256(work_sha),
             "verification_profile": profile_info["profile_id"],
             "mandatory_criteria": profile_info["mandatory_criteria"],
+            "summary": diag_summary,
+            "php_errors": php_errors_out[:12],
+            "static_findings": static_findings_out[:15],
+            "failed_scenarios": failed_scenarios_out[:15],
+            "missing_capabilities": missing_caps,
+            "environment_fingerprint": str(cap_report.get("environment_fingerprint") or ""),
             "root_causes": root_causes[:30],
-            "next_actions": list(dict.fromkeys(next_actions))[:12],
+            "next_actions": list(dict.fromkeys([*next_actions, diag_res.repair_hypothesis]))[:12],
+            "diagnosis": diag_res.to_dict(),
+            "quality_review": qrev_diag,
+            "recommended_strategy": diag_res.recommended_strategy,
+            "alternative_strategies": list(diag_res.alternative_strategies),
+            "avoid_strategies": avoid_strats,
         },
         max_len=240,
     )
+    from ecom_ops.wp_ops.verdict_contract import extract_tool_verdict
+
+    payload["verdict"] = extract_tool_verdict("wp_runtime_diagnose", payload)
     return ToolOutput(payload, site_id)
 
 
