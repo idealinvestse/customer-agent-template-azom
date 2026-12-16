@@ -128,7 +128,11 @@ def register_health_routes(app: Flask) -> None:
 
     @app.route("/ready")
     def readiness():
-        from ecom_ops.ops_status import readiness_from_last_poll
+        from ecom_ops.ops_status import (
+            probe_cases_database,
+            readiness_from_last_poll,
+            validate_runtime_configuration,
+        )
         from ecom_ops.runtime_env import env_flag
 
         is_mock = env_flag("AZOM_USE_MOCK", default=True)
@@ -138,15 +142,36 @@ def register_health_routes(app: Flask) -> None:
         except Exception as exc:
             _log.error("readiness_from_last_poll failed: %s", type(exc).__name__)
             return jsonify({"ok": False, "error_class": "unavailable", **rel}), 503
-        db_ready = bool(rd.get("ok", False))
-        ok = db_ready and (is_mock or bool(rel.get("releases_aligned", False)))
+        try:
+            db_probe = probe_cases_database()
+        except Exception as exc:
+            _log.error("probe_cases_database failed: %s", type(exc).__name__)
+            db_probe = {"ok": False, "detail": f"probe_failed:{type(exc).__name__}"}
+        try:
+            cfg_probe = validate_runtime_configuration()
+        except Exception as exc:
+            _log.error("validate_runtime_configuration failed: %s", type(exc).__name__)
+            cfg_probe = {
+                "ok": False,
+                "errors": [type(exc).__name__],
+                "detail": f"config_probe_failed:{type(exc).__name__}",
+            }
+
+        poll_ready = bool(rd.get("ok", False))
+        db_ready = bool(db_probe.get("ok", False))
+        config_valid = bool(cfg_probe.get("ok", False))
+        aligned = bool(rel.get("releases_aligned", False))
+        ok = db_ready and config_valid and poll_ready and (is_mock or aligned)
         return (
             jsonify(
                 {
                     "ok": ok,
                     "readiness": rd,
                     "database_ready": db_ready,
-                    "configuration_valid": True,
+                    "database_probe": db_probe,
+                    "configuration_valid": config_valid,
+                    "configuration_probe": cfg_probe,
+                    "poll_ready": poll_ready,
                     **rel,
                 }
             ),

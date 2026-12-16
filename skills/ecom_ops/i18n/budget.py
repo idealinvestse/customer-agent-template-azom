@@ -107,6 +107,8 @@ class I18nBudgetTracker:
         job_id: str | None = None,
         job_cap_usd: float | None = None,
     ) -> dict[str, Any]:
+        from ecom_ops.budget_ledger import BudgetLedger
+
         now = wall_clock.now()
         month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).isoformat()
         events = _read_events_since(self.telemetry, month_start)
@@ -129,6 +131,15 @@ class I18nBudgetTracker:
             if job_id and str(meta.get("i18n_job_id") or "") == job_id:
                 job_usd += max(0.0, usd)
                 job_calls += 1
+
+        archived = BudgetLedger.for_telemetry_path(self.telemetry.path).i18n_totals(
+            month_prefix=now.strftime("%Y-%m"),
+            job_id=job_id,
+        )
+        monthly_usd += float(archived["monthly_usd"])
+        monthly_calls += int(archived["monthly_calls"])
+        job_usd += float(archived["job_usd"])
+        job_calls += int(archived["job_calls"])
 
         eff_job_cap = (
             float(job_cap_usd)

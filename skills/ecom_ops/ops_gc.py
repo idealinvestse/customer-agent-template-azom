@@ -586,6 +586,13 @@ def _rotate_jsonl_logs(
                     )
                     dst_1 = root / f"{filename}.1.gz"
                     try:
+                        if filename == "telemetry.jsonl":
+                            from ecom_ops.budget_ledger import BudgetLedger
+
+                            with log_path.open("r", encoding="utf-8") as tel_fh:
+                                BudgetLedger.for_telemetry_path(log_path).record_archived_events(
+                                    tel_fh.readlines()
+                                )
                         # Compress before shifting archives so an I/O error never rotates away .1.gz.
                         with log_path.open("rb") as src_fh, gzip.open(
                             tmp_gz, "wb", compresslevel=6

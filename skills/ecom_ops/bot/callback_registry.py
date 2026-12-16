@@ -46,7 +46,7 @@ CALLBACK_SPECS: tuple[CallbackSpec, ...] = (
     # --- Serialized mutating action callbacks ---
     CallbackSpec(
         name="cases_approve",
-        pattern=_ci(r"^cases:approve:([0-9a-f]{8})$"),
+        pattern=_ci(r"^cases:approve:([0-9a-f]{8})(?::([0-9a-f]{12}))?$"),
         operation_type="mutation",
         queue_kind="action",
         mutating=True,
@@ -76,7 +76,7 @@ CALLBACK_SPECS: tuple[CallbackSpec, ...] = (
     ),
     CallbackSpec(
         name="order_set",
-        pattern=_ci(r"^order:set:(\d{1,12}):([a-z][a-z-]{0,31})$"),
+        pattern=_ci(r"^order:set:(\d{1,12}):([a-z][a-z-]{0,31})(?::([0-9a-f]{12}))?$"),
         operation_type="mutation",
         queue_kind="action",
         mutating=True,
@@ -91,7 +91,7 @@ CALLBACK_SPECS: tuple[CallbackSpec, ...] = (
     ),
     CallbackSpec(
         name="product_desc",
-        pattern=_ci(r"^product:desc:(0|[1-9]\d{0,11}):([01])$"),
+        pattern=_ci(r"^product:desc:(0|[1-9]\d{0,11}):([01])(?::([0-9a-f]{12}))?$"),
         operation_type="mutation",
         queue_kind="action",
         mutating=True,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -38,6 +39,7 @@ from ecom_ops.wp_ops.registry import load_sites, site_by_id
 
 _SERVICE_LOCK = threading.Lock()
 _SERVICES: dict[str, ShopIntelService] = {}
+_LOG = logging.getLogger(__name__)
 
 _MODE_DOMAINS: dict[str, tuple[str, ...]] = {
     "full": VALID_DOMAINS,
@@ -592,15 +594,38 @@ class ShopIntelService:
             nxt = sched.get("next_run_at")
             if nxt and str(nxt) > now_iso:
                 continue
-            res = self.run_learning(
-                str(sched["site_id"]),
-                actor=actor,
-                mode=str(sched.get("mode") or "full"),
-            )
-            executed.append({"site_id": sched["site_id"], "ok": bool(res.get("ok")), "result": res})
+            sid = str(sched["site_id"])
+            try:
+                res = self.run_learning(
+                    sid,
+                    actor=actor,
+                    mode=str(sched.get("mode") or "full"),
+                )
+            except Exception as exc:
+                _LOG.warning(
+                    "shop_intel_schedule_site_failed",
+                    extra={"site_id": sid, "error": type(exc).__name__},
+                )
+                res = {
+                    "ok": False,
+                    "site_id": sid,
+                    "error_class": type(exc).__name__,
+                    "message": scrub_text(str(exc), max_chars=200),
+                }
+            executed.append({"site_id": sid, "ok": bool(res.get("ok")), "result": res})
+        succeeded_count = sum(1 for row in executed if row["ok"])
+        failed_count = len(executed) - succeeded_count
+        agg_status = (
+            "ok"
+            if failed_count == 0
+            else ("partial" if succeeded_count > 0 else "failed")
+        )
         out: dict[str, Any] = {
-            "ok": True,
+            "ok": failed_count == 0,
+            "status": agg_status,
             "executed_count": len(executed),
+            "succeeded_count": succeeded_count,
+            "failed_count": failed_count,
             "executed": executed,
         }
         if clean_sid:

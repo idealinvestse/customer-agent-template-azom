@@ -98,12 +98,16 @@ if [[ "$url" == */ready ]]; then
     bot_sha="${FAKE_BOT_SHA:-$sha}"
     bot_sha_json="\"${bot_sha}\""
   fi
+  db_ready="${FAKE_DB_READY:-true}"
+  cfg_valid="${FAKE_CONFIG_VALID:-true}"
+  poll_ready="${FAKE_POLL_READY:-true}"
+  ready_ok="${FAKE_READY_OK:-true}"
   if [[ "${FAKE_OMIT_ALIGNED:-0}" == "1" ]]; then
-    printf '{"ok":true,"release_sha":"%s","dashboard_release":"%s","dashboard_alive":true,"dashboard_started_at":"%s","telegram_release":%s,"telegram_alive":%s,"telegram_started_at":"%s"}\n' \
-      "$sha" "$dash_sha" "$dash_ts" "$bot_sha_json" "$bot_alive" "$bot_ts"
+    printf '{"ok":%s,"database_ready":%s,"configuration_valid":%s,"poll_ready":%s,"release_sha":"%s","dashboard_release":"%s","dashboard_alive":true,"dashboard_started_at":"%s","telegram_release":%s,"telegram_alive":%s,"telegram_started_at":"%s"}\n' \
+      "$ready_ok" "$db_ready" "$cfg_valid" "$poll_ready" "$sha" "$dash_sha" "$dash_ts" "$bot_sha_json" "$bot_alive" "$bot_ts"
   else
-    printf '{"ok":true,"release_sha":"%s","dashboard_release":"%s","dashboard_alive":true,"dashboard_started_at":"%s","telegram_release":%s,"telegram_alive":%s,"telegram_started_at":"%s","releases_aligned":%s}\n' \
-      "$sha" "$dash_sha" "$dash_ts" "$bot_sha_json" "$bot_alive" "$bot_ts" "$aligned"
+    printf '{"ok":%s,"database_ready":%s,"configuration_valid":%s,"poll_ready":%s,"release_sha":"%s","dashboard_release":"%s","dashboard_alive":true,"dashboard_started_at":"%s","telegram_release":%s,"telegram_alive":%s,"telegram_started_at":"%s","releases_aligned":%s}\n' \
+      "$ready_ok" "$db_ready" "$cfg_valid" "$poll_ready" "$sha" "$dash_sha" "$dash_ts" "$bot_sha_json" "$bot_alive" "$bot_ts" "$aligned"
   fi
 fi
 exit 0

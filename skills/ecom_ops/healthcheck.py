@@ -683,10 +683,14 @@ def _add_model_and_channel_checks(
     )
 
     # Telegram
+    tg_disabled = env_flag("AZOM_TELEGRAM_BOT_DISABLED", default=False)
     tg_token = _has_env("TELEGRAM_BOT_TOKEN")
     tg_allow = bool(effective_telegram_allowlist())
     tg_map = bool(effective_telegram_actor_map())
-    if tg_token and not is_mock and (not tg_allow or not tg_map):
+    if tg_disabled:
+        tg_status = "info"
+        tg_fix = ""
+    elif tg_token and not is_mock and (not tg_allow or not tg_map):
         tg_status = "fail"
         tg_fix = (
             "Lägg till Telegram User ID i /oscar/telegram eller sätt "
@@ -703,9 +707,13 @@ def _add_model_and_channel_checks(
             name="Telegram-bot",
             status=tg_status,
             detail=(
-                f"token={'satt' if tg_token else 'saknas (dry-run)'}, "
-                f"allowlist={'satt' if tg_allow else 'tom'}, "
-                f"actor_map={'satt' if tg_map else 'tom'}"
+                "valfri Telegram-profil avstängd via AZOM_TELEGRAM_BOT_DISABLED=1"
+                if tg_disabled
+                else (
+                    f"token={'satt' if tg_token else 'saknas (dry-run)'}, "
+                    f"allowlist={'satt' if tg_allow else 'tom'}, "
+                    f"actor_map={'satt' if tg_map else 'tom'}"
+                )
             ),
             fix=tg_fix,
         )
@@ -1607,9 +1615,19 @@ def run_healthcheck(
                         fix="Kör systemctl restart azom-dashboard.service" if not dash_active else "",
                     )
                 )
+            tg_disabled = env_flag("AZOM_TELEGRAM_BOT_DISABLED", default=False)
             tg_set = _has_env("TELEGRAM_BOT_TOKEN")
             bot_state = states.get("azom-bot.service", {})
-            if tg_set and bot_state.get("load_state") == "loaded":
+            if tg_disabled:
+                _add(
+                    CheckItem(
+                        category="systemd",
+                        name="systemd azom-bot",
+                        status="info",
+                        detail="valfri Telegram-profil avstängd via AZOM_TELEGRAM_BOT_DISABLED=1",
+                    )
+                )
+            elif tg_set and bot_state.get("load_state") == "loaded":
                 bot_active = bot_state.get("active_state") == "active"
                 _add(
                     CheckItem(
@@ -1666,8 +1684,18 @@ def run_healthcheck(
     details["runtime_snapshot"] = snap
 
     poller = snap.get("poller") or {}
+    tg_disabled = env_flag("AZOM_TELEGRAM_BOT_DISABLED", default=False)
     tg_token_set = _has_env("TELEGRAM_BOT_TOKEN")
-    if poller.get("present"):
+    if tg_disabled:
+        _add(
+            CheckItem(
+                category="runtime_snapshot",
+                name="Telegram poller-lease",
+                status="info",
+                detail="valfri Telegram-profil avstängd via AZOM_TELEGRAM_BOT_DISABLED=1",
+            )
+        )
+    elif poller.get("present"):
         p_ok = bool(poller.get("healthy"))
         _add(
             CheckItem(

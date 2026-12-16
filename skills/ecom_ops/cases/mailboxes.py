@@ -73,6 +73,17 @@ def enabled_mailboxes(path: Path | None = None) -> list[MailboxConfig]:
     return [m for m in load_mailboxes(path) if m.enabled]
 
 
+def get_mailbox(mailbox_id: str, path: Path | None = None) -> MailboxConfig | None:
+    """Return configured mailbox matching ``mailbox_id`` (enabled or disabled)."""
+    target = str(mailbox_id or "").strip()
+    if not target:
+        return None
+    for mb in load_mailboxes(path):
+        if mb.id == target:
+            return mb
+    return None
+
+
 def _env_present(name: str) -> bool:
     return bool((os.environ.get(name) or "").strip())
 

@@ -78,6 +78,13 @@ class MarketingService:
         self.suggests = suggests or MarketingSuggestStore()
         self.telemetry = telemetry or default_telemetry
         self.escalation = escalation or default_escalation
+        self._last_woo_fetch_meta: dict[str, Any] = {
+            "source_status": "ok",
+            "coverage_complete": True,
+            "truncated": False,
+            "error": "",
+            "pages_fetched": 0,
+        }
 
     def _actor(self, actor: Actor | str | None) -> Actor:
         target = actor if actor is not None else self._default_actor
@@ -215,16 +222,43 @@ class MarketingService:
             ads = self.ads.digest(days=d)
             ga_purchases = int(ga.get("ecommerce_purchases") or 0)
             ads_conv = float(ads.get("conversions") or 0)
+            woo_meta = {
+                "source_status": "ok",
+                "coverage_complete": True,
+                "truncated": False,
+                "error": "",
+            }
             woo_n = woo_purchases
             if woo_n is None:
-                woo_n = self._woo_purchase_count(days=d)
-            bands = self._divergence_bands(
-                woo=float(woo_n),
-                ga=float(ga_purchases),
-                ads=ads_conv,
-                warn_pct=cfg.purchase_divergence_warn_pct,
-                error_pct=cfg.purchase_divergence_error_pct,
+                woo_n, woo_meta = self._woo_purchase_count_with_status(days=d)
+            woo_unavailable = (
+                woo_n is None
+                or str(woo_meta.get("source_status") or "ok") != "ok"
+                or not bool(woo_meta.get("coverage_complete", True))
             )
+            if woo_unavailable:
+                ga_ads_bands = self._divergence_bands(
+                    woo=0.0,
+                    ga=float(ga_purchases),
+                    ads=ads_conv,
+                    warn_pct=cfg.purchase_divergence_warn_pct,
+                    error_pct=cfg.purchase_divergence_error_pct,
+                )
+                bands = {
+                    "woo_vs_ga": None,
+                    "woo_vs_ads": None,
+                    "ga_vs_ads": ga_ads_bands["ga_vs_ads"],
+                    "warn_pct": ga_ads_bands["warn_pct"],
+                    "error_pct": ga_ads_bands["error_pct"],
+                }
+            else:
+                bands = self._divergence_bands(
+                    woo=float(woo_n),
+                    ga=float(ga_purchases),
+                    ads=ads_conv,
+                    warn_pct=cfg.purchase_divergence_warn_pct,
+                    error_pct=cfg.purchase_divergence_error_pct,
+                )
             landings = self.ga4.landing_pages(days=d)
             urls = self.ads.final_urls()
             landing_flags = [
@@ -235,10 +269,12 @@ class MarketingService:
                 and int(lp.get("sessions") or 0) >= 50
             ]
             shopping = self.ads.shopping()
+            src_status = str(woo_meta.get("source_status") or "unavailable")
+            woo_err = str(woo_meta.get("error") or "")
             data = {
                 "days": d,
                 "counts": {
-                    "woo_purchases": woo_n,
+                    "woo_purchases": None if woo_unavailable else woo_n,
                     "ga_ecommerce_purchases": ga_purchases,
                     "ads_conversions": ads_conv,
                 },
@@ -247,13 +283,32 @@ class MarketingService:
                 "landing_flags": landing_flags,
                 "ads_final_urls": urls,
                 "shopping_products": shopping,
-                "truth_note": "Prefer Woo for order count; treat GA/Ads as marketing views",
+                "comparison_suppressed": woo_unavailable,
+                "coverage_complete": not woo_unavailable,
+                "source_status": src_status,
+                "woo_error": woo_err,
+                "truth_note": (
+                    "WooCommerce orderdata otillgänglig eller ofullständig — jämförelse pausad (fail-closed)"
+                    if woo_unavailable
+                    else "Prefer Woo for order count; treat GA/Ads as marketing views"
+                ),
             }
             self.telemetry.record(
                 action="marketing_report",
                 site="azom",
-                meta={"kind": "consistency", "days": d, "actor": actor_obj.name},
+                meta={
+                    "kind": "consistency",
+                    "days": d,
+                    "actor": actor_obj.name,
+                    "source_status": src_status,
+                },
             )
+            if woo_unavailable:
+                return MarketingResult(
+                    ok=False,
+                    message=f"WooCommerce-orderläsning {src_status}: {woo_err or 'ofullständig'}",
+                    data=data,
+                )
             return MarketingResult(ok=True, message="Consistency check", data=data)
         except (AccessDenied, PermissionError) as exc:
             return MarketingResult(ok=False, message=str(exc))
@@ -277,12 +332,46 @@ class MarketingService:
             ads_currency = str(ads.get("currency") or cfg.default_currency).strip().upper()
             rev_by_currency: dict[str, float] = {}
             currency_mixed = False
+            woo_meta: dict[str, Any] = {
+                "source_status": "ok",
+                "coverage_complete": True,
+                "truncated": False,
+                "error": "",
+            }
             if woo_revenue is not None:
                 rev: float | None = float(woo_revenue)
                 rev_by_currency = {ads_currency: round(rev, 2)}
                 mer_val = (rev / spend) if spend > 0 else None
             else:
-                rev_by_currency = self._woo_revenue_by_currency(days=d)
+                rev_by_currency_raw, woo_meta = self._woo_revenue_by_currency_with_status(days=d)
+                woo_unavailable = (
+                    rev_by_currency_raw is None
+                    or str(woo_meta.get("source_status") or "ok") != "ok"
+                    or not bool(woo_meta.get("coverage_complete", True))
+                )
+                if woo_unavailable:
+                    src_status = str(woo_meta.get("source_status") or "unavailable")
+                    woo_err = str(woo_meta.get("error") or "")
+                    return MarketingResult(
+                        ok=False,
+                        message=f"WooCommerce-intäkt {src_status}: {woo_err or 'ofullständig'}",
+                        data={
+                            "days": d,
+                            "woo_revenue": None,
+                            "woo_revenue_by_currency": {},
+                            "currency_mixed": False,
+                            "ads_spend": spend,
+                            "mer": None,
+                            "currency": ads_currency,
+                            "comparison_suppressed": True,
+                            "coverage_complete": False,
+                            "source_status": src_status,
+                            "woo_error": woo_err,
+                            "note": "WooCommerce orderdata otillgänglig eller ofullständig — MER pausad (fail-closed)",
+                        },
+                    )
+                assert rev_by_currency_raw is not None
+                rev_by_currency = rev_by_currency_raw
                 if len(rev_by_currency) > 1:
                     currency_mixed = True
                     matching = rev_by_currency.get(ads_currency)
@@ -316,6 +405,10 @@ class MarketingService:
                     "ads_spend": spend,
                     "mer": round(mer_val, 3) if mer_val is not None else None,
                     "currency": ads_currency,
+                    "comparison_suppressed": False,
+                    "coverage_complete": True,
+                    "source_status": "ok",
+                    "woo_error": "",
                     "note": note,
                 },
             )
@@ -517,6 +610,7 @@ class MarketingService:
             authorize_target_ref(actor_obj.name, ref)
 
             res_svc = get_research_service()
+            sync_wid = f"mkt-sync-{os.getpid()}" if wait else None
             job = res_svc.start_research(
                 topic,
                 actor=actor_obj.name,
@@ -524,6 +618,7 @@ class MarketingService:
                 depth=depth,
                 target_ref=ref,
                 start_worker=(False if wait else not is_mock_mode()),
+                claim_worker_id=sync_wid,
             )
             self.telemetry.record(
                 action="marketing_research_started",
@@ -563,7 +658,11 @@ class MarketingService:
                 fetcher=res_svc.fetcher,
                 telemetry=res_svc.telemetry,
             )
-            finished = engine.run_job(job.research_id)
+            finished = engine.run_job(
+                job.research_id,
+                worker_id=job.lease_owner,
+                lease_version=job.lease_version or None,
+            )
             brief_res = (
                 res_svc.get_brief(finished.research_id, actor=actor_obj.name)
                 if finished.status in {"completed", "partial"}
@@ -872,6 +971,15 @@ class MarketingService:
         """Orders in lookback window across live production markets (skips staging hosts)."""
         from ecom_ops.integrations.woocommerce import client_from_env
 
+        fetch_meta: dict[str, Any] = {
+            "source_status": "ok",
+            "coverage_complete": True,
+            "truncated": False,
+            "error": "",
+            "pages_fetched": 0,
+        }
+        self._last_woo_fetch_meta = fetch_meta
+
         is_mock = self._mock_runtime()
         domains_to_query: list[str | None] = [None]
         if not is_mock:
@@ -886,6 +994,7 @@ class MarketingService:
         before = end.isoformat().replace("+00:00", "Z")
         collected: list[Any] = []
         seen_keys: set[tuple[str, str]] = set()
+        succeeded_any = False
         for dom in domains_to_query:
             if dom is None:
                 woo = client_from_env(use_mock=self._use_mock)
@@ -897,14 +1006,23 @@ class MarketingService:
             if not is_mock and self._is_staging_url(str(getattr(woo, "base_url", "") or "")):
                 continue
             page = 1
+            hit_domain_cap = False
             while page <= 20 and len(collected) < 2000:
-                batch = woo.list_orders(
-                    status="processing,completed",
-                    per_page=100,
-                    page=page,
-                    after=after,
-                    before=before,
-                )
+                try:
+                    batch = woo.list_orders(
+                        status="processing,completed",
+                        per_page=100,
+                        page=page,
+                        after=after,
+                        before=before,
+                    )
+                except Exception as exc:
+                    fetch_meta["coverage_complete"] = False
+                    fetch_meta["source_status"] = "partial" if (succeeded_any or collected) else "unavailable"
+                    fetch_meta["error"] = f"{type(exc).__name__}: {str(exc)[:140]}"
+                    raise
+                fetch_meta["pages_fetched"] += 1
+                succeeded_any = True
                 if not batch:
                     break
                 for row in batch:
@@ -917,43 +1035,108 @@ class MarketingService:
                     collected.append(row)
                 if len(batch) < 100:
                     break
+                if page == 20 or len(collected) >= 2000:
+                    hit_domain_cap = True
+                    break
                 page += 1
+            if hit_domain_cap:
+                fetch_meta["truncated"] = True
+                fetch_meta["source_status"] = "truncated"
+                fetch_meta["coverage_complete"] = False
+                fetch_meta["error"] = fetch_meta["error"] or "woo_order_window_truncated"
+                break
         return collected
 
-    def _woo_purchase_count(self, *, days: int) -> int:
-        if self._mock_runtime():
-            return 45
+    def _fetch_woo_orders_checked(self, *, days: int) -> tuple[list[Any] | None, dict[str, Any]]:
+        self._last_woo_fetch_meta = {
+            "source_status": "ok",
+            "coverage_complete": True,
+            "truncated": False,
+            "error": "",
+            "pages_fetched": 0,
+        }
         try:
-            return len(self._woo_orders_in_window(days=days))
+            orders = self._woo_orders_in_window(days=days)
         except Exception as exc:
-            _log.warning("marketing_woo_purchase_count_failed", extra={"days": days, "error": str(exc)[:160]})
-            return 0
+            meta = dict(self._last_woo_fetch_meta or {})
+            src_status = str(meta.get("source_status") or "unavailable")
+            if src_status == "ok":
+                src_status = "unavailable"
+            err_msg = str(meta.get("error") or f"{type(exc).__name__}: {str(exc)[:140]}")
+            _log.warning("marketing_woo_orders_failed", extra={"days": days, "status": src_status, "error": err_msg[:160]})
+            return None, {
+                "source_status": src_status,
+                "coverage_complete": False,
+                "truncated": False,
+                "error": err_msg,
+            }
+        meta = dict(self._last_woo_fetch_meta or {})
+        src_status = str(meta.get("source_status") or "ok")
+        complete = bool(meta.get("coverage_complete", True))
+        if meta.get("truncated"):
+            src_status = "truncated"
+            complete = False
+        return orders, {
+            "source_status": src_status,
+            "coverage_complete": complete,
+            "truncated": bool(meta.get("truncated")),
+            "error": str(meta.get("error") or ""),
+        }
 
-    def _woo_revenue_by_currency(self, *, days: int) -> dict[str, float]:
+    def _woo_purchase_count_with_status(self, *, days: int) -> tuple[int | None, dict[str, Any]]:
+        ok_meta = {
+            "source_status": "ok",
+            "coverage_complete": True,
+            "truncated": False,
+            "error": "",
+        }
+        if self._mock_runtime():
+            return 45, ok_meta
+        orders, meta = self._fetch_woo_orders_checked(days=days)
+        if orders is None or meta["source_status"] != "ok" or not meta["coverage_complete"]:
+            return None, meta
+        return len(orders), meta
+
+    def _woo_purchase_count(self, *, days: int) -> int:
+        count, _meta = self._woo_purchase_count_with_status(days=days)
+        return int(count or 0)
+
+    def _woo_revenue_by_currency_with_status(
+        self, *, days: int
+    ) -> tuple[dict[str, float] | None, dict[str, Any]]:
         cfg = load_marketing_config()
         default_cur = str(cfg.default_currency or "SEK").strip().upper()
+        ok_meta = {
+            "source_status": "ok",
+            "coverage_complete": True,
+            "truncated": False,
+            "error": "",
+        }
         if self._mock_runtime():
-            return {default_cur: 132_000.0}
-        try:
-            totals: dict[str, float] = {}
-            for order in self._woo_orders_in_window(days=days):
-                raw = getattr(order, "total", None)
-                cur = getattr(order, "currency", None)
-                if isinstance(order, dict):
-                    if raw is None:
-                        raw = order.get("total")
-                    if cur is None:
-                        cur = order.get("currency")
-                cur_code = str(cur or default_cur).strip().upper() or default_cur
-                try:
-                    val = float(raw or 0)
-                except (TypeError, ValueError):
-                    continue
-                totals[cur_code] = totals.get(cur_code, 0.0) + val
-            return {k: round(v, 2) for k, v in sorted(totals.items())}
-        except Exception as exc:
-            _log.warning("marketing_woo_revenue_failed", extra={"days": days, "error": str(exc)[:160]})
-            return {}
+            return {default_cur: 132_000.0}, ok_meta
+        orders, meta = self._fetch_woo_orders_checked(days=days)
+        if orders is None or meta["source_status"] != "ok" or not meta["coverage_complete"]:
+            return None, meta
+        totals: dict[str, float] = {}
+        for order in orders:
+            raw = getattr(order, "total", None)
+            cur = getattr(order, "currency", None)
+            if isinstance(order, dict):
+                if raw is None:
+                    raw = order.get("total")
+                if cur is None:
+                    cur = order.get("currency")
+            cur_code = str(cur or default_cur).strip().upper() or default_cur
+            try:
+                val = float(raw or 0)
+            except (TypeError, ValueError):
+                continue
+            totals[cur_code] = totals.get(cur_code, 0.0) + val
+        return {k: round(v, 2) for k, v in sorted(totals.items())}, meta
+
+    def _woo_revenue_by_currency(self, *, days: int) -> dict[str, float]:
+        totals, _meta = self._woo_revenue_by_currency_with_status(days=days)
+        return totals or {}
 
     def _woo_revenue(self, *, days: int) -> float:
         by_cur = self._woo_revenue_by_currency(days=days)

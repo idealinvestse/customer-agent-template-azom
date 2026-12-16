@@ -138,7 +138,7 @@ Marketing: [`MARKETING_GOOGLE.md`](MARKETING_GOOGLE.md) · WordPress: [`WORDPRES
 1. `/cases` — se kö och ★-antal  
 2. Visa ett ★-ärende — kontrollera order/market  
 3. Godkänn & skicka (postback) — case → `replied`  
-4. Godkänn & nästa om fler finns  
+4. Visa nästa om fler finns (granska svaret innan godkännande)
 5. Vid behov: deep link till dashboard för draft-edit  
 
 Full soak-checklista: [`PILOT_OPS.md`](PILOT_OPS.md).

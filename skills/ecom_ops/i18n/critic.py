@@ -286,6 +286,8 @@ def evaluate_with_critic(
     raw_issues = parsed.get("issues")
     issues = tuple(str(x).strip() for x in raw_issues if str(x or "").strip()) if isinstance(raw_issues, list) else ()
     suggested = str(parsed.get("suggested_revision") or "").strip()
+    if suggested == str(translated or "").strip():
+        suggested = ""
 
     passed = (
         score >= min_score

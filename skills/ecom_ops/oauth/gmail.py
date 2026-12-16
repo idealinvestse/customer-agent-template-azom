@@ -302,7 +302,9 @@ def persist_refreshed_gmail_token(
     )
 
 
-def apply_stored_gmail_tokens(config: Any) -> Any:
+def apply_stored_gmail_tokens(
+    config: Any, *, env_prefix: str | None = None
+) -> Any:
     """Merge stored Gmail tokens into MailConfig when provider is gmail."""
     from ecom_ops.integrations.mail import MailConfig, MailProvider
 
@@ -313,6 +315,10 @@ def apply_stored_gmail_tokens(config: Any) -> Any:
     bundle = GmailOAuthStore().load_tokens()
     if not bundle:
         return config
+    if env_prefix:
+        target_addr = (config.from_addr or config.username or "").strip().lower()
+        if not target_addr or not bundle.email or bundle.email.strip().lower() != target_addr:
+            return config
     # Prefer refresh_token; only reuse access_token when not expired (60s skew).
     access = bundle.access_token or config.oauth_access_token
     if bundle.expires_at is not None and time.time() >= float(bundle.expires_at) - 60:

@@ -4348,8 +4348,11 @@ def run_chat(
                                         environment_fingerprint=chk_env_fp or cur_env_fp,
                                     )
                                     pl.save()
-                                except Exception:
-                                    pass
+                                except Exception as exc:
+                                    log.warning(
+                                        "mission_planner_reconcile_failed (%s)",
+                                        type(exc).__name__,
+                                    )
                             if isinstance(wp_ops_context, dict):
                                 wp_ops_context = dict(wp_ops_context)
                                 ptask = dict(pending_task_early)

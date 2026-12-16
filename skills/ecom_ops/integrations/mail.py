@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 from typing import Any
 
@@ -41,13 +42,15 @@ def config_from_env(
     *,
     provider: str | MailProvider | None = None,
     env_prefix: str | None = None,
+    strict_prefix: bool = False,
 ) -> MailConfig:
     """Build MailConfig from environment variables.
 
     When ``env_prefix`` is set (e.g. ``MAIL_SE_``), credential fields
     (USERNAME, PASSWORD, FROM, OAUTH_*, GRAPH_*) prefer ``{prefix}NAME`` and
     fall back to unprefixed ``MAIL_*`` / ``GRAPH_*`` only when the prefixed
-    variable is absent. Host/port/TLS fields prefer ``{prefix}SMTP_HOST`` etc.
+    variable is absent (unless ``strict_prefix=True``, which blocks fallback to
+    unprefixed credentials). Host/port/TLS fields prefer ``{prefix}SMTP_HOST`` etc.
     and fall back to unprefixed ``SMTP_*`` / ``IMAP_*`` / ``POP3_*`` / defaults.
     """
     prefix = (env_prefix or "").strip()
@@ -62,6 +65,8 @@ def config_from_env(
             val = _prefixed(suffix)
             if val is not None:
                 return val
+            if strict_prefix:
+                return None
         return get_env(f"MAIL_{suffix}")
 
     def _graph_cred(suffix: str) -> str | None:
@@ -69,6 +74,8 @@ def config_from_env(
             val = _prefixed(f"GRAPH_{suffix}")
             if val is not None:
                 return val
+            if strict_prefix:
+                return None
         return get_env(f"GRAPH_{suffix}")
 
     def _host(name: str, default: str = "") -> str:
@@ -122,7 +129,7 @@ def config_from_env(
     defaults = PROVIDER_DEFAULTS.get(prov, {})
 
     password = _mail_cred("PASSWORD")
-    if password is None:
+    if password is None and not (strict_prefix and prefix):
         password = get_env("SMTP_PASSWORD", "") or ""
 
     config = MailConfig(
@@ -157,7 +164,7 @@ def config_from_env(
     )
     from ecom_ops.oauth.gmail import apply_stored_gmail_tokens
 
-    return apply_stored_gmail_tokens(config)
+    return apply_stored_gmail_tokens(config, env_prefix=prefix or None)
 
 
 def _transport_for(config: MailConfig) -> MailTransport:
@@ -276,6 +283,8 @@ def client_from_env(
     provider: str | MailProvider | None = None,
     env_prefix: str | None = None,
     use_mock: bool | None = None,
+    from_addr: str | None = None,
+    strict_prefix: bool = False,
 ) -> MailClient:
     mock = use_mock
     if mock is None:
@@ -284,11 +293,14 @@ def client_from_env(
         return MailClient(
             config=MailConfig(
                 provider=MailProvider.GENERIC_IMAP,
-                username="mock@azom.se",
-                from_addr="support@azom.se",
+                username=from_addr or "mock@azom.se",
+                from_addr=from_addr or "support@azom.se",
             ),
             transport=InMemoryMailTransport(),
         )
-    return MailClient(
-        config=config_from_env(provider=provider, env_prefix=env_prefix)
+    cfg = config_from_env(
+        provider=provider, env_prefix=env_prefix, strict_prefix=strict_prefix
     )
+    if from_addr and not (cfg.from_addr or "").strip():
+        cfg = dataclasses.replace(cfg, from_addr=str(from_addr).strip())
+    return MailClient(config=cfg)

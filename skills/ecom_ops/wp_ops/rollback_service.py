@@ -461,6 +461,63 @@ class ChangeRollbackService:
                 return ""
             return fallback_reason
 
+        if cat in {"seo_meta", "media_alt", "seo_redirect"}:
+            reconcile_snap = dict(snap)
+            if not after and isinstance(intended_after, dict) and intended_after:
+                reconcile_snap["after"] = dict(intended_after)
+            clients = self._readback_clients(
+                record,
+                site,
+                woo_client=woo_client,
+                wp_client=wp_client,
+                bridge_client=bridge_client,
+            )
+            if reconcile_snap.get("after"):
+                after_status, _ = readback_matches(
+                    record,
+                    reconcile_snap,
+                    side="after",
+                    clients=clients,
+                )
+                if after_status == MATCH:
+                    finalize(
+                        site_id,
+                        cid,
+                        status="applied",
+                        after_data=dict(reconcile_snap["after"]),
+                        verification_status="verified",
+                        metadata_updates={
+                            "write_accepted": True,
+                            "reconciled_applied": True,
+                            "write_outcome_unknown": False,
+                            "manual_review_required": False,
+                            "rollback_required": False,
+                            "error_class": "",
+                        },
+                    )
+                    return ""
+            if reconcile_snap.get("before"):
+                before_status, _ = readback_matches(
+                    record,
+                    reconcile_snap,
+                    side="before",
+                    clients=clients,
+                )
+                if before_status == MATCH:
+                    finalize(
+                        site_id,
+                        cid,
+                        status="write_failed",
+                        verification_status="write_failed",
+                        metadata_updates={
+                            "write_accepted": False,
+                            "reconciled_unchanged": True,
+                            "write_outcome_unknown": False,
+                        },
+                    )
+                    return "NoRemoteChangeToRollback"
+            return fallback_reason
+
         wp_kind = (
             "page"
             if cat in {"page", "staging_page_deploy", "page_draft"}

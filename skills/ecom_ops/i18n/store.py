@@ -903,13 +903,59 @@ class I18nStore:
                 )
                 tm_key = str(item["tm_key"] or "")
                 if lock_tm and tm_key and decision in {"approved", "edited"}:
+                    job_row = conn.execute(
+                        "SELECT source_lang, target_lang, glossary_version FROM i18n_jobs WHERE job_id = ?",
+                        (job_id,),
+                    ).fetchone()
+                    try:
+                        item_ctx = json.loads(item["context_json"] or "{}")
+                        if not isinstance(item_ctx, dict):
+                            item_ctx = {}
+                    except (json.JSONDecodeError, TypeError):
+                        item_ctx = {}
+                    src_lang = str(job_row["source_lang"] if job_row else "nb").lower()
+                    tgt_lang = str(job_row["target_lang"] if job_row else "da").lower()
+                    gl_ver = str(job_row["glossary_version"] if job_row else "1.0")
+                    content_kind = str(item_ctx.get("content_kind") or item["entity_type"] or "product_desc").lower()
+                    ctx_hint = str(item_ctx.get("context_hint") or "")
                     conn.execute(
                         """
-                        UPDATE tm_entries
-                        SET translated_text = ?, human_locked = 1, locked_by = ?, locked_at = ?, updated_at = ?
-                        WHERE tm_key = ?
+                        INSERT INTO tm_entries (
+                            tm_key, source_lang, target_lang, content_kind, source_sha256,
+                            source_text, context_hint, translated_text, glossary_version,
+                            prompt_version, model_used, route_id, qa_score, validator_passed,
+                            human_locked, locked_by, locked_at, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, 1, 1, ?, ?, ?, ?)
+                        ON CONFLICT(tm_key) DO UPDATE SET
+                            translated_text = excluded.translated_text,
+                            validator_passed = 1,
+                            human_locked = 1,
+                            locked_by = excluded.locked_by,
+                            locked_at = excluded.locked_at,
+                            updated_at = excluded.updated_at
                         """,
-                        (final_text, reviewer, now, now, tm_key),
+                        (
+                            tm_key,
+                            src_lang,
+                            tgt_lang,
+                            content_kind,
+                            str(item["source_sha256"] or ""),
+                            str(item["source_text"] or ""),
+                            ctx_hint,
+                            final_text,
+                            gl_ver,
+                            "review",
+                            item["critic_score"],
+                            reviewer,
+                            now,
+                            now,
+                            now,
+                        ),
+                    )
+                elif tm_key and decision == "rejected":
+                    conn.execute(
+                        "DELETE FROM tm_entries WHERE tm_key = ? AND human_locked = 0",
+                        (tm_key,),
                     )
             row = conn.execute(
                 "SELECT * FROM i18n_reviews WHERE review_id = ?",

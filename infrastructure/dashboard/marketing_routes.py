@@ -70,6 +70,8 @@ def register_marketing_routes(app: Flask) -> None:
                 return None
             if not res.ok:
                 section_errors[name] = res.message or f"{name} misslyckades"
+                if name == "consistency" and isinstance(res.data, dict):
+                    return res.data
                 return None
             return res.data
 

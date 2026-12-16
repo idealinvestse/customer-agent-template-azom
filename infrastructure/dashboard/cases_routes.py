@@ -458,10 +458,12 @@ def register_cases_routes(app: Flask) -> None:
             _log.warning("Failed to load linked research jobs for case %s: %s", case.id, type(exc).__name__)
             case_research_jobs = []
         approval_snap = None
-        if case.status in ("open", "escalated") and (case.draft_reply or "").strip():
-            approval_snap = svc.store.record_approval_snapshot(
-                case.id, actor=g.actor["name"], ttl_seconds=1800
-            )
+        if case.status in ("open", "escalated"):
+            svc.store.mark_viewed(case.id)
+            if (case.draft_reply or "").strip():
+                approval_snap = svc.store.record_approval_snapshot(
+                    case.id, actor=g.actor["name"], ttl_seconds=1800
+                )
         return render_template(
             "case_detail.html",
             **_dashboard_context(

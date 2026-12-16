@@ -52,6 +52,7 @@ def quality_trends(
     daily_edit: dict[str, list[float]] = defaultdict(list)
     daily_classify_count: dict[str, int] = defaultdict(int)
     daily_draft_count: dict[str, int] = defaultdict(int)
+    saved_positive_cases: set[str] = set()
 
     if path.is_file():
         with path.open(encoding="utf-8") as fh:
@@ -71,6 +72,7 @@ def quality_trends(
                 meta = ev.get("meta") or {}
                 if not isinstance(meta, dict):
                     meta = {}
+                cid = str(ev.get("case_id") or meta.get("case_id") or "").strip()
                 if action == "llm_support_classify":
                     daily_classify_count[day] += 1
                     conf = meta.get("confidence")
@@ -88,6 +90,15 @@ def quality_trends(
                         try:
                             val = float(ed)
                             if math.isfinite(val):
+                                if action == "case_draft_saved" and cid and val > 0.0:
+                                    saved_positive_cases.add(cid)
+                                if (
+                                    action == "case_replied"
+                                    and val == 0.0
+                                    and cid
+                                    and cid in saved_positive_cases
+                                ):
+                                    continue
                                 daily_edit[day].append(val)
                         except (TypeError, ValueError):
                             pass

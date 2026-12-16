@@ -22,8 +22,10 @@ from __future__ import annotations
 
 import inspect
 import json
+import logging
 import os
 import re
+import secrets
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -66,6 +68,8 @@ from ecom_ops.research.profiles import get_profile, providers_for_round
 from ecom_ops.research.sanitizer import frame_untrusted_web_data, sanitize_untrusted_text
 from ecom_ops.research.store import ResearchStore
 from ecom_ops.telemetry import Telemetry, default_telemetry
+
+_log = logging.getLogger(__name__)
 
 
 def _default_research_site(
@@ -572,6 +576,32 @@ class ResearchEngine:
             return False, "openrouter_budget_exhausted"
         return True, "ok"
 
+    def _record_llm_cost(
+        self,
+        cost_usd: Any,
+        *,
+        stage: str,
+        job: ResearchJob,
+        spec: ResearchSpec,
+    ) -> None:
+        try:
+            cost_val = float(cost_usd or 0.0)
+        except (TypeError, ValueError):
+            cost_val = 0.0
+        if cost_val <= 0.0:
+            return
+        self.telemetry.record(
+            action="research_llm_call",
+            site="azom" if stage == "synthesize" else _default_research_site(job, spec),
+            cost_usd=cost_val,
+            actor=job.actor,
+            meta={
+                "research_id": job.research_id,
+                "stage": stage,
+                "cost_kind": "estimated",
+            },
+        )
+
     def _scrub_queries(
         self,
         candidates: list[str],
@@ -731,7 +761,7 @@ class ResearchEngine:
                 "tools_available": [],
             }
             try:
-                content, _cost = llm.chat_completion(
+                content, llm_cost = llm.chat_completion(
                     [
                         {"role": "system", "content": system},
                         {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
@@ -743,6 +773,7 @@ class ResearchEngine:
                     site=_default_research_site(job, spec),
                     batch_mode=True,
                 )
+                self._record_llm_cost(llm_cost, stage="plan", job=job, spec=spec)
                 llm_calls_used += 1
                 parsed = _extract_json_dict(content)
                 raw_queries = parsed.get("queries") if isinstance(parsed, dict) else None
@@ -805,7 +836,7 @@ class ResearchEngine:
                 f"{framed}"
             )
             try:
-                content, _cost = llm.chat_completion(
+                content, llm_cost = llm.chat_completion(
                     [
                         {"role": "system", "content": system},
                         {"role": "user", "content": user_text},
@@ -817,6 +848,7 @@ class ResearchEngine:
                     site=_default_research_site(job, spec),
                     batch_mode=True,
                 )
+                self._record_llm_cost(llm_cost, stage="gap_check", job=job, spec=spec)
                 llm_calls_used += 1
                 parsed = _extract_json_dict(content)
                 if isinstance(parsed, dict):
@@ -923,7 +955,7 @@ class ResearchEngine:
             + f"Untrusted source extracts (cite ONLY valid [S#] IDs below):\n{framed_sources}"
         )
         try:
-            content, _cost = llm.chat_completion(
+            content, llm_cost = llm.chat_completion(
                 [
                     {"role": "system", "content": system},
                     {"role": "user", "content": user_msg},
@@ -935,6 +967,7 @@ class ResearchEngine:
                 site="azom",
                 batch_mode=True,
             )
+            self._record_llm_cost(llm_cost, stage="synthesize", job=job, spec=spec)
             llm_calls_used += 1
             parsed = _extract_json_dict(content)
             if isinstance(parsed, dict) and str(parsed.get("summary") or "").strip():
@@ -1026,6 +1059,7 @@ class ResearchEngine:
         job_id: str,
         *,
         worker_id: str | None = None,
+        lease_version: int | None = None,
         taint: QueryTaintContext | None = None,
         on_progress: Callable[[Any], None] | None = None,
     ) -> ResearchJob:
@@ -1035,6 +1069,97 @@ class ResearchEngine:
             raise KeyError(f"Unknown research job: {job_id}")
         if job.status in {"completed", "partial", "cancelled", "failed"}:
             return job
+
+        if job.cancel_requested:
+            cancelled = self.store.complete_job(
+                job_id,
+                status="cancelled",
+                rounds_completed=int(job.current_round or 0),
+                queries_used=int(job.queries_used or 0),
+                fetches_used=int(job.fetches_used or 0),
+                llm_calls_used=int(job.llm_calls_used or 0),
+                estimated_search_usd=float(job.estimated_search_usd or 0.0),
+                error_code="cancelled",
+                error_message="Cancelled by user request",
+                worker_id=worker_id,
+                lease_version=lease_version,
+            )
+            return cancelled or job
+
+        eff_worker_id = worker_id or f"sync-{secrets.token_hex(4)}"
+        if worker_id is not None and lease_version is not None:
+            if not self.store.is_lease_owner(job_id, eff_worker_id, lease_version=lease_version):
+                return self.store.get_job(job_id) or job
+            eff_lease_ver: int | None = int(lease_version)
+        else:
+            claimed = self.store.claim_job(job_id, eff_worker_id)
+            if claimed is None:
+                return self.store.get_job(job_id) or job
+            job = claimed
+            eff_lease_ver = int(claimed.lease_version)
+
+        lease_lost_ev = threading.Event()
+        hb_stop_ev = threading.Event()
+
+        def _lease_valid() -> bool:
+            if lease_lost_ev.is_set():
+                return False
+            if not self.store.is_lease_owner(job_id, eff_worker_id, lease_version=eff_lease_ver):
+                lease_lost_ev.set()
+                return False
+            return True
+
+        def _hb_loop() -> None:
+            while not hb_stop_ev.wait(timeout=20.0):
+                try:
+                    if not self.store.heartbeat(
+                        job_id,
+                        eff_worker_id,
+                        lease_s=120,
+                        lease_version=eff_lease_ver,
+                    ):
+                        lease_lost_ev.set()
+                        break
+                except Exception as exc:
+                    _log.warning(
+                        "Research lease heartbeat error (%s): %s",
+                        job_id,
+                        type(exc).__name__,
+                    )
+
+        hb_thread = threading.Thread(
+            target=_hb_loop,
+            name=f"res-engine-hb-{job_id}",
+            daemon=True,
+        )
+        hb_thread.start()
+        try:
+            return self._run_claimed_job_body(
+                job=job,
+                job_id=job_id,
+                eff_worker_id=eff_worker_id,
+                eff_lease_ver=eff_lease_ver,
+                lease_valid=_lease_valid,
+                taint=taint,
+                on_progress=on_progress,
+            )
+        finally:
+            hb_stop_ev.set()
+            hb_thread.join(timeout=1.0)
+
+    def _run_claimed_job_body(
+        self,
+        *,
+        job: ResearchJob,
+        job_id: str,
+        eff_worker_id: str,
+        eff_lease_ver: int | None,
+        lease_valid: Callable[[], bool],
+        taint: QueryTaintContext | None,
+        on_progress: Callable[[Any], None] | None,
+    ) -> ResearchJob:
+        worker_id = eff_worker_id
+        lease_version = eff_lease_ver
 
         if not is_mock_mode():
             if kill_switch_active("research"):
@@ -1083,6 +1208,7 @@ class ResearchEngine:
                     llm_calls_used=llm_calls_used,
                     estimated_search_usd=estimated_search_usd,
                     worker_id=worker_id,
+                    lease_version=lease_version,
                 )
             if record_db:
                 self.store.append_event(
@@ -1157,6 +1283,7 @@ class ResearchEngine:
                 error_code="cancelled",
                 error_message="Cancelled by user request",
                 worker_id=worker_id,
+                lease_version=lease_version,
             )
             if cancelled_job is None:
                 cancelled_job = _fallback_terminal_job(
@@ -1234,6 +1361,8 @@ class ResearchEngine:
             for round_num in range(1, limits["max_rounds"] + 1):
                 if openrouter_budget_stopped:
                     break
+                if not lease_valid():
+                    return self.store.get_job(job_id) or job
                 if _is_cancelled():
                     return _finalize_cancelled()
 
@@ -1340,7 +1469,7 @@ class ResearchEngine:
                     _use_multi: bool = use_multi,
                     _round_routes: tuple[str, ...] = round_routes,
                 ) -> tuple[list[SearchHit], int, float]:
-                    if _is_cancelled():
+                    if not lease_valid() or _is_cancelled():
                         return [], 0, 0.0
                     rem_wall = limits["max_wall_s"] - (time.monotonic() - started_at)
                     if rem_wall <= 0:
@@ -1595,7 +1724,7 @@ class ResearchEngine:
                                     _ex: Any = exa_extractor,
                                     _objective: str | None = topic_objective,
                                 ) -> tuple[str, Any]:
-                                    if _is_cancelled() or (time.monotonic() - started_at) >= limits["max_wall_s"]:
+                                    if not lease_valid() or _is_cancelled() or (time.monotonic() - started_at) >= limits["max_wall_s"]:
                                         return t_url, None
                                     use_extract = profile.fetch_strategy == "parallel_extract_first" or (
                                         profile.fetch_strategy == "hybrid" and idx_cand < 2
@@ -1738,6 +1867,7 @@ class ResearchEngine:
                     llm_calls_used=llm_calls_used,
                     estimated_search_usd=estimated_search_usd,
                     worker_id=worker_id,
+                    lease_version=lease_version,
                 )
 
                 new_steers = self.store.consume_steers(job_id)
@@ -1771,6 +1901,8 @@ class ResearchEngine:
                     elif not pending_queries:
                         break
 
+            if not lease_valid():
+                return self.store.get_job(job_id) or job
             if _is_cancelled():
                 return _finalize_cancelled()
 
@@ -1792,6 +1924,8 @@ class ResearchEngine:
             )
             brief = verify_citations(brief, evaluated_sources)
 
+            if not lease_valid():
+                return self.store.get_job(job_id) or job
             if _is_cancelled():
                 return _finalize_cancelled()
 
@@ -1810,6 +1944,7 @@ class ResearchEngine:
                 error_code=stop_error_code,
                 error_message=stop_error_message,
                 worker_id=worker_id,
+                lease_version=lease_version,
             )
             if final_job is None:
                 final_job = _fallback_terminal_job(
@@ -1844,7 +1979,8 @@ class ResearchEngine:
                     "fetches_used": fetches_used,
                     "llm_calls_used": llm_calls_used,
                     "estimated_search_usd": round(estimated_search_usd, 6),
-                    "cost_kind": "mock" if provenance == "mock" else "estimated_external",
+                    "cost_kind": "mock" if provenance == "mock" else "summary",
+                    "summary_only": True,
                 },
             )
             return final_job
@@ -1862,6 +1998,7 @@ class ResearchEngine:
                 error_code="policy_blocked",
                 error_message=err_msg,
                 worker_id=worker_id,
+                lease_version=lease_version,
             )
             if failed_job is None:
                 failed_job = _fallback_terminal_job(
@@ -1884,6 +2021,7 @@ class ResearchEngine:
                 error_code=type(exc).__name__,
                 error_message=err_msg,
                 worker_id=worker_id,
+                lease_version=lease_version,
             )
             if failed_job is None:
                 failed_job = _fallback_terminal_job(

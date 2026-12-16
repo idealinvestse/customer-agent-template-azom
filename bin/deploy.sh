@@ -98,7 +98,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-[[ ${#SERVICES[@]} -gt 0 ]] || SERVICES=("azom-dashboard" "azom-bot")
+SERVICES_DEFAULTED=0
+if [[ ${#SERVICES[@]} -eq 0 ]]; then
+  SERVICES=("azom-dashboard" "azom-bot")
+  SERVICES_DEFAULTED=1
+fi
 [[ -n "$SOURCE" ]] || die "--source saknas"
 [[ -n "$SHA" ]] || die "--sha saknas"
 [[ "$SHA" =~ ^[A-Za-z0-9._-]+$ && "$SHA" != "." && "$SHA" != ".." ]] || die "Ogiltigt --sha: ${SHA}"
@@ -135,6 +139,20 @@ CURRENT="${ROOT}/current"
 PREVIOUS=""
 if [[ -L "$CURRENT" ]]; then
   PREVIOUS="$(readlink "$CURRENT")"
+fi
+
+_telegram_disabled_in_env() {
+  local raw="${AZOM_TELEGRAM_BOT_DISABLED:-}"
+  if [[ -z "$raw" && -n "$SHARED_ENV" && -f "$SHARED_ENV" ]]; then
+    raw="$(grep -E '^[[:space:]]*AZOM_TELEGRAM_BOT_DISABLED=' "$SHARED_ENV" | tail -n1 | cut -d= -f2- | tr -d '[:space:]"'\''' || true)"
+  fi
+  case "${raw,,}" in
+    1|true|yes|on) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+if [[ "$SERVICES_DEFAULTED" == "1" ]] && _telegram_disabled_in_env; then
+  SERVICES=("azom-dashboard")
 fi
 
 if [[ "$EXECUTE" != "1" ]]; then
@@ -329,12 +347,26 @@ except Exception:
 
 if not isinstance(data, dict):
     sys.exit(1)
+db_ok = data.get("database_ready") is True
+cfg_ok = data.get("configuration_valid") is True
+if not db_ok or not cfg_ok:
+    sys.exit(1)
 if data.get("telegram_disabled") is True:
     require_bot = False
 if data.get("ok") is not True:
     rd = data.get("readiness")
-    rd_ok = isinstance(rd, dict) and rd.get("ok") is True
-    if not (allow_stale_mail_poll and data.get("releases_aligned") is True and not rd_ok):
+    poll_ok = (
+        data.get("poll_ready")
+        if "poll_ready" in data
+        else (isinstance(rd, dict) and rd.get("ok") is True)
+    )
+    if not (
+        allow_stale_mail_poll
+        and data.get("releases_aligned") is True
+        and db_ok
+        and cfg_ok
+        and not poll_ok
+    ):
         sys.exit(1)
 if data.get("release_sha") != expected_sha:
     sys.exit(1)

@@ -54,43 +54,65 @@ def _iter_events_since(telemetry: Telemetry, since_iso: str) -> list[dict[str, A
     return events
 
 
-def research_budget_status(
-    *,
-    telemetry: Telemetry | None = None,
-    config: ResearchConfig | None = None,
-) -> dict[str, Any]:
-    """Return daily query/fetch usage and monthly external USD spend vs caps."""
-    cfg = config or load_research_config()
-    tel = telemetry or default_telemetry
+def live_research_usage(telemetry: Telemetry) -> dict[str, Any]:
+    """Count live unrotated query/fetch units and external search/fetch USD."""
     now = wall_clock.now()
     day_start = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).isoformat()
-
-    events = _iter_events_since(tel, month_start)
+    events = _iter_events_since(telemetry, month_start)
     queries_today = 0
     fetches_today = 0
     monthly_usd = 0.0
 
     for ev in events:
         action = str(ev.get("action") or "")
+        if action not in (_SEARCH_COUNTED_ACTIONS | _FETCH_COUNTED_ACTIONS):
+            continue
         meta = ev.get("meta") if isinstance(ev.get("meta"), dict) else {}
         cost_kind = str(meta.get("cost_kind") or "")
-        if cost_kind == "mock":
+        is_cached = bool(meta.get("cached")) or cost_kind == "cached"
+        if cost_kind in {"mock", "cached", "summary"} or bool(meta.get("summary_only")) or is_cached:
             continue
         ts = str(ev.get("created_at") or "")
-        is_cached = bool(meta.get("cached")) or cost_kind == "cached"
-
         try:
-            monthly_usd += float(meta.get("estimated_search_usd") or 0.0)
+            monthly_usd += max(0.0, float(meta.get("estimated_search_usd") or 0.0))
         except (TypeError, ValueError):
             pass
 
         if not ts or ts >= day_start:
             units = _event_units(ev)
-            if not is_cached and action in _SEARCH_COUNTED_ACTIONS:
+            if action in _SEARCH_COUNTED_ACTIONS:
                 queries_today += units
-            elif not is_cached and action in _FETCH_COUNTED_ACTIONS:
+            elif action in _FETCH_COUNTED_ACTIONS:
                 fetches_today += units
+
+    return {
+        "queries_today": queries_today,
+        "fetches_today": fetches_today,
+        "monthly_usd": monthly_usd,
+        "day_prefix": now.strftime("%Y-%m-%d"),
+        "month_prefix": now.strftime("%Y-%m"),
+    }
+
+
+def research_budget_status(
+    *,
+    telemetry: Telemetry | None = None,
+    config: ResearchConfig | None = None,
+) -> dict[str, Any]:
+    """Return daily query/fetch usage and monthly external USD spend vs caps."""
+    from ecom_ops.budget_ledger import BudgetLedger
+
+    cfg = config or load_research_config()
+    tel = telemetry or default_telemetry
+    live = live_research_usage(tel)
+    archived = BudgetLedger.for_telemetry_path(tel.path).research_totals(
+        day_prefix=live["day_prefix"],
+        month_prefix=live["month_prefix"],
+    )
+    queries_today = int(live["queries_today"]) + int(archived["queries_today"])
+    fetches_today = int(live["fetches_today"]) + int(archived["fetches_today"])
+    monthly_usd = float(live["monthly_usd"]) + float(archived["monthly_usd"])
 
     max_q = cfg.budgets.max_queries_per_day
     max_f = cfg.budgets.max_fetches_per_day

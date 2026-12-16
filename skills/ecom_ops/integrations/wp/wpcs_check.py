@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -23,6 +24,7 @@ from ecom_ops.integrations.wp.process_env import probe_subprocess_env
 from ecom_ops.integrations.wp.process_env import utc_now_iso as _now
 from ecom_ops.integrations.wp_runtime_fetch import resolve_php_from_manifest
 
+_LOG = logging.getLogger(__name__)
 _PHPCS_STANDARD = "WordPress"
 _PHPCS_STD_TOKEN_RE = re.compile(r"\bWordPress\b")
 _PHPCS_VER_RE = re.compile(r"version\s+([0-9]+\.[0-9]+(?:\.[0-9]+)?)", re.I)
@@ -48,8 +50,8 @@ def _default_runtime_dir() -> Path | None:
         candidate = runtime_dir_from_env()
         if candidate.exists():
             return candidate
-    except Exception:
-        pass
+    except (OSError, ValueError, RuntimeError) as exc:
+        _LOG.debug("wpcs_default_runtime_dir_unavailable (%s)", type(exc).__name__)
     return None
 
 
@@ -317,7 +319,7 @@ def run_wpcs_php(
                 if not _is_within(target, root):
                     continue
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(content, encoding="utf-8")
+                target.write_bytes(content.encode("utf-8"))
                 known_rels[str(target)] = safe_rel
                 rel_targets.append(safe_rel)
 
@@ -502,9 +504,11 @@ def run_wpcs_php(
 def _write_wpcs_artifact(artifact_dir: Path | None, payload: dict[str, Any]) -> str | None:
     if artifact_dir is None:
         return None
+    from ecom_ops.wp_ops.store import atomic_write_text
+
     artifact_dir.mkdir(parents=True, exist_ok=True)
     path = artifact_dir / "wpcs_php.json"
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2))
     return str(path)
 
 

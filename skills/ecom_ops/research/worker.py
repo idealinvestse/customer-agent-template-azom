@@ -12,6 +12,7 @@ Invariants:
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import secrets
@@ -131,12 +132,29 @@ class ResearchWorkerPool:
         hb_stop = threading.Event()
         effective_hb = min(self.heartbeat_interval_s, max(0.05, self.lease_s / 3.0))
 
+        def _accepts_kw(fn: Any, kw: str) -> bool:
+            try:
+                sig = inspect.signature(fn)
+            except (TypeError, ValueError):
+                return False
+            return kw in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+
+        hb_kw: dict[str, Any] = {"lease_s": self.lease_s}
+        if _accepts_kw(self.store.heartbeat, "lease_version"):
+            hb_kw["lease_version"] = job.lease_version
+
         def _heartbeat_loop() -> None:
             while not hb_stop.wait(timeout=effective_hb):
                 if self._stop.is_set():
                     break
                 try:
-                    if not self.store.heartbeat(job.research_id, thread_worker_id, lease_s=self.lease_s):
+                    if not self.store.heartbeat(
+                        job.research_id,
+                        thread_worker_id,
+                        **hb_kw,
+                    ):
                         break
                 except Exception as exc:
                     log.warning(
@@ -152,7 +170,10 @@ class ResearchWorkerPool:
         )
         hb_thread.start()
         try:
-            finished = self.engine.run_job(job.research_id, worker_id=thread_worker_id)
+            run_kw: dict[str, Any] = {"worker_id": thread_worker_id}
+            if _accepts_kw(self.engine.run_job, "lease_version"):
+                run_kw["lease_version"] = job.lease_version
+            finished = self.engine.run_job(job.research_id, **run_kw)
         finally:
             hb_stop.set()
             hb_thread.join(timeout=1.0)

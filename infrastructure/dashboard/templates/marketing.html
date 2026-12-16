@@ -176,10 +176,15 @@
     {% if consistency %}
     <section class="az-card">
       {{ ui.card_header('Konsistens Woo ↔ GA4 ↔ Ads', consistency.truth_note) }}
+      {% if consistency.comparison_suppressed or consistency.source_status in ('unavailable', 'partial', 'truncated') %}
+      <div class="mb-3">
+        {{ ui.info_callout('warn', 'WooCommerce-data ofullständig eller otillgänglig', consistency.woo_error or 'Jämförelsen mot WooCommerce är pausad tills orderläsningen är komplett.') }}
+      </div>
+      {% endif %}
       <dl class="grid grid-cols-1 gap-3 text-sm sm:grid-cols-3">
         <div class="az-inset">
           <dt class="text-xs text-mist-400">WooCommerce (sanning)</dt>
-          <dd class="mt-1 font-mono text-lg font-semibold tabular-nums text-mist-100">{{ consistency.counts.woo_purchases }}</dd>
+          <dd class="mt-1 font-mono text-lg font-semibold tabular-nums text-mist-100">{{ consistency.counts.woo_purchases if consistency.counts.woo_purchases is not none else '—' }}</dd>
         </div>
         <div class="az-inset">
           <dt class="text-xs text-mist-400">GA4 köp</dt>
@@ -196,15 +201,19 @@
           ('Woo/Ads', consistency.divergence.woo_vs_ads),
           ('GA4/Ads', consistency.divergence.ga_vs_ads),
         ] %}
-          {% set bv = (band_val or '') | string | lower %}
-          {% if bv in ('ok', 'green', 'low', 'aligned') %}
-            {{ ui.status_badge('ok', band_lbl ~ ': I linje', title=band_val) }}
-          {% elif bv in ('warn', 'yellow', 'medium', 'moderate') %}
-            {{ ui.status_badge('warn', band_lbl ~ ': Måttlig avvikelse', title=band_val) }}
-          {% elif bv in ('high', 'red', 'error', 'critical') %}
-            {{ ui.status_badge('error', band_lbl ~ ': Hög avvikelse', title=band_val) }}
+          {% if band_val is none %}
+            {{ ui.status_badge('neutral', band_lbl ~ ': Pausad') }}
           {% else %}
-            {{ ui.status_badge('neutral', band_lbl ~ ': ' ~ (band_val or 'Okänd')) }}
+            {% set bv = (band_val or '') | string | lower %}
+            {% if bv in ('ok', 'green', 'low', 'aligned') %}
+              {{ ui.status_badge('ok', band_lbl ~ ': I linje', title=band_val) }}
+            {% elif bv in ('warn', 'yellow', 'medium', 'moderate') %}
+              {{ ui.status_badge('warn', band_lbl ~ ': Måttlig avvikelse', title=band_val) }}
+            {% elif bv in ('high', 'red', 'error', 'critical') %}
+              {{ ui.status_badge('error', band_lbl ~ ': Hög avvikelse', title=band_val) }}
+            {% else %}
+              {{ ui.status_badge('neutral', band_lbl ~ ': ' ~ (band_val or 'Okänd')) }}
+            {% endif %}
           {% endif %}
         {% endfor %}
       </div>

@@ -12,6 +12,7 @@ import urllib.parse
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from html.parser import HTMLParser
+from pathlib import Path
 from typing import Any
 
 from ecom_ops.integrations import _http_guard
@@ -354,6 +355,38 @@ class SafePublicHttpClient:
             )
             raise SearchConfigError(f"Fetch budget exhausted ({budget_reason})", code=budget_reason)
 
+        from ecom_ops.budget_ledger import BudgetLedger
+        from ecom_ops.research.budget import live_research_usage
+
+        fetch_tokens: list[tuple[Any, str]] = []
+        tel_path = getattr(tel, "path", None)
+        if isinstance(tel_path, Path):
+            ldg = BudgetLedger.for_telemetry_path(tel_path)
+            live = live_research_usage(tel)
+            ftok = ldg.reserve(
+                bucket="research_fetch",
+                cap=float(cfg.budgets.max_fetches_per_day),
+                live_used=float(live["fetches_today"]),
+                units=1,
+                day_prefix=live["day_prefix"],
+                month_prefix=live["month_prefix"],
+            )
+            if ftok is None:
+                raise SearchConfigError("Fetch budget exhausted (search_daily_fetch_cap)", code="search_daily_fetch_cap")
+            fetch_tokens.append((ldg, ftok))
+            utok = ldg.reserve(
+                bucket="research_usd",
+                cap=float(cfg.budgets.monthly_external_usd_cap),
+                live_used=float(live["monthly_usd"]),
+                amount=0.01,
+                day_prefix=live["day_prefix"],
+                month_prefix=live["month_prefix"],
+            )
+            if utok is None:
+                ldg.release(ftok)
+                raise SearchConfigError("Fetch budget exhausted (search_monthly_usd_cap)", code="search_monthly_usd_cap")
+            fetch_tokens.append((ldg, utok))
+
         def _validate_hop(hop_parsed: urllib.parse.ParseResult) -> None:
             hop_url = urllib.parse.urlunsplit(
                 ("https", hop_parsed.netloc, hop_parsed.path or "/", hop_parsed.query, "")
@@ -361,142 +394,146 @@ class SafePublicHttpClient:
             fw.check_url(hop_url, taint=taint)
 
         started = time.monotonic()
-        self._respect_domain_interval(domain, float(cfg.egress.min_domain_interval_s))
+        try:
+            self._respect_domain_interval(domain, float(cfg.egress.min_domain_interval_s))
 
-        def _do_request() -> tuple[int, dict[str, str], bytes, str]:
-            return _http_guard.pinned_https_request(
-                clean_url,
-                method="GET",
-                headers={
-                    "User-Agent": _USER_AGENT,
-                    "Accept": "text/html,application/xhtml+xml,text/plain,text/markdown;q=0.9",
+            def _do_request() -> tuple[int, dict[str, str], bytes, str]:
+                return _http_guard.pinned_https_request(
+                    clean_url,
+                    method="GET",
+                    headers={
+                        "User-Agent": _USER_AGENT,
+                        "Accept": "text/html,application/xhtml+xml,text/plain,text/markdown;q=0.9",
+                    },
+                    connect_timeout=float(cfg.egress.connect_timeout_s),
+                    read_timeout=float(cfg.egress.fetch_timeout_s),
+                    max_redirects=int(cfg.egress.max_redirects),
+                    max_raw_bytes=int(cfg.egress.max_raw_bytes),
+                    max_decompressed_bytes=int(cfg.egress.max_decompressed_bytes),
+                    allowed_content_types=ALLOWED_FETCH_MIME_TYPES,
+                    pre_hop_validator=_validate_hop,
+                )
+
+            try:
+                status, resp_headers, payload, final_url = _do_request()
+                if status in (429, 503):
+                    ra = parse_retry_after_seconds(resp_headers)
+                    max_ra = float(cfg.egress.max_retry_after_s)
+                    if ra is not None and 0 < ra <= max_ra:
+                        time.sleep(ra)
+                        status, resp_headers, payload, final_url = _do_request()
+            except SearchPolicyError:
+                raise
+            except ValueError as exc:
+                if _is_ssrf_or_policy_error(exc):
+                    raise SearchPolicyError(f"OutboundQueryBlocked: ssrf_refused ({type(exc).__name__})") from exc
+                latency_ms = int((time.monotonic() - started) * 1000)
+                msg = str(exc)
+                code = "disallowed_content_type" if "Content-Type" in msg else "response_invalid"
+                return FetchResult(
+                    ok=False,
+                    url=clean_url,
+                    final_url=clean_url,
+                    title="",
+                    text="",
+                    content_type="",
+                    status_code=0,
+                    latency_ms=latency_ms,
+                    error_class="SearchUnavailableError",
+                    error_code=code,
+                )
+            except (OSError, TimeoutError, ssl.SSLError, http.client.HTTPException) as exc:
+                latency_ms = int((time.monotonic() - started) * 1000)
+                return FetchResult(
+                    ok=False,
+                    url=clean_url,
+                    final_url=clean_url,
+                    title="",
+                    text="",
+                    content_type="",
+                    status_code=0,
+                    latency_ms=latency_ms,
+                    error_class="SearchUnavailableError",
+                    error_code=f"transport_{type(exc).__name__}",
+                )
+
+            latency_ms = int((time.monotonic() - started) * 1000)
+            raw_ct = str(resp_headers.get("content-type") or "")
+            mime = raw_ct.split(";", 1)[0].strip().lower()
+
+            if status == 429:
+                return FetchResult(
+                    ok=False,
+                    url=clean_url,
+                    final_url=final_url,
+                    title="",
+                    text="",
+                    content_type=mime,
+                    status_code=status,
+                    latency_ms=latency_ms,
+                    error_class="SearchRateLimitError",
+                    error_code="rate_limit",
+                )
+            if status < 200 or status >= 300:
+                return FetchResult(
+                    ok=False,
+                    url=clean_url,
+                    final_url=final_url,
+                    title="",
+                    text="",
+                    content_type=mime,
+                    status_code=status,
+                    latency_ms=latency_ms,
+                    error_class="SearchUnavailableError",
+                    error_code=f"http_{status}",
+                )
+
+            charset = _charset_from_content_type(raw_ct)
+            try:
+                decoded = payload.decode(charset, errors="replace")
+            except LookupError:
+                decoded = payload.decode("utf-8", errors="replace")
+
+            if mime in {"text/html", "application/xhtml+xml"}:
+                title, clean_text, truncated = _extract_html_parts(decoded, max_chars=char_limit)
+            else:
+                truncated = char_limit > 0 and len(decoded) > char_limit
+                title = ""
+                clean_text = sanitize_untrusted_text(decoded, max_chars=char_limit)
+
+            final_domain = (urllib.parse.urlsplit(final_url).hostname or domain).lower()
+            tel.record(
+                action="web_fetch_page",
+                site=site,
+                units=1,
+                unit_type="api_calls",
+                cost_usd=0.0,
+                case_id=case_id,
+                actor=actor,
+                meta={
+                    "estimated_search_usd": 0.0,
+                    "cost_kind": "estimated_external",
+                    "domain": final_domain,
+                    "status_code": status,
+                    "content_type": mime,
+                    "truncated": truncated,
                 },
-                connect_timeout=float(cfg.egress.connect_timeout_s),
-                read_timeout=float(cfg.egress.fetch_timeout_s),
-                max_redirects=int(cfg.egress.max_redirects),
-                max_raw_bytes=int(cfg.egress.max_raw_bytes),
-                max_decompressed_bytes=int(cfg.egress.max_decompressed_bytes),
-                allowed_content_types=ALLOWED_FETCH_MIME_TYPES,
-                pre_hop_validator=_validate_hop,
             )
-
-        try:
-            status, resp_headers, payload, final_url = _do_request()
-            if status in (429, 503):
-                ra = parse_retry_after_seconds(resp_headers)
-                max_ra = float(cfg.egress.max_retry_after_s)
-                if ra is not None and 0 < ra <= max_ra:
-                    time.sleep(ra)
-                    status, resp_headers, payload, final_url = _do_request()
-        except SearchPolicyError:
-            raise
-        except ValueError as exc:
-            if _is_ssrf_or_policy_error(exc):
-                raise SearchPolicyError(f"OutboundQueryBlocked: ssrf_refused ({type(exc).__name__})") from exc
-            latency_ms = int((time.monotonic() - started) * 1000)
-            msg = str(exc)
-            code = "disallowed_content_type" if "Content-Type" in msg else "response_invalid"
             return FetchResult(
-                ok=False,
-                url=clean_url,
-                final_url=clean_url,
-                title="",
-                text="",
-                content_type="",
-                status_code=0,
-                latency_ms=latency_ms,
-                error_class="SearchUnavailableError",
-                error_code=code,
-            )
-        except (OSError, TimeoutError, ssl.SSLError, http.client.HTTPException) as exc:
-            latency_ms = int((time.monotonic() - started) * 1000)
-            return FetchResult(
-                ok=False,
-                url=clean_url,
-                final_url=clean_url,
-                title="",
-                text="",
-                content_type="",
-                status_code=0,
-                latency_ms=latency_ms,
-                error_class="SearchUnavailableError",
-                error_code=f"transport_{type(exc).__name__}",
-            )
-
-        latency_ms = int((time.monotonic() - started) * 1000)
-        raw_ct = str(resp_headers.get("content-type") or "")
-        mime = raw_ct.split(";", 1)[0].strip().lower()
-
-        if status == 429:
-            return FetchResult(
-                ok=False,
+                ok=True,
                 url=clean_url,
                 final_url=final_url,
-                title="",
-                text="",
+                title=title,
+                text=clean_text,
                 content_type=mime,
                 status_code=status,
                 latency_ms=latency_ms,
-                error_class="SearchRateLimitError",
-                error_code="rate_limit",
+                truncated=truncated,
+                provider="http",
             )
-        if status < 200 or status >= 300:
-            return FetchResult(
-                ok=False,
-                url=clean_url,
-                final_url=final_url,
-                title="",
-                text="",
-                content_type=mime,
-                status_code=status,
-                latency_ms=latency_ms,
-                error_class="SearchUnavailableError",
-                error_code=f"http_{status}",
-            )
-
-        charset = _charset_from_content_type(raw_ct)
-        try:
-            decoded = payload.decode(charset, errors="replace")
-        except LookupError:
-            decoded = payload.decode("utf-8", errors="replace")
-
-        if mime in {"text/html", "application/xhtml+xml"}:
-            title, clean_text, truncated = _extract_html_parts(decoded, max_chars=char_limit)
-        else:
-            truncated = char_limit > 0 and len(decoded) > char_limit
-            title = ""
-            clean_text = sanitize_untrusted_text(decoded, max_chars=char_limit)
-
-        final_domain = (urllib.parse.urlsplit(final_url).hostname or domain).lower()
-        tel.record(
-            action="web_fetch_page",
-            site=site,
-            units=1,
-            unit_type="api_calls",
-            cost_usd=0.0,
-            case_id=case_id,
-            actor=actor,
-            meta={
-                "estimated_search_usd": 0.0,
-                "cost_kind": "estimated_external",
-                "domain": final_domain,
-                "status_code": status,
-                "content_type": mime,
-                "truncated": truncated,
-            },
-        )
-        return FetchResult(
-            ok=True,
-            url=clean_url,
-            final_url=final_url,
-            title=title,
-            text=clean_text,
-            content_type=mime,
-            status_code=status,
-            latency_ms=latency_ms,
-            truncated=truncated,
-            provider="http",
-        )
+        finally:
+            for ldg, tok in fetch_tokens:
+                ldg.release(tok)
 
     def _validate_batch_urls(
         self,

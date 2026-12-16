@@ -147,6 +147,7 @@ def run_poll(
             provider=mb.provider,
             env_prefix=mb.env_prefix,
             use_mock=use_mock,
+            strict_prefix=bool(mb.env_prefix and not use_mock),
         )
         mb_created = 0
         mb_skipped = 0

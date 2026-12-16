@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import secrets
+import sqlite3
 import sys
 import threading
 import time
@@ -145,6 +146,81 @@ if TYPE_CHECKING:
 
 Completer = Callable[[list[dict[str, str]]], tuple[str, float]]
 logger = logging.getLogger(__name__)
+
+
+def _record_repair_memory_episode_safe(
+    tools: Any,
+    *,
+    site_id: str,
+    failure_signature: str,
+    raw_family: str,
+    strategy_id: str,
+    outcome: str,
+    verified: bool,
+    theme_arch: str = "",
+) -> bool:
+    """Persist repair episode to SQLite WAL without silently swallowing DB faults."""
+    try:
+        from ecom_ops.wp_ops.config import data_dir_path
+        from ecom_ops.wp_ops.repair_memory import RepairMemoryStore
+        from ecom_ops.wp_ops.self_healing import canonical_failure_family
+
+        mem_root = (
+            getattr(getattr(tools, "service", None), "data_dir", None)
+            or data_dir_path()
+        )
+        RepairMemoryStore(mem_root).record_episode(
+            site_id=site_id,
+            theme_arch=theme_arch,
+            failure_signature=failure_signature,
+            failure_family=canonical_failure_family(raw_family),
+            strategy_id=strategy_id,
+            outcome=outcome,
+            verified=verified,
+        )
+        return True
+    except ImportError:
+        # Backward compatibility if canonical_failure_family is not imported yet
+        try:
+            from ecom_ops.wp_ops.config import data_dir_path
+            from ecom_ops.wp_ops.repair_memory import RepairMemoryStore
+            from ecom_ops.wp_ops.verdict_contract import _normalize_failure_class
+
+            mem_root = (
+                getattr(getattr(tools, "service", None), "data_dir", None)
+                or data_dir_path()
+            )
+            RepairMemoryStore(mem_root).record_episode(
+                site_id=site_id,
+                theme_arch=theme_arch,
+                failure_signature=failure_signature,
+                failure_family=_normalize_failure_class(raw_family),
+                strategy_id=strategy_id,
+                outcome=outcome,
+                verified=verified,
+            )
+            return True
+        except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+            logger.warning(
+                "repair_memory_record_failed (%s)", type(exc).__name__
+            )
+            return False
+    except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+        logger.warning("repair_memory_record_failed (%s)", type(exc).__name__)
+        return False
+_READ_ONLY_DIAGNOSTIC_TOOLS: frozenset[str] = frozenset(
+    {
+        "wp_runtime_diagnose",
+        "wp_runtime_inspect",
+        "wp_runtime_trace_hooks",
+        "wp_resolve_render_context",
+        "wp_workspace_read_file",
+        "wp_workspace_list_files",
+        "wp_workspace_status",
+        "wp_workspace_diff",
+        "wp_theme_overview",
+    }
+)
 _CATALOG_DOM_PROMOTE_TOOLS: frozenset[str] = frozenset(
     {
         "wp_list_products",
@@ -1570,7 +1646,33 @@ def run_bounded_file_tool_loop(
     prior_failure_cause_by_plan: dict[str, str] = {}
     edit_base_cause_by_plan: dict[str, str] = {}
     edited_work_sha_by_plan: dict[str, str] = {}
+    active_attempt_by_plan: dict[str, dict[str, Any]] = {}
+    recommended_strategy_by_plan: dict[str, str] = {}
     auto_rolled_back_shas: set[tuple[str, str]] = set()
+
+    def _record_aborted_attempts() -> None:
+        for pid, attempt in list(active_attempt_by_plan.items()):
+            active_attempt_by_plan.pop(pid, None)
+            if not attempt.get("edited"):
+                continue
+            planner_obj = loop_state.active_planners.get(pid)
+            if planner_obj is not None:
+                planner_obj.active_repair_attempt = None
+                try:
+                    planner_obj.save()
+                except Exception as exc:
+                    logger.debug("MissionStepPlanner abort save failed (%s)", type(exc).__name__)
+            _record_repair_memory_episode_safe(
+                tools,
+                site_id=str(attempt.get("site_id") or builder.safe_site_id or ""),
+                failure_signature=str(
+                    attempt.get("failure_signature") or attempt.get("failure_family") or "unknown"
+                ),
+                raw_family=str(attempt.get("failure_family") or "unknown"),
+                strategy_id=str(attempt.get("strategy_id") or "inspect_minimum_failing_artifact"),
+                outcome="aborted",
+                verified=False,
+            )
 
     def _sync_mission_state(
         plan_id: str | None,
@@ -1968,6 +2070,7 @@ def run_bounded_file_tool_loop(
         return False
 
     def _partial(stop_reason: str, reason: str | None = None, exc: Exception | None = None) -> ToolLoopResult:
+        _record_aborted_attempts()
         _sync_blocker_to_builder()
         if controller.draft_site:
             builder.site_id = controller.draft_site
@@ -1989,6 +2092,7 @@ def run_bounded_file_tool_loop(
         stop_reason_override: str | None = None,
         emit_status: bool = True,
     ) -> ToolLoopResult:
+        _record_aborted_attempts()
         _sync_blocker_to_builder()
         if builder.review_stage_plan_id in dynamic.unmet_mission_plans:
             builder.review_stage_plan_id = None
@@ -2184,6 +2288,17 @@ def run_bounded_file_tool_loop(
                                 )
                         edit_base_cause_by_plan[mut_plan] = prior_c
                         edited_work_sha_by_plan[mut_plan] = mut_sha
+                        attempt = active_attempt_by_plan.get(mut_plan)
+                        if attempt is not None:
+                            attempt["edited"] = True
+                            attempt["edit_work_sha256"] = mut_sha
+                            planner_obj = loop_state.active_planners.get(mut_plan)
+                            if planner_obj is not None:
+                                planner_obj.active_repair_attempt = dict(attempt)
+                                try:
+                                    planner_obj.save()
+                                except Exception as exc:
+                                    logger.debug("MissionStepPlanner save failed on edit (%s)", type(exc).__name__)
         elif ok_flag and cname == "wp_workspace_run_checks":
             loop_state.checks_ran = True
             if output.attachments:
@@ -2221,11 +2336,19 @@ def run_bounded_file_tool_loop(
             data=output.data,
             site=output.site_id or builder.safe_site_id,
         )
+        if sync_pid and cname == "wp_runtime_diagnose" and isinstance(output.data, Mapping):
+            rec_strat = str(output.data.get("recommended_strategy") or "").strip()
+            if rec_strat:
+                recommended_strategy_by_plan[sync_pid] = rec_strat
+                if sync_pid in active_attempt_by_plan:
+                    active_attempt_by_plan[sync_pid]["strategy_id"] = rec_strat
+
         if (
             sync_pid
             and isinstance(sync_outcome, dict)
             and not sync_outcome.get("effective_pass")
             and cname not in WORKSPACE_MUTATING_TOOLS
+            and cname not in _READ_ONLY_DIAGNOSTIC_TOOLS
         ):
             verdict_d = output.data.get("verdict") if isinstance(output.data.get("verdict"), dict) else {}
             cur_cause = str(
@@ -2257,6 +2380,7 @@ def run_bounded_file_tool_loop(
                 and cur_cause == prior_cause
             )
             eff_site_rb = str(output.site_id or builder.safe_site_id or "").strip().lower()
+            rolled_back_now = False
             if (
                 cur_work_sha
                 and expected_edit_sha
@@ -2278,79 +2402,121 @@ def run_bounded_file_tool_loop(
                     rb_res = None
                     logger.debug("Auto-rollback failed for %s: %s", sync_pid, type(exc).__name__)
                 if rb_res is not None and rb_res.ok:
+                    rolled_back_now = True
                     loop_state.invalidate_plan(sync_pid)
                     restored_sha = str((rb_res.data or {}).get("work_sha256") or "").strip().lower()
                     if restored_sha:
                         loop_state.plan_work_shas[sync_pid] = restored_sha
                         rb_planner = loop_state.active_planners.get(sync_pid)
                         if rb_planner is not None:
+                            rb_planner.active_repair_attempt = None
                             rb_planner.reconcile(work_sha256=restored_sha)
                             rb_planner.save()
                     edited_work_sha_by_plan.pop(sync_pid, None)
+                    rb_attempt = active_attempt_by_plan.pop(sync_pid, None)
                     rollback_steering_note = (
                         f"Automatisk återställning i {sync_pid}: senaste sandlådeändringen orsakade "
                         f"eller upprepade felet '{cur_cause or 'runtime_error'}' och återställdes. "
                         "Prova en alternativ strategi i stället för att upprepa samma ändring."
                     )
                     last_strategy_hint = rollback_steering_note
-                    try:
-                        from ecom_ops.wp_ops.config import data_dir_path
-                        from ecom_ops.wp_ops.repair_memory import RepairMemoryStore
-                        from ecom_ops.wp_ops.verdict_contract import _normalize_failure_class
+                    _record_repair_memory_episode_safe(
+                        tools,
+                        site_id=eff_site_rb,
+                        failure_signature=cur_cause or "php_runtime_error",
+                        raw_family=cur_cause or "php_runtime_error",
+                        strategy_id=str(
+                            (rb_attempt or {}).get("strategy_id") or f"patch:{cname}"
+                        ),
+                        outcome="rolled_back",
+                        verified=False,
+                    )
+            if cur_cause and not rolled_back_now:
+                from ecom_ops.wp_ops.self_healing import (
+                    canonical_failure_family,
+                    default_strategies_for_family,
+                )
 
-                        mem_root = getattr(getattr(tools, "service", None), "data_dir", None) or data_dir_path()
-                        RepairMemoryStore(mem_root).record_episode(
-                            site_id=eff_site_rb,
-                            failure_signature=cur_cause or "php_runtime_error",
-                            failure_family=_normalize_failure_class(cur_cause or "php_runtime_error"),
-                            strategy_id=f"patch:{cname}",
-                            outcome="rolled_back",
-                            verified=False,
-                        )
-                    except Exception:
-                        pass
-            if cur_cause:
                 prior_failure_cause_by_plan[sync_pid] = cur_cause
-                try:
-                    from ecom_ops.wp_ops.config import data_dir_path
-                    from ecom_ops.wp_ops.repair_memory import RepairMemoryStore
-                    from ecom_ops.wp_ops.verdict_contract import _normalize_failure_class
-
-                    mem_root = getattr(getattr(tools, "service", None), "data_dir", None) or data_dir_path()
-                    RepairMemoryStore(mem_root).record_episode(
+                norm_fam = canonical_failure_family(cur_cause)
+                sig_tok = str(sync_outcome.get("failure_signature") or cur_cause)
+                default_strat = default_strategies_for_family(norm_fam)[0]
+                cand_strat = str(
+                    output.data.get("recommended_strategy")
+                    or recommended_strategy_by_plan.get(sync_pid)
+                    or default_strat
+                )
+                prev_attempt = active_attempt_by_plan.get(sync_pid)
+                if prev_attempt is not None and prev_attempt.get("edited"):
+                    _record_repair_memory_episode_safe(
+                        tools,
                         site_id=str(output.site_id or builder.safe_site_id or ""),
-                        failure_signature=str(sync_outcome.get("failure_signature") or cur_cause),
-                        failure_family=_normalize_failure_class(cur_cause),
-                        strategy_id=str(output.data.get("recommended_strategy") or cname),
+                        failure_signature=str(prev_attempt.get("failure_signature") or sig_tok),
+                        raw_family=str(prev_attempt.get("failure_family") or norm_fam),
+                        strategy_id=str(prev_attempt.get("strategy_id") or cand_strat),
                         outcome="failed",
                         verified=False,
                     )
-                except Exception:
-                    pass
+                new_attempt = {
+                    "step_id": str(sync_outcome.get("step_id") or ""),
+                    "check_tool": cname,
+                    "failure_signature": sig_tok,
+                    "failure_family": norm_fam,
+                    "strategy_id": cand_strat,
+                    "site_id": str(output.site_id or builder.safe_site_id or ""),
+                    "work_sha256": cur_work_sha,
+                    "edited": False,
+                }
+                active_attempt_by_plan[sync_pid] = new_attempt
+                fail_planner = loop_state.active_planners.get(sync_pid)
+                if fail_planner is not None:
+                    fail_planner.active_repair_attempt = dict(new_attempt)
+                    try:
+                        fail_planner.save()
+                    except Exception as exc:
+                        logger.debug("MissionStepPlanner save failed on attempt (%s)", type(exc).__name__)
         elif (
             sync_pid
             and isinstance(sync_outcome, dict)
             and sync_outcome.get("effective_pass")
             and cname not in WORKSPACE_MUTATING_TOOLS
-            and prior_failure_cause_by_plan.get(sync_pid)
+            and cname not in _READ_ONLY_DIAGNOSTIC_TOOLS
+            and active_attempt_by_plan.get(sync_pid) is not None
         ):
-            prior_c = prior_failure_cause_by_plan.pop(sync_pid, "")
-            try:
-                from ecom_ops.wp_ops.config import data_dir_path
-                from ecom_ops.wp_ops.repair_memory import RepairMemoryStore
-                from ecom_ops.wp_ops.verdict_contract import _normalize_failure_class
-
-                mem_root = getattr(getattr(tools, "service", None), "data_dir", None) or data_dir_path()
-                RepairMemoryStore(mem_root).record_episode(
+            cur_attempt = active_attempt_by_plan.get(sync_pid)
+            pass_planner = loop_state.active_planners.get(sync_pid)
+            has_mandatory_failures = bool(
+                pass_planner is not None
+                and any(
+                    bool(s.get("mandatory")) and s.get("state") == "failed"
+                    for s in getattr(pass_planner, "steps", ())
+                )
+            )
+            matches_failing_check = bool(
+                cur_attempt
+                and (
+                    cname == cur_attempt.get("check_tool")
+                    or cname in {"wp_verify_acceptance_criteria", "wp_verify_mission_completion"}
+                )
+            )
+            if cur_attempt is not None and cur_attempt.get("edited") and matches_failing_check and not has_mandatory_failures:
+                active_attempt_by_plan.pop(sync_pid, None)
+                prior_failure_cause_by_plan.pop(sync_pid, None)
+                if pass_planner is not None:
+                    pass_planner.active_repair_attempt = None
+                    try:
+                        pass_planner.save()
+                    except Exception as exc:
+                        logger.debug("MissionStepPlanner save failed on pass (%s)", type(exc).__name__)
+                _record_repair_memory_episode_safe(
+                    tools,
                     site_id=str(output.site_id or builder.safe_site_id or ""),
-                    failure_signature=prior_c,
-                    failure_family=_normalize_failure_class(prior_c),
-                    strategy_id=f"resolved_before:{cname}",
+                    failure_signature=str(cur_attempt.get("failure_signature") or cur_attempt.get("failure_family") or "unknown"),
+                    raw_family=str(cur_attempt.get("failure_family") or "unknown"),
+                    strategy_id=str(cur_attempt.get("strategy_id") or "inspect_minimum_failing_artifact"),
                     outcome="passed",
                     verified=True,
                 )
-            except Exception:
-                pass
         if output.data.get("availability") == "unavailable":
             rt_reason = str(output.data.get("reason") or f"{cname}_unavailable").strip()
             if rt_reason and rt_reason not in unavailable_runtime_reasons:
@@ -3899,6 +4065,7 @@ def run_bounded_file_tool_loop(
         if builder.budget.calls >= builder.budget.effective_max_calls:
             return _partial("call_budget", unmet_reason or "Verktygsgränsen är nådd.")
         return _partial("incomplete", unmet_reason)
+    _record_aborted_attempts()
     _sync_blocker_to_builder()
     if not (next_content or "").strip():
         return builder.build(

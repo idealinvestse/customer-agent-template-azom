@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from ecom_ops.i18n.applier import ProductionWriteRefused, StagingTranslationApplier
+from ecom_ops.i18n.config import I18nQaConfig, LocalizationConfig
 from ecom_ops.i18n.discover import SiteDiscoveryEngine
 from ecom_ops.i18n.orchestrator import SiteLocalizationOrchestrator
 from ecom_ops.i18n.service import LocalizationService
@@ -438,7 +439,11 @@ def test_closed_loop_verifier_and_autonomous_wave2_self_repair(
     tiny_woo = WooCommerceClient(base_url="https://mock-staging.example.test", transport=tiny_woo_tr)
 
     store = I18nStore(data_dir=tmp_path / "wave2")
-    svc = LocalizationService(store=store, data_dir=tmp_path / "wave2")
+    svc = LocalizationService(
+        store=store,
+        data_dir=tmp_path / "wave2",
+        config=LocalizationConfig(qa=I18nQaConfig(sample_rate=0.0)),
+    )
     real_run = svc.run
     call_count = {"n": 0}
 
@@ -766,4 +771,61 @@ def test_discovery_real_site_gap_fixes_and_chunking(tmp_path: Path, monkeypatch:
     assert apply_res["ok"] is True
     assert apply_res["applied_counts"]["site_strings"] == 205
     assert tr.site_strings_store["woo_store_strings"]["fkcart_settings"]["cart_heading"] == "Kurv 204"
+
+
+def test_orchestrator_qa_sampling_deterministic_with_explicit_sample_rate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AZOM_USE_MOCK", "1")
+    for rate in (0.0, 1.0):
+        sub = tmp_path / f"rate_{str(rate).replace('.', '_')}"
+        tiny_woo_tr = InMemoryWooTransport()
+        tiny_woo_tr.products = {
+            "501": {
+                "id": 501,
+                "name": "Trådløs CarPlay Skjerm",
+                "slug": "tradlos-carplay-skjerm",
+                "sku": "AZ-501",
+                "regular_price": "1990",
+                "sale_price": "",
+                "short_description": "Rask levering",
+                "description": "",
+            }
+        }
+        tiny_woo_tr.categories = {}
+        tiny_woo_tr.tags = {}
+        tiny_woo_tr.product_attributes = []
+        tiny_woo = WooCommerceClient(base_url="https://mock-staging.example.test", transport=tiny_woo_tr)
+        store = I18nStore(data_dir=sub)
+        svc = LocalizationService(
+            store=store,
+            data_dir=sub,
+            config=LocalizationConfig(qa=I18nQaConfig(sample_rate=rate)),
+        )
+        orch = SiteLocalizationOrchestrator(
+            service=svc,
+            woo_client=tiny_woo,
+            store=store,
+            market_map=MarketSyncMap(data_dir=sub),
+            ledger=ChangeLedger(data_dir=sub),
+            data_dir=sub,
+        )
+        res = orch.run_autonomous(
+            "mock-shop",
+            "mock-staging",
+            actor="oscar",
+            mode="full",
+            apply_to_staging=True,
+            max_waves=1,
+            waves=[1],
+            propose_redirects=False,
+        )
+        assert res["ok"] is True
+        reviews = [
+            r for r in store.list_reviews(job_id=res["job_id"]) if r.get("sample_bucket") == "random_sample"
+        ]
+        if rate == 0.0:
+            assert len(reviews) == 0
+        else:
+            assert len(reviews) >= 1
 

@@ -54,17 +54,26 @@ def save_draft(
                 case=case.to_dict(),
             )
         previous = case.draft_reply or ""
+        baseline = case.initial_draft if case.initial_draft is not None else previous
         updated = svc.store.update_draft(case_id, body)
-        edit_dist = _edit_distance_ratio(previous, body)
+        svc.store.mark_first_edited(case_id)
+        edit_dist = _edit_distance_ratio(baseline, body)
+        step_dist = _edit_distance_ratio(previous, body)
+        inbound_ref = getattr(case, "latest_inbound_at", None) or case.created_at
+        first_viewed = getattr(case, "first_viewed_at", None)
+        tel_meta: dict[str, Any] = {
+            "case_id": case_id,
+            "actor": actor_obj.name,
+            "draft_edit_distance": round(edit_dist, 4),
+            "step_edit_distance": round(step_dist, 4),
+            "time_to_first_edit_sec": _seconds_since(inbound_ref),
+        }
+        if first_viewed:
+            tel_meta["active_edit_sec"] = _seconds_since(first_viewed)
         svc.telemetry.record(
             action="case_draft_saved",
             site=case.site,
-            meta={
-                "case_id": case_id,
-                "actor": actor_obj.name,
-                "draft_edit_distance": round(edit_dist, 4),
-                "time_to_first_edit_sec": _seconds_since(case.created_at),
-            },
+            meta=tel_meta,
         )
         return CaseActionResult(
             ok=True,

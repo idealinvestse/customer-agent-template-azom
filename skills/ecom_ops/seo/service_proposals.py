@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import inspect
 import logging
+import sqlite3
 import uuid
 from contextlib import ExitStack
 from datetime import UTC, datetime, timedelta
@@ -322,6 +323,42 @@ def _plan_target_writes(
         "woo_fields": woo_fields,
         "wp_fields": wp_fields,
     }, None
+
+
+def _proposed_matches_state(proposed: dict[str, Any], cur_state: dict[str, Any]) -> bool:
+    """Return True when all proposed SEO/media/content fields match ``cur_state``."""
+    if not proposed:
+        return False
+    for k, val in proposed.items():
+        if k not in cur_state and str(val or "") != "":
+            return False
+        if str(cur_state.get(k) or "") != str(val or ""):
+            return False
+    return True
+
+
+def _redirects_match_rules(rules: list[dict[str, Any]], cur_redirects: list[dict[str, Any]]) -> bool:
+    """Return True when every proposed redirect rule is present in ``cur_redirects``."""
+    if not rules:
+        return False
+    cur_by_src = {
+        str(r.get("source") or ""): r
+        for r in cur_redirects
+        if isinstance(r, dict) and r.get("source")
+    }
+    for rule in rules:
+        if not isinstance(rule, dict):
+            return False
+        src = str(rule.get("source") or "")
+        cur = cur_by_src.get(src)
+        if cur is None:
+            return False
+        if str(cur.get("target") or "") != str(rule.get("target") or ""):
+            return False
+        if "status_code" in rule and "status_code" in cur:
+            if int(cur["status_code"]) != int(rule["status_code"]):
+                return False
+    return True
 
 
 class SeoProposalsMixin:
@@ -852,12 +889,14 @@ class SeoProposalsMixin:
         access_denied_cls = _svc_attr("AccessDenied", AccessDenied)
         hold_site_fn = _svc_attr("hold_site", hold_site)
         hold_mut_fn = _svc_attr("hold_mutation_locks", hold_mutation_locks)
+        lock_timeout_cls = _svc_attr("LockTimeout", LockTimeout)
 
         def _err(
             error_class: str,
             message: str,
             *,
             compensating_rollback: dict[str, Any] | None = None,
+            **extra: Any,
         ) -> dict[str, Any]:
             out: dict[str, Any] = {
                 "ok": False,
@@ -870,6 +909,7 @@ class SeoProposalsMixin:
             }
             if compensating_rollback is not None:
                 out["compensating_rollback"] = compensating_rollback
+            out.update(extra)
             return out
 
         try:
@@ -921,14 +961,163 @@ class SeoProposalsMixin:
         wp_content_fields = _svc_attr("_WP_POST_CONTENT_FIELDS", _WP_POST_CONTENT_FIELDS)
         schema_fields = _svc_attr("_SCHEMA_FIELDS", _SCHEMA_FIELDS)
 
+        stack = ExitStack()
         try:
-            with (
-                hold_mut_fn(f"site:{site.id}", timeout=60.0, lock_dir=self.data_dir / "locks"),
-                hold_site_fn(site.id),
-            ):
-                plan = self.store.get_fix_plan(plan_id)
+            stack.enter_context(
+                hold_mut_fn(f"site:{site.id}", timeout=60.0, lock_dir=self.data_dir / "locks")
+            )
+            stack.enter_context(hold_site_fn(site.id))
+        except lock_timeout_cls as exc:
+            stack.close()
+            return _err("LockTimeout", exc.message)
+        except Exception:
+            stack.close()
+            raise
+        with stack:
+            plan = self.store.get_fix_plan(plan_id)
             if plan is None:
                 return _err("PlanNotFound", f"SEO-fixplan '{plan_id}' hittades inte.")
+            if plan.get("status") == "applying" and not plan.get("executed"):
+                if not hmac.compare_digest(
+                    str(expected_sha256 or "").strip(), str(plan.get("plan_sha256") or "")
+                ):
+                    return _err(
+                        "PlanHashMismatch",
+                        "SHA-256-hash matchar inte planen — avstämning avbruten.",
+                    )
+                fix_type = str(plan.get("fix_type") or "")
+                target_type = str(plan.get("target_type") or "")
+                target_id = str(plan.get("target_id") or "")
+                proposed = dict(plan.get("proposed") or {})
+                before = dict(plan.get("before") or {})
+                before_sha = str(plan.get("before_sha256") or "")
+                plan_market = (
+                    str(plan.get("market") or "").strip().lower()
+                    or (site.resolved_market() if hasattr(site, "resolved_market") and callable(site.resolved_market) else "")
+                    or "no"
+                )
+                pending_cid = str(plan.get("pending_change_id") or "")
+                is_media = fix_type == "media_alt" or target_type == "media"
+                try:
+                    cur_state, cur_sha = self._fetch_current_target_state(
+                        site,
+                        fix_type=fix_type,
+                        target_type=target_type,
+                        target_id=target_id,
+                        market=plan_market,
+                        proposed=proposed,
+                        taxonomy=before.get("taxonomy") if target_type == "term" else None,
+                    )
+                except Exception as exc:
+                    return _err(
+                        "ReconciliationUnavailable",
+                        f"Kunde inte läsa fjärrläge för avstämning: {str(exc)[:200]}",
+                        reconciled=False,
+                    )
+                live_calls = gate_reason == "live"
+                rec_after = {**before, **cur_state, **proposed}
+                rec_meta: dict[str, Any] = {
+                    "plan_id": plan_id,
+                    "plan_sha256": plan["plan_sha256"],
+                    "fix_type": fix_type,
+                    "target_type": target_type,
+                    "target_id": target_id,
+                    "market": plan_market,
+                    "domain": plan_market,
+                    "live_calls": live_calls,
+                    "applied_fields": sorted(proposed.keys()),
+                    "reconciled": True,
+                }
+                if target_type == "term":
+                    resolved_tax = str(before.get("taxonomy") or "product_cat").strip().lower()
+                    rec_meta["taxonomy"] = resolved_tax
+                    rec_after.setdefault("taxonomy", resolved_tax)
+                vault_category = _finalize_vault_snapshots(
+                    is_media=is_media,
+                    target_type=target_type,
+                    target_id=target_id,
+                    before=before,
+                    after_data=rec_after,
+                    ledger_meta=rec_meta,
+                )
+                if _proposed_matches_state(proposed, cur_state):
+                    change_id = self._finalize_vault_applied(
+                        pending_change_id=pending_cid or None,
+                        site_id=site.id,
+                        environment=site.environment,
+                        category=vault_category,
+                        transport="reconciled",
+                        actor=actor_obj.name,
+                        summary=plan["summary"],
+                        target_ref=f"{target_type}:{target_id}",
+                        before_data=before,
+                        after_data=rec_after,
+                        metadata=rec_meta,
+                        verification_status="reconciled_after",
+                    )
+                    done_plan = {
+                        **plan,
+                        "status": "applied",
+                        "executed": True,
+                        "reconciled": True,
+                        "applied_change_id": change_id,
+                        "applied_at": _svc_attr("utc_now_iso", utc_now_iso)(),
+                    }
+                    self.store.compare_and_swap_fix_plan(
+                        plan_id, expected_status="applying", new_plan=done_plan
+                    )
+                    log_fn(
+                        actor=actor_obj.name,
+                        action="seo_fix_reconciled",
+                        target=site.id,
+                        target_id=plan_id,
+                        success=True,
+                        details={"change_id": change_id, "category": vault_category, "live_calls": live_calls},
+                    )
+                    return {
+                        "ok": True,
+                        "reconciled": True,
+                        "plan_id": plan_id,
+                        "change_id": change_id,
+                        "executed": True,
+                        "live_calls": live_calls,
+                        "transport": "reconciled",
+                        "error_class": "",
+                        "message": f"Avbruten SEO-fix avstämd mot fjärrläget och slutförd ({change_id}).",
+                    }
+                if before_sha and hmac.compare_digest(cur_sha, before_sha):
+                    self._finalize_vault_non_applied(
+                        site_id=site.id,
+                        change_id=pending_cid or None,
+                        status="write_failed",
+                        verification_status="reconciled_unchanged",
+                        metadata_updates={"reconciled_unchanged": True, "write_outcome_unknown": False},
+                    )
+                    restored_plan = {k: v for k, v in plan.items() if k != "pending_change_id"}
+                    restored_plan["status"] = "pending"
+                    restored_plan["executed"] = False
+                    self.store.compare_and_swap_fix_plan(
+                        plan_id, expected_status="applying", new_plan=restored_plan
+                    )
+                    return _err(
+                        "ReconciledUnchanged",
+                        "Fjärrläget var oförändrat; planen återställdes till pending för omkörning.",
+                        reconciled=True,
+                        plan_status="pending",
+                    )
+                self._finalize_vault_non_applied(
+                    site_id=site.id,
+                    change_id=pending_cid or None,
+                    status="write_outcome_unknown",
+                    verification_status="reconciliation_drift",
+                    metadata_updates={"reconciliation_drift": True, "write_outcome_unknown": True},
+                )
+                return _err(
+                    "ReconciliationDrift",
+                    "Fjärrläget matchar varken före- eller efter-snapshot; manuell granskning krävs.",
+                    reconciled=False,
+                )
+
             if plan.get("status") != "pending" or plan.get("executed"):
                 return _err("PlanAlreadyApplied", f"Planen har redan status '{plan.get('status')}'.")
 
@@ -1021,7 +1210,7 @@ class SeoProposalsMixin:
             woo_fields = dict(write_plan["woo_fields"])
             wp_fields = dict(write_plan["wp_fields"])
 
-            # Atomically claim the plan ("pending" -> "applying") before remote writes
+            # Atomically claim the plan ("pending" -> "applying") and prepare WAL entry BEFORE remote writes
             claiming_plan = {**plan, "status": "applying"}
             if not self.store.compare_and_swap_fix_plan(
                 plan_id, expected_status="pending", new_plan=claiming_plan
@@ -1035,6 +1224,69 @@ class SeoProposalsMixin:
             bridge_before: dict[str, Any] = dict(before)
             bridge_after: dict[str, Any] = {}
             bridge_after_sha = ""
+            pending_change_id: str | None = None
+
+            pre_meta: dict[str, Any] = {
+                "plan_id": plan_id,
+                "plan_sha256": plan["plan_sha256"],
+                "fix_type": fix_type,
+                "target_type": target_type,
+                "target_id": target_id,
+                "market": plan_market,
+                "domain": plan_market,
+                "live_calls": live_calls,
+            }
+            if target_type == "term":
+                resolved_tax = str(before.get("taxonomy") or "product_cat").strip().lower()
+                pre_meta["taxonomy"] = resolved_tax
+                after_data.setdefault("taxonomy", resolved_tax)
+            pre_category = _finalize_vault_snapshots(
+                is_media=is_media,
+                target_type=target_type,
+                target_id=target_id,
+                before=dict(before),
+                after_data=dict(after_data),
+                ledger_meta=pre_meta,
+            )
+            planned_transport = (
+                "bridge"
+                if ((is_media and has_bridge_media) or bridge_fields)
+                else ("woo_rest" if woo_fields else "wp_rest")
+            )
+            try:
+                pending_change_id = self._prepare_vault_change(
+                    site_id=site.id,
+                    environment=site.environment,
+                    category=pre_category,
+                    transport=planned_transport,
+                    actor=actor_obj.name,
+                    summary=plan["summary"],
+                    target_ref=f"{target_type}:{target_id}",
+                    before_data=before,
+                    intended_after=after_data,
+                    metadata=pre_meta,
+                )
+                if pending_change_id:
+                    claiming_plan = {**claiming_plan, "pending_change_id": pending_change_id}
+                    self.store.compare_and_swap_fix_plan(
+                        plan_id, expected_status="applying", new_plan=claiming_plan
+                    )
+            except (OSError, sqlite3.Error, RuntimeError, ValueError) as prep_exc:
+                self.store.compare_and_swap_fix_plan(
+                    plan_id, expected_status="applying", new_plan=plan
+                )
+                log_fn(
+                    actor=actor_obj.name,
+                    action="seo_fix_apply_failed",
+                    target=site.id,
+                    target_id=plan_id,
+                    success=False,
+                    details={"error": f"prepare_change:{str(prep_exc)[:180]}"},
+                )
+                return _err(
+                    type(prep_exc).__name__,
+                    f"Kunde inte förbereda Change Vault-logg innan skrivning: {str(prep_exc)[:200]}",
+                )
 
             try:
                 if is_media:
@@ -1136,6 +1388,13 @@ class SeoProposalsMixin:
                         failure_error=str(exc)[:200],
                         extra_meta={"plan_id": plan_id, "plan_sha256": str(plan.get("plan_sha256") or "")},
                     )
+                self._finalize_vault_non_applied(
+                    site_id=site.id,
+                    change_id=pending_change_id,
+                    status="rolled_back" if (comp_info and comp_info.get("ok")) else "write_failed",
+                    verification_status="write_failed",
+                    metadata_updates={"write_outcome_unknown": False, "error": str(exc)[:200]},
+                )
                 self.store.compare_and_swap_fix_plan(
                     plan_id, expected_status="applying", new_plan=plan
                 )
@@ -1181,26 +1440,50 @@ class SeoProposalsMixin:
                 ledger_meta=ledger_meta,
             )
 
-            change_row = self.ledger.record_change(
-                site_id=site.id,
-                environment=site.environment,
-                category=vault_category,
-                transport=transport_used,
-                actor=actor_obj.name,
-                summary=plan["summary"],
-                target_ref=f"{target_type}:{target_id}",
-                before_data=before,
-                after_data=after_data,
-                metadata=ledger_meta,
-            )
-            change_id = str(change_row["change_id"])
-            plan["status"] = "applied"
-            plan["executed"] = True
-            plan["applied_change_id"] = change_id
-            plan["applied_at"] = _svc_attr("utc_now_iso", utc_now_iso)()
-            self.store.compare_and_swap_fix_plan(
-                plan_id, expected_status="applying", new_plan=plan
-            )
+            try:
+                change_id = self._finalize_vault_applied(
+                    pending_change_id=pending_change_id,
+                    site_id=site.id,
+                    environment=site.environment,
+                    category=vault_category,
+                    transport=transport_used,
+                    actor=actor_obj.name,
+                    summary=plan["summary"],
+                    target_ref=f"{target_type}:{target_id}",
+                    before_data=before,
+                    after_data=after_data,
+                    metadata=ledger_meta,
+                )
+                applied_plan = {
+                    **claiming_plan,
+                    "status": "applied",
+                    "executed": True,
+                    "applied_change_id": change_id,
+                    "applied_at": _svc_attr("utc_now_iso", utc_now_iso)(),
+                }
+                if not self.store.compare_and_swap_fix_plan(
+                    plan_id, expected_status="applying", new_plan=applied_plan
+                ):
+                    raise RuntimeError("Plan CAS transition applying->applied failed")
+            except (OSError, sqlite3.Error, RuntimeError, ValueError) as post_exc:
+                _log.warning(
+                    "seo_fix_post_write_persist_failed",
+                    extra={"plan_id": plan_id, "site_id": site.id, "error": str(post_exc)[:160]},
+                )
+                self._finalize_vault_non_applied(
+                    site_id=site.id,
+                    change_id=pending_change_id,
+                    status="write_outcome_unknown",
+                    verification_status="post_write_persist_failed",
+                    metadata_updates={"write_outcome_unknown": True, "error_class": type(post_exc).__name__},
+                )
+                return _err(
+                    "PostWritePersistenceFailed",
+                    f"Fjärrskrivning utfördes men lokal kvittering misslyckades ({type(post_exc).__name__}). Kör om för avstämning.",
+                    remote_applied=True,
+                    pending_change_id=pending_change_id or "",
+                    needs_reconciliation=True,
+                )
 
             log_fn(
                 actor=actor_obj.name,
@@ -1225,8 +1508,6 @@ class SeoProposalsMixin:
                 "error_class": "",
                 "message": f"SEO-fix applicerad och sparad i Change Vault ({change_id}).",
             }
-        except LockTimeout as exc:
-            return _err("LockTimeout", exc.message)
 
     # --- Batch Fix-Plan Workflows (seob-*) -------------------------------- #
 
@@ -1378,6 +1659,128 @@ class SeoProposalsMixin:
             "change_id": rb_vault_id,
             "error": comp_err,
         }
+
+    def _prepare_vault_change(
+        self,
+        *,
+        site_id: str,
+        environment: str,
+        category: str,
+        transport: str,
+        actor: str,
+        summary: str,
+        target_ref: str,
+        before_data: dict[str, Any],
+        intended_after: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+        batch_id: str | None = None,
+    ) -> str | None:
+        """Create a pre-write WAL entry in Change Vault when supported by the ledger."""
+        if not hasattr(self.ledger, "prepare_change"):
+            return None
+        meta = dict(metadata or {})
+        if intended_after:
+            meta.setdefault("intended_after", dict(intended_after))
+        if batch_id:
+            meta["batch_id"] = batch_id
+        kw: dict[str, Any] = {
+            "site_id": site_id,
+            "environment": environment,
+            "category": category,
+            "transport": transport,
+            "actor": actor,
+            "summary": summary,
+            "target_ref": target_ref,
+            "before_data": before_data,
+            "metadata": meta,
+        }
+        if batch_id:
+            try:
+                sig = inspect.signature(self.ledger.prepare_change)
+                if "batch_id" in sig.parameters:
+                    kw["batch_id"] = batch_id
+            except (TypeError, ValueError):
+                pass
+        row = self.ledger.prepare_change(**kw)
+        return str(row["change_id"])
+
+    def _finalize_vault_applied(
+        self,
+        *,
+        pending_change_id: str | None,
+        batch_id: str | None = None,
+        site_id: str,
+        environment: str,
+        category: str,
+        transport: str,
+        actor: str,
+        summary: str,
+        target_ref: str,
+        before_data: dict[str, Any],
+        after_data: dict[str, Any],
+        metadata: dict[str, Any] | None = None,
+        verification_status: str = "verified",
+    ) -> str:
+        """Finalize an existing prepared WAL entry as applied, or record a fresh entry."""
+        if pending_change_id and hasattr(self.ledger, "finalize_change"):
+            meta_updates = {
+                **dict(metadata or {}),
+                "write_accepted": True,
+                "write_outcome_unknown": False,
+            }
+            if batch_id:
+                meta_updates["batch_id"] = batch_id
+            row = self.ledger.finalize_change(
+                site_id,
+                pending_change_id,
+                status="applied",
+                after_data=after_data,
+                verification_status=verification_status,
+                metadata_updates=meta_updates,
+            )
+            if isinstance(row, dict) and row.get("change_id"):
+                return str(row["change_id"])
+            return pending_change_id
+        row = self._record_change_with_optional_batch(
+            batch_id=batch_id,
+            site_id=site_id,
+            environment=environment,
+            category=category,
+            transport=transport,
+            actor=actor,
+            summary=summary,
+            target_ref=target_ref,
+            before_data=before_data,
+            after_data=after_data,
+            metadata=metadata,
+        )
+        return str(row["change_id"])
+
+    def _finalize_vault_non_applied(
+        self,
+        *,
+        site_id: str,
+        change_id: str | None,
+        status: str,
+        verification_status: str,
+        metadata_updates: dict[str, Any] | None = None,
+    ) -> None:
+        """Best-effort finalize a prepared Change Vault row on failure/abort/unknown outcome."""
+        if not change_id or not hasattr(self.ledger, "finalize_change"):
+            return
+        try:
+            self.ledger.finalize_change(
+                site_id,
+                change_id,
+                status=status,
+                verification_status=verification_status,
+                metadata_updates=metadata_updates or {},
+            )
+        except (OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
+            _log.warning(
+                "seo_finalize_non_applied_failed",
+                extra={"site_id": site_id, "change_id": change_id, "error": str(exc)[:160]},
+            )
 
     def _record_change_with_optional_batch(
         self,
@@ -1567,8 +1970,9 @@ class SeoProposalsMixin:
             applied_count: int = 0,
             failed_count: int = 0,
             change_ids: list[str] | None = None,
+            **extra: Any,
         ) -> dict[str, Any]:
-            return {
+            out: dict[str, Any] = {
                 "ok": False,
                 "batch_id": str(batch_id or ""),
                 "batch": batch_obj,
@@ -1579,6 +1983,8 @@ class SeoProposalsMixin:
                 "error_class": error_class,
                 "message": message,
             }
+            out.update(extra)
+            return out
 
         try:
             actor_obj = _svc_attr("require_seo_apply", require_seo_apply)(actor)
@@ -1630,14 +2036,207 @@ class SeoProposalsMixin:
         wp_content_fields = _svc_attr("_WP_POST_CONTENT_FIELDS", _WP_POST_CONTENT_FIELDS)
         schema_fields = _svc_attr("_SCHEMA_FIELDS", _SCHEMA_FIELDS)
 
+        stack = ExitStack()
+        lock_timeout_cls = _svc_attr("LockTimeout", LockTimeout)
         try:
-            with (
-                hold_mut_fn(f"site:{site.id}", timeout=60.0, lock_dir=self.data_dir / "locks"),
-                hold_site_fn(site.id),
-            ):
-                batch = self.store.get_fix_batch(batch_id)
+            stack.enter_context(
+                hold_mut_fn(f"site:{site.id}", timeout=60.0, lock_dir=self.data_dir / "locks")
+            )
+            stack.enter_context(hold_site_fn(site.id))
+        except lock_timeout_cls as exc:
+            stack.close()
+            return _err("LockTimeout", exc.message)
+        except Exception:
+            stack.close()
+            raise
+        with stack:
+            batch = self.store.get_fix_batch(batch_id)
             if batch is None:
                 return _err("BatchNotFound", f"SEO-batch '{batch_id}' hittades inte.")
+            if batch.get("status") == "applying" and not batch.get("executed"):
+                if not hmac.compare_digest(
+                    str(expected_sha256 or "").strip(), str(batch.get("plan_sha256") or "")
+                ):
+                    return _err(
+                        "PlanHashMismatch",
+                        "SHA-256-hash matchar inte batchen — avstämning avbruten.",
+                        batch_obj=batch,
+                    )
+                live_calls = gate_reason == "live"
+                batch_market = (
+                    str(batch.get("market") or "").strip().lower()
+                    or (site.resolved_market() if hasattr(site, "resolved_market") and callable(site.resolved_market) else "")
+                    or "no"
+                )
+                rec_items: list[dict[str, Any]] = []
+                rec_cids: list[str] = []
+                rec_applied = 0
+                rec_unchanged = 0
+                rec_drift = 0
+                for raw_item in list(batch.get("items") or []):
+                    item = dict(raw_item)
+                    if item.get("status") == "applied" and item.get("change_id"):
+                        rec_applied += 1
+                        rec_cids.append(str(item["change_id"]))
+                        rec_items.append(item)
+                        continue
+                    fix_type = str(item.get("fix_type") or "")
+                    target_type = str(item.get("target_type") or "")
+                    target_id = str(item.get("target_id") or "")
+                    proposed = dict(item.get("proposed") or {})
+                    before = dict(item.get("before") or {})
+                    before_sha = str(item.get("before_sha256") or "")
+                    pending_cid = str(item.get("pending_change_id") or "")
+                    is_media = fix_type == "media_alt" or target_type == "media"
+                    try:
+                        cur_state, cur_sha = self._fetch_current_target_state(
+                            site,
+                            fix_type=fix_type,
+                            target_type=target_type,
+                            target_id=target_id,
+                            market=batch_market,
+                            proposed=proposed,
+                            taxonomy=before.get("taxonomy") if target_type == "term" else None,
+                        )
+                    except Exception as exc:
+                        rec_drift += 1
+                        item["status"] = "failed"
+                        item["error"] = f"ReconciliationUnavailable: {str(exc)[:160]}"
+                        rec_items.append(item)
+                        continue
+                    if _proposed_matches_state(proposed, cur_state):
+                        rec_after = {**before, **cur_state, **proposed}
+                        rec_meta: dict[str, Any] = {
+                            "batch_id": batch_id,
+                            "audit_id": str(batch.get("audit_id") or ""),
+                            "plan_sha256": str(batch.get("plan_sha256") or ""),
+                            "fix_type": fix_type,
+                            "target_type": target_type,
+                            "target_id": target_id,
+                            "market": batch_market,
+                            "domain": batch_market,
+                            "live_calls": live_calls,
+                            "applied_fields": sorted(proposed.keys()),
+                            "reconciled": True,
+                        }
+                        vcat = _finalize_vault_snapshots(
+                            is_media=is_media,
+                            target_type=target_type,
+                            target_id=target_id,
+                            before=before,
+                            after_data=rec_after,
+                            ledger_meta=rec_meta,
+                        )
+                        cid = self._finalize_vault_applied(
+                            pending_change_id=pending_cid or None,
+                            batch_id=batch_id,
+                            site_id=site.id,
+                            environment=site.environment,
+                            category=vcat,
+                            transport="reconciled",
+                            actor=actor_obj.name,
+                            summary=str(item.get("summary") or f"Batch {batch_id} {target_type}:{target_id}"),
+                            target_ref=f"{target_type}:{target_id}",
+                            before_data=before,
+                            after_data=rec_after,
+                            metadata=rec_meta,
+                            verification_status="reconciled_after",
+                        )
+                        rec_cids.append(cid)
+                        rec_applied += 1
+                        item["status"] = "applied"
+                        item["change_id"] = cid
+                        item["error"] = ""
+                    elif before_sha and hmac.compare_digest(cur_sha, before_sha):
+                        self._finalize_vault_non_applied(
+                            site_id=site.id,
+                            change_id=pending_cid or None,
+                            status="write_failed",
+                            verification_status="reconciled_unchanged",
+                            metadata_updates={"reconciled_unchanged": True, "write_outcome_unknown": False},
+                        )
+                        rec_unchanged += 1
+                        item.pop("pending_change_id", None)
+                        item["status"] = "pending"
+                        item["error"] = ""
+                    else:
+                        self._finalize_vault_non_applied(
+                            site_id=site.id,
+                            change_id=pending_cid or None,
+                            status="write_outcome_unknown",
+                            verification_status="reconciliation_drift",
+                            metadata_updates={"reconciliation_drift": True, "write_outcome_unknown": True},
+                        )
+                        rec_drift += 1
+                        item["status"] = "drift"
+                        item["error"] = "ReconciliationDrift"
+                    rec_items.append(item)
+
+                if rec_applied > 0 and rec_unchanged == 0 and rec_drift == 0:
+                    done_batch = {
+                        **batch,
+                        "items": rec_items,
+                        "status": "applied",
+                        "executed": True,
+                        "reconciled": True,
+                        "applied_count": rec_applied,
+                        "failed_count": 0,
+                        "applied_change_ids": rec_cids,
+                        "applied_at": _svc_attr("utc_now_iso", utc_now_iso)(),
+                    }
+                    self.store.compare_and_swap_fix_batch(
+                        batch_id, expected_status="applying", new_batch=done_batch
+                    )
+                    return {
+                        "ok": True,
+                        "reconciled": True,
+                        "batch_id": batch_id,
+                        "batch": done_batch,
+                        "applied_count": rec_applied,
+                        "failed_count": 0,
+                        "change_ids": rec_cids,
+                        "executed": True,
+                        "live_calls": live_calls,
+                        "error_class": "",
+                        "message": f"Batch {batch_id} avstämd mot fjärrläget ({rec_applied} ändringar).",
+                    }
+                if rec_applied == 0 and rec_drift == 0 and rec_unchanged > 0:
+                    restored_batch = {
+                        **batch,
+                        "items": rec_items,
+                        "status": "pending",
+                        "executed": False,
+                    }
+                    self.store.compare_and_swap_fix_batch(
+                        batch_id, expected_status="applying", new_batch=restored_batch
+                    )
+                    return _err(
+                        "ReconciledUnchanged",
+                        "Batchens fjärrläge var oförändrat; batchen återställdes till pending för omkörning.",
+                        batch_obj=restored_batch,
+                        reconciled=True,
+                        plan_status="pending",
+                    )
+                partial_batch = {
+                    **batch,
+                    "items": rec_items,
+                    "applied_count": rec_applied,
+                    "failed_count": rec_drift + rec_unchanged,
+                    "applied_change_ids": rec_cids,
+                }
+                self.store.compare_and_swap_fix_batch(
+                    batch_id, expected_status="applying", new_batch=partial_batch
+                )
+                return _err(
+                    "ReconciliationDrift",
+                    "Batchens fjärrläge matchar inte entydigt före/efter; manuell granskning krävs.",
+                    batch_obj=partial_batch,
+                    applied_count=rec_applied,
+                    failed_count=rec_drift + rec_unchanged,
+                    change_ids=rec_cids,
+                    reconciled=False,
+                )
+
             if batch.get("status") != "pending" or batch.get("executed"):
                 return _err(
                     "BatchAlreadyApplied",
@@ -1757,6 +2356,7 @@ class SeoProposalsMixin:
                     "bridge_before": dict(before),
                     "bridge_after": {},
                     "bridge_after_sha": "",
+                    "pending_change_id": None,
                     "error": "",
                 }
 
@@ -1794,9 +2394,48 @@ class SeoProposalsMixin:
                     )
                     if expected_before_sha and not hmac.compare_digest(cur_sha, expected_before_sha):
                         raise RuntimeError("DriftDetected: målobjektet ändrades sedan batchen skapades")
+                    pre_meta: dict[str, Any] = {
+                        "batch_id": batch_id,
+                        "audit_id": str(batch.get("audit_id") or ""),
+                        "plan_sha256": str(batch.get("plan_sha256") or ""),
+                        "fix_type": fix_type,
+                        "target_type": target_type,
+                        "target_id": target_id,
+                        "market": batch_market,
+                        "domain": batch_market,
+                        "live_calls": live_calls,
+                    }
+                    pre_cat = _finalize_vault_snapshots(
+                        is_media=bool(write_plan["is_media"]),
+                        target_type=target_type,
+                        target_id=target_id,
+                        before=dict(before),
+                        after_data=dict(task["after_data"]),
+                        ledger_meta=pre_meta,
+                    )
+                    task["pending_change_id"] = self._prepare_vault_change(
+                        site_id=site.id,
+                        environment=site.environment,
+                        category=pre_cat,
+                        transport="bridge" if has_bridge_meta or has_bridge_media else "wp_rest",
+                        actor=actor_obj.name,
+                        summary=str(item.get("summary") or f"Batch {batch_id} {target_type}:{target_id}"),
+                        target_ref=f"{target_type}:{target_id}",
+                        before_data=before,
+                        intended_after=task["after_data"],
+                        metadata=pre_meta,
+                        batch_id=batch_id,
+                    )
+                    if task["pending_change_id"]:
+                        item["pending_change_id"] = task["pending_change_id"]
                 except Exception as exc:
                     task["error"] = str(exc)[:200]
                 tasks.append(task)
+
+            claiming_items = [t["item"] for t in tasks]
+            self.store.compare_and_swap_fix_batch(
+                batch_id, expected_status="applying", new_batch={**claiming, "items": claiming_items}
+            )
 
             # Phase B: Chunked Bridge batch writes (<= 50 items) with legacy-only per-item fallback
             def _record_bridge_result(t: dict[str, Any], row: dict[str, Any], *, is_media_kind: bool) -> None:
@@ -2049,7 +2688,8 @@ class SeoProposalsMixin:
                         ledger_meta=ledger_meta,
                     )
 
-                    chg = self._record_change_with_optional_batch(
+                    cid = self._finalize_vault_applied(
+                        pending_change_id=t.get("pending_change_id"),
                         batch_id=batch_id,
                         site_id=site.id,
                         environment=site.environment,
@@ -2062,15 +2702,15 @@ class SeoProposalsMixin:
                         after_data=t["after_data"],
                         metadata=ledger_meta,
                     )
-                    cid = str(chg["change_id"])
                     change_ids.append(cid)
                     applied_count += 1
                     item["status"] = "applied"
                     item["change_id"] = cid
                     item["error"] = ""
                 except Exception as exc:
+                    comp_info = None
                     if t["bridge_done"] and not is_media:
-                        self._compensate_bridge_meta(
+                        comp_info = self._compensate_bridge_meta(
                             site=site,
                             bridge=bridge,
                             actor_name=actor_obj.name,
@@ -2089,6 +2729,13 @@ class SeoProposalsMixin:
                             batch_id=batch_id,
                             extra_meta={"batch_id": batch_id, "plan_sha256": str(batch.get("plan_sha256") or "")},
                         )
+                    self._finalize_vault_non_applied(
+                        site_id=site.id,
+                        change_id=t.get("pending_change_id"),
+                        status="rolled_back" if (comp_info and comp_info.get("ok")) else "write_failed",
+                        verification_status="write_failed",
+                        metadata_updates={"write_outcome_unknown": False, "error": str(exc)[:200]},
+                    )
                     failed_count += 1
                     item["status"] = "failed"
                     item["error"] = str(exc)[:200]
@@ -2107,9 +2754,26 @@ class SeoProposalsMixin:
             batch["failed_count"] = failed_count
             batch["applied_change_ids"] = change_ids
             batch["applied_at"] = _svc_attr("utc_now_iso", utc_now_iso)()
-            self.store.compare_and_swap_fix_batch(
-                batch_id, expected_status="applying", new_batch=batch
-            )
+            try:
+                if not self.store.compare_and_swap_fix_batch(
+                    batch_id, expected_status="applying", new_batch=batch
+                ):
+                    raise RuntimeError("Batch CAS transition applying->final failed")
+            except (OSError, sqlite3.Error, RuntimeError, ValueError) as post_exc:
+                _log.warning(
+                    "seo_batch_post_write_persist_failed",
+                    extra={"batch_id": batch_id, "site_id": site.id, "error": str(post_exc)[:160]},
+                )
+                return _err(
+                    "PostWritePersistenceFailed",
+                    f"Batchskrivning utfördes men lokal kvittering misslyckades ({type(post_exc).__name__}).",
+                    batch_obj=self.store.get_fix_batch(batch_id),
+                    applied_count=applied_count,
+                    failed_count=failed_count,
+                    change_ids=change_ids,
+                    remote_applied=applied_count > 0,
+                    needs_reconciliation=True,
+                )
 
             log_fn(
                 actor=actor_obj.name,
@@ -2142,8 +2806,6 @@ class SeoProposalsMixin:
                     else f"Batch {batch_id}: {applied_count} applicerade, {failed_count} misslyckades."
                 ),
             }
-        except LockTimeout as exc:
-            return _err("LockTimeout", exc.message)
 
     def propose_batch_items(
         self,
@@ -2471,8 +3133,8 @@ class SeoProposalsMixin:
         hold_mut_fn = _svc_attr("hold_mutation_locks", hold_mutation_locks)
         lock_timeout_cls = _svc_attr("LockTimeout", LockTimeout)
 
-        def _err(error_class: str, message: str) -> dict[str, Any]:
-            return {
+        def _err(error_class: str, message: str, **extra: Any) -> dict[str, Any]:
+            out: dict[str, Any] = {
                 "ok": False,
                 "plan_id": str(plan_id or ""),
                 "change_id": "",
@@ -2481,6 +3143,8 @@ class SeoProposalsMixin:
                 "error_class": error_class,
                 "message": message,
             }
+            out.update(extra)
+            return out
 
         try:
             actor_obj = _svc_attr("require_seo_apply", require_seo_apply)(actor)
@@ -2529,6 +3193,131 @@ class SeoProposalsMixin:
             plan = self.store.get_redirect_plan(plan_id)
             if plan is None:
                 return _err("PlanNotFound", f"Redirect-plan '{plan_id}' hittades inte.")
+            if plan.get("status") == "applying" and not plan.get("executed"):
+                if not hmac.compare_digest(
+                    str(expected_sha256 or "").strip(), str(plan.get("plan_sha256") or "")
+                ):
+                    return _err("PlanHashMismatch", "SHA-256-hash matchar inte redirect-planen.")
+                bridge = self._get_bridge(site)
+                if bridge is None or not hasattr(bridge, "seo_redirects"):
+                    return _err(
+                        "ReconciliationUnavailable",
+                        "Azom Ops Bridge (seo_redirects) saknas för avstämning.",
+                        reconciled=False,
+                    )
+                try:
+                    snap_cur = bridge.seo_redirects() or {}
+                except Exception as exc:
+                    return _err(
+                        "ReconciliationUnavailable",
+                        f"Kunde inte läsa omdirigeringar för avstämning ({type(exc).__name__}).",
+                        reconciled=False,
+                    )
+                cur_redirects = [
+                    r for r in list(snap_cur.get("redirects") or []) if isinstance(r, dict)
+                ]
+                before_snap = dict(plan.get("before") or {})
+                before_rules = [
+                    r for r in list(before_snap.get("redirects") or []) if isinstance(r, dict)
+                ]
+                before_sha = str(plan.get("before_sha256") or "")
+                rules = list(plan.get("rules") or [])
+                pending_cid = str(plan.get("pending_change_id") or "")
+                live_calls = gate_reason == "live"
+                provider_name = str(
+                    snap_cur.get("provider") or before_snap.get("provider") or plan.get("provider") or "option"
+                )
+                before_vault = {
+                    "provider": str(before_snap.get("provider") or plan.get("provider") or "option"),
+                    "redirects": before_rules,
+                    "before_sha256": str(before_snap.get("before_sha256") or before_sha),
+                }
+                cur_sha = str(snap_cur.get("before_sha256") or snap_cur.get("sha256") or "")
+                if _redirects_match_rules(rules, cur_redirects):
+                    after_vault = {
+                        "provider": provider_name,
+                        "redirects": cur_redirects,
+                        "after_sha256": cur_sha,
+                    }
+                    change_id = self._finalize_vault_applied(
+                        pending_change_id=pending_cid or None,
+                        site_id=site.id,
+                        environment=site.environment,
+                        category="seo_redirect",
+                        transport="reconciled",
+                        actor=actor_obj.name,
+                        summary=str(plan.get("summary") or f"SEO-omdirigeringar ({len(rules)} regler)"),
+                        target_ref=f"seo_redirect:{plan_id}",
+                        before_data=before_vault,
+                        after_data=after_vault,
+                        metadata={
+                            "plan_id": plan_id,
+                            "plan_sha256": str(plan.get("plan_sha256") or ""),
+                            "mode": str(plan.get("mode") or "merge"),
+                            "rule_count": len(rules),
+                            "after_sha256": cur_sha,
+                            "live_calls": live_calls,
+                            "reconciled": True,
+                        },
+                        verification_status="reconciled_after",
+                    )
+                    done_plan = {
+                        **plan,
+                        "status": "applied",
+                        "executed": True,
+                        "reconciled": True,
+                        "applied_change_id": change_id,
+                        "applied_at": _svc_attr("utc_now_iso", utc_now_iso)(),
+                    }
+                    self.store.compare_and_swap_redirect_plan(
+                        plan_id, expected_status="applying", new_plan=done_plan
+                    )
+                    return {
+                        "ok": True,
+                        "reconciled": True,
+                        "plan_id": plan_id,
+                        "change_id": change_id,
+                        "executed": True,
+                        "live_calls": live_calls,
+                        "after_sha256": cur_sha,
+                        "error_class": "",
+                        "message": f"Avbruten redirect-plan avstämd och slutförd ({change_id}).",
+                    }
+                if (before_sha and cur_sha and hmac.compare_digest(cur_sha, before_sha)) or (
+                    cur_redirects == before_rules
+                ):
+                    self._finalize_vault_non_applied(
+                        site_id=site.id,
+                        change_id=pending_cid or None,
+                        status="write_failed",
+                        verification_status="reconciled_unchanged",
+                        metadata_updates={"reconciled_unchanged": True, "write_outcome_unknown": False},
+                    )
+                    restored = {k: v for k, v in plan.items() if k != "pending_change_id"}
+                    restored["status"] = "pending"
+                    restored["executed"] = False
+                    self.store.compare_and_swap_redirect_plan(
+                        plan_id, expected_status="applying", new_plan=restored
+                    )
+                    return _err(
+                        "ReconciledUnchanged",
+                        "Fjärrläget var oförändrat; redirect-planen återställdes till pending.",
+                        reconciled=True,
+                        plan_status="pending",
+                    )
+                self._finalize_vault_non_applied(
+                    site_id=site.id,
+                    change_id=pending_cid or None,
+                    status="write_outcome_unknown",
+                    verification_status="reconciliation_drift",
+                    metadata_updates={"reconciliation_drift": True, "write_outcome_unknown": True},
+                )
+                return _err(
+                    "ReconciliationDrift",
+                    "Omdirigeringarnas fjärrläge matchar varken före eller efter; manuell granskning krävs.",
+                    reconciled=False,
+                )
+
             if plan.get("status") != "pending" or plan.get("executed"):
                 return _err("PlanAlreadyApplied", f"Planen har redan status '{plan.get('status')}'.")
 
@@ -2559,14 +3348,68 @@ class SeoProposalsMixin:
                     "Azom Ops Bridge (seo_apply_redirects) är inte tillgänglig.",
                 )
 
+            claiming_redir = {**plan, "status": "applying"}
             if not self.store.compare_and_swap_redirect_plan(
-                plan_id, expected_status="pending", new_plan={**plan, "status": "applying"}
+                plan_id, expected_status="pending", new_plan=claiming_redir
             ):
                 return _err("PlanAlreadyApplied", "Redirect-planen har redan påbörjats eller applicerats.")
 
             live_calls = gate_reason == "live"
             before_sha = str(plan.get("before_sha256") or "")
             rules = list(plan.get("rules") or [])
+            before_snap = dict(plan.get("before") or {})
+            before_vault = {
+                "provider": str(before_snap.get("provider") or plan.get("provider") or "option"),
+                "redirects": list(before_snap.get("redirects") or []),
+                "before_sha256": str(before_snap.get("before_sha256") or before_sha),
+            }
+            intended_redirects = {
+                "provider": before_vault["provider"],
+                "rules": rules,
+                "redirects": rules,
+            }
+            pending_change_id: str | None = None
+            try:
+                pending_change_id = self._prepare_vault_change(
+                    site_id=site.id,
+                    environment=site.environment,
+                    category="seo_redirect",
+                    transport="bridge",
+                    actor=actor_obj.name,
+                    summary=str(plan.get("summary") or f"SEO-omdirigeringar ({len(rules)} regler)"),
+                    target_ref=f"seo_redirect:{plan_id}",
+                    before_data=before_vault,
+                    intended_after=intended_redirects,
+                    metadata={
+                        "plan_id": plan_id,
+                        "plan_sha256": str(plan.get("plan_sha256") or ""),
+                        "mode": str(plan.get("mode") or "merge"),
+                        "rule_count": len(rules),
+                        "live_calls": live_calls,
+                    },
+                )
+                if pending_change_id:
+                    claiming_redir = {**claiming_redir, "pending_change_id": pending_change_id}
+                    self.store.compare_and_swap_redirect_plan(
+                        plan_id, expected_status="applying", new_plan=claiming_redir
+                    )
+            except (OSError, sqlite3.Error, RuntimeError, ValueError) as prep_exc:
+                self.store.compare_and_swap_redirect_plan(
+                    plan_id, expected_status="applying", new_plan=plan
+                )
+                log_fn(
+                    actor=actor_obj.name,
+                    action="seo_redirects_apply_failed",
+                    target=site.id,
+                    target_id=plan_id,
+                    success=False,
+                    details={"error": f"prepare_change:{str(prep_exc)[:180]}"},
+                )
+                return _err(
+                    type(prep_exc).__name__,
+                    f"Kunde inte förbereda Change Vault-logg innan skrivning: {str(prep_exc)[:200]}",
+                )
+
             try:
                 apply_fn = bridge.seo_apply_redirects
                 sig = inspect.signature(apply_fn)
@@ -2581,6 +3424,13 @@ class SeoProposalsMixin:
                 if not isinstance(res, dict) or not res.get("ok"):
                     raise RuntimeError(str((res or {}).get("error") or "Bridge redirect apply failed"))
             except Exception as exc:
+                self._finalize_vault_non_applied(
+                    site_id=site.id,
+                    change_id=pending_change_id,
+                    status="write_failed",
+                    verification_status="write_failed",
+                    metadata_updates={"write_outcome_unknown": False, "error": str(exc)[:200]},
+                )
                 self.store.compare_and_swap_redirect_plan(
                     plan_id, expected_status="applying", new_plan=plan
                 )
@@ -2607,33 +3457,58 @@ class SeoProposalsMixin:
                 "redirects": list(after_snap.get("redirects") or []),
                 "after_sha256": after_sha,
             }
-            change_row = self.ledger.record_change(
-                site_id=site.id,
-                environment=site.environment,
-                category="seo_redirect",
-                transport="bridge",
-                actor=actor_obj.name,
-                summary=str(plan.get("summary") or f"SEO-omdirigeringar ({len(rules)} regler)"),
-                target_ref=f"seo_redirect:{plan_id}",
-                before_data=before_vault,
-                after_data=after_vault,
-                metadata={
-                    "plan_id": plan_id,
-                    "plan_sha256": str(plan.get("plan_sha256") or ""),
-                    "mode": str(plan.get("mode") or "merge"),
-                    "rule_count": len(rules),
-                    "after_sha256": after_sha,
-                    "live_calls": live_calls,
-                },
-            )
-            change_id = str(change_row["change_id"])
-            plan["status"] = "applied"
-            plan["executed"] = True
-            plan["applied_change_id"] = change_id
-            plan["applied_at"] = _svc_attr("utc_now_iso", utc_now_iso)()
-            self.store.compare_and_swap_redirect_plan(
-                plan_id, expected_status="applying", new_plan=plan
-            )
+            try:
+                change_id = self._finalize_vault_applied(
+                    pending_change_id=pending_change_id,
+                    site_id=site.id,
+                    environment=site.environment,
+                    category="seo_redirect",
+                    transport="bridge",
+                    actor=actor_obj.name,
+                    summary=str(plan.get("summary") or f"SEO-omdirigeringar ({len(rules)} regler)"),
+                    target_ref=f"seo_redirect:{plan_id}",
+                    before_data=before_vault,
+                    after_data=after_vault,
+                    metadata={
+                        "plan_id": plan_id,
+                        "plan_sha256": str(plan.get("plan_sha256") or ""),
+                        "mode": str(plan.get("mode") or "merge"),
+                        "rule_count": len(rules),
+                        "after_sha256": after_sha,
+                        "live_calls": live_calls,
+                    },
+                )
+                applied_redir = {
+                    **claiming_redir,
+                    "status": "applied",
+                    "executed": True,
+                    "applied_change_id": change_id,
+                    "applied_at": _svc_attr("utc_now_iso", utc_now_iso)(),
+                }
+                if not self.store.compare_and_swap_redirect_plan(
+                    plan_id, expected_status="applying", new_plan=applied_redir
+                ):
+                    raise RuntimeError("Redirect plan CAS transition applying->applied failed")
+            except (OSError, sqlite3.Error, RuntimeError, ValueError) as post_exc:
+                _log.warning(
+                    "seo_redirects_post_write_persist_failed",
+                    extra={"plan_id": plan_id, "site_id": site.id, "error": str(post_exc)[:160]},
+                )
+                self._finalize_vault_non_applied(
+                    site_id=site.id,
+                    change_id=pending_change_id,
+                    status="write_outcome_unknown",
+                    verification_status="post_write_persist_failed",
+                    metadata_updates={"write_outcome_unknown": True, "error_class": type(post_exc).__name__},
+                )
+                return _err(
+                    "PostWritePersistenceFailed",
+                    f"Omdirigeringar applicerades men lokal kvittering misslyckades ({type(post_exc).__name__}).",
+                    remote_applied=True,
+                    pending_change_id=pending_change_id or "",
+                    needs_reconciliation=True,
+                )
+
             log_fn(
                 actor=actor_obj.name,
                 action="seo_redirects_applied",

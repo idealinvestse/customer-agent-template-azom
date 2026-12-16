@@ -799,7 +799,13 @@ def cmd_cases(ctx: CommandContext) -> str | BotReply:
             case = svc.store.resolve_id_prefix(rest) or svc.get(rest)
             if not case:
                 return case_not_found_text(rest)
-            snap = _record_case_approval(case, svc=svc, actor=actor)
+            if case.status in {"open", "escalated"}:
+                svc.store.mark_viewed(case.id)
+            too_long = (
+                len(str(getattr(case, "draft_reply", "") or ""))
+                > MAX_CHAT_APPROVAL_DRAFT_CHARS
+            )
+            snap = None if too_long else _record_case_approval(case, svc=svc, actor=actor)
             _persist_case_session(ctx, case, approval_snapshot=snap, clear_approval=snap is None)
             return _case_show_reply(case)
 
@@ -854,7 +860,15 @@ def cmd_cases(ctx: CommandContext) -> str | BotReply:
                 return approve_success_reply(case.id, next_case_id=next_id)
             if result.message == STALE_DRAFT_APPROVAL_MSG:
                 refreshed = svc.get(case.id) or case
-                new_snap = _record_case_approval(refreshed, svc=svc, actor=actor)
+                too_long = (
+                    len(str(getattr(refreshed, "draft_reply", "") or ""))
+                    > MAX_CHAT_APPROVAL_DRAFT_CHARS
+                )
+                new_snap = (
+                    None
+                    if too_long
+                    else _record_case_approval(refreshed, svc=svc, actor=actor)
+                )
                 _persist_case_session(
                     ctx,
                     refreshed,
@@ -866,6 +880,7 @@ def cmd_cases(ctx: CommandContext) -> str | BotReply:
                     text=f"{STALE_DRAFT_APPROVAL_MSG}\n\n{fresh_reply.text}",
                     actions=fresh_reply.actions,
                     reply_markup=fresh_reply.reply_markup,
+                    meta=dict(getattr(fresh_reply, "meta", {}) or {}),
                 )
             return approve_fail_reply(case.id, result.message)
 
@@ -883,7 +898,15 @@ def cmd_cases(ctx: CommandContext) -> str | BotReply:
             result = svc.regenerate_draft(case.id, actor=actor)
             if result.ok:
                 refreshed = svc.get(case.id) or case
-                snap = _record_case_approval(refreshed, svc=svc, actor=actor)
+                too_long = (
+                    len(str(getattr(refreshed, "draft_reply", "") or ""))
+                    > MAX_CHAT_APPROVAL_DRAFT_CHARS
+                )
+                snap = (
+                    None
+                    if too_long
+                    else _record_case_approval(refreshed, svc=svc, actor=actor)
+                )
                 _persist_case_session(
                     ctx, refreshed, approval_snapshot=snap, clear_approval=snap is None
                 )
@@ -915,7 +938,13 @@ def cmd_cases(ctx: CommandContext) -> str | BotReply:
         # Bare id prefix: /cases <id8>
         case = svc.store.resolve_id_prefix(sub) or svc.get(sub)
         if case:
-            snap = _record_case_approval(case, svc=svc, actor=actor)
+            if case.status in {"open", "escalated"}:
+                svc.store.mark_viewed(case.id)
+            too_long = (
+                len(str(getattr(case, "draft_reply", "") or ""))
+                > MAX_CHAT_APPROVAL_DRAFT_CHARS
+            )
+            snap = None if too_long else _record_case_approval(case, svc=svc, actor=actor)
             _persist_case_session(ctx, case, approval_snapshot=snap, clear_approval=snap is None)
             return _case_show_reply(case)
 
@@ -927,11 +956,25 @@ def cmd_cases(ctx: CommandContext) -> str | BotReply:
         return f"Cases error: {exc}"
 
 
+MAX_CHAT_APPROVAL_DRAFT_CHARS = 10000
+
+
 def _format_case_show(case: Any) -> str:
-    draft = (case.draft_reply or "")[:400]
+    full_draft = str(getattr(case, "draft_reply", "") or "")
+    too_long = len(full_draft) > MAX_CHAT_APPROVAL_DRAFT_CHARS
+    if too_long:
+        draft_display = (
+            f"{full_draft[:800]}\n\n"
+            f"... [utkastet har {len(full_draft)} tecken (> {MAX_CHAT_APPROVAL_DRAFT_CHARS}) "
+            "och visas inte i sin helhet här — öppna dashboarden för full granskning innan godkännande]"
+        )
+    else:
+        draft_display = full_draft
+    mailbox_id = str(getattr(case, "mailbox_id", "") or "")
     lines = [
         f"Case {case.id[:8]} ({case.status})",
         f"Från: {mask_email(getattr(case, 'from_addr', '') or '')}",
+        f"Brevlåda: {mailbox_id}" if mailbox_id else "Brevlåda: (okänd)",
         f"Ämne: {case.subject}",
         f"Kategori: {case.category} · prio: {case.priority or 'normal'}",
     ]
@@ -939,16 +982,27 @@ def _format_case_show(case: Any) -> str:
         conf = getattr(case, "classify_confidence", None)
         conf_s = f" ({conf:.0%})" if isinstance(conf, (int, float)) else ""
         lines.append(f"★ Föreslå godkänn{conf_s}")
-        lines.append(f"Bekräfta skicka: /cases approve {case.id[:8]}")
+        if not too_long:
+            lines.append(f"Bekräfta skicka: /cases approve {case.id[:8]}")
     if case.order_id:
         lines.append(f"Order: {case.order_id}")
     if case.escalation_id:
         lines.append(f"Eskalering: {case.escalation_id}")
-    lines.append(f"\nDraft:\n{draft or '(tom)'}")
-    lines.append(
-        f"\n/cases approve {case.id[:8]} · /cases regenerate {case.id[:8]} · "
-        f"/cases close {case.id[:8]}"
-    )
+    lines.append(f"\nDraft:\n{draft_display or '(tom)'}")
+    if too_long:
+        from ecom_ops.bot.dashboard_links import case_detail_url
+
+        dash = case_detail_url(str(getattr(case, "id", "") or ""))
+        if dash:
+            lines.append(f"\nDashboard: {dash}")
+        lines.append(
+            f"/cases regenerate {case.id[:8]} · /cases close {case.id[:8]}"
+        )
+    else:
+        lines.append(
+            f"\n/cases approve {case.id[:8]} · /cases regenerate {case.id[:8]} · "
+            f"/cases close {case.id[:8]}"
+        )
     return "\n".join(lines)
 
 
@@ -957,6 +1011,8 @@ def _record_case_approval(
 ) -> dict[str, Any] | None:
     """Record a reviewed-draft approval snapshot (Round 15 P0-2)."""
     if svc is None or actor is None:
+        return None
+    if len(str(getattr(case, "draft_reply", "") or "")) > MAX_CHAT_APPROVAL_DRAFT_CHARS:
         return None
     try:
         return svc.store.record_approval_snapshot(
@@ -970,16 +1026,38 @@ def _record_case_approval(
 
 def _case_show_reply(case: Any, *, svc: Any = None, actor: Any = None) -> BotReply:
     """Case show with explicit approve button (same path as /cases approve)."""
-    if svc is not None and actor is not None:
+    full_draft = str(getattr(case, "draft_reply", "") or "")
+    too_long = len(full_draft) > MAX_CHAT_APPROVAL_DRAFT_CHARS
+    if svc is not None and actor is not None and not too_long:
         _record_case_approval(case, svc=svc, actor=actor)
-    from ecom_ops.bot.reply import actions_to_telegram_markup, approve_case_actions
+    from ecom_ops.bot.dashboard_links import case_detail_url
+    from ecom_ops.bot.reply import (
+        ActionButton,
+        ActionMarkup,
+        actions_to_telegram_markup,
+        approve_case_actions,
+    )
 
     text = _format_case_show(case)
+    if too_long:
+        dash = case_detail_url(str(getattr(case, "id", "") or ""))
+        actions = (
+            ActionMarkup(rows=[[ActionButton(label="Öppna i dashboard", url=dash)]])
+            if dash
+            else None
+        )
+        return BotReply(
+            text=text,
+            actions=actions,
+            reply_markup=actions_to_telegram_markup(actions) if actions else None,
+            meta={"allow_case_approve": False},
+        )
     actions = approve_case_actions(case.id)
     return BotReply(
         text=text,
         actions=actions,
         reply_markup=actions_to_telegram_markup(actions),
+        meta={"allow_case_approve": True},
     )
 
 

@@ -18,6 +18,7 @@ from ecom_ops import clock as wall_clock
 from ecom_ops.wp_ops.credentials import redact_secret_text
 from ecom_ops.wp_ops.mission_contract import sanitize_mission_text
 from ecom_ops.wp_ops.pii import contains_real_pii
+from ecom_ops.wp_ops.self_healing import canonical_failure_family
 
 
 def _clean_token(value: Any, *, max_len: int = 96, fallback: str = "") -> str:
@@ -93,7 +94,7 @@ class RepairMemoryStore:
         clean_site = _clean_token(site_id, max_len=48, fallback="unknown")
         clean_arch = _clean_token(theme_arch, max_len=32, fallback="unknown")
         clean_sig = _clean_token(failure_signature, max_len=96, fallback="unknown")
-        clean_fam = _clean_token(failure_family, max_len=48, fallback="unknown")
+        clean_fam = canonical_failure_family(failure_family)
         clean_strat = _clean_token(strategy_id, max_len=80, fallback="unknown")
         clean_out = _clean_token(outcome, max_len=32, fallback="failed")
         ts = wall_clock.now_iso()
@@ -122,17 +123,16 @@ class RepairMemoryStore:
         ordered = list(dict.fromkeys(_clean_token(c, max_len=80) for c in candidates if str(c or "").strip()))
         if not ordered:
             return []
-        clean_fam = _clean_token(failure_family, max_len=48, fallback="unknown")
+        clean_fam = canonical_failure_family(failure_family)
         clean_site = _clean_token(site_id, max_len=48, fallback="")
         clean_arch = _clean_token(theme_arch, max_len=32, fallback="")
-        stats: dict[str, tuple[int, int, int]] = {}
         try:
             with self._connect() as conn:
                 rows = conn.execute(
                     """
                     SELECT strategy_id, site_id, theme_arch, verified
                     FROM repair_episodes
-                    WHERE failure_family = ?
+                    WHERE failure_family = ? AND outcome != 'aborted'
                     """,
                     (clean_fam,),
                 ).fetchall()
@@ -154,12 +154,16 @@ class RepairMemoryStore:
                 wins_map[strat] += weight
             else:
                 losses_map[strat] += weight
-        for idx, strat in enumerate(ordered):
-            stats[strat] = (wins_map[strat], losses_map[strat], idx)
+        idx_map = {strat: idx for idx, strat in enumerate(ordered)}
+
+        def _laplace_rate(strat: str) -> float:
+            w = wins_map[strat]
+            losses = losses_map[strat]
+            return round((w + 1.0) / (w + losses + 2.0), 9)
 
         return sorted(
             ordered,
-            key=lambda s: (-stats[s][0], stats[s][1], stats[s][2]),
+            key=lambda s: (-_laplace_rate(s), -wins_map[s], idx_map[s]),
         )
 
     def failed_strategies(
@@ -171,7 +175,7 @@ class RepairMemoryStore:
     ) -> list[str]:
         """Return strategies that failed ``>= min_failures`` times without a verified win."""
         clean_sig = _clean_token(failure_signature, max_len=96, fallback="")
-        clean_fam = _clean_token(failure_family, max_len=48, fallback="")
+        clean_fam = canonical_failure_family(failure_family) if str(failure_family or "").strip() else ""
         if not clean_sig and not clean_fam:
             return []
         try:
@@ -183,7 +187,7 @@ class RepairMemoryStore:
                                SUM(CASE WHEN verified = 1 THEN 1 ELSE 0 END) AS wins,
                                SUM(CASE WHEN verified = 0 THEN 1 ELSE 0 END) AS losses
                         FROM repair_episodes
-                        WHERE failure_signature = ?
+                        WHERE failure_signature = ? AND outcome != 'aborted'
                         GROUP BY strategy_id
                         """,
                         (clean_sig,),
@@ -195,7 +199,7 @@ class RepairMemoryStore:
                                SUM(CASE WHEN verified = 1 THEN 1 ELSE 0 END) AS wins,
                                SUM(CASE WHEN verified = 0 THEN 1 ELSE 0 END) AS losses
                         FROM repair_episodes
-                        WHERE failure_family = ?
+                        WHERE failure_family = ? AND outcome != 'aborted'
                         GROUP BY strategy_id
                         """,
                         (clean_fam,),

@@ -155,7 +155,7 @@ def approve_success_reply(
     *,
     next_case_id: str | None = None,
 ) -> BotReply:
-    """After send: next approve/show + dashboard URL (prioritized for Messenger 3-cap)."""
+    """After send: show-next + dashboard URL (never blind-approve next in queue)."""
     from ecom_ops.bot.dashboard_links import case_detail_url, link_footer
     from ecom_ops.bot.reply import ActionButton, ActionMarkup, actions_to_telegram_markup
 
@@ -165,13 +165,14 @@ def approve_success_reply(
     nid = nxt_full[:8] if nxt_full else ""
     next_line = ""
     if nid:
-        next_line = f"\nNästa i kö: {nid} — Visa eller Godkänn & nästa."
+        next_line = (
+            f"\nNästa i kö: {nid} — klicka Visa nästa för att granska hela svaret."
+        )
     text = f"Skickat. Case {id8} → replied.{next_line}"
     if nid:
         rows: list[list[ActionButton]] = [
             [
-                ActionButton(label=f"Visa {nid}", payload=f"cases:show:{nid}"),
-                ActionButton(label="Godkänn & nästa", payload=f"cases:approve:{nid}"),
+                ActionButton(label=f"Visa nästa {nid}", payload=f"cases:show:{nid}"),
             ],
         ]
         dash = case_detail_url(nxt_full)
@@ -182,12 +183,13 @@ def approve_success_reply(
             text=text,
             actions=actions,
             reply_markup=actions_to_telegram_markup(actions),
+            meta={"allow_case_approve": False},
         )
     dash = case_detail_url(full)
     foot = link_footer(dash)
     if foot:
         text = f"{text}\n\n{foot}"
-    return BotReply(text=text)
+    return BotReply(text=text, meta={"allow_case_approve": False})
 
 
 def continuity_fallback(

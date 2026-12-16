@@ -456,29 +456,62 @@ def test_p0_2_bot_channels_block_stale_draft_and_refresh_button(
     jstore = TelegramJobStore(tmp_path / f"jobs_{channel}.sqlite3")
     bot = BotHandler(store=conv, proposal_store=jstore, channel=channel)
 
-    # 1. Human inspects case -> approve button binds exact v1 hash + nonce
+    # 1. Human inspects case -> approve button binds exact v1 hash + nonce + unique token
     shown = bot.handle(chat_id, f"/cases show {case.id[:8]}")
     assert "Gammalt utkast v1" in shown.text
+    btn_v1 = next(
+        b.payload
+        for row in shown.actions.rows
+        for b in row
+        if b.payload and b.payload.startswith("cases:approve:")
+    )
+    assert btn_v1 != f"cases:approve:{case.id[:8]}"
 
-    # 2. Draft changes behind the scenes before human clicks old button
+    # 2. Draft changes behind the scenes AND v2 is shown (creating a newer button)
     svc = CaseService(store=store, mail=MailService(client=client))
     svc.save_draft(case.id, "Uppdaterat utkast v2", actor="jonatan")
+    shown_v2 = bot.handle(chat_id, f"/cases show {case.id[:8]}")
+    btn_v2 = next(
+        b.payload
+        for row in shown_v2.actions.rows
+        for b in row
+        if b.payload and b.payload.startswith("cases:approve:")
+    )
+    assert btn_v2 != btn_v1
 
-    # 3. Clicking OLD approve button MUST NOT send mail; returns Swedish warning + v2 button
-    stale_reply = bot.handle_callback(chat_id, f"cases:approve:{case.id[:8]}")
+    # 3. Clicking OLD v1 approve button MUST NOT send mail even after v2 was shown!
+    stale_reply = bot.handle_callback(chat_id, btn_v1)
     assert sent_payloads == []
     assert store.get(case.id).status == "open"
-    assert STALE_DRAFT_APPROVAL_MSG in stale_reply.text
-    assert "Uppdaterat utkast v2" in stale_reply.text
-    assert stale_reply.actions is not None
+    assert (
+        STALE_DRAFT_APPROVAL_MSG in stale_reply.text
+        or "redan använd" in stale_reply.text.lower()
+        or "förbrukad" in stale_reply.text.lower()
+    )
 
-    # 4. Clicking the REFRESHED approve button sends v2 once
-    ok_reply = bot.handle_callback(chat_id, f"cases:approve:{case.id[:8]}")
+    # 4. Also verify stale button rejected via draft-hash when v2 wasn't re-shown yet
+    svc.save_draft(case.id, "Uppdaterat utkast v3", actor="jonatan")
+    stale_unseen = bot.handle_callback(chat_id, btn_v2)
+    assert sent_payloads == []
+    assert store.get(case.id).status == "open"
+    assert STALE_DRAFT_APPROVAL_MSG in stale_unseen.text
+    assert "Uppdaterat utkast v3" in stale_unseen.text
+    assert stale_unseen.actions is not None
+    btn_v3 = next(
+        b.payload
+        for row in stale_unseen.actions.rows
+        for b in row
+        if b.payload and b.payload.startswith("cases:approve:")
+    )
+
+    # 5. Clicking the REFRESHED v3 approve button sends v3 once
+    ok_reply = bot.handle_callback(chat_id, btn_v3)
     assert "Skickat" in ok_reply.text
+    assert sent_payloads == ["Uppdaterat utkast v3"]
     assert store.get(case.id).status == "replied"
 
-    # 5. Replay on the already-used button fails closed
-    replay = bot.handle_callback(chat_id, f"cases:approve:{case.id[:8]}")
+    # 6. Replay on the already-used button fails closed
+    replay = bot.handle_callback(chat_id, btn_v3)
     assert "redan använd" in replay.text.lower() or "hittades inte" in replay.text.lower()
 
 

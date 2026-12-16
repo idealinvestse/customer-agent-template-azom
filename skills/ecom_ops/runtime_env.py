@@ -62,6 +62,7 @@ PROTECTED_OVERLAY_KEYS = frozenset(
         "AZOM_WP_I18N_KILL",
         "AZOM_I18N_LIVE_ENABLED",
         "AZOM_I18N_KILL",
+        "AZOM_TELEGRAM_BOT_DISABLED",
     }
 )
 

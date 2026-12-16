@@ -312,7 +312,8 @@ def test_cases_list_attaches_triage_buttons(tmp_path, monkeypatch):
     reply = bot.handle(1, "Visa öppna ärenden i kön")
     assert case.id[:8] in reply.text or "Öppna" in reply.text
     assert reply.reply_markup is not None
-    assert "cases:approve:" in str(reply.reply_markup)
+    assert "cases:show:" in str(reply.reply_markup)
+    assert "cases:approve:" not in str(reply.reply_markup)
 
 
 def test_tool_digest_in_context(handler, store, monkeypatch):

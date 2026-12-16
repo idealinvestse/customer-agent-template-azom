@@ -166,14 +166,23 @@ def test_durable_legacy_callback_binding_market_pin_replay_expiry_and_actor(
     jstore = TelegramJobStore(env_setup / "jobs.sqlite3")
     bot = BotHandler(store=cstore, proposal_store=jstore)
 
-    # Seed market = "se" when emitting order:set button
+    # Seed market = "se" when emitting order:set button, plus another "dk" button for same order
     cstore.append_turn_atomic(100, session_updates={"last_market": "se"})
     reply_order = bot._bind_actions_in_reply(
         100,
         bot_reply("Bekräfta?", actions=order_status_confirm_actions("1001", "completed")),
     )
     order_cb = reply_order.actions.rows[0][0].payload
-    assert order_cb == "order:set:1001:completed"
+    assert order_cb and order_cb.startswith("order:set:1001:completed:")
+    assert len(order_cb) > len("order:set:1001:completed:")
+
+    cstore.append_turn_atomic(100, session_updates={"last_market": "dk"})
+    reply_order_dk = bot._bind_actions_in_reply(
+        100,
+        bot_reply("Bekräfta DK?", actions=order_status_confirm_actions("1001", "completed")),
+    )
+    order_cb_dk = reply_order_dk.actions.rows[0][0].payload
+    assert order_cb_dk and order_cb_dk != order_cb
 
     # Switch session market AFTER button was emitted: execution MUST use pinned "se"!
     cstore.append_turn_atomic(100, session_updates={"last_market": "no"})
@@ -197,26 +206,30 @@ def test_durable_legacy_callback_binding_market_pin_replay_expiry_and_actor(
     assert len(seen_domains) == 1
 
     # Expired binding fails closed!
-    bot._bind_actions_in_reply(
+    exp_reply = bot._bind_actions_in_reply(
         100,
         bot_reply("Bekräfta?", actions=order_status_confirm_actions("1002", "completed")),
     )
+    exp_cb = exp_reply.actions.rows[0][0].payload
+    assert exp_cb is not None
     with jstore._connection() as conn:
         conn.execute(
             "UPDATE bot_proposals SET expires_at=? WHERE callback_key=?",
-            (time.time() - 5, "order:set:1002:completed"),
+            (time.time() - 5, exp_cb),
         )
-    expired_reply = bot.handle_callback(100, "order:set:1002:completed")
+    expired_reply = bot.handle_callback(100, exp_cb)
     assert "gått ut" in expired_reply.text.lower()
 
     # Wrong actor replay fails closed without consuming legitimate actor's binding!
-    bot._bind_actions_in_reply(
+    desc_reply = bot._bind_actions_in_reply(
         100,
         bot_reply("Beskrivning?", actions=product_desc_confirm_actions("55", publish=False)),
         actor="oscar",
     )
+    desc_cb = desc_reply.actions.rows[0][0].payload
+    assert desc_cb is not None and desc_cb.startswith("product:desc:55:0:")
     status_wrong, _ = jstore.consume_callback_proposal(
-        100, "product:desc:55:0", actor="agent"
+        100, desc_cb, actor="agent"
     )
     assert status_wrong == "wrong_actor"
     monkeypatch.setattr(
@@ -224,10 +237,10 @@ def test_durable_legacy_callback_binding_market_pin_replay_expiry_and_actor(
         "execute_product_desc",
         lambda product_id, language, publish, actor: (True, f"Skapade för {product_id}"),
     )
-    ok_desc = bot.handle_callback(100, "product:desc:55:0")
+    ok_desc = bot.handle_callback(100, desc_cb)
     assert "Klart." in ok_desc.text
 
-    # cases:approve binding + single-use replay rejection
+    # cases:approve binding + untokenized rejection + single-use replay rejection
     cases_db = CaseStore(path=env_setup / "cases.sqlite3")
     case = cases_db.create_case(
         mailbox_id="support_default",
@@ -240,17 +253,25 @@ def test_durable_legacy_callback_binding_market_pin_replay_expiry_and_actor(
         message_id="<bind@example.invalid>",
         status="open",
     )
-    bot._bind_actions_in_reply(
+    case_bound = bot._bind_actions_in_reply(
         100,
         bot_reply("Ärende", actions=approve_case_actions(case.id)),
         actor="oscar",
     )
+    case_cb = next(
+        b.payload
+        for row in case_bound.actions.rows
+        for b in row
+        if b.payload and b.payload.startswith("cases:approve:")
+    )
+    assert case_cb.startswith(f"cases:approve:{case.id[:8]}:")
     monkeypatch.setattr(
         bot,
         "_dispatch_oc_with_progress",
         lambda cid, cmd, on_progress=None: f"Skickat ({cmd})",
     )
-    case_cb = f"cases:approve:{case.id[:8]}"
+    untokenized = bot.handle_callback(100, f"cases:approve:{case.id[:8]}")
+    assert "versionsreferens" in untokenized.text.lower() or "saknas" in untokenized.text.lower()
     assert "Skickat" in bot.handle_callback(100, case_cb).text
     assert "redan använd" in bot.handle_callback(100, case_cb).text.lower()
 
@@ -298,20 +319,22 @@ def test_unbound_and_gc_purged_legacy_callback_fails_closed_when_proposal_store_
 
     # 2. Expired binding purged by run_ops_gc MUST NOT resurrect after market switch
     cstore.append_turn_atomic(100, session_updates={"last_market": "se"})
-    bot._bind_actions_in_reply(
+    exp_order_reply = bot._bind_actions_in_reply(
         100,
         bot_reply("Bekräfta?", actions=order_status_confirm_actions("1001", "cancelled")),
     )
+    exp_order_cb = exp_order_reply.actions.rows[0][0].payload
+    assert exp_order_cb is not None
     with jstore._connection() as conn:
         conn.execute(
             "UPDATE bot_proposals SET expires_at=?, created_at=? WHERE callback_key=?",
-            (time.time() - 10, time.time() - 90_000, "order:set:1001:cancelled"),
+            (time.time() - 10, time.time() - 90_000, exp_order_cb),
         )
     gc_res = run_ops_gc(data_dir=env_setup, dry_run=False, proposal_max_age_hours=1)
     assert gc_res["purged_proposals"] >= 1
     cstore.append_turn_atomic(100, session_updates={"last_market": "no"})
 
-    resurrect = bot.handle_callback(100, "order:set:1001:cancelled")
+    resurrect = bot.handle_callback(100, exp_order_cb)
     assert "saknas eller har löpt ut" in resurrect.text.lower()
     assert executed == []
 

@@ -13,7 +13,10 @@ from typing import Any
 
 from ecom_ops import clock as wall_clock
 from ecom_ops.wp_ops.mission_contract import sanitize_mission_text
-from ecom_ops.wp_ops.verdict_contract import normalize_php_error_root_cause
+from ecom_ops.wp_ops.verdict_contract import (
+    _normalize_failure_class,
+    normalize_php_error_root_cause,
+)
 
 _STRATEGY_CATALOG: dict[str, tuple[str, ...]] = {
     "php_runtime_error": (
@@ -107,9 +110,44 @@ class DiagnosisResult:
         }
 
 
+_FAILURE_CLASS_TO_FAMILY: dict[str, str] = {
+    "php_runtime_error": "php_runtime_error",
+    "syntax_error": "syntax_error",
+    "static_check_failed": "static_policy",
+    "policy_conflict": "static_policy",
+    "ownership_leak": "ownership_leak",
+    "totals_mismatch": "totals_mismatch",
+    "image_missing": "image_missing",
+    "image_corrupt": "image_missing",
+    "renderer_unresolved": "renderer_unresolved",
+    "render_mismatch": "responsive_layout",
+    "stale_revision": "change_scope",
+    "environment_missing": "environment_missing",
+}
+
+
+def canonical_failure_family(raw: Any) -> str:
+    """Normalize any verdict/signature/family token onto canonical ``_STRATEGY_CATALOG`` keys."""
+    low = str(raw or "").strip().lower()
+    if not low:
+        return "unknown"
+    if low in _STRATEGY_CATALOG:
+        return low
+    if "change_scope" in low:
+        return "change_scope"
+    if "deploy_coverage" in low or "no_workspace_code_executed" in low:
+        return "deploy_coverage"
+    if "responsive" in low:
+        return "responsive_layout"
+    if "static_policy" in low:
+        return "static_policy"
+    cls = _normalize_failure_class(low)
+    return _FAILURE_CLASS_TO_FAMILY.get(cls, "unknown")
+
+
 def default_strategies_for_family(family: str) -> tuple[str, ...]:
     """Return ordered repair strategies for a failure family."""
-    return _STRATEGY_CATALOG.get(str(family or "").strip().lower(), _STRATEGY_CATALOG["unknown"])
+    return _STRATEGY_CATALOG.get(canonical_failure_family(family), _STRATEGY_CATALOG["unknown"])
 
 
 def _classify_family(

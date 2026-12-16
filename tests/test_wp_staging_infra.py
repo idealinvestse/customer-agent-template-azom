@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
+from tests.bash_support import find_working_bash as _find_working_bash
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SYNC_SCRIPT = REPO_ROOT / "bin" / "wp-staging-sync.sh"
@@ -17,37 +17,6 @@ CADDY_CONF = REPO_ROOT / "infrastructure" / "caddy" / "Caddyfile.staging.example
 DOCKER_COMPOSE = REPO_ROOT / "infrastructure" / "docker-compose.staging-wp.yml"
 ENV_EXAMPLE = REPO_ROOT / ".env.example"
 RUNBOOK = REPO_ROOT / "docs" / "runbooks" / "wp-ops-staging-mirror.md"
-
-
-def _find_working_bash() -> str | None:
-    """Return a bash executable that can actually execute commands (skips uninitialized WSL stubs)."""
-    candidates: list[str] = []
-    which_bash = shutil.which("bash")
-    if which_bash:
-        candidates.append(which_bash)
-    if os.name == "nt":
-        for git_bash in (
-            r"C:\Program Files\Git\bin\bash.exe",
-            r"C:\Program Files\Git\usr\bin\bash.exe",
-        ):
-            if Path(git_bash).is_file() and git_bash not in candidates:
-                candidates.append(git_bash)
-    for candidate in candidates:
-        try:
-            proc = subprocess.run(
-                [candidate, "-c", "echo ok"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=10,
-                check=False,
-            )
-            if proc.returncode == 0 and proc.stdout.strip() == "ok":
-                return candidate
-        except OSError:
-            continue
-    return None
 
 
 def _bash_path(bash: str, path: Path) -> str:

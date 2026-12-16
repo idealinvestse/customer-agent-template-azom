@@ -36,7 +36,9 @@ def approve_and_send(
 ) -> CaseActionResult:
     """Human approve path. Callers: CLI reply, dashboard, Messenger/Telegram button."""
     from ecom_ops.cases.service import (
+        CaseMailboxError,
         _edit_distance_ratio,
+        _elapsed_between_iso,
         _outbound_thread_headers,
         _seconds_since,
     )
@@ -189,15 +191,27 @@ def approve_and_send(
         to_addr = parsed_to.strip() if "@" in parsed_to else raw_from
 
         try:
-            send = svc.mail.send(
+            mail_svc, sender_addr = svc.resolve_mail_service_for_mailbox(
+                case.mailbox_id
+            )
+            send = mail_svc.send(
                 to=to_addr,
                 subject=subject,
                 body=body,
+                from_addr=sender_addr or None,
                 site=validated_site,
                 actor=actor_obj,
                 required_permission=Permission.CASE_REPLY,
                 in_reply_to=in_reply_to,
                 references_header=references_header,
+            )
+        except CaseMailboxError as exc:
+            svc.store.release_send_claim(case_id, status=prior_status)
+            restored = svc.store.get(case_id) or case
+            return CaseActionResult(
+                ok=False,
+                message=str(exc),
+                case=restored.to_dict(),
             )
         except (AccessDenied, SecurityError):
             svc.store.release_send_claim(case_id, status=prior_status)
@@ -226,7 +240,7 @@ def approve_and_send(
             case_id,
             outbound_body=body,
             to_addr=to_addr,
-            from_addr="",
+            from_addr=sender_addr,
             subject=subject,
             message_id=(
                 (send.provider_status or {}).get("message_id")
@@ -242,7 +256,7 @@ def approve_and_send(
                 case_id,
                 outbound_body=body,
                 to_addr=to_addr,
-                from_addr="",
+                from_addr=sender_addr,
                 subject=subject,
                 message_id=(
                     (send.provider_status or {}).get("message_id")
@@ -256,19 +270,35 @@ def approve_and_send(
                 message="Mail sent but case could not be marked replied",
                 case=(svc.store.get(case_id) or claimed).to_dict(),
             )
+        baseline_draft = (
+            case.initial_draft
+            if getattr(case, "initial_draft", None) is not None
+            else (case.draft_reply or "")
+        )
+        edit_dist = round(_edit_distance_ratio(baseline_draft, body), 4)
+        inbound_ref = getattr(case, "latest_inbound_at", None) or case.created_at
+        first_viewed = getattr(case, "first_viewed_at", None)
+        response_sec = _seconds_since(inbound_ref)
+        active_sec = _seconds_since(first_viewed) if first_viewed else None
+        queue_wait_sec = (
+            _elapsed_between_iso(inbound_ref, first_viewed) if first_viewed else None
+        )
         svc.telemetry.record(
             action="case_replied",
             site=case.site,
             case_id=case_id,
             meta={
                 "case_id": case_id,
+                "mailbox_id": case.mailbox_id,
                 "approved_by": actor_obj.name,
                 "category": case.category,
                 "suggest_approve": bool(getattr(case, "suggest_approve", False)),
                 "time_to_approve_sec": _seconds_since(case.created_at),
-                "draft_edit_distance": round(
-                    _edit_distance_ratio(case.draft_reply or "", body), 4
-                ),
+                "response_time_since_inbound_sec": response_sec,
+                "active_handling_sec": active_sec,
+                "queue_wait_sec": queue_wait_sec,
+                "draft_edit_distance": edit_dist,
+                "was_edited": edit_dist > 0.0,
             },
         )
         from ecom_ops.audit import log_action

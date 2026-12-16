@@ -215,6 +215,7 @@ def test_messenger_buttons_from_actions(monkeypatch):
 def test_messenger_url_survives_three_button_cap(monkeypatch):
     monkeypatch.setenv("AZOM_DASHBOARD_PUBLIC_URL", "https://ops.example.com")
     from ecom_ops.bot.recovery import approve_success_reply
+    from ecom_ops.bot.reply import approve_case_actions
 
     reply = approve_success_reply(
         "aaaaaaaa-1111-1111-1111-111111111111",
@@ -224,8 +225,22 @@ def test_messenger_url_survives_three_button_cap(monkeypatch):
     assert len(buttons) <= 3
     assert any(b.get("type") == "web_url" for b in buttons)
     assert any(
-        b.get("type") == "postback" and "approve" in str(b.get("payload"))
+        b.get("type") == "postback" and str(b.get("payload", "")).startswith("cases:show:")
         for b in buttons
+    )
+    assert not any(
+        "approve" in str(b.get("payload", ""))
+        for b in buttons
+    )
+
+    show_buttons = actions_to_messenger_buttons(
+        approve_case_actions("bbbbbbbb-2222-2222-2222-222222222222")
+    )
+    assert len(show_buttons) <= 3
+    assert any(b.get("type") == "web_url" for b in show_buttons)
+    assert any(
+        b.get("type") == "postback" and "approve" in str(b.get("payload"))
+        for b in show_buttons
     )
 
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import os
+from pathlib import Path
 from typing import Any
 
 import requests
@@ -149,186 +150,221 @@ class OpenRouterRoute:
         if not api_key:
             raise ModelConfigError("OPENROUTER_API_KEY is not configured")
         cap = openrouter_cap_usd()
-        if not tel.within_budget(cap):
+        if cap <= 0 or not tel.within_budget(cap):
             raise ModelConfigError("OpenRouter budget cap reached", code="budget_exhausted")
 
         model = request.model or self._model()
-        try:
-            formatted_messages = format_chat_completions_messages(request.messages)
-        except ValueError as exc:
-            raise ModelConfigError(
-                "Invalid image attachment for OpenRouter",
-                code="invalid_image",
-            ) from exc
-        payload: dict[str, Any] = {
-            "model": model,
-            "messages": formatted_messages,
-            "max_tokens": request.max_output_tokens,
-            "temperature": request.temperature,
-        }
-        if request.response_format:
-            payload["response_format"] = request.response_format
-        if request.tools:
-            norm_tools = normalize_chat_tools(request.tools)
-            if norm_tools:
-                payload["tools"] = norm_tools
-                if request.tool_choice is not None:
-                    payload["tool_choice"] = request.tool_choice
-        if (
-            request.reasoning_effort
-            and isinstance(request.provider_params, dict)
-            and request.provider_params.get("send_reasoning_effort")
-        ):
-            payload["reasoning"] = {"effort": request.reasoning_effort}
-        streaming = request.on_text_delta is not None
-        if streaming:
-            payload["stream"] = True
-            payload["stream_options"] = {"include_usage": True}
-        _emit_phase(
-            request,
-            {"phase": "waiting", "route_id": self.route_id, "model": model},
+        from ecom_ops.budget_ledger import BudgetLedger
+
+        est_prompt_toks = max(
+            200,
+            sum(len(str(m.get("content", ""))) for m in request.messages) // 4,
         )
-        started = time.monotonic()
-        hard_deadline = (
-            started + float(request.hard_timeout)
-            if request.hard_timeout and request.hard_timeout > 0
-            else None
-        )
-        try:
-            response = requests.post(
-                OPENROUTER_URL,
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                    "HTTP-Referer": "https://azom.se",
-                    "X-Title": "AzomOps-Agent",
-                },
-                json=payload,
-                stream=streaming,
-                timeout=request.timeout,
-            )
-        except requests.RequestException as exc:
-            raise ModelUnavailableError("OpenRouter endpoint unreachable") from exc
-
-        try:
-            if response.status_code == 401:
-                raise ModelAuthError("OpenRouter API key was rejected")
-            if response.status_code == 403:
-                raise ModelAuthError("OpenRouter request forbidden", code="forbidden")
-            if response.status_code == 429:
-                retry_after = _parse_retry_after(getattr(response, "headers", None))
-                raise ModelRateLimitError("OpenRouter rate limit reached", retry_after=retry_after)
-            if response.status_code >= 400:
-                status = response.status_code
-                code = classify_http_error_code(response, status)
-                raise ModelUnavailableError(
-                    f"OpenRouter request rejected ({status})",
-                    code=code,
-                )
-        except Exception:
-            response.close()
-            raise
-
-        tool_calls: list[dict[str, Any]] = []
-        try:
-            response.encoding = "utf-8"
-            if streaming:
-                delta_cb = request.on_text_delta
-                if request.on_phase_change is not None or hard_deadline is not None:
-                    saw_delta = False
-                    orig_delta = request.on_text_delta
-
-                    def _wrapped_delta(chunk: str) -> None:
-                        nonlocal saw_delta
-                        if hard_deadline is not None and time.monotonic() > hard_deadline:
-                            raise ModelUnavailableError("OpenRouter stream hard timeout", code="hard_timeout")
-                        if not saw_delta:
-                            saw_delta = True
-                            _emit_phase(
-                                request,
-                                {
-                                    "phase": "streaming",
-                                    "route_id": self.route_id,
-                                    "model": model,
-                                },
-                            )
-                        if orig_delta is not None:
-                            orig_delta(chunk)
-
-                    delta_cb = _wrapped_delta
-                content, usage = read_chat_completion_sse(
-                    tee_chat_completion_sse_tool_calls(
-                        response.iter_lines(decode_unicode=True),
-                        tool_calls,
-                    ),
-                    on_text_delta=delta_cb,
-                    hard_deadline=hard_deadline,
-                    timeout_error_factory=lambda: ModelUnavailableError(
-                        "OpenRouter stream hard timeout", code="hard_timeout"
-                    ),
-                )
-            else:
-                data = response.json()
-                if not isinstance(data, dict):
-                    raise ModelUnavailableError("OpenRouter response was invalid")
-                choices = data.get("choices") or []
-                if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-                    raise ModelUnavailableError("OpenRouter response missing choices")
-                msg_obj = choices[0].get("message")
-                if not isinstance(msg_obj, dict):
-                    msg_obj = {}
-                content = _content_text(msg_obj.get("content")).strip()
-                tool_calls = extract_chat_message_tool_calls(msg_obj)
-                usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-        except ModelRouteError:
-            raise
-        except requests.RequestException as exc:
-            raise ModelUnavailableError("OpenRouter stream interrupted", code="stream_error") from exc
-        except ValueError as exc:
-            raise ModelUnavailableError("OpenRouter response was not JSON") from exc
-        finally:
-            response.close()
-        if not content and not tool_calls:
-            raise ModelUnavailableError("OpenRouter returned no content")
-        if not content and tool_calls:
-            content = format_tool_calls_xml(tool_calls)
-
-        prompt_tokens = int(usage.get("prompt_tokens") or 0)
-        completion_tokens = int(usage.get("completion_tokens") or 0)
-        total_tokens = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
-        raw_cost = usage.get("cost")
-        actual_cost = float(raw_cost) if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) else None
-        cost = estimate_cost_usd(prompt_tokens, completion_tokens, model=model, actual_cost=actual_cost)
-        tel.record(
-            action="model_openrouter",
-            site=request.site,
-            units=total_tokens,
-            unit_type="tokens",
-            cost_usd=0.0,
-            case_id=request.case_id,
-            actor=request.actor,
-            meta={
-                "provider": self.provider,
-                "route_id": self.route_id,
-                "model": model,
-                "usage_known": bool(usage),
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": total_tokens,
-                "cost_kind": "estimated",
-                "estimated_cost_usd": cost,
-            },
-        )
-        return ModelResult(
-            content=content,
-            provider=self.provider,
-            route_id=self.route_id,
+        est_reserve = estimate_cost_usd(
+            est_prompt_toks,
+            int(request.max_output_tokens or 400),
             model=model,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=total_tokens,
-            cost_usd=cost,
-            usage_known=bool(usage),
-            raw_usage=dict(usage) if usage else None,
-            tool_calls=tool_calls,
         )
+        tel_path = getattr(tel, "path", None)
+        ledger = BudgetLedger.for_telemetry_path(tel_path) if isinstance(tel_path, Path) else None
+        live_used = (
+            tel.sum_live_cost_usd()
+            if hasattr(tel, "sum_live_cost_usd")
+            else tel.sum_cost_usd()
+        )
+        reserve_token = (
+            ledger.reserve(
+                bucket="openrouter",
+                cap=cap,
+                live_used=float(live_used),
+                amount=est_reserve,
+            )
+            if ledger is not None
+            else "no-ledger"
+        )
+        if reserve_token is None:
+            raise ModelConfigError("OpenRouter budget cap reached", code="budget_exhausted")
+
+        try:
+            try:
+                formatted_messages = format_chat_completions_messages(request.messages)
+            except ValueError as exc:
+                raise ModelConfigError(
+                    "Invalid image attachment for OpenRouter",
+                    code="invalid_image",
+                ) from exc
+            payload: dict[str, Any] = {
+                "model": model,
+                "messages": formatted_messages,
+                "max_tokens": request.max_output_tokens,
+                "temperature": request.temperature,
+            }
+            if request.response_format:
+                payload["response_format"] = request.response_format
+            if request.tools:
+                norm_tools = normalize_chat_tools(request.tools)
+                if norm_tools:
+                    payload["tools"] = norm_tools
+                    if request.tool_choice is not None:
+                        payload["tool_choice"] = request.tool_choice
+            if (
+                request.reasoning_effort
+                and isinstance(request.provider_params, dict)
+                and request.provider_params.get("send_reasoning_effort")
+            ):
+                payload["reasoning"] = {"effort": request.reasoning_effort}
+            streaming = request.on_text_delta is not None
+            if streaming:
+                payload["stream"] = True
+                payload["stream_options"] = {"include_usage": True}
+            _emit_phase(
+                request,
+                {"phase": "waiting", "route_id": self.route_id, "model": model},
+            )
+            started = time.monotonic()
+            hard_deadline = (
+                started + float(request.hard_timeout)
+                if request.hard_timeout and request.hard_timeout > 0
+                else None
+            )
+            try:
+                response = requests.post(
+                    OPENROUTER_URL,
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                        "HTTP-Referer": "https://azom.se",
+                        "X-Title": "AzomOps-Agent",
+                    },
+                    json=payload,
+                    stream=streaming,
+                    timeout=request.timeout,
+                )
+            except requests.RequestException as exc:
+                raise ModelUnavailableError("OpenRouter endpoint unreachable") from exc
+
+            try:
+                if response.status_code == 401:
+                    raise ModelAuthError("OpenRouter API key was rejected")
+                if response.status_code == 403:
+                    raise ModelAuthError("OpenRouter request forbidden", code="forbidden")
+                if response.status_code == 429:
+                    retry_after = _parse_retry_after(getattr(response, "headers", None))
+                    raise ModelRateLimitError("OpenRouter rate limit reached", retry_after=retry_after)
+                if response.status_code >= 400:
+                    status = response.status_code
+                    code = classify_http_error_code(response, status)
+                    raise ModelUnavailableError(
+                        f"OpenRouter request rejected ({status})",
+                        code=code,
+                    )
+            except Exception:
+                response.close()
+                raise
+
+            tool_calls: list[dict[str, Any]] = []
+            try:
+                response.encoding = "utf-8"
+                if streaming:
+                    delta_cb = request.on_text_delta
+                    if request.on_phase_change is not None or hard_deadline is not None:
+                        saw_delta = False
+                        orig_delta = request.on_text_delta
+
+                        def _wrapped_delta(chunk: str) -> None:
+                            nonlocal saw_delta
+                            if hard_deadline is not None and time.monotonic() > hard_deadline:
+                                raise ModelUnavailableError("OpenRouter stream hard timeout", code="hard_timeout")
+                            if not saw_delta:
+                                saw_delta = True
+                                _emit_phase(
+                                    request,
+                                    {
+                                        "phase": "streaming",
+                                        "route_id": self.route_id,
+                                        "model": model,
+                                    },
+                                )
+                            if orig_delta is not None:
+                                orig_delta(chunk)
+
+                        delta_cb = _wrapped_delta
+                    content, usage = read_chat_completion_sse(
+                        tee_chat_completion_sse_tool_calls(
+                            response.iter_lines(decode_unicode=True),
+                            tool_calls,
+                        ),
+                        on_text_delta=delta_cb,
+                        hard_deadline=hard_deadline,
+                        timeout_error_factory=lambda: ModelUnavailableError(
+                            "OpenRouter stream hard timeout", code="hard_timeout"
+                        ),
+                    )
+                else:
+                    data = response.json()
+                    if not isinstance(data, dict):
+                        raise ModelUnavailableError("OpenRouter response was invalid")
+                    choices = data.get("choices") or []
+                    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                        raise ModelUnavailableError("OpenRouter response missing choices")
+                    msg_obj = choices[0].get("message")
+                    if not isinstance(msg_obj, dict):
+                        msg_obj = {}
+                    content = _content_text(msg_obj.get("content")).strip()
+                    tool_calls = extract_chat_message_tool_calls(msg_obj)
+                    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+            except ModelRouteError:
+                raise
+            except requests.RequestException as exc:
+                raise ModelUnavailableError("OpenRouter stream interrupted", code="stream_error") from exc
+            except ValueError as exc:
+                raise ModelUnavailableError("OpenRouter response was not JSON") from exc
+            finally:
+                response.close()
+            if not content and not tool_calls:
+                raise ModelUnavailableError("OpenRouter returned no content")
+            if not content and tool_calls:
+                content = format_tool_calls_xml(tool_calls)
+
+            prompt_tokens = int(usage.get("prompt_tokens") or 0)
+            completion_tokens = int(usage.get("completion_tokens") or 0)
+            total_tokens = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
+            raw_cost = usage.get("cost")
+            actual_cost = float(raw_cost) if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) else None
+            cost = estimate_cost_usd(prompt_tokens, completion_tokens, model=model, actual_cost=actual_cost)
+            tel.record(
+                action="model_openrouter",
+                site=request.site,
+                units=total_tokens,
+                unit_type="tokens",
+                cost_usd=0.0,
+                case_id=request.case_id,
+                actor=request.actor,
+                meta={
+                    "provider": self.provider,
+                    "route_id": self.route_id,
+                    "model": model,
+                    "usage_known": bool(usage),
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": total_tokens,
+                    "cost_kind": "estimated",
+                    "estimated_cost_usd": cost,
+                },
+            )
+            return ModelResult(
+                content=content,
+                provider=self.provider,
+                route_id=self.route_id,
+                model=model,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                cost_usd=cost,
+                usage_known=bool(usage),
+                raw_usage=dict(usage) if usage else None,
+                tool_calls=tool_calls,
+            )
+        finally:
+            if ledger is not None:
+                ledger.release(reserve_token)

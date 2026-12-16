@@ -22,7 +22,8 @@ class TestProtectedI18nOverlayKeys:
         for key in new_keys:
             assert key in PROTECTED_OVERLAY_KEYS, f"{key} missing from PROTECTED_OVERLAY_KEYS"
             assert overlay_key_allowed(key) is False, f"{key} must not be allowed from overlay"
-        assert len(PROTECTED_OVERLAY_KEYS) == 45
+        assert "AZOM_TELEGRAM_BOT_DISABLED" in PROTECTED_OVERLAY_KEYS
+        assert len(PROTECTED_OVERLAY_KEYS) == 46
 
 
 class TestI18nCliIntegration:

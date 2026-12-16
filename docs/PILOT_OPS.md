@@ -177,7 +177,7 @@ bash bin/daily-brief-azom.sh
 [ ] /cases — kö med ★-antal
 [ ] Visa ett ★-ärende — order/market stämmer (SE/NO/DK)
 [ ] Godkänn & skicka en gång — status → replied
-[ ] Godkänn & nästa om kö finns
+[ ] Visa nästa om kö finns (granska fullt svar innan godkännande)
 [ ] Deep link “Öppna i dashboard” → /cases/{id}?from=messenger
 [ ] En regenerate (valfritt) — skickar inte
 ```
@@ -223,7 +223,7 @@ För att kunna mäta “50% mindre support-tid” behövs en mänskligt ifylld b
 | Fält | Exempel |
 |------|---------|
 | `start_date` | datum då mätning börjar |
-| `hours_per_week_or_proxy` | Jonatans supporttimmar/vecka **eller** median `time_to_approve_sec` × veckovolym från `python -m ecom_ops kpis` |
+| `hours_per_week_or_proxy` | Jonatans uppmätta supporttimmar/vecka **eller** `median_active_handling_sec` × veckovolym från `python -m ecom_ops kpis` (`median_time_to_approve_sec` inkluderar väntetid i kö och återöppnade trådar) |
 | `source` | var siffran kommer ifrån |
 | `notes` | blockers, undantagsveckor |
 

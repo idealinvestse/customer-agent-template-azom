@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
+from tests.bash_support import find_working_bash as _find_working_bash
 
 from ecom_ops.wp_ops.file_policy import is_safe_i18n_data_file, risk_for
 from ecom_ops.wp_ops.registry import (
@@ -25,34 +25,6 @@ NGINX_DK_CONF = REPO_ROOT / "infrastructure" / "nginx" / "staging.azom.dk.conf"
 CLONE_SCRIPT = REPO_ROOT / "bin" / "wp-market-clone.sh"
 I18N_SYNC_SCRIPT = REPO_ROOT / "bin" / "wp-i18n-sync.sh"
 DK_RUNBOOK = REPO_ROOT / "docs" / "runbooks" / "wp-market-launch-dk.md"
-
-
-def _find_working_bash() -> str | None:
-    candidates: list[str] = []
-    which_bash = shutil.which("bash")
-    if which_bash:
-        candidates.append(which_bash)
-    if os.name == "nt":
-        for git_bash in (
-            r"C:\Program Files\Git\bin\bash.exe",
-            r"C:\Program Files\Git\usr\bin\bash.exe",
-        ):
-            if Path(git_bash).is_file() and git_bash not in candidates:
-                candidates.append(git_bash)
-    for candidate in candidates:
-        try:
-            proc = subprocess.run(
-                [candidate, "-c", "echo ok"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-            if proc.returncode == 0 and proc.stdout.strip() == "ok":
-                return candidate
-        except OSError:
-            continue
-    return None
 
 
 def _bash_path(bash: str, path: Path) -> str:

@@ -539,6 +539,8 @@ class ResearchService:
         peer_id: str = "",
         taint: QueryTaintContext | None = None,
         start_worker: bool = False,
+        claim_worker_id: str | None = None,
+        lease_s: int = 120,
     ) -> ResearchJob:
         """Validate RBAC/firewall and enqueue an async Deep Research job (<1s)."""
         from ecom_ops.audit import log_action
@@ -617,6 +619,8 @@ class ResearchService:
             peer_id=peer_id,
             target_ref=spec.target_ref,
             visibility=visibility,
+            claim_worker_id=claim_worker_id,
+            lease_s=lease_s,
         )
         log_action(
             actor=actor_obj.name,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 from datetime import UTC, datetime
 from email.utils import parseaddr
@@ -15,11 +16,11 @@ from ecom_ops.actions.support import (
     ORDER_RE,
     SupportService,
 )
-from ecom_ops.cases.mailboxes import load_mailboxes
+from ecom_ops.cases.mailboxes import get_mailbox, load_mailboxes
 from ecom_ops.cases.results import ACTIVE_CASE_STATUSES, CaseActionResult, IngestResult
 from ecom_ops.cases.store import Case, CaseMessage, CaseStore
 from ecom_ops.escalation import EscalationService, default_escalation
-from ecom_ops.integrations.mail import MailClient, MailMessage
+from ecom_ops.integrations.mail import MailClient, MailMessage, client_from_env
 from ecom_ops.integrations.mail_threading import assemble_outbound_thread_headers
 from ecom_ops.order_context import (
     draft_has_order_block,
@@ -31,6 +32,7 @@ from ecom_ops.research import get_research_service
 from ecom_ops.research.config import is_mock_mode
 from ecom_ops.research.firewall import OutboundQueryFirewall, QueryTaintContext
 from ecom_ops.research.models import SearchPolicyError
+from ecom_ops.runtime_env import env_flag
 from ecom_ops.runtime_profile import null_send_active
 from ecom_ops.telemetry import Telemetry, default_telemetry
 
@@ -147,6 +149,30 @@ def _seconds_since(iso: str | None) -> float | None:
         return max(0.0, (datetime.now(UTC) - created).total_seconds())
     except Exception:
         return None
+
+
+def _elapsed_between_iso(start_iso: str | None, end_iso: str | None) -> float | None:
+    """Return non-negative seconds elapsed between two ISO timestamps."""
+    if not start_iso or not end_iso:
+        return None
+    try:
+        t0 = datetime.fromisoformat(str(start_iso).replace("Z", "+00:00"))
+        t1 = datetime.fromisoformat(str(end_iso).replace("Z", "+00:00"))
+        if t0.tzinfo is None:
+            t0 = t0.replace(tzinfo=UTC)
+        if t1.tzinfo is None:
+            t1 = t1.replace(tzinfo=UTC)
+        return max(0.0, (t1 - t0).total_seconds())
+    except (ValueError, TypeError):
+        return None
+
+
+class CaseMailboxError(RuntimeError):
+    """Fail-closed error when resolving outbound mail client for a case mailbox."""
+
+    def __init__(self, error_class: str, message: str) -> None:
+        self.error_class = str(error_class or "mailbox_error")
+        super().__init__(message)
 
 
 def _enrich_draft_with_order(
@@ -389,6 +415,7 @@ class CaseService:
         actor: Actor | str | None = None,
     ) -> None:
         self.store = store or CaseStore()
+        self._explicit_mail = (mail is not None) or (mail_client is not None)
         self.mail = mail or MailService(client=mail_client)
         self.support = support or SupportService()
         self.telemetry = telemetry or default_telemetry
@@ -396,6 +423,112 @@ class CaseService:
         self._injected_mail_client = mail_client
         self._default_actor = actor
         self._shutdown_requested = False  # P6.6: graceful shutdown flag
+
+    def resolve_mail_service_for_mailbox(
+        self,
+        mailbox_id: str,
+        *,
+        use_mock: bool | None = None,
+    ) -> tuple[MailService, str]:
+        """Resolve an isolated outbound MailService and sender address for ``mailbox_id``."""
+        if self._explicit_mail:
+            cfg = getattr(getattr(self.mail, "client", None), "config", None)
+            cfg_from = str(getattr(cfg, "from_addr", "") or "").strip()
+            if not cfg_from:
+                mb = get_mailbox(mailbox_id)
+                cfg_from = str(getattr(mb, "address", "") or "").strip()
+            return self.mail, cfg_from
+
+        is_mock = (
+            env_flag("AZOM_USE_MOCK", default=False)
+            if use_mock is None
+            else bool(use_mock)
+        )
+        mb = get_mailbox(mailbox_id)
+        if mb is None:
+            if not is_mock:
+                raise CaseMailboxError(
+                    "unknown_mailbox",
+                    f"Okänd brevlåda '{mailbox_id or '(tom)'}'. Utskicket stoppades.",
+                )
+            cfg = getattr(getattr(self.mail, "client", None), "config", None)
+            return self.mail, str(getattr(cfg, "from_addr", "") or "").strip()
+
+        if not mb.enabled and not is_mock:
+            raise CaseMailboxError(
+                "mailbox_disabled",
+                f"Brevlådan '{mb.id}' är avstängd. Utskicket stoppades.",
+            )
+
+        if not is_mock and mb.env_prefix:
+            pref = mb.env_prefix.strip()
+            has_prefixed = any(
+                (os.environ.get(f"{pref}{suffix}") or "").strip()
+                for suffix in (
+                    "FROM",
+                    "USERNAME",
+                    "PASSWORD",
+                    "SMTP_HOST",
+                    "IMAP_HOST",
+                    "GRAPH_CLIENT_ID",
+                    "GRAPH_USER",
+                )
+            )
+            if not has_prefixed:
+                raise CaseMailboxError(
+                    "mailbox_unconfigured",
+                    f"Brevlådan '{mb.id}' saknar egna credentials ({pref}*). Utskicket stoppades.",
+                )
+
+        client = client_from_env(
+            provider=mb.provider,
+            env_prefix=mb.env_prefix,
+            use_mock=is_mock,
+            from_addr=None if (not is_mock and mb.env_prefix) else (mb.address or None),
+            strict_prefix=bool(mb.env_prefix and not is_mock),
+        )
+        cfg_obj = getattr(client, "config", None)
+        configured_from = str(getattr(cfg_obj, "from_addr", "") or "").strip()
+        configured_user = str(getattr(cfg_obj, "username", "") or "").strip()
+        if not is_mock and mb.env_prefix:
+            has_auth = bool(
+                (getattr(cfg_obj, "oauth_access_token", "") or "").strip()
+                or (getattr(cfg_obj, "oauth_refresh_token", "") or "").strip()
+                or (getattr(cfg_obj, "graph_client_id", "") or "").strip()
+                or (configured_user and (getattr(cfg_obj, "password", "") or "").strip())
+            )
+            if not has_auth:
+                raise CaseMailboxError(
+                    "mailbox_unconfigured",
+                    f"Brevlådan '{mb.id}' saknar giltiga egna credentials ({mb.env_prefix}*). Utskicket stoppades.",
+                )
+        if not is_mock and mb.address:
+            if configured_from and configured_from.lower() != mb.address.strip().lower():
+                raise CaseMailboxError(
+                    "mailbox_sender_mismatch",
+                    f"Avsändaren '{configured_from}' matchar inte brevlådan '{mb.id}' ({mb.address}).",
+                )
+            if (
+                not configured_from
+                and "@" in configured_user
+                and configured_user.lower() != mb.address.strip().lower()
+            ):
+                raise CaseMailboxError(
+                    "mailbox_sender_mismatch",
+                    f"Inloggningsadressen '{configured_user}' matchar inte brevlådan '{mb.id}' ({mb.address}).",
+                )
+        sender_addr = (mb.address or configured_from).strip()
+        if cfg_obj is not None and not configured_from and sender_addr:
+            import dataclasses as _dc
+
+            if _dc.is_dataclass(cfg_obj):
+                client.config = _dc.replace(cfg_obj, from_addr=sender_addr)
+        mail_svc = MailService(
+            client=client,
+            telemetry=self.telemetry,
+            escalation=self.escalation,
+        )
+        return mail_svc, sender_addr
 
     def request_shutdown(self) -> None:
         """Signal the service to stop polling gracefully (P6.6)."""

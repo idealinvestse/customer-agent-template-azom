@@ -260,7 +260,20 @@ class StagingTranslationApplier:
             eligible.add("needs_review")
 
         all_items = self.store.list_items(job_id)
-        items = [it for it in all_items if str(it.get("status") or "") in eligible]
+        items: list[dict[str, Any]] = []
+        blocked_mandatory_item_ids: list[str] = []
+        for it in all_items:
+            st = str(it.get("status") or "")
+            if st not in eligible:
+                continue
+            if str(it.get("risk_tier") or "") == "mandatory_100" and not include_needs_review:
+                human_approved = st == "approved" or (
+                    st in {"tm_hit", "skipped_locked"} and int(it.get("human_locked") or 0) == 1
+                )
+                if not human_approved:
+                    blocked_mandatory_item_ids.append(str(it["item_id"]))
+                    continue
+            items.append(it)
 
         batch_id = f"i18nb-{job_id.split('-', 1)[-1]}"
         applied_counts: dict[str, int] = {}
@@ -268,10 +281,14 @@ class StagingTranslationApplier:
         unresolved_links: list[str] = []
         redirect_candidates: list[dict[str, Any]] = []
         applied_item_ids: list[str] = []
-        failed_item_ids: list[str] = []
+        failed_item_ids: list[str] = list(blocked_mandatory_item_ids)
         unknown_item_ids: list[str] = []
         skipped_locked = 0
-        errors: list[str] = []
+        errors: list[str] = (
+            [f"mandatory_review_required:{len(blocked_mandatory_item_ids)}"]
+            if blocked_mandatory_item_ids
+            else []
+        )
         seo_batch_id = ""
         redirect_plan_id = ""
 

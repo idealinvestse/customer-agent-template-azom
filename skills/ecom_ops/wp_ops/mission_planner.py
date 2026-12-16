@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
+import sqlite3
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -43,6 +45,7 @@ def _tool_registry() -> dict[str, ToolSpec]:
 
 PLAN_FILENAME = "mission_steps.json"
 PLAN_SCHEMA_VERSION = 1
+_LOG = logging.getLogger(__name__)
 MAX_REPAIRS_PER_SIGNATURE = 2
 MAX_TOTAL_MISSION_REPAIRS = 6
 MAX_EXTENDED_MISSION_REPAIRS = 10
@@ -1093,6 +1096,7 @@ class MissionStepPlanner:
         verified_progress_count: int = 0,
         last_known_good_sha: str = "",
         step_history: list[dict[str, Any]] | None = None,
+        active_repair_attempt: dict[str, Any] | None = None,
     ) -> None:
         self.ws_root = Path(ws_root)
         self.plan_id = str(plan_id or "").strip().lower()
@@ -1115,6 +1119,9 @@ class MissionStepPlanner:
         self.verified_progress_count: int = max(0, int(verified_progress_count or 0))
         self.last_known_good_sha: str = str(last_known_good_sha or "").strip().lower()
         self.step_history: list[dict[str, Any]] = list(step_history or [])[-40:]
+        self.active_repair_attempt: dict[str, Any] | None = (
+            dict(active_repair_attempt) if isinstance(active_repair_attempt, Mapping) else None
+        )
         self.last_diagnosis: dict[str, Any] | None = None
 
     @property
@@ -1192,6 +1199,11 @@ class MissionStepPlanner:
                         verified_progress_count=int(raw.get("verified_progress_count") or 0),
                         last_known_good_sha=str(raw.get("last_known_good_sha") or ""),
                         step_history=raw.get("step_history") if isinstance(raw.get("step_history"), list) else [],
+                        active_repair_attempt=(
+                            raw.get("active_repair_attempt")
+                            if isinstance(raw.get("active_repair_attempt"), dict)
+                            else None
+                        ),
                     )
                     planner.reconcile(
                         work_sha256=w_sha,
@@ -1251,6 +1263,7 @@ class MissionStepPlanner:
             "verified_progress_count": int(self.verified_progress_count),
             "last_known_good_sha": self.last_known_good_sha,
             "step_history": list(self.step_history[-40:]),
+            "active_repair_attempt": dict(self.active_repair_attempt) if self.active_repair_attempt else None,
             "blocked_decision": dict(self.blocked_decision) if self.blocked_decision else None,
             "steps": list(self.steps),
         }
@@ -1942,10 +1955,12 @@ class MissionStepPlanner:
                     try:
                         from ecom_ops.wp_ops.config import data_dir_path
                         from ecom_ops.wp_ops.repair_memory import RepairMemoryStore
-                        from ecom_ops.wp_ops.self_healing import default_strategies_for_family
-                        from ecom_ops.wp_ops.verdict_contract import _normalize_failure_class
+                        from ecom_ops.wp_ops.self_healing import (
+                            canonical_failure_family,
+                            default_strategies_for_family,
+                        )
 
-                        fam = _normalize_failure_class(last_sig)
+                        fam = canonical_failure_family(last_sig)
                         data_root = (
                             self.ws_root.parent.parent.parent
                             if self.ws_root.parent.parent.name == "wp_workspaces"
@@ -1964,7 +1979,8 @@ class MissionStepPlanner:
                             )
                             or ""
                         )
-                    except Exception:
+                    except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+                        _LOG.debug("repair_memory_lookup_failed (%s)", type(exc).__name__)
                         rec_strategy = ""
                         avoid_strategies = []
                 if not candidates and block_reasons:

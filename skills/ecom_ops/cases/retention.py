@@ -76,24 +76,37 @@ def _open_db(path: Path, *, row_factory: Any = None, wal: bool = False) -> sqlit
     return conn
 
 
+def _eligible_cases_where(cutoff_iso: str) -> tuple[str, tuple[Any, ...]]:
+    """Shared SQL predicate for retention count, delete, and redact."""
+    placeholders = _status_sql()
+    return (
+        f"status IN ({placeholders}) AND updated_at < ?",
+        (*TERMINAL_STATUSES, cutoff_iso),
+    )
+
+
 def count_eligible_cases(
     *,
     store: CaseStore | None = None,
     retention_days: int | None = None,
     now: datetime | None = None,
 ) -> int:
-    """Count closed+replied cases older than the retention window."""
+    """Count closed+replied cases older than the retention window without row limits."""
     days = DEFAULT_RETENTION_DAYS if retention_days is None else int(retention_days)
     if days < 1:
         raise ValueError("retention_days must be >= 1")
     cs = store or CaseStore()
-    cutoff = ((now or datetime.now(UTC)) - timedelta(days=days)).isoformat()
-    n = 0
-    for status in TERMINAL_STATUSES:
-        for case in cs.list_cases(status=status, limit=10000):
-            if (case.updated_at or "") < cutoff:
-                n += 1
-    return n
+    cutoff_iso = ((now or datetime.now(UTC)) - timedelta(days=days)).isoformat()
+    where_sql, params = _eligible_cases_where(cutoff_iso)
+    conn = _open_db(cs.path, row_factory=sqlite3.Row, wal=True)
+    try:
+        row = conn.execute(
+            f"SELECT COUNT(*) FROM cases WHERE {where_sql}",
+            params,
+        ).fetchone()
+        return int(row[0]) if row is not None else 0
+    finally:
+        conn.close()
 
 
 def purge_jsonl(
@@ -118,6 +131,7 @@ def purge_jsonl(
             return 0
         cutoff = ((now or datetime.now(UTC)) - timedelta(days=retention_days)).isoformat()
         kept: list[str] = []
+        removed_lines: list[str] = []
         removed = 0
         try:
             text = path.read_text(encoding="utf-8")
@@ -135,8 +149,13 @@ def purge_jsonl(
             ts = str(ev.get(ts_key) or ev.get("ts") or ev.get("updated_at") or "")
             if ts and ts < cutoff:
                 removed += 1
+                removed_lines.append(s)
                 continue
             kept.append(s)
+        if removed_lines and path.name.endswith("telemetry.jsonl"):
+            from ecom_ops.budget_ledger import BudgetLedger
+
+            BudgetLedger.for_telemetry_path(path).record_archived_events(removed_lines)
         from ecom_ops.model_router.store import atomic_write_text
 
         atomic_write_text(path, "\n".join(kept) + ("\n" if kept else ""))
@@ -216,7 +235,7 @@ def purge_closed_cases(
     cs = store or CaseStore()
     cutoff = (now or datetime.now(UTC)) - timedelta(days=days)
     cutoff_iso = cutoff.isoformat()
-    placeholders = _status_sql()
+    where_sql, where_params = _eligible_cases_where(cutoff_iso)
 
     conn = _open_db(cs.path, row_factory=sqlite3.Row, wal=True)
     try:
@@ -224,8 +243,8 @@ def purge_closed_cases(
         target_ids = [
             str(r[0])
             for r in conn.execute(
-                f"SELECT id FROM cases WHERE status IN ({placeholders}) AND updated_at < ?",
-                (*TERMINAL_STATUSES, cutoff_iso),
+                f"SELECT id FROM cases WHERE {where_sql}",
+                where_params,
             ).fetchall()
         ]
         if redact:
@@ -233,12 +252,24 @@ def purge_closed_cases(
                 f"""
                 UPDATE cases SET
                     from_addr = '[redacted]',
+                    subject = '[redacted]',
+                    order_id = NULL,
                     draft_reply = NULL,
-                    subject = '[redacted]'
-                WHERE status IN ({placeholders})
-                  AND updated_at < ?
+                    draft_before_regen = NULL,
+                    draft_regenerated_at = NULL,
+                    initial_draft = NULL,
+                    message_id = NULL,
+                    dedupe_key = NULL,
+                    approval_draft_sha256 = NULL,
+                    approval_actor = NULL,
+                    approval_expires_at = NULL,
+                    approval_nonce = NULL,
+                    approval_inbound_id = NULL,
+                    approval_recipient = NULL,
+                    approval_mailbox = NULL
+                WHERE {where_sql}
                 """,
-                (*TERMINAL_STATUSES, cutoff_iso),
+                where_params,
             )
             redacted = cur.rowcount
             conn.execute(
@@ -247,13 +278,16 @@ def purge_closed_cases(
                     from_addr = '[redacted]',
                     to_addr = '[redacted]',
                     body = '[redacted]',
-                    subject = '[redacted]'
+                    subject = '[redacted]',
+                    message_id = NULL,
+                    in_reply_to = NULL,
+                    references_header = NULL
                 WHERE case_id IN (
                     SELECT id FROM cases
-                    WHERE status IN ({placeholders}) AND updated_at < ?
+                    WHERE {where_sql}
                 )
                 """,
-                (*TERMINAL_STATUSES, cutoff_iso),
+                where_params,
             )
             conn.commit()
             unlink_warn = ""
@@ -274,17 +308,17 @@ def purge_closed_cases(
             DELETE FROM case_messages
             WHERE case_id IN (
                 SELECT id FROM cases
-                WHERE status IN ({placeholders}) AND updated_at < ?
+                WHERE {where_sql}
             )
             """,
-            (*TERMINAL_STATUSES, cutoff_iso),
+            where_params,
         )
         cur = conn.execute(
             f"""
             DELETE FROM cases
-            WHERE status IN ({placeholders}) AND updated_at < ?
+            WHERE {where_sql}
             """,
-            (*TERMINAL_STATUSES, cutoff_iso),
+            where_params,
         )
         deleted = cur.rowcount
         conn.commit()
@@ -320,19 +354,22 @@ def _bare_email_lower(raw: str | None) -> str:
 
 
 def gdpr_cases_for_email(conn: Any, email: str) -> list[str]:
-    """Case ids matching ``from_addr`` on the case or any message (case-insensitive)."""
+    """Case ids matching customer email across case, approval_recipient, or messages."""
     email_l = email.strip().lower()
     escaped = email_l.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     like_pat = f"%{escaped}%"
     rows = conn.execute(
         """
-        SELECT DISTINCT c.id, c.from_addr, m.from_addr AS msg_from_addr
+        SELECT DISTINCT c.id, c.from_addr, m.from_addr AS msg_from_addr,
+               m.to_addr AS msg_to_addr, c.approval_recipient
         FROM cases c
         LEFT JOIN case_messages m ON m.case_id = c.id
         WHERE lower(c.from_addr) LIKE ? ESCAPE '\\'
            OR lower(m.from_addr) LIKE ? ESCAPE '\\'
+           OR lower(m.to_addr) LIKE ? ESCAPE '\\'
+           OR lower(COALESCE(c.approval_recipient, '')) LIKE ? ESCAPE '\\'
         """,
-        (like_pat, like_pat),
+        (like_pat, like_pat, like_pat, like_pat),
     ).fetchall()
     matched: list[str] = []
     seen: set[str] = set()
@@ -340,7 +377,7 @@ def gdpr_cases_for_email(conn: Any, email: str) -> list[str]:
         cid = str(row[0])
         if cid in seen:
             continue
-        if _bare_email_lower(row[1]) == email_l or _bare_email_lower(row[2]) == email_l:
+        if any(_bare_email_lower(row[idx]) == email_l for idx in (1, 2, 3, 4)):
             seen.add(cid)
             matched.append(cid)
     return matched

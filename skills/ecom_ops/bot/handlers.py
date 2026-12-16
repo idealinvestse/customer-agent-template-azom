@@ -1307,7 +1307,36 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
                 if sticky.startswith(str(result.case_id8)[:8])
                 else str(result.case_id8)
             )
-            actions = approve_case_actions(case_key)
+            full_visible = False
+            try:
+                from ecom_ops.bot.openclaw_commands import MAX_CHAT_APPROVAL_DRAFT_CHARS
+                from ecom_ops.cases.store import CaseStore
+
+                cobj = CaseStore().resolve_id_prefix(case_key)
+                cdraft = str(getattr(cobj, "draft_reply", "") or "").strip()
+                if (
+                    cobj is not None
+                    and cdraft
+                    and len(cdraft) <= MAX_CHAT_APPROVAL_DRAFT_CHARS
+                    and cdraft in text
+                ):
+                    full_visible = True
+            except Exception as exc:
+                log.debug("case_draft_visibility_check_failed (%s)", type(exc).__name__)
+                full_visible = False
+            if full_visible:
+                actions = approve_case_actions(case_key)
+            else:
+                actions = ActionMarkup(
+                    rows=[
+                        [
+                            ActionButton(
+                                label=f"Visa {case_key[:8]}",
+                                payload=f"cases:show:{case_key[:8]}",
+                            )
+                        ]
+                    ]
+                )
         elif result.suggest_case_ids:
             actions = triage_cases_actions(result.suggest_case_ids)
         else:

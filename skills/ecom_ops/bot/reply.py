@@ -55,6 +55,7 @@ class BotReply:
     needs_typing: bool = False
     attachments: tuple[str, ...] = ()
     degraded_reason: str = ""
+    meta: dict[str, Any] = field(default_factory=dict)
 
     def __str__(self) -> str:
         return self.text
@@ -720,20 +721,13 @@ def approve_case_keyboard(case_id8: str) -> dict[str, Any]:
 
 
 def triage_cases_actions(case_id8s: list[str]) -> ActionMarkup | None:
-    """Up to 3 suggest cases — one show+approve pair max for Messenger (3-btn cap)."""
+    """Up to 3 suggest cases — show-only buttons so drafts are reviewed before approval."""
     ids = [c for c in case_id8s if c][:3]
     if not ids:
         return None
     rows: list[list[ActionButton]] = []
-    # First case gets show+approve; rest show-only to leave room for dashboard URL
-    first = ids[0]
-    rows.append(
-        [
-            ActionButton(label=f"Visa {first[:8]}", payload=f"cases:show:{first[:8]}"),
-            ActionButton(label="Godkänn", payload=f"cases:approve:{first[:8]}"),
-        ]
-    )
-    for id8 in ids[1:2]:
+    # Keep <=2 case buttons so a dashboard URL fits under Messenger's 3-button cap.
+    for id8 in ids[:2]:
         rows.append(
             [ActionButton(label=f"Visa {id8[:8]}", payload=f"cases:show:{id8[:8]}")]
         )
@@ -842,6 +836,7 @@ def bot_reply(
     needs_typing: bool = False,
     attachments: tuple[str, ...] = (),
     degraded_reason: str = "",
+    meta: dict[str, Any] | None = None,
 ) -> BotReply:
     """Build BotReply with actions and telegram markup kept in sync."""
     if actions and not reply_markup:
@@ -855,6 +850,7 @@ def bot_reply(
         needs_typing=needs_typing,
         attachments=attachments,
         degraded_reason=str(degraded_reason or "").strip()[:80],
+        meta=dict(meta or {}),
     )
 
 

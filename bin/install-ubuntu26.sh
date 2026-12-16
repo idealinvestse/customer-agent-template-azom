@@ -476,7 +476,7 @@ for KEY in TELEGRAM_BOT_TOKEN TELEGRAM_ALLOWED_CHAT_IDS TELEGRAM_ACTOR_MAP \
            MESSENGER_ALLOWED_PSIDS MESSENGER_ACTOR_MAP \
            METRICS_SCRAPE_TOKEN TRUSTED_PROXY_COUNT \
            MAIL_OAUTH_REDIRECT_URI GOOGLE_OAUTH_REDIRECT_URI \
-           AZOM_DASHBOARD_PUBLIC_URL; do
+           AZOM_DASHBOARD_PUBLIC_URL AZOM_TELEGRAM_BOT_DISABLED; do
   if [[ -n "${!KEY:-}" ]]; then
     set_env "$KEY" "${!KEY}" 1
   fi
@@ -697,15 +697,26 @@ if [[ "$START_SERVICES" == "1" ]]; then
     fi
   fi
 
-  # Bot only if token present
+  # Bot only if token present and not explicitly disabled
   BOT_TOKEN="$(grep -E '^TELEGRAM_BOT_TOKEN=' "$ENV_FILE" | cut -d= -f2- || true)"
-  if [[ -n "$BOT_TOKEN" ]]; then
+  BOT_DISABLED_VAL="$(grep -E '^AZOM_TELEGRAM_BOT_DISABLED=' "$ENV_FILE" | tail -n1 | cut -d= -f2- || true)"
+  _set_env_kv() {
+    local k="$1" v="$2"
+    if grep -qE "^${k}=" "$ENV_FILE"; then
+      sed -i "s|^${k}=.*|${k}=${v}|" "$ENV_FILE"
+    else
+      printf '%s=%s\n' "$k" "$v" >> "$ENV_FILE"
+    fi
+  }
+  if [[ -n "$BOT_TOKEN" && ! "${BOT_DISABLED_VAL,,}" =~ ^(1|true|yes|on)$ ]]; then
+    _set_env_kv AZOM_TELEGRAM_BOT_DISABLED 0
     systemctl enable azom-bot.service
     systemctl restart azom-bot.service
     ok "azom-bot started"
   else
+    _set_env_kv AZOM_TELEGRAM_BOT_DISABLED 1
     systemctl disable azom-bot.service 2>/dev/null || true
-    warn "TELEGRAM_BOT_TOKEN empty — bot not started (set token, then: systemctl enable --now azom-bot)"
+    warn "TELEGRAM_BOT_TOKEN saknas eller AZOM_TELEGRAM_BOT_DISABLED=1 — azom-bot ej startad (valfri Telegram-profil)"
   fi
 
   sleep 2

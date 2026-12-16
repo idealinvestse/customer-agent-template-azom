@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import shutil
 import tempfile
-import time
 from pathlib import Path
 from typing import Any
 
+from ecom_ops import clock as wall_clock
 from ecom_ops.integrations.wp.process_env import utc_now_iso
 from ecom_ops.wp_ops.file_paths import (
     PathRejected,
@@ -27,6 +28,7 @@ _MAX_CACHE_ENTRIES = 1024
 _MAX_CACHE_FILE_BYTES = 262_144
 _MAX_CACHE_TOTAL_BYTES = 16 * 1024 * 1024
 _CACHE_EXTS = _TEXT_EXTENSIONS | frozenset({".svg", ".txt", ".md", ".pot", ".po"})
+_LOG = logging.getLogger(__name__)
 
 
 def _safe_cache_root(data_dir: Path, site_id: str, parent_slug: str) -> Path:
@@ -81,7 +83,7 @@ def _write_cache_snapshot(
             "source": source,
             "sha256": digest,
             "fetched_at": utc_now_iso(),
-            "fetched_epoch": time.time(),
+            "fetched_epoch": wall_clock.now().timestamp(),
             "file_count": len(files),
             "skipped_files": skipped_files,
         }
@@ -290,7 +292,7 @@ def resolve_or_cache_parent_theme(
     manifest = _read_cache_manifest(cache_dir)
     if _is_valid_theme_dir(cache_dir) and manifest is not None:
         fetched_epoch = float(manifest.get("fetched_epoch") or 0.0)
-        if fetched_epoch <= 0.0 or (time.time() - fetched_epoch) <= max(60.0, float(ttl_seconds)):
+        if fetched_epoch <= 0.0 or (wall_clock.now().timestamp() - fetched_epoch) <= max(60.0, float(ttl_seconds)):
             stored_digest = str(manifest.get("sha256") or "").strip().lower()
             current_digest = tree_hash(cache_dir)
             if stored_digest and stored_digest != current_digest:
@@ -347,8 +349,10 @@ def resolve_or_cache_parent_theme(
                     "verified_origin": True,
                     "reason": "",
                 }
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.debug(
+                "theme_cache_fetch_failed source=sftp (%s)", type(exc).__name__
+            )
 
     # 4. Read-only Companion Bridge fetch
     if bridge_client is not None and getattr(bridge_client, "is_live", False):
@@ -371,8 +375,10 @@ def resolve_or_cache_parent_theme(
                     "verified_origin": True,
                     "reason": "",
                 }
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.debug(
+                "theme_cache_fetch_failed source=bridge (%s)", type(exc).__name__
+            )
 
     return {
         "available": False,

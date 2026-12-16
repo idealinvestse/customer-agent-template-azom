@@ -235,6 +235,133 @@ def health_extras() -> dict[str, Any]:
     }
 
 
+def _data_dir_ready_check(base: Path) -> tuple[bool, str]:
+    import tempfile
+
+    if base.is_symlink():
+        return False, "data_dir_symlink"
+    if base.exists() and not base.is_dir():
+        return False, "data_dir_not_dir"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=base, prefix=".ready-probe-", delete=True):
+            pass
+    except OSError as exc:
+        return False, f"data_dir_not_writable:{type(exc).__name__}"
+    return True, "ok"
+
+
+def probe_cases_database(data_dir: Path | None = None) -> dict[str, Any]:
+    """Verify AZOM_DATA_DIR writability and cases.db SQLite integrity, schema, and R/W access."""
+    import sqlite3
+
+    base = Path(data_dir) if data_dir is not None else _data_dir()
+    dir_ok, dir_detail = _data_dir_ready_check(base)
+    if not dir_ok:
+        return {"ok": False, "initialized": False, "detail": dir_detail}
+
+    db = base / "cases.db"
+    if db.is_symlink():
+        return {"ok": False, "initialized": True, "detail": "cases_db_symlink"}
+    if not db.exists():
+        return {"ok": True, "initialized": False, "detail": "cases_db_not_initialized"}
+    if not db.is_file():
+        return {"ok": False, "initialized": True, "detail": "cases_db_not_file"}
+
+    conn = None
+    try:
+        conn = sqlite3.connect(str(db), timeout=2.0)
+        conn.execute("PRAGMA busy_timeout = 2000;")
+        row = conn.execute("PRAGMA quick_check(1)").fetchone()
+        if not row or str(row[0]).lower() != "ok":
+            return {
+                "ok": False,
+                "initialized": True,
+                "detail": f"cases_db_corrupt:{row[0] if row else 'empty'}",
+            }
+        conn.execute("SELECT COUNT(*) FROM cases").fetchone()
+        conn.execute("BEGIN IMMEDIATE")
+        conn.rollback()
+    except (sqlite3.Error, OSError) as exc:
+        return {
+            "ok": False,
+            "initialized": True,
+            "detail": f"cases_db_error:{type(exc).__name__}",
+        }
+    finally:
+        if conn is not None:
+            conn.close()
+    return {"ok": True, "initialized": True, "detail": "ok"}
+
+
+_OPTIONAL_RUNTIME_YAMLS = (
+    "research.yaml",
+    "wp_sites.yaml",
+    "shop_intel.yaml",
+    "seo.yaml",
+    "model_profiles.yaml",
+    "prompts.yaml",
+    "messenger.yaml",
+)
+
+
+def validate_runtime_configuration(data_dir: Path | None = None) -> dict[str, Any]:
+    """Validate core and optional YAML configs plus AZOM_DATA_DIR integrity."""
+    import math
+
+    import yaml
+
+    from ecom_ops.cases.mailboxes import load_mailboxes
+    from ecom_ops.config import _config_dir, load_app_config
+    from ecom_ops.security import SecurityError
+
+    errors: list[str] = []
+    base = Path(data_dir) if data_dir is not None else _data_dir()
+    if base.is_symlink():
+        errors.append("data_dir_symlink")
+    elif base.exists() and not base.is_dir():
+        errors.append("data_dir_not_dir")
+
+    cfg_dir = _config_dir()
+    if not cfg_dir.is_dir():
+        errors.append("config_dir_missing")
+    else:
+        try:
+            app_cfg = load_app_config()
+            if (
+                not math.isfinite(app_cfg.limits.openrouter_cap)
+                or app_cfg.limits.openrouter_cap < 0
+            ):
+                errors.append("app_config:invalid_openrouter_cap")
+        except (FileNotFoundError, OSError, ValueError, SecurityError, yaml.YAMLError) as exc:
+            errors.append(f"app_config:{type(exc).__name__}")
+
+        try:
+            load_mailboxes()
+        except (OSError, ValueError, SecurityError, yaml.YAMLError) as exc:
+            errors.append(f"mailboxes_config:{type(exc).__name__}")
+
+        for fname in _OPTIONAL_RUNTIME_YAMLS:
+            path = cfg_dir / fname
+            if not path.exists() and not path.is_symlink():
+                continue
+            if path.is_symlink() or not path.is_file():
+                errors.append(f"{fname}:invalid_file")
+                continue
+            try:
+                loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+                if loaded is not None and not isinstance(loaded, dict):
+                    errors.append(f"{fname}:expected_mapping")
+            except (OSError, UnicodeError, yaml.YAMLError) as exc:
+                errors.append(f"{fname}:{type(exc).__name__}")
+
+    return {
+        "ok": not errors,
+        "errors": errors,
+        "detail": "ok" if not errors else "; ".join(errors),
+    }
+
+
 _RELEASE_MARKER_MAX_AGE_SEC = 300.0
 
 
@@ -468,6 +595,9 @@ def release_status(
         "telegram_heartbeat_at": bot_heartbeat_at,
         "telegram_alive": bool(bot_alive),
         "telegram_disabled": telegram_disabled,
+        "expected_services": (
+            ["azom-dashboard"] if telegram_disabled else ["azom-dashboard", "azom-bot"]
+        ),
         "releases_aligned": bool(aligned),
         "alignment_reason": reason,
     }

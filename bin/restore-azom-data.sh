@@ -20,7 +20,8 @@
 # Options:
 #   --backup DIR      published backup directory containing manifest.txt (required)
 #   --data-dir DIR    target data dir (default: AZOM_DATA_DIR or /var/lib/azom)
-#   --service NAME    unit that must be inactive; repeatable (default azom-dashboard, azom-bot)
+#   --owner USER:GRP  target owner for restored files when run as root (default: service owner or data dir owner)
+#   --service NAME    unit that must be inactive; repeatable (default all 12 runtime services/timers)
 #   --execute         actually restore
 # =============================================================================
 set -euo pipefail
@@ -28,6 +29,7 @@ umask 077
 
 DATA_DIR="${AZOM_DATA_DIR:-/var/lib/azom}"
 BACKUP=""
+OWNER_ARG="${AZOM_RESTORE_OWNER:-}"
 EXECUTE=0
 SERVICES=()
 
@@ -38,20 +40,22 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --backup) [[ $# -ge 2 ]] || die "--backup kräver ett argument"; BACKUP="$2"; shift 2 ;;
     --data-dir) [[ $# -ge 2 ]] || die "--data-dir kräver ett argument"; DATA_DIR="$2"; shift 2 ;;
+    --owner) [[ $# -ge 2 ]] || die "--owner kräver ett argument"; OWNER_ARG="$2"; shift 2 ;;
     --service) [[ $# -ge 2 ]] || die "--service kräver ett argument"; SERVICES+=("$2"); shift 2 ;;
     --execute) EXECUTE=1; shift ;;
-    -h|--help) sed -n '2,24p' "$0" | sed 's/^# \?//'; exit 0 ;;
+    -h|--help) sed -n '2,25p' "$0" | sed 's/^# \?//'; exit 0 ;;
     *) die "Okänt argument: $1 (prova --help)" ;;
   esac
 done
 
 # Maintenance mode: every service/timer that can write during a restore
-# must be stopped (long-lived services plus scheduled poll/retention/backup jobs).
+# must be stopped (long-lived services plus all scheduled poll/retention/shop-intel/brief/backup jobs).
 [[ ${#SERVICES[@]} -gt 0 ]] || SERVICES=(
   "azom-dashboard" "azom-bot"
   "azom-cases-poll.timer" "azom-cases-poll.service"
   "azom-retention-purge.timer" "azom-retention-purge.service"
   "azom-shop-intel.timer" "azom-shop-intel.service"
+  "azom-daily-brief.timer" "azom-daily-brief.service"
   "azom-backup.timer" "azom-backup.service"
 )
 [[ -n "$BACKUP" ]] || die "--backup saknas"
@@ -132,6 +136,9 @@ declare -A _LEGACY_DB_FILES=(
   [shop_intel_db]="shop_intel.sqlite3"
   [market_sync_db]="market_sync.sqlite3"
   [i18n_db]="i18n.sqlite3"
+  [i18n_jobs_db]="i18n_jobs.sqlite3"
+  [wp_repair_memory_db]="wp_repair_memory.sqlite3"
+  [budget_ledger_db]="budget_ledger.sqlite3"
 )
 for _key in "${!_LEGACY_DB_FILES[@]}"; do
   _declared="$(manifest_value "${_key}_bytes")"
@@ -160,14 +167,45 @@ case "$_tarball_declared" in
 esac
 
 DBS=()
-for db in "$BACKUP"/*.db "$BACKUP"/*.sqlite3; do
+for db in "$BACKUP"/*.db "$BACKUP"/*.sqlite "$BACKUP"/*.sqlite3; do
   [[ -f "$db" ]] && DBS+=("$db")
 done
 
+if [[ "$MANIFEST_VERSION" == "2" || ${#_DECLARED_FILES_BY_DB[@]} -gt 0 ]]; then
+  for db in "${DBS[@]}"; do
+    _db_base="$(basename "$db")"
+    _db_declared=0
+    for _decl_fname in "${_DECLARED_FILES_BY_DB[@]:-}"; do
+      if [[ "$_decl_fname" == "$_db_base" ]]; then
+        _db_declared=1
+        break
+      fi
+    done
+    [[ "$_db_declared" -eq 1 ]] || die "Odeklarerad databasfil i backupen (saknas i manifest.txt): ${_db_base}"
+  done
+fi
+
+_resolve_py() {
+  if command -v python3 >/dev/null 2>&1; then
+    echo "python3"
+  elif [[ -x "/opt/azom-agent/.venv/bin/python" ]]; then
+    echo "/opt/azom-agent/.venv/bin/python"
+  else
+    echo ""
+  fi
+}
+
 verify_db() {
   local db="$1" result
-  command -v sqlite3 >/dev/null 2>&1 || die "sqlite3 krävs för att verifiera ${db}."
-  result="$(sqlite3 "$db" "PRAGMA integrity_check;")" || die "integrity_check kunde inte köras på ${db}"
+  if command -v sqlite3 >/dev/null 2>&1; then
+    result="$(sqlite3 "$db" "PRAGMA integrity_check;")" || die "integrity_check kunde inte köras på ${db}"
+  else
+    local py_bin
+    py_bin="$(_resolve_py)"
+    [[ -n "$py_bin" ]] || die "sqlite3 eller python3 krävs för att verifiera ${db}."
+    result="$("$py_bin" -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); print(c.execute("PRAGMA integrity_check").fetchone()[0])' "$db")" \
+      || die "integrity_check kunde inte köras på ${db}"
+  fi
   [[ "$result" == "ok" ]] || die "SQLite integrity_check misslyckades för ${db}: ${result}"
 }
 for db in "${DBS[@]}"; do
@@ -228,15 +266,82 @@ for db in "${DBS[@]}"; do
 done
 
 log "Aktiverar återställt agenttillstånd från staging till ${DATA_DIR}"
+TARGET_OWNER=""
+TARGET_USER=""
+if [[ "$(id -u)" -eq 0 ]]; then
+  if [[ -n "$OWNER_ARG" ]]; then
+    TARGET_OWNER="$OWNER_ARG"
+  elif [[ -n "${AZOM_SERVICE_USER:-}" ]]; then
+    TARGET_OWNER="${AZOM_SERVICE_USER}:${AZOM_SERVICE_GROUP:-${AZOM_SERVICE_USER}}"
+  elif _data_ug="$(stat -c '%u:%g' "$DATA_DIR" 2>/dev/null)" && [[ "$_data_ug" != "0:0" ]]; then
+    TARGET_OWNER="$_data_ug"
+    TARGET_USER="$(stat -c '%U' "$DATA_DIR" 2>/dev/null || true)"
+  elif id -u azom >/dev/null 2>&1; then
+    TARGET_OWNER="azom:azom"
+    TARGET_USER="azom"
+  fi
+  if [[ -z "$TARGET_USER" && -n "$TARGET_OWNER" ]]; then
+    TARGET_USER="${TARGET_OWNER%%:*}"
+  fi
+  [[ -n "$TARGET_OWNER" ]] || die "Körs som root men mål-ägare (t.ex. azom:azom) kunde inte avgöras; ange --owner USER:GROUP."
+fi
+
+for _stale_wal in "${DATA_DIR}"/*.db-wal "${DATA_DIR}"/*.db-shm "${DATA_DIR}"/*.sqlite-wal "${DATA_DIR}"/*.sqlite-shm "${DATA_DIR}"/*.sqlite3-wal "${DATA_DIR}"/*.sqlite3-shm; do
+  [[ -e "$_stale_wal" ]] && rm -f "$_stale_wal" || true
+done
+
+if [[ -n "$TARGET_OWNER" ]]; then
+  chown -R "$TARGET_OWNER" "$STAGE_DIR" || die "Kunde inte sätta ägarskap (${TARGET_OWNER}) i staging."
+fi
 cp -a "${STAGE_DIR}/." "${DATA_DIR}/" || die "Aktivering från staging misslyckades; säkerhetskopior finns i ${SAFETY}."
+
+probe_db_service_rw() {
+  local db="$1" py_bin magic
+  magic="$(head -c 15 "$db" 2>/dev/null || true)"
+  [[ "$magic" == "SQLite format 3" ]] || return 0
+  py_bin="$(_resolve_py)"
+  [[ -n "$py_bin" ]] || return 0
+  local probe_py='
+import os, sqlite3, sys
+p = sys.argv[1]
+conn = sqlite3.connect(p, timeout=10)
+try:
+    conn.executescript("BEGIN IMMEDIATE; CREATE TEMP TABLE _azom_restore_probe(x INTEGER); ROLLBACK;")
+    res = conn.execute("PRAGMA integrity_check").fetchone()
+    if not res or res[0] != "ok":
+        raise RuntimeError(f"integrity_check={res}")
+finally:
+    conn.close()
+'
+  if [[ "$(id -u)" -eq 0 && -n "$TARGET_USER" && "$TARGET_USER" != "root" && "$TARGET_USER" != "0" ]] && command -v runuser >/dev/null 2>&1; then
+    if [[ "$TARGET_USER" =~ ^[0-9]+$ ]]; then
+      TARGET_USER="$(id -nu "$TARGET_USER" 2>/dev/null || true)"
+    fi
+    if [[ -n "$TARGET_USER" && "$TARGET_USER" != "root" ]]; then
+      runuser -u "$TARGET_USER" -- "$py_bin" -c "$probe_py" "$db" \
+        || die "Återställd databas ${db} är inte läs-/skrivbar som tjänsteanvändaren ${TARGET_USER}."
+      return 0
+    fi
+  fi
+  "$py_bin" -c "$probe_py" "$db" \
+    || die "Återställd databas ${db} klarade inte läs-/skrivkontroll (BEGIN IMMEDIATE + ROLLBACK)."
+}
 
 log "Återställer databaser"
 for db in "${DBS[@]}"; do
   name="$(basename "$db")"
   rm -f "${DATA_DIR}/${name}-wal" "${DATA_DIR}/${name}-shm"
   cp "$db" "${DATA_DIR}/${name}.restoring"
+  chmod 0640 "${DATA_DIR}/${name}.restoring" 2>/dev/null || chmod 0600 "${DATA_DIR}/${name}.restoring" 2>/dev/null || true
+  if [[ -n "$TARGET_OWNER" ]]; then
+    chown "$TARGET_OWNER" "${DATA_DIR}/${name}.restoring" || die "Kunde inte sätta ägarskap (${TARGET_OWNER}) på ${DATA_DIR}/${name}.restoring."
+  fi
   mv -f "${DATA_DIR}/${name}.restoring" "${DATA_DIR}/${name}"
   verify_db "${DATA_DIR}/${name}"
+  probe_db_service_rw "${DATA_DIR}/${name}"
 done
+if [[ -n "$TARGET_OWNER" ]]; then
+  chown -R "$TARGET_OWNER" "$SAFETY" 2>/dev/null || true
+fi
 
 log "Återställning klar. Starta tjänsterna manuellt och verifiera (/ready, ops status). Säkerhetskopia: ${SAFETY}"

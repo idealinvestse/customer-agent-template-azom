@@ -111,8 +111,13 @@ def support_kpis_last_days(
     path = Path(tel.path)
     cutoff = (now or datetime.now(UTC)) - timedelta(days=max(1, int(days)))
     tta: list[float] = []
+    response_since_inbound: list[float] = []
+    active_handling: list[float] = []
+    queue_wait: list[float] = []
     edit_on_reply: list[float] = []
+    edit_on_reply_case_ids: list[str] = []
     edit_on_save: list[float] = []
+    save_edit_by_case: dict[str, list[float]] = {}
     n_replied = 0
     n_suggest_meta = 0
 
@@ -133,20 +138,28 @@ def support_kpis_last_days(
                 meta = ev.get("meta") or {}
                 if not isinstance(meta, dict):
                     meta = {}
+                cid = str(ev.get("case_id") or meta.get("case_id") or "").strip()
                 if action == "case_replied":
                     n_replied += 1
-                    if meta.get("time_to_approve_sec") is not None:
-                        try:
-                            val = float(meta["time_to_approve_sec"])
-                            if math.isfinite(val):
-                                tta.append(val)
-                        except (TypeError, ValueError):
-                            pass
+                    for key, bucket in (
+                        ("time_to_approve_sec", tta),
+                        ("response_time_since_inbound_sec", response_since_inbound),
+                        ("active_handling_sec", active_handling),
+                        ("queue_wait_sec", queue_wait),
+                    ):
+                        if meta.get(key) is not None:
+                            try:
+                                val = float(meta[key])
+                                if math.isfinite(val):
+                                    bucket.append(val)
+                            except (TypeError, ValueError):
+                                pass
                     if meta.get("draft_edit_distance") is not None:
                         try:
                             val = float(meta["draft_edit_distance"])
                             if math.isfinite(val):
                                 edit_on_reply.append(val)
+                                edit_on_reply_case_ids.append(cid)
                         except (TypeError, ValueError):
                             pass
                     if meta.get("suggest_approve") or meta.get("suggested"):
@@ -157,11 +170,28 @@ def support_kpis_last_days(
                             val = float(meta["draft_edit_distance"])
                             if math.isfinite(val):
                                 edit_on_save.append(val)
+                                if cid:
+                                    save_edit_by_case.setdefault(cid, []).append(val)
                         except (TypeError, ValueError):
                             pass
 
+    # For legacy events without initial_draft, a save-before-approve left reply=0.0;
+    # fall back per case_id to saved edit distances when reply recorded 0.0.
+    effective_reply_edits: list[float] = []
+    for val, cid in zip(edit_on_reply, edit_on_reply_case_ids, strict=False):
+        if val == 0.0 and cid and cid in save_edit_by_case:
+            saved_vals = [v for v in save_edit_by_case[cid] if v > 0.0]
+            effective_reply_edits.append(max(saved_vals) if saved_vals else val)
+        else:
+            effective_reply_edits.append(val)
+
     median_tta = _median(tta)
-    mean_edit = _mean(edit_on_reply) if edit_on_reply else _mean(edit_on_save)
+    median_resp = _median(response_since_inbound)
+    median_active = _median(active_handling)
+    median_wait = _median(queue_wait)
+    edit_series = effective_reply_edits if effective_reply_edits else edit_on_save
+    mean_edit = _mean(edit_series)
+    edited_count = sum(1 for v in effective_reply_edits if v > 0.0)
     return {
         "ok": True,
         "days": int(days),
@@ -170,8 +200,23 @@ def support_kpis_last_days(
         "median_time_to_approve_sec": (
             round(median_tta, 2) if median_tta is not None else None
         ),
+        "median_response_time_since_inbound_sec": (
+            round(median_resp, 2) if median_resp is not None else None
+        ),
+        "median_active_handling_sec": (
+            round(median_active, 2) if median_active is not None else None
+        ),
+        "median_queue_wait_sec": (
+            round(median_wait, 2) if median_wait is not None else None
+        ),
+        "n_active_handling_samples": len(active_handling),
         "mean_draft_edit_distance": (
             round(mean_edit, 4) if mean_edit is not None else None
+        ),
+        "edit_rate": (
+            round(edited_count / len(effective_reply_edits), 4)
+            if effective_reply_edits
+            else None
         ),
         "n_draft_saves_with_edit": len(edit_on_save),
         "n_replied_with_suggest_meta": n_suggest_meta,

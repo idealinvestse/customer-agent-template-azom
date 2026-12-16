@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import logging
 import re
+import secrets
 import sys
 import time
 import uuid
@@ -40,7 +41,11 @@ from ecom_ops.bot.quick_replies import (
 )
 from ecom_ops.bot.recovery import FOOTER_UNKNOWN_CALLBACK, with_recovery
 from ecom_ops.bot.reply import (
+    ActionButton,
+    ActionMarkup,
     BotReply,
+    _clip_utf8_bytes,
+    actions_to_telegram_markup,
     as_reply,
     bot_reply,
     order_status_confirm_actions,
@@ -71,7 +76,7 @@ log = logging.getLogger(__name__)
 _FILE_PLAN_ID = re.compile(r"fe-[a-f0-9]{12}")
 _REVIEW_PLAN_ID = re.compile(r"wr-[a-f0-9]{12}")
 _BOUND_LEGACY_CALLBACK_RE = re.compile(
-    r"^(?:order:set:([^:]+):[^:]+|cases:approve:([^:]+)|product:desc:([^:]+):[01])$",
+    r"^(?:order:set:([^:]+):[^:]+(?::[0-9a-f]{12})?|cases:approve:([^:]+)(?::[0-9a-f]{12})?|product:desc:([^:]+):[01](?::[0-9a-f]{12})?)$",
     re.I,
 )
 _PROPOSAL_YES_RE = re.compile(r"^proposal:yes:(pr-[0-9a-f]{12})$", re.I)
@@ -243,7 +248,7 @@ class CallbacksMixin:
         actor: str | None = None,
         domain: str | None = None,
     ) -> BotReply:
-        """Bind legacy action callbacks in ``proposal_store`` with actor, domain, and expiry."""
+        """Bind action callbacks with per-render tokens to actor, channel, domain, target, and hash."""
         if self.proposal_store is None or not hasattr(
             self.proposal_store, "bind_callback_proposal"
         ):
@@ -272,67 +277,150 @@ class CallbacksMixin:
         pinned_domain = (
             domain if domain is not None else self._session_market(chat_id)
         )
+        reply_meta = getattr(reply, "meta", None)
+        allow_case_approve = not (
+            isinstance(reply_meta, dict) and reply_meta.get("allow_case_approve") is False
+        )
+        new_rows: list[list[ActionButton]] = []
+        changed = False
         for row in actions.rows:
+            new_row: list[ActionButton] = []
             for btn in row:
                 cb_data = str(btn.payload or "").strip()
                 if not cb_data:
+                    new_row.append(btn)
                     continue
                 match = bound_re.fullmatch(cb_data)
                 if not match:
+                    new_row.append(btn)
                     continue
+                parts = cb_data.split(":")
+                cb_lower = cb_data.lower()
+                if cb_lower.startswith("cases:approve:") and not allow_case_approve:
+                    changed = True
+                    continue
+                tok = secrets.token_hex(6)
                 target_id = next((g for g in match.groups() if g), "")
+                tokenized_cb = cb_data
+                sup_prefix: str | None = None
                 bound_payload: dict[str, Any] = {
-                    "callback": cb_data,
                     "domain": pinned_domain,
                     "target_id": target_id,
+                    "channel": str(getattr(self, "channel", "telegram") or "telegram"),
+                    "chat_id": str(chat_id),
                 }
-                if cb_data.lower().startswith("cases:approve:") and target_id:
-                    try:
-                        from ecom_ops.cases.store import CaseStore
+                if cb_lower.startswith("cases:approve:") and len(parts) >= 3:
+                    id8 = parts[2].strip()
+                    base_cb = f"cases:approve:{id8}"
+                    tokenized_cb = f"cases:approve:{id8}:{tok}"
+                    sup_prefix = f"cases:approve:{id8}:"
+                    bound_payload["base_callback"] = base_cb
+                    bound_payload["callback"] = tokenized_cb
+                    bound_payload["target_id"] = id8
+                    if target_id:
+                        try:
+                            from ecom_ops.bot.openclaw_commands import (
+                                MAX_CHAT_APPROVAL_DRAFT_CHARS,
+                            )
+                            from ecom_ops.cases.store import CaseStore
 
-                        cstore = CaseStore()
-                        case_obj = (
-                            cstore.resolve_id_prefix(target_id) or cstore.get(target_id)
-                        )
-                        if case_obj is not None and (case_obj.draft_reply or "").strip():
-                            target_id = case_obj.id
-                            bound_payload["target_id"] = case_obj.id
-                            bound_payload["case_id"] = case_obj.id
-                            snap = cstore.approval_snapshot(case_obj.id)
+                            cstore = CaseStore()
+                            case_obj = (
+                                cstore.resolve_id_prefix(target_id)
+                                or cstore.get(target_id)
+                            )
+                            draft_str = str(
+                                getattr(case_obj, "draft_reply", "") or ""
+                            )
                             if (
-                                snap is None
-                                or cstore.validate_approval_snapshot(
-                                    case_obj.id, actor=resolved_actor
-                                )
-                                != ""
+                                case_obj is not None
+                                and len(draft_str) > MAX_CHAT_APPROVAL_DRAFT_CHARS
                             ):
-                                snap = cstore.record_approval_snapshot(
-                                    case_obj.id,
-                                    actor=resolved_actor,
-                                    ttl_seconds=1800,
-                                )
-                            if snap:
-                                bound_payload["draft_sha256"] = snap["draft_sha256"]
-                                bound_payload["inbound_id"] = snap["inbound_id"]
-                                bound_payload["recipient"] = snap["recipient"]
-                                bound_payload["mailbox_id"] = snap["mailbox_id"]
-                                bound_payload["approval_nonce"] = snap["nonce"]
-                    except Exception as exc:
-                        log.debug(
-                            "Case snapshot binding skipped for %s (%s)",
-                            cb_data,
-                            type(exc).__name__,
-                        )
+                                changed = True
+                                continue
+                            if case_obj is not None and draft_str.strip():
+                                target_id = case_obj.id
+                                bound_payload["target_id"] = case_obj.id
+                                bound_payload["case_id"] = case_obj.id
+                                snap = cstore.approval_snapshot(case_obj.id)
+                                if (
+                                    snap is None
+                                    or cstore.validate_approval_snapshot(
+                                        case_obj.id, actor=resolved_actor
+                                    )
+                                    != ""
+                                ):
+                                    snap = cstore.record_approval_snapshot(
+                                        case_obj.id,
+                                        actor=resolved_actor,
+                                        ttl_seconds=1800,
+                                    )
+                                if snap:
+                                    bound_payload["draft_sha256"] = snap["draft_sha256"]
+                                    bound_payload["inbound_id"] = snap["inbound_id"]
+                                    bound_payload["recipient"] = snap["recipient"]
+                                    bound_payload["mailbox_id"] = snap["mailbox_id"]
+                                    bound_payload["approval_nonce"] = snap["nonce"]
+                        except Exception as exc:
+                            log.debug(
+                                "Case snapshot binding skipped for %s (%s)",
+                                cb_data,
+                                type(exc).__name__,
+                            )
+                elif cb_lower.startswith("order:set:") and len(parts) >= 4:
+                    oid = parts[2].strip()
+                    st = parts[3].strip()
+                    max_st_bytes = max(
+                        1, 64 - len(f"order:set:{oid}::{tok}".encode())
+                    )
+                    clipped_st = _clip_utf8_bytes(st, max_st_bytes)
+                    tokenized_cb = f"order:set:{oid}:{clipped_st}:{tok}"
+                    bound_payload["base_callback"] = f"order:set:{oid}:{st}"
+                    bound_payload["callback"] = tokenized_cb
+                    bound_payload["order_id"] = oid
+                    bound_payload["status"] = st
+                    bound_payload["target_id"] = oid
+                elif cb_lower.startswith("product:desc:") and len(parts) >= 4:
+                    pid = parts[2].strip()
+                    flag = parts[3].strip()
+                    tokenized_cb = f"product:desc:{pid}:{flag}:{tok}"
+                    bound_payload["base_callback"] = f"product:desc:{pid}:{flag}"
+                    bound_payload["callback"] = tokenized_cb
+                    bound_payload["product_id"] = pid
+                    bound_payload["publish"] = flag == "1"
+                    bound_payload["target_id"] = pid
+                else:
+                    bound_payload["callback"] = tokenized_cb
+
                 self.proposal_store.bind_callback_proposal(
                     chat_id,
-                    cb_data,
+                    tokenized_cb,
                     actor=resolved_actor,
                     domain=pinned_domain,
                     target_id=target_id,
                     payload=bound_payload,
                     ttl_seconds=1800,
+                    supersede_prefix=sup_prefix,
                 )
-        return reply
+                if tokenized_cb != cb_data:
+                    changed = True
+                new_row.append(ActionButton(label=btn.label, payload=tokenized_cb))
+            if new_row:
+                new_rows.append(new_row)
+        if not changed:
+            return reply
+        new_actions = ActionMarkup(rows=new_rows) if new_rows else None
+        new_markup = actions_to_telegram_markup(new_actions) if new_actions else None
+        reply_cls = _resolve_handler_attr("BotReply", BotReply, _ORIG_BOT_REPLY_CLS)
+        return reply_cls(
+            text=reply.text,
+            actions=new_actions,
+            reply_markup=new_markup,
+            needs_typing=getattr(reply, "needs_typing", False),
+            attachments=getattr(reply, "attachments", ()),
+            degraded_reason=getattr(reply, "degraded_reason", ""),
+            meta=dict(reply_meta or {}),
+        )
 
     def _consume_bound_legacy_callback(
         self,
@@ -348,7 +436,10 @@ class CallbacksMixin:
         ):
             return None, None
         status, bound = self.proposal_store.consume_callback_proposal(
-            chat_id, raw, actor=actor
+            chat_id,
+            raw,
+            actor=actor,
+            channel=str(getattr(self, "channel", "telegram") or "telegram"),
         )
         if status == "unbound":
             return (
@@ -375,6 +466,13 @@ class CallbacksMixin:
             return (
                 reply_cls(
                     text="Knappen tillhör en annan användare. Ingen ändring utfördes."
+                ),
+                None,
+            )
+        if status == "wrong_channel":
+            return (
+                reply_cls(
+                    text="Knappen tillhör en annan kanal. Ingen ändring utfördes."
                 ),
                 None,
             )
@@ -760,6 +858,11 @@ class CallbacksMixin:
             blocked = self._mutations_blocked_reply()
             if blocked:
                 return blocked
+            parts = raw.split(":")
+            if len(parts) < 3 or (self.proposal_store is not None and len(parts) < 4):
+                return reply_cls(
+                    text="Bekräftelsen saknar giltig versionsreferens. Öppna ärendet igen med /cases show."
+                )
             err_reply, bound = self._consume_bound_legacy_callback(
                 chat_id, raw, actor=actor
             )
@@ -769,15 +872,24 @@ class CallbacksMixin:
                 dict(bound.get("payload") or {}) if isinstance(bound, dict) else {}
             )
             pinned_target = str(bound_payload.get("target_id") or "").strip()
-            id8 = pinned_target or raw.split(":", 2)[2].strip()
+            id8 = pinned_target or parts[2].strip()
             from ecom_ops.bot.openclaw_commands import (
                 reset_pinned_case_approval,
                 set_pinned_case_approval,
             )
 
-            pin_token = set_pinned_case_approval(
-                bound_payload if bound_payload.get("draft_sha256") else None
-            )
+            pin_arg: dict[str, Any] | None = None
+            if bound is not None:
+                pin_arg = (
+                    bound_payload
+                    if bound_payload.get("draft_sha256")
+                    else {
+                        "case_id": bound_payload.get("case_id") or id8,
+                        "target_id": id8,
+                        "draft_sha256": "__unbound_draft__",
+                    }
+                )
+            pin_token = set_pinned_case_approval(pin_arg)
             try:
                 approve_reply = to_reply(
                     self._dispatch_oc_with_progress(
@@ -801,7 +913,7 @@ class CallbacksMixin:
             blocked = self._mutations_blocked_reply()
             if blocked:
                 return blocked
-            # order:set:{oid}:{status}
+            # order:set:{oid}:{status}[:{token}]
             parts = raw.split(":")
             if len(parts) >= 4:
                 err_reply, bound = self._consume_bound_legacy_callback(
@@ -809,12 +921,13 @@ class CallbacksMixin:
                 )
                 if err_reply is not None:
                     return err_reply
-                oid, status = parts[2], parts[3]
                 if isinstance(bound, dict):
-                    domain = bound.get("domain") or (
-                        (bound.get("payload") or {}).get("domain")
-                    )
+                    b_payload = dict(bound.get("payload") or {})
+                    oid = str(b_payload.get("order_id") or bound.get("target_id") or parts[2])
+                    status = str(b_payload.get("status") or parts[3])
+                    domain = bound.get("domain") or b_payload.get("domain")
                 else:
+                    oid, status = parts[2], parts[3]
                     domain = self._session_market(chat_id)
                 return self._exec_pending(
                     chat_id,
@@ -836,7 +949,7 @@ class CallbacksMixin:
             if blocked:
                 return blocked
             parts = raw.split(":")
-            # product:desc:{pid}:{publish_flag}
+            # product:desc:{pid}:{publish_flag}[:{token}]
             if len(parts) >= 4:
                 err_reply, bound = self._consume_bound_legacy_callback(
                     chat_id, raw, actor=actor
@@ -844,12 +957,20 @@ class CallbacksMixin:
                 if err_reply is not None:
                     return err_reply
                 pid, flag = parts[2], parts[3]
-                pinned_target = (
-                    str((bound.get("payload") or {}).get("target_id") or "").strip()
-                    if isinstance(bound, dict)
-                    else ""
-                )
-                resolved_pid = pinned_target or (pid if pid != "0" else "")
+                if isinstance(bound, dict):
+                    b_payload = dict(bound.get("payload") or {})
+                    pinned_target = str(b_payload.get("target_id") or "").strip()
+                    resolved_pid = pinned_target or (pid if pid != "0" else "")
+                    pinned_domain = bound.get("domain") or b_payload.get("domain")
+                    publish_flag = (
+                        bool(b_payload["publish"])
+                        if "publish" in b_payload
+                        else (flag == "1")
+                    )
+                else:
+                    resolved_pid = pid if pid != "0" else ""
+                    pinned_domain = self._session_market(chat_id)
+                    publish_flag = flag == "1"
                 wp_ctx = ((self.store.get(chat_id) or {}).get("session") or {}).get(
                     "wp_ops_context"
                 )
@@ -864,9 +985,9 @@ class CallbacksMixin:
                         kind="product_desc",
                         payload={
                             "product_id": resolved_pid if resolved_pid != "0" else "",
-                            "publish": flag == "1",
+                            "publish": publish_flag,
                             "language": "sv",
-                            "domain": self._session_market(chat_id),
+                            "domain": pinned_domain,
                             "site_id": ctx_site_id,
                         },
                     ),

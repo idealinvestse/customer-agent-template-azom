@@ -612,6 +612,7 @@ class ResearchStore:
                     cancel_requested INTEGER NOT NULL DEFAULT 0,
                     lease_owner TEXT,
                     lease_expires_at REAL,
+                    lease_version INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
                     completed_at REAL,
@@ -667,6 +668,10 @@ class ResearchStore:
                 conn.execute(
                     "ALTER TABLE research_jobs ADD COLUMN estimated_search_usd REAL NOT NULL DEFAULT 0.0"
                 )
+            if "lease_version" not in cols:
+                conn.execute(
+                    "ALTER TABLE research_jobs ADD COLUMN lease_version INTEGER NOT NULL DEFAULT 0"
+                )
             # Clean up any legacy orphaned child rows left by pre-FK or external writes.
             conn.execute(
                 "DELETE FROM research_events WHERE job_id NOT IN (SELECT id FROM research_jobs)"
@@ -705,6 +710,7 @@ class ResearchStore:
             status_message_id=row["status_message_id"],
             lease_owner=row["lease_owner"],
             lease_expires_at=_ts_to_iso(row["lease_expires_at"]),
+            lease_version=int(row["lease_version"] or 0) if "lease_version" in row.keys() else 0,
             current_round=int(row["rounds_completed"] or 0),
             queries_used=int(row["queries_used"] or 0),
             fetches_used=int(row["fetches_used"] or 0),
@@ -768,8 +774,10 @@ class ResearchStore:
         target_ref: str | None = None,
         visibility: str = "private",
         research_id: str | None = None,
+        claim_worker_id: str | None = None,
+        lease_s: int = 120,
     ) -> ResearchJob:
-        """Validate actor/target_ref RBAC and persist a new queued ``ResearchJob``."""
+        """Validate actor/target_ref RBAC and persist a new queued (or sync-claimed) ``ResearchJob``."""
         actor_obj = resolve_actor(actor)
         effective_ref = target_ref if target_ref is not None else spec.target_ref
         effective_ref = str(effective_ref).strip() if effective_ref else None
@@ -790,6 +798,10 @@ class ResearchStore:
         spec_dict["topic"] = clean_topic
         spec_dict["target_ref"] = effective_ref
         now = _now()
+        init_status = "planning" if claim_worker_id else "queued"
+        init_owner = str(claim_worker_id) if claim_worker_id else None
+        init_exp = (now + max(1, int(lease_s))) if claim_worker_id else None
+        init_ver = 1 if claim_worker_id else 0
 
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -798,20 +810,25 @@ class ResearchStore:
                 INSERT INTO research_jobs(
                     id, actor, channel, peer_id, status, profile_id, depth, topic,
                     spec_json, target_ref, visibility, pinned, cancel_requested,
+                    lease_owner, lease_expires_at, lease_version,
                     created_at, updated_at, delivery_state
-                ) VALUES(?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, 'pending')
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, 'pending')
                 """,
                 (
                     jid,
                     actor_obj.name,
                     str(channel or "")[:32],
                     str(peer_id or "")[:64],
+                    init_status,
                     str(spec.profile_id or "deep_general")[:64],
                     str(spec.depth or "standard")[:32],
                     clean_topic,
                     _json_dumps(spec_dict),
                     effective_ref,
                     vis,
+                    init_owner,
+                    init_exp,
+                    init_ver,
                     now,
                     now,
                 ),
@@ -825,6 +842,16 @@ class ResearchStore:
                 provenance="system",
                 created_at=now,
             )
+            if claim_worker_id:
+                self._insert_event(
+                    conn,
+                    jid,
+                    phase="planning",
+                    message="Claimed by runner",
+                    round_num=0,
+                    provenance="system",
+                    created_at=now,
+                )
             row = conn.execute("SELECT * FROM research_jobs WHERE id=?", (jid,)).fetchone()
             conn.commit()
         job = self._row_to_job(row)
@@ -913,7 +940,8 @@ class ResearchStore:
             conn.execute(
                 """
                 UPDATE research_jobs
-                SET status='queued', lease_owner=NULL, lease_expires_at=NULL, updated_at=?
+                SET status='queued', lease_owner=NULL, lease_expires_at=NULL,
+                    lease_version = COALESCE(lease_version, 0) + 1, updated_at=?
                 WHERE id=?
                 """,
                 (now, jid),
@@ -1008,7 +1036,8 @@ class ResearchStore:
             changed = conn.execute(
                 """
                 UPDATE research_jobs
-                SET status='planning', lease_owner=?, lease_expires_at=?, updated_at=?
+                SET status='planning', lease_owner=?, lease_expires_at=?,
+                    lease_version = COALESCE(lease_version, 0) + 1, updated_at=?
                 WHERE id=? AND status='queued' AND cancel_requested=0
                 """,
                 (str(worker_id), lease_until, now, job_id),
@@ -1030,20 +1059,120 @@ class ResearchStore:
             conn.commit()
         return self._row_to_job(claimed)
 
-    def heartbeat(self, job_id: str, worker_id: str, lease_s: int = 120) -> bool:
-        """Extend the active lease for ``job_id`` owned by ``worker_id``."""
+    def claim_job(
+        self,
+        job_id: str,
+        worker_id: str,
+        lease_s: int = 120,
+    ) -> ResearchJob | None:
+        """Atomically claim or fence-renew a specific job unless actively leased by another worker."""
+        now = _now()
+        lease_until = now + max(1, int(lease_s))
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM research_jobs WHERE id=?", (job_id,)).fetchone()
+            if row is None:
+                conn.commit()
+                return None
+            status_now = str(row["status"] or "")
+            if status_now in _TERMINAL_STATUSES or int(row["cancel_requested"] or 0) == 1:
+                conn.commit()
+                return None
+            cur_owner = str(row["lease_owner"] or "")
+            cur_exp = row["lease_expires_at"]
+            is_expired = (cur_exp is None) or (float(cur_exp) <= now)
+            if status_now == "queued":
+                can_claim = True
+            elif status_now in _ACTIVE_STATUSES:
+                can_claim = (cur_owner == str(worker_id)) or (not cur_owner) or is_expired
+            else:
+                can_claim = False
+            if not can_claim:
+                conn.commit()
+                return None
+            next_status = "planning" if status_now == "queued" else status_now
+            prev_ver = int(row["lease_version"] or 0) if "lease_version" in row.keys() else 0
+            changed = conn.execute(
+                """
+                UPDATE research_jobs
+                SET status=?, lease_owner=?, lease_expires_at=?,
+                    lease_version = COALESCE(lease_version, 0) + 1, updated_at=?
+                WHERE id=? AND COALESCE(lease_version, 0) = ?
+                """,
+                (next_status, str(worker_id), lease_until, now, job_id, prev_ver),
+            ).rowcount
+            if changed != 1:
+                conn.rollback()
+                return None
+            if status_now == "queued":
+                self._insert_event(
+                    conn,
+                    job_id,
+                    phase="planning",
+                    message="Claimed by worker",
+                    round_num=0,
+                    provenance="system",
+                    created_at=now,
+                )
+            elif cur_owner != str(worker_id) and is_expired:
+                self._insert_event(
+                    conn,
+                    job_id,
+                    phase="recovered",
+                    message="Recovered expired lease",
+                    round_num=int(row["rounds_completed"] or 0),
+                    provenance="system",
+                    created_at=now,
+                )
+            claimed = conn.execute("SELECT * FROM research_jobs WHERE id=?", (job_id,)).fetchone()
+            conn.commit()
+        return self._row_to_job(claimed)
+
+    def is_lease_owner(
+        self,
+        job_id: str,
+        worker_id: str,
+        *,
+        lease_version: int | None = None,
+    ) -> bool:
+        """Return True iff ``worker_id`` (and optional ``lease_version``) owns an active lease."""
+        now = _now()
+        active_marks = ",".join("?" for _ in _ACTIVE_STATUSES)
+        where = f"id=? AND lease_owner=? AND status IN ({active_marks}) AND (lease_expires_at IS NULL OR lease_expires_at > ?)"
+        params: list[Any] = [job_id, str(worker_id), *_ACTIVE_STATUSES, now]
+        if lease_version is not None:
+            where += " AND COALESCE(lease_version, 0) = ?"
+            params.append(int(lease_version))
+        with self._connection() as conn:
+            row = conn.execute(f"SELECT 1 FROM research_jobs WHERE {where}", params).fetchone()
+        return row is not None
+
+    def heartbeat(
+        self,
+        job_id: str,
+        worker_id: str,
+        lease_s: int = 120,
+        *,
+        lease_version: int | None = None,
+    ) -> bool:
+        """Extend the active lease for ``job_id`` owned by ``worker_id`` (and optional ``lease_version``)."""
         now = _now()
         lease_until = now + max(1, int(lease_s))
         active_marks = ",".join("?" for _ in _ACTIVE_STATUSES)
+        where = f"id=? AND lease_owner=? AND status IN ({active_marks}) AND (lease_expires_at IS NULL OR lease_expires_at > ?)"
+        params: list[Any] = [lease_until, now, job_id, str(worker_id), *_ACTIVE_STATUSES, now]
+        if lease_version is not None:
+            where += " AND COALESCE(lease_version, 0) = ?"
+            params.append(int(lease_version))
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             cur = conn.execute(
                 f"""
                 UPDATE research_jobs
                 SET lease_expires_at=?, updated_at=?
-                WHERE id=? AND lease_owner=? AND status IN ({active_marks})
+                WHERE {where}
                 """,
-                (lease_until, now, job_id, str(worker_id), *_ACTIVE_STATUSES),
+                params,
             )
             ok = cur.rowcount == 1
             conn.commit()
@@ -1071,6 +1200,7 @@ class ResearchStore:
         delivery_state: str | None = None,
         status_message_id: str | None = None,
         worker_id: str | None = None,
+        lease_version: int | None = None,
     ) -> bool:
         """Update job phase/counters cleanly without overwriting terminal status."""
         assignments: list[str] = ["updated_at=?"]
@@ -1113,6 +1243,9 @@ class ResearchStore:
             if worker_id is not None:
                 where_clauses.append("lease_owner=?")
                 params.append(str(worker_id))
+            if lease_version is not None:
+                where_clauses.append("COALESCE(lease_version, 0)=?")
+                params.append(int(lease_version))
 
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1140,6 +1273,7 @@ class ResearchStore:
         error_code: str | None = None,
         error_message: str | None = None,
         worker_id: str | None = None,
+        lease_version: int | None = None,
     ) -> ResearchJob | None:
         """Persist completion state and write sanitized artifacts atomically."""
         now = _now()
@@ -1162,6 +1296,11 @@ class ResearchStore:
                 conn.commit()
                 return self._row_to_job(row)
             if worker_id is not None and str(row["lease_owner"] or "") != str(worker_id):
+                conn.commit()
+                return self._row_to_job(row)
+            if lease_version is not None and (
+                int(row["lease_version"] or 0) if "lease_version" in row.keys() else 0
+            ) != int(lease_version):
                 conn.commit()
                 return self._row_to_job(row)
             if int(row["cancel_requested"] or 0) == 1 and target_status != "cancelled":

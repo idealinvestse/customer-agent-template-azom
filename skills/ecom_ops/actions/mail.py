@@ -91,6 +91,7 @@ class MailService:
         body: str,
         cc: str | list[str] | None = None,
         html_body: str | None = None,
+        from_addr: str | None = None,
         site: str = "azom",
         actor: Actor | str | None = None,
         required_permission: Permission | None = None,
@@ -114,6 +115,7 @@ class MailService:
                     body=body,
                     cc=cc,
                     html_body=html_body,
+                    from_addr=from_addr,
                     in_reply_to=in_reply_to,
                     references_header=references_header,
                 )

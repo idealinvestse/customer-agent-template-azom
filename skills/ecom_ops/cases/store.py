@@ -19,7 +19,7 @@ from typing import Any
 from ecom_ops.profile import DEFAULT_VIEWER, load_profile
 
 # Bump when adding breaking schema changes; _migrate() applies steps in order.
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 
 def _default_db_path() -> Path:
@@ -104,6 +104,10 @@ class Case:
     # NULL = not observed under null-send; bool = last shadow FU9 decision
     shadow_eligible: bool | None = None
     shadow_deny_reason: str | None = None
+    initial_draft: str | None = None
+    latest_inbound_at: str | None = None
+    first_viewed_at: str | None = None
+    first_edited_at: str | None = None
 
     def shadow_hint(self) -> str | None:
         """Jonatan-facing muted badge text, or None if never observed."""
@@ -153,6 +157,10 @@ class Case:
             "draft_regenerated_at": self.draft_regenerated_at,
             "shadow_eligible": self.shadow_eligible,
             "shadow_deny_reason": self.shadow_deny_reason,
+            "initial_draft": self.initial_draft,
+            "latest_inbound_at": self.latest_inbound_at,
+            "first_viewed_at": self.first_viewed_at,
+            "first_edited_at": self.first_edited_at,
         }
 
 
@@ -336,6 +344,10 @@ class CaseStore:
         if current < 8:
             self._migrate_v8_drop_message_id_unique(conn)
             self._record_version(conn, 8)
+            current = 8
+        if current < 9:
+            self._migrate_v9_kpi_lifecycle(conn)
+            self._record_version(conn, 9)
 
     def _migrate_columns(self, conn: sqlite3.Connection) -> None:
         case_cols = {r[1] for r in conn.execute("PRAGMA table_info(cases)").fetchall()}
@@ -514,6 +526,28 @@ class CaseStore:
             conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_cases_dedupe_key ON cases(dedupe_key)"
             )
+
+    def _migrate_v9_kpi_lifecycle(self, conn: sqlite3.Connection) -> None:
+        """Add initial_draft, latest_inbound_at, first_viewed_at, first_edited_at KPI fields."""
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(cases)").fetchall()}
+        alters: list[str] = []
+        for col in (
+            "initial_draft",
+            "latest_inbound_at",
+            "first_viewed_at",
+            "first_edited_at",
+        ):
+            if col not in cols:
+                alters.append(f"ALTER TABLE cases ADD COLUMN {col} TEXT")
+        for sql in alters:
+            conn.execute(sql)
+        conn.execute(
+            "UPDATE cases SET latest_inbound_at = created_at WHERE latest_inbound_at IS NULL"
+        )
+        conn.execute(
+            "UPDATE cases SET initial_draft = COALESCE(draft_before_regen, draft_reply) "
+            "WHERE initial_draft IS NULL AND (draft_before_regen IS NOT NULL OR draft_reply IS NOT NULL)"
+        )
 
     def find_by_message_id(
         self, message_id: str, *, mailbox_id: str | None = None
@@ -865,6 +899,8 @@ class CaseStore:
             classify_confidence=classify_confidence,
             classify_method=classify_method,
             suggest_approve=bool(suggest_approve),
+            initial_draft=draft_reply,
+            latest_inbound_at=now,
         )
         msg_id = str(uuid.uuid4())
         try:
@@ -897,8 +933,9 @@ class CaseStore:
                     id, mailbox_id, subject, from_addr, category, status,
                     order_id, draft_reply, message_id, site, market, language,
                     created_at, updated_at, escalation_id, priority, assignee,
-                    classify_confidence, classify_method, suggest_approve, dedupe_key
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    classify_confidence, classify_method, suggest_approve, dedupe_key,
+                    initial_draft, latest_inbound_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     case.id,
@@ -922,6 +959,8 @@ class CaseStore:
                     case.classify_method,
                     1 if case.suggest_approve else 0,
                     scoped_dedupe_key(case.mailbox_id, case.message_id),
+                    case.initial_draft,
+                    case.latest_inbound_at or case.created_at,
                 ),
             )
             conn.execute(
@@ -987,8 +1026,13 @@ class CaseStore:
                     references_header,
                 ),
             )
-            sets = ["updated_at = ?"]
-            params: list[Any] = [now]
+            sets = [
+                "updated_at = ?",
+                "latest_inbound_at = ?",
+                "first_viewed_at = NULL",
+                "first_edited_at = NULL",
+            ]
+            params: list[Any] = [now, now]
             # Any new inbound mail invalidates a previously shown approval.
             sets.append(
                 "approval_draft_sha256 = NULL, approval_actor = NULL, approval_expires_at = NULL,"
@@ -999,6 +1043,8 @@ class CaseStore:
             sets.append("status = CASE WHEN status = 'replied' THEN 'open' ELSE status END")
             if draft_reply is not None:
                 sets.append("draft_reply = ?")
+                params.append(draft_reply)
+                sets.append("initial_draft = ?")
                 params.append(draft_reply)
             if category is not None:
                 sets.append("category = ?")
@@ -1030,15 +1076,35 @@ class CaseStore:
             conn.execute(
                 """
                 UPDATE cases SET draft_reply = ?, updated_at = ?,
+                    initial_draft = COALESCE(initial_draft, ?),
                     approval_draft_sha256 = NULL, approval_actor = NULL,
                     approval_expires_at = NULL, approval_nonce = NULL,
                     approval_inbound_id = NULL, approval_recipient = NULL,
                     approval_mailbox = NULL
                 WHERE id = ?
                 """,
-                (draft, _now(), case_id),
+                (draft, _now(), draft, case_id),
             )
         return self.get(case_id)
+
+    def mark_viewed(self, case_id: str) -> Case | None:
+        """Record first operator inspection time for the current inbound cycle (without changing updated_at)."""
+        now = _now()
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE cases SET first_viewed_at = ? WHERE id = ? AND first_viewed_at IS NULL",
+                (now, case_id),
+            )
+        return self.get(case_id)
+
+    def mark_first_edited(self, case_id: str) -> None:
+        """Record first human edit time for the current inbound cycle."""
+        now = _now()
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE cases SET first_edited_at = ? WHERE id = ? AND first_edited_at IS NULL",
+                (now, case_id),
+            )
 
     def set_suggest_approve(self, case_id: str, value: bool) -> Case | None:
         with self._conn() as conn:
@@ -1516,7 +1582,8 @@ class CaseStore:
         if not jobs_path.is_file():
             return False
         id8 = str(case_id)[:8]
-        callback_pattern = f'%"data":"cases:approve:{id8}"%'
+        callback_exact = f'%"data":"cases:approve:{id8}"%'
+        callback_token = f'%"data":"cases:approve:{id8}:%'
         command_pattern = f'%"text":"/cases approve {id8}%'
         try:
             with contextlib.closing(sqlite3.connect(jobs_path, timeout=0.5)) as jobs:
@@ -1525,8 +1592,8 @@ class CaseStore:
                         "SELECT 1 FROM bot_jobs WHERE side_effect_started=1 "
                         "AND (state IN ('running','needs_reconciliation') "
                         "OR (state='reconciled' AND reconciliation_outcome='done')) "
-                        "AND (payload_json LIKE ? OR payload_json LIKE ?) LIMIT 1",
-                        (callback_pattern, command_pattern),
+                        "AND (payload_json LIKE ? OR payload_json LIKE ? OR payload_json LIKE ?) LIMIT 1",
+                        (callback_exact, callback_token, command_pattern),
                     ).fetchone()
             return row is not None
         except sqlite3.Error:
@@ -1641,6 +1708,26 @@ class CaseStore:
             shadow_deny_reason=(
                 str(row["shadow_deny_reason"])
                 if "shadow_deny_reason" in keys and row["shadow_deny_reason"]
+                else None
+            ),
+            initial_draft=(
+                str(row["initial_draft"])
+                if "initial_draft" in keys and row["initial_draft"] is not None
+                else None
+            ),
+            latest_inbound_at=(
+                str(row["latest_inbound_at"])
+                if "latest_inbound_at" in keys and row["latest_inbound_at"]
+                else None
+            ),
+            first_viewed_at=(
+                str(row["first_viewed_at"])
+                if "first_viewed_at" in keys and row["first_viewed_at"]
+                else None
+            ),
+            first_edited_at=(
+                str(row["first_edited_at"])
+                if "first_edited_at" in keys and row["first_edited_at"]
                 else None
             ),
         )

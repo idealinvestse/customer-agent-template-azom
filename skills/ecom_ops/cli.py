@@ -1918,10 +1918,12 @@ def _run_cli_command(
                 return 1
             msgs = [m.to_dict() for m in case_svc.store.messages(args.case_id)]
             snap = None
-            if case.status in ("open", "escalated") and (case.draft_reply or "").strip():
-                snap = case_svc.store.record_approval_snapshot(
-                    case.id, actor=str(args.actor or "")
-                )
+            if case.status in ("open", "escalated"):
+                case_svc.store.mark_viewed(case.id)
+                if (case.draft_reply or "").strip():
+                    snap = case_svc.store.record_approval_snapshot(
+                        case.id, actor=str(args.actor or "")
+                    )
             print(
                 json.dumps(
                     {
@@ -2841,6 +2843,9 @@ def _run_cli_command(
         rcmd = args.research_command
         try:
             if rcmd == "start":
+                import secrets as _secrets
+
+                sync_wid = f"cli-sync-{_secrets.token_hex(4)}" if args.wait else None
                 job = svc.start_research(
                     args.topic,
                     actor=args.actor,
@@ -2850,6 +2855,7 @@ def _run_cli_command(
                     country=args.market,
                     target_ref=args.target_ref,
                     start_worker=False,
+                    claim_worker_id=sync_wid,
                 )
                 if args.wait:
                     import ecom_ops.bot.progress_events  # noqa: F401  # break bot<->research cycle
@@ -2861,7 +2867,11 @@ def _run_cli_command(
                         fetcher=svc.fetcher,
                         telemetry=svc.telemetry,
                     )
-                    job = engine.run_job(job.research_id)
+                    job = engine.run_job(
+                        job.research_id,
+                        worker_id=sync_wid,
+                        lease_version=job.lease_version,
+                    )
                     brief_res = svc.get_brief(job.research_id, actor=args.actor)
                     return _print(
                         {

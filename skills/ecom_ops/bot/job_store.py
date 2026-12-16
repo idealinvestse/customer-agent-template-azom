@@ -2166,6 +2166,7 @@ class TelegramJobStore:
         target_id: str | None = None,
         payload: dict[str, Any] | None = None,
         ttl_seconds: int = 1800,
+        supersede_prefix: str | None = None,
     ) -> dict[str, Any]:
         """Bind a legacy callback key to pinned ``(actor, domain, target_id, expiry)``."""
         key = str(callback_key or "").strip()
@@ -2178,13 +2179,21 @@ class TelegramJobStore:
             bound_payload["domain"] = str(domain)
         if target_id:
             bound_payload["target_id"] = str(target_id)
+        sup_pref = str(supersede_prefix or "").strip()
         with self._connection() as conn:
             self._begin(conn)
-            conn.execute(
-                "UPDATE bot_proposals SET state='superseded', consumed_at=? "
-                "WHERE chat_id=? AND callback_key=? AND state='open'",
-                (now, str(chat_id), key),
-            )
+            if sup_pref:
+                conn.execute(
+                    "UPDATE bot_proposals SET state='superseded', consumed_at=? "
+                    "WHERE chat_id=? AND state='open' AND (callback_key=? OR callback_key LIKE ?)",
+                    (now, str(chat_id), key, f"{sup_pref}%"),
+                )
+            else:
+                conn.execute(
+                    "UPDATE bot_proposals SET state='superseded', consumed_at=? "
+                    "WHERE chat_id=? AND callback_key=? AND state='open'",
+                    (now, str(chat_id), key),
+                )
             conn.execute(
                 "INSERT INTO bot_proposals("
                 "proposal_id,chat_id,task_id,kind,payload_json,domain,site_id,state,created_at,expires_at,callback_key"
@@ -2215,6 +2224,7 @@ class TelegramJobStore:
         callback_key: str,
         *,
         actor: str,
+        channel: str | None = None,
     ) -> tuple[str, dict[str, Any] | None]:
         """Atomically verify and consume a bound callback proposal if present."""
         key = str(callback_key or "").strip()
@@ -2242,6 +2252,10 @@ class TelegramJobStore:
                 conn.commit()
                 return "expired", None
             payload_dict = _decode_json(row["payload_json"], {})
+            bound_channel = str(payload_dict.get("channel") or "").strip().lower()
+            if channel and bound_channel and bound_channel != str(channel).strip().lower():
+                conn.commit()
+                return "wrong_channel", None
             bound_actor = str(payload_dict.get("actor") or "").strip().lower()
             if bound_actor and bound_actor != actor.strip().lower():
                 conn.commit()

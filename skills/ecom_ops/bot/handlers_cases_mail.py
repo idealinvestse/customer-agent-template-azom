@@ -1091,7 +1091,15 @@ class CasesMailMixin:
                 }
                 if accepts_fn(chat_comp_fn, "profile_id"):
                     kwargs["profile_id"] = "chat_general"
-                synth_text, _cost = chat_comp_fn(synth_messages, **kwargs)
+                synth_text, synth_cost = chat_comp_fn(synth_messages, **kwargs)
+                if float(synth_cost or 0.0) > 0.0:
+                    tel.record(
+                        action="web_search_llm_synth",
+                        site="azom",
+                        cost_usd=float(synth_cost),
+                        actor=actor_obj.name,
+                        meta={"query_hash": res.get("query_hash", "")},
+                    )
                 clean_synth = sanitize_fn(synth_text or "", max_chars=2400)
                 if clean_synth:
                     src_lines = [

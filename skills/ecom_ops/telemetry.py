@@ -118,8 +118,8 @@ class Telemetry:
                 self._cost_cache = None
         return event
 
-    def sum_cost_usd(self) -> float:
-        """Return total cost. Uses a cached value keyed on file (mtime_ns, size) (P3.3)."""
+    def sum_live_cost_usd(self) -> float:
+        """Return total cost in the active JSONL file (cached on ``(mtime_ns, size)``)."""
         with _lock:
             target = self.path
             if target.is_symlink() or not target.is_file():
@@ -152,44 +152,56 @@ class Telemetry:
             self._cost_cache_path = target
             return total
 
+    def sum_cost_usd(self) -> float:
+        """Return cumulative cost across active JSONL + durable SQLite budget ledger."""
+        from ecom_ops.budget_ledger import BudgetLedger
+
+        live_total = self.sum_live_cost_usd()
+        ledger_total = BudgetLedger.for_telemetry_path(self.path).sum_openrouter()
+        return live_total + ledger_total
+
     def within_budget(self, cap_usd: float) -> bool:
         return self.sum_cost_usd() < cap_usd
 
     def sum_cost_usd_since(self, since_iso: str) -> float:
-        """Sum cost_usd for events with created_at >= since_iso."""
+        """Sum cost_usd for events with created_at >= since_iso (including archived ledger)."""
         with _lock:
             target = self.path
-            if target.is_symlink() or not target.is_file():
-                return 0.0
             total = 0.0
-            cutoff = since_iso
-            with target.open(encoding="utf-8") as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        ev = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    ts = str(ev.get("created_at") or "")
-                    if ts and ts < cutoff:
-                        continue
-                    try:
-                        val = float(ev.get("cost_usd", 0) or 0)
-                    except (TypeError, ValueError):
-                        continue
-                    if math.isfinite(val):
-                        total += val
-            return total
+            if not target.is_symlink() and target.is_file():
+                cutoff = since_iso
+                with target.open(encoding="utf-8") as fh:
+                    for line in fh:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            ev = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        ts = str(ev.get("created_at") or "")
+                        if ts and ts < cutoff:
+                            continue
+                        try:
+                            val = float(ev.get("cost_usd", 0) or 0)
+                        except (TypeError, ValueError):
+                            continue
+                        if math.isfinite(val):
+                            total += val
+        from ecom_ops.budget_ledger import BudgetLedger
+
+        return total + BudgetLedger.for_telemetry_path(self.path).sum_openrouter(
+            since_iso=since_iso
+        )
 
     def purge_old_events(self, *, retention_days: int | None = None) -> int:
-        """Remove events older than retention_days. Returns count removed (P7.2)."""
+        """Remove events older than retention_days after rolling spend into SQLite ledger (P7.2)."""
         days = int(retention_days if retention_days is not None else DEFAULT_RETENTION_DAYS)
         if days < 1 or not self.path.is_file():
             return 0
         cutoff = (datetime.now(UTC) - timedelta(days=days)).isoformat()
         retry_delays = (0.02, 0.04, 0.06, 0.08)
+        from ecom_ops.budget_ledger import BudgetLedger
         from ecom_ops.jsonl_lock import jsonl_file_lock
 
         with _lock, jsonl_file_lock(self.path):
@@ -197,6 +209,7 @@ class Telemetry:
             if target.is_symlink() or not target.is_file():
                 return 0
             kept: list[str] = []
+            removed_lines: list[str] = []
             removed = 0
             with target.open(encoding="utf-8") as fh:
                 for line in fh:
@@ -210,8 +223,11 @@ class Telemetry:
                     ts = str(ev.get("created_at") or "")
                     if ts < cutoff:
                         removed += 1
+                        removed_lines.append(s)
                         continue
                     kept.append(s)
+            if removed_lines:
+                BudgetLedger.for_telemetry_path(target).record_archived_events(removed_lines)
             tmp = target.with_name(
                 f"{target.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
             )
@@ -234,6 +250,8 @@ class Telemetry:
                 except OSError:
                     pass
                 self._cost_cache = None
+                self._cost_cache_stat = None
+                self._cost_cache_path = None
             finally:
                 if tmp.exists():
                     try:

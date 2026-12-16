@@ -944,12 +944,12 @@ def test_telemetry_cost_cache_invalidated_on_same_second_truncate_and_ignores_ba
     assert tel.sum_cost_usd() == pytest.approx(0.0)
 
 
-def test_runtime_env_refuses_symlink_and_preserves_45_protected_keys(
+def test_runtime_env_refuses_symlink_and_preserves_protected_keys(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     from ecom_ops.runtime_env import PROTECTED_OVERLAY_KEYS, apply_overlays
 
-    assert len(PROTECTED_OVERLAY_KEYS) == 45
+    assert len(PROTECTED_OVERLAY_KEYS) == 46
     for i18n_key in (
         "AZOM_WP_I18N_WRITE_ENABLED",
         "AZOM_WP_I18N_KILL",

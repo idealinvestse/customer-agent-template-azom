@@ -23,6 +23,7 @@ FORBIDDEN_EXPORT_KEYS = frozenset(
         "draft",
         "draft_reply",
         "draft_before_regen",
+        "initial_draft",
         "text",
         "message",
     }

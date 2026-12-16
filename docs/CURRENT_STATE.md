@@ -50,7 +50,7 @@
 | Model profiles | **12** task-scoped profiles (`prompts.yaml`: **10** prompts — incl. `i18n_translate_copy`, `i18n_translate_strings`, `i18n_qa_critic`) | `config/model_profiles.yaml`, `config/prompts.yaml` |
 | Web search / research profiles | **13** `SearchProfile`s (**5** providers in `default_route_order`) | `config/research.yaml`, `skills/ecom_ops/research/profiles.py` |
 | Companion Bridge (`azom-ops-bridge`) | **v2.3.0** (`schema_version: 2`, **55** REST route paths / **59** method handlers, **13** PHP files, `15` plugin files) + `azom-staging-guard` **v1.0.0** | `wordpress-plugin/azom-ops-bridge/`, `wordpress-plugin/azom-staging-guard/` |
-| `PROTECTED_OVERLAY_KEYS` | **45** process-env protected keys | `skills/ecom_ops/runtime_env.py` |
+| `PROTECTED_OVERLAY_KEYS` | **46** process-env protected keys | `skills/ecom_ops/runtime_env.py` |
 | Dashboard Flask routes | **170** total routes (**169** non-static) | `infrastructure/dashboard/` |
 | `bin/` / `systemd/` | **25** `bin/` scripts · **12** systemd units (`7` `.service`, `5` `.timer`) | `bin/`, `infrastructure/systemd/` |
 

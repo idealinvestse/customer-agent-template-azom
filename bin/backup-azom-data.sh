@@ -156,7 +156,7 @@ entry_sha256_of() {
 # SQLite's online backup API keeps each live database consistent under WAL writes.
 declare -a MANIFEST_DB_ENTRIES=()
 declare -a EXPECTED_DB_NAMES=()
-for database in cases telegram_jobs research_jobs messenger_jobs messenger_proposals wp_change_ledger seo_studio shop_intel market_sync i18n; do
+for database in cases telegram_jobs research_jobs messenger_jobs messenger_proposals wp_change_ledger seo_studio shop_intel market_sync i18n i18n_jobs wp_repair_memory budget_ledger; do
   case "$database" in
     cases)
       SOURCE_DB="${DATA_DIR}/cases.db"
@@ -198,6 +198,18 @@ for database in cases telegram_jobs research_jobs messenger_jobs messenger_propo
       SOURCE_DB="${DATA_DIR}/i18n.sqlite3"
       TARGET_DB="${BUILD_DIR}/i18n.sqlite3"
       ;;
+    i18n_jobs)
+      SOURCE_DB="${DATA_DIR}/i18n_jobs.sqlite3"
+      TARGET_DB="${BUILD_DIR}/i18n_jobs.sqlite3"
+      ;;
+    wp_repair_memory)
+      SOURCE_DB="${DATA_DIR}/wp_repair_memory.sqlite3"
+      TARGET_DB="${BUILD_DIR}/wp_repair_memory.sqlite3"
+      ;;
+    budget_ledger)
+      SOURCE_DB="${DATA_DIR}/budget_ledger.sqlite3"
+      TARGET_DB="${BUILD_DIR}/budget_ledger.sqlite3"
+      ;;
   esac
   if [[ -f "$SOURCE_DB" ]]; then
     log "Creating online SQLite backup of ${database}"
@@ -206,6 +218,19 @@ for database in cases telegram_jobs research_jobs messenger_jobs messenger_propo
     EXPECTED_DB_NAMES+=("${database}")
     MANIFEST_DB_ENTRIES+=("${database}|$(basename "$TARGET_DB")|$(stat -c%s "$TARGET_DB")|$(entry_sha256_of "$TARGET_DB")")
   fi
+done
+
+# Fail closed if an unregistered SQLite DB exists under DATA_DIR (would miss online backup / WAL consistency).
+for _found_db in "${DATA_DIR}"/*.db "${DATA_DIR}"/*.sqlite "${DATA_DIR}"/*.sqlite3; do
+  [[ -e "$_found_db" ]] || continue
+  _base_db="$(basename "$_found_db")"
+  case "$_base_db" in
+    cases.db|telegram_jobs.sqlite3|research_jobs.sqlite3|messenger_jobs.sqlite3|messenger_proposals.sqlite3|wp_change_ledger.sqlite3|seo_studio.sqlite3|shop_intel.sqlite3|market_sync.sqlite3|i18n.sqlite3|i18n_jobs.sqlite3|wp_repair_memory.sqlite3|budget_ledger.sqlite3|web_search_cache.sqlite3)
+      ;;
+    *)
+      die "Oregistrerad SQLite-databas i ${DATA_DIR}: ${_base_db}. Lägg till den i backup- och återställningsregistret."
+      ;;
+  esac
 done
 
 # --- 2) Tar agent state only; omit runtime databases copied above and libraries ---
@@ -270,6 +295,15 @@ tar -czf "$TARBALL" \
   --exclude="*/i18n.sqlite3" \
   --exclude="*/i18n.sqlite3-wal" \
   --exclude="*/i18n.sqlite3-shm" \
+  --exclude="*/i18n_jobs.sqlite3" \
+  --exclude="*/i18n_jobs.sqlite3-wal" \
+  --exclude="*/i18n_jobs.sqlite3-shm" \
+  --exclude="*/wp_repair_memory.sqlite3" \
+  --exclude="*/wp_repair_memory.sqlite3-wal" \
+  --exclude="*/wp_repair_memory.sqlite3-shm" \
+  --exclude="*/budget_ledger.sqlite3" \
+  --exclude="*/budget_ledger.sqlite3-wal" \
+  --exclude="*/budget_ledger.sqlite3-shm" \
   --exclude="*/web_search_cache.sqlite3*" \
   --exclude="*/model_oauth" \
   --exclude="*/model_oauth/*" \
@@ -327,6 +361,9 @@ sha256_of() {
   echo "shop_intel_db_bytes=$(stat -c%s "${BUILD_DIR}/shop_intel.sqlite3" 2>/dev/null || echo 0)"
   echo "market_sync_db_bytes=$(stat -c%s "${BUILD_DIR}/market_sync.sqlite3" 2>/dev/null || echo 0)"
   echo "i18n_db_bytes=$(stat -c%s "${BUILD_DIR}/i18n.sqlite3" 2>/dev/null || echo 0)"
+  echo "i18n_jobs_db_bytes=$(stat -c%s "${BUILD_DIR}/i18n_jobs.sqlite3" 2>/dev/null || echo 0)"
+  echo "wp_repair_memory_db_bytes=$(stat -c%s "${BUILD_DIR}/wp_repair_memory.sqlite3" 2>/dev/null || echo 0)"
+  echo "budget_ledger_db_bytes=$(stat -c%s "${BUILD_DIR}/budget_ledger.sqlite3" 2>/dev/null || echo 0)"
   echo "tarball_bytes=$(stat -c%s "$TARBALL" 2>/dev/null || echo 0)"
   echo "tarball_sha256=$(sha256_of "$TARBALL")"
   echo "outbox=${OUTBOX}"
@@ -355,6 +392,19 @@ tar -tzf "$ARCHIVE_PARTIAL" >/dev/null || die "tar -tzf misslyckades för outbox
 echo "$(sha256_of "$ARCHIVE_PARTIAL")  ${ARCHIVE_NAME}" > "$SIDECAR_PARTIAL"
 mv "$SIDECAR_PARTIAL" "${OUTBOX}/${ARCHIVE_NAME}.sha256" || die "Kunde inte publicera sidecar."
 mv "$ARCHIVE_PARTIAL" "${OUTBOX}/${ARCHIVE_NAME}" || die "Kunde inte publicera outbox-arkivet."
+if [[ "$(id -u)" -eq 0 ]]; then
+  _bak_owner=""
+  if [[ -n "${AZOM_SERVICE_USER:-}" ]]; then
+    _bak_owner="${AZOM_SERVICE_USER}:${AZOM_SERVICE_GROUP:-${AZOM_SERVICE_USER}}"
+  elif _data_ug="$(stat -c '%u:%g' "$DATA_DIR" 2>/dev/null)" && [[ "$_data_ug" != "0:0" ]]; then
+    _bak_owner="$_data_ug"
+  elif id -u azom >/dev/null 2>&1; then
+    _bak_owner="azom:azom"
+  fi
+  if [[ -n "$_bak_owner" ]]; then
+    chown -R "$_bak_owner" "$STAMP_DIR" "$OUTBOX" "${BACKUP_DIR}" 2>/dev/null || true
+  fi
+fi
 # Prune old outbox archives that have a sidecar (pick-up code may remove them earlier).
 while IFS= read -r old_archive; do
   [[ -f "${old_archive}.sha256" ]] || continue

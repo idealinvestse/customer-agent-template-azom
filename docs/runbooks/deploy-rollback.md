@@ -19,7 +19,7 @@
 **Gör:**
 - Kör alltid utan `--execute` först och läs utskriften.
 - Ta backup via `bin/backup-azom-data.sh` (deploy-skriptet gör det automatiskt och avbryter om den misslyckas).
-- Stoppa `azom-dashboard` och `azom-bot` innan restore.
+- Stoppa alla 12 tjänster och timers innan restore (se steg 4).
 
 **Gör inte:**
 - Rör aldrig `/opt/azom-agent/.env`. Skripten läser, kopierar och skriver det aldrig (`rsync --exclude=.env`).
@@ -89,17 +89,24 @@ Om ingen tidigare release fanns tas `current` bort och skriptet ber om manuell �
 ## 4. Restore av Azom-data
 
 ```bash
-# cwd: /opt/azom-agent · tjänsterna stoppade
-sudo systemctl stop azom-dashboard azom-bot
+# cwd: /opt/azom-agent · alla 12 tjänster/timers stoppade
+sudo systemctl stop azom-dashboard azom-bot \
+  azom-cases-poll.timer azom-cases-poll.service \
+  azom-retention-purge.timer azom-retention-purge.service \
+  azom-shop-intel.timer azom-shop-intel.service \
+  azom-daily-brief.timer azom-daily-brief.service \
+  azom-backup.timer azom-backup.service
 bash bin/restore-azom-data.sh --backup /var/lib/azom/backups/<ts>
 # expect: "DRY-RUN: backupen är verifierad ..." (manifest, sha256, tar -tzf, integrity_check OK)
 
-sudo bash bin/restore-azom-data.sh --backup /var/lib/azom/backups/<ts> --execute
-# expect: "Återställning klar" + säkerhetskopia i /var/lib/azom/restore-safety/<ts>/
-sudo systemctl start azom-dashboard azom-bot
+sudo bash bin/restore-azom-data.sh --backup /var/lib/azom/backups/<ts> --owner azom:azom --execute
+# expect: "Återställning klar" + rätt ägarskap (azom:azom) före filbyte + läs/skriv-prov som tjänsteanvändare + säkerhetskopia i /var/lib/azom/restore-safety/<ts>/
+sudo systemctl start azom-dashboard azom-bot \
+  azom-cases-poll.timer azom-retention-purge.timer \
+  azom-shop-intel.timer azom-daily-brief.timer azom-backup.timer
 ```
 
-Skriptet nekar om `manifest.txt` saknas, checksumman inte stämmer, `tar -tzf` eller `PRAGMA integrity_check` misslyckas, eller om en tjänst är aktiv. Befintliga databaser kopieras till `restore-safety/<ts>/` före överskrivning. `model_oauth/` och `ssh-keys/` ingår inte i backupen och rörs inte.
+Skriptet nekar om `manifest.txt` saknas, checksumman inte stämmer, någon odeklarerad databas finns i backupen, `tar -tzf` eller `PRAGMA integrity_check` misslyckas, eller någon av de 12 enheterna är aktiv. Ägarskap (`--owner`, standard tjänsteägare/`azom:azom`) och rättigheter sätts före atomiskt namnbyte, och varje återställd databas testas därefter med skriv-/rollback-transaktion som tjänsteanvändaren. Befintliga databaser kopieras till `restore-safety/<ts>/` före överskrivning. `model_oauth/` och `ssh-keys/` ingår inte i backupen och rörs inte.
 
 ## 5. Verifiering
 

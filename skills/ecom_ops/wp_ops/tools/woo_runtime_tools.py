@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -1875,18 +1876,22 @@ def handle_runtime_diagnose(
     mem_ranked: list[str] = []
     avoid_strats: list[str] = []
     try:
+        from ecom_ops.wp_ops.self_healing import canonical_failure_family
+
         mem_store = RepairMemoryStore(tools.service.data_dir)
+        norm_fam = canonical_failure_family(base_diag.failure_family)
         fam_candidates = [base_diag.recommended_strategy, *base_diag.alternative_strategies]
         mem_ranked = mem_store.rank_strategies(
-            failure_family=base_diag.failure_family,
+            failure_family=norm_fam,
             candidates=fam_candidates,
             site_id=site_id,
             theme_arch=str(plan_row.get("theme_architecture") or ""),
         )
         avoid_strats = mem_store.failed_strategies(
-            failure_family=base_diag.failure_family,
+            failure_family=norm_fam,
         )
-    except Exception:
+    except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+        _LOG.debug("repair_memory_diagnose_lookup_failed (%s)", type(exc).__name__)
         mem_ranked = []
         avoid_strats = []
     diag_res = diagnose_minimum_discriminator(

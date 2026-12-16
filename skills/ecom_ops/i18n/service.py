@@ -7,7 +7,7 @@ import hashlib
 import io
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
@@ -98,6 +98,17 @@ _LEGAL_TEMPLATE_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"\b(?:om[\s_-]+oss|om[\s_-]+os|about[\s_-]+us)\b", re.I),
     ),
 )
+
+
+def _tm_row_satisfies_risk(tm_row: Mapping[str, Any] | None, *, risk_tier: str) -> bool:
+    """Return True only when a TM entry is valid and respects ``mandatory_100`` human-lock policy."""
+    if tm_row is None or int(tm_row.get("validator_passed") or 0) != 1:
+        return False
+    if not str(tm_row.get("translated_text") or "").strip():
+        return False
+    if str(risk_tier or "").strip().lower() == "mandatory_100":
+        return int(tm_row.get("human_locked") or 0) == 1
+    return True
 
 
 def classify_legal_template(*, slug: str = "", title: str = "") -> str | None:
@@ -564,14 +575,20 @@ class LocalizationService:
                     field_path=fpath,
                     target_lang=self.config.target_lang,
                 )
-                if prior_done is not None and str(prior_done["source_sha256"]) == src_sha:
+                if (
+                    prior_done is not None
+                    and str(prior_done["source_sha256"]) == src_sha
+                    and (risk_tier != "mandatory_100" or int(prior_done.get("human_locked") or 0) == 1)
+                ):
                     status = "tm_hit"
                     translated = str(prior_done["translated_text"] or "")
+                    human_locked = bool(int(prior_done.get("human_locked") or 0))
                     tm_predicted_hits += 1
 
             if status == "pending" and content_kind != "product_pricing":
                 tm_row = self.store.lookup_tm(tm_key)
-                if tm_row is not None and int(tm_row.get("validator_passed") or 0) == 1:
+                if _tm_row_satisfies_risk(tm_row, risk_tier=risk_tier):
+                    assert tm_row is not None
                     status = "tm_hit"
                     translated = str(tm_row["translated_text"] or "")
                     human_locked = bool(int(tm_row.get("human_locked") or 0))
@@ -1085,14 +1102,17 @@ class LocalizationService:
             return 0.0
 
         # Re-check TM in case an earlier item in the same job populated the exact same string.
+        item_risk_tier = str(item.get("risk_tier") or "low")
         tm_row = self.store.lookup_tm(tm_key) if tm_key else None
-        if tm_row is not None and int(tm_row.get("validator_passed") or 0) == 1:
+        if _tm_row_satisfies_risk(tm_row, risk_tier=item_risk_tier):
+            assert tm_row is not None
             tr_cached = str(tm_row["translated_text"])
             self.store.update_item(
                 item_id,
                 status="tm_hit",
                 translated_text=tr_cached,
                 critic_score=tm_row.get("qa_score"),
+                human_locked=bool(int(tm_row.get("human_locked") or 0)),
             )
             self._record_coherence_if_canonical(
                 target_site_id=target_site_id,
@@ -1251,36 +1271,58 @@ class LocalizationService:
             if critic_res.ok:
                 break
 
-            # If critic proposed a concrete revision (live OR mock!), ALWAYS validate it via Stage 1 first!
-            if critic_res.suggested_revision:
+            # Only test proposed revision through Stage 1 AND a genuine Stage 2 critic re-evaluation.
+            rev_text = str(critic_res.suggested_revision or "").strip()
+            if rev_text and rev_text != str(candidate or "").strip():
                 rev_val = validate_translation(
                     source_text,
-                    critic_res.suggested_revision,
+                    rev_text,
                     content_kind=content_kind,
                     glossary=self.glossary,
                     market_pack=self.market_pack,
                     coherence_context=entity_context,
                 )
                 if rev_val.ok:
-                    candidate = critic_res.suggested_revision
-                    val_ok = True
-                    critic_res = CriticResult(
-                        ok=True,
-                        naturalness_score=max(self.config.qa.critic_min_score, critic_res.naturalness_score),
-                        bokmal_bleed=False,
-                        swedish_bleed=False,
-                        terminology_ok=True,
-                        factual_ok=True,
-                        market_compliance_ok=True,
-                        issues=critic_res.issues,
-                        suggested_revision=critic_res.suggested_revision,
-                        provenance=critic_res.provenance,
-                        model=critic_res.model,
-                        route_id=critic_res.route_id,
-                        estimated_usd=critic_res.estimated_usd,
+                    rev_critic = evaluate_with_critic(
+                        source_text,
+                        rev_text,
+                        content_kind=content_kind,
+                        job_id=job_id,
+                        site=target_site_id,
+                        actor=actor_name,
+                        glossary=self.glossary,
+                        market_pack=self.market_pack,
+                        config=self.config,
+                        budget=self.budget,
+                        pacer=self.pacer,
+                        allow_live=should_run_live_critic,
+                        coherence_context=entity_context,
                     )
-                    break
-                diagnostics = list(rev_val.hard_errors) + list(critic_res.issues)
+                    spent += rev_critic.estimated_usd
+                    if rev_critic.ok:
+                        candidate = rev_text
+                        val_ok = True
+                        critic_res = rev_critic
+                        break
+                    diagnostics = list(rev_critic.issues) or list(critic_res.issues)
+                    if rev_critic.provenance != "error":
+                        critic_res = CriticResult(
+                            ok=False,
+                            naturalness_score=rev_critic.naturalness_score,
+                            bokmal_bleed=rev_critic.bokmal_bleed,
+                            swedish_bleed=rev_critic.swedish_bleed,
+                            terminology_ok=rev_critic.terminology_ok,
+                            factual_ok=rev_critic.factual_ok,
+                            market_compliance_ok=rev_critic.market_compliance_ok,
+                            issues=rev_critic.issues,
+                            suggested_revision=rev_text,
+                            provenance=rev_critic.provenance,
+                            model=rev_critic.model,
+                            route_id=rev_critic.route_id,
+                            estimated_usd=rev_critic.estimated_usd,
+                        )
+                else:
+                    diagnostics = list(rev_val.hard_errors) + list(critic_res.issues)
             else:
                 diagnostics = list(critic_res.issues)
 
@@ -1309,27 +1351,27 @@ class LocalizationService:
                         item_id=item_id,
                         sample_bucket="random_sample",
                     )
-            self.store.upsert_tm(
-                tm_key=tm_key,
-                source_lang=self.config.source_lang,
-                target_lang=self.config.target_lang,
-                content_kind=content_kind,
-                source_sha256=str(item["source_sha256"]),
-                source_text=source_text,
-                translated_text=candidate,
-                glossary_version=self.glossary.version,
-                prompt_version=prompt_ver,
-                context_hint=str(ctx.get("context_hint") or ""),
-                model_used=model_used,
-                route_id=route_id,
-                qa_score=critic_res.naturalness_score if critic_res else None,
-                validator_passed=True,
-            )
-            self._record_coherence_if_canonical(
-                target_site_id=target_site_id,
-                item=item,
-                translated_text=candidate,
-            )
+                self.store.upsert_tm(
+                    tm_key=tm_key,
+                    source_lang=self.config.source_lang,
+                    target_lang=self.config.target_lang,
+                    content_kind=content_kind,
+                    source_sha256=str(item["source_sha256"]),
+                    source_text=source_text,
+                    translated_text=candidate,
+                    glossary_version=self.glossary.version,
+                    prompt_version=prompt_ver,
+                    context_hint=str(ctx.get("context_hint") or ""),
+                    model_used=model_used,
+                    route_id=route_id,
+                    qa_score=critic_res.naturalness_score if critic_res else None,
+                    validator_passed=True,
+                )
+                self._record_coherence_if_canonical(
+                    target_site_id=target_site_id,
+                    item=item,
+                    translated_text=candidate,
+                )
         else:
             final_status = "needs_review"
             self.store.create_review(job_id=job_id, item_id=item_id, sample_bucket="flagged")

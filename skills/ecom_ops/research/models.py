@@ -323,6 +323,7 @@ class ResearchJob:
     status_message_id: str | None = None
     lease_owner: str | None = None
     lease_expires_at: str | None = None
+    lease_version: int = 0
     current_round: int = 0
     queries_used: int = 0
     fetches_used: int = 0
@@ -351,6 +352,7 @@ class ResearchJob:
             "status_message_id": self.status_message_id,
             "lease_owner": self.lease_owner,
             "lease_expires_at": self.lease_expires_at,
+            "lease_version": self.lease_version,
             "current_round": self.current_round,
             "queries_used": self.queries_used,
             "fetches_used": self.fetches_used,
