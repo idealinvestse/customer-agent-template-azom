@@ -1294,18 +1294,22 @@ function __return_false(): bool {
 }
 
 function WC(): object {
-    return new class {
-        public function payment_gateways(): object {
-            return new class {
-                public function payment_gateways(): array {
-                    return $GLOBALS['__wp_wc_gateways'];
-                }
-            };
-        }
-        public function plugin_path(): string {
-            return (string) ($GLOBALS['__wp_wc_plugin_path'] ?? '');
-        }
-    };
+    if (!isset($GLOBALS['__wp_wc_instance']) || !is_object($GLOBALS['__wp_wc_instance'])) {
+        $GLOBALS['__wp_wc_instance'] = new class {
+            public $session = null;
+            public function payment_gateways(): object {
+                return new class {
+                    public function payment_gateways(): array {
+                        return $GLOBALS['__wp_wc_gateways'];
+                    }
+                };
+            }
+            public function plugin_path(): string {
+                return (string) ($GLOBALS['__wp_wc_plugin_path'] ?? '');
+            }
+        };
+    }
+    return $GLOBALS['__wp_wc_instance'];
 }
 
 function wp_insert_post(array $postarr, bool $wp_error = false) {
@@ -4304,6 +4308,75 @@ PHP);
         $GLOBALS['__wp_do_blocks_expand'] = false;
         @unlink($block_tpl);
         @rmdir($tpl_dir);
+        @unlink($wc_core_tpl);
+        @rmdir($wc_tpl_dir);
+        @rmdir($wc_dir . '/templates');
+        @rmdir($wc_dir);
+        $GLOBALS['__wp_environment_type'] = $prev_env;
+    }
+});
+
+run_test('v2_3_0_order_confirmation_rest_null_wc_session_and_woo_core_invalid_key', static function (): void {
+    $prev_env = $GLOBALS['__wp_environment_type'] ?? 'staging';
+    $prev_wp_filter = $GLOBALS['wp_filter'];
+    $prev_session = WC()->session;
+    $GLOBALS['__wp_environment_type'] = 'staging';
+    update_option('blog_public', '0');
+    $GLOBALS['wpdb']->active_webhooks_count = 0;
+    $GLOBALS['__wp_wc_gateways'] = [];
+    WC()->session = null;
+
+    $wc_dir = get_theme_root() . '/wc-core-session-mock-' . bin2hex(random_bytes(3));
+    $wc_tpl_dir = $wc_dir . '/templates/checkout';
+    $wc_core_tpl = $wc_tpl_dir . '/thankyou.php';
+    if (!is_dir($wc_tpl_dir)) {
+        mkdir($wc_tpl_dir, 0775, true);
+    }
+
+    $before_ty_calls = 0;
+    add_action('woocommerce_before_thankyou', static function () use (&$before_ty_calls): void {
+        $before_ty_calls++;
+    }, 10, 1);
+    add_action('woocommerce_thankyou', static function (): void {
+        WC()->session->__unset('kco_valid_checkout');
+        WC()->session->set('probe', 1);
+    }, 10, 1);
+
+    try {
+        file_put_contents($wc_core_tpl, <<<'PHP'
+<?php
+if (isset($order) && is_object($order)) {
+    do_action('woocommerce_before_thankyou', $order->get_id());
+    if ($order->has_status('failed')) {
+        echo '<div class="woocommerce-order"><p class="woocommerce-thankyou-order-failed">Betalning misslyckades. <a class="button pay">Pay</a></p></div>';
+    } else {
+        echo '<div class="woocommerce-order"><p>Order #' . (int) $order->get_id() . ' total ' . $order->get_total() . '</p></div>';
+    }
+    do_action('woocommerce_thankyou', $order->get_id());
+} else {
+    echo '<div class="woocommerce-order woocommerce-notice">Tak. Din bestilling er modtaget.</div>';
+}
+PHP);
+        $GLOBALS['__wp_wc_plugin_path'] = $wc_dir;
+        $resp = Azom_Ops_Bridge_Staging::handle_staging_order_confirmation_test(
+            make_json_request('POST', '/azom-ops/v1/staging/order-confirmation-test', [])
+        );
+        assert_same(200, $resp->get_status(), 'REST null WC()->session + realistic woo core thankyou.php returns 200');
+        $data = $resp->get_data();
+        assert_same(true, $data['ok'] ?? false, 'all 9 scenarios ok=true with REST null WC()->session');
+        assert_same([], $data['failed_scenarios'] ?? null, 'no failed scenarios');
+        assert_same(true, $data['cleanup_verified'] ?? false, 'cleanup_verified=true');
+        assert_same(0, $data['orphans_remaining'] ?? -1, 'orphans_remaining=0');
+        assert_same(true, $data['scenarios']['paid_order']['ok'] ?? false, 'paid_order ok=true');
+        assert_same([], $data['scenarios']['paid_order']['php_errors'] ?? null, 'paid_order php_errors empty');
+        assert_same(true, $data['scenarios']['invalid_order_key']['ok'] ?? false, 'invalid_order_key ok=true with woo core $order=false contract');
+        assert_same(false, $data['scenarios']['invalid_order_key']['leaks_protected_order'] ?? true, 'invalid_order_key leaks_protected_order=false');
+        assert_same(null, WC()->session, 'WC()->session restored to null after call');
+        assert_same(8, $before_ty_calls, 'woocommerce_before_thankyou fired once per valid render without double-firing');
+    } finally {
+        $GLOBALS['wp_filter'] = $prev_wp_filter;
+        WC()->session = $prev_session;
+        $GLOBALS['__wp_wc_plugin_path'] = '';
         @unlink($wc_core_tpl);
         @rmdir($wc_tpl_dir);
         @rmdir($wc_dir . '/templates');

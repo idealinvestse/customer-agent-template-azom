@@ -434,6 +434,7 @@ def format_file_results_sv(results: list[dict[str, Any]], reason: str) -> str:
     inspected_count = 0
     latest_check_result: dict[str, Any] | None = None
     unprovisioned_staging: str = ""
+    alt_staging_hint: str = ""
     unique_errors: list[str] = []
 
     for result in results:
@@ -492,6 +493,15 @@ def format_file_results_sv(results: list[dict[str, Any]], reason: str) -> str:
                 result.get("staging_url") or result.get("staging_site_id") or "staging-kopian"
             ).strip()
 
+        if not alt_staging_hint:
+            raw_hint = str(result.get("alternative_staging_hint_sv") or "").strip()
+            if raw_hint:
+                alt_staging_hint = raw_hint
+            elif isinstance(result.get("available_staging_sites"), list) and result.get("available_staging_sites"):
+                from ecom_ops.wp_ops.tools.bridge import format_provisioned_staging_alternatives_sv
+
+                alt_staging_hint = format_provisioned_staging_alternatives_sv(result["available_staging_sites"])
+
         if result.get("ok") is False:
             err = error_class_token(result.get("error_class")) or ""
             if err and err not in unique_errors:
@@ -534,7 +544,14 @@ def format_file_results_sv(results: list[dict[str, Any]], reason: str) -> str:
     if not bullets:
         bullets.append(f"• Verktygskörning på {site_label} avslutad utan ytterligare ändringar.")
 
-    return "\n".join([header, *bullets[:4]])
+    body = "\n".join([header, *bullets[:4]])
+    if alt_staging_hint and (
+        unprovisioned_staging
+        or "BridgeUnconfigured" in unique_errors
+        or "StagingUnprovisioned" in unique_errors
+    ):
+        return f"{body}\n\n{alt_staging_hint}"
+    return body
 
 
 def stage_plan_id(data: dict[str, Any]) -> str | None:

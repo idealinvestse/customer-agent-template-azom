@@ -1427,6 +1427,54 @@ final class Azom_Ops_Bridge_Staging {
         };
     }
 
+    private static function build_ephemeral_wc_session(): object {
+        if (class_exists('WC_Session')) {
+            return new class extends \WC_Session {
+                public $reload_checkout = false;
+                public function has_session(): bool { return false; }
+                public function save_data(): void {}
+                public function destroy_session(): void {}
+                public function set_customer_session_cookie($set): void {}
+                public function forget_session(): void {}
+            };
+        }
+        return new class {
+            public $reload_checkout = false;
+            private $_data = [];
+            private $_customer_id = '';
+            public function init(): void {}
+            public function cleanup_sessions(): void {}
+            public function has_session(): bool { return false; }
+            public function save_data(): void {}
+            public function destroy_session(): void {}
+            public function set_customer_session_cookie($set): void {}
+            public function forget_session(): void {}
+            public function get_customer_id(): string { return (string) $this->_customer_id; }
+            public function get($key, $default_value = null) {
+                $k = function_exists('sanitize_key') ? sanitize_key((string) $key) : strtolower((string) $key);
+                return array_key_exists($k, $this->_data) ? $this->_data[$k] : $default_value;
+            }
+            public function set($key, $value): void {
+                $k = function_exists('sanitize_key') ? sanitize_key((string) $key) : strtolower((string) $key);
+                if ($value === null) {
+                    unset($this->_data[$k]);
+                    return;
+                }
+                $this->_data[$k] = $value;
+            }
+            public function __get($key) { return $this->get($key); }
+            public function __set($key, $value): void { $this->set($key, $value); }
+            public function __isset($key): bool {
+                $k = function_exists('sanitize_key') ? sanitize_key((string) $key) : strtolower((string) $key);
+                return isset($this->_data[$k]);
+            }
+            public function __unset($key): void {
+                $k = function_exists('sanitize_key') ? sanitize_key((string) $key) : strtolower((string) $key);
+                unset($this->_data[$k]);
+            }
+        };
+    }
+
     private static function render_synthetic_order_confirmation(
         array $tpl_info,
         int $order_id,
@@ -1478,12 +1526,26 @@ final class Azom_Ops_Bridge_Staging {
             }
         }
 
+        $before_ty_fired = 0;
+        $before_ty_tracker = static function () use (&$before_ty_fired): void {
+            $before_ty_fired++;
+        };
         $ty_fired = 0;
         $ty_tracker = static function () use (&$ty_fired): void {
             $ty_fired++;
         };
         if (function_exists('add_action')) {
+            add_action('woocommerce_before_thankyou', $before_ty_tracker, 999, 1);
             add_action('woocommerce_thankyou', $ty_tracker, 999, 1);
+        }
+
+        $wc_obj = (function_exists('WC') && is_object(WC())) ? WC() : null;
+        $injected_wc_session = false;
+        $prev_wc_session = null;
+        if ($wc_obj !== null && property_exists($wc_obj, 'session') && $wc_obj->session === null) {
+            $prev_wc_session = $wc_obj->session;
+            $wc_obj->session = self::build_ephemeral_wc_session();
+            $injected_wc_session = true;
         }
 
         $php_errors = [];
@@ -1498,10 +1560,10 @@ final class Azom_Ops_Bridge_Staging {
             if ($tpl_kind === 'classic' && $abs_path !== '' && is_file($abs_path) && !is_link($abs_path)) {
                 $render_source = 'installed_classic_template';
                 $installed_render = true;
-                if (function_exists('do_action') && $order_id > 0 && $key_verified) {
+                include $abs_path;
+                if ($before_ty_fired === 0 && function_exists('do_action') && $order_id > 0 && $key_verified) {
                     do_action('woocommerce_before_thankyou', $order_id);
                 }
-                include $abs_path;
                 if ($ty_fired === 0 && function_exists('do_action') && $order_id > 0 && $key_verified) {
                     do_action('woocommerce_thankyou', $order_id);
                 }
@@ -1551,10 +1613,13 @@ final class Azom_Ops_Bridge_Staging {
                 if ($woo_core_tpl !== '') {
                     $render_source = 'installed_woo_core_template';
                     $installed_render = true;
-                    if (function_exists('do_action') && $order_id > 0 && $key_verified) {
-                        do_action('woocommerce_before_thankyou', $order_id);
+                    if (!$key_verified) {
+                        $order = false;
                     }
                     include $woo_core_tpl;
+                    if ($before_ty_fired === 0 && function_exists('do_action') && $order_id > 0 && $key_verified) {
+                        do_action('woocommerce_before_thankyou', $order_id);
+                    }
                     if ($ty_fired === 0 && function_exists('do_action') && $order_id > 0 && $key_verified) {
                         do_action('woocommerce_thankyou', $order_id);
                     }
@@ -1592,6 +1657,9 @@ final class Azom_Ops_Bridge_Staging {
             while (ob_get_level() > $base_ob) {
                 ob_end_clean();
             }
+            if ($injected_wc_session && $wc_obj !== null) {
+                $wc_obj->session = $prev_wc_session;
+            }
             if ($had_key) {
                 $_GET['key'] = $prev_key;
             } else {
@@ -1601,6 +1669,7 @@ final class Azom_Ops_Bridge_Staging {
                 wp_set_current_user($prev_uid);
             }
             if (function_exists('remove_action')) {
+                remove_action('woocommerce_before_thankyou', $before_ty_tracker, 999);
                 remove_action('woocommerce_thankyou', $ty_tracker, 999);
             }
         }

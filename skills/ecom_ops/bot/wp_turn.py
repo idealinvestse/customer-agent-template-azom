@@ -2093,7 +2093,10 @@ def append_wp_context_blocks(tool_block: str, state: WpTurnState) -> str:
     if state.site_id and state.prompt_mode in {"chat_wp_file", "chat_wp_drift"}:
         try:
             from ecom_ops.wp_ops.registry import load_sites, site_by_id
-            from ecom_ops.wp_ops.tools.bridge import staging_push_readiness
+            from ecom_ops.wp_ops.tools.bridge import (
+                list_provisioned_staging_sites,
+                staging_push_readiness,
+            )
 
             sites = load_sites(apply_overlay=False)
             site_obj = site_by_id(sites, state.site_id)
@@ -2107,6 +2110,25 @@ def append_wp_context_blocks(tool_block: str, state: WpTurnState) -> str:
                         f"({readiness.get('missing_reason')}). "
                         "Knappen 'Skicka till staging' är INTE tillgänglig — påstå aldrig att den är upplåst eller redo."
                     )
+                    if str(readiness.get("staging_mirror_state") or "").strip().lower() == "unprovisioned":
+                        alts = list_provisioned_staging_sites(
+                            exclude_site_ids={
+                                state.site_id,
+                                str(readiness.get("staging_site_id") or ""),
+                            }
+                        )
+                        if alts:
+                            alt_desc = ", ".join(
+                                f"{a['site_id']} ({a['canonical_url']})"
+                                if a.get("canonical_url")
+                                else a["site_id"]
+                                for a in alts
+                            )
+                            stg_note += (
+                                f" Andra aktiva staging-sajter i registret: {alt_desc}. "
+                                "Byt ALDRIG sajt automatiskt, men tipsa användaren om dessa aktiva staging-sajter "
+                                "och fråga om hen menade någon av dem (be hen skriva rätt domän/sajt-ID eller /reset)."
+                            )
                     tool_block = f"{tool_block}\n\n{stg_note}".strip() if tool_block else stg_note
         except Exception as exc:
             log.debug("staging readiness hint skipped for %s (%s)", state.site_id, type(exc).__name__)
@@ -3204,10 +3226,50 @@ def dispatch_wp_tool_loop(
         else None
     )
 
+    content_text = str(wp_loop.content or "")
+    final_content = content_text
+    effective_site_id = str((stored_context or {}).get("site_id") or state.site_id or "").strip()
+    err_keys = set((tool_error_classes or {}).keys())
+    if effective_site_id and content_text.strip():
+        try:
+            from ecom_ops.wp_ops.registry import load_sites, site_by_id
+            from ecom_ops.wp_ops.tools.bridge import append_unprovisioned_staging_hint_sv
+
+            site_obj = site_by_id(load_sites(apply_overlay=False), effective_site_id)
+            is_staging_target = (
+                site_obj is not None
+                and str(getattr(site_obj, "environment", "") or "").strip().lower() == "staging"
+            )
+            has_unprov_blocker = bool(err_keys & {"BridgeUnconfigured", "StagingUnprovisioned"}) or (
+                is_staging_target
+                and (
+                    bool(err_keys)
+                    or bool(non_retryable_blocker)
+                    or any(
+                        tok in content_text
+                        for tok in (
+                            "BridgeUnconfigured",
+                            "StagingUnprovisioned",
+                            "inte är konfigurerad",
+                            "inte konfigurerad",
+                            "ej provisionerad",
+                        )
+                    )
+                )
+            )
+            if has_unprov_blocker:
+                final_content = append_unprovisioned_staging_hint_sv(
+                    content_text,
+                    site_id=effective_site_id,
+                    site_obj=site_obj,
+                )
+        except Exception as exc:
+            log.debug("unprovisioned staging reply hint skipped (%s)", type(exc).__name__)
+
     return WpLoopOutcome(
         handled=True,
         calls=wp_loop.calls,
-        content=wp_loop.content,
+        content=final_content,
         added_cost_usd=wp_loop.followup_cost_usd,
         wp_ops_context=stored_context,
         active_wp_review_out=active_wp_review_out,

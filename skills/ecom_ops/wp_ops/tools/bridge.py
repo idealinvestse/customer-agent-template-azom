@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping, Sequence
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from ecom_ops.wp_ops.change_ledger import BATCH_ID_RE, valid_batch_id
 from ecom_ops.wp_ops.tools.registry import count_outcome, register_tool, status_outcome
@@ -137,7 +140,17 @@ def handle_bridge_health(
     site_id = str(ctx.site_id)
     res = tools.service.bridge_health(site_id, actor=ctx.actor)
     if not res.ok:
-        return ToolOutput(safe_failure(res), site_id=site_id)
+        payload = dict(safe_failure(res))
+        if payload.get("error_class") == "BridgeUnconfigured":
+            alts = list_provisioned_staging_sites(
+                exclude_site_ids={site_id},
+                registry_path=getattr(tools.service, "registry_path", None),
+                data_dir=getattr(tools.service, "data_dir", None),
+            )
+            if alts:
+                payload["available_staging_sites"] = alts
+                payload["alternative_staging_hint_sv"] = format_provisioned_staging_alternatives_sv(alts)
+        return ToolOutput(payload, site_id=site_id)
     raw = dict((res.data or {}).get("health") or {})
     site_obj = tools._site_model(site_id)
     theme_obj = raw.get("theme") if isinstance(raw.get("theme"), dict) else {}
@@ -682,35 +695,43 @@ def handle_staging_status(
         "deploy_kill_active": bool(raw_gates.get("deploy_kill_active")),
     }
 
-    return ToolOutput(
-        {
-            "ok": True,
-            "status": "ok",
-            "site_id": site_id,
-            "environment": short_text(raw.get("environment"), 24),
-            "paired": bool(raw.get("paired")),
-            "production_site_id": short_text(raw.get("production_site_id"), 64),
-            "production_url": tools._scrub_bounded(site_obj, raw.get("production_url") or "", max_len=160),
-            "staging_site_id": stg_id,
-            "staging_url": tools._scrub_bounded(stg_obj, raw.get("staging_url") or "", max_len=160),
-            "staging_bridge_configured": bool(raw.get("staging_bridge_configured")),
-            "prod_bridge_configured": bool(raw.get("prod_bridge_configured")),
-            "staging_mirror_state": short_text(raw.get("staging_mirror_state"), 24),
-            "unprovisioned_reason": short_text(raw.get("unprovisioned_reason"), 120),
-            "provenance": short_text(raw.get("provenance"), 24),
-            "staging_safety": safety_view,
-            "safety_error": short_text(raw.get("safety_error"), 64),
-            "parity": parity_view,
-            "pending_staging_review": pending_review,
-            "ready_for_promotion": ready_promote,
-            "recent_deployed": recent_deployed,
-            "deployment_verification": deployment_verification,
-            "gates": gates_view,
-            "dashboard_path": f"/wp/{site_id}",
-            "live_calls": bool(raw.get("live_calls")) or verify_live_calls,
-        },
-        site_id=site_id,
-    )
+    out_payload: dict[str, Any] = {
+        "ok": True,
+        "status": "ok",
+        "site_id": site_id,
+        "environment": short_text(raw.get("environment"), 24),
+        "paired": bool(raw.get("paired")),
+        "production_site_id": short_text(raw.get("production_site_id"), 64),
+        "production_url": tools._scrub_bounded(site_obj, raw.get("production_url") or "", max_len=160),
+        "staging_site_id": stg_id,
+        "staging_url": tools._scrub_bounded(stg_obj, raw.get("staging_url") or "", max_len=160),
+        "staging_bridge_configured": bool(raw.get("staging_bridge_configured")),
+        "prod_bridge_configured": bool(raw.get("prod_bridge_configured")),
+        "staging_mirror_state": short_text(raw.get("staging_mirror_state"), 24),
+        "unprovisioned_reason": short_text(raw.get("unprovisioned_reason"), 120),
+        "provenance": short_text(raw.get("provenance"), 24),
+        "staging_safety": safety_view,
+        "safety_error": short_text(raw.get("safety_error"), 64),
+        "parity": parity_view,
+        "pending_staging_review": pending_review,
+        "ready_for_promotion": ready_promote,
+        "recent_deployed": recent_deployed,
+        "deployment_verification": deployment_verification,
+        "gates": gates_view,
+        "dashboard_path": f"/wp/{site_id}",
+        "live_calls": bool(raw.get("live_calls")) or verify_live_calls,
+    }
+    if str(raw.get("staging_mirror_state") or "").strip().lower() == "unprovisioned":
+        alts = list_provisioned_staging_sites(
+            exclude_site_ids={site_id, stg_id},
+            registry_path=getattr(tools.service, "registry_path", None),
+            data_dir=getattr(tools.service, "data_dir", None),
+        )
+        if alts:
+            out_payload["available_staging_sites"] = alts
+            out_payload["alternative_staging_hint_sv"] = format_provisioned_staging_alternatives_sv(alts)
+
+    return ToolOutput(out_payload, site_id=site_id)
 
 
 def staging_push_readiness(
@@ -830,10 +851,135 @@ def staging_push_readiness(
     }
 
 
+def list_provisioned_staging_sites(
+    *,
+    exclude_site_ids: Iterable[str] = (),
+    registry_path: Path | None = None,
+    data_dir: Path | None = None,
+    limit: int = 5,
+) -> list[dict[str, str]]:
+    """Return active provisioned staging sites from registry/env without network calls."""
+    from ecom_ops.integrations.wp.bridge_client import bridge_client_for_site, bridge_enabled
+    from ecom_ops.wp_ops.config import is_mock_mode
+    from ecom_ops.wp_ops.registry import load_sites
+
+    if limit <= 0:
+        return []
+    mock_mode = is_mock_mode()
+    if not mock_mode and not bridge_enabled():
+        return []
+
+    excluded = {str(item or "").strip().lower() for item in exclude_site_ids if str(item or "").strip()}
+    try:
+        sites = load_sites(path=registry_path, data_dir=data_dir, apply_overlay=False)
+    except Exception:
+        return []
+
+    out: list[dict[str, str]] = []
+    for site in sorted(sites, key=lambda item: str(getattr(item, "id", "") or "")):
+        if str(getattr(site, "environment", "") or "").strip().lower() != "staging":
+            continue
+        sid = str(getattr(site, "id", "") or "").strip()
+        if not sid or sid.lower() in excluded:
+            continue
+        if not mock_mode and bridge_client_for_site(site) is None:
+            continue
+        out.append(
+            {
+                "site_id": sid,
+                "canonical_url": str(getattr(site, "canonical_url", "") or "").strip(),
+                "display_name": str(getattr(site, "display_name", "") or sid).strip(),
+                "market": str(getattr(site, "market", "") or "").strip(),
+            }
+        )
+        if len(out) >= limit:
+            break
+    return out
+
+
+def format_provisioned_staging_alternatives_sv(alternatives: Sequence[Mapping[str, Any]]) -> str:
+    """Format provisioned alternative staging sites into a concise Swedish hint without switching sites."""
+    items: list[str] = []
+    for row in alternatives:
+        if not isinstance(row, Mapping):
+            continue
+        sid = str(row.get("site_id") or "").strip()
+        if not sid:
+            continue
+        url = str(row.get("canonical_url") or "").strip()
+        items.append(f"`{sid}` ({url})" if url else f"`{sid}`")
+    if not items:
+        return ""
+    if len(items) == 1:
+        return (
+            f"Tips: en annan aktiv staging-sajt finns redo: {items[0]}. "
+            "Menade du den? Skriv rätt domän/sajt-ID (eller /reset för att byta sajt)."
+        )
+    return (
+        f"Tips: andra aktiva staging-sajter som är redo: {', '.join(items)}. "
+        "Menade du någon av dem? Skriv rätt domän/sajt-ID (eller /reset för att byta sajt)."
+    )
+
+
+def append_unprovisioned_staging_hint_sv(
+    text: str,
+    *,
+    site_id: str,
+    registry_path: Path | None = None,
+    data_dir: Path | None = None,
+    site_obj: Any = None,
+    service: Any = None,
+) -> str:
+    """Append an idempotent Swedish staging-alternative hint when ``site_id`` is unprovisioned."""
+    from ecom_ops.wp_ops.registry import load_sites, site_by_id
+
+    clean_site_id = str(site_id or "").strip()
+    if not clean_site_id:
+        return text
+
+    target_site = site_obj
+    if target_site is None:
+        try:
+            sites = load_sites(path=registry_path, data_dir=data_dir, apply_overlay=False)
+            target_site = site_by_id(sites, clean_site_id)
+        except Exception:
+            target_site = None
+    if target_site is None:
+        return text
+
+    readiness = staging_push_readiness(service, target_site)
+    if str(readiness.get("staging_mirror_state") or "").strip().lower() != "unprovisioned":
+        return text
+
+    alts = list_provisioned_staging_sites(
+        exclude_site_ids={clean_site_id, str(readiness.get("staging_site_id") or "")},
+        registry_path=registry_path,
+        data_dir=data_dir,
+    )
+    if not alts:
+        return text
+
+    lower_text = (text or "").lower()
+    for alt in alts:
+        alt_id = str(alt.get("site_id") or "").strip().lower()
+        alt_host = (urlparse(str(alt.get("canonical_url") or "")).hostname or "").strip().lower()
+        if (alt_id and alt_id in lower_text) or (alt_host and alt_host in lower_text):
+            return text
+
+    hint = format_provisioned_staging_alternatives_sv(alts)
+    if not hint:
+        return text
+    stripped = (text or "").rstrip()
+    return f"{stripped}\n\n{hint}" if stripped else hint
+
+
 __all__ = [
+    "append_unprovisioned_staging_hint_sv",
+    "format_provisioned_staging_alternatives_sv",
     "handle_bridge_health",
     "handle_change_history",
     "handle_list_translations",
     "handle_staging_status",
+    "list_provisioned_staging_sites",
     "staging_push_readiness",
 ]

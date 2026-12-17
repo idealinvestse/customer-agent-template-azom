@@ -3656,6 +3656,22 @@ def handle_wp_staging_command(
             lines.append(
                 "Nästa steg: provisionera staging-kopian och lägg in Bridge-hemligheten + azom-staging-guard före staging-deploy."
             )
+            try:
+                from ecom_ops.wp_ops.tools.bridge import (
+                    format_provisioned_staging_alternatives_sv,
+                    list_provisioned_staging_sites,
+                )
+
+                alts = list_provisioned_staging_sites(
+                    exclude_site_ids={site_id, stg_id},
+                    registry_path=getattr(svc, "registry_path", None),
+                    data_dir=getattr(svc, "data_dir", None),
+                )
+                hint = format_provisioned_staging_alternatives_sv(alts)
+                if hint:
+                    lines.append(hint)
+            except Exception:
+                pass
         else:
             lines.append(f"Säkerhet: ej kontrollerad ({safety_err or 'Bridge ej tillgänglig'})")
 
