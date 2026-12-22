@@ -1,0 +1,22 @@
+.mk .mk-editor-form :is(.mk-editor-serp,.mk-editor-review,.mk-editor-checks,[data-editor-replace]) {
+    margin-top: 20px;
+    padding: 16px;
+    border-radius: 9px;
+    overflow-wrap: anywhere;
+}
+.mk .mk-editor-form :is(.mk-editor-serp,.mk-editor-review) { background: #f5f8fa; border: 1px solid var(--line) }
+.mk .mk-editor-form .mk-editor-checks { color: #704018; background: #fff8ea; border: 1px solid #efdbb3 }
+.mk .mk-editor-form :is(.mk-editor-checks,.mk-editor-conflicts) ul { list-style: disc; margin: 8px 0 0 20px }
+.mk .mk-editor-form .mk-editor-modified > span:first-child { color: #075c47 }
+.mk .mk-editor-form .mk-editor-modified :is(input,textarea) { border-inline-start: 4px solid #19705d }
+.mk .mk-editor-form [readonly] { background: #f4f6f7; color: #43565d }
+.mk .mk-editor-form [data-editor-count] { font-weight: 400; font-variant-numeric: tabular-nums }
+.mk .mk-editor-form [data-editor-diff] > div { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line) }
+.mk .mk-editor-form [data-editor-diff] .mk-pair { margin-top: 10px; align-items: stretch }
+.mk .mk-editor-form [data-editor-diff] :is(del,ins) { display: block; padding: 10px 12px; text-decoration: none; border-radius: 6px }
+.mk .mk-editor-form [data-editor-diff] del { color: #633d32; background: #fff1ed }
+.mk .mk-editor-form [data-editor-diff] ins { color: #134939; background: #e4f4ed }
+.mk .mk-editor-form [data-editor-diff] small { display: block; margin-bottom: 4px; color: inherit; font-weight: 600 }
+.mk .mk-editor-form [data-editor-diff] span { white-space: pre-line }
+.mk .mk-editor-form [data-editor-diff] .button-link { min-height: 32px; padding: 4px 6px }
+.mk .mk-editor-form [hidden] { display: none }

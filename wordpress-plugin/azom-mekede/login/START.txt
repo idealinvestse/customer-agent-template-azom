@@ -1,0 +1,43 @@
+AZOM Produktstudio för Windows
+Anslut ett eget ChatGPT-konto till azom.dk
+
+1. Packa upp arkivet. Den här versionen är osignerad. Kontrollera avsändaren
+   och SHA-256 innan du öppnar programmet. Källkoden ligger i mappen Kallkod.
+   Programmet behöver ingen installation och inga administratörsrättigheter.
+
+2. Logga in i WordPress som administratör i din vanliga webbläsare.
+   Öppna Produktstudion och välj Inställningar.
+   https://azom.dk/wp-admin/admin.php?page=azom-mekede&tab=settings#mk-chatgpt
+
+3. Starta AZOM ChatGPT.exe på din dator. Tryck på Fortsätt med ChatGPT i
+   WordPress. Kopiera engångskoden och klistra in den i hjälpen inom tio
+   minuter. Håll koden privat. Den gäller bara för den här anslutningen.
+
+4. Klicka på Fortsätt med ChatGPT i hjälpen. Logga in hos OpenAI och godkänn
+   anslutningen om rätt konto och arbetsyta visas. Du anger inga lösenord
+   i hjälpen. Låt fönstret vara öppet tills överföringen är klar.
+
+5. Gå tillbaka till samma flik i WordPress. Kontrollera det maskerade kontot
+   och klicka på Bekräfta kontot. Avbryt om uppgifterna inte stämmer.
+
+6. Under Text och bildtolkning väljer du ChatGPT med OAuth, ditt konto och
+   en modell som stöder bilder och strukturerade svar. Ange ett högsta antal
+   produkter per dag och ChatGPT-anrop per månad. Du kan lämna API-budgeten
+   på noll när bildgenerering är avstängd. Kryssa i Tillåt AI-anrop och spara
+   först när du vill börja. Prova gärna på en spelare innan du slår på
+   automatiken för hela katalogen.
+
+ChatGPT-planens gränser och eventuella krediter gäller. Nya huvudbilder
+kräver en separat OpenAI-nyckel för bild, en API-budget i USD och ett aktivt
+val för bildgenerering. Du kan alltid arbeta med tillverkarens original.
+
+Hjälpen sparar bara ett slumpmässigt installations-id på datorn. Den skickar
+anslutningen krypterad till din egen server på azom.dk. Servern förnyar sedan
+sessionen. Du kan stänga hjälpen efter att du har bekräftat kontot.
+
+Vid avbrott kontrollerar du först kontots status i Produktstudion. Om inget
+kom fram, avbryt det gamla försöket och skapa en ny kod. Återanslut ett
+sparat konto på dess egen rad. Du kan koppla från där och kontrollera eller
+återkalla åtkomsten i ChatGPT på https://chatgpt.com/settings/usage.
+
+Skicka aldrig koder, inloggningslänkar eller nycklar till någon som ger support.

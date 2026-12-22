@@ -1,0 +1,13 @@
+[Unit]
+Description=AZOM Produktstudio private Codex socket
+
+[Socket]
+ListenStream=/run/azom-mekede-codex.sock
+SocketUser=oscar
+SocketGroup=www-data
+SocketMode=0660
+RemoveOnStop=yes
+Backlog=8
+
+[Install]
+WantedBy=sockets.target

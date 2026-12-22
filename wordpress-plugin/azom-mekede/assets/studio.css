@@ -1,0 +1,322 @@
+/* Deliberately scoped to a single wp-admin screen. No external fonts or scripts. */
+.mk {
+    --ink: #172a32;
+    --quiet: #546671;
+    --line: #dce3e5;
+    --soft: #f5f8f8;
+    --green: #16533d;
+    --accent: #c6f391;
+    --alert: #8e3c18;
+    --focus: #126fc1;
+    color: var(--ink);
+    font: 14px/1.53 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    max-width: 1540px;
+    margin: 0 24px 0 4px;
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
+    overflow-wrap: anywhere;
+}
+.mk *, .mk *::before, .mk *::after { box-sizing: border-box }
+.mk :where(h1,h2,h3,h4,p,form,dl,ol,ul,fieldset) { margin: 0 }
+.mk :where(h1,h2,h3,h4) { color: var(--ink); text-wrap: balance; letter-spacing: -.025em; font-weight: 660; line-height: 1.22; scroll-margin-top: 85px }
+.mk h1 { font-size: 30px; padding: 0; font-weight: 710; line-height: 1.18; letter-spacing: -.04em }
+.mk h2 { font-size: 23px; margin: 0 }
+.mk h3 { font-size: 19px; margin: 0 }
+.mk h4, .mk legend { font-size: 15px; font-weight: 650; color: var(--ink); margin: 0; padding: 0 }
+.mk p { color: var(--quiet); font-size: 14px; line-height: 1.55; margin: 7px 0 0; text-wrap: pretty }
+.mk a { text-decoration: none; color: var(--green); font-weight: 610; text-underline-offset: 3px }
+.mk a:hover { color: #0e392a; text-decoration: underline }
+.mk button, .mk a, .mk summary, .mk label { touch-action: manipulation }
+.mk :is(a,button,input,select,textarea,summary):focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; box-shadow: none }
+.mk small, .mk-hint, .mk .mk-hint, .mk-muted, .mk-foot, .mk-count { color: var(--quiet); font-size: 12.5px; font-weight: 430 }
+.mk code { white-space: normal; font-size: 12px; line-height: 1.8 }
+.mk [hidden] { display: none !important }
+.mk-connect { margin-bottom: 20px; scroll-margin-top: 65px }
+.mk-settings :is(#mk-images,#mk-codex-model) { scroll-margin-top: 65px }
+.mk-settings .mk-cover-plan { background: var(--soft); border-radius: 10px; padding: 16px; margin-block: 14px }
+.mk-settings .mk-cover-plan .mk-pair { margin-block: 14px }
+.mk-settings .mk-cover-plan .mk-field { gap: 7px }
+.mk-settings .mk-cover-plan .mk-hint:last-child { margin-bottom: 0 }
+.mk .mk-instructions { padding-left: 20px; margin-block: 16px; font-size: 14px; line-height: 1.55 }
+.mk .mk-instructions li { margin-bottom: 4px }
+.mk .mk-handoff,.mk .mk-account { padding: 18px; border: 1px solid var(--line); background: var(--soft); border-radius: 10px; margin-top: 16px }
+.mk .mk-account .mk-actions,.mk .mk-handoff .mk-actions { margin-top: 12px }
+.mk .mk-account .mk-actions:only-child { margin: 0 }
+.mk .mk-connect .mk-hint,.mk .mk-connect .mk-note,.mk .mk-auth-panel .mk-field { margin-top: 14px }
+.mk .mk-pair-code .mk-split { margin-block: 8px }
+.mk .mk-pair-code code { font-size: 16px; font-weight: 600; background: #fff; padding: 5px 10px; user-select: all; overflow-wrap: anywhere }
+.mk #mk-codex,.mk #mk-helper { scroll-margin-top: 85px }
+.mk #mk-codex > .mk-actions,.mk #mk-helper[open] > .mk-split { margin-top: 16px }
+.mk #mk-codex[data-state="connected"] .mk-chip { color: #155234; background: #e4f6e8 }
+.mk #mk-device-box { display: grid; gap: 20px; grid-template-columns: repeat(auto-fit,minmax(min(100%,290px),1fr)) }
+.mk #mk-device-box code { font-size: 21px; letter-spacing: .06em; white-space: normal; font-variant-numeric: slashed-zero }
+.mk #mk-device-box small { display: block; margin-top: 8px }
+.mk #mk-device-box .mk-actions { margin-top: 10px }
+.mk .dashicons { width: 18px; height: 18px; font-size: 18px }
+.mk-header,.mk-actions,.mk-identity,.mk-tabs,.mk-chip,.mk-split,.mk-info,.mk-selection,.mk-name,.mk-paging,.mk-line,.mk-foot,.mk-badge,.mk-metric,.mk .mk-button {
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+}
+.mk-header,.mk-split,.mk-info,.mk-foot { justify-content: space-between }
+.mk-header { padding: 30px 0 21px }
+.mk-mark,.mk-symbol,.mk-tile { flex: 0 0 auto; display: inline-grid; place-items: center; border-radius: 12px }
+.mk-mark { width: 54px; height: 54px; background: #193d35; color: var(--accent) }
+.mk-kicker { color: var(--quiet); font-size: 11px; font-weight: 740; text-transform: uppercase; letter-spacing: .13em; display: block; margin-bottom: 4px }
+.mk-kicker span { color: #8ca398; padding: 0 3px }
+.mk-actions { gap: 9px }
+.mk-chip, .mk-badge { width: fit-content; font-size: 12px; line-height: 1.35; color: #354d54; font-weight: 620; padding: 5px 10px; border-radius: 6px; gap: 6px; background: #e9eeee }
+.mk-chip.mk-locked { background: #e3ebe8; color: #254c42; min-height: 32px }
+.mk-tabs { gap: 28px; border-bottom: 1px solid #ccd6d9 }
+.mk-tabs a { display: flex; align-items: center; padding: 11px 1px 14px; color: var(--quiet); font-size: 14px; gap: 7px; border-bottom: 3px solid transparent; margin-bottom: -1px }
+.mk-tabs a[aria-current],.mk-tabs a:hover { color: var(--green); text-decoration: none; border-color: var(--green) }
+.mk-tabs a span,.mk-count { border-radius: 100px; padding: 1px 8px; background: #dde6e3; color: #315044; font-size: 12px; font-weight: 650 }
+.mk-tabs a[aria-current] span { background: #c7e9be }
+.mk-main,.mk-stack { display: grid; min-width: 0; align-content: start; gap: 18px; grid-template-columns: minmax(0,1fr) }
+.mk-main { padding-top: 21px }
+.mk-columns { display: grid; gap: 20px; grid-template-columns: minmax(0,1.56fr) minmax(320px,1fr); align-items: start }
+.mk-columns > *, .mk-split > *, .mk-pair > *, .mk-form, .mk-field, .mk-actions, .mk-metric > * { min-width: 0 }
+.mk-panel,.mk-metrics,.mk-progress { background: #fff; border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 2px 3px rgb(23 42 50 / 3%) }
+.mk-panel { overflow: clip }
+.mk-pad,.mk-progress,.mk-details { padding: clamp(18px, 2.2vw, 29px) }
+.mk-info,.mk-note { padding: 13px 18px; background: #edf5fd; color: #2a4b67; border: 1px solid #cfdfec; border-radius: 9px }
+.mk-info a { white-space: normal; font-size: 13px; color: #17517f }
+.mk-note.mk-warning,.mk-caution { background: #fff8ea; color: #744018; border-color: #efdbb3 }
+.mk-note.mk-success { background: #eaf6ee; color: #135337; border-color: #b7ddbf }
+.mk-note.mk-error { background: #fff2f0; color: #8d2917; border-color: #edccbf }
+.mk-metrics { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); padding: 20px 0 }
+.mk a.mk-metric { padding: 2px clamp(14px,2.1vw,30px); border-right: 1px solid var(--line); color: var(--quiet); font-weight: 530; font-size: 13px; flex-wrap: nowrap }
+.mk a.mk-metric:last-child { border: 0 }
+.mk a.mk-metric:hover { color: var(--green); text-decoration: none }
+.mk a.mk-metric:hover .mk-symbol { background: #cef1c8 }
+.mk-metric strong { display: block; font-size: 29px; font-weight: 665; line-height: 1.15; color: var(--ink); letter-spacing: -.045em; margin-top: 3px }
+.mk-symbol { background: #e6f4ea; color: var(--green); width: 43px; height: 43px }
+.mk-symbol .dashicons { font-size: 23px; width: 23px; height: 23px }
+.mk-metric:nth-child(2) .mk-symbol { background: #e6eff9; color: #2c5e87 }
+.mk-metric:nth-child(3) .mk-symbol { background: #fff3da; color: #905301 }
+.mk-metric:nth-child(4) .mk-symbol { background: #f1eafa; color: #614396 }
+.mk-progress { padding-block: 16px; color: var(--quiet); font-size: 13px }
+.mk-progress strong { font-size: 15px; color: var(--ink) }
+.mk progress { display: block; width: 100%; height: 7px; border: none; border-radius: 8px; background: #e4ede8; overflow: hidden; accent-color: var(--green); margin: 10px 0 }
+.mk progress::-webkit-progress-bar { background: #e4ede8 }
+.mk progress::-webkit-progress-value { background: #27835a; border-radius: 8px }
+.mk-intro h2 { font-size: clamp(22px,2.4vw,30px); max-width: 46ch }
+.mk-intro { padding: 5px 0 }
+.mk-listhead { padding: 23px 24px 17px }
+.mk-listhead p { margin-top: 4px }
+.mk-count { font-size: 13px; vertical-align: middle; letter-spacing: 0; margin-left: 4px }
+.mk-filters { display: grid; grid-template-columns: minmax(180px,1.6fr) repeat(5,minmax(94px,1fr)) auto auto; align-items: end; gap: 12px; padding: 4px 24px 22px }
+.mk .mk-field { display: flex; flex-direction: column; gap: 6px; color: #293d45; font-size: 13px; font-weight: 600 }
+.mk .mk-field small { margin-left: 5px; font-size: 12px }
+.mk :is(input:not([type=checkbox],[type=radio],[type=hidden]),select,textarea) {
+    display: block; margin: 0; border-radius: 7px; background-color: #fff; border: 1px solid #acbcc1; box-shadow: none;
+    color: var(--ink); height: 39px; width: 100%; min-width: 0; max-width: 100%; padding: 7px 11px; font-size: 14px; line-height: 1.45; font-weight: 430;
+}
+.mk :is(input,textarea)::placeholder { color: #62727a; opacity: 1 }
+.mk select { padding-right: 27px; text-overflow: ellipsis }
+.mk textarea { height: auto; min-height: 78px; resize: vertical }
+.mk input[type=checkbox],.mk input[type=radio] {
+    appearance: none; margin: 0; width: 18px; height: 18px; min-width: 18px; padding: 0;
+    display: inline-grid; place-items: center; border: 1px solid #708991; box-shadow: none; flex: 0 0 auto;
+}
+.mk input[type=checkbox]:is(:checked,:indeterminate),.mk input[type=radio]:checked { border-color: var(--green); background: var(--green) }
+.mk input[type=checkbox]:is(:checked,:indeterminate)::before,.mk input[type=radio]:checked::before {
+    display: block; content: ""; margin: 0; padding: 0; border: 0; float: none; background: none;
+}
+.mk input[type=checkbox]:checked::before {
+    width: 6px; height: 11px; border-right: 2px solid white; border-bottom: 2px solid white; transform: translateY(-1px) rotate(45deg);
+}
+.mk input[type=checkbox]:indeterminate::before { width: 10px; height: 2px; border: 0; background: white; transform: none }
+.mk input[type=radio]:checked::before { width: 8px; height: 8px; border-radius: 50%; background: white }
+@media (forced-colors: active) {
+    .mk input[type=checkbox],.mk input[type=radio] { appearance: auto }
+    .mk input[type=checkbox]::before,.mk input[type=radio]::before { display: none !important }
+}
+.mk select:disabled,.mk input:disabled,.mk button:disabled { opacity: .63; cursor: not-allowed }
+.mk .mk-check { display: flex; gap: 9px; align-items: baseline; line-height: 1.5; cursor: pointer; margin: 12px 0; font-weight: 480 }
+.mk .mk-check input { align-self: flex-start; margin-top: 3px }
+.mk .mk-button,.mk a.mk-button {
+    appearance: none; min-height: 39px; width: fit-content; max-width: 100%; font: inherit; font-size: 13px; font-weight: 620;
+    padding: 9px 16px; justify-content: center; gap: 7px; line-height: 1.35; border: 1px solid transparent; border-radius: 8px; text-decoration: none; cursor: pointer;
+    transition: background-color .15s, border-color .15s;
+}
+.mk .mk-primary,.mk a.mk-primary { color: #fff; background: var(--green) }
+.mk .mk-primary:hover:not(:disabled),.mk a.mk-primary:hover { background: #103c2d; color: #fff }
+.mk .mk-secondary,.mk .mk-small,.mk a.mk-secondary { background: #fff; color: var(--ink); border-color: #b7c5c9 }
+.mk .mk-secondary:hover,.mk .mk-small:hover,.mk a.mk-secondary:hover { color: var(--green); border-color: #628a7e; background: #f2f8f5 }
+.mk .mk-small { min-height: 34px; padding: 7px 13px }
+.mk .mk-button:disabled { cursor: not-allowed; box-shadow: none }
+.mk-reset { font-size: 13px; padding: 9px 0 }
+.mk-selection { padding: 10px 24px; background: var(--soft); border-block: 1px solid var(--line); gap: 10px }
+.mk .mk-selection select { width: 185px; height: 35px; max-width: 210px; font-size: 13px }
+.mk-selection .mk-check { margin: 0 6px 0 0; min-width: 125px; font-size: 13px }
+.mk-selection .mk-hint { margin-left: auto }
+.mk-scroll { overflow-x: auto; overscroll-behavior-x: contain }
+.mk-table { border: 0; border-collapse: collapse; width: 100%; text-align: left; font-size: 13px; line-height: 1.42; overflow-wrap: normal }
+.mk-table td,.mk-table th { padding: 13px 14px; border: 0; vertical-align: middle; text-align: left; font-weight: 435; max-width: 350px; overflow-wrap: anywhere }
+.mk-table th:first-child,.mk-table td:first-child { padding-left: 24px }
+.mk-table th:last-child,.mk-table td:last-child { padding-right: 24px }
+.mk-table thead th { color: var(--quiet); font-size: 12px; font-weight: 600; white-space: nowrap; padding-block: 12px; background: #fafbfc }
+.mk-table tbody tr { border-top: 1px solid #e6ebed }
+.mk-table tbody tr:hover { background: #f8faf9 }
+.mk-table tbody tr.mk-selected { background: #f0f9f2 }
+.mk-products th[scope=row] { width: 34%; min-width: 215px }
+.mk-products td { min-width: 86px }
+.mk-products .mk-cell-check { min-width: 40px; width: 40px; padding-right: 0 }
+.mk-name { flex-wrap: nowrap; overflow-wrap: anywhere; font-size: 14px; gap: 12px }
+.mk-name img,.mk-tile { flex: 0 0 48px; border: 1px solid #e4e9e9; border-radius: 9px; object-fit: contain; background: #fff; width: 48px; height: 48px; color: #53766e }
+.mk-tile { background: #f1f5f4 }
+.mk-name > span:last-child { color: var(--ink); min-width: 0 }
+.mk-table small { display: block; margin-top: 4px; font-size: 12px }
+.mk .mk-compare-link { display: inline-block; margin: 3px 0 0 60px; padding-block: 3px; font-size: 12px; line-height: 1.4; font-weight: 580 }
+.mk-names { scroll-margin-top: 58px; overflow-wrap: anywhere; text-align: left }
+.mk .mk-names ul { list-style: none; padding: 0; margin: 16px 0 0 }
+.mk .mk-names li { display: grid; grid-template-columns: minmax(0,1.2fr) minmax(0,1fr) auto; align-items: center; gap: 12px; padding: 12px; border-top: 1px solid var(--line); margin: 0; font-size: 13px }
+.mk-names li[aria-current] { background: #eaf5ef }
+.mk .mk-names small { display: block; font-size: 12px; color: var(--quiet); margin-top: 4px }
+.mk .mk-names .mk-actions { gap: 16px; font-size: 13px }
+.mk .mk-names .mk-actions a { display: inline-block; padding-block: 5px }
+@media (max-width: 720px) {
+    .mk .mk-names li { grid-template-columns: minmax(0,1fr) auto; gap: 7px; padding-inline: 8px }
+    .mk .mk-names li > :nth-child(2) { max-width: 105px }
+    .mk .mk-names .mk-actions { grid-column: 1/-1; justify-content: space-between }
+}
+.mk-open { white-space: nowrap; display: inline-block; padding: 7px 0 }
+.mk-paging { border-top: 1px solid var(--line); padding: 15px 24px; font-size: 13px; color: var(--quiet); gap: 17px }
+.mk-paging span:first-child { margin-right: auto }
+.mk-badge { background: #eef1f3; color: #405665 }
+.mk-badge.mk-new { background: #e4effe; color: #245586 }
+.mk-badge.mk-queued { background: #f0ecfc; color: #594788 }
+.mk-badge.mk-review,.mk-badge.mk-changed { background: #fff1d2; color: #784408 }
+.mk-badge.mk-failed { background: #ffebe8; color: #882e17 }
+.mk-badge.mk-published,.mk-badge.mk-draft { background: #e1f3e8; color: #135237 }
+.mk-empty { text-align: center; padding: 48px 20px 58px; border-top: 1px solid var(--line) }
+.mk-empty p { max-width: 55ch; margin-inline: auto }
+.mk-empty > .dashicons { width: 45px; height: 45px; font-size: 38px; color: #4a7563; margin-bottom: 8px }
+.mk-empty .mk-button { margin: 21px auto 0 }
+.mk .mk-zero { padding: 6px 24px 24px }
+.mk-pair { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px; align-items: start }
+.mk-line { align-items: end }
+.mk-line .mk-field { flex: 1 1 245px }
+.mk-group { padding-top: 18px; margin-top: 21px; border-top: 1px solid var(--line) }
+.mk-group summary,.mk-details summary { font-weight: 620; font-size: 15px; cursor: pointer; line-height: 1.45 }
+.mk :is(.mk-details,.mk-group) summary::marker { color: #50756b; font-size: .86em }
+.mk .mk-details[open] > summary { margin-bottom: 16px }
+.mk .mk-details { padding-block: 19px }
+.mk-pad > .mk-form, .mk-form > :is(.mk-field,.mk-pair,fieldset,.mk-button), .mk-pad > .mk-field, .mk-pad > .mk-pair, .mk-group > .mk-pair { margin-top: 16px }
+.mk-data { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1.2fr); gap: 0; margin-top: 11px; font-size: 13px; line-height: 1.45 }
+.mk-data dt,.mk-data dd { padding: 10px 0; border-bottom: 1px solid #e8eded; margin: 0; overflow-wrap: anywhere }
+.mk-data dt { color: var(--quiet) }
+.mk-data dd { text-align: right; padding-left: 12px; font-weight: 580 }
+.mk-data dd:last-child,.mk-data dt:nth-last-child(2) { border: 0 }
+.mk .mk-total { color: var(--green); font-weight: 660; font-size: 26px; letter-spacing: -.04em }
+.mk .mk-save .mk-button { width: 100%; padding: 14px }
+.mk-events { list-style: none; margin: 18px 0 0; padding: 0 }
+.mk-events li { border-top: 1px solid var(--line); padding: 11px 0; display: flex; flex-wrap: wrap; gap: 5px 15px; align-items: baseline; font-size: 13px; margin: 0 }
+.mk-events li > span { flex: 0 1 235px; color: var(--quiet); font-size: 12px }
+.mk-events li > div { flex: 1 1 255px }
+.mk-back { width: fit-content; display: inline-block; font-size: 13px }
+.mk-hero { display: block; width: 100%; margin-top: 12px; border-radius: 12px; overflow: hidden }
+.mk-hero img,.mk-source img,.mk-choices img,.mk-sources img,.mk-compare img { display: block; max-width: 100%; height: auto; width: 100%; object-fit: contain; background: #fff; border-radius: 9px }
+.mk-hero img { max-height: 335px; margin: auto }
+.mk-source { display: grid; grid-template-columns: minmax(0,.82fr) minmax(0,1.35fr); gap: 20px; align-items: center; margin-top: 10px }
+.mk-source:not(:has(img)) { grid-template-columns: minmax(0,1fr) }
+.mk-source .mk-data { margin: 0 }
+.mk-sources,.mk-choices { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit,minmax(min(100%,108px),1fr)); margin: 12px 0 0 }
+.mk-choices label,.mk-sources a,.mk-compare { padding: 8px; text-align: center; font-size: 12px; border-radius: 10px; border: 1px solid var(--line); min-width: 0 }
+.mk-choices label { cursor: pointer; display: grid; align-content: space-between; gap: 8px }
+.mk-choices label:has(input:checked) { border-color: var(--green); box-shadow: inset 0 0 0 1px var(--green); background: #f2f9f5 }
+.mk-choices label span { display: flex; justify-content: center; align-items: center; gap: 5px }
+.mk-choices img,.mk-sources img { height: 95px }
+.mk-choices img { aspect-ratio: 1 }
+.mk-compare img { height: 180px }
+.mk-links { margin-block: 12px; gap: 16px; font-size: 13px }
+.mk .mk-copy :is(h2,h3) { font-size: 17px; margin: 17px 0 6px; letter-spacing: -.01em }
+.mk .mk-copy h3:first-child { font-size: 20px; margin: 0 }
+.mk-copy ul,.mk-caution ul,.mk-blockers { padding-left: 20px; margin: 12px 0 0; list-style: disc }
+.mk-blockers { color: var(--alert); margin-bottom: 15px }
+.mk-copy li,.mk-caution li,.mk-blockers li { margin-bottom: 7px }
+.mk-serp { margin-top: 12px; overflow-wrap: anywhere }
+.mk-serp strong { font-weight: 450; display: block; color: #1b4bac; font-size: 19px; margin-top: 3px; line-height: 1.3 }
+.mk-serp p { margin-top: 3px }
+.mk-pre { white-space: pre-line }
+.mk del,.mk ins { display: block; background: #fff4f1; padding: 12px; border-radius: 8px; text-decoration: none; white-space: pre-wrap; overflow-wrap: anywhere }
+.mk ins { background: #eaf6ed }
+.mk-proposal { border: 1px solid #89b5a2 }
+.mk-proposal h4 { margin: 20px 0 7px }
+.mk-foot { margin: 4px 0 25px; padding-top: 15px; border-top: 1px solid #d6dfe0 }
+@media (min-width: 1300px) {
+    .mk-header { padding-top: 36px }
+    .mk-main, .mk-stack { gap: 22px }
+}
+@media (max-width: 1360px) {
+    .mk-filters { grid-template-columns: 1fr 1fr 1fr 1fr }
+    .mk-filters .mk-reset { align-self: center; margin-top: 22px }
+}
+@media (max-width: 1100px) {
+    .mk { margin-right: 16px }
+    .mk-metric { gap: 9px }
+    .mk-symbol { width: 34px; height: 34px }
+    .mk-symbol .dashicons { font-size: 19px; width: 19px; height: 19px }
+    .mk .mk-columns { grid-template-columns: minmax(0,1fr) minmax(275px,.8fr); gap: 14px }
+    .mk-source { grid-template-columns: 1fr }
+    .mk-source img { max-height: 240px }
+    .mk-pair { grid-template-columns: minmax(0,1fr) }
+    .mk .mk-diff { grid-template-columns: repeat(2,minmax(0,1fr)) }
+}
+@media (max-width: 930px) {
+    .mk-metrics { grid-template-columns: repeat(2,minmax(0,1fr)); row-gap: 19px }
+    .mk a.mk-metric:nth-child(even) { border: 0 }
+    .mk .mk-columns { grid-template-columns: minmax(0,1fr) }
+    .mk-pair { grid-template-columns: repeat(2,minmax(0,1fr)) }
+    .mk-products thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden }
+    .mk-products,.mk-products tbody { width: 100%; display: block }
+    .mk-products tr { display: grid; grid-template-columns: 1fr 1fr; position: relative; gap: 9px 18px; padding: 16px 21px }
+    .mk-products :is(th,td),.mk-products tr :is(td,th):first-child,.mk-products tr td:last-child { display: block; padding: 0; max-width: none; min-width: 0 }
+    .mk-products th[scope=row] { grid-column: 1/-1; width: calc(100% - 36px); min-width: 0; margin-bottom: 3px }
+    .mk-products .mk-cell-check { position: absolute; right: 12px; top: 21px; text-align: center }
+    .mk-products td[data-label]::before { content: attr(data-label); display: block; font-size: 11px; font-weight: 570; color: var(--quiet); margin-bottom: 2px }
+    .mk-products td:last-child { grid-column: 1/-1 }
+    .mk-filters { grid-template-columns: repeat(3,minmax(0,1fr)) }
+    .mk-filters .mk-reset { margin-top: 0 }
+}
+@media (max-width: 782px) {
+    .mk { margin: 0 10px 0 0 }
+    .mk :is(input:not([type=radio],[type=checkbox],[type=hidden]),select,textarea) { font-size: 16px; min-height: 44px }
+    .mk .mk-button,.mk a.mk-button { min-height: 44px }
+    .mk .mk-check { align-items: center }
+    .mk-tabs { gap: 4px 17px }
+    .mk-tabs a { padding-block: 11px; font-size: 13px }
+    .mk-header { padding: 22px 0 16px; gap: 15px }
+    .mk h1 { font-size: 26px }
+    .mk .mk-filters,.mk-listhead,.mk-selection,.mk-paging { padding-inline: 17px }
+    .mk .mk-filters { grid-template-columns: repeat(2,minmax(0,1fr)) }
+    .mk .mk-selection select { max-width: 100%; flex: 1 0 160px }
+    .mk-selection .mk-hint { flex-basis: 100%; margin: 0 }
+    .mk-selection .mk-check { min-height: 44px }
+    .mk-selection .mk-check input { align-self: auto; margin: 0 }
+    .mk .mk-choices { grid-template-columns: repeat(auto-fit,minmax(min(100%,120px),1fr)) }
+}
+@media (max-width: 540px) {
+    .mk-metrics { padding-block: 14px; gap: 12px 0 }
+    .mk-metric strong { font-size: 24px }
+    .mk a.mk-metric { padding-inline: 11px; font-size: 12px; gap: 8px }
+    .mk .mk-pair { grid-template-columns: minmax(0,1fr) }
+    .mk .mk-diff { gap: 6px }
+    .mk .mk-paging { gap: 14px }
+    .mk-info { align-items: flex-start }
+    .mk .mk-paging span:first-child { flex-basis: 100% }
+    .mk .mk-identity { flex: 1 0 100% }
+    .mk .mk-header .mk-actions { width: 100%; justify-content: space-between }
+    .mk .mk-tabs { display: grid; grid-template-columns: minmax(0,.85fr) minmax(0,1.15fr); gap: 0 10px }
+    .mk .mk-tabs a { min-height: 45px; font-size: 12.5px; padding: 5px 0 }
+    .mk-products tr { padding-inline: 16px }
+    .mk-count { display: inline-block }
+    .mk-choices img { max-width: 130px; margin: auto }
+    .mk .mk-intro .mk-actions { gap: 7px }
+    .mk .mk-button,.mk a.mk-button { padding-inline: 12px }
+}
+@media (max-width: 380px) {
+    .mk-symbol { display: none }
+    .mk .mk-filters { grid-template-columns: minmax(0,1fr) }
+    .mk .mk-reset { text-align: center }
+}
+@media (prefers-reduced-motion: reduce) { .mk .mk-button { transition: none } }
