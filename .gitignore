@@ -72,6 +72,8 @@ logs/
 .superpowers/
 .devin/
 ga-ads-api-feasibility.json
+# Local verification scratch (live-probe scripts, deploy evidence). Never CI input.
+/outputs/
 
 # --- Editor / OS ---
 .idea/

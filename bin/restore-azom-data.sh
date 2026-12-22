@@ -139,6 +139,7 @@ declare -A _LEGACY_DB_FILES=(
   [i18n_jobs_db]="i18n_jobs.sqlite3"
   [wp_repair_memory_db]="wp_repair_memory.sqlite3"
   [budget_ledger_db]="budget_ledger.sqlite3"
+  [missions_db]="missions.sqlite3"
 )
 for _key in "${!_LEGACY_DB_FILES[@]}"; do
   _declared="$(manifest_value "${_key}_bytes")"

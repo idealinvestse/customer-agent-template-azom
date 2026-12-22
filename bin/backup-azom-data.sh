@@ -156,7 +156,7 @@ entry_sha256_of() {
 # SQLite's online backup API keeps each live database consistent under WAL writes.
 declare -a MANIFEST_DB_ENTRIES=()
 declare -a EXPECTED_DB_NAMES=()
-for database in cases telegram_jobs research_jobs messenger_jobs messenger_proposals wp_change_ledger seo_studio shop_intel market_sync i18n i18n_jobs wp_repair_memory budget_ledger; do
+for database in cases telegram_jobs research_jobs messenger_jobs messenger_proposals wp_change_ledger seo_studio shop_intel market_sync i18n i18n_jobs wp_repair_memory budget_ledger missions; do
   case "$database" in
     cases)
       SOURCE_DB="${DATA_DIR}/cases.db"
@@ -210,6 +210,10 @@ for database in cases telegram_jobs research_jobs messenger_jobs messenger_propo
       SOURCE_DB="${DATA_DIR}/budget_ledger.sqlite3"
       TARGET_DB="${BUILD_DIR}/budget_ledger.sqlite3"
       ;;
+    missions)
+      SOURCE_DB="${DATA_DIR}/missions.sqlite3"
+      TARGET_DB="${BUILD_DIR}/missions.sqlite3"
+      ;;
   esac
   if [[ -f "$SOURCE_DB" ]]; then
     log "Creating online SQLite backup of ${database}"
@@ -225,7 +229,7 @@ for _found_db in "${DATA_DIR}"/*.db "${DATA_DIR}"/*.sqlite "${DATA_DIR}"/*.sqlit
   [[ -e "$_found_db" ]] || continue
   _base_db="$(basename "$_found_db")"
   case "$_base_db" in
-    cases.db|telegram_jobs.sqlite3|research_jobs.sqlite3|messenger_jobs.sqlite3|messenger_proposals.sqlite3|wp_change_ledger.sqlite3|seo_studio.sqlite3|shop_intel.sqlite3|market_sync.sqlite3|i18n.sqlite3|i18n_jobs.sqlite3|wp_repair_memory.sqlite3|budget_ledger.sqlite3|web_search_cache.sqlite3)
+    cases.db|telegram_jobs.sqlite3|research_jobs.sqlite3|messenger_jobs.sqlite3|messenger_proposals.sqlite3|wp_change_ledger.sqlite3|seo_studio.sqlite3|shop_intel.sqlite3|market_sync.sqlite3|i18n.sqlite3|i18n_jobs.sqlite3|wp_repair_memory.sqlite3|budget_ledger.sqlite3|missions.sqlite3|web_search_cache.sqlite3)
       ;;
     *)
       die "Oregistrerad SQLite-databas i ${DATA_DIR}: ${_base_db}. Lägg till den i backup- och återställningsregistret."
@@ -246,6 +250,10 @@ TARBALL="${BUILD_DIR}/azom-data.tar.gz"
 # because research_jobs.sqlite3 is backed up separately and artifacts can grow large.
 # On restore without research_artifacts, get_brief() reports artifacts unavailable.
 # Take a separate encrypted copy if Oscar needs an off-box restore.
+# agent-workspaces and agent-repositories hold real Git checkouts for agent sessions.
+# Their branches live in the source repositories, outside AZOM_DATA_DIR, so they are
+# excluded like wp_workspaces. missions.sqlite3 keeps the session history. A restored
+# session whose checkout is missing needs operator inspection before it can continue.
 tar -czf "$TARBALL" \
   --exclude="${BACKUP_DIR}" \
   --exclude="$(basename "$BACKUP_DIR")" \
@@ -304,6 +312,9 @@ tar -czf "$TARBALL" \
   --exclude="*/budget_ledger.sqlite3" \
   --exclude="*/budget_ledger.sqlite3-wal" \
   --exclude="*/budget_ledger.sqlite3-shm" \
+  --exclude="*/missions.sqlite3" \
+  --exclude="*/missions.sqlite3-wal" \
+  --exclude="*/missions.sqlite3-shm" \
   --exclude="*/web_search_cache.sqlite3*" \
   --exclude="*/model_oauth" \
   --exclude="*/model_oauth/*" \
@@ -315,6 +326,10 @@ tar -czf "$TARBALL" \
   --exclude="*/wp_file_payloads/*" \
   --exclude="*/wp_workspaces" \
   --exclude="*/wp_workspaces/*" \
+  --exclude="*/agent-workspaces" \
+  --exclude="*/agent-workspaces/*" \
+  --exclude="*/agent-repositories" \
+  --exclude="*/agent-repositories/*" \
   --exclude="*/research_artifacts*" \
   --exclude="*/wp_ssh.lock" \
   --exclude="*/search_router_health.lock" \
@@ -364,6 +379,7 @@ sha256_of() {
   echo "i18n_jobs_db_bytes=$(stat -c%s "${BUILD_DIR}/i18n_jobs.sqlite3" 2>/dev/null || echo 0)"
   echo "wp_repair_memory_db_bytes=$(stat -c%s "${BUILD_DIR}/wp_repair_memory.sqlite3" 2>/dev/null || echo 0)"
   echo "budget_ledger_db_bytes=$(stat -c%s "${BUILD_DIR}/budget_ledger.sqlite3" 2>/dev/null || echo 0)"
+  echo "missions_db_bytes=$(stat -c%s "${BUILD_DIR}/missions.sqlite3" 2>/dev/null || echo 0)"
   echo "tarball_bytes=$(stat -c%s "$TARBALL" 2>/dev/null || echo 0)"
   echo "tarball_sha256=$(sha256_of "$TARBALL")"
   echo "outbox=${OUTBOX}"

@@ -180,3 +180,37 @@ def test_rotation_ignores_dirs_without_manifest(sandbox: dict) -> None:
     assert proc.returncode == 0, proc.stderr
     assert not complete.exists()
     assert orphan.exists()
+
+
+def test_missions_database_is_backed_up_and_declared(sandbox: dict) -> None:
+    """The orchestrator's missions.sqlite3 must not trip the unregistered-database guard."""
+    (sandbox["data"] / "missions.sqlite3").write_bytes(b"sqlite-bytes")
+    proc = _run(sandbox)
+    assert proc.returncode == 0, proc.stderr
+    assert "Oregistrerad" not in proc.stderr
+    backup = [d for d in _dirs(sandbox) if d.name != "outbox"][0]
+    assert (backup / "missions.sqlite3").is_file()
+    manifest = (backup / "manifest.txt").read_text()
+    assert "db_missions_file=missions.sqlite3" in manifest
+    assert "missions" in manifest.split("expected_databases=")[1].splitlines()[0].split(",")
+
+
+def test_unregistered_database_still_fails_closed(sandbox: dict) -> None:
+    (sandbox["data"] / "surprise.sqlite3").write_bytes(b"sqlite-bytes")
+    proc = _run(sandbox)
+    assert proc.returncode != 0
+    assert "Oregistrerad" in proc.stderr
+    assert _dirs(sandbox) == []
+
+
+def test_agent_checkouts_stay_out_of_the_tarball_and_restore_knows_missions() -> None:
+    backup_src = SCRIPT.read_text(encoding="utf-8")
+    for token in (
+        '--exclude="*/missions.sqlite3-wal"',
+        '--exclude="*/agent-workspaces/*"',
+        '--exclude="*/agent-repositories/*"',
+        "missions_db_bytes=",
+    ):
+        assert token in backup_src
+    restore_src = (REPO_ROOT / "bin" / "restore-azom-data.sh").read_text(encoding="utf-8")
+    assert '[missions_db]="missions.sqlite3"' in restore_src
