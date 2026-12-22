@@ -11,7 +11,7 @@ hreflang: da-DK
 site:
   domain: azom.dk
   canonical_url: https://azom.dk
-  support_email: support@azom.dk
+  support_email: info@azom.dk
   currency: DKK
   currency_symbol: "kr."
   thousands_sep: "."
@@ -73,6 +73,7 @@ pricing:
 
 payments:
   allowed:
+    - "Kustom Checkout"
     - "MobilePay"
     - "Dankort"
     - "Visa/Dankort"
@@ -86,6 +87,8 @@ payments:
 
 shipping:
   allowed_carriers:
+    - "DHL Home Delivery"
+    - "FedEx Express Home Delivery"
     - "GLS"
     - "PostNord"
     - "DAO"
@@ -93,8 +96,9 @@ shipping:
     - "Posten"
     - "Bring"
     - "Helthjem"
-  delivery_window: "1–3 hverdage"
-  free_shipping_threshold_dkk: 699
+  # Landsdækkende hjemmelevering. Ingen mindsteordre eller områdetillæg.
+  delivery_window: "5–7 hverdage"
+  free_shipping_threshold_dkk: 0
   woo_paths:
     shop: "/butik/"
     cart: "/kurv/"

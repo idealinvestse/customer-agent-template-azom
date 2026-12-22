@@ -1031,7 +1031,31 @@ def test_two_pass_entity_coherence_and_auto_legal_page_detection(
     assert coh["canonical_da_slug"] == "traadloes-apple-carplay-skaerm-til-volvo-xc60"
 
     legal_item = next(i for i in store.list_items(job_id) if i["source_entity_id"] == "888")
-    assert "GLS" in legal_item["translated_text"]
-    assert "PostNord" in legal_item["translated_text"]
-    assert "DAO" in legal_item["translated_text"]
+    shipping = legal_item["translated_text"]
+    assert "DHL Home Delivery" in shipping and "FedEx Express Home Delivery" in shipping
+    assert "Gratis hjemmelevering i hele Danmark" in shipping
+    assert "intet minimumskøb og ingen fragttillæg" in shipping
+    assert "5–7 hverdage" in shipping and "<strong>0 kr.</strong>" in shipping
+    for legacy in ("699 kr", "99 kr.", "pakkeshop", "Posten", "Bring", "1–3 hverdage"):
+        assert legacy not in shipping
     assert legal_item["status"] == "needs_review"  # Mandatory human review for legal pages!
+
+
+def test_dk_templates_consistent_and_current():
+    tpl_dir = Path(__file__).resolve().parents[1] / "config" / "i18n" / "templates" / "da_dk"
+    om_os = (tpl_dir / "om_os.html").read_text(encoding="utf-8")
+    privacy = (tpl_dir / "privatlivspolitik.html").read_text(encoding="utf-8")
+    terms = (tpl_dir / "handelsbetingelser.html").read_text(encoding="utf-8")
+
+    assert "5–7 hverdage" in om_os
+    for stale in ("1–3 hverdage", "GLS", "PostNord", "DAO", "Klarna", "MobilePay"):
+        assert stale not in om_os
+        assert stale not in privacy
+    assert "DHL Home Delivery" in privacy and "FedEx Express Home Delivery" in privacy
+    assert "klageportal" not in terms.lower()
+    market_yaml = (tpl_dir.parents[1] / "market_dk.yaml").read_text(encoding="utf-8")
+    assert "support_email: info@azom.dk" in market_yaml
+    for html_file in tpl_dir.glob("*.html"):
+        text = html_file.read_text(encoding="utf-8")
+        assert "support@azom.dk" not in text, html_file.name
+        assert "info@azom.dk" in text, html_file.name
