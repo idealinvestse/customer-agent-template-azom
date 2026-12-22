@@ -725,7 +725,10 @@ def resolve_native_tools(
                         focused.update(TOOL_CAPABILITIES.get(mapped, ()))
                         resolved_caps.add(mapped)
             if resolved_caps & {"workspace", "fe_plan"}:
-                focused.update(_WORKSPACE_EXTRA_NATIVE_TOOLS)
+                from ecom_ops.runtime_env import staging_first_required
+
+                if staging_first_required() or "staging" in (getattr(state, "explicit_site_id", None) or "").lower():
+                    focused.update(_WORKSPACE_EXTRA_NATIVE_TOOLS)
             target_names = base_names & focused
     out: list[dict[str, Any]] | None = None
     export_fn = getattr(_wp_registry, "export_openai_tools", None)
@@ -1373,10 +1376,19 @@ def prepare_wp_turn(
         and editable_active_review
         and (active_review_followup or is_wp_continuation or sticky_active_review)
     ):
-        followup_imgs = pick_followup_images(prior_active_review)
-        if followup_imgs:
-            valid_images = followup_imgs
-            auto_attached_images = True
+        _vis_followup = bool(
+            VISION_WP_INTENT_RE.search(user_message or "")
+            or re.search(
+                r"\b(?:bild(?:en)?|sk[äa]rmdump(?:en)?|ser\b|syns\b|design(?:en)?|f[äa]rg|layout(?:en)?|preview|knapp(?:en)?|mobil|desktop|[öo]verlapp\w*|visuell\w*)\b",
+                user_message or "",
+                re.I,
+            )
+        )
+        if _vis_followup:
+            followup_imgs = pick_followup_images(prior_active_review)
+            if followup_imgs:
+                valid_images = followup_imgs
+                auto_attached_images = True
 
     has_vision_wp_intent = (
         bool(inbound_images)
@@ -2176,7 +2188,6 @@ def append_wp_guidance_blocks(
             for part in (
                 user_message,
                 clarification_context,
-                "woocommerce button css" if state.active_review_followup else "",
             )
             if part
         )

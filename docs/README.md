@@ -130,6 +130,7 @@ Each major surface has one **primary** living doc:
 | SEO Studio (SE / NO / DK) | [`SEO_STUDIO.md`](SEO_STUDIO.md) · [`../skills/wordpress-seo/SKILL.md`](../skills/wordpress-seo/SKILL.md) |
 | Model router | [`MODEL_ROUTER.md`](MODEL_ROUTER.md) · [`runbooks/model-oauth.md`](runbooks/model-oauth.md) |
 | Web search & Deep Research | [`WEB_SEARCH_RESEARCH.md`](WEB_SEARCH_RESEARCH.md) |
+| Missions, model teams, agent sessions & coding jobs (`orchestration`) | [`SYSTEM_OVERVIEW.md`](SYSTEM_OVERVIEW.md#parallel-store-reviews) (sections 1.4 and 2.15) · [`CLI_REFERENCE.md`](CLI_REFERENCE.md#ops-missions) · [`MODEL_ROUTER.md`](MODEL_ROUTER.md#mission-teams) · [`DEVELOPER_GUIDE.md`](DEVELOPER_GUIDE.md#offline-verification-for-coding-jobs) |
 | Webshop Intelligence (`shop_intel`) | [`SHOP_INTEL.md`](SHOP_INTEL.md) · [`../skills/webshop-intelligence/SKILL.md`](../skills/webshop-intelligence/SKILL.md) |
 | Toolchain & skill audit | [`TOOLCHAIN_REVIEW_FRAMEWORK.md`](TOOLCHAIN_REVIEW_FRAMEWORK.md) · [`TOOLCHAIN_AUDIT_REPORT.md`](TOOLCHAIN_AUDIT_REPORT.md) · [`WP_SKILL_GUARDRAILS.md`](WP_SKILL_GUARDRAILS.md) |
 | Telegram | [`TELEGRAM_OPENCLAW.md`](TELEGRAM_OPENCLAW.md) |

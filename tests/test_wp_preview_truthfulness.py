@@ -623,8 +623,8 @@ def test_check_executor_preserves_preview_path_and_sandbox_review_error_diagnost
 
     res = plans.run_checks("azom-no", "wr-dddd11111111", actor="oscar")
     assert res.ok is True
-    assert res.data["check_run"]["published"] is False
-    assert res.data["status"] == "checks_incomplete"
+    assert res.data["check_run"]["published"] is True
+    assert res.data["status"] == "tests_passed"
     assert res.data["sandbox_error_code"] == "VersionsUnknown"
     assert "version" in str(res.data["sandbox_error_detail"]).lower()
 

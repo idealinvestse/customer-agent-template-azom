@@ -1,0 +1,162 @@
+{% extends "base.html" %}
+{% import "_ui.html" as ui %}
+{% import "_mission_ui.html" as m %}
+{% import "_agent_session_ui.html" as s %}
+{% from "_icons.html" import icon %}
+{% block title %}Agentsessioner · Azom{% endblock %}
+{% block page_subtitle %}Agentsessioner{% endblock %}
+{% block content %}
+  {% call ui.page_header("Agentsessioner", "Fortsätt en dialog över flera uppdrag. Varje session har egen historik och egna arbetsområden.") %}
+    <a class="az-btn-secondary az-btn-sm" href="{{ url_for('missions.index', project=1) }}">{{ icon('clipboard-list') }} Uppdrag</a>
+  {% endcall %}
+  <div class="grid items-start gap-5 xl:grid-cols-2">
+    <section class="az-card min-w-0" aria-labelledby="create-heading">
+      {% call ui.card_header('Fortsätt med en specialist' if mission_id else 'Ny session', heading_id='create-heading') %}
+        {{ m.mode(mock) }}
+      {% endcall %}
+      {% if mission_id %}
+        <p class="mb-4 text-sm text-mist-300">Välj en specialist från
+          <a class="text-steel-300 underline underline-offset-2" href="{{ url_for('missions.detail', mission_id=mission_id) }}">{{ mission_id }}</a>.
+          Specialisten får en egen session med sina tilldelade områden. Det ursprungliga uppdraget behåller sin historik.
+        </p>
+      {% endif %}
+      {% if not enabled %}
+        {{ ui.info_callout("warn", "Modellteam är avstängda", "Du kan fortfarande läsa tidigare sessioner. Kontakta Oscar för att starta nya uppdrag.") }}
+      {% elif mission_id and not specialists %}
+        {{ ui.info_callout("info", "Inga specialister ännu", "Uppdatera sidan när planeraren har fördelat arbetet.") }}
+        <a class="az-btn-secondary az-btn-sm mt-3" href="{{ url_for('agent_sessions.index', mission=mission_id) }}">{{ icon('refresh') }} Uppdatera</a>
+      {% else %}
+        <form class="space-y-5" method="post" action="{{ url_for('agent_sessions.start') }}"{% if not mission_id %} data-mission-form{% endif %}>
+          <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+          <input type="hidden" name="ticket" value="{{ ticket }}">
+          {% if mission_id %}
+            <input type="hidden" name="mission_id" value="{{ mission_id }}">
+            <fieldset>
+              <legend class="az-label">Specialist och tilldelade kontroller</legend>
+              <div class="space-y-2">
+                {% for agent in specialists %}
+                  <label class="flex cursor-pointer items-start gap-2.5 rounded-lg border border-ink-700 px-3 py-3 hover:border-steel-500">
+                    <input type="radio" class="mt-1 shrink-0 accent-steel-400" name="agent_id" value="{{ agent.id }}" required{% if specialists|length == 1 %} checked{% endif %}>
+                    <span class="space-y-1">
+                      <span class="block text-sm font-semibold text-mist-100">{{ agent.label }}</span>
+                      <span class="block break-words text-sm text-mist-300">{{ agent.objective }}</span>
+                      {{ s.area_tags(agent.assigned, groups) }}
+                      {% if agent.requires_worktree %}<span class="block text-xs text-mist-300">Kräver en ny Git-arbetsyta.</span>{% endif %}
+                    </span>
+                  </label>
+                {% endfor %}
+              </div>
+            </fieldset>
+          {% else %}
+            <input type="hidden" name="team" value="1">
+          {% endif %}
+          <div class="space-y-3" data-team-options>
+            {{ m.goal_field('session-goal', 'Vad vill du få hjälp med?', required=true, project=true) }}
+            <label class="flex cursor-pointer items-start gap-2.5 rounded-lg border border-ink-700 px-3 py-3">
+              <input type="checkbox" class="az-checkbox mt-1 shrink-0" name="solo" value="1">
+              <span class="space-y-1">
+                <span class="block text-sm font-semibold text-mist-100">Starta med en fristående agent</span>
+                <span class="block text-xs text-mist-300">Agenten kan svara direkt eller delegera till teamet. Direktsvar saknar oberoende granskning. Lämna rutan tom för att alltid använda teamet.</span>
+              </span>
+            </label>
+            <label class="flex items-start gap-2 text-sm">
+              <input type="checkbox" class="az-checkbox mt-1 shrink-0" name="interactive" value="1">
+              Låt agenterna be om förtydliganden. Du kan svara här innan de fortsätter.
+            </label>
+            {% if has_local_models %}
+              <label class="flex items-start gap-2 text-sm">
+                <input type="checkbox" class="az-checkbox mt-1 shrink-0" name="local_models" value="1">
+                Använd riktiga lokala modeller med testdata under hela sessionen. Molnmodeller är avstängda.
+              </label>
+            {% endif %}
+            {% if not mission_id %}
+              {% if sites %}
+                <div>
+                  <label class="az-label" for="session-site">Webbplats (valfri)</label>
+                  <select class="az-select" id="session-site" name="site_id" data-project-site>
+                    <option value="">Utan webbplats</option>
+                    {% for key, label in sites.items() %}<option value="{{ key }}">{{ label }} · {{ key }}</option>{% endfor %}
+                  </select>
+                </div>
+              {% endif %}
+              <label class="flex cursor-pointer items-start gap-2.5 text-sm text-mist-200">
+                <input type="checkbox" class="az-checkbox mt-1 shrink-0" name="auto" value="1" checked>
+                <span>Låt planeraren välja bland alla områden du får läsa. Avmarkera för att avgränsa sessionen.</span>
+              </label>
+            {% endif %}
+          </div>
+          {% if not mission_id %}{{ m.choose(groups, (), site_groups, presets) }}{% endif %}
+          {% if can_isolate %}
+            <label class="flex cursor-pointer items-start gap-2.5 rounded-lg border border-ink-700 px-3 py-3">
+              <input type="checkbox" class="az-checkbox mt-1 shrink-0" name="worktree" value="1">
+              <span class="space-y-1">
+                <span class="block text-sm font-semibold text-mist-100">Skapa separat Git-arbetsyta</span>
+                <span class="block text-xs text-mist-300">Välj {{ 'en specialist med' if mission_id else 'manuellt' }} kodbas eller tester. En lokal Git-gren skapas från en incheckad version även i testläge. Välj kodbas för att starta kodjobb när den första turen är klar.</span>
+              </span>
+            </label>
+            {% if repositories %}
+              <fieldset class="space-y-2" aria-describedby="git-help">
+                <legend class="az-label">Fler Git-arkiv i samma arbetsyta</legend>
+                <p id="git-help" class="az-muted text-xs">Välj högst {{ max_repositories }} extra arkiv och markera separat Git-arbetsyta. Varje arkiv får en egen gren. Dina ordinarie arbetskopior lämnas orörda.</p>
+                <div class="flex flex-wrap gap-3">
+                  {% for alias in repositories %}
+                    <label class="flex cursor-pointer items-center gap-2 font-mono text-sm">
+                      <input type="checkbox" class="az-checkbox" name="repositories" value="{{ alias }}">
+                      {{ alias }}
+                    </label>
+                  {% endfor %}
+                </div>
+              </fieldset>
+            {% endif %}
+          {% endif %}
+          {{ s.budget(mock, call_limit) }}
+          <button type="submit" class="az-btn-primary" data-busy-label="Startar session">{{ icon('plus') }} Starta session</button>
+        </form>
+      {% endif %}
+      {% if mission_id %}
+        <a class="az-btn-ghost az-btn-sm mt-3" href="{{ url_for('agent_sessions.index') }}">Starta utan specialist</a>
+      {% endif %}
+    </section>
+    <section class="az-card min-w-0" aria-labelledby="list-heading">
+      {% call ui.card_header('Mina senaste sessioner', heading_id='list-heading') %}
+        <a class="az-btn-ghost az-btn-sm" href="{{ url_for('agent_sessions.index', mission=mission_id) }}">{{ icon('refresh') }} Uppdatera</a>
+      {% endcall %}
+      {% if sessions %}
+        <ol class="divide-y divide-ink-700/80">
+          {% for item in sessions %}
+            <li>
+              <a class="block space-y-2 rounded-lg py-3 hover:bg-ink-800/60" href="{{ url_for('agent_sessions.detail', session_id=item.id) }}">
+                <span class="flex flex-wrap items-center justify-between gap-2">
+                  <span class="font-mono text-xs text-mist-400">{{ item.id }}</span>
+                  {{ s.state(item.status) }}
+                </span>
+                <span class="block break-words text-sm font-semibold text-mist-100">{{ item.title }}</span>
+                {% if item.turns and item.turns[-1].goal != item.title %}
+                  <span class="block break-words text-sm text-mist-300">{{ item.turns[-1].goal }}</span>
+                {% endif %}
+                <span class="flex flex-wrap items-center gap-2 text-xs text-mist-300">
+                  {% if item.turns %}
+                    <span>{{ item.turns|length }} uppdrag</span>
+                    <time datetime="{{ item.turns[-1].created_at }}">{{ item.turns[-1].created_at|fmt_dt }} UTC</time>
+                  {% endif %}
+                  {% if item.site_id %}<span>{{ item.site_id }}</span>{% endif %}
+                  {% if item.local_models %}{{ ui.status_badge('info','Lokala modeller') }}{% endif %}
+                  {% if 'answer' in item.available_actions %}{{ ui.status_badge('warn','Väntar på ditt svar') }}{% endif %}
+                  {% if item.solo %}{{ ui.status_badge('info', 'Fristående agent') }}{% endif %}
+                  {% if item.workspace and not item.workspace_closed %}{{ ui.status_badge('info', 'Git-arbetsyta') }}{% endif %}
+                  {% if item.origin %}{{ ui.status_badge('neutral', 'Förgrening') }}{% endif %}
+                  <span class="ml-auto text-steel-300">{{ icon('arrow-right') }}</span>
+                </span>
+              </a>
+            </li>
+          {% endfor %}
+        </ol>
+      {% else %}
+        {{ ui.empty_state('Inga sessioner ännu', 'Dina samtal visas här när du startar en session.', icon_name='message-square') }}
+      {% endif %}
+    </section>
+  </div>
+{% endblock %}
+{% block scripts %}
+  {% if not mission_id %}<script defer src="{{ url_for('static', filename='js/missions.js') }}"></script>{% endif %}
+{% endblock %}

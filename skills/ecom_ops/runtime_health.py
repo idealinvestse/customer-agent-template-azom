@@ -282,6 +282,7 @@ def _collect_messenger_dbs(root: Path) -> dict[str, Any]:
         "done": 0,
         "failed": 0,
         "open_proposals": 0,
+        "needs_reconciliation": 0,
     }
     conn = _open_sqlite_ro(root / "messenger_jobs.sqlite3")
     if conn is not None:
@@ -300,6 +301,12 @@ def _collect_messenger_dbs(root: Path) -> dict[str, Any]:
                     key = str(status or "")
                     if key in queue:
                         queue[key] = int(count or 0)
+                columns = {r[1] for r in conn.execute("PRAGMA table_info(messenger_jobs)")}
+                if "phase" in columns:
+                    queue["needs_reconciliation"] = conn.execute(
+                        "SELECT COUNT(*) FROM messenger_jobs WHERE status='failed' "
+                        "AND phase IN ('legacy','handling','replying')"
+                    ).fetchone()[0]
         except sqlite3.Error as exc:
             _log.warning("Failed reading messenger_jobs.sqlite3 in runtime_health: %s", type(exc).__name__)
         finally:
@@ -365,6 +372,37 @@ def _collect_breakers_file(path: Path, now_ts: float) -> dict[str, dict[str, Any
 
 def _collect_breakers(root: Path, now_ts: float) -> dict[str, dict[str, Any]]:
     return _collect_breakers_file(root / "model_router_health.json", now_ts)
+
+
+def _collect_missions(root: Path, now: float) -> dict[str, Any]:
+    """Summarize locally retained jobs in this mode, without exporting any job details."""
+    from ecom_ops.orchestration.service import mode
+    from ecom_ops.orchestration.state import ACTIVE, TERMINAL, settle
+
+    counts = dict.fromkeys((*ACTIVE, "paused", *TERMINAL), 0)
+    conn = _open_sqlite_ro(root / "missions.sqlite3")
+    if conn is None:
+        return {"db_present": False, **counts}
+    try:
+        # Only nonterminal rows (at most 24) need the lease / expiry calculation.
+        for state, total in conn.execute(
+            "SELECT status, COUNT(*) FROM missions WHERE mode=? GROUP BY status", (mode(),)
+        ):
+            if state in TERMINAL:
+                counts[state] = total
+        for (data,) in conn.execute(
+            "SELECT snapshot FROM missions WHERE mode=? AND status IN ('queued','running','paused') LIMIT 24",
+            (mode(),),
+        ):
+            row = json.loads(data)
+            settle(row, now)
+            counts[row["status"]] += 1
+        return {"db_present": True, **counts}
+    except (sqlite3.Error, TypeError, KeyError, ValueError) as exc:
+        _log.warning("Mission queue unavailable (%s)", type(exc).__name__)
+        return {"db_present": True, "unavailable": 1}
+    finally:
+        conn.close()
 
 
 def _collect_research_db(root: Path) -> dict[str, Any]:
@@ -791,6 +829,7 @@ def _collect_loop_observability(
     breakers = 0
     cache_hits = 0
     callback_dedups = 0
+    chat_reads = dict.fromkeys(("coalesced_reads", "read_timeouts", "parallel_batches", "steer_replans"), 0)
     degraded_events = 0
     tool_error_total = 0
     stalled_turns = 0
@@ -832,6 +871,9 @@ def _collect_loop_observability(
                     if action != "llm_telegram_chat":
                         continue
 
+                    # Count chat reads even on turns that never enter a WP loop.
+                    for key in chat_reads:
+                        chat_reads[key] += max(0, _finite_int(meta.get(key)))
                     calls = _finite_int(meta.get("wp_tool_calls"))
                     t_sec = _finite_float(meta.get("wp_tool_seconds"))
                     wall_s = max(0.0, _finite_float(meta.get("wp_wall_seconds")))
@@ -1030,6 +1072,7 @@ def _collect_loop_observability(
 
     return {
         "window_hours": hours,
+        "chat_reads_24h": chat_reads,
         "wp_turns_24h": wp_turns,
         "wp_tool_calls_24h": wp_tool_calls,
         "extensions_24h": extensions,
@@ -1097,6 +1140,7 @@ def collect_runtime_snapshot(
             "telegram": tg_queue,
             "messenger": ms_queue,
             "research": research_queue,
+            "missions": _collect_missions(root, now_ts),
         },
         "model_router": {
             "breakers": breakers,
@@ -1209,7 +1253,8 @@ def format_ops_telegram_summary(snapshot: dict[str, Any]) -> str:
         ),
         (
             f"Messenger-kö: kö {ms.get('pending', 0)} · kör {ms.get('running', 0)} · "
-            f"fel {ms.get('failed', 0)} · öppna förslag {ms.get('open_proposals', 0)}"
+            f"fel {ms.get('failed', 0)} (varav avstämning {ms.get('needs_reconciliation', 0)}) · "
+            f"öppna förslag {ms.get('open_proposals', 0)}"
         ),
         (
             f"Research-kö: kö {res_q.get('queued', 0)} · kör {res_q.get('running', 0)} · "
@@ -1235,6 +1280,23 @@ def format_ops_telegram_summary(snapshot: dict[str, Any]) -> str:
         ),
         f"Långsammaste verktyg (24h): {slowest_line}",
     ]
+    missions = queues.get("missions") or {}
+    if missions.get("unavailable"):
+        lines.append("Uppdragskön kunde inte läsas.")
+    elif missions.get("db_present"):
+        lines.append(
+            f"Butiksuppdrag · kö {missions.get('queued', 0)} · kör {missions.get('running', 0)} · "
+            f"pausade {missions.get('paused', 0)} · delvis klara {missions.get('partial', 0)} · "
+            f"fel {missions.get('failed', 0)}"
+        )
+    reads = tl.get("chat_reads_24h") or {}
+    if any(reads.values()):
+        lines.append(
+            f"Chattläsningar (24h) · {reads.get('parallel_batches', 0)} parallella grupper · "
+            f"{reads.get('coalesced_reads', 0)} sparade anrop · "
+            f"{reads.get('read_timeouts', 0)} tidsgränser · "
+            f"{reads.get('steer_replans', 0)} omplaneringar"
+        )
     if (
         tl.get("degraded")
         or int(tl.get("stalled_turns") or 0) > 0

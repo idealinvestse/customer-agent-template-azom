@@ -134,7 +134,277 @@ python -m ecom_ops --actor oscar ops gc [--grace-hours 24] [--pv-max-age-hours 2
 # Oscar ADMIN: executes housekeeping (cleans expired wr-* dirs past grace period, untracked pv-*, old telegram/messenger inbox media, expired bot_proposals/wp_review_pins, expired/LRU web_search_cache.sqlite3 rows, expired non-pinned research_artifacts/res-*, and gzip-rotates telemetry.jsonl / audit.jsonl)
 ```
 
+In `ops status --json`, `tool_loop.chat_reads_24h` counts parallel chat batches, coalesced reads, read timeouts and replans after a changed instruction. These counters cover recorded chat events only. `queues.messenger.needs_reconciliation` counts failed rows where handling or delivery may have started, including uncertain legacy attempts. It is a subset of `failed` and includes retained rows even after manual investigation. Oscar can also inspect the counts at `/ops/runtime`.
+
 Live execution of `ops gc` requires `--actor oscar` (`full_admin`). `--dry-run` and `ops status` are read-only. Active (non-expired) `wr-*` workspaces are never removed.
+
+### `ops missions`
+
+Use an explicit site from the WordPress registry and an actor with `WP_OPS_READ`. This offline example previews the plan, runs the checks and lists saved reviews.
+
+```bash
+python -m ecom_ops --mock --actor jonatan ops missions plan --site mock-shop --groups security plugins
+python -m ecom_ops --mock --actor jonatan ops missions start --site mock-shop --groups security plugins --key local-review-1
+python -m ecom_ops --mock --actor jonatan ops missions list
+```
+
+Omit `--groups` to include all six groups (`health`, `security`, `plugins`, `recovery`, `staging`, `store`). The command returns JSON. Use the resulting `mis-…` identifier for these operations.
+
+| Operation | Effect |
+|---|---|
+| `status <id>` | Read progress, event history, recommendations and available actions |
+| `add <id> --groups health staging` | Extend a fixed review without repeating previous successes |
+| `steer <id> --goal "Granska tillägg"` | Give a model team a new objective within the original scope |
+| `pause <id>` / `resume <id>` | Stop new dispatch and continue from saved results |
+| `retry <id>` | Retry failed checks with attempts remaining and unblock dependent work |
+| `cancel <id>` | Stop remaining checks permanently and preserve completed evidence |
+| `wait <id>` | Drive outstanding checks in this process and wait up to 180 seconds |
+
+`start`, `resume`, `add`, `steer` and `retry` normally run in the foreground. With `--enqueue` the dashboard or Telegram worker can pick up the work, or use `wait` explicitly. A paused mission stays paused when extended or redirected. Supply the same `--key` when repeating an interrupted command and use a fresh key for a new operation. A foreground execution with status `failed`, `partial`, `cancelled` or still pending returns a nonzero exit code. Check each task's `level` for gaps even when the status is `completed`.
+
+`ops status --json` exposes aggregate counts for the current mode under `queues.missions`. See [runtime limits and live configuration](SYSTEM_OVERVIEW.md#parallel-store-reviews). Fixed reviews use no model budget. Neither mode sends automatic follow-up messages.
+
+#### Model teams
+
+Use `--team` with `--goal` for delegation. Describe a public store objective on one line in 3–240 characters. Leave out customer details, links and secrets. This example simulates all agent turns offline.
+
+```bash
+python -m ecom_ops --mock --actor jonatan ops missions plan --site mock-shop --team --goal "Granska tillägg och säkerhet" --groups security plugins
+python -m ecom_ops --mock --actor jonatan ops missions start --site mock-shop --team --goal "Granska tillägg och säkerhet" --groups security plugins --key local-team-1
+```
+
+`plan` previews the allowed checks in `scope` without calling a model. Explicit groups and their prerequisites are required. Omit `--groups` to let the planner choose relevant checks across all six groups at runtime. Specialists can request evidence and delegate part of their work. A reviewer can ask for corrections or commission an additional specialist to investigate an observed finding within the allowed scope. A disagreement blocks `analysis` and `advice` while keeping the individual checks available.
+
+Use `status <id>` to inspect each agent's role, parent, assigned checks, model, route, evidence, calls, cost and `failed_routes`, including failures before a successful fallback. `collaboration` shows simulation mode, calls, budget, models, revisions and investigations. Totals include earlier attempts after a goal change. When `steer` appears in `available_actions`, use a fresh key and the returned mission ID. For example, `steer <id> --goal "Prioritera risker inför uppdatering" --key local-team-2 --enqueue` replaces the analysis and replans using the remaining budget. Completed reads can be reused. Use `wait <id>` to run any queued work.
+
+Live team execution requires `AZOM_USE_MOCK=0`, `AZOM_MISSIONS_LIVE_ENABLED=1` and `AZOM_MISSION_MODELS_ENABLED=1` in the process environment. Live calls go through the [model router](MODEL_ROUTER.md) and can incur costs. A report without a completed review is incomplete. Check individual results and warnings before acting.
+
+#### Project missions
+
+Use `--project` without a site for cross-domain work. Add `--site` for one registered site and its store checks. Use `areas` to see the current actor's authorized choices. Include `--team --goal` for a versioned proposal. Without those flags the command only collects evidence. Explicit groups are mandatory. See [sources and permissions](SYSTEM_OVERVIEW.md#project-missions).
+
+```bash
+python -m ecom_ops --mock --actor jonatan ops missions areas
+python -m ecom_ops --mock --actor jonatan ops missions plan --project --team --goal "Planera kundservice och kampanjuppföljning"
+python -m ecom_ops --mock --actor jonatan ops missions start --project --team --goal "Planera kundservice och kampanjuppföljning" --groups support orders marketing --key project-a
+python -m ecom_ops --mock --actor jonatan ops missions start --project --team --groups support marketing --goal "Planera kampanjstart. Fråga varandra om beroenden."
+python -m ecom_ops --mock --actor jonatan ops missions start --project --site mock-shop --groups support seo plugins
+python -m ecom_ops --mock --actor oscar ops missions start --project --groups codebase verification
+```
+
+With automatic mock planning, name a domain or request “hela projektet” to review every authorized area. An unrecognized goal stops before any data is read. In a mock team with multiple specialists, the wording “Fråga varandra” exercises direct questions. Live specialists decide whether a question is useful. Each answer consumes the same call budget and appears as a separate task.
+
+Substitute the returned mission ID for `<id>`. Use an agent from `revision_targets` and the current artifact version. These examples assume version 1 and two successful reviews.
+
+```bash
+python -m ecom_ops --mock --actor jonatan ops missions artifact <id> --version 1
+python -m ecom_ops --mock --actor jonatan ops missions revise <id> --agent agent-1-1 --version 1 --feedback "Förtydliga hur vi följer upp leveransärenden" --key correction-a
+python -m ecom_ops --mock --actor jonatan ops missions fork <id> --version 2 --goal "Prioritera leveransrisker inför kampanjstart" --key alternative-a
+```
+
+`artifact` defaults to the current reviewed version. `revise` reuses evidence while time, turns and budget remain. `fork` starts a separate mission and a fresh budget. Use a new key for each intended alternative. Proposals remain advisory. Mock decisions are deterministic. Historical local data can include records without mode provenance.
+
+#### Agent sessions
+
+From the repository root, start an independent agent with a short, non-sensitive goal. Omit `--solo` for a reviewed team on every turn. Use a dedicated test data directory for local trials.
+
+```bash
+python -m ecom_ops --mock --actor jonatan ops missions session start --solo --goal "Granska kundservice" --groups support --key first-session
+python -m ecom_ops --mock --actor jonatan ops missions session list
+```
+
+Read the `ses-*` ID, `revision` and latest `turns[].mission_id` from the result. Substitute actual IDs and current revision numbers for the placeholders below. Use `--enqueue` for asynchronous start, send, answer, spawn, fork or code. The foreground `wait` command can resume queued execution after a restart. A new message, detached specialist or fork has a fresh call budget. Reuse a key only for an identical request.
+
+```bash
+python -m ecom_ops --mock --actor jonatan ops missions session show <sid>
+python -m ecom_ops --mock --actor jonatan ops missions session send <sid> --revision 1 --goal "Låt teamet granska kundservice" --key request-review --enqueue
+python -m ecom_ops --mock --actor jonatan ops missions session wait <sid>
+python -m ecom_ops --mock --actor jonatan ops missions session spawn <mid> --agent agent-1-1 --solo --goal "Följ upp supporten"
+python -m ecom_ops --mock --actor jonatan ops missions session fork <sid> --revision 2 --goal "Prioritera eskalerade frågor"
+python -m ecom_ops --mock --actor jonatan ops missions session archive <sid> --revision 2
+python -m ecom_ops --mock --actor jonatan ops missions session reopen <sid> --revision 3
+```
+
+Use ordinary mission controls with the current `mis-*` ID for pause, resume, cancel, retry or steering. Direct answers in `response` have no reviewed artifact. Use a reviewed turn for the discussion commands below.
+
+Add `--interactive` to `start` or `spawn` to let a planner or specialist ask for a preference. Check the latest `turns[].questions` for `open` entries. Use the current session revision and the specific `ask-*` ID when answering. Each reply changes the revision, so refresh before answering a second question.
+
+```bash
+python -m ecom_ops --mock --actor jonatan ops missions session start --interactive --groups support --goal "Fråga mig om kundservice innan du planerar."
+python -m ecom_ops --mock --actor jonatan ops missions session answer <sid> --revision 1 --question <ask-id> --text "Prioritera återkoppling på returer" --key first-reply
+```
+
+A reply is a non-sensitive preference of 3–240 characters on one line. The agent can offer suggestions or accept a free reply. The dashboard lets you edit a suggestion before submitting. Other agents continue while one waits. Once the remaining tasks depend on an answer, the turn pauses. An answer releases the corresponding task within the original time limit. Resume a manual pause separately. Replies never authorize operations. Code jobs do not ask these questions.
+
+**Results from other sessions.** Use `session show <sid>` to list direct forks and detached agents in `children`. Select the exact `reference` of each result. A new message can include up to four reviewed results. Use the parent revision for `--revision`. Each child reference already includes its session revision and proposal version.
+
+```bash
+python -m ecom_ops --mock --actor jonatan ops missions session send "$sid" --revision "$rev" \
+  --collect "$first_reference" --collect "$second_reference" \
+  --goal "Jämför förslagen och prioritera nästa steg" --key compare-results
+```
+
+The dashboard has the same selection under **Undersessioner**. Refresh the list if a child has changed. Only the latest reviewed proposal of a finished child with no pending questions is eligible. A new team checks the evidence again, even if the parent normally works alone. A child cannot approve changes or transfer code through this command.
+
+To wait for an unfinished child, use its `wait_reference` with the same `--collect` option. You can mix finished and active results. Start from a completed non-coding turn. A foreground command drives the selected children and the new review. Add `--enqueue` to leave the work to a worker, or continue with `session wait "$sid"` after a restart.
+
+- `waiting` means the question is reserved. The parent starts one review when all selected runs return reviewed proposals.
+- `action_required` means no review started. If `awaiting.state` is `ready`, use `resume-queue` after capacity becomes available. If it is `blocked`, remove the question and select again. A changed, cancelled or unreviewed result cannot be substituted.
+- While waiting, use `edit-queue` to change the question or `unqueue` to stop waiting without cancelling the children.
+
+**Follow-up queue.** Use `queue` during an ordinary turn to append up to five questions. Each accepted change returns a new revision. Copy the message identifier from `pending[].id` and refresh `$rev` after every action. Use one of the following commands at a time.
+
+```bash
+python -m ecom_ops --mock --actor jonatan ops missions session queue "$sid" --revision "$rev" --goal "Vilket underlag saknas?" --key next-question
+python -m ecom_ops --mock --actor jonatan ops missions session edit-queue "$sid" --revision "$rev" --message "$qid" --goal "Vilken kontroll saknas?"
+python -m ecom_ops --mock --actor jonatan ops missions session prioritize "$sid" --revision "$rev" --message "$qid"
+python -m ecom_ops --mock --actor jonatan ops missions session unqueue "$sid" --revision "$rev" --message "$qid"
+python -m ecom_ops --mock --actor jonatan ops missions session resume-queue "$sid" --revision "$rev"
+```
+
+A successful turn starts the next question. A failed, cancelled or incomplete turn leaves the queue in place. Use `resume-queue` when offered and `wait` to run pending work in the foreground. Each new turn has its own cost budget. A queued question cannot authorize code execution.
+
+**Git workspaces.** The following Oscar-only option creates a real local branch and checkout even with `--mock`. Only use it when an isolated workspace is intended. Inspect [workspace safeguards and recovery](SYSTEM_OVERVIEW.md#isolated-git-workspaces) first.
+
+```bash
+python -m ecom_ops --mock --actor oscar ops missions session start --worktree --groups codebase verification --goal "Granska kodbas och testsvit"
+```
+
+Use `session show <sid>` to inspect the branch, base commit, HEAD and change counts. Use `session export <sid> --revision <n> --version <v>` to save a reviewed proposal as a new JSON file in that checkout. To close it, preserve any work, archive the session and use `session remove-workspace <sid> --revision <n>` with the new revision. Changed workspaces are retained. For interrupted operations, check `available_actions` before using `session recover <sid> --revision <n>`. Removing a worktree leaves the archived discussion available until retention.
+
+To work across repositories, configure additional local names in the worker and CLI process environments. Select up to three in addition to Azom. Use trusted standalone Git roots with committed test data. The following example assumes two such repositories already exist.
+
+```bash
+export AZOM_AGENT_REPOSITORIES='{"api":"/srv/fixtures/api","web":"/srv/fixtures/web"}'
+python -m ecom_ops --mock --actor oscar ops missions session start --groups codebase --worktree \
+  --repository api --repository web --goal "Granska projektets kodbas"
+```
+
+With extra repositories, prefix **all** file arguments, including command paths, with the alias. Examples include `azom/skills/ecom_ops/__init__.py`, `api/app.py` and `web/index.html`. All selected sources share a disposable verification directory with these prefixes. `session show` reports each checkout in `workspace.repositories`. Each repository has its own branch and index. In the single-repository case keep using unprefixed paths.
+
+#### Coding jobs
+
+Use the Oscar worktree above with the `codebase` area. Read its current `revision` with `session show` after the first turn finishes. In the following Bash examples replace `$sid` and `$rev` with those values. Each new job takes the next revision. The [dashboard](SYSTEM_OVERVIEW.md#coding-jobs) offers the same checks and approval flow in **Kodagent**.
+
+Find tracked files with `session files "$sid" --revision "$rev" --query src/` under the same CLI prefix. Use `--offset` with `next_offset` to see the next 60 matches. This reads the Git index only. It filters unsupported and sensitive names. Confirm the selected contents are safe before submitting them. Pass the returned `git_state` to `session code --git-state "$git_state"` to require the same HEAD and index in every repository. The dashboard's **Välj filer från Git** does this when selecting a file.
+
+Run a check with no edits or model calls. All input paths are relative to the session checkout.
+
+```bash
+python -m ecom_ops --mock --actor oscar ops missions session code "$sid" --revision "$rev" \
+  --goal "Kontrollera Pythonmodulen" --read skills/ecom_ops/__init__.py \
+  --command '["python","-m","py_compile","skills/ecom_ops/__init__.py"]'
+```
+
+Preview a change. This example assumes a synthetic checkout containing `src/app.py` with one occurrence of `value = 1`. Mock mode supports a literal Swedish replacement and a simple fixed-width mobile repair. Verification and approved writes use real files in both modes.
+
+```bash
+python -m ecom_ops --mock --actor oscar ops missions session code "$sid" --revision "$rev" \
+  --goal 'Byt "value = 1" mot "value = 3"' --write src/app.py \
+  --command '["python","-m","py_compile","src/app.py"]' --key first-preview
+```
+
+To let the agent locate the implementation, specify `--edit-under` for directories that may contain targets and `--read-under` for dependencies it may inspect. **Låt agenten välja filer i Git** offers the same scope in the dashboard. For a synthetic checkout with exactly one matching source under `src` and a read-only acceptance test, try the following command. The check needs the [offline command sandbox](DEVELOPER_GUIDE.md#offline-verification-for-coding-jobs).
+
+```bash
+python -m ecom_ops --mock --actor oscar ops missions session code "$sid" --revision "$rev" \
+  --goal 'Byt "value = 1" mot "value = 3"' --team --edit-under src \
+  --read tests/check.py --command '["python3","tests/check.py"]'
+```
+
+- Use up to three separate relative directories per option. Use exact spelling without a trailing slash, wildcard or overlap. With multiple repositories include the alias, for example `--edit-under web/src --read-under api/lib`.
+- Approval covers eligible tracked text below those directories. The model may see filtered filenames, declarations and literal search excerpts. Keep credentials and customer data outside the scope. The service caps discovery at 128 candidates, 16,000 path characters and 4 MiB. It skips unavailable, unsafe and oversized files. It does not traverse untracked directories.
+- The agent selects up to twelve additional inputs within the usual 32-file and 1 MiB job limits. Explicit `--write` and `--read` paths keep their permissions. Name required tests with `--read` and declare the web entry point explicitly. The agent cannot create a new path through discovery. A new file needs an explicit `--write`.
+- Check `turns[].coding.selection` for the actual choices. Saving through `--apply` also covers files selected for editing. Omit that flag for human review. See [model selection and inspection](MODEL_ROUTER.md#coding-turns).
+
+Use the **new** revision to inspect the proposed line ranges. The diff contains source code, so keep it private. To save that exact version within 30 minutes, pass its returned `sha256` as `$hash`. Changing an input, starting another turn or closing the session invalidates approval.
+
+```bash
+python -m ecom_ops --mock --actor oscar ops missions session diff "$sid" --revision "$rev"
+python -m ecom_ops --mock --actor oscar ops missions session apply-code "$sid" --revision "$rev" --sha256 "$hash"
+```
+
+To request a correction instead of saving, use `revise-code` with the current preview digest, one of its changed files and a line within the proposed replacement. The new job keeps the other proposed changes, runs the same mandatory checks and returns a fresh preview. It cannot run extra diagnostics or save automatically.
+
+```bash
+python -m ecom_ops --mock --actor oscar ops missions session revise-code "$sid" --revision "$rev" \
+  --sha256 "$hash" --path src/app.py --line 1 --goal 'Byt "value = 3" mot "value = 4"'
+```
+
+Add `--checkpoint` to `apply-code` or to `code --apply` to keep a private undo record for up to 30 minutes. Use the resulting revision and the saved change's `sha256`. Review the inverse diff and then request undo. This also removes files created by that job if their contents are unchanged. Any changed input, HEAD, index, expiry or newer turn prevents restoring the old version.
+
+```bash
+python -m ecom_ops --mock --actor oscar ops missions session diff "$sid" --revision "$rev" --saved
+python -m ecom_ops --mock --actor oscar ops missions session undo-code "$sid" --revision "$rev" --sha256 "$hash"
+```
+
+To authorize automatic saving in advance, add `--apply` to `session code`. For example, with local HTML and CSS containing an initially hidden panel, run the following after [installing the browser verifier](DEVELOPER_GUIDE.md#offline-verification-for-coding-jobs).
+
+```bash
+python -m ecom_ops --mock --actor oscar ops missions session code "$sid" --revision "$rev" \
+  --goal "Anpassa sidan för mobil" --write style.css --read index.html \
+  --page index.html --step 'click #open' --step 'visible #panel' --apply
+```
+
+- Add `--team` for model-planned parallel edits and independent review. The planner partitions writable files among one to three authors. Add `--authors 2` to require two initial assignments with at least one editable file each. To require different model identities for the first two editors, use `--team --authors 2 --distinct-authors`. A third model must be available to review the integrated change. With three editors, provide a fourth model. The reviewer can request a specific correction. Only the integrated change can pass. In mock mode the default team is simulated. Oscar can request [real local inference](MODEL_ROUTER.md#local-inference-for-synthetic-sessions) with `--local-models` on a session start, spawn, editing job or local image assessment. A local session retains its model binding across turns and forks.
+- Repeat `--read` for dependencies, checks and browser assets. Repeat `--write` for editable text files. Commands see only the selected text files. Each command runs against a fresh copy. A model cannot add files outside that selection.
+- Supply at least one `--command` or `--page`. Each command is a JSON argument vector. Use portable program names, flags and paths without spaces or secrets. Up to four required commands run for every revision. For example, add `--read test_app.py --command '["python3","-m","unittest","test_app"]'` with a configured sandbox. `--allow-commands` separately authorizes model-chosen diagnostics during editing.
+- The optional `--step` list runs before capture at each width. Use up to six `click #id`, `visible #id` or `hidden #id` actions. Hidden checks require an existing element.
+- Instead of `#id`, a step can identify a control by its label or a role and accessible name. Examples include `--step 'fill label="Item count" 3'`, `--step 'click button="Reserve"'` and `--step 'text status="Order total" 129'`. Use one exact name in double quotes, with single spaces between words. Ambiguous matches fail. The supported roles are `button`, `checkbox`, `combobox`, `heading`, `link`, `radio`, `searchbox`, `spinbutton`, `status`, `switch`, `tab` and `textbox`. Inspect failures and before/after hashes under `turns[].coding`. Open the dashboard for the PNGs. A required failure prevents saving.
+- The same six-step budget includes `fill #id value`, `text #id expected`, `select #id value`, `checked #id`, `unchecked #id` and `press #id Enter`. Supported keys are Enter, Escape, Tab, Space, ArrowDown and ArrowUp. With `--record-steps`, **Visa bildserie** shows the start and each recorded step at both widths. Use synthetic values only. Steps are saved with the job and are included in coding prompts.
+- With [a dedicated local vision model](MODEL_ROUTER.md#local-image-assessment), add `--local-models --visual-check "Is the Reserve button blue?"` to a job with `--page`. Each mechanically passing round needs two further model decisions. The image model receives only a fixed instruction, the question and one final screenshot per call. Check `rounds[].views[].visual` for the decision and model at each width. A missing, uncertain or negative assessment cannot authorize publication. Inspect the screenshots yourself before relying on a visual conclusion.
+- For a dynamic web app, select a Python or Node web module with `--app src/app.py` or `--app src/server.mjs`, list it with `--read` or `--write`, and set `--page` to a route such as `/kassa`. The app runs in a fresh Docker container with no network, no published port and a read-only root. Chrome reaches it only through a bounded stdio bridge. Both widths get a new container, which is removed afterwards. Static assets cannot be combined with `--app`. The check requires `AZOM_AGENT_COMMAND_IMAGE` (a preloaded image pinned by SHA-256 digest) and, for a non-default daemon, `AZOM_AGENT_DOCKER_SOCKET`. A missing image returns `unavailable` and never falls back to the host. Each view reports `app_requests` and `app_errors`. A response with status 400 or higher fails the check.
+- Use `--enqueue` to return immediately, `session wait "$sid"` to drive the queued turn or the existing mission cancel action to stop it. A code job has no pause or retry operation. Inspect the worktree before starting again. No commit, push or deployment follows a successful job.
+
+##### Dynamic browser journeys
+
+Select all runtime files in the job. The runner imports one entry module in a fresh container. Use the interface that matches the module.
+
+| Entry | Interface |
+| --- | --- |
+| Python `.py` | Export a callable named `application` or `app`. A synchronous callable receives the WSGI environment and response callback. An async callable receives an ASGI 3 HTTP scope, receive and send. The runner offers lifespan startup and shares its state within one viewport. |
+| Node `.js`, `.cjs` or `.mjs` | Export a Node HTTP request listener as the default or `handler`. For the Fetch API, export `fetch(request)` returning a `Response`, or a default object with that method. Use a preloaded image that also contains Node. |
+
+The runner supplies the listening socket. Do not start a development server or bind a port in the module. Each view is disposable. Background work, shutdown hooks, WebSockets and streaming beyond the response limits are outside the check.
+
+Use `follow #id /path` to click a link and require a new GET document. Use `submit #id /path` to click a form control and require a new POST document. Both require a successful HTML response at the exact local path. A URL change made only with JavaScript history is insufficient. Supply plain paths without a hostname, query, fragment or redirect. Form submissions use URL-encoded fields. No credentials or cookies are forwarded.
+
+For example, verify an app that displays a checkout form, accepts a quantity and returns a receipt. The module must be present in the session checkout and implement the requested routes.
+
+```bash
+python -m ecom_ops --mock --actor oscar ops missions session code "$sid" --revision "$rev" \
+  --goal "Kontrollera kvittot i testappen" --read app.py --app app.py --page / \
+  --step 'follow #open /checkout' --step 'fill #qty 3' \
+  --step 'submit #submit /done' --step 'text #receipt Saved 3'
+```
+
+For a single-page app, use `--step 'click #save' --step 'response POST /api/order' --step 'text #status Saved'`. The response assertion must immediately follow a click or a press of Enter or Space. For example, use `--step 'press button="Reserve" Enter' --step 'response POST /book'`. Chrome must observe a successful fetch or XMLHttpRequest matching the method (GET or POST) and exact target after the listener is installed for that action. A response target can include up to four simple synthetic filters, e.g. `response POST /book?slot=morning`. Their order must also match. Do not enter credentials or customer data. Document paths and `location` still exclude query strings. The text assertion separately checks what the operator sees. The report counts accepted documents and confirmed API responses per viewport.
+
+Use `json` directly after `response` to compare a JSON scalar by object path with exact type. Use `location` for a client-side navigation. The following check verifies the response, the rendered total and the final route without storing the response body.
+
+```bash
+python -m ecom_ops --mock --actor oscar ops missions session code "$sid" --revision "$rev" \
+  --goal "Kontrollera summan i kassan" --read app.py --app app.py --page /kassa --record-steps \
+  --step 'click #skicka' --step 'response POST /api/order' --step 'json total 129' \
+  --step 'text #svar Totalt 129' --step 'location /kassa'
+```
+
+When editing, add `--max-change-percent 5` to reject any candidate that changes more than 5% of the pixels at **either** width. This optional integer ranges from 0 to 100. Chrome compares the final state after the steps against the original capture at the same size. A pixel counts if any RGB channel changes by at least 16 levels. The gate uses exact counts before rounding. Omit the option for reporting only. A missing baseline cannot satisfy a configured limit. In the dashboard open **Visa ändrade pixlar** for the pink overlay. Use stable test data since clocks, random content and asynchronous updates can change pixels.
+
+#### Artifact discussions
+
+Use a current `mis-*` version. Each change increments `generation`. Read it again if a write conflicts. Offsets count Unicode code points, starting at zero, with the end excluded. Omit both offsets to discuss a whole field. Replace thread and message IDs with the values from `review show`.
+
+```bash
+python -m ecom_ops --mock --actor jonatan ops missions review show <mid>
+python -m ecom_ops --mock --actor jonatan ops missions review comment <mid> --version 1 --generation 0 --agent agent-1-1 --field proposal --start 0 --end 3 --text "Förtydliga denna formulering."
+python -m ecom_ops --mock --actor jonatan ops missions review reply <mid> --version 1 --generation 1 --thread <thread> --text "Ange vem som följer upp."
+python -m ecom_ops --mock --actor jonatan ops missions review resolve <mid> --version 1 --generation 2 --thread <thread>
+python -m ecom_ops --mock --actor jonatan ops missions review reopen <mid> --version 1 --generation 3 --thread <thread>
+python -m ecom_ops --mock --actor jonatan ops missions review revise <mid> --version 1 --generation 4 --thread <thread> --message <message>
+```
+
+Only `review revise` sends the selected feedback into the model workflow. It consumes the remaining mission budget. Review threads do not authorize a send, release or change.
 
 ### Quality / KPI helpers
 

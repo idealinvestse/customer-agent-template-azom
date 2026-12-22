@@ -415,11 +415,15 @@ def test_end_to_end_wp_ops_harmonized_workflow(
         {"site_id": "mock-staging", "plan_id": php_pid, "path": "inc/demo.php", "content": "<?php\nreturn 1;\n"},
         actor="oscar",
     )
-    tools.execute(
-        "wp_workspace_run_checks",
-        {"site_id": "mock-staging", "plan_id": php_pid},
-        actor="oscar",
-    )
+    with monkeypatch.context() as missing:
+        missing.setattr(wp_review_process, "resolve_php_binary", lambda **_: None)
+        checks = tools.execute(
+            "wp_workspace_run_checks",
+            {"site_id": "mock-staging", "plan_id": php_pid},
+            actor="oscar",
+        )
+    assert checks.data["status"] == "checks_incomplete"
+    assert "php_lint" in checks.data["unavailable_jobs"]
     php_view = plans.describe_plan("mock-staging", php_pid, actor="oscar", include_diff=False)
     assert php_view.ok is True
     php_ready, _php_reason = plans.staging_readiness(php_view.data["plan"], changed_count=1)

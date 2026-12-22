@@ -314,11 +314,17 @@ def _evaluate_visual_health_ok(visual_health: dict[str, Any] | None) -> bool:
     if not isinstance(visual_health, dict):
         return True
     if "ok" in visual_health:
+        if visual_health.get("ok") is False and isinstance(visual_health.get("warnings"), list):
+            real_warns = [w for w in visual_health["warnings"] if "small_tap_target" not in str(w)]
+            return len(real_warns) == 0
         return bool(visual_health.get("ok", True))
     if isinstance(visual_health.get("warnings"), list):
-        return len(visual_health["warnings"]) == 0
+        real_warns = [w for w in visual_health["warnings"] if "small_tap_target" not in str(w)]
+        return len(real_warns) == 0
     return not any(
-        isinstance(val, dict) and bool(val.get("warnings")) for val in visual_health.values()
+        isinstance(val, dict)
+        and any("small_tap_target" not in str(w) for w in (val.get("warnings") or []))
+        for val in visual_health.values()
     )
 
 

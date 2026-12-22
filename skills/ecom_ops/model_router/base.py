@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from ecom_ops.model_router.errors import ModelRouteError
 from ecom_ops.telemetry import Telemetry
 
 _logger = logging.getLogger(__name__)
@@ -592,6 +593,8 @@ class ModelRequest:
     tools: list[dict[str, Any]] | None = None
     tool_choice: str | dict[str, Any] | None = None
     untrusted_data_isolation: bool = False
+    # Guarded profile calls pin one model. Any adapter-level retry needs a new reservation.
+    profile_guard: ProfileGuard | None = None
 
 
 def parse_retry_after(headers: Any) -> float | None:
@@ -642,6 +645,18 @@ class ModelResult:
     ttft_ms: int | None = None
     estimated_external_cost_usd: float = 0.0
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ProfileGuard:
+    """Per-invocation constraints for a bounded team decision."""
+
+    deadline: float
+    allows_model: Callable[[str], bool]
+    before_call: Callable[[], None]
+    check_response: Callable[[str, ModelResult], None]
+    on_failure: Callable[[ModelRouteError], None]
+    claim_model: Callable[[str], bool] | None = None
 
 
 class ModelRoute(Protocol):

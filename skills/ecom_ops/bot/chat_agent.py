@@ -8,12 +8,12 @@ import os
 import re
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any
 
-from ecom_ops.agent_loop_controller import DynamicLoopController
+from ecom_ops.agent_loop_controller import DynamicLoopController, get_tool_timeout
 from ecom_ops.bot import wp_session, wp_turn
 from ecom_ops.bot.catalog import (
     catalog_read_turn,
@@ -167,6 +167,7 @@ from ecom_ops.model_router.base import native_tools_enabled
 from ecom_ops.model_router.errors import ModelRouteError, ModelUnavailableError
 from ecom_ops.order_context import format_order_context_block
 from ecom_ops.rbac import AccessDenied, Permission, require_permission, resolve_actor
+from ecom_ops.read_scheduler import ReadTask, run_reads
 from ecom_ops.research import config as _research_config
 from ecom_ops.research import tools as _research_tools
 from ecom_ops.research.firewall import QueryTaintContext
@@ -2197,6 +2198,66 @@ def _emit_bot_anti_loop_stop(
     )
 
 
+_ChatCall = tuple[str, dict[str, Any]]
+_ChatResult = tuple[tuple[str, int | None] | None, Exception | None, int]
+_PARALLEL_CHAT_READS = (_FAST_READ_ALLOWED_TOOLS | frozenset(RESEARCH_TOOL_NAMES)) - {"web_research_start"}
+
+
+@dataclass
+class _ChatReads:
+    """A turn-local read dispatcher. Only aggregate counters leave the turn."""
+
+    coalesced: int = 0
+    timeouts: int = 0
+    batches: int = 0
+    replans: int = 0
+
+    def unique(self, calls: list[_ChatCall]) -> list[_ChatCall]:
+        # Only identical reads from one model response share a result. A new
+        # response can legitimately refresh an order or change the page cursor.
+        if len(calls) < 2 or any(n not in _PARALLEL_CHAT_READS for n, _ in calls):
+            return calls
+        seen: set[str] = set()
+        result = []
+        for call in calls:
+            key = json.dumps(call, sort_keys=True, separators=(",", ":"))
+            if key in seen:
+                self.coalesced += 1
+            else:
+                seen.add(key)
+                result.append(call)
+        return result
+
+    def execute(
+        self, calls: list[_ChatCall], *, remaining_s: float, **kwargs: Any
+    ) -> list[_ChatResult]:
+        if any(name not in _PARALLEL_CHAT_READS for name, _ in calls):
+            raise ValueError("Expected read-only chat tools")
+        tasks = [
+            ReadTask(
+                partial(
+                    _fulfill_model_tool_call,
+                    json.dumps({"name": name, "arguments": args}, ensure_ascii=False),
+                    **kwargs,
+                ),
+                get_tool_timeout(name),
+            )
+            for name, args in calls
+        ]
+        self.batches += int(len(tasks) > 1)
+        results = run_reads(tasks, remaining_s=remaining_s)
+        self.timeouts += sum(r.timed_out for r in results)
+        return [(r.value, r.error, round(r.elapsed_s * 1000)) for r in results]
+
+    def counters(self) -> dict[str, int]:
+        return {
+            "coalesced_reads": self.coalesced,
+            "read_timeouts": self.timeouts,
+            "parallel_batches": self.batches,
+            "steer_replans": self.replans,
+        }
+
+
 def _run_fast_read_loop(
     *,
     messages: list[dict[str, str]],
@@ -2221,6 +2282,7 @@ def _run_fast_read_loop(
     clear_stream = on_stream_clear or on_text_reset
     steer_seq = 0
     batch_seq = 0
+    dispatch = _ChatReads()
     step_retries: dict[str, int] = {}
 
     override_locks: set[str] = set()
@@ -2236,17 +2298,21 @@ def _run_fast_read_loop(
         read_only_tools=_FAST_READ_ALLOWED_TOOLS,
     )
 
-    def _poll_checkpoint() -> None:
+    def _wall_cap() -> float:
+        limit = controller.effective_max_wall_seconds
+        return _READ_LOOP_SECONDS if limit is None else limit
+
+    def _poll_checkpoint() -> list[str]:
         nonlocal steer_seq
         if not on_checkpoint:
-            return
+            return []
         incoming = on_checkpoint() or []
-        accepted = [str(v).strip()[:8000] for v in incoming if str(v).strip()][:3]
+        accepted = [str(v).strip()[:8000] for v in incoming if str(v).strip()][:max(0, 3 - steer_seq)]
         if not accepted:
-            return
+            return []
         for value in accepted:
             messages.append({"role": "user", "content": value})
-        steer_seq += 1
+        steer_seq += len(accepted)
         emit_progress(
             on_progress,
             ProgressEvent(
@@ -2262,6 +2328,8 @@ def _run_fast_read_loop(
                 legacy_text="Följdfråga infogad vid säker kontrollpunkt.",
             ),
         )
+
+        return accepted
 
     def _safe_clear() -> None:
         if clear_stream:
@@ -2284,12 +2352,12 @@ def _run_fast_read_loop(
         while True:
             _poll_checkpoint()
             wall_elapsed = time.monotonic() - started_at
-            eff_wall = controller.effective_max_wall_seconds or _READ_LOOP_SECONDS
+            eff_wall = _wall_cap()
             if wall_elapsed >= eff_wall:
                 wall_ext = controller.maybe_extend("wall_seconds", wall_elapsed_s=wall_elapsed)
                 if wall_ext is not None:
                     _emit_bot_budget_extension(on_progress, wall_ext, step_prefix="fast-read")
-                    eff_wall = controller.effective_max_wall_seconds or _READ_LOOP_SECONDS
+                    eff_wall = _wall_cap()
             if wall_elapsed >= eff_wall:
                 emit_progress(
                     on_progress,
@@ -2345,7 +2413,22 @@ def _run_fast_read_loop(
                 raise
             round_elapsed_ms = int(round((time.monotonic() - round_t0) * 1000))
             cost += added
-            parsed_calls = _parse_all_model_tool_calls(content or "")
+            parsed_calls = dispatch.unique(_parse_all_model_tool_calls(content or ""))
+            incoming = _poll_checkpoint()
+            # A clearly additive follow-up can use the reads already requested.
+            # Otherwise discard the superseded directive, including a stale final.
+            if incoming and (not parsed_calls or not all(
+                re.match(r"(?i)^(?:kolla|visa|kontrollera) (?:även|också)\b", v)
+                for v in incoming
+            )):
+                dispatch.replans += 1
+                _safe_clear()
+                continue
+            if parsed_calls and (
+                controller.total_attempts >= controller.max_total_attempts
+                or time.monotonic() - started_at >= eff_wall
+            ):
+                return _fallback_text(""), cost, shown
             if not parsed_calls:
                 emit_progress(
                     on_progress,
@@ -2367,7 +2450,6 @@ def _run_fast_read_loop(
                         return _format_tools_human(tool_bits), cost, shown
                     log.warning("fast_read_loop: tool-call artifact without runnable call (no_parsed_calls)")
                     return _TOOL_NOT_RUN_TEXT, cost, shown
-                    return _format_tools_human(tool_bits), cost, shown
                 return content, cost, shown
 
             if (
@@ -2397,9 +2479,9 @@ def _run_fast_read_loop(
                     )
                     return _fallback_text(content), cost, shown
 
-                batch_calls = parsed_calls[: controller.effective_max_calls - calls]
+                available = min(controller.effective_max_calls - calls, controller.max_total_attempts - controller.total_attempts)
+                batch_calls = parsed_calls[:available]
                 if len(batch_calls) > 1:
-                    _poll_checkpoint()
                     batch_seq += 1
                     batch_id = f"fast-batch-{batch_seq}"
                     batch_size = len(batch_calls)
@@ -2446,42 +2528,10 @@ def _run_fast_read_loop(
 
                     fulfill_extra = {"actor": actor} if _accepts_kwarg(_fulfill_model_tool_call, "actor") else {}
 
-                    def _run_fast_batch_item(
-                        raw_name: Any,
-                        raw_args: Any,
-                        *,
-                        offset_val: int = cursor,
-                        extra_kw: dict[str, Any] = fulfill_extra,
-                    ) -> tuple[tuple[str, int | None] | None, Exception | None, int]:
-                        item_t0 = time.monotonic()
-                        try:
-                            res = _fulfill_model_tool_call(
-                                json.dumps(
-                                    {"name": str(raw_name or "").strip(), "arguments": raw_args},
-                                    ensure_ascii=False,
-                                ),
-                                domain=domain,
-                                offset=offset_val,
-                                **extra_kw,
-                            )
-                            return res, None, int(round((time.monotonic() - item_t0) * 1000))
-                        except Exception as item_exc:
-                            return None, item_exc, int(round((time.monotonic() - item_t0) * 1000))
-
-                    with ThreadPoolExecutor(max_workers=4) as pool:
-                        futures = [
-                            pool.submit(_run_fast_batch_item, raw_n, raw_a)
-                            for raw_n, raw_a in batch_calls
-                        ]
-                        batch_results: list[
-                            tuple[tuple[str, int | None] | None, Exception | None, int]
-                        ] = []
-                        for fut in futures:
-                            try:
-                                batch_results.append(fut.result())
-                            except Exception as exc:
-                                batch_results.append((None, exc, 0))
-
+                    batch_results = dispatch.execute(
+                        batch_calls, remaining_s=eff_wall - (time.monotonic() - started_at),
+                        domain=domain, offset=cursor, **fulfill_extra,
+                    )
                     calls += batch_size
                     batch_tool_msgs: list[dict[str, str]] = []
                     batch_hints: list[str] = []
@@ -2524,6 +2574,7 @@ def _run_fast_read_loop(
                                     legacy_text=f"{tlabel}: resultatet kunde inte hämtas.",
                                 ),
                             )
+                            batch_hints.append(f"Läsningen {tname} i steg {step_idx} misslyckades. Redovisa luckan om den kvarstår.")
                             if decision.strategy_hint:
                                 batch_hints.append(decision.strategy_hint)
                             if not decision.allow_continue:
@@ -2612,13 +2663,6 @@ def _run_fast_read_loop(
             name = str(raw_name or "").strip()
             call_args = args if isinstance(args, dict) else {}
             if name not in _FAST_READ_ALLOWED_TOOLS:
-                if name not in RESEARCH_TOOL_NAMES:
-                    fulfill_extra = {"actor": actor} if _accepts_kwarg(_fulfill_model_tool_call, "actor") else {}
-                    fulfilled = _fulfill_model_tool_call(
-                        content, domain=domain, offset=cursor, **fulfill_extra
-                    )
-                    if fulfilled and fulfilled[0] and not fulfilled[0].lstrip().startswith("{"):
-                        return fulfilled[0], cost, shown
                 if tool_bits:
                     return _format_tools_human(tool_bits), cost, shown
                 log.warning("fast_read_loop: tool %s not allowed in fast read loop", name[:64])
@@ -2645,7 +2689,6 @@ def _run_fast_read_loop(
                     ),
                 )
                 return _fallback_text(content), cost, shown
-            _poll_checkpoint()
             calls += 1
             eff_total = controller.effective_max_calls
             label = _MODEL_TOOL_LABELS.get(name, name)
@@ -2676,17 +2719,11 @@ def _run_fast_read_loop(
                     legacy_text=f"Modellen bad om {label}{detail} ({calls}/{eff_total}).",
                 ),
             )
-            tool_t0 = time.monotonic()
             fulfill_extra = {"actor": actor} if _accepts_kwarg(_fulfill_model_tool_call, "actor") else {}
-            try:
-                fulfilled = _fulfill_model_tool_call(
-                    content, domain=domain, offset=cursor, **fulfill_extra
-                )
-                tool_exc: Exception | None = None
-            except Exception as exc:
-                fulfilled = None
-                tool_exc = exc
-            tool_elapsed_ms = int(round((time.monotonic() - tool_t0) * 1000))
+            fulfilled, tool_exc, tool_elapsed_ms = dispatch.execute(
+                [(name, call_args)], remaining_s=eff_wall - (time.monotonic() - started_at),
+                domain=domain, offset=cursor, **fulfill_extra,
+            )[0]
             if not fulfilled:
                 err_cls = _classify_bot_tool_error("", tool_exc) if tool_exc is not None else "tool_unavailable"
                 decision = controller.record_call(
@@ -2807,7 +2844,7 @@ def _run_fast_read_loop(
                 messages.append({"role": "system", "content": decision.strategy_hint})
     finally:
         if isinstance(metrics_out, dict):
-            metrics_out.update({"calls": calls, **controller.snapshot_metrics()})
+            metrics_out.update({"calls": calls, **controller.snapshot_metrics(), **dispatch.counters()})
 
 
 def _format_non_wp_tool_fallback(tool_outputs: list[tuple[str, str]]) -> str:
@@ -2965,11 +3002,13 @@ def _run_non_wp_read_loop(
     fetch_calls = 0
     read_calls = 0
     batch_seq = 0
+    dispatch = _ChatReads()
     step_retries: dict[str, int] = {}
     tool_outputs: list[tuple[str, str]] = []
     started_research_id: str | None = None
     allowed_tools = frozenset(RESEARCH_TOOL_NAMES) | _FAST_READ_ALLOWED_TOOLS
-    parallel_safe_tools = allowed_tools - {"web_research_start"}
+    parallel_safe_tools = _PARALLEL_CHAT_READS
+    steer_count = 0
     no_more_tools_hint = "utan fler verktygsanrop." if native_tools_active else "utan fler <tool_call>."
     no_tools_hint = "utan verktygsanrop." if native_tools_active else "utan <tool_call>."
 
@@ -2997,20 +3036,24 @@ def _run_non_wp_read_loop(
         base_web_searches=eff_base_web,
         base_web_fetches=eff_base_fetches,
         base_wall_seconds=eff_base_seconds,
-        read_only_tools=allowed_tools,
+        read_only_tools=parallel_safe_tools,
     )
 
     def _eff_web_cap() -> int:
-        return int(controller.effective_max_web_calls or eff_base_web)
+        limit = controller.effective_max_web_calls
+        return eff_base_web if limit is None else int(limit)
 
     def _eff_fetch_cap() -> int:
-        return int(controller.effective_max_fetches or eff_base_fetches)
+        limit = controller.effective_max_fetches
+        return eff_base_fetches if limit is None else int(limit)
 
     def _eff_read_cap() -> int:
-        return int(controller.effective_max_read_calls or eff_base_reads)
+        limit = controller.effective_max_read_calls
+        return eff_base_reads if limit is None else int(limit)
 
     def _eff_wall_cap() -> float:
-        return float(controller.effective_max_wall_seconds or eff_base_seconds)
+        limit = controller.effective_max_wall_seconds
+        return eff_base_seconds if limit is None else float(limit)
 
     def _maybe_extend_dim(dim: str, *, elapsed_s: float) -> bool:
         ext = controller.maybe_extend(dim, wall_elapsed_s=elapsed_s)
@@ -3027,11 +3070,13 @@ def _run_non_wp_read_loop(
                 log.debug("clear_stream callback failed (%s)", type(exc).__name__)
 
     def _poll_steers() -> list[str]:
+        nonlocal steer_count
         if not on_checkpoint:
             return []
         incoming = on_checkpoint() or []
-        accepted = [str(v).strip()[:8000] for v in incoming if str(v).strip()][:3]
+        accepted = [str(v).strip()[:8000] for v in incoming if str(v).strip()][:max(0, 3 - steer_count)]
         if accepted:
+            steer_count += len(accepted)
             emit_progress(
                 on_progress,
                 ProgressEvent(
@@ -3069,7 +3114,7 @@ def _run_non_wp_read_loop(
     def _synthesize_final(reason_hint: str) -> tuple[str, float, int | None, str | None]:
         nonlocal total_cost
         messages.append({"role": "system", "content": reason_hint})
-        _poll_steers()
+        messages.extend({"role": "user", "content": v} for v in _poll_steers())
         try:
             synth_text, added = _call_synth(messages, allow_tools=False)
             total_cost += added
@@ -3087,7 +3132,20 @@ def _run_non_wp_read_loop(
 
     try:
         while True:
-            parsed_calls = _parse_all_model_tool_calls(loop_content or "")
+            parsed_calls = dispatch.unique(_parse_all_model_tool_calls(loop_content or ""))
+            steers = _poll_steers()
+            if steers:
+                _safe_clear()
+                dispatch.replans += 1
+                messages.extend({"role": "user", "content": s} for s in steers)
+                try:
+                    loop_content, added = _call_synth(messages)
+                    total_cost += added
+                except Exception:
+                    if tool_outputs:
+                        return _format_non_wp_tool_fallback(tool_outputs), total_cost, shown, started_research_id
+                    raise
+                continue
             if not parsed_calls:
                 if has_tool_call_artifact(loop_content or ""):
                     clean_fallback = _strip_control_tags(loop_content).strip()
@@ -3102,24 +3160,23 @@ def _run_non_wp_read_loop(
                     return _TOOL_NOT_RUN_TEXT, total_cost, shown, started_research_id
                 return loop_content, total_cost, shown, started_research_id
 
+            if controller.total_attempts >= controller.max_total_attempts:
+                return _synthesize_final(f"Försöksgränsen är nådd. Sammanfatta {no_more_tools_hint}")
+            if started_research_id and any(
+                n == "web_research_start" or (
+                    n == "web_research_status" and
+                    str(a.get("research_id") or started_research_id).strip().lower() == started_research_id.lower()
+                ) for n, a in parsed_calls
+            ):
+                return _synthesize_final(
+                    f"Asynkron research {started_research_id} är redan köad i bakgrunden. "
+                    f"Presentera research-ID och nästa steg för användaren {no_tools_hint}"
+                )
             if (
                 len(parsed_calls) > 1
                 and all(str(n or "").strip() in parallel_safe_tools for n, _a in parsed_calls)
             ):
                 _safe_clear()
-                steers = _poll_steers()
-                if steers:
-                    messages.append({"role": "assistant", "content": _strip_control_tags(loop_content)[:4000]})
-                    messages.extend({"role": "user", "content": s} for s in steers)
-                    try:
-                        loop_content, added = _call_synth(messages)
-                        total_cost += added
-                    except Exception:
-                        if tool_outputs:
-                            return _format_non_wp_tool_fallback(tool_outputs), total_cost, shown, started_research_id
-                        raise
-                    continue
-
                 elapsed = time.monotonic() - started_at
                 if elapsed >= _eff_wall_cap():
                     _maybe_extend_dim("wall_seconds", elapsed_s=elapsed)
@@ -3131,6 +3188,8 @@ def _run_non_wp_read_loop(
 
                 batch_calls: list[tuple[str, dict[str, Any]]] = []
                 for raw_n, raw_a in parsed_calls:
+                    if controller.total_attempts + len(batch_calls) >= controller.max_total_attempts:
+                        break
                     tname = str(raw_n or "").strip()
                     targs = raw_a if isinstance(raw_a, dict) else {}
                     is_fetch = tname == "web_fetch_extract"
@@ -3196,46 +3255,11 @@ def _run_non_wp_read_loop(
                     )
                     step_meta.append((sid, tname, targs, tlabel, step_idx, time.monotonic()))
 
-                def _run_non_wp_batch_item(
-                    tname_arg: str,
-                    targs_arg: dict[str, Any],
-                    *,
-                    offset_val: int = cursor,
-                    peer_val: str | None = peer_id,
-                ) -> tuple[tuple[str, int | None] | None, Exception | None, int]:
-                    item_t0 = time.monotonic()
-                    try:
-                        res = _fulfill_model_tool_call(
-                            json.dumps(
-                                {"name": tname_arg, "arguments": targs_arg},
-                                ensure_ascii=False,
-                            ),
-                            domain=domain,
-                            offset=offset_val,
-                            actor=actor,
-                            channel=channel,
-                            peer_id=peer_val,
-                            taint=taint,
-                            on_enqueue=on_enqueue,
-                        )
-                        return res, None, int(round((time.monotonic() - item_t0) * 1000))
-                    except Exception as item_exc:
-                        return None, item_exc, int(round((time.monotonic() - item_t0) * 1000))
-
-                with ThreadPoolExecutor(max_workers=4) as pool:
-                    futures = [
-                        pool.submit(_run_non_wp_batch_item, tname, targs)
-                        for tname, targs in batch_calls
-                    ]
-                    batch_results: list[
-                        tuple[tuple[str, int | None] | None, Exception | None, int]
-                    ] = []
-                    for fut in futures:
-                        try:
-                            batch_results.append(fut.result())
-                        except Exception as exc:
-                            batch_results.append((None, exc, 0))
-
+                batch_results = dispatch.execute(
+                    batch_calls, remaining_s=_eff_wall_cap() - (time.monotonic() - started_at),
+                    domain=domain, offset=cursor, actor=actor, channel=channel,
+                    peer_id=peer_id, taint=taint, on_enqueue=on_enqueue,
+                )
                 wrapped_msgs: list[dict[str, str]] = []
                 batch_hints: list[str] = []
                 breaker_hit: tuple[str, str] | None = None
@@ -3283,6 +3307,7 @@ def _run_non_wp_read_loop(
                                 legacy_text=f"⚠️ {tlabel}: resultat kunde inte hämtas",
                             ),
                         )
+                        batch_hints.append(f"Läsningen {tname} i steg {step_idx} misslyckades. Redovisa luckan om den kvarstår.")
                         if decision.strategy_hint:
                             batch_hints.append(decision.strategy_hint)
                         if not decision.allow_continue:
@@ -3353,6 +3378,7 @@ def _run_non_wp_read_loop(
                         breaker_hit = ("anti_loop", controller.breaker_detail)
 
                 if breaker_hit is not None:
+                    messages.extend(wrapped_msgs)
                     _emit_bot_anti_loop_stop(
                         on_progress,
                         step_id="non-wp-controller",
@@ -3400,22 +3426,9 @@ def _run_non_wp_read_loop(
             raw_tool_name, parsed_args = parsed_calls[0]
             tool_name = str(raw_tool_name or "").strip()
             call_args = parsed_args if isinstance(parsed_args, dict) else {}
-            tool_payload = {"name": tool_name, "arguments": call_args}
 
             if tool_name not in allowed_tools:
                 if not tool_outputs:
-                    fulfilled_once = _fulfill_model_tool_call(
-                        loop_content,
-                        domain=domain,
-                        offset=cursor,
-                        actor=actor,
-                        channel=channel,
-                        peer_id=_peer_id_from_conversation(channel, conversation_id),
-                        taint=taint,
-                        on_enqueue=on_enqueue,
-                    )
-                    if fulfilled_once and fulfilled_once[0]:
-                        return fulfilled_once[0], total_cost, fulfilled_once[1], started_research_id
                     log.warning("non_wp_read_loop: tool %s not allowed", tool_name[:64])
                     return _TOOL_NOT_RUN_TEXT, total_cost, shown, started_research_id
                 return _synthesize_final(
@@ -3424,29 +3437,7 @@ def _run_non_wp_read_loop(
                 )
 
             _safe_clear()
-            steers = _poll_steers()
-            if steers:
-                messages.append({"role": "assistant", "content": _strip_control_tags(loop_content)[:4000]})
-                messages.extend({"role": "user", "content": s} for s in steers)
-                try:
-                    loop_content, added = _call_synth(messages)
-                    total_cost += added
-                except Exception:
-                    if tool_outputs:
-                        return _format_non_wp_tool_fallback(tool_outputs), total_cost, shown, started_research_id
-                    raise
-                continue
-
             elapsed = time.monotonic() - started_at
-            if tool_name == "web_research_status" and started_research_id:
-                req_args = tool_payload.get("arguments") if isinstance(tool_payload, dict) else {}
-                req_rid = str((req_args or {}).get("research_id") or "").strip().lower()
-                if not req_rid or req_rid == started_research_id.lower():
-                    return _synthesize_final(
-                        f"Asynkron research {started_research_id} är redan köad i bakgrunden. "
-                        f"Polla inte status i samma vända — presentera research-ID och nästa steg för användaren {no_tools_hint}"
-                    )
-
             is_fetch = tool_name == "web_fetch_extract"
             is_read_tool = tool_name in _FAST_READ_ALLOWED_TOOLS
             if elapsed >= _eff_wall_cap():
@@ -3527,23 +3518,26 @@ def _run_non_wp_read_loop(
                     legacy_text=f"🔧 {tool_label} pågår…",
                 ),
             )
-            tool_t0 = time.monotonic()
-            try:
-                fulfilled = _fulfill_model_tool_call(
-                    loop_content,
-                    domain=domain,
-                    offset=cursor,
-                    actor=actor,
-                    channel=channel,
-                    peer_id=_peer_id_from_conversation(channel, conversation_id),
-                    taint=taint,
-                    on_enqueue=on_enqueue,
-                )
+            kwargs = dict(
+                domain=domain, offset=cursor, actor=actor, channel=channel,
+                peer_id=_peer_id_from_conversation(channel, conversation_id),
+                taint=taint, on_enqueue=on_enqueue,
+            )
+            if tool_name == "web_research_start":
+                # Enqueue is a side effect. Never detach it into a timed read
+                # worker, and never retry an ambiguous enqueue in this turn.
+                tool_t0 = time.monotonic()
                 tool_exc: Exception | None = None
-            except Exception as exc:
-                fulfilled = None
-                tool_exc = exc
-            tool_elapsed_ms = int(round((time.monotonic() - tool_t0) * 1000))
+                try:
+                    fulfilled = _fulfill_model_tool_call(loop_content, **kwargs)
+                except Exception as exc:
+                    fulfilled, tool_exc = None, exc
+                tool_elapsed_ms = round((time.monotonic() - tool_t0) * 1000)
+            else:
+                fulfilled, tool_exc, tool_elapsed_ms = dispatch.execute(
+                    [(tool_name, call_args)], remaining_s=_eff_wall_cap() - (time.monotonic() - started_at),
+                    **kwargs,
+                )[0]
             if not fulfilled:
                 err_cls = _classify_bot_tool_error("", tool_exc) if tool_exc is not None else "tool_unavailable"
                 decision = controller.record_call(
@@ -3551,7 +3545,7 @@ def _run_non_wp_read_loop(
                     call_args,
                     ok=False,
                     error_class=err_cls,
-                    is_read_only=True,
+                    is_read_only=tool_name in parallel_safe_tools,
                     wall_elapsed_s=time.monotonic() - started_at,
                 )
                 if decision.counted_as_recovery:
@@ -3639,7 +3633,7 @@ def _run_non_wp_read_loop(
                 ok=ok,
                 error_class=err_cls,
                 is_empty=ok and not str(body_out or "").strip(),
-                is_read_only=True,
+                is_read_only=tool_name in parallel_safe_tools,
                 wall_elapsed_s=time.monotonic() - started_at,
             )
             if not ok and decision.counted_as_recovery:
@@ -3728,6 +3722,7 @@ def _run_non_wp_read_loop(
                     "fetch_calls": fetch_calls,
                     "read_calls": read_calls,
                     **controller.snapshot_metrics(),
+                    **dispatch.counters(),
                 }
             )
 
@@ -4205,6 +4200,55 @@ def run_chat(
         except Exception:
             actor_can_wp_early = False
         if actor_can_wp_early:
+            bd_plan_id = str(pending_bd_early.get("plan_id") or pending_task_early.get("plan_id") or "").strip()
+            bd_site_id = str(pending_bd_early.get("site_id") or pending_task_early.get("site_id") or site_id or "").strip()
+            is_env_recheck = bool(re.search(r"(?i)kolla\s+(?:server)?milj[öo]n", user_message or ""))
+            is_pure_cont = bool(
+                force_wp_continuation or wp_turn.WP_AFFIRMATIVE_CONTINUE_RE.fullmatch((user_message or "").strip())
+            ) and not inbound_images and not is_env_recheck
+            is_user_override = bool(
+                re.search(
+                    r"(?i)\b(?:hoppa\s+[öo]ver|k[öo]r\s+[äa]nd[åa]|strunta\s+i|skip(?:pa)?|forts[äa]tt\s+[äa]nd[åa])\b",
+                    user_message or "",
+                )
+            ) or (
+                not is_pure_cont
+                and not is_env_recheck
+                and str(pending_bd_early.get("blocker_kind") or "").lower() == "repair_cap_reached"
+                and bool((user_message or "").strip())
+            )
+            if is_user_override:
+                # Clear stale blocker_decision in memory and on disk so user override actually unblocks!
+                if isinstance(pending_task_early, dict):
+                    pending_task_early.pop("blocker_decision", None)
+                    pending_task_early["stop_reason"] = None
+                if bd_plan_id and bd_site_id:
+                    try:
+                        from ecom_ops.wp_ops.config import data_dir_path as _ovr_data_dir
+                        from ecom_ops.wp_ops.review.workspace_io import (
+                            workspace_root as _ovr_ws_root,
+                        )
+                        from ecom_ops.wp_ops.store import atomic_write_text as _ovr_atomic_write
+
+                        _ms_path = _ovr_ws_root(_ovr_data_dir(), bd_site_id, bd_plan_id) / "artifacts" / "mission_steps.json"
+                        if _ms_path.is_file():
+                            _ms_data = json.loads(_ms_path.read_text(encoding="utf-8"))
+                            if isinstance(_ms_data, dict):
+                                _ms_data["blocked_decision"] = None
+                                for _st in _ms_data.get("steps") or ():
+                                    if isinstance(_st, dict) and _st.get("state") == "blocked":
+                                        _st["state"] = "pending"
+                                _ovr_atomic_write(
+                                    _ms_path,
+                                    json.dumps(_ms_data, ensure_ascii=False, indent=2),
+                                )
+                    except Exception as exc:
+                        log.debug(
+                            "Failed to clear user override blocker (%s)",
+                            type(exc).__name__,
+                        )
+                pending_bd_early = None
+        if actor_can_wp_early and pending_bd_early is not None:
             bd_plan_id = str(pending_bd_early.get("plan_id") or pending_task_early.get("plan_id") or "").strip()
             bd_site_id = str(pending_bd_early.get("site_id") or pending_task_early.get("site_id") or site_id or "").strip()
             is_env_recheck = bool(re.search(r"(?i)kolla\s+(?:server)?milj[öo]n", user_message or ""))
@@ -5087,8 +5131,9 @@ def run_chat(
     )
     wp_loop = type("_Wp", (), {"handled": False, "calls": 0})()
     non_wp_tool_calls = 0
+    fast_read_metrics: dict[str, Any] = {}
+    non_wp_metrics: dict[str, Any] = {}
     if use_read_loop:
-        fast_read_metrics: dict[str, Any] = {}
         try:
             fast_extra = (
                 {"metrics_out": fast_read_metrics}
@@ -5384,7 +5429,6 @@ def run_chat(
                 if not is_mock_mode() and research_enabled():
                     ensure_research_worker_started()
 
-            non_wp_metrics: dict[str, Any] = {}
             non_wp_extra = (
                 {"metrics_out": non_wp_metrics}
                 if _accepts_kwarg(_run_non_wp_read_loop, "metrics_out")
@@ -5659,6 +5703,10 @@ def run_chat(
                 else []
             ),
             "non_wp_tool_calls": non_wp_tool_calls,
+            **{
+                key: int(fast_read_metrics.get(key, 0)) + int(non_wp_metrics.get(key, 0))
+                for key in ("coalesced_reads", "read_timeouts", "parallel_batches", "steer_replans")
+            },
             "has_images": bool(valid_images),
             "image_count": len(valid_images),
         },

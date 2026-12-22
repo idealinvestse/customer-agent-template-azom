@@ -549,6 +549,78 @@ def test_sftp_deploy_atomic_apply_bundle_reconnects_on_rollback_drop(
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.parametrize(
+    ("outcome", "expected_status"),
+    [
+        ("confirmed", "rolled_back"),
+        ("partial", "failed"),
+        ("invalid_flag", "failed"),
+        ("unrelated", "failed"),
+        ("partial_response", "failed"),
+        ("invalid_response", "failed"),
+    ],
+)
+def test_bridge_file_canary_exception_records_only_confirmed_reverts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str, expected_status: str
+) -> None:
+    monkeypatch.setenv("AZOM_USE_MOCK", "1")
+    monkeypatch.setenv("AZOM_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("AZOM_AUDIT_PATH", str(tmp_path / "audit.jsonl"))
+    monkeypatch.delenv("AZOM_WP_DEPLOY_KILL", raising=False)
+    monkeypatch.setattr("ecom_ops.wp_ops.review_plan.run_catalog", passing_catalog)
+    site = "mock-staging"
+    plan, base, work = _seed_ready_review_plan(tmp_path)
+    transport = InMemoryWpBridgeTransport(site_id=site, base_url="https://staging.example.test")
+    css = tmp_path / "wp_files_mock" / site / "wp-content" / "themes" / "azom-child" / "style.css"
+    transport.files["theme/azom-child/style.css"] = css.read_bytes()
+    before = dict(transport.files)
+    transport.fail_canary_paths["/shop/"] = {"status": 500}
+    client = WpBridgeClient(site_id=site, transport=transport)
+    apply = client.apply_files
+
+    def apply_once(**kwargs: Any) -> dict[str, Any]:
+        try:
+            return apply(**kwargs)
+        except BridgeError as exc:
+            assert exc.bridge_response and exc.error_code == "canary_probe_failed"
+            if outcome == "partial_response":
+                return {"ok": False, "auto_reverted": True, "rollback_errors": ["style.css"]}
+            if outcome == "invalid_response":
+                return {"ok": False, "auto_reverted": "false"}
+            exc.bridge_response["private"] = "excluded-response-field"
+            if outcome == "partial":
+                exc.bridge_response["rollback_errors"] = ["style.css"]
+            if outcome == "invalid_flag":
+                exc.bridge_response["auto_reverted"] = "false"
+            if outcome == "unrelated":
+                exc.error_code = "write_failed"
+            raise
+
+    monkeypatch.setattr(client, "apply_files", apply_once)
+    orch = DeployOrchestrator(data_dir=tmp_path, registry_path=MOCK_REGISTRY)
+    result = orch.deploy_workspace(
+        site,
+        plan,
+        actor="oscar",
+        base_sha256=base,
+        work_sha256=work,
+        transport_mode="bridge",
+        bridge_client=client,
+        canary_paths=["/", "/shop/"],
+    )
+    assert not result.ok and result.data["error_class"] == "BridgeDeployFailed"
+    assert not result.data["executed"] and transport.files == before
+    assert len(transport.snapshots) == 1
+    row = orch.ledger.list_changes(site, limit=1)[0]
+    assert row["status"] == expected_status
+    assert bool(result.data.get("auto_reverted")) == (outcome == "confirmed")
+    if outcome == "confirmed":
+        assert result.data["change_id"] == row["change_id"]
+        assert result.data["http_status"] == 500
+    assert "excluded-response-field" not in repr(result.data)
+    assert "excluded-response-field" not in (tmp_path / "audit.jsonl").read_text(encoding="utf-8")
+
+
 def test_deploy_orchestrator_sftp_mode_bridge_failures_dry_run_and_canary_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -672,7 +744,8 @@ def test_deploy_orchestrator_sftp_mode_bridge_failures_dry_run_and_canary_paths(
     latest_row = ChangeLedger(data_dir=tmp_path).list_changes("mock-staging", limit=5)[0]
     assert latest_row["status"] == "rolled_back"
 
-    # Woo site (mock-shop) requires staging-first approval before prod deploy, and defaults canary_paths to full funnel
+    # Woo site (mock-shop) requires staging-first approval when AZOM_WP_STAGING_FIRST_REQUIRED=1, and defaults canary_paths to full funnel
+    monkeypatch.setenv("AZOM_WP_STAGING_FIRST_REQUIRED", "1")
     plan_woo, base_w, work_w = _seed_ready_review_plan(tmp_path, site_id="mock-shop")
     tr_woo = InMemoryWpBridgeTransport(site_id="mock-shop", base_url="https://mock-shop.example.test")
     tr_woo.files["theme/azom-child/style.css"] = orig_style_bytes

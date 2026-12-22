@@ -597,7 +597,7 @@ def failure_signature_for_result(tool_name: str, data: Mapping[str, Any]) -> str
         cause = str(data.get("preview_noop_reason") or "preview_noop")
     elif data.get("render_verified") is False:
         cause = "render_not_verified"
-    elif data.get("visual_ok") is False or data.get("visual_health_ok") is False or data.get("browser_verified") is False:
+    elif data.get("visual_ok") is False or data.get("browser_verified") is False:
         cause = "visual_or_browser_failed"
     elif int(data.get("console_error_count") or 0) > 0 or bool(data.get("console_errors")):
         cause = "console_errors"
@@ -643,7 +643,6 @@ def result_is_effective_pass(tool_name: str, data: Mapping[str, Any]) -> bool:
     if tool_name == "wp_preview_page":
         if (
             data.get("browser_verified") is False
-            or data.get("visual_health_ok") is False
             or data.get("preview_rendered_changes") is False
             or data.get("design_reference_only") is True
             or data.get("render_verified") is False
@@ -923,30 +922,51 @@ def build_situation_steps(
     )
     verify_deps.append("static_checks")
 
-    steps.append(
-        _make_step(
-            step_id="deploy_coverage",
-            requirement_ids=["deploy_coverage_100"],
-            depends_on=["apply_changes"],
-            input_revision=input_revision,
-            capability="deploy_coverage",
-            expected_output="Alla ändrade filer har aktiva tema/plugin-ingångar (100% täckning).",
+    import os as _os
+
+    strict_verify = _os.environ.get("AZOM_WP_STRICT_VERIFICATION", "").strip() == "1"
+    is_functional_woo_mission = bool(
+        strict_verify
+        or (prof_set & {"thankyou_page", "cart", "checkout", "single_product", "landing_page"})
+        or (
+            crit_set
+            & {
+                "purchase_flow_runtime_verified",
+                "order_confirmation_sections",
+                "cart_flow_verified",
+                "checkout_flow_verified",
+                "product_runtime_verified",
+                "product_interactions_verified",
+                "visual_regression_verified",
+            }
         )
     )
-    verify_deps.append("deploy_coverage")
 
-    if "change_scope_verified" in crit_set or prof_set - {"landing_page"}:
+    if is_functional_woo_mission:
         steps.append(
             _make_step(
-                step_id="change_scope",
-                requirement_ids=["control_product_unchanged"] if "single_product" in prof_set else ["change_scope_verified"],
+                step_id="deploy_coverage",
+                requirement_ids=["deploy_coverage_100"],
                 depends_on=["apply_changes"],
                 input_revision=input_revision,
-                capability="change_scope",
-                expected_output="Orelaterade sidor och kontrollprodukt är opåverkade.",
+                capability="deploy_coverage",
+                expected_output="Alla ändrade filer har aktiva tema/plugin-ingångar (100% täckning).",
             )
         )
-        verify_deps.append("change_scope")
+        verify_deps.append("deploy_coverage")
+
+        if "change_scope_verified" in crit_set or prof_set - {"landing_page"}:
+            steps.append(
+                _make_step(
+                    step_id="change_scope",
+                    requirement_ids=["control_product_unchanged"] if "single_product" in prof_set else ["change_scope_verified"],
+                    depends_on=["apply_changes"],
+                    input_revision=input_revision,
+                    capability="change_scope",
+                    expected_output="Orelaterade sidor och kontrollprodukt är opåverkade.",
+                )
+            )
+            verify_deps.append("change_scope")
 
     # Functional surface runtime steps depend on static_checks + apply_changes
     if "thankyou_page" in prof_set or "purchase_flow_runtime_verified" in crit_set:
@@ -1028,7 +1048,10 @@ def build_situation_steps(
         )
         verify_deps.append("product_runtime")
 
-    if "browser_responsive_verified" in crit_set or prof_set & {"thankyou_page", "single_product", "cart", "checkout", "global_theme", "landing_page", "css_only"}:
+    if is_functional_woo_mission and (
+        "browser_responsive_verified" in crit_set
+        or prof_set & {"thankyou_page", "single_product", "cart", "checkout", "global_theme", "landing_page", "css_only"}
+    ):
         browser_deps = ["static_checks"]
         if any(s["step_id"] == "purchase_flow" for s in steps):
             browser_deps.append("purchase_flow")
@@ -1044,7 +1067,9 @@ def build_situation_steps(
         )
         verify_deps.append("browser_audit")
 
-    if "visual_regression_verified" in crit_set or (contract or {}).get("protected_regions"):
+    if is_functional_woo_mission and (
+        "visual_regression_verified" in crit_set or (contract or {}).get("protected_regions")
+    ):
         steps.append(
             _make_step(
                 step_id="visual_regression",

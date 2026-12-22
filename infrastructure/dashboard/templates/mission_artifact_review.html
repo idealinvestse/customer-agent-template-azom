@@ -1,0 +1,180 @@
+{% extends "base.html" %}
+{% import "_ui.html" as ui %}
+{% set detail = url_for('missions.detail', mission_id=mission.id) %}
+{% set current = discussion.current and artifact.current %}
+{% set open_count = discussion.threads | rejectattr('resolved') | list | length %}
+{% block title %}Granska version {{ artifact.version }} · Azom{% endblock %}
+{% block page_subtitle %}Granskning{% endblock %}
+{% block head %}
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/mission-review.css') }}">
+{% endblock %}
+
+{% macro post(action, thread=none) -%}
+  <form method="post" class="space-y-2" action="{{ url_for('missions.change_review', mission_id=mission.id, version=artifact.version, action=action) }}"{% if action == 'comment' %} data-comment-form{% endif %}>
+    <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+    <input type="hidden" name="generation" value="{{ discussion.generation }}">
+    {% if thread %}<input type="hidden" name="thread_id" value="{{ thread.id }}">{% endif %}
+    {{ caller() }}
+  </form>
+{%- endmacro %}
+
+{% macro spans(parts) -%}
+  {%- for text, changed in parts -%}
+    {%- if changed -%}<mark>{{ text }}</mark>{%- else -%}{{ text }}{%- endif -%}
+  {%- endfor -%}
+{%- endmacro %}
+
+{% macro message_input(id, label) %}
+  <label class="az-label" for="{{ id }}">{{ label }}</label>
+  <input class="az-input" type="text" name="text" id="{{ id }}" required autocomplete="off" minlength="3" maxlength="{{ max_text }}" aria-describedby="privacy">
+{% endmacro %}
+
+{% macro new_comment(item) %}
+  <details class="az-inset" data-composer>
+    <summary class="cursor-pointer font-semibold text-sm">Lägg till en kommentar</summary>
+    {% call post('comment') %}
+      <input type="hidden" name="agent_id" value="{{ item.agent_id }}">
+      <input type="hidden" name="start" value="">
+      <input type="hidden" name="end" value="">
+      <label class="az-label mt-3" for="field-{{ item.agent_id }}">Del av förslaget</label>
+      <select class="az-select" id="field-{{ item.agent_id }}" name="field">
+        {% for key, label in fields.items() %}
+          <option value="{{ key }}"{% if key == 'proposal' %} selected{% endif %}>{{ label }}</option>
+        {% endfor %}
+      </select>
+      <div class="mr-quote" data-quote hidden>
+        <blockquote class="break-words" aria-live="polite"></blockquote>
+        <button type="button" class="az-btn-ghost az-btn-sm" data-clear>Ta bort markering</button>
+      </div>
+      {{ message_input('comment-' ~ item.agent_id, 'Din kommentar') }}
+      <button type="submit" class="az-btn-primary az-btn-sm" data-busy-label="Sparar.">Spara kommentar</button>
+    {% endcall %}
+  </details>
+{% endmacro %}
+
+{% macro thread_view(thread) %}
+  <article class="az-inset space-y-3 mr-thread" id="thread-{{ thread.id }}">
+    <header class="flex flex-wrap items-center justify-between gap-2">
+      <div class="flex items-center gap-2">
+        {{ ui.status_badge('ok' if thread.resolved else 'info', 'Löst' if thread.resolved else 'Öppen') }}
+        <h3 class="text-sm font-semibold">{{ fields[thread.field] }} · tecken {{ thread.start + 1 }}–{{ thread.end }}</h3>
+      </div>
+      {% if current %}
+        {% call post('reopen' if thread.resolved else 'resolve', thread) %}
+          <button type="submit" class="az-btn-secondary az-btn-sm">{{ 'Öppna igen' if thread.resolved else 'Markera som löst' }}</button>
+        {% endcall %}
+      {% endif %}
+    </header>
+    <blockquote class="mr-quote break-words">{{ thread.quote }}</blockquote>
+    <button hidden type="button" class="az-btn-ghost az-btn-sm" data-show-excerpt="{{ thread.field }}" data-start="{{ thread.start }}" data-end="{{ thread.end }}">Visa i texten</button>
+    <ol class="space-y-3">
+      {% for message in thread.messages %}
+        <li class="space-y-1">
+          <p class="az-muted text-xs">{{ 'Kommentar' if loop.first else 'Svar' }} · {{ message.at|fmt_dt }} UTC</p>
+          <p class="text-sm text-mist-100 break-words">{{ message.text }}</p>
+          {% if thread.submitted_message_id == message.id %}
+            {{ ui.status_badge('info', 'Använd som återkoppling') }}
+          {% elif current and not thread.resolved and thread.agent_id in mission.revision_targets %}
+            <details>
+              <summary class="cursor-pointer text-xs text-steel-300">Använd som återkoppling</summary>
+              {% call post('revise', thread) %}
+                <input type="hidden" name="message_id" value="{{ message.id }}">
+                <p class="az-muted mt-2">Den valda kommentaren går till specialisten och granskarna. Teamet använder sin återstående anropsbudget. Version {{ artifact.version }} arkiveras direkt.</p>
+                <button type="submit" class="az-btn-primary az-btn-sm" data-busy-label="Startar.">Begär omarbetning</button>
+              {% endcall %}
+            </details>
+          {% endif %}
+        </li>
+      {% endfor %}
+    </ol>
+    {% if current and not thread.resolved %}
+      {% call post('reply', thread) %}
+        {{ message_input('reply-' ~ thread.id, 'Svara i tråden') }}
+        <button type="submit" class="az-btn-secondary az-btn-sm" data-busy-label="Sparar.">Spara svar</button>
+      {% endcall %}
+    {% endif %}
+  </article>
+{% endmacro %}
+
+{% block content %}
+  {{ ui.breadcrumb([{'label':'Uppdrag','href':url_for('missions.index', project=1)}, {'label':mission.id,'href':detail}, {'label':'Version ' ~ artifact.version}]) }}
+  {% call ui.page_header('Granska version ' ~ artifact.version, artifact.goal, badge_text='Aktuell' if current else 'Arkiverad', badge_tone='info' if current else 'neutral') %}
+    <a class="az-btn-secondary az-btn-sm" href="{{ detail }}#version-{{ artifact.version }}">Till uppdraget</a>
+  {% endcall %}
+  <div class="space-y-5 mt-5">
+    <section class="az-card space-y-3" aria-label="Granskningsöversikt">
+      <div class="flex flex-wrap items-center gap-2 text-sm">
+        {{ ui.status_badge('neutral' if mission.mode == 'mock' else 'info', 'Lokala modeller' if mission.local_models else 'Simulerat team' if mission.mode == 'mock' else 'Live') }}
+        <span>{{ open_count }} öppna · {{ discussion.threads|length - open_count }} lösta</span>
+        <span class="az-muted">{{ artifact.reviewed_at|fmt_dt }} UTC</span>
+      </div>
+      <p class="break-words text-mist-200">{{ artifact.analysis }}</p>
+      {% if current %}
+        <p class="text-sm text-mist-300">Markera text i ett förslag eller välj ett helt fält. Kommentarerna sparas i den här versionen och delas med teamet först när du begär en omarbetning.</p>
+        <p class="az-muted text-xs" id="privacy">Skriv 3–{{ max_text }} tecken. Utelämna kunduppgifter, hemligheter och länkar. Att lösa en tråd godkänner inga åtgärder.</p>
+      {% else %}
+        <p class="az-muted">Granskningen är avslutad. Kommentarerna ligger kvar vid rätt version.</p>
+      {% endif %}
+      {% if mission.artifacts|length > 1 %}
+        <nav class="flex flex-wrap items-center gap-2" aria-label="Versioner">
+          {% for version in mission.artifacts|reverse %}
+            <a class="az-btn-sm {{ 'az-btn-primary' if artifact.version == version.version else 'az-btn-secondary' }}" href="{{ url_for('missions.review_artifact', mission_id=mission.id, version=version.version) }}"{% if artifact.version == version.version %} aria-current="page"{% endif %}>Version {{ version.version }}</a>
+          {% endfor %}
+        </nav>
+      {% endif %}
+      {% if artifact.version > 2 %}
+        <form class="flex flex-wrap items-center gap-2" method="get" action="{{ url_for('missions.review_artifact', mission_id=mission.id, version=artifact.version) }}">
+          <label for="compare" class="az-label">Tidigare version</label>
+          <select class="az-select" id="compare" name="compare">
+            {% for version in mission.artifacts if version.version < artifact.version %}
+              <option value="{{ version.version }}"{% if previous and previous.version == version.version %} selected{% endif %}>Version {{ version.version }}</option>
+            {% endfor %}
+          </select>
+          <button class="az-btn-secondary az-btn-sm" type="submit">Jämför</button>
+        </form>
+      {% endif %}
+    </section>
+    {% for row in comparison %}
+      <section class="az-card space-y-4" aria-labelledby="area-{{ row.area }}" data-proposal>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h2 class="font-display font-semibold text-lg" id="area-{{ row.area }}">{{ row.label }}</h2>
+          {% if row.status %}{{ ui.status_badge('info' if row.status == 'Ändrat' else 'neutral', row.status) }}{% endif %}
+        </div>
+        <div class="{{ 'mr-pair' if previous else 'space-y-3' }}">
+          {% if previous %}
+            <div class="az-inset space-y-3 mr-left">
+              <h3 class="az-muted text-sm">{{ 'Ursprungsförslag' if artifact.version == 1 else 'Tidigare' }} · version {{ previous.version }}</h3>
+              {% for field in row.fields if field.left %}
+                <div><p class="az-label">{{ field.label }}</p><p class="mr-body">{{ spans(field.left) }}</p></div>
+              {% else %}<p class="az-muted">Saknades i den här versionen.</p>{% endfor %}
+            </div>
+          {% endif %}
+          <div class="space-y-3 {{ 'az-inset' if previous else '' }} mr-right">
+            {% if previous %}<h3 class="text-steel-300 text-sm">Version {{ artifact.version }}</h3>{% endif %}
+            {% for field in row.fields if field.right %}
+              <div>
+                <p class="az-label">{{ field.label }}</p>
+                <p class="mr-body" data-field="{{ field.field }}" tabindex="0">{% if previous %}{{ spans(field.right) }}{% else %}{{ row.item[field.field] }}{% endif %}</p>
+              </div>
+            {% else %}<p class="az-muted">Förslaget har utgått.</p>{% endfor %}
+          </div>
+        </div>
+        {% if row.item and row.item.evidence %}
+          <details>
+            <summary class="cursor-pointer text-sm text-steel-300">Underlag för förslaget</summary>
+            <ul class="mt-2 space-y-1 text-sm text-mist-300">
+              {% for key in row.item.evidence %}
+                <li class="break-words">{{ artifact.evidence[key].summary }}</li>
+              {% endfor %}
+            </ul>
+          </details>
+        {% endif %}
+        {% if row.item and current %}{{ new_comment(row.item) }}{% endif %}
+        {% for thread in row.threads %}{{ thread_view(thread) }}{% endfor %}
+      </section>
+    {% endfor %}
+  </div>
+{% endblock %}
+{% block scripts %}
+  <script defer src="{{ url_for('static', filename='js/mission-review.js') }}"></script>
+{% endblock %}

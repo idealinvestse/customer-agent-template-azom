@@ -6,7 +6,7 @@ import hashlib
 import logging
 import os
 import threading
-from collections import deque
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -22,10 +22,6 @@ _messenger_stores_lock = threading.Lock()
 _messenger_stores: dict[str, Any] = {}
 _messenger_proposal_stores_lock = threading.Lock()
 _messenger_proposal_stores: dict[str, Any] = {}
-_pending_images_lock = threading.Lock()
-_pending_image_urls: dict[str, deque[tuple[str, list[str]]]] = {}
-_MAX_PENDING_PEERS = 256
-_MAX_PENDING_PER_PEER = 32
 
 
 def _messenger_peer_authorized(peer_id: str) -> bool:
@@ -70,53 +66,6 @@ def _get_messenger_proposal_store(data_dir: Path) -> Any:
         return store
 
 
-def _extract_event_image_urls(ev: Any) -> list[str]:
-    raw = ev.get("image_urls") if isinstance(ev, dict) else getattr(ev, "image_urls", None)
-    if not raw or not isinstance(raw, (list, tuple)):
-        return []
-    out: list[str] = []
-    for item in raw:
-        url = str(item or "").strip()
-        if url.startswith("https://"):
-            out.append(url)
-        if len(out) >= 4:
-            break
-    return out
-
-
-def _enqueue_pending_images(peer_id: str, text: str, urls: list[str]) -> None:
-    if not peer_id:
-        return
-    with _pending_images_lock:
-        if peer_id not in _pending_image_urls and len(_pending_image_urls) >= _MAX_PENDING_PEERS:
-            oldest = next(iter(_pending_image_urls))
-            _pending_image_urls.pop(oldest, None)
-        bucket = _pending_image_urls.setdefault(peer_id, deque(maxlen=_MAX_PENDING_PER_PEER))
-        bucket.append((str(text or ""), list(urls[:4])))
-
-
-def _pop_pending_images(peer_id: str, text: str) -> list[str]:
-    if not peer_id:
-        return []
-    expected_text = str(text or "")
-    with _pending_images_lock:
-        bucket = _pending_image_urls.get(peer_id)
-        if not bucket:
-            return []
-        if bucket[0][0] == expected_text:
-            _, urls = bucket.popleft()
-            if not bucket:
-                _pending_image_urls.pop(peer_id, None)
-            return urls
-        for idx, (queued_text, urls) in enumerate(bucket):
-            if queued_text == expected_text:
-                del bucket[idx]
-                if not bucket:
-                    _pending_image_urls.pop(peer_id, None)
-                return urls
-        return []
-
-
 class _MessengerImageHandlerProxy:
     """Thin proxy forwarding downloaded inbound Messenger images into BotHandler.handle()."""
 
@@ -133,7 +82,8 @@ class _MessengerImageHandlerProxy:
         image_urls: list[str] | None = None,
         **kwargs: Any,
     ) -> Any:
-        urls = list(image_urls[:4]) if image_urls else _pop_pending_images(str(chat_id), text)
+        # Attachments belong to the durable job, even when two captions match.
+        urls = list((image_urls or [])[:4])
         resolved_paths = list(image_paths) if image_paths else []
         if urls and not resolved_paths and _messenger_peer_authorized(str(chat_id)):
             from ecom_ops.bot import messenger_adapter
@@ -175,6 +125,46 @@ def _get_woo_webhook_receiver(secret: str) -> Any:
         return _woo_webhook_receiver
 
 
+def _make_messenger_handler(data_dir: Path) -> _MessengerImageHandlerProxy:
+    from ecom_ops.bot.handlers import BotHandler
+
+    handler = BotHandler(
+        store=_get_messenger_store(data_dir),
+        proposal_store=_get_messenger_proposal_store(data_dir),
+        channel="messenger",
+    )
+    return _MessengerImageHandlerProxy(handler, data_dir=data_dir)
+
+
+def resume_messenger_workers() -> None:
+    """On server startup, resume an existing, configured live queue without a new webhook."""
+    from ecom_ops.bot.messenger_queue import get_messenger_queue
+    from ecom_ops.runtime_env import env_flag
+    from ecom_ops.runtime_profile import null_send_active
+
+    data_dir = Path(os.environ.get("AZOM_DATA_DIR", ".azom-data"))
+    if (
+        env_flag("AZOM_USE_MOCK", default=True)
+        or env_flag("AZOM_DISABLE_BACKGROUND_WORKERS")
+        or not env_flag("MESSENGER_SEND_ENABLED", default=True)
+        or null_send_active()
+        or not (data_dir / "messenger_jobs.sqlite3").is_file()
+        or not all(os.environ.get(k, "").strip() for k in (
+            "MESSENGER_APP_SECRET", "MESSENGER_PAGE_ACCESS_TOKEN",
+            "MESSENGER_ALLOWED_PSIDS", "MESSENGER_ACTOR_MAP",
+        ))
+    ):
+        return
+    try:
+        queue = get_messenger_queue(data_dir)
+        queue.ensure_started(
+            handler_factory=partial(_make_messenger_handler, data_dir),
+            page_token=os.environ["MESSENGER_PAGE_ACCESS_TOKEN"].strip(),
+        )
+    except Exception as exc:
+        _log.error("Messenger restart recovery failed (%s)", type(exc).__name__)
+
+
 def register_webhook_routes(app: Flask) -> None:
     @app.route("/webhooks/woo", methods=["POST"])
     def woo_webhook():
@@ -194,7 +184,6 @@ def register_webhook_routes(app: Flask) -> None:
 
     @app.route("/webhooks/messenger", methods=["GET", "POST"])
     def messenger_webhook():
-        from ecom_ops.bot.handlers import BotHandler
         from ecom_ops.bot.messenger_adapter import (
             parse_webhook_payload,
             verify_signature,
@@ -234,12 +223,7 @@ def register_webhook_routes(app: Flask) -> None:
                 "MESSENGER_PAGE_ACCESS_TOKEN missing — outbound Messenger replies suppressed"
             )
 
-        def _make_handler() -> Any:
-            store = _get_messenger_store(data_dir)
-            proposal_store = _get_messenger_proposal_store(data_dir)
-            inner = BotHandler(store=store, proposal_store=proposal_store, channel="messenger")
-            return _MessengerImageHandlerProxy(inner, data_dir=data_dir)
-
+        factory = partial(_make_messenger_handler, data_dir)
         queue = get_messenger_queue(data_dir)
         queued = 0
         skipped = 0
@@ -247,10 +231,6 @@ def register_webhook_routes(app: Flask) -> None:
             enqueued, _ = queue.enqueue(ev)
             if enqueued:
                 queued += 1
-                if not getattr(ev, "postback", None) and _messenger_peer_authorized(str(ev.peer_id)):
-                    img_urls = _extract_event_image_urls(ev)
-                    if img_urls:
-                        _enqueue_pending_images(str(ev.peer_id), str(ev.text or ""), img_urls)
             else:
                 skipped += 1
 
@@ -259,7 +239,7 @@ def register_webhook_routes(app: Flask) -> None:
         ) != "1"
         if run_sync:
             handled, errors = queue.drain_pending_sync(
-                handler_factory=_make_handler,
+                handler_factory=factory,
                 page_token=page_token or None,
                 dry_run=dry,
             )
@@ -272,9 +252,10 @@ def register_webhook_routes(app: Flask) -> None:
                 }
             ), 200
 
-        if queued:
+        # Redelivery may be the first event after a crash between insert and wakeup.
+        if queued or skipped:
             queue.ensure_started(
-                handler_factory=_make_handler,
+                handler_factory=factory,
                 page_token=page_token or None,
                 dry_run=dry,
             )

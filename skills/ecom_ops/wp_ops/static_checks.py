@@ -527,6 +527,8 @@ def run_static_checks(
     max_findings: int = 40,
     *,
     component_kind: str | None = None,
+    baseline_files: dict[str, str] | list[tuple[str, str]] | None = None,
+    fail_on_medium: bool = True,
 ) -> dict[str, Any]:
     """Run pure-Python security and WordPress/WooCommerce quality checks."""
     normalized_files = iter_source_files(files)
@@ -685,6 +687,29 @@ def run_static_checks(
                     )
                 )
 
+    preexisting_findings: list[dict[str, Any]] = []
+    if baseline_files is not None:
+        base_report = run_static_checks(
+            baseline_files,
+            max_findings=500,
+            component_kind=component_kind,
+            baseline_files=None,
+            fail_on_medium=fail_on_medium,
+        )
+        base_sigs = {
+            (str(f.get("path") or ""), str(f.get("rule") or ""), str(f.get("excerpt") or ""))
+            for f in (base_report.get("findings") or [])
+            if isinstance(f, dict)
+        }
+        kept: list[dict[str, Any]] = []
+        for item in all_findings:
+            sig = (str(item.get("path") or ""), str(item.get("rule") or ""), str(item.get("excerpt") or ""))
+            if sig in base_sigs and item.get("severity") != "high":
+                preexisting_findings.append(item)
+            else:
+                kept.append(item)
+        all_findings = kept
+
     all_findings.sort(
         key=lambda item: (
             _SEVERITY_ORDER.get(item["severity"], 9),
@@ -703,7 +728,7 @@ def run_static_checks(
     cap = max(0, min(int(max_findings), 500))
     returned = all_findings[:cap]
     truncated = len(all_findings) > len(returned)
-    ok = counts["high"] == 0 and counts["medium"] == 0
+    ok = (counts["high"] == 0 and counts["medium"] == 0) if fail_on_medium else (counts["high"] == 0)
 
     total = len(all_findings)
     if total == 0:
@@ -714,10 +739,13 @@ def run_static_checks(
             f"(high={counts['high']}, medium={counts['medium']}, low={counts['low']})."
         )
 
-    return {
+    out: dict[str, Any] = {
         "ok": ok,
         "summary": summary,
         "counts": counts,
         "findings": returned,
         "truncated": truncated,
     }
+    if preexisting_findings:
+        out["preexisting_findings_count"] = len(preexisting_findings)
+    return out

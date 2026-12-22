@@ -95,6 +95,71 @@ Unconfigured ChatGPT is already skipped, so the default order is safe when the S
 - **Channel isolation:** `AZOM_TELEGRAM_MODEL_ROUTE` applies only to `channel="telegram"` (optional `AZOM_MESSENGER_MODEL_ROUTE` for Messenger). `/model` session pins override `openrouter` slots only.
 - **Circuit breaker (`AZOM_DATA_DIR/model_router_health.json`):** Cross-process cooldowns prevent batch stampedes on dead/rate-limited/auth-failing routes, auto-clear `OPEN_AUTH` on integer epoch or OAuth `generation` bumps (zero secret hashes stored), use single-flight `HALF_OPEN` probes, and are always bypassed by isolated `/oscar/models/test` and `/oscar/models/profiles/test` (`complete_slot` / `allow_fallback=False`, no fallback).
 
+## Mission teams
+
+[`orchestration/driver.py`](../skills/ecom_ops/orchestration/driver.py) calls `ModelRouter.complete_profile` for one decision at a time. Live decisions require all three process settings, `AZOM_USE_MOCK=0`, `AZOM_MISSIONS_LIVE_ENABLED=1` and `AZOM_MISSION_MODELS_ENABLED=1`. Mock missions use an offline simulation. A disabled live driver raises `disabled` before dispatch.
+
+| Role | Existing profile used for mounts, limits and generation |
+|---|---|
+| Planner | `research_planner` |
+| Specialist | `wp_code_deep` |
+| Reviewer | `wp_code_deep` |
+| Coding agent | `wp_code_deep` |
+| Synthesizer | `research_synthesizer` |
+
+[Project teams](SYSTEM_OVERVIEW.md#project-missions) use the same role profiles. A specialist can use `ask` once per assignment. A reply is a separate, evidence-bound `wp_code_deep` turn under the recipient's objective. Its model need not match earlier turns. The router excludes all specialist models, including those used for replies, from independent review. A reviewer may also share a single peer report with a specialist to resolve a conflict. A proposed alternative starts with a fresh budget, and its earlier reference material is kept separate from new observations. Ordinary project teams exclude local ledger contents, file paths and source text from model context.
+
+In an [independent agent session](SYSTEM_OVERVIEW.md#independent-agent-sessions), the lead uses the planner profile. In `--solo` mode it can request scoped reads, issue a labelled direct answer or assign work to the team. A valid direct answer needs every required observation and must cite all observed checks. This path consumes the same attempt budget. It never sets an independent-review marker or produces an artifact. Prior answers stay in the lead's untrusted context, labelled as unreviewed. A delegated review still requires a distinct reviewer model. Conversation context carries no checkout paths or Git content. Private discussion messages are not model input unless the operator submits a specific message for revision.
+
+Interactive sessions add a `clarify` decision for the planner and primary specialists while they still have turn and call capacity. Each can ask once per planning round. The model supplies one question with either no suggestions or two or three distinct suggestions. The planner's reply becomes team context. A specialist's reply goes to that specialist and the review and synthesis stages. Consultation requests receive neither. Replies are untrusted preferences. They cannot change the permissions, supply evidence or count as approval.
+
+The mission supplies its own prompt and decision validator. Profile overrides still control model selection. Only text messages are sent. The driver suppresses unrelated profile schemas, supplies no tools and rejects native tool calls. Grok Build stays in its one-turn, tools-disabled mode with a pinned model and no internal model switch. The validator accepts one JSON object, including a single surrounding markdown fence, and still rejects prose around that object. Evidence arrays must contain exact check IDs, not observation summaries. When the operator required specific groups, a planner `blocked` response is invalid.
+
+The router resolves `inherit_env` before checking excluded models. It compares identifiers across provider prefixes, case, routing suffixes, `-latest` and dated snapshots. HTTP adapters must return a matching model identifier. For Grok Build, the identifier is the model passed to the CLI. Missing or conflicting identities cannot validate a decision. A reviewer needs a configured model distinct from the specialists. A different route to the same model cannot satisfy that requirement.
+
+Each allowed attempt, including fallback and ChatGPT request replays, reserves a mission call and checks the deadline. Cancellation or reservation denial stops the turn. The router skips routes in cooldown even if every route is unavailable. Successful fallback retains the safe failure classes of earlier attempts. Raw responses and provider error bodies stay out of the mission record. Specialist and coding profiles can escalate a schema failure to another eligible slot. Ordinary project roles get one repair attempt that restates the JSON, length and check-ID limits without echoing the rejected body.
+
+### Coding turns
+
+The [coding action](SYSTEM_OVERVIEW.md#coding-jobs) is an explicit exception to the ordinary team's source restrictions. The CLI or dashboard must submit an Oscar-authorized worktree, file list or bounded directory scope, goal and mandatory checks. Live execution requires the three mission settings above plus `AZOM_AGENT_WORKTREES_ENABLED=1` and `AZOM_AGENT_CODING_ENABLED=1` in the process. Any configured fallback in the coding profile may receive the selected text. Never include customer data or secrets. Verification without writable files uses no model unless Oscar requests a [local image assessment](#local-image-assessment).
+
+With `--edit-under` or `--read-under`, a separate coding-profile task chooses up to twelve additional existing files. The model receives candidate names, up to three declaration names per file and the exact fixed inputs and checks. It may make two literal searches in the approved candidates and select a subset. Common test and fixture paths are read-only during automatic selection. Keep required acceptance files explicitly read-only. Source text, search queries and excerpts from this step stay out of the mission record. The selected filenames and action types remain visible.
+
+`code_decisions.py` sends the operator goal and nonce-delimited JSON containing untrusted text windows, requested checks, file lengths and bounded diagnostic facts. A model can request another character window, search the selected text with a literal query, make up to eight exact replacements in one batch, stop or request an extra sandbox command if Oscar allowed it. Search returns at most 20 short excerpts across the inputs, with at most five per file. The search results stay in that editing loop. The model never chooses the checkout, required tests, browser actions or publication policy. Browser images and comparison overlays stay out of text model prompts. HTTP bodies and raw command output are excluded. The coding model sees the step list, failed step number, document and API counts, and per-viewport change measurements including the bounding rectangle. It cannot change the approved route sequence or pixel budget. The editor sees its previous action types. An identical inspection repeated twice closes that action on the next step. The final decision cannot request another inspection. A single editor gets up to eight decisions and four edit batches within the shared 24-attempt budget. Failed routes and model spend remain visible even if a fallback supplied the decision. Single-editor mode has no independent review.
+
+With `--team`, the coding profile first partitions all writable paths into up to three disjoint assignments. Each author gets up to four decisions against the same snapshot. The integration step repeats all mandatory checks before a different model can accept the exact digest or request a correction at a named file and line. The reviewer must differ from every model that contributed changes, including changes retained from earlier rounds. It sees complete replacement ranges and bounded surrounding context. An oversized change requires a smaller job. A rejected integration can trigger a new wave, up to four waves total, within the original attempt budget. A mock reviewer is a simulation.
+
+Use `--team --authors 2 --distinct-authors` or choose three authors when the first round needs a different model per assignment. Under the active task lease, each editor claims a normalized model identity in the mission transaction. Siblings skip claimed identities, including equivalent aliases and fallback choices. A skipped slot consumes no provider call. Integration checks actual identities against those claims. A later correction may reuse an editor. The independent review still covers the whole change.
+
+For a local job, add `--local-models`. The pool needs a separate `reviewer` identity in addition to the requested number of `coder` identities. The worker sets one reviewer aside before dispatch. The two-entry example below supports two-model review and needs another coder for two distinct authors. Live jobs use the configured profile and fail if eligible slots run out. Simulated teams cannot satisfy the flag.
+
+### Local inference for synthetic sessions
+
+On Linux, Oscar can select real local inference from the CLI or dashboard in mock mode. The service never starts a model server or downloads weights. Use synthetic data, trusted servers running offline, separate model weights and no request logging. Configure the process running the CLI, dashboard and workers alike. For example, with two operator-managed [llama.cpp servers](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) using the matching aliases and Unix sockets, set the following variables.
+
+```bash
+export AZOM_USE_MOCK=1
+export AZOM_AGENT_LOCAL_MODELS='[{"id":"qwen2.5-coder-1.5b","socket":"/run/azom-models/coder.sock","roles":["coder","specialist","synthesizer"]},{"id":"qwen3-1.7b","socket":"/run/azom-models/review.sock","roles":["planner","reviewer"]}]'
+```
+
+- Select `--local-models` on `session start`, `spawn` or `code`. Starting a session with this flag binds subsequent turns and forks to that configuration. Selecting the flag for an individual coding job binds that job and its corrections. Without opt-in, mock mode simulates model decisions.
+- Configure one to four unique aliases and socket paths. Omit `roles` to allow all text roles. The team planner for edits uses `coder`. The project planner uses `planner`. The router tries entries in order within an eligible role. Keep a distinct reviewer available. Aliases identify configured servers. Checking an alias cannot prove the identity of the weights loaded by an operator.
+- Use private directories and sockets owned by the worker user or root. The router checks parent directories, file type, ownership, Unix peer credentials, a single matching model at `/v1/models` and the identity returned by `/v1/chat/completions`. It sends no API credentials and opens no TCP connection. An explicitly local job has no cloud or simulated fallback.
+- `decision_schema.py` derives a decoding schema from the actions, evidence IDs and file scope available to the current role. The same validators still run after generation. Each inference attempt is reserved against the existing deadline and call budget. A local editor can repair one invalid decision within the original 75-second deadline. It starts again from the same input without access to the rejected text. For one writable file the repair schema permits just one replacement. The reported external inference cost is zero. Compute and local operating costs are outside this metric.
+- Removing or changing the pool stops workers from picking up bound turns. Restore the original configuration to continue. A saved checkout can still be rolled back through an unexpired checkpoint when the local models are offline. Workspace permissions and version checks still apply.
+
+### Local image assessment
+
+Add an explicit visual-only entry to the same `AZOM_AGENT_LOCAL_MODELS` array before starting the session. A text model never inherits image access. For example, start a separate offline [Qwen3-VL server](https://huggingface.co/Qwen/Qwen3-VL-2B-Instruct-GGUF) with its matching multimodal projector and use the following entry.
+
+```json
+{"id":"qwen3-vl-2b","socket":"/run/azom-models/visual.sock","roles":["visual"]}
+```
+
+Oscar must opt in with `--visual-check` and a local model binding. The worker first runs the required commands, browser assertions and pixel limit. If these pass, the router checks the local model identity and requires `/props` to report `modalities.vision=true`. Each call receives a fixed instruction, the operator's question and one freshly encoded final PNG with metadata removed, scaled to fit 768 × 768. No image path, remote URL, source, overlay or previous image goes to the image model. Local images cannot enter cloud routing.
+
+Each screen consumes a separate attempt within the same 24-call ceiling. The per-view decision is `yes`, `no` or `uncertain`. Both screens must return `yes`. A malformed reply or an unavailable model fails the job. A negative decision can prompt the editor to try again. Screens are untrusted and models can misinterpret them. Keep semantic assertions and independent code review for important behavior.
+
 ## Refresh ownership
 
 | Order token | route_id | Who refreshes | `app_owned_refresh` | `cost_usd` |
@@ -163,7 +228,9 @@ Telegram free text uses `AZOM_TELEGRAM_MODEL_ROUTE` when it is one of `chatgpt_o
 
 OpenRouter stays a fallback. When `OPENROUTER_MODEL` is unset the model id is `deepseek/deepseek-v4.1-flash-1017`. The chat-completions URL, `HTTP-Referer: https://azom.se`, and `X-Title: AzomOps-Agent` are unchanged. Oscar searches ids from `/oscar?model_q=&catalog=openrouter` (or `catalog=xai` when `XAI_API_KEY` is set). The search calls the provider model list, not a completion. Estimated cost is `0.15` USD / 1M input tokens + `0.60` USD / 1M output tokens, minimum `0.0001` when usage exists.
 
-The USD cap in `config/limits.yaml` applies to that estimate only. Route telemetry stores `cost_usd=0` and puts `estimated_cost_usd` in meta. Classify, draft, product description, and chat record that estimate once on success. An unparseable classify or product body still records it. Oscar's isolated OpenRouter test records `llm_model_test` with the same estimate. The estimate is at least `0.0001` for any returned completion, including when the provider omits token counts.
+The USD cap in `config/limits.yaml` applies to that estimate only. By default, route telemetry stores `cost_usd=0` and puts `estimated_cost_usd` in meta. Classify, draft, product description, and chat record that estimate once on success. An unparseable classify or product body still records it. Oscar's isolated OpenRouter test records `llm_model_test` with the same estimate. The estimate is at least `0.0001` for any returned completion, including when the provider omits token counts.
+
+Guarded mission calls use the lower of the configured cap and USD 100. The OpenRouter adapter records the charge once on `model_openrouter` before it releases the reservation. A rejected identity or invalid decision still consumes budget. The driver returns cumulative `cost_usd` for the turn on success or `DriverError`. Use that value for the mission's own total without charging telemetry again.
 
 If the cap is exhausted and no other route is configured, classify, draft, and product description return `None` and telemetry records `llm_budget_skip` without an HTTP call. If another route is configured, those flows may still call it.
 
@@ -211,7 +278,7 @@ A successful route records provider, `route_id`, model, token counts when known,
 
 `tests/test_model_router.py`, `tests/test_model_session_store.py`, `tests/test_openai_chatgpt_oauth.py`, `tests/test_xai_routes.py`, `tests/test_llm_router_integration.py`, `tests/test_model_dashboard.py`, `tests/test_wave3_router_and_bot.py`, `tests/test_wave4_bot_native_and_sqlite.py`.
 
-`tests/conftest.py` clears SIWC, xAI, and route-order env for each test and resets the router singleton. It does not clear `OPENROUTER_API_KEY`.
+`tests/test_team_driver.py` exercises reservations, model identity, schema failures, cost accounting and routing with synthetic adapters. `tests/conftest.py` clears provider and route-order environment variables for each test and resets the router singleton.
 
 ## Related
 

@@ -267,6 +267,7 @@ def _builtin_raw_profiles() -> dict[str, Any]:
                 "generation": {"max_output_tokens": 900, "temperature": 0.3, "reasoning_effort": "low", "stream": True},
                 "timeouts": {"idle_s": 25, "hard_s": 90, "phase_budget_s": 110},
                 "context_budget": {"max_history_turns": 16, "max_history_chars": 16000, "max_assistant_history_chars": 2000},
+                "fallback_policy": {"allow_fallback": True, "on_schema_error": "escalate_next_slot"},
                 "mounts": [
                     {"slot_id": "primary", "route_id": "chatgpt_oauth", "model_id": "inherit_env"},
                     {"slot_id": "fallback_grok_build", "route_id": "xai_grok_build", "model_id": "inherit_env"},
@@ -298,6 +299,7 @@ def _builtin_raw_profiles() -> dict[str, Any]:
                 "generation": {"max_output_tokens": 4096, "temperature": 0.12, "reasoning_effort": "medium", "stream": True},
                 "timeouts": {"idle_s": 35, "hard_s": 120, "phase_budget_s": 180},
                 "context_budget": {"max_history_turns": 10, "max_history_chars": 6000, "max_assistant_history_chars": 1500},
+                "fallback_policy": {"allow_fallback": True, "on_schema_error": "escalate_next_slot"},
                 "mounts": [
                     {"slot_id": "primary", "route_id": "xai_grok_build", "model_id": "grok-4.7"},
                     {"slot_id": "fallback_chatgpt", "route_id": "chatgpt_oauth", "model_id": "inherit_env"},

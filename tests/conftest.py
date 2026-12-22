@@ -58,6 +58,8 @@ def _reset_research_state() -> None:
     import importlib
 
     targets = (
+        ("ecom_ops.orchestration.worker", "shutdown_workers"),
+        ("ecom_ops.bot.messenger_queue", "shutdown_messenger_workers"),
         ("ecom_ops.research.worker", "shutdown_research_workers"),
         ("ecom_ops.research", "reset_research_service"),
         ("ecom_ops.research.config", "clear_research_config_cache"),

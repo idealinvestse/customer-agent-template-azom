@@ -66,6 +66,14 @@
 
   {% if review_feedback and review_feedback.message %}
     {{ ui.flash_banner('ok' if review_feedback.ok else 'error', review_feedback.message, dismissible=False) }}
+    {% if review_feedback.ok and review_feedback.change_url %}
+    <div class="az-callout az-callout-info flex flex-wrap items-center justify-between gap-2" data-post-deploy-rollback-banner="true">
+      <div class="text-xs text-mist-100">
+        <strong>Backup sparad:</strong> <code class="az-code font-mono">{{ review_feedback.change_id }}</code> — återställ med ett klick om något inte stämmer.
+      </div>
+      <a class="az-btn-secondary az-btn-sm shrink-0" href="{{ review_feedback.change_url }}">⏪ Återställ backup ({{ review_feedback.change_id }})</a>
+    </div>
+    {% endif %}
   {% endif %}
 
   {% if error_class %}
@@ -961,7 +969,7 @@
       {% set can_deploy_live = ((staging_approved_exact and not superseded_by) if (is_production_site and staging_first_required) else (plan.status in ['tests_passed', 'staged', 'production_review'] and not superseded_by)) and not deploy_live_blocked_by_meta %}
       {% set gs_list = global_scope_components or (staging_deploy.global_scope_components if staging_deploy else []) %}
       <div class="az-subcard space-y-2.5" data-deploy-live-panel="true">
-        <h3 class="text-xs font-semibold uppercase tracking-wider text-oscar-300">2. Kontrollerad deploy med snapshot</h3>
+        <h3 class="text-xs font-semibold uppercase tracking-wider text-oscar-300">2. {% if not staging_first_required %}Deploya med automatisk backup{% else %}Kontrollerad deploy med snapshot{% endif %}</h3>
         <p class="az-muted text-xs">Deploy via <strong>Azom Ops Bridge</strong> eller <strong>*-wp-deployer SFTP</strong> med automatiskt före-snapshot i <a class="text-steel-300 hover:underline" href="{{ url_for('wp_changes', site_id=plan.site_id) }}">Ändringsloggen</a>.</p>
         {% if plan.risk == 'high' %}
         <div class="az-callout az-callout-warn text-xs" role="alert" data-high-risk-warning="true">

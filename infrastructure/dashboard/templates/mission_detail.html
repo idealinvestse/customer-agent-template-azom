@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% import "_ui.html" as ui %}
+{% import "_mission_ui.html" as m %}
+{% from "_icons.html" import icon %}
+{% block title %}{{ m.target(mission) }} · Uppdrag · Azom{% endblock %}
+{% block page_subtitle %}Uppdrag{% endblock %}
+{% block content %}
+  {{ ui.breadcrumb([{'label':'Uppdrag','href':url_for('missions.index', project=1 if mission.project else none)}, {'label':mission.id}]) }}
+  {% call ui.page_header(m.target(mission), 'Startat ' ~ (mission.created_at|fmt_dt) ~ ' UTC via ' ~ {'telegram':'Telegram','messenger':'Messenger','dashboard':'dashboarden','cli':'kommandoraden'}.get(mission.channel, 'Azom'), badge_text='Testdata' if mission.mode == 'mock' else 'Live', badge_tone='neutral' if mission.mode == 'mock' else 'info') %}
+    <a class="az-btn-secondary az-btn-sm" href="{{ url_for('missions.detail', mission_id=mission.id) }}">{{ icon('refresh', 'sm') }} Uppdatera</a>
+    {% if mission.session_id %}
+      <a class="az-btn-secondary az-btn-sm" href="{{ url_for('agent_sessions.detail', session_id=mission.session_id) }}">{{ icon('message-square') }} Till sessionen</a>
+    {% endif %}
+    {% if mission.project and mission.team and not mission.coding %}
+      <a class="az-btn-secondary az-btn-sm" href="{{ url_for('agent_sessions.index', mission=mission.id) }}">{{ icon('message-square') }} Fortsätt med en specialist</a>
+    {% endif %}
+    <a class="az-btn-secondary az-btn-sm" href="{{ url_for('missions.index', site=mission.site_id, groups=mission.groups, project=1 if mission.project else none, team=1 if mission.team else none) }}">{{ icon('plus', 'sm') }} Nytt uppdrag</a>
+  {% endcall %}
+  {% if mission.origin %}
+    <p class="az-muted mb-4">Fristående variant av
+      <a class="text-steel-300 underline underline-offset-2" href="{{ url_for('missions.detail', mission_id=mission.origin.mission_id) }}#version-{{ mission.origin.version }}">{{ mission.origin.mission_id }} · version {{ mission.origin.version }}</a>
+    </p>
+  {% endif %}
+  <p class="az-muted" role="status" id="mission-update" hidden></p>
+  {% include "_mission_progress.html" %}
+{% endblock %}
+{% block scripts %}
+  {% if mission.status in ('queued', 'running', 'paused') or (available and 'add' in mission.available_actions) %}
+    <script defer src="{{ url_for('static', filename='js/missions.js') }}"></script>
+  {% endif %}
+{% endblock %}

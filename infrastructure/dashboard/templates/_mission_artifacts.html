@@ -1,0 +1,101 @@
+{% macro proposals(artifact) %}
+  {% if artifact.changes %}
+    <p class="az-muted text-xs">Jämfört med {{ 'föregående version' if artifact.version > 1 else 'ursprungsförslaget' }} · {{ artifact.changes.updated|length }} ändrade · {{ artifact.changes.added|length }} nya · {{ artifact.changes.unchanged|length }} oförändrade{% if artifact.changes.removed %} · Utgår för {{ artifact.changes.removed|join(', ') }}{% endif %}</p>
+  {% endif %}
+  <ol class="divide-y divide-ink-700/80">
+    {% for item in artifact['items'] %}
+      <li class="space-y-2 py-4 first:pt-0 last:pb-0" id="version-{{ artifact.version }}-item-{{ loop.index }}">
+        <div class="flex flex-wrap items-center gap-2 text-xs text-mist-300">
+          {% if artifact.changes and item.area in artifact.changes.updated %}{{ ui.status_badge('info', 'Ändrat') }}{% elif artifact.changes and item.area in artifact.changes.added %}{{ ui.status_badge('info', 'Nytt') }}{% endif %}
+          {% if artifact.current and item.agent_id in labels %}
+            <a class="text-steel-300 underline underline-offset-2" href="#step-{{ item.agent_id }}">{{ labels[item.agent_id] }}</a>
+          {% else %}
+            <span class="font-mono">{{ item.agent_id }}</span>
+          {% endif %}
+          <span>· {{ labels.get(item.area, item.area) if artifact.current else item.area }}</span>
+        </div>
+        <h3 class="break-words font-semibold text-mist-100">{{ item.title }}</h3>
+        <p class="break-words text-sm text-mist-200">{{ item.proposal }}</p>
+        <p class="break-words text-sm text-mist-300"><strong>Kontrollera resultatet</strong> · {{ item.verify }}</p>
+        {% if item.evidence %}
+          <p class="break-words text-xs text-mist-300">
+            Underlag ·
+            {% for ref in item.evidence %}
+              {% if artifact.current and ref in labels %}<a class="text-steel-300 underline underline-offset-2" href="#step-{{ ref }}">{{ labels[ref] }}</a>{% else %}{{ ref }}{% endif %}{% if not loop.last %}, {% endif %}
+            {% endfor %}
+          </p>
+        {% endif %}
+      </li>
+    {% endfor %}
+  </ol>
+  <div class="mt-3 flex flex-wrap items-center justify-between gap-2">
+    {% if artifact.reviewed_at %}<span class="az-muted text-xs">Sammanställt {{ artifact.reviewed_at|fmt_dt }} UTC</span>{% endif %}
+    <a class="az-btn-secondary az-btn-sm" href="{{ url_for('missions.review_artifact', mission_id=mission.id, version=artifact.version) }}">{{ 'Granska och kommentera' if artifact.current else 'Visa granskningen' }}</a>
+    <a class="az-btn-secondary az-btn-sm" href="{{ url_for('missions.detail', mission_id=mission.id, artifact=artifact.version) }}">Hämta version {{ artifact.version }} som JSON</a>
+  </div>
+{% endmacro %}
+
+<section class="az-card space-y-4" aria-labelledby="delivery-heading">
+  {{ ui.card_header("Teamets förslag", "Varje version har granskats. Genomförande kräver ett separat beslut.", heading_id="delivery-heading") }}
+  {% for artifact in mission.artifacts|reverse %}
+    {% if artifact.current %}
+      <div id="version-{{ artifact.version }}">{{ ui.status_badge('info', 'Aktuell version ' ~ artifact.version) }}</div>
+      {{ proposals(artifact) }}
+      {% if 'revise' in actions and mission.revision_targets and not team_disabled %}
+        <details class="az-inset">
+          <summary class="cursor-pointer text-sm font-semibold">Be en specialist om en omarbetning</summary>
+          <form class="mt-4 space-y-3" action="{{ url_for('missions.control', mission_id=mission.id, action='revise') }}" method="post">
+            <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+            <input type="hidden" name="request_key" value="{{ revision }}-revise">
+            <input type="hidden" name="version" value="{{ artifact.version }}">
+            <p class="az-muted">Specialisten omarbetar sin del. Granskaren bedömer helheten igen. Tidigare versioner sparas.</p>
+            <div>
+              <label class="az-label" for="mission-agent">Välj förslag</label>
+              <select class="az-select" id="mission-agent" name="agent_id" required>
+                {% for item in artifact['items'] if item.agent_id in mission.revision_targets %}
+                  <option value="{{ item.agent_id }}">{{ labels.get(item.agent_id, item.agent_id) }} · {{ item.title }}</option>
+                {% endfor %}
+              </select>
+            </div>
+            {{ m.goal_field('mission-feedback', 'Vad behöver ändras?', required=True, revision=True) }}
+            <button type="submit" class="az-btn-primary az-btn-sm" data-busy-label="Begär omarbetning…">Begär omarbetning</button>
+          </form>
+        </details>
+      {% endif %}
+      {% if 'fork' in actions and fork_key and not team_disabled %}
+        <details class="az-inset">
+          <summary class="cursor-pointer text-sm font-semibold">Skapa en fristående variant</summary>
+          <form class="mt-4 space-y-3" action="{{ url_for('missions.control', mission_id=mission.id, action='fork') }}" method="post">
+            <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+            <input type="hidden" name="request_key" value="{{ fork_key }}-fork">
+            <input type="hidden" name="version" value="{{ artifact.version }}">
+            <p class="az-muted">Ett nytt uppdrag utgår från version {{ artifact.version }} och börjar med nya kontroller inom samma urval. Originalet ligger kvar.</p>
+            <p class="text-sm text-mist-300">Varianten får en egen budget på högst {{ max_calls }} {{ 'simulerade ' if collab.simulation else '' }}modellanrop.{% if not collab.simulation %} Det kan medföra nya kostnader.{% endif %}</p>
+            {{ m.goal_field('mission-variant', 'Mål för varianten', required=True, project=True) }}
+            <button type="submit" class="az-btn-primary az-btn-sm" data-busy-label="Startar…">Starta nytt uppdrag</button>
+          </form>
+        </details>
+      {% endif %}
+    {% else %}
+      <details class="az-inset" id="version-{{ artifact.version }}">
+        <summary class="cursor-pointer break-words text-sm font-semibold">Arkiverad version {{ artifact.version }} · {{ artifact.goal }}</summary>
+        <div class="mt-4 space-y-3">
+          <p class="break-words text-sm text-mist-200">{{ artifact.analysis }}</p>
+          <p class="break-words text-sm text-mist-300">{{ artifact.advice }}</p>
+          {{ proposals(artifact) }}
+          {% if artifact.evidence %}
+            <h3 class="font-semibold">Underlag vid granskningen</h3>
+            <dl class="space-y-2 text-sm text-mist-300">
+              {% for key, check in artifact.evidence.items() %}
+                <div>
+                  <dt class="font-mono text-xs">{{ key }}</dt>
+                  <dd class="break-words">{{ check.summary }}</dd>
+                </div>
+              {% endfor %}
+            </dl>
+          {% endif %}
+        </div>
+      </details>
+    {% endif %}
+  {% endfor %}
+</section>

@@ -11,11 +11,11 @@ import re
 import secrets
 import sqlite3
 import sys
-import threading
 import time
 from collections.abc import Callable, Mapping
 from collections.abc import Set as AbstractSet
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -24,8 +24,10 @@ from ecom_ops.agent_loop_controller import (
     DynamicLoopController,
     get_loop_profile,
     get_tool_timeout,
+    verification_failed,
 )
 from ecom_ops.rbac import resolve_actor
+from ecom_ops.read_scheduler import ReadTask, run_reads
 from ecom_ops.wp_ops.mission_planner import (
     MissionStepPlanner,
     result_is_effective_pass,
@@ -395,11 +397,8 @@ def _resolve_call_timeout(tool_name: str, *, remaining_wall_s: float) -> float |
     if _is_monotonic_patched() and not timeout_patched:
         return None
     configured = float(get_tool_timeout(tool_name))
-    if configured <= 0.0:
-        return None
-    if configured < 5.0:
-        return configured
-    return min(configured, max(5.0, float(remaining_wall_s)))
+    remaining = max(0.0, float(remaining_wall_s))
+    return min(configured, remaining) if configured > 0 else remaining
 
 
 def _timeout_error_output(tool_name: str, *, timeout_s: float, site_id: str | None) -> ToolOutput:
@@ -427,6 +426,15 @@ def _execute_with_timeout(
             return _timeout_error_output(tool_name, timeout_s=0.0, site_id=site_id), True
         except Exception:
             return ToolOutput(error_payload("ToolFailed"), site_id=site_id), False
+    if timeout_s <= 0:
+        return _timeout_error_output(tool_name, timeout_s=0.0, site_id=site_id), True
+    if tool_name in READ_ONLY_TOOLS:
+        result = run_reads([ReadTask(fn, timeout_s)])[0]
+        if result.timed_out:
+            return _timeout_error_output(tool_name, timeout_s=timeout_s, site_id=site_id), True
+        if result.error is not None or not isinstance(result.value, ToolOutput):
+            return ToolOutput(error_payload("ToolFailed"), site_id=site_id), False
+        return result.value, False
     executor = ThreadPoolExecutor(max_workers=1)
     fut = executor.submit(fn)
     try:
@@ -493,11 +501,199 @@ def _leading_parallel_batch(
 ) -> list[tuple[str, dict[str, Any]]]:
     batch: list[tuple[str, dict[str, Any]]] = []
     for name, arguments in calls[:max_batch]:
-        if name in allowed_names and name in PARALLEL_SAFE_TOOLS:
+        # Final verdicts must observe the results of all preceding checks.
+        if name == "wp_verify_mission_completion":
+            break
+        if name in allowed_names and name in PARALLEL_SAFE_TOOLS and name in READ_ONLY_TOOLS:
             batch.append((name, arguments))
         else:
             break
     return batch
+
+
+def _run_read_batch(
+    batch: list[tuple[str, dict[str, Any]]],
+    *,
+    builder: LoopResultBuilder,
+    loop_tools: WpAgentTools,
+    actor: str,
+    site: str | None,
+    channel: str,
+    conversation_id: str,
+    resolve_actor_fn: Callable[[str], Any],
+    step_retries: dict[int, int],
+    sync_wall: Callable[[], float],
+    try_extend: Callable[[str], bool],
+    on_tool_status: Callable[[str, str], None] | None,
+    on_progress: ProgressCallback | None,
+    state: FileLoopState | None = None,
+    bound_plan_id: str | None = None,
+) -> list[tuple[ToolOutput, str, CallDecision]]:
+    """Reserve in plan order, run only independent reads, then commit in plan order.
+
+    Workers receive just the tool invocation. No late completion can update the
+    controller, consume another slot, write to the cache or emit a second event.
+    """
+    from ecom_ops.bot.progress_events import ProgressEvent, emit_progress
+
+    budget = builder.budget
+    dynamic = budget.dynamic
+    if dynamic is None or any(n not in PARALLEL_SAFE_TOOLS or n not in READ_ONLY_TOOLS for n, _ in batch):
+        raise ValueError("Expected registered parallel reads with a controller")
+    prefix = "wp-file" if state is not None else "wp"
+    batch_id = f"{prefix}-batch-{secrets.token_hex(4)}"
+    base = budget.calls + 1
+    common = dict(actor=actor, sticky_site_id=site, channel=channel, conversation_id=conversation_id)
+    if bound_plan_id and _fn_accepts_kwarg(loop_tools.execute, "bound_plan_id"):
+        common["bound_plan_id"] = bound_plan_id
+
+    # A follower reuses even a failed leader's outcome for this batch only.
+    # This prevents a second request from slipping past an already reserved cap.
+    leaders: dict[tuple[Any, ...], int] = {}
+    followers: dict[int, int] = {}
+    keys: dict[int, tuple[Any, ...]] = {}
+    outputs: dict[int, ToolOutput] = {}
+    cached: set[int] = set()
+    reserved_searches = reserved_fetches = 0
+    steps: list[dict[str, Any]] = []
+    for i, (name, args) in enumerate(batch):
+        budget.total_attempts += 1
+        num = base + i
+        step = dict(
+            tool=name, label=WP_TOOL_LABELS.get(name, name), step_index=num,
+            step_id=f"wp-file-step-{num}" if state is not None else f"wp-{num}-{name}",
+            batch_id=batch_id, batch_size=len(batch),
+        )
+        steps.append(step)
+        detail = file_status_detail(args, site) if state is not None else ""
+        _report_status(on_tool_status, name, f"started|{detail}" if detail else "started")
+        emit_progress(on_progress, _build_progress_event(
+            ProgressEvent, **step, phase="started", step_total=budget.effective_max_calls,
+            detail=safe_tool_detail(name, args, site), retry_count=step_retries.get(num, 0),
+            workflow_phase=dynamic.phase, time_budget_s=int(round(budget.effective_max_seconds)),
+        ))
+        if name != "wp_playbook":
+            try:
+                resolve_actor_fn(actor)
+            except Exception:
+                outputs[i] = ToolOutput(error_payload("AccessDenied"), site_id=site)
+                continue
+        key = state.cache_key(name, site, args) if state else turn_cache_key(name, site, args)
+        if key is not None:
+            if key in leaders:
+                followers[i] = leaders[key]
+                continue
+            keys[i] = key
+            leaders[key] = i
+            hit = state.get_cached(key) if state else None
+            if hit is not None:
+                outputs[i] = hit
+                cached.add(i)
+                continue
+        if name in WEB_SEARCH_BUDGET_TOOLS or name in WEB_FETCH_BUDGET_TOOLS:
+            slots = dict(extra_web_searches=reserved_searches, extra_web_fetches=reserved_fetches)
+            blocked = budget.check_web_pre_call(name, **slots)
+            if blocked:
+                dim = {"WebSearchBudgetExceeded": "web_searches",
+                       "WebFetchBudgetExceeded": "web_fetches"}.get(blocked.get("error_class"), "web_seconds")
+                if try_extend(dim):
+                    blocked = budget.check_web_pre_call(name, **slots)
+            if blocked:
+                outputs[i] = ToolOutput(blocked, site_id=site)
+                continue
+            reserved_searches += int(name in WEB_SEARCH_BUDGET_TOOLS)
+            reserved_fetches += int(name in WEB_FETCH_BUDGET_TOOLS)
+
+    wall = sync_wall()
+    remaining = max(0.0, budget.effective_max_wall_seconds - wall)
+    tasks: dict[int, ReadTask[ToolOutput]] = {}
+    for i, (name, args) in enumerate(batch):
+        if i not in outputs and i not in followers:
+            tasks[i] = ReadTask(
+                partial(loop_tools.execute, name, args, **common),
+                _resolve_call_timeout(name, remaining_wall_s=budget.remaining_call_seconds(name, wall)),
+            )
+    started = _monotonic()
+    runs = dict(zip(tasks, run_reads(list(tasks.values()), remaining_s=remaining), strict=True))
+    batch_wall = max(0.0, _monotonic() - started) if tasks else 0.0
+    max_web_elapsed = 0.0
+    completed: list[tuple[ToolOutput, str, CallDecision]] = []
+    for i, (name, args) in enumerate(batch):
+        elapsed = 0.0
+        if i in followers:
+            outputs[i] = outputs[followers[i]]
+            if outputs[i].data.get("ok") is True:
+                cached.add(i)
+        elif i in runs:
+            run = runs[i]
+            elapsed = run.elapsed_s
+            if name in WEB_SEARCH_BUDGET_TOOLS or name in WEB_FETCH_BUDGET_TOOLS:
+                max_web_elapsed = max(max_web_elapsed, elapsed)
+            if run.timed_out:
+                builder.timeout_count += 1
+                if state:
+                    state.timeout_count += 1
+                outputs[i] = _timeout_error_output(name, timeout_s=elapsed, site_id=site)
+            elif run.error is not None or not isinstance(run.value, ToolOutput):
+                outputs[i] = ToolOutput(error_payload("ToolFailed"), site_id=site)
+            else:
+                outputs[i] = run.value
+                if state:
+                    state.put_cached(keys.get(i), run.value)
+
+        out = outputs[i]
+        if i in cached:
+            builder.cache_hits += 1
+            if state:
+                state.cache_hits += 1
+        # Apply the byte budget before granting progress for evidence.
+        out, encoded = budget.enforce_result_size(out, fallback_site_id=site, tool_name=name)
+        ok = out.data.get("ok") is True
+        error = None if ok else (error_class_token(out.data.get("error_class")) or "ToolFailed")
+        num = base + i
+        retry = step_retries.get(num, 0)
+        if i in followers and i not in cached:
+            decision = completed[followers[i]][2]
+        else:
+            decision = dynamic.record_call(
+                name, args, ok=ok, error_class=error, data=out.data,
+                is_empty=ok and _is_empty_or_failed_result(name, out.data),
+                site_id=out.site_id or site, is_read_only=True, is_mutating=False,
+                wall_elapsed_s=sync_wall(), tool_elapsed_s=budget.tool_seconds + elapsed,
+                is_cache_hit=i in cached,
+            )
+            if state is not None and i in runs:
+                budget.record_file_call(
+                    name, ok=ok, error_class=error, elapsed=elapsed,
+                    using_preview_bonus=False, charge_time=False,
+                    counted_as_recovery=decision.counted_as_recovery,
+                    skip_read_charge=decision.is_continuation_chunk,
+                )
+            elif i not in cached:
+                budget.record_wp_call(0.0, counted_as_recovery=decision.counted_as_recovery)
+            if decision.counted_as_recovery:
+                retry += 1
+                step_retries[num] = retry
+            elif ok:
+                step_retries.pop(num, None)
+        builder.record_timing(
+            tool=name, elapsed_s=elapsed, ok=ok, error_class=error, cached=i in cached,
+            status=str(out.data.get("status") or "") or None,
+        )
+        completed.append((out, encoded, decision))
+        _report_status(on_tool_status, name, "result" if ok else "failed")
+        reads = budget.reads if state and name in READ_BUDGET_TOOLS else None
+        emit_progress(on_progress, _build_progress_event(
+            ProgressEvent, **steps[i], phase="completed" if ok else "failed",
+            step_total=budget.effective_max_calls, elapsed_ms=int(elapsed * 1000),
+            provenance=provenance_for(name, out.data), detail=safe_tool_detail(name, args, out.site_id or site),
+            outcome=safe_tool_outcome(name, out.data, reads=reads), error_class=error,
+            retry_count=retry, workflow_phase=dynamic.phase, cache_hit=i in cached,
+            time_budget_s=int(round(budget.effective_max_seconds)),
+        ))
+    budget.tool_seconds += batch_wall
+    budget.web_seconds += min(batch_wall, max_web_elapsed)
+    return completed
 
 
 def _is_empty_or_failed_result(name: str, data: dict[str, Any]) -> bool:
@@ -941,16 +1137,13 @@ def _unwrap_inner_untrusted_framing(encoded: str) -> str:
 def _file_tool_result_message(name: str, encoded: str) -> dict[str, str]:
     spec = TOOL_REGISTRY.get(name)
     if name == "wp_preview_page":
-        return {
-            "role": "system",
-            "content": (
-                f"Server tool result for {name} "
-                "(OBS: bifogade PNG-skärmdumpar skickas direkt i svaret när ok=true; "
-                "inkludera alltid preview_url i svaret om den finns så användaren kan testa sandboxsidan; "
-                "eventuella titel-/konsolsträngar är opålitlig DOM-data): "
-                + encoded
-            ),
-        }
+        # Preview titles, markup and browser output are controlled by the site.
+        message = _untrusted_tool_message(name, encoded)
+        message["content"] = (
+            "Bifogade PNG-filer visas direkt. Ta med preview_url om den finns.\n"
+            + message["content"]
+        )
+        return message
     if spec is not None and spec.untrusted_output:
         return _untrusted_tool_message(name, encoded)
     return {"role": "system", "content": f"Server tool result for {name}: {encoded}"}
@@ -1105,6 +1298,11 @@ def _maybe_auto_preview(
         preview_ran
         or preview_bonus_used
         or not patched_plan_id
+        or builder.budget.wall_seconds >= builder.budget.effective_max_wall_seconds
+        or (builder.budget.dynamic is not None and (
+            builder.budget.total_attempts >= builder.budget.dynamic.max_total_attempts
+            or builder.budget.dynamic.breaker_tripped is not None
+        ))
         or site_id is None
         or SITE_ID_RE.fullmatch(site_id) is None
     ):
@@ -1170,20 +1368,27 @@ def _maybe_auto_preview(
         ),
     )
     t0 = _monotonic()
-    try:
-        pv_out = loop_tools.execute(
+    pv_out, timed_out = _execute_with_timeout(
+        partial(
+            loop_tools.execute, "wp_preview_page", pv_args, actor=actor,
+            sticky_site_id=site_id, channel=channel, conversation_id=conversation_id,
+        ),
+        timeout_s=_resolve_call_timeout(
             "wp_preview_page",
-            pv_args,
-            actor=actor,
-            sticky_site_id=site_id,
-            channel=channel,
-            conversation_id=conversation_id,
-        )
-    except Exception:
-        pv_out = ToolOutput(error_payload("ToolFailed"), site_id=site_id)
+            remaining_wall_s=builder.budget.remaining_call_seconds("wp_preview_page", builder.budget.wall_seconds),
+        ),
+        site_id=site_id,
+        tool_name="wp_preview_page",
+    )
+    builder.budget.total_attempts += 1
+    builder.timeout_count += int(timed_out)
     pv_elapsed = _monotonic() - t0
     builder.budget.tool_seconds += pv_elapsed
-    pv_ok = pv_out.data.get("ok") is True
+    pv_ok = pv_out.data.get("ok") is True and not verification_failed("wp_preview_page", pv_out.data)
+    builder.record_timing(
+        tool="wp_preview_page", elapsed_s=pv_elapsed, ok=pv_ok, cached=False,
+        error_class=None if pv_ok else (error_class_token(pv_out.data.get("error_class")) or "VerificationFailed"),
+    )
     if pv_ok:
         preview_ran = True
         builder.record_completed_tool("wp_preview_page")
@@ -1207,19 +1412,10 @@ def _maybe_auto_preview(
             plan_variant_groups=builder.review_meta.plan_variant_groups,
             review_plans_fn=review_plans_fn,
         )
-    pv_encoded = json.dumps(pv_out.data, ensure_ascii=False, separators=(",", ":"))
-    if len(pv_encoded.encode("utf-8")) <= builder.budget.policy.max_result_bytes:
-        messages.append(
-            {
-                "role": "system",
-                "content": (
-                    "Server tool result for wp_preview_page "
-                    "(automatisk slut-förhandsvisning efter ändring i arbetsyta; "
-                    "bifogade PNG-skärmdumpar skickas direkt i svaret när ok=true): "
-                    + pv_encoded
-                ),
-            }
-        )
+    _, pv_encoded = builder.budget.enforce_result_size(
+        pv_out, fallback_site_id=site_id, tool_name="wp_preview_page",
+    )
+    messages.append(_file_tool_result_message("wp_preview_page", _strip_internal_image_path(pv_encoded)))
     emit_progress(
         on_progress,
         ProgressEvent(
@@ -1345,11 +1541,12 @@ def _execute_file_tool_step(
             tool_name=name,
         )
         elapsed = max(0.0, _monotonic() - started)
-        if timed_out and name in READ_ONLY_TOOLS and (timeout_s is None or timeout_s >= 2.0):
+        retry_window = None if timeout_s is None else timeout_s - elapsed
+        if timed_out and name in READ_ONLY_TOOLS and (retry_window is None or retry_window >= 2.0):
             retry_started = _monotonic()
             retry_output, retry_timed_out = _execute_with_timeout(
                 _invoke_single_tool,
-                timeout_s=timeout_s,
+                timeout_s=retry_window,
                 site_id=safe_site,
                 tool_name=name,
             )
@@ -1478,18 +1675,49 @@ _WOO_MISSION_TRIGGER_TOOLS = frozenset(
 )
 
 
+_WOO_FUNCTIONAL_REQUIREMENT_IDS = frozenset(
+    {
+        "order_items_and_quantities",
+        "order_status_error_isolation",
+        "delivery_estimate_displayed",
+        "support_contact_cta",
+        "purchase_flow_runtime_verified",
+        "order_confirmation_sections",
+        "cart_flow_verified",
+        "checkout_flow_verified",
+        "single_product_targeted_change",
+        "product_runtime_verified",
+        "product_interactions_verified",
+        "dynamic_guides_and_accessories",
+        "cart_item_quantity_and_totals",
+        "checkout_field_validation",
+    }
+)
+
+
 def _mission_contract_requires_verdict(contract: Mapping[str, Any] | None) -> bool:
     if not isinstance(contract, Mapping) or not contract:
         return False
     ttype = str(contract.get("target_type") or "").strip().lower()
     if ttype in {"thankyou_page", "cart", "checkout", "single_product", "product_catalog", "multi_surface"}:
         return True
-    if bool(contract.get("protected_regions")):
-        return True
+    if os.environ.get("AZOM_WP_STRICT_VERIFICATION", "").strip() == "1":
+        if bool(contract.get("protected_regions")):
+            return True
+        reqs = contract.get("requirements")
+        if isinstance(reqs, list):
+            for raw_r in reqs:
+                if isinstance(raw_r, Mapping) and raw_r.get("required", True):
+                    return True
+        return False
     reqs = contract.get("requirements")
     if isinstance(reqs, list):
         for raw_r in reqs:
-            if isinstance(raw_r, Mapping) and raw_r.get("required", True):
+            if not isinstance(raw_r, Mapping) or not raw_r.get("required", True):
+                continue
+            rid = str(raw_r.get("requirement_id") or "").strip()
+            crit = str(raw_r.get("criterion") or "").strip()
+            if rid in _WOO_FUNCTIONAL_REQUIREMENT_IDS or crit in _WOO_FUNCTIONAL_REQUIREMENT_IDS:
                 return True
     return False
 
@@ -1972,13 +2200,18 @@ def run_bounded_file_tool_loop(
             if not sem_dec.allow_continue and sem_dec.breaker_reason:
                 return sem_dec.breaker_reason
 
-        # 3. Visual health failure detection
+        # 3. Visual health advisory notice (never trips stagnation/repair cap)
         if visual_health_ok is False:
-            sem_dec = dynamic.record_semantic_signal("visual_health_warning", detail=preview_hint)
-            if sem_dec.strategy_hint:
-                messages.append({"role": "system", "content": sem_dec.strategy_hint})
-            if not sem_dec.allow_continue and sem_dec.breaker_reason:
-                return sem_dec.breaker_reason
+            if preview_hint:
+                messages.append(
+                    {
+                        "role": "system",
+                        "content": (
+                            f"Rådgivande visuell observation: {preview_hint} "
+                            "(Blockerar inte arbetsytan — redovisa kort för användaren om det är relevant.)"
+                        ),
+                    }
+                )
         elif needs_visual_fix and noop_self_fix_rounds < _MAX_NOOP_SELF_FIX_ROUNDS:
             noop_self_fix_rounds += 1
             fix_note = preview_hint or "Förhandsvisningen behöver en visuell justering. Fixa och verifiera med wp_preview_page."
@@ -2555,7 +2788,7 @@ def run_bounded_file_tool_loop(
         while _has_tool_directive(next_content, allowed_names=_ALL_WP_TOOL_NAMES) and not (
             require_action and _CLARIFY_TAG_ANY_RE.search(next_content or "")
         ):
-            if require_action and _wall_elapsed() >= builder.budget.effective_max_wall_seconds:
+            if _sync_wall_elapsed(force=require_action) >= builder.budget.effective_max_wall_seconds:
                 if not _try_extend_budget("wall_seconds") or _wall_elapsed() >= builder.budget.effective_max_wall_seconds:
                     if builder.results:
                         return _finish_budget(
@@ -2725,14 +2958,7 @@ def run_bounded_file_tool_loop(
                         f"max {builder.budget.effective_max_calls} anrop",
                     )
 
-            pre_t_key = turn_cache_key(
-                name,
-                arguments.get("site_id") if isinstance(arguments.get("site_id"), str) else builder.safe_site_id,
-                arguments,
-                plan_epochs=loop_state.plan_epochs,
-                plan_contract_shas=loop_state.plan_contract_shas,
-                plan_work_shas=loop_state.plan_work_shas,
-            )
+            pre_t_key = loop_state.cache_key(name, builder.safe_site_id, arguments)
             is_pre_cached = loop_state.get_cached(pre_t_key) is not None
             pre_limit = builder.budget.check_file_pre_call(
                 name,
@@ -2861,11 +3087,14 @@ def run_bounded_file_tool_loop(
 
             eff_calls = builder.budget.effective_max_calls
             remaining_calls = max(0, eff_calls - builder.budget.calls)
+            attempts_left = dynamic.max_total_attempts - max(dynamic.total_attempts, builder.budget.total_attempts)
+            if attempts_left <= 0:
+                return _finish_breaker("hard_ceiling", "Gränsen för antal försök är nådd.")
             raw_batch = (
                 _leading_parallel_batch(
                     parsed_calls,
                     allowed_names=_ALL_WP_TOOL_NAMES,
-                    max_batch=min(4, max(remaining_calls, 1)),
+                    max_batch=min(4, attempts_left, max(remaining_calls, 1)),
                 )
                 if not using_preview_bonus and not using_verified_progress_bonus
                 else []
@@ -2889,19 +3118,7 @@ def run_bounded_file_tool_loop(
                 batch_seen_keys: set[tuple[Any, ...]] = set()
                 calls_rem_batch = remaining_calls
                 for cname, cargs in raw_batch:
-                    item_site_pre = (
-                        cargs.get("site_id")
-                        if isinstance(cargs.get("site_id"), str)
-                        else builder.safe_site_id
-                    )
-                    pre_key = turn_cache_key(
-                        cname,
-                        item_site_pre,
-                        cargs,
-                        plan_epochs=loop_state.plan_epochs,
-                        plan_contract_shas=loop_state.plan_contract_shas,
-                        plan_work_shas=loop_state.plan_work_shas,
-                    )
+                    pre_key = loop_state.cache_key(cname, builder.safe_site_id, cargs)
                     is_batch_dedup = pre_key is not None and (
                         pre_key in batch_seen_keys or loop_state.get_cached(pre_key) is not None
                     )
@@ -2925,510 +3142,25 @@ def run_bounded_file_tool_loop(
 
             if len(runnable_batch) >= 2:
                 consumed_calls = len(runnable_batch)
-                batch_id = f"wp-file-batch-{secrets.token_hex(4)}"
-                batch_size = len(runnable_batch)
-                eff_calls = builder.budget.effective_max_calls
-                base_step = min(builder.budget.calls + 1, eff_calls)
-                safe_site = builder.safe_site_id
-                state_lock = threading.Lock()
-                batch_step_ids: list[str] = []
-                batch_step_nums: list[int] = []
-                batch_labels: list[str] = []
-                item_cancelled_flags: dict[int, threading.Event] = {
-                    i: threading.Event() for i in range(batch_size)
-                }
-                batch_meta: dict[str, Any] = {
-                    "any_executed": False,
-                    "max_web_elapsed": 0.0,
-                    "inflight_web_searches": 0,
-                    "inflight_web_fetches": 0,
-                }
-                rem_wall_batch = max(0.0, builder.budget.effective_max_wall_seconds - _sync_wall_elapsed())
-                item_timeouts: list[float | None] = [
-                    _resolve_call_timeout(cname, remaining_wall_s=rem_wall_batch)
-                    for cname, _cargs in runnable_batch
-                ]
-                finite_timeouts = [t for t in item_timeouts if t is not None]
-                batch_timeout: float | None = max(finite_timeouts) if finite_timeouts else None
-
-                for idx, (cname, cargs) in enumerate(runnable_batch):
-                    builder.budget.total_attempts += 1
-                    item_step_num = min(base_step + idx, eff_calls)
-                    item_step_id = f"wp-file-step-{item_step_num}"
-                    item_label = WP_TOOL_LABELS.get(cname, cname)
-                    batch_step_nums.append(item_step_num)
-                    batch_step_ids.append(item_step_id)
-                    batch_labels.append(item_label)
-                    detail = file_status_detail(cargs, safe_site)
-                    _report_status(on_tool_status, cname, f"started|{detail}" if detail else "started")
-                    emit_progress(
-                        on_progress,
-                        _build_progress_event(
-                            ProgressEvent,
-                            step_id=item_step_id,
-                            tool=cname,
-                            label=item_label,
-                            phase="started",
-                            step_index=item_step_num,
-                            step_total=eff_calls,
-                            detail=safe_tool_detail(cname, cargs, safe_site),
-                            batch_id=batch_id,
-                            batch_size=batch_size,
-                            retry_count=step_retries.get(item_step_num, 0),
-                            workflow_phase=dynamic.phase,
-                            time_budget_s=int(round(builder.budget.effective_max_seconds)),
-                        ),
-                    )
-
-                def _run_file_item(
-                    idx: int,
-                    cname: str,
-                    cargs: dict[str, Any],
-                    *,
-                    item_site: str | None = safe_site,
-                    lock: threading.Lock = state_lock,
-                    step_nums: list[int] = batch_step_nums,
-                    cancel_flags: dict[int, threading.Event] = item_cancelled_flags,
-                    meta_ref: dict[str, Any] = batch_meta,
-                    per_item_timeouts: list[float | None] = item_timeouts,
-                ) -> tuple[int, ToolOutput, str, float, int | None, CallDecision | None, int, bool]:
-                    resolved_item_site = cargs.get("site_id") if isinstance(cargs.get("site_id"), str) else item_site
-                    leader_event: threading.Event | None = None
-                    wait_event: threading.Event | None = None
-                    t_key: tuple[Any, ...] | None = None
-                    r_key: tuple[str | int | None, ...] | None = None
-                    w_key: tuple[Any, ...] | None = None
-                    cached_out: ToolOutput | None = None
-
-                    with lock:
-                        if cancel_flags[idx].is_set():
-                            out_c = _timeout_error_output(
-                                cname,
-                                timeout_s=float(per_item_timeouts[idx] or 20.0),
-                                site_id=item_site,
-                            )
-                            return idx, out_c, json.dumps(out_c.data, separators=(",", ":")), 0.0, None, None, 0, False
-
-                        t_key = turn_cache_key(
-                            cname,
-                            resolved_item_site,
-                            cargs,
-                            plan_epochs=loop_state.plan_epochs,
-                            plan_contract_shas=loop_state.plan_contract_shas,
-                            plan_work_shas=loop_state.plan_work_shas,
-                        )
-                        r_key = (
-                            read_cache_key(resolved_item_site, cargs)
-                            if cname == "wp_read_theme_plugin_file"
-                            else None
-                        )
-                        w_key = web_cache_key(cname, cargs)
-                        cached_out = loop_state.get_cached(t_key)
-                        if cached_out is None and r_key is not None:
-                            cached_out = loop_state.read_cache.get(r_key)
-                        if cached_out is None and w_key is not None:
-                            cached_out = loop_state.web_cache.get(w_key)
-
-                        if cached_out is None and t_key is not None:
-                            if t_key in loop_state.inflight_events:
-                                wait_event = loop_state.inflight_events[t_key]
-                            else:
-                                leader_event = threading.Event()
-                                loop_state.inflight_events[t_key] = leader_event
-
-                    if wait_event is not None:
-                        wait_timeout = per_item_timeouts[idx] if per_item_timeouts[idx] is not None else 20.0
-                        wait_event.wait(timeout=wait_timeout)
-                        with lock:
-                            cached_out = loop_state.get_cached(t_key)
-                            if cached_out is None and r_key is not None:
-                                cached_out = loop_state.read_cache.get(r_key)
-                            if cached_out is None and w_key is not None:
-                                cached_out = loop_state.web_cache.get(w_key)
-                            if cached_out is None and t_key is not None and t_key not in loop_state.inflight_events:
-                                leader_event = threading.Event()
-                                loop_state.inflight_events[t_key] = leader_event
-
-                    reserved_web_kind = ""
-                    try:
-                        if cached_out is None:
-                            with lock:
-                                if cancel_flags[idx].is_set():
-                                    out_c = _timeout_error_output(
-                                        cname,
-                                        timeout_s=float(per_item_timeouts[idx] or 20.0),
-                                        site_id=item_site,
-                                    )
-                                    return idx, out_c, json.dumps(out_c.data, separators=(",", ":")), 0.0, None, None, 0, False
-                                pre_web = builder.budget.check_web_pre_call(
-                                    cname,
-                                    extra_web_searches=int(meta_ref["inflight_web_searches"]),
-                                    extra_web_fetches=int(meta_ref["inflight_web_fetches"]),
-                                )
-                                if pre_web is not None:
-                                    err_t = str(pre_web.get("error_class") or "")
-                                    trig = (
-                                        "web_searches"
-                                        if err_t == "WebSearchBudgetExceeded"
-                                        else ("web_fetches" if err_t == "WebFetchBudgetExceeded" else "web_seconds")
-                                    )
-                                    if _try_extend_budget(trig):
-                                        pre_web = builder.budget.check_web_pre_call(
-                                            cname,
-                                            extra_web_searches=int(meta_ref["inflight_web_searches"]),
-                                            extra_web_fetches=int(meta_ref["inflight_web_fetches"]),
-                                        )
-                                if pre_web is not None:
-                                    out_item = ToolOutput(pre_web, site_id=item_site)
-                                    builder.budget.calls += 1
-                                    wall_now = _sync_wall_elapsed()
-                                    err_w = error_class_token(pre_web.get("error_class")) or "WebBudgetExceeded"
-                                    dec_web = dynamic.record_call(
-                                        cname,
-                                        cargs,
-                                        ok=False,
-                                        error_class=err_w,
-                                        data=out_item.data,
-                                        site_id=item_site,
-                                        is_read_only=(cname in READ_ONLY_TOOLS),
-                                        is_mutating=False,
-                                        wall_elapsed_s=wall_now,
-                                        tool_elapsed_s=builder.budget.tool_seconds,
-                                    )
-                                    out_item, encoded_item = builder.budget.enforce_result_size(
-                                        out_item, fallback_site_id=item_site, tool_name=cname
-                                    )
-                                    builder.record_timing(
-                                        tool=cname, elapsed_s=0.0, ok=False, error_class=err_w, cached=False
-                                    )
-                                    reads_snap = builder.budget.reads if cname in READ_BUDGET_TOOLS else None
-                                    return (
-                                        idx,
-                                        out_item,
-                                        encoded_item,
-                                        0.0,
-                                        reads_snap,
-                                        dec_web,
-                                        step_retries.get(step_nums[idx], 0),
-                                        False,
-                                    )
-                                if cname in WEB_SEARCH_BUDGET_TOOLS:
-                                    meta_ref["inflight_web_searches"] = int(meta_ref["inflight_web_searches"]) + 1
-                                    reserved_web_kind = "search"
-                                elif cname in WEB_FETCH_BUDGET_TOOLS:
-                                    meta_ref["inflight_web_fetches"] = int(meta_ref["inflight_web_fetches"]) + 1
-                                    reserved_web_kind = "fetch"
-
-                        is_cache_hit = cached_out is not None
-                        is_web_cached = is_cache_hit and (
-                            cname in WEB_SEARCH_BUDGET_TOOLS or cname in WEB_FETCH_BUDGET_TOOLS
-                        )
-                        if cached_out is not None:
-                            out_item = cached_out
-                            elapsed_item = 0.0
-                        else:
-                            started_item = _monotonic()
-                            if cname != "wp_playbook":
-                                try:
-                                    resolve_actor(actor)
-                                except Exception:
-                                    out_item = ToolOutput(error_payload("AccessDenied"))
-                                    elapsed_item = max(0.0, _monotonic() - started_item)
-                                    with lock:
-                                        if cancel_flags[idx].is_set():
-                                            return idx, out_item, json.dumps(out_item.data, separators=(",", ":")), elapsed_item, None, None, 0, False
-                                        meta_ref["any_executed"] = True
-                                        err_cls_i = error_class_token(out_item.data.get("error_class")) or "ToolFailed"
-                                        wall_now = _sync_wall_elapsed()
-                                        dec_denied = dynamic.record_call(
-                                            cname,
-                                            cargs,
-                                            ok=False,
-                                            error_class=err_cls_i,
-                                            data=out_item.data,
-                                            site_id=item_site,
-                                            is_read_only=(cname in READ_ONLY_TOOLS),
-                                            is_mutating=False,
-                                            wall_elapsed_s=wall_now,
-                                            tool_elapsed_s=builder.budget.tool_seconds + elapsed_item,
-                                        )
-                                        builder.budget.record_file_call(
-                                            cname,
-                                            ok=False,
-                                            error_class=err_cls_i,
-                                            elapsed=elapsed_item,
-                                            using_preview_bonus=False,
-                                            web_cache_hit=False,
-                                            cache_hit=False,
-                                            charge_time=False,
-                                            counted_as_recovery=dec_denied.counted_as_recovery,
-                                        )
-                                        out_item, encoded_item = builder.budget.enforce_result_size(
-                                            out_item, fallback_site_id=item_site, tool_name=cname
-                                        )
-                                        builder.record_timing(
-                                            tool=cname,
-                                            elapsed_s=elapsed_item,
-                                            ok=False,
-                                            error_class=err_cls_i,
-                                            cached=False,
-                                        )
-                                        reads_snap = builder.budget.reads if cname in READ_BUDGET_TOOLS else None
-                                        retry_i = step_retries.get(step_nums[idx], 0)
-                                    return idx, out_item, encoded_item, elapsed_item, reads_snap, dec_denied, retry_i, False
-                            try:
-                                b_kw: dict[str, Any] = {
-                                    "actor": actor,
-                                    "sticky_site_id": item_site,
-                                    "channel": channel,
-                                    "conversation_id": conversation_id,
-                                }
-                                auto_pid = _single_active_plan_id()
-                                if auto_pid and _fn_accepts_kwarg(loop_tools.execute, "bound_plan_id"):
-                                    b_kw["bound_plan_id"] = auto_pid
-                                out_item = loop_tools.execute(cname, cargs, **b_kw)
-                            except Exception:
-                                out_item = ToolOutput(error_payload("ToolFailed"))
-                            elapsed_item = max(0.0, _monotonic() - started_item)
-
-                        raw_ok_i = out_item.data.get("ok") is True
-                        raw_err_i = (
-                            None
-                            if raw_ok_i
-                            else (error_class_token(out_item.data.get("error_class")) or "ToolFailed")
-                        )
-                        with lock:
-                            if cancel_flags[idx].is_set():
-                                return idx, out_item, json.dumps(out_item.data, separators=(",", ":")), elapsed_item, None, None, 0, is_cache_hit
-                            if not is_cache_hit:
-                                meta_ref["any_executed"] = True
-                                if cname in WEB_SEARCH_BUDGET_TOOLS or cname in WEB_FETCH_BUDGET_TOOLS:
-                                    meta_ref["max_web_elapsed"] = max(
-                                        float(meta_ref["max_web_elapsed"]), elapsed_item
-                                    )
-                                if raw_ok_i:
-                                    if t_key is not None:
-                                        loop_state.put_cached(t_key, out_item)
-                                    if r_key is not None:
-                                        loop_state.read_cache[r_key] = out_item
-                                    if w_key is not None:
-                                        loop_state.web_cache[w_key] = out_item
-                            else:
-                                loop_state.cache_hits += 1
-                                builder.cache_hits += 1
-                            is_empty_i = _is_empty_or_failed_result(cname, out_item.data) if raw_ok_i else False
-                            wall_now = _sync_wall_elapsed()
-                            dec_i = dynamic.record_call(
-                                cname,
-                                cargs,
-                                ok=raw_ok_i,
-                                error_class=raw_err_i,
-                                is_empty=is_empty_i,
-                                data=out_item.data,
-                                site_id=out_item.site_id or item_site,
-                                is_read_only=(cname in READ_ONLY_TOOLS),
-                                is_mutating=False,
-                                wall_elapsed_s=wall_now,
-                                tool_elapsed_s=builder.budget.tool_seconds + (0.0 if is_cache_hit else elapsed_item),
-                                is_cache_hit=is_cache_hit,
-                            )
-                            is_rec_i = builder.budget.record_file_call(
-                                cname,
-                                ok=raw_ok_i,
-                                error_class=raw_err_i,
-                                elapsed=elapsed_item,
-                                using_preview_bonus=False,
-                                web_cache_hit=is_web_cached,
-                                cache_hit=is_cache_hit,
-                                charge_time=False,
-                                counted_as_recovery=dec_i.counted_as_recovery,
-                                skip_read_charge=dec_i.is_continuation_chunk,
-                            )
-                            if reserved_web_kind == "search":
-                                meta_ref["inflight_web_searches"] = max(0, int(meta_ref["inflight_web_searches"]) - 1)
-                                reserved_web_kind = ""
-                            elif reserved_web_kind == "fetch":
-                                meta_ref["inflight_web_fetches"] = max(0, int(meta_ref["inflight_web_fetches"]) - 1)
-                                reserved_web_kind = ""
-                            s_num = step_nums[idx]
-                            if is_rec_i:
-                                step_retries[s_num] = step_retries.get(s_num, 0) + 1
-                                retry_i = step_retries[s_num]
-                            else:
-                                retry_i = step_retries.get(s_num, 0)
-                                if raw_ok_i:
-                                    step_retries.pop(s_num, None)
-                            out_item, encoded_item = builder.budget.enforce_result_size(
-                                out_item, fallback_site_id=item_site, tool_name=cname
-                            )
-                            builder.record_timing(
-                                tool=cname,
-                                elapsed_s=elapsed_item,
-                                ok=out_item.data.get("ok") is True,
-                                error_class=None
-                                if out_item.data.get("ok") is True
-                                else (error_class_token(out_item.data.get("error_class")) or "ToolFailed"),
-                                cached=is_cache_hit,
-                                status=str(out_item.data.get("status") or "") or None,
-                            )
-                            reads_snap = builder.budget.reads if cname in READ_BUDGET_TOOLS else None
-                        return idx, out_item, encoded_item, elapsed_item, reads_snap, dec_i, retry_i, is_cache_hit
-                    finally:
-                        if reserved_web_kind or (leader_event is not None and t_key is not None):
-                            with lock:
-                                if reserved_web_kind == "search":
-                                    meta_ref["inflight_web_searches"] = max(0, int(meta_ref["inflight_web_searches"]) - 1)
-                                elif reserved_web_kind == "fetch":
-                                    meta_ref["inflight_web_fetches"] = max(0, int(meta_ref["inflight_web_fetches"]) - 1)
-                                if leader_event is not None and t_key is not None:
-                                    loop_state.inflight_events.pop(t_key, None)
-                            if leader_event is not None:
-                                leader_event.set()
-
-                completed_file_items: dict[int, tuple[ToolOutput, str, float, int | None, CallDecision | None]] = {}
-                batch_t0 = _monotonic()
-                batch_any_timeout = False
-                executor = ThreadPoolExecutor(max_workers=4)
-                try:
-                    fut_map = {
-                        executor.submit(_run_file_item, idx, cname, cargs): idx
-                        for idx, (cname, cargs) in enumerate(runnable_batch)
-                    }
-                    try:
-                        for fut in as_completed(fut_map, timeout=batch_timeout):
-                            idx, out_item, encoded_item, elapsed_item, reads_snap, dec_i, retry_i, is_cached_i = fut.result()
-                            completed_file_items[idx] = (out_item, encoded_item, elapsed_item, reads_snap, dec_i)
-                            cname, cargs = runnable_batch[idx]
-                            ok_i = out_item.data.get("ok") is True
-                            err_i = (
-                                None
-                                if ok_i
-                                else (error_class_token(out_item.data.get("error_class")) or "ToolFailed")
-                            )
-                            done_site_i = out_item.site_id or safe_site
-                            _report_status(on_tool_status, cname, "result" if ok_i else "failed")
-                            emit_progress(
-                                on_progress,
-                                _build_progress_event(
-                                    ProgressEvent,
-                                    step_id=batch_step_ids[idx],
-                                    tool=cname,
-                                    label=batch_labels[idx],
-                                    phase="completed" if ok_i else "failed",
-                                    step_index=batch_step_nums[idx],
-                                    step_total=builder.budget.effective_max_calls,
-                                    elapsed_ms=int(elapsed_item * 1000),
-                                    provenance=provenance_for(cname, out_item.data),
-                                    detail=safe_tool_detail(cname, cargs, done_site_i),
-                                    outcome=safe_tool_outcome(cname, out_item.data, reads=reads_snap),
-                                    error_class=err_i,
-                                    batch_id=batch_id,
-                                    batch_size=batch_size,
-                                    retry_count=retry_i,
-                                    workflow_phase=dynamic.phase,
-                                    cache_hit=is_cached_i,
-                                    time_budget_s=int(round(builder.budget.effective_max_seconds)),
-                                ),
-                            )
-                    except TimeoutError:
-                        batch_any_timeout = True
-                        elapsed_to = max(0.0, _monotonic() - batch_t0)
-                        for fut, idx in fut_map.items():
-                            if idx in completed_file_items:
-                                continue
-                            fut.cancel()
-                            cname, cargs = runnable_batch[idx]
-                            item_to = float(item_timeouts[idx] or batch_timeout or 20.0)
-                            with state_lock:
-                                item_cancelled_flags[idx].set()
-                                loop_state.timeout_count += 1
-                                builder.timeout_count += 1
-                                out_to = _timeout_error_output(cname, timeout_s=item_to, site_id=safe_site)
-                                _reconcile_timeout_artifacts(cname, cargs)
-                                wall_now = _sync_wall_elapsed()
-                                dec_to = dynamic.record_call(
-                                    cname,
-                                    cargs,
-                                    ok=False,
-                                    error_class="UpstreamTimeout",
-                                    data=out_to.data,
-                                    site_id=safe_site,
-                                    is_read_only=(cname in READ_ONLY_TOOLS),
-                                    is_mutating=False,
-                                    wall_elapsed_s=wall_now,
-                                    tool_elapsed_s=builder.budget.tool_seconds + elapsed_to,
-                                )
-                                is_rec_to = builder.budget.record_file_call(
-                                    cname,
-                                    ok=False,
-                                    error_class="UpstreamTimeout",
-                                    elapsed=elapsed_to,
-                                    using_preview_bonus=False,
-                                    web_cache_hit=False,
-                                    cache_hit=False,
-                                    charge_time=False,
-                                    counted_as_recovery=dec_to.counted_as_recovery,
-                                )
-                                s_num = batch_step_nums[idx]
-                                if is_rec_to:
-                                    step_retries[s_num] = step_retries.get(s_num, 0) + 1
-                                retry_to = step_retries.get(s_num, 0)
-                                out_to, encoded_to = builder.budget.enforce_result_size(
-                                    out_to, fallback_site_id=safe_site, tool_name=cname
-                                )
-                                builder.record_timing(
-                                    tool=cname,
-                                    elapsed_s=elapsed_to,
-                                    ok=False,
-                                    error_class="UpstreamTimeout",
-                                    cached=False,
-                                )
-                                reads_snap_to = builder.budget.reads if cname in READ_BUDGET_TOOLS else None
-                            completed_file_items[idx] = (out_to, encoded_to, elapsed_to, reads_snap_to, dec_to)
-                            _report_status(on_tool_status, cname, "failed")
-                            emit_progress(
-                                on_progress,
-                                _build_progress_event(
-                                    ProgressEvent,
-                                    step_id=batch_step_ids[idx],
-                                    tool=cname,
-                                    label=batch_labels[idx],
-                                    phase="failed",
-                                    step_index=batch_step_nums[idx],
-                                    step_total=builder.budget.effective_max_calls,
-                                    elapsed_ms=int(elapsed_to * 1000),
-                                    provenance=provenance_for(cname, out_to.data),
-                                    detail=safe_tool_detail(cname, cargs, safe_site),
-                                    outcome=safe_tool_outcome(cname, out_to.data, reads=reads_snap_to),
-                                    error_class="UpstreamTimeout",
-                                    batch_id=batch_id,
-                                    batch_size=batch_size,
-                                    retry_count=retry_to,
-                                    workflow_phase=dynamic.phase,
-                                    cache_hit=False,
-                                    time_budget_s=int(round(builder.budget.effective_max_seconds)),
-                                ),
-                            )
-                finally:
-                    executor.shutdown(wait=False, cancel_futures=True)
-
-                if batch_meta["any_executed"] or batch_any_timeout:
-                    batch_wall = max(0.0, _monotonic() - batch_t0)
-                    builder.budget.tool_seconds += batch_wall
-                    if float(batch_meta["max_web_elapsed"]) > 0.0:
-                        builder.budget.web_seconds += min(batch_wall, float(batch_meta["max_web_elapsed"]))
-
+                completed_file_items = _run_read_batch(
+                    runnable_batch, builder=builder, loop_tools=loop_tools, actor=actor,
+                    site=builder.safe_site_id, channel=channel, conversation_id=conversation_id,
+                    resolve_actor_fn=resolve_actor, step_retries=step_retries,
+                    sync_wall=_sync_wall_elapsed, try_extend=_try_extend_budget,
+                    on_tool_status=on_tool_status, on_progress=on_progress,
+                    state=loop_state, bound_plan_id=_single_active_plan_id(),
+                )
                 messages.append({"role": "assistant", "content": next_content[:16000]})
                 injected_hints: list[str] = []
                 batch_breaker: str | None = None
                 for idx, (cname, cargs) in enumerate(runnable_batch):
-                    out_item, encoded_item, _elapsed_item, _reads_snap, dec_i = completed_file_items[idx]
+                    out_item, encoded_item, dec_i = completed_file_items[idx]
                     _record_post_tool(cname, cargs, out_item)
                     if rollback_steering_note:
                         if rollback_steering_note not in injected_hints:
                             injected_hints.append(rollback_steering_note)
                         rollback_steering_note = ""
-                    if out_item.data.get("ok") is not True:
+                    if not result_is_effective_pass(cname, out_item.data):
                         batch_all_ok = False
                     messages.append(_file_tool_result_message(cname, _strip_internal_image_path(encoded_item)))
                     sem_breaker = _apply_preview_self_check(cname, cargs, out_item.data)
@@ -3443,7 +3175,7 @@ def run_bounded_file_tool_loop(
                             batch_breaker = dec_i.breaker_reason
                 for h_msg in injected_hints:
                     messages.append({"role": "system", "content": h_msg})
-                if batch_breaker in {"anti_loop", "stagnation", "hard_ceiling"}:
+                if batch_breaker in {"anti_loop", "stagnation", "hard_ceiling", "repair_cap_reached"}:
                     return _finish_breaker(batch_breaker, dynamic.breaker_detail)
             else:
                 builder.budget.total_attempts += 1
@@ -3607,7 +3339,7 @@ def run_bounded_file_tool_loop(
                         )
                     )
                 else:
-                    rem_wall_single = max(0.0, builder.budget.effective_max_wall_seconds - wall_before_step)
+                    rem_wall_single = builder.budget.remaining_call_seconds(name, wall_before_step)
                     single_timeout = _resolve_call_timeout(name, remaining_wall_s=rem_wall_single)
                     output, elapsed = _execute_file_tool_step(
                         loop_tools=loop_tools,
@@ -3789,9 +3521,11 @@ def run_bounded_file_tool_loop(
                     is_timeout=True,
                 )
             leftover_calls = parsed_calls[consumed_calls:]
-            last_step_ok = batch_all_ok if len(runnable_batch) >= 2 else ok
+            last_step_ok = batch_all_ok if len(runnable_batch) >= 2 else (
+                ok and (not leftover_calls or result_is_effective_pass(name, output.data))
+            )
             leftover_has_mutator = any(
-                ln in WORKSPACE_MUTATING_TOOLS or ln in {"wp_open_review_workspace", "wp_workspace_fork"}
+                ln in WORKSPACE_MUTATING_TOOLS or ln in {"wp_open_review_workspace", "wp_workspace_fork", "web_research_start"}
                 for ln, _ in leftover_calls
             )
             if (

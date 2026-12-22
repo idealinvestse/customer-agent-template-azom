@@ -1101,6 +1101,7 @@ def test_wave4_draft_already_pushed_and_bot_rollback_preview_and_bridge_health(
         def _persist_review_hashes(self, *_args: Any, **_kwargs: Any) -> None:
             pass
 
+    monkeypatch.setenv("AZOM_WP_STAGING_FIRST_REQUIRED", "1")
     handler = _Handler()
     plan_reply = handle_wp_plan_command(handler, "chat:1", "oscar", ["plan", plan_id_2])
     payloads = [btn.payload for row in plan_reply.actions.rows for btn in row] if plan_reply.actions else []

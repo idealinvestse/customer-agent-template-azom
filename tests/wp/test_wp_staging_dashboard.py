@@ -45,12 +45,12 @@ def _setup_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seed_fn=None):
         "AZOM_WP_DEPLOY_KILL",
         "AZOM_WP_LIVE_DEPLOY_ENABLED",
         "AZOM_WP_STAGING_DEPLOY_ENABLED",
-        "AZOM_WP_STAGING_FIRST_REQUIRED",
         "AZOM_WP_STAGING_SAFETY_REQUIRED",
         "AZOM_WP_ALLOW_PROD_PAGE_PUBLISH",
         "AZOM_WP_BRIDGE_ENABLED",
     ):
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("AZOM_WP_STAGING_FIRST_REQUIRED", "1")
     monkeypatch.setattr("ecom_ops.wp_ops.review_plan.run_catalog", passing_catalog)
     clear_dashboard_password_env(monkeypatch)
     clear_rbac_cache()

@@ -459,6 +459,7 @@ def _collect_visual_health(
                 "bounding_box": parsed_vh.get("bounding_box"),
                 "health_checks": parsed_vh.get("health_checks") or {},
                 "warnings": list(parsed_vh.get("warnings") or [])[:8],
+                "advisory_warnings": list(parsed_vh.get("advisory_warnings") or [])[:8],
             }
     except Exception:
         return None
@@ -675,18 +676,29 @@ def capture_preview(
 
     ordered_screenshots = _order_screenshots(screenshots)
     agg_warnings: list[str] = []
+    agg_advisory: list[str] = []
     for vp_name in ("desktop", "mobile"):
         vp_vh = visual_health.get(vp_name)
         if isinstance(vp_vh, dict):
             for warn in vp_vh.get("warnings") or []:
+                if "small_tap_target" in str(warn):
+                    label_adv = f"[{vp_name}] {warn}"
+                    if label_adv not in agg_advisory and len(agg_advisory) < 10:
+                        agg_advisory.append(label_adv)
+                    continue
                 label_warn = f"[{vp_name}] {warn}"
                 if label_warn not in agg_warnings and len(agg_warnings) < 10:
                     agg_warnings.append(label_warn)
+            for adv in vp_vh.get("advisory_warnings") or []:
+                label_adv = f"[{vp_name}] {adv}"
+                if label_adv not in agg_advisory and len(agg_advisory) < 10:
+                    agg_advisory.append(label_adv)
     visual_health_summary: dict[str, Any] | None = None
     if visual_health:
         visual_health_summary = {
             **visual_health,
             "warnings": agg_warnings,
+            "advisory_warnings": agg_advisory,
             "ok": len(agg_warnings) == 0,
         }
     resolved_kind = (

@@ -519,19 +519,36 @@ def test_page_review_job_clears_saved_order_digest():
     assert "Välj en WordPress-sajt" in reply.text
 
 
+def test_real_php_cli_must_produce_process_evidence_for_required_theme_checks(monkeypatch):
+    from ecom_ops.integrations.wp_review_process import resolve_php_binary
+
+    if not resolve_php_binary():
+        pytest.skip("PHP CLI required")
+    monkeypatch.setenv("AZOM_WP_SANDBOX", "0")
+    for source, status in [("<?php return 1;", "tests_passed"), ("<?php function (", "tests_failed")]:
+        files = [("functions.php", source)]
+        results = run_catalog("theme", files, "low")
+        lint = next(row for row in results if row["job"] == "php_lint")
+        assert lint["executed"] is True and lint["simulated"] is False
+        assert type(lint["exit_code"]) is int
+        assert (lint["exit_code"] == 0) is (status == "tests_passed")
+        assert suite_status("theme", files, "low", results) == status
+
+
 def test_stub_checks_are_not_passed_and_do_not_open_preview(monkeypatch, tmp_path: Path):
     monkeypatch.setenv("AZOM_WP_SANDBOX", "0")
     monkeypatch.setenv("AZOM_AUDIT_PATH", str(tmp_path / "audit.jsonl"))
     monkeypatch.setenv("WP_APP_PASSWORD", "should-not-leak")
     files = [("functions.php", "<?php\n")]
-    results = run_catalog("theme", files, "low")
+    # Exercise the missing-executable path even on a developer machine with PHP.
+    with monkeypatch.context() as missing:
+        missing.setattr("ecom_ops.integrations.wp_review_process.resolve_php_binary", lambda **_: None)
+        results = run_catalog("theme", files, "low")
     assert suite_status("theme", files, "low", results) == "checks_incomplete"
+    php = next(row for row in results if row["job"] == "php_lint")
+    assert php["reason"] == "php_binary_missing" and php["executed"] is False
     for row in results:
-        if row["job"] == "php_lint" and row["status"] == "passed":
-            assert row["executed"] is True
-            assert row["simulated"] is False
-            assert row["exit_code"] == 0
-        elif row["job"] != "woo_static":
+        if row["job"] != "woo_static":
             assert row["status"] != "passed"
     browser = run_job("browser_smoke", "theme", [("style.css", "body{}")], "low")
     assert browser["status"] == "unavailable"
@@ -577,6 +594,7 @@ def test_stub_checks_are_not_passed_and_do_not_open_preview(monkeypatch, tmp_pat
     assert type(raised.value).__name__ == "ReviewError"
     assert raised.value.error_class == "SandboxRuntimeUnavailable"
 
+    monkeypatch.setenv("AZOM_WP_SANDBOX", "0")
     plans = ReviewPlans(data_dir=tmp_path / "data", registry_path=REGISTRY)
     opened = plans.open(
         "mock-staging",
@@ -586,6 +604,23 @@ def test_stub_checks_are_not_passed_and_do_not_open_preview(monkeypatch, tmp_pat
     )
     assert opened.ok is True
     plan_id = opened.data["plan_id"]
+    plans.place("mock-staging", plan_id, "functions.php", b"<?php\n// clean\n", actor="oscar")
+    monkeypatch.setattr(
+        "ecom_ops.wp_ops.review.checks.run_php_lint",
+        lambda _f, _ad: {
+            "job": "php_lint",
+            "status": "unavailable",
+            "reason": "php_binary_unavailable",
+            "summary": "php unavailable",
+            "command": [],
+            "started_at": "2026-11-24T00:00:00+00:00",
+            "finished_at": "2026-11-24T00:00:01+00:00",
+            "exit_code": None,
+            "artifact_path": None,
+            "executed": False,
+            "simulated": False,
+        },
+    )
     checked = plans.run_checks("mock-staging", plan_id, actor="oscar")
     assert checked.data["status"] == "checks_incomplete"
     preview = plans.preview("mock-staging", plan_id, actor="oscar")

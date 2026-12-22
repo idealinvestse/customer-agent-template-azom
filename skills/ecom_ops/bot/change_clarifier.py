@@ -986,8 +986,22 @@ _ANCHORED_UI_CUE_RE = re.compile(
     r"layout(?:en)?|design(?:en)?|css|style\.css|"
     r"f[öo]rslag(?:et|en)?|f[öo]rhandsvisning(?:en|ar)?|sandl[åa]da(?:n)?|sandbox|"
     r"rendera|preview|screenshot(?:s)?|sk[äa]rmdump(?:ar|en)?|"
-    r"[öo]verlapp\w*|intryckt|wr-[a-f0-9]{4,12}"
+    r"[öo]verlapp\w*|intryckt|wr-[a-f0-9]{4,12}|"
+    r"denna|den\s+h[äa]r|det\s+h[äa]r|dessa|"
+    r"footer(?:n)?|sidfot(?:en)?|header(?:n)?|sidhuvud(?:et)?|"
+    r"meny(?:n)?|navigation(?:en)?|l[äa]nk(?:en|ar|arna)?|sektion(?:en)?|kolumn(?:en)?|"
+    r"ta\s+bort|radera|rensa|fixa|[äa]ndra|byt"
     r")\b",
+    re.I,
+)
+_EXPLICIT_DELETE_VERB_RE = re.compile(
+    r"\b(?:ta\s+bort|radera|plocka\s+bort|rensa\s+bort|remove|delete)\b",
+    re.I,
+)
+_QUOTED_TARGET_RE = re.compile(r'["\'”«»“]([^"\'”«»“]{1,80})["\'”«»“]')
+_EXPLICIT_ELEMENT_LOCATION_RE = re.compile(
+    r"\b(?:l[äa]nk(?:en|ar)?|menypost(?:en)?|rubrik(?:en)?|knapp(?:en)?|text(?:en)?|kolumn(?:en)?)\b"
+    r".{0,80}\b(?:footer(?:n)?|sidfot(?:en)?|header(?:n)?|sidhuvud(?:et)?|meny(?:n)?|navigation(?:en)?|navigering(?:en)?|navbar)\b",
     re.I,
 )
 
@@ -1148,7 +1162,12 @@ def detect_change_ambiguity(
         and (
             (
                 category in {"wp_visual", "wp_code", "general_change"}
-                and bool(_ANCHORED_UI_CUE_RE.search(raw))
+                and (
+                    bool(_ANCHORED_UI_CUE_RE.search(raw))
+                    or bool(_QUOTED_TARGET_RE.search(raw))
+                    or bool(_VISUAL_DEFECT_FOLLOWUP_RE.search(raw))
+                    or has_change_verb
+                )
             )
             or (category == "page_content" and not _POST_ONLY_RE.search(raw))
         )
@@ -1168,6 +1187,21 @@ def detect_change_ambiguity(
     has_exact_diff = bool(_EXACT_CSS_OR_DIFF_RE.search(raw))
     has_numeric_id = bool(_NUMERIC_ID_RE.search(raw))
     has_target_value = bool(_TARGET_VALUE_RE.search(raw))
+
+    if (
+        _EXPLICIT_DELETE_VERB_RE.search(raw)
+        and (bool(_QUOTED_TARGET_RE.search(raw)) or bool(_EXPLICIT_ELEMENT_LOCATION_RE.search(raw)))
+        and not _SCREENSHOT_ANNOTATION_RE.search(raw)
+        and not has_images
+        and not _VAGUE_WORDS_RE.search(raw)
+    ):
+        return ChangeAssessment(
+            is_change_request=True,
+            is_ambiguous=False,
+            category=category,
+            reasons=(),
+            mentions_screenshot_or_annotation=False,
+        )
 
     if mentions_screenshot and not (has_file_path and has_exact_diff):
         reasons.append(

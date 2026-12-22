@@ -8,15 +8,18 @@ non-WP read/web loops) can share one consistent budget, recovery, and anti-loop 
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
 import os
+import re
 import threading
 from collections import deque
 from collections.abc import Mapping
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -353,13 +356,34 @@ _PROFILE_ALIASES: dict[str, str] = {
     "file": "wp_file",
     "drift": "wp_drift",
 }
+_BUNDLED_CONFIG = Path(__file__).resolve().parents[2] / "config" / "loop_controller.yaml"
 
 
 def _default_config_path() -> Path:
     cfg_dir = os.environ.get("AZOM_CONFIG_DIR", "").strip()
     if cfg_dir:
         return Path(cfg_dir) / "loop_controller.yaml"
-    return Path(__file__).resolve().parents[2] / "config" / "loop_controller.yaml"
+    return _BUNDLED_CONFIG
+
+
+@lru_cache(maxsize=4)
+def _parse_config(source: str) -> Mapping[str, Any]:
+    """Share parsing across workers and lookups without caching stale paths or mtimes."""
+    loaded = yaml.safe_load(source)
+    return loaded if isinstance(loaded, Mapping) else {}
+
+
+def _controller_config(config_path: str | Path | None) -> Mapping[str, Any]:
+    path = Path(config_path) if config_path is not None else _default_config_path()
+    if yaml is None:
+        return {}
+    try:
+        return _parse_config(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except Exception as exc:
+        _log.warning("Failed to load loop configuration from %s: %s", path, type(exc).__name__)
+        return {}
 
 
 def _opt_int(raw: Mapping[str, Any], key: str, default: int | None) -> int | None:
@@ -368,7 +392,7 @@ def _opt_int(raw: Mapping[str, Any], key: str, default: int | None) -> int | Non
         return default
     try:
         parsed = int(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return parsed if parsed >= 0 else default
 
@@ -379,118 +403,33 @@ def _opt_float(raw: Mapping[str, Any], key: str, default: float | None) -> float
         return default
     try:
         parsed = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return parsed if math.isfinite(parsed) and parsed >= 0.0 else default
 
 
 def _merge_profile(base: LoopProfileConfig, raw: Mapping[str, Any]) -> LoopProfileConfig:
-    base_calls = _opt_int(raw, "base_calls", base.base_calls) or base.base_calls
-    hard_calls = max(base_calls, _opt_int(raw, "hard_calls", base.hard_calls) or base.hard_calls)
-    base_reads = _opt_int(raw, "base_reads", base.base_reads)
-    hard_reads = _opt_int(raw, "hard_reads", base.hard_reads)
-    if base_reads is not None and hard_reads is not None:
-        hard_reads = max(base_reads, hard_reads)
-    base_searches = _opt_int(raw, "base_searches", base.base_searches)
-    hard_searches = _opt_int(raw, "hard_searches", base.hard_searches)
-    if base_searches is not None and hard_searches is not None:
-        hard_searches = max(base_searches, hard_searches)
-    base_web_searches = _opt_int(raw, "base_web_searches", base.base_web_searches)
-    hard_web_searches = _opt_int(raw, "hard_web_searches", base.hard_web_searches)
-    if base_web_searches is not None and hard_web_searches is not None:
-        hard_web_searches = max(base_web_searches, hard_web_searches)
-    base_web_fetches = _opt_int(raw, "base_web_fetches", base.base_web_fetches)
-    hard_web_fetches = _opt_int(raw, "hard_web_fetches", base.hard_web_fetches)
-    if base_web_fetches is not None and hard_web_fetches is not None:
-        hard_web_fetches = max(base_web_fetches, hard_web_fetches)
-    base_web_seconds = _opt_float(raw, "base_web_seconds", base.base_web_seconds)
-    hard_web_seconds = _opt_float(raw, "hard_web_seconds", base.hard_web_seconds)
-    if base_web_seconds is not None and hard_web_seconds is not None:
-        hard_web_seconds = max(base_web_seconds, hard_web_seconds)
-    base_tool_seconds = _opt_float(raw, "base_tool_seconds", base.base_tool_seconds)
-    hard_tool_seconds = _opt_float(raw, "hard_tool_seconds", base.hard_tool_seconds)
-    if base_tool_seconds is not None and hard_tool_seconds is not None:
-        hard_tool_seconds = max(base_tool_seconds, hard_tool_seconds)
-    base_wall_seconds = _opt_float(raw, "base_wall_seconds", base.base_wall_seconds)
-    hard_wall_seconds = _opt_float(raw, "hard_wall_seconds", base.hard_wall_seconds)
-    if base_wall_seconds is not None and hard_wall_seconds is not None:
-        hard_wall_seconds = max(base_wall_seconds, hard_wall_seconds)
-    base_total_bytes = _opt_int(raw, "base_total_bytes", base.base_total_bytes)
-    hard_total_bytes = _opt_int(raw, "hard_total_bytes", base.hard_total_bytes)
-    if base_total_bytes is not None and hard_total_bytes is not None:
-        hard_total_bytes = max(base_total_bytes, hard_total_bytes)
-    base_rec = _opt_int(raw, "base_recovery_retries", base.base_recovery_retries)
-    base_rec_int = base.base_recovery_retries if base_rec is None else base_rec
-    hard_rec = _opt_int(raw, "hard_recovery_retries", base.hard_recovery_retries)
-    hard_rec_int = max(base_rec_int, base.hard_recovery_retries if hard_rec is None else hard_rec)
-    ext_calls = _opt_int(raw, "ext_calls", base.ext_calls)
-    max_ext = _opt_int(raw, "max_extensions", base.max_extensions)
-    max_att = _opt_int(raw, "max_total_attempts", base.max_total_attempts)
-    return replace(
-        base,
-        base_calls=base_calls,
-        ext_calls=base.ext_calls if ext_calls is None else ext_calls,
-        hard_calls=hard_calls,
-        max_extensions=base.max_extensions if max_ext is None else max_ext,
-        base_reads=base_reads,
-        ext_reads=_opt_int(raw, "ext_reads", base.ext_reads) or 0,
-        hard_reads=hard_reads,
-        base_searches=base_searches,
-        ext_searches=_opt_int(raw, "ext_searches", base.ext_searches) or 0,
-        hard_searches=hard_searches,
-        base_web_searches=base_web_searches,
-        ext_web_searches=_opt_int(raw, "ext_web_searches", base.ext_web_searches) or 0,
-        hard_web_searches=hard_web_searches,
-        base_web_fetches=base_web_fetches,
-        ext_web_fetches=_opt_int(raw, "ext_web_fetches", base.ext_web_fetches) or 0,
-        hard_web_fetches=hard_web_fetches,
-        base_web_seconds=base_web_seconds,
-        ext_web_seconds=_opt_float(raw, "ext_web_seconds", base.ext_web_seconds) or 0.0,
-        hard_web_seconds=hard_web_seconds,
-        base_tool_seconds=base_tool_seconds,
-        ext_tool_seconds=_opt_float(raw, "ext_tool_seconds", base.ext_tool_seconds) or 0.0,
-        hard_tool_seconds=hard_tool_seconds,
-        base_wall_seconds=base_wall_seconds,
-        ext_wall_seconds=_opt_float(raw, "ext_wall_seconds", base.ext_wall_seconds) or 0.0,
-        hard_wall_seconds=hard_wall_seconds,
-        base_total_bytes=base_total_bytes,
-        ext_total_bytes=_opt_int(raw, "ext_total_bytes", base.ext_total_bytes) or 0,
-        hard_total_bytes=hard_total_bytes,
-        base_recovery_retries=base_rec_int,
-        ext_recovery_retries=_opt_int(raw, "ext_recovery_retries", base.ext_recovery_retries) or 0,
-        hard_recovery_retries=hard_rec_int,
-        max_total_attempts=max(hard_calls, base.max_total_attempts if max_att is None else max_att),
-        max_chunk_continuations_per_file=(
-            _opt_int(raw, "max_chunk_continuations_per_file", base.max_chunk_continuations_per_file)
-            or base.max_chunk_continuations_per_file
-        ),
-        max_chunk_continuations_per_turn=(
-            _opt_int(raw, "max_chunk_continuations_per_turn", base.max_chunk_continuations_per_turn)
-            or base.max_chunk_continuations_per_turn
-        ),
-        semantic_stall_threshold=(
-            _opt_int(raw, "semantic_stall_threshold", base.semantic_stall_threshold)
-            or base.semantic_stall_threshold
-        ),
-        non_recoverable_repeat_threshold=(
-            _opt_int(raw, "non_recoverable_repeat_threshold", base.non_recoverable_repeat_threshold)
-            or base.non_recoverable_repeat_threshold
-        ),
-    )
+    """Parse only known budget fields. A smaller hard limit must bound the soft default."""
+    values: dict[str, Any] = {}
+    for field in fields(base):
+        key = field.name
+        if key == "name":
+            continue
+        parse = _opt_float if key.endswith("_seconds") else _opt_int
+        values[key] = parse(raw, key, getattr(base, key))
+
+    for key, ceiling in values.items():
+        if key.startswith("hard_") and ceiling is not None:
+            soft_key = "base_" + key.removeprefix("hard_")
+            soft = values[soft_key]
+            values[soft_key] = min(soft, ceiling) if soft is not None else ceiling
+    return replace(base, **values)
 
 
 def load_loop_profiles(config_path: str | Path | None = None) -> dict[str, LoopProfileConfig]:
     """Load loop profiles from ``config/loop_controller.yaml``, falling back to compiled defaults."""
     profiles = dict(DEFAULT_LOOP_PROFILES)
-    path = Path(config_path) if config_path is not None else _default_config_path()
-    if yaml is None or not path.is_file():
-        return profiles
-    try:
-        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        _log.warning("Failed to load loop profiles from %s: %s", path, type(exc).__name__)
-        return profiles
-    raw_profiles = loaded.get("profiles") if isinstance(loaded, dict) else None
+    raw_profiles = _controller_config(config_path).get("profiles")
     if not isinstance(raw_profiles, dict):
         return profiles
     for name, raw in raw_profiles.items():
@@ -519,15 +458,7 @@ def get_loop_profile(name: str, config_path: str | Path | None = None) -> LoopPr
 def load_tool_timeouts(config_path: str | Path | None = None) -> dict[str, float]:
     """Load per-tool timeout seconds from ``config/loop_controller.yaml`` with safe defaults."""
     timeouts = dict(DEFAULT_TOOL_TIMEOUTS_SECONDS)
-    path = Path(config_path) if config_path is not None else _default_config_path()
-    if yaml is None or not path.is_file():
-        return timeouts
-    try:
-        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        _log.warning("Failed to load tool timeouts from %s: %s", path, type(exc).__name__)
-        return timeouts
-    raw_timeouts = loaded.get("tool_timeouts_seconds") if isinstance(loaded, dict) else None
+    raw_timeouts = _controller_config(config_path).get("tool_timeouts_seconds")
     if not isinstance(raw_timeouts, Mapping):
         return timeouts
     for key, raw_val in raw_timeouts.items():
@@ -535,7 +466,7 @@ def load_tool_timeouts(config_path: str | Path | None = None) -> dict[str, float
             continue
         try:
             parsed = float(raw_val)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
         if math.isfinite(parsed) and parsed > 0.0:
             timeouts[key.strip()] = parsed
@@ -665,53 +596,71 @@ def _canonical_args(arguments: Mapping[str, Any] | None) -> str:
         return "{}"
 
 
-def _extract_target_key(
-    tool_name: str,
-    arguments: Mapping[str, Any] | None,
-    data: Mapping[str, Any] | None,
-    *,
-    site_id: str | None = None,
+def _fingerprint(arguments: Mapping[str, Any]) -> str:
+    """Bound retained state and avoid keeping raw queries, paths and customer identifiers."""
+    encoded = _canonical_args(arguments).encode("utf-8", errors="surrogatepass")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _progress_key(
+    arguments: Mapping[str, Any], payload: Mapping[str, Any], revision: str | None,
 ) -> str:
-    args = arguments if isinstance(arguments, Mapping) else {}
-    payload = data if isinstance(data, Mapping) else {}
-    parts: list[str] = []
-    sid = args.get("site_id") or payload.get("site_id") or site_id
-    if isinstance(sid, str) and sid.strip():
-        parts.append(f"site={sid.strip().lower()}")
-    for key in (
-        "plan_id",
-        "kind",
-        "slug",
-        "path",
-        "product_id",
-        "page_id",
-        "selector",
-        "query",
-        "search",
-        "topic",
-        "domain",
-        "scope",
-        "url",
-        "order_id",
-        "email",
-        "research_id",
-        "context",
-    ):
-        val = args.get(key)
-        if val is None and key in {"plan_id", "path"}:
-            val = payload.get(key)
-        if val is not None and str(val).strip():
-            # Keep target keys compact and bounded; hash/slice long strings
-            sval = str(val).strip()
-            if len(sval) > 80:
-                sval = sval[:80]
-            parts.append(f"{key}={sval}")
-    if tool_name in DEFAULT_CHUNKED_READ_TOOLS:
-        for chunk_key in ("offset", "start_line", "end_line", "limit"):
-            cval = args.get(chunk_key)
-            if isinstance(cval, int) and not isinstance(cval, bool):
-                parts.append(f"{chunk_key}={cval}")
-    return "|".join(parts) if parts else _canonical_args(args)[:120]
+    # Preserve page/cursor, selectors, filters and full paths. Varying presentation or
+    # retry knobs alone must not earn new progress on the same target.
+    target = {
+        key: value for key, value in arguments.items()
+        if key not in {"force", "limit", "per_page", "max_bytes", "byte_limit"}
+    }
+    for key in ("plan_id", "path"):
+        if payload.get(key):
+            target[key] = payload[key]
+    return _fingerprint({"target": target, "revision": revision})
+
+
+_MISSION_TOOLS = frozenset({"wp_verify_acceptance_criteria", "wp_verify_mission_completion"})
+
+
+def verification_failed(tool: str, payload: Mapping[str, Any]) -> bool:
+    """Read the verdict separately from a successful transport, including legacy tools."""
+    if "ok" in payload and payload["ok"] is not True:
+        return True
+    verdict = payload.get("verdict")
+    if verdict is not None and not isinstance(verdict, Mapping):
+        return True
+    for result in (payload, verdict or {}):
+        if "execution_status" in result and result["execution_status"] != "passed":
+            return True
+        if "check_passed" in result and result["check_passed"] is not True:
+            return True
+        if tool in _MISSION_TOOLS and "delivery_approved" in result and result["delivery_approved"] is not True:
+            return True
+    if tool in _MISSION_TOOLS and payload.get("ready_for_staging") is not True:
+        return True
+    if str(payload.get("status") or "").lower() in {
+        "tests_failed", "checks_incomplete", "failed", "unavailable", "stale", "timeout", "incomplete",
+    }:
+        return True
+    if tool == "wp_preview_page" and payload.get("design_reference_only") is True:
+        return True
+    if tool == "wp_workspace_run_checks":
+        checks = payload.get("checks")
+        if isinstance(checks, list) and any(
+            isinstance(row, Mapping)
+            and row.get("policy") == "required"
+            and row.get("status") in {"failed", "unavailable", "stale", "timeout", "incomplete"}
+            for row in checks
+        ):
+            return True
+    if tool in {"wp_browser_interact", "wp_browser_console"}:
+        count = payload.get("console_error_count", 0)
+        if payload.get("console_errors") or str(count) != "0":
+            return True
+    return bool(payload.get("php_errors")) or any(
+        payload.get(key) is not None and payload[key] is not True for key in (
+            "passed", "visual_ok", "scope_ok", "all_deployed", "browser_verified",
+            "render_verified", "preview_rendered_changes",
+        )
+    )
 
 
 def _file_identity_key(
@@ -734,14 +683,16 @@ def _file_identity_key(
     return f"{sid}|{kind}|{slug}|{raw_path.strip()}"
 
 
-def _is_continuation_offset(arguments: Mapping[str, Any] | None) -> bool:
-    if not isinstance(arguments, Mapping):
-        return False
-    offset = arguments.get("offset")
-    if isinstance(offset, int) and not isinstance(offset, bool) and offset > 0:
-        return True
-    start_line = arguments.get("start_line")
-    return isinstance(start_line, int) and not isinstance(start_line, bool) and start_line > 1
+def _chunk_cursor(data: Mapping[str, Any], *, next_chunk: bool = False) -> tuple[str, int] | None:
+    offset = data.get("next_offset" if next_chunk else "offset")
+    line = data.get("next_line" if next_chunk else "start_line")
+    if line is not None and offset is not None:
+        return None
+    if type(offset) is int and offset > 0:
+        return "offset", offset
+    if type(line) is int and line > 1:
+        return "start_line", line
+    return None
 
 
 def _bump_int(
@@ -831,99 +782,44 @@ class DynamicLoopController:
         self.profile_name: str = cfg.name
         self.override_locks: set[str] = {str(dim).strip().lower() for dim in override_locks if str(dim).strip()}
 
-        self.effective_max_calls: int = cfg.base_calls if base_calls is None else int(base_calls)
-        self.hard_max_calls: int = (
-            self.effective_max_calls
-            if "calls" in self.override_locks
-            else max(self.effective_max_calls, cfg.hard_calls)
+        def limits(dimension: str, override: int | float | None) -> tuple[Any, Any]:
+            soft = getattr(cfg, "base_" + dimension)
+            hard = getattr(cfg, "hard_" + dimension)
+            if override is not None:
+                soft = float(override) if dimension.endswith("_seconds") else int(override)
+            if soft is None:
+                soft = hard
+            if soft is not None:
+                if isinstance(soft, float) and not math.isfinite(soft):
+                    raise ValueError(f"Non-finite {dimension} budget")
+                soft = max(0, min(soft, hard) if hard is not None else soft)
+            if hard is None or dimension in self.override_locks:
+                hard = soft
+            return soft, hard
+
+        self.effective_max_calls, self.hard_max_calls = limits("calls", base_calls)
+        self.effective_max_reads, self.hard_max_reads = limits("reads", base_reads)
+        self.effective_max_searches, self.hard_max_searches = limits("searches", base_searches)
+        self.effective_max_web_searches, self.hard_max_web_searches = limits("web_searches", base_web_searches)
+        self.effective_max_web_fetches, self.hard_max_web_fetches = limits("web_fetches", base_web_fetches)
+        self.effective_max_web_seconds, self.hard_max_web_seconds = limits("web_seconds", base_web_seconds)
+        self.effective_max_tool_seconds, self.hard_max_tool_seconds = limits("tool_seconds", base_tool_seconds)
+        self.effective_max_wall_seconds, self.hard_max_wall_seconds = limits("wall_seconds", base_wall_seconds)
+        self.effective_max_total_bytes, self.hard_max_total_bytes = limits("total_bytes", base_total_bytes)
+        self.effective_max_recovery_retries, self.hard_max_recovery_retries = limits(
+            "recovery_retries", base_recovery_retries
         )
 
-        self.effective_max_reads: int | None = cfg.base_reads if base_reads is None else int(base_reads)
-        self.hard_max_reads: int | None = (
-            self.effective_max_reads
-            if "reads" in self.override_locks or self.effective_max_reads is None
-            else max(self.effective_max_reads, cfg.hard_reads or self.effective_max_reads)
-        )
-
-        self.effective_max_searches: int | None = cfg.base_searches if base_searches is None else int(base_searches)
-        self.hard_max_searches: int | None = (
-            self.effective_max_searches
-            if "searches" in self.override_locks or self.effective_max_searches is None
-            else max(self.effective_max_searches, cfg.hard_searches or self.effective_max_searches)
-        )
-
-        self.effective_max_web_searches: int | None = (
-            cfg.base_web_searches if base_web_searches is None else int(base_web_searches)
-        )
-        self.hard_max_web_searches: int | None = (
-            self.effective_max_web_searches
-            if "web_searches" in self.override_locks or self.effective_max_web_searches is None
-            else max(self.effective_max_web_searches, cfg.hard_web_searches or self.effective_max_web_searches)
-        )
-
-        self.effective_max_web_fetches: int | None = (
-            cfg.base_web_fetches if base_web_fetches is None else int(base_web_fetches)
-        )
-        self.hard_max_web_fetches: int | None = (
-            self.effective_max_web_fetches
-            if "web_fetches" in self.override_locks or self.effective_max_web_fetches is None
-            else max(self.effective_max_web_fetches, cfg.hard_web_fetches or self.effective_max_web_fetches)
-        )
-
-        self.effective_max_web_seconds: float | None = (
-            cfg.base_web_seconds if base_web_seconds is None else float(base_web_seconds)
-        )
-        self.hard_max_web_seconds: float | None = (
-            self.effective_max_web_seconds
-            if "web_seconds" in self.override_locks or self.effective_max_web_seconds is None
-            else max(self.effective_max_web_seconds, cfg.hard_web_seconds or self.effective_max_web_seconds)
-        )
-
-        self.effective_max_tool_seconds: float | None = (
-            cfg.base_tool_seconds if base_tool_seconds is None else float(base_tool_seconds)
-        )
-        self.hard_max_tool_seconds: float | None = (
-            self.effective_max_tool_seconds
-            if "tool_seconds" in self.override_locks or self.effective_max_tool_seconds is None
-            else max(self.effective_max_tool_seconds, cfg.hard_tool_seconds or self.effective_max_tool_seconds)
-        )
-
-        self.effective_max_wall_seconds: float | None = (
-            cfg.base_wall_seconds if base_wall_seconds is None else float(base_wall_seconds)
-        )
-        self.hard_max_wall_seconds: float | None = (
-            self.effective_max_wall_seconds
-            if "wall_seconds" in self.override_locks or self.effective_max_wall_seconds is None
-            else max(self.effective_max_wall_seconds, cfg.hard_wall_seconds or self.effective_max_wall_seconds)
-        )
-
-        self.effective_max_total_bytes: int | None = (
-            cfg.base_total_bytes if base_total_bytes is None else int(base_total_bytes)
-        )
-        self.hard_max_total_bytes: int | None = (
-            self.effective_max_total_bytes
-            if "total_bytes" in self.override_locks or self.effective_max_total_bytes is None
-            else max(self.effective_max_total_bytes, cfg.hard_total_bytes or self.effective_max_total_bytes)
-        )
-
-        self.effective_max_recovery_retries: int = (
-            cfg.base_recovery_retries if base_recovery_retries is None else int(base_recovery_retries)
-        )
-        self.hard_max_recovery_retries: int = (
-            self.effective_max_recovery_retries
-            if "recovery_retries" in self.override_locks
-            else max(self.effective_max_recovery_retries, cfg.hard_recovery_retries)
-        )
-
-        self.max_extensions: int = cfg.max_extensions if max_extensions is None else int(max_extensions)
-        computed_min_attempts = self.hard_max_calls + self.hard_max_recovery_retries + 6
-        self.max_total_attempts: int = (
-            max(cfg.max_total_attempts, self.hard_max_calls + self.hard_max_recovery_retries)
-            if max_total_attempts is None
-            else max(1, int(max_total_attempts))
-        )
-        if "calls" in self.override_locks and max_total_attempts is None:
-            self.max_total_attempts = max(computed_min_attempts, self.effective_max_calls + self.effective_max_recovery_retries + 6)
+        self.max_extensions = cfg.max_extensions
+        if max_extensions is not None:
+            self.max_extensions = min(self.max_extensions, max(0, int(max_extensions)))
+        self.max_total_attempts = cfg.max_total_attempts
+        if max_total_attempts is not None:
+            self.max_total_attempts = min(self.max_total_attempts, max(0, int(max_total_attempts)))
+        elif "calls" in self.override_locks:
+            self.max_total_attempts = min(
+                self.max_total_attempts, self.hard_max_calls + self.hard_max_recovery_retries + 6
+            )
 
         self._read_only_tools: frozenset[str] = (
             frozenset(read_only_tools) if read_only_tools is not None else frozenset()
@@ -959,13 +855,18 @@ class DynamicLoopController:
         self.mission_required_plans: set[str] = set()
         self.mission_verified_plans: set[str] = set()
         self.authored_milestone_plans: set[str] = set()
-        self.failure_signature_repairs: dict[str, int] = {}
+        self.failure_signature_repairs: dict[tuple[str | None, str, str], int] = {}
+        self._plan_revisions: dict[str, str] = {}
 
         self.call_fingerprints: dict[tuple[str, str], int] = {}
         self.cached_hit_counts: dict[tuple[str, str], int] = {}
         self.error_signatures: dict[tuple[str, str, str], int] = {}
         self.recent_window: deque[tuple[str, str, bool, bool]] = deque(maxlen=12)
         self.calls_since_last_progress: int = 0
+        self.duplicate_count = 0
+        self._repeated_reads = 0
+        self.cache_hits = 0
+        self.verification_failures = 0
         self.consecutive_fail_or_empty: int = 0
         self._only_site_required_failures: bool = True
         self.breaker_tripped: str | None = None
@@ -973,7 +874,7 @@ class DynamicLoopController:
         self.non_retryable_blocker: str | None = None
         self.blocked_check_keys: set[str] = set()
 
-        self.truncated_files: set[str] = set()
+        self._next_chunks: dict[str, tuple[str, int]] = {}
         self.chunked_read_continuations: dict[str, int] = {}
         self.total_chunk_continuations: int = 0
         self.attempted_mutations: set[tuple[str, str | None, str]] = set()
@@ -1020,7 +921,7 @@ class DynamicLoopController:
             target = args.pop("site_id", None) or site
             if target is not None and not isinstance(target, str):
                 return True
-            key = (tool, target.strip().lower() if target else None, _canonical_args(args))
+            key = (tool, target.strip().lower() if target else None, _fingerprint(args))
             if key in self.attempted_mutations:
                 return False
             self.attempted_mutations.add(key)
@@ -1035,15 +936,21 @@ class DynamicLoopController:
     ) -> bool:
         """Return True if ``(tool_name, arguments)`` is an eligible sequential chunk read of a truncated file."""
         with self._lock:
-            if not _is_continuation_offset(arguments):
+            if not arguments or (cursor := _chunk_cursor(arguments)) is None:
                 return False
             fkey = _file_identity_key(tool_name, arguments, site_id=site_id)
-            if fkey is None or fkey not in self.truncated_files:
+            if fkey is None or self._next_chunks.get(fkey) != cursor:
                 return False
             per_file = self.chunked_read_continuations.get(fkey, 0)
             if per_file >= self.profile.max_chunk_continuations_per_file:
                 return False
             return self.total_chunk_continuations < self.profile.max_chunk_continuations_per_turn
+
+    @property
+    def truncated_files(self) -> set[str]:
+        """Files with an outstanding continuation cursor."""
+        with self._lock:
+            return set(self._next_chunks)
 
     def check_hard_ceilings(
         self,
@@ -1060,11 +967,11 @@ class DynamicLoopController:
                 return "hard_ceiling"
             if calls >= self.hard_max_calls:
                 return "call_budget"
-            if math.isnan(wall_elapsed_s) or math.isnan(tool_elapsed_s):
+            if not math.isfinite(wall_elapsed_s) or not math.isfinite(tool_elapsed_s):
                 return "time_budget"
-            if self.hard_max_wall_seconds is not None and wall_elapsed_s > self.hard_max_wall_seconds:
+            if self.hard_max_wall_seconds is not None and wall_elapsed_s >= self.hard_max_wall_seconds:
                 return "time_budget"
-            if self.hard_max_tool_seconds is not None and tool_elapsed_s > self.hard_max_tool_seconds:
+            if self.hard_max_tool_seconds is not None and tool_elapsed_s >= self.hard_max_tool_seconds:
                 return "time_budget"
             return None
 
@@ -1194,32 +1101,47 @@ class DynamicLoopController:
         if record_attempt:
             self.total_attempts += 1
 
-        args = arguments if isinstance(arguments, Mapping) else {}
+        args = dict(arguments) if isinstance(arguments, Mapping) else {}
         payload = data if isinstance(data, Mapping) else {}
-        canon = _canonical_args(args)
-        target_key = _extract_target_key(tool_name, args, payload, site_id=site_id)
+        site = args.get("site_id") or payload.get("site_id") or site_id
+        if isinstance(site, str) and site.strip():
+            args["site_id"] = site.strip().lower()
+        canon = _fingerprint(args)
+        is_verification = tool_name in self._verification_tools or tool_name in _MISSION_TOOLS
+        # A fork can return a new plan ID. A verification must answer for the requested plan.
+        raw_plan = payload.get("plan_id") or args.get("plan_id")
+        if is_verification and args.get("plan_id"):
+            raw_plan = args["plan_id"]
+        clean_plan = raw_plan.strip().lower() if isinstance(raw_plan, str) and raw_plan.strip() else None
+        previous_revision = self._plan_revisions.get(clean_plan) if clean_plan else None
+        work_sha = str(payload.get("work_sha256") or "").strip().lower()
+        if not re.fullmatch(r"[a-f0-9]{64}", work_sha):
+            work_sha = ""
+        detected_blocker = _detect_non_retryable_check_blocker(tool_name, payload) if ok else None
 
-        resolved_read_only = (
+        resolved_read_only = not is_mutating and (
             bool(is_read_only)
             if is_read_only is not None
-            else (tool_name in self._read_only_tools and not is_mutating)
+            else tool_name in self._read_only_tools
         )
 
         # Track chunked read continuation before recording new truncation state
         fkey = _file_identity_key(tool_name, args, site_id=site_id)
         is_continuation = False
-        if ok and fkey is not None and self.is_continuation_read(tool_name, args, site_id=site_id):
+        fresh_chunk = ok and not is_cache_hit and fkey is not None
+        if fresh_chunk and self.is_continuation_read(tool_name, args, site_id=site_id):
             is_continuation = True
             self.chunked_read_continuations[fkey] = self.chunked_read_continuations.get(fkey, 0) + 1
             self.total_chunk_continuations += 1
 
-        if ok and fkey is not None:
-            if (
-                payload.get("truncated") is True
-                or payload.get("next_offset") is not None
-                or payload.get("next_line") is not None
-            ):
-                self.truncated_files.add(fkey)
+        if fresh_chunk:
+            self._next_chunks.pop(fkey, None)
+            cursor = _chunk_cursor(payload, next_chunk=True)
+            if cursor and payload.get("truncated") is not False:
+                # Only a strictly forward cursor issued by this file's last response qualifies.
+                current = args.get(cursor[0], 0)
+                if type(current) is int and cursor[1] > current:
+                    self._next_chunks[fkey] = cursor
 
         fp = (tool_name, canon)
         fp_count = self.call_fingerprints.get(fp, 0) + 1
@@ -1231,13 +1153,18 @@ class DynamicLoopController:
         phase_advanced = False
 
         if not ok:
-            counted_as_recovery, is_transient_retry = self._can_recover_error(
-                tool_name,
-                canon,
-                error_class,
-                is_read_only=resolved_read_only,
-                using_preview_bonus=using_preview_bonus,
-            )
+            # A per-call timeout can also be the turn's last millisecond.
+            # Charge that attempt normally when no recovery can run.
+            if self.check_hard_ceilings(
+                wall_elapsed_s=wall_elapsed_s, tool_elapsed_s=tool_elapsed_s
+            ) is None:
+                counted_as_recovery, is_transient_retry = self._can_recover_error(
+                    tool_name,
+                    canon,
+                    error_class,
+                    is_read_only=resolved_read_only,
+                    using_preview_bonus=using_preview_bonus,
+                )
             if counted_as_recovery:
                 self.recovery_retries_used += 1
             err_token = str(error_class or "ToolFailed")
@@ -1259,8 +1186,6 @@ class DynamicLoopController:
         else:
             # Phase transitions and per-plan lifecycle tracking on successful calls
             is_dry_run = payload.get("dry_run") is True or args.get("dry_run") is True
-            raw_plan = payload.get("plan_id") or args.get("plan_id")
-            clean_plan = raw_plan.strip() if isinstance(raw_plan, str) and raw_plan.strip() else None
             if tool_name in self._workspace_open_tools:
                 self.workspace_opened = True
                 if clean_plan:
@@ -1275,6 +1200,10 @@ class DynamicLoopController:
                 if clean_plan:
                     self.opened_plans.add(clean_plan)
                     self.mutated_plans.add(clean_plan)
+                    self._plan_revisions[clean_plan] = f"sha:{work_sha}" if work_sha else canon
+                    for key in list(self._next_chunks):
+                        if f"|workspace|{clean_plan}|" in key:
+                            del self._next_chunks[key]
                     was_verified = clean_plan in self.verified_plans
                     self.verified_plans.discard(clean_plan)
                     self.mission_verified_plans.discard(clean_plan)
@@ -1282,75 +1211,56 @@ class DynamicLoopController:
                         self.authored_milestone_plans.discard(clean_plan)
                 self.verification_completed = False
                 phase_advanced = self._advance_phase("authoring") or phase_advanced
-            elif (
-                tool_name in self._verification_tools
-                or tool_name in {"wp_verify_acceptance_criteria", "wp_verify_mission_completion"}
-            ):
-                verdict_failed = (
-                    payload.get("passed") is False
-                    or payload.get("visual_ok") is False
-                    or payload.get("scope_ok") is False
-                    or payload.get("all_deployed") is False
-                    or payload.get("browser_verified") is False
-                    or (
-                        tool_name in {"wp_verify_acceptance_criteria", "wp_verify_mission_completion"}
-                        and payload.get("ready_for_staging") is not True
-                    )
-                    or (
-                        tool_name in {"wp_browser_interact", "wp_browser_console"}
-                        and (int(payload.get("console_error_count") or 0) > 0 or bool(payload.get("console_errors")))
-                    )
+            elif is_verification:
+                result_plan = str(payload.get("plan_id") or "").strip().lower()
+                stale = bool(result_plan and result_plan != clean_plan) or bool(
+                    work_sha and previous_revision and previous_revision.startswith("sha:")
+                    and previous_revision != f"sha:{work_sha}"
                 )
-                if verdict_failed:
+                if detected_blocker or is_empty or is_dry_run or stale or verification_failed(tool_name, payload):
                     ok = False
-                    if not error_class:
-                        error_class = "VerificationFailed"
-                    reason_tok = str(
-                        payload.get("reason")
-                        or (",".join(str(b) for b in (payload.get("blocking_reasons") or ())[:2]))
-                        or "verdict_failed"
-                    ).strip()[:64]
-                    fail_sig = f"{tool_name}:{reason_tok}"
-                    rep_count = self.failure_signature_repairs.get(fail_sig, 0) + 1
-                    self.failure_signature_repairs[fail_sig] = rep_count
-                    if clean_plan:
-                        self.verified_plans.discard(clean_plan)
-                        self.mission_verified_plans.discard(clean_plan)
-                    if rep_count > 2 and self.breaker_tripped is None:
-                        self.breaker_tripped = "repair_cap_reached"
-                        self.breaker_detail = (
-                            f"Max 2 reparationsförsök nådda för oförändrat fel ({fail_sig})"
-                        )
-                        strategy_hint = (
-                            "Maxgränsen för samma verifieringsfel är nådd. Rapportera exakt vad som blockerar "
-                            "och vad som återstår."
-                        )
-                    elif not strategy_hint:
-                        strategy_hint = (
-                            f"Verifieringen i {tool_name} underkändes ({reason_tok}). "
-                            "Kör wp_runtime_diagnose, korrigera orsaken och verifiera igen."
-                        )
+                    error_class = error_class or "VerificationFailed"
+                    if stale:
+                        strategy_hint = "Kontrollen gäller en annan arbetsyta eller version. Kontrollera aktuell arbetsyta igen."
+                    elif not detected_blocker:
+                        # Keep provider text out of system hints and isolate repair caps by plan.
+                        verdict = payload.get("verdict")
+                        cause = verdict.get("failure_class") if isinstance(verdict, Mapping) else None
+                        reason = cause or payload.get("reason") or payload.get("blocking_reasons") or payload.get("status")
+                        fail_sig = (clean_plan, tool_name, _fingerprint({"cause": reason}))
+                        rep_count = self.failure_signature_repairs.get(fail_sig, 0) + 1
+                        self.failure_signature_repairs[fail_sig] = rep_count
+                        if rep_count > 2 and self.breaker_tripped is None:
+                            self.breaker_tripped = "repair_cap_reached"
+                            self.breaker_detail = f"Två reparationsförsök för samma fel i {tool_name} har misslyckats."
+                            strategy_hint = "Rapportera vad som blockerar verifieringen och vad som återstår."
+                        else:
+                            strategy_hint = (
+                                f"Verifieringen i {tool_name} underkändes. "
+                                "Kör wp_runtime_diagnose, korrigera orsaken och verifiera igen."
+                            )
                 else:
-                    if clean_plan and tool_name in self._verification_tools:
+                    if clean_plan:
                         self.verified_plans.add(clean_plan)
-                    if (
-                        clean_plan
-                        and tool_name in {"wp_verify_acceptance_criteria", "wp_verify_mission_completion"}
-                        and payload.get("ready_for_staging") is True
-                    ):
-                        self.verified_plans.add(clean_plan)
-                        self.mission_verified_plans.add(clean_plan)
-                    self.verification_completed = (
-                        (bool(self.mutated_plans) and not self.unverified_plans)
-                        or not self.mutated_plans
-                    )
-                    phase_advanced = self._advance_phase("verification") or phase_advanced
+                        if tool_name in _MISSION_TOOLS:
+                            self.mission_verified_plans.add(clean_plan)
+                    self.verification_completed = not self.unverified_plans
+                    phase_advanced = self._advance_phase("verification")
+
+        if is_verification and not ok:
+            self.verification_failures += 1
+            if clean_plan:
+                self.verified_plans.discard(clean_plan)
+                self.mission_verified_plans.discard(clean_plan)
+            self.verification_completed = False
+
+        revision = self._plan_revisions.get(clean_plan) if clean_plan else None
+        target_key = _progress_key(args, payload, revision)
 
         # Progress and stagnation tracking
         progress_key = f"{tool_name}|{target_key}"
         counted_as_progress = False
         is_duplicate = False
-        detected_blocker = _detect_non_retryable_check_blocker(tool_name, payload) if ok else None
         if detected_blocker:
             self.non_retryable_blocker = detected_blocker
             work_sha = str(payload.get("work_sha256") or "").strip().lower()[:16]
@@ -1371,6 +1281,7 @@ class DynamicLoopController:
                 self.calls_since_last_progress += 1
 
         if is_cache_hit:
+            self.cache_hits += 1
             self.cached_hit_counts[fp] = self.cached_hit_counts.get(fp, 0) + 1
         elif ok:
             self.cached_hit_counts.pop(fp, None)
@@ -1399,7 +1310,17 @@ class DynamicLoopController:
             if ok and is_empty:
                 self._only_site_required_failures = False
 
-        self.recent_window.append((tool_name, target_key, ok and not bool(detected_blocker), is_empty))
+        if is_duplicate:
+            self.duplicate_count += 1
+        if counted_as_progress:
+            self._repeated_reads = 0
+        # Verification may be polled while a mission waits for evidence. Its own
+        # repair cap and hard budgets apply, without granting fresh progress.
+        elif is_duplicate and resolved_read_only and not is_cache_hit and not is_verification:
+            self._repeated_reads += 1
+
+        # A successful A-B-A-B replay can stall just as surely as a cycle of empty results.
+        self.recent_window.append((tool_name, target_key, ok, is_empty or is_duplicate))
 
         # Anti-loop / oscillation / stagnation circuit breakers
         # Skip legacy pure SiteRequired bootstrap (0 successful tools + only SiteRequired failures)
@@ -1411,6 +1332,12 @@ class DynamicLoopController:
         )
 
         if self.breaker_tripped is None and not legacy_site_required_bootstrap:
+            if self._repeated_reads >= 3:
+                self.breaker_tripped = "anti_loop"
+                self.breaker_detail = "Tre upprepade läsningar utan nya resultat"
+            elif self._repeated_reads == 2 and not strategy_hint:
+                strategy_hint = "Byt mål eller metod. De senaste läsningarna har inte gett nya resultat."
+
             if not ok:
                 err_token = str(error_class or "ToolFailed")
                 sig_count = self.error_signatures.get((tool_name, canon, err_token), 0)
@@ -1448,19 +1375,10 @@ class DynamicLoopController:
                     "Byt strategi eller sammanfatta tydligt vad som blockerar."
                 )
 
-        # Unconditional hard ceilings check
-        breaker_reason = self.breaker_tripped
+        breaker_reason = self.check_hard_ceilings(
+            wall_elapsed_s=wall_elapsed_s, tool_elapsed_s=tool_elapsed_s
+        )
         allow_continue = breaker_reason is None
-        if allow_continue:
-            if self.total_attempts >= self.max_total_attempts:
-                allow_continue = False
-                breaker_reason = "hard_ceiling"
-            elif (
-                (self.hard_max_wall_seconds is not None and wall_elapsed_s > self.hard_max_wall_seconds)
-                or (self.hard_max_tool_seconds is not None and tool_elapsed_s > self.hard_max_tool_seconds)
-            ):
-                allow_continue = False
-                breaker_reason = "time_budget"
 
         return CallDecision(
             allow_continue=allow_continue,
@@ -1535,7 +1453,7 @@ class DynamicLoopController:
                 )
             ):
                 return "multi_step_discovery"
-            if self.progress_since_last_extension >= 3:
+            if self.progress_since_last_extension >= min(3, max(1, int(self.profile.ext_calls or 1))):
                 return "multi_step_discovery"
             return None
 
@@ -1757,7 +1675,9 @@ class DynamicLoopController:
         times (default 3), preserving all existing hard ceilings.
         """
         with self._lock:
-            norm_kind = str(kind or "").strip().lower() or "semantic_stall"
+            norm_kind = str(kind or "").strip().lower()
+            if norm_kind not in _SEMANTIC_SIGNAL_HINTS:
+                norm_kind = "semantic_stall"
             count = self.semantic_signals.get(norm_kind, 0) + 1
             self.semantic_signals[norm_kind] = count
             self.semantic_stall_history.append(norm_kind)
@@ -1800,8 +1720,19 @@ class DynamicLoopController:
                 "total_attempts": self.total_attempts,
                 "unique_progress_count": len(self.unique_progress_keys),
                 "semantic_signals": dict(self.semantic_signals),
-                "mission_required_plans": sorted(self.mission_required_plans),
-                "mission_verified_plans": sorted(self.mission_verified_plans),
+                "duplicate_count": self.duplicate_count,
+                "cache_hits": self.cache_hits,
+                "calls_since_last_progress": self.calls_since_last_progress,
+                "chunk_continuations": self.total_chunk_continuations,
+                "verification_failures": self.verification_failures,
+                "unverified_count": len(self.unverified_plans),
+                "remaining_attempts": max(0, self.max_total_attempts - self.total_attempts),
+                "mission_required_plans": sorted(
+                    p for p in self.mission_required_plans if re.fullmatch(r"wr-[a-f0-9]{12}", p)
+                ),
+                "mission_verified_plans": sorted(
+                    p for p in self.mission_verified_plans if re.fullmatch(r"wr-[a-f0-9]{12}", p)
+                ),
             }
 
 

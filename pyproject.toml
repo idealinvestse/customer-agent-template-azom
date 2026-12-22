@@ -20,6 +20,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+visual = ["playwright>=1.49,<2"]
 dev = [
   "pytest>=8.0",
   "pytest-cov>=5.0",
@@ -73,4 +74,4 @@ select = ["E", "F", "I", "W", "B", "UP"]
 ignore = ["E501", "UP038", "UP028", "B904", "B011"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["E402", "F841"]
+"tests/*" = ["E402", "F841", "F811"]  # F811: imported pytest fixtures are re-declared as test arguments

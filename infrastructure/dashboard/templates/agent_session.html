@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% import "_ui.html" as ui %}
+{% from "_icons.html" import icon %}
+{% block title %}{{ thread.id }} · Agentsession · Azom{% endblock %}
+{% block page_subtitle %}Agentsessioner{% endblock %}
+{% block content %}
+  {{ ui.breadcrumb([{'label': 'Agentsessioner', 'href': url_for('agent_sessions.index')}, {'label': thread.id}]) }}
+  {% call ui.page_header('Agentsession', thread.id, badge_text='Lokala modeller · testdata' if thread.local_models else 'Testdata' if thread.mode == 'mock' else 'Live', badge_tone='neutral' if thread.mode == 'mock' else 'info') %}
+    <a class="az-btn-secondary az-btn-sm" href="{{ url_for('agent_sessions.detail', session_id=thread.id) }}">{{ icon('refresh') }} Uppdatera</a>
+    <a class="az-btn-secondary az-btn-sm" href="{{ url_for('agent_sessions.index') }}">{{ icon('plus') }} Ny session</a>
+  {% endcall %}
+  <p class="az-muted" role="status" id="mission-update" hidden></p>
+  {% include "_agent_session_progress.html" %}
+{% endblock %}
+{% block scripts %}
+  <script defer src="{{ url_for('static', filename='js/missions.js') }}"></script>
+{% endblock %}

@@ -407,6 +407,10 @@ class XaiGrokBuildRoute:
     ) -> str:
         idle = request.timeout if request.timeout and request.timeout > 0 else 30
         hard = _hard_limit(idle, request.hard_timeout)
+        if request.profile_guard is not None:
+            hard = min(hard, request.profile_guard.deadline - time.monotonic())
+            if hard <= 0:
+                raise ModelUnavailableError("Grok Build deadline reached", code="hard_timeout")
         chosen_model = model or (
             command[command.index("--model") + 1]
             if "--model" in command and command.index("--model") + 1 < len(command)
@@ -563,7 +567,7 @@ class XaiGrokBuildRoute:
             # grok --model grok-4.3 models does not reject the id. A real
             # call may. Retry that one rejection with the fast build model.
             candidates = [model]
-            if model == _FAST_TOOL_MODEL:
+            if model == _FAST_TOOL_MODEL and request.profile_guard is None:
                 candidates.append(_FAST_TOOL_FALLBACK)
             content = ""
             served = model

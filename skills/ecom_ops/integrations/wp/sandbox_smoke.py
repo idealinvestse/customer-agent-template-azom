@@ -195,6 +195,25 @@ def _text_files(folder: Path) -> list[tuple[str, str]]:
     return [(rel, data.decode("utf-8", errors="replace")) for rel, data in iter_files(folder)]
 
 
+_BENIGN_THEME_CDN_HOSTS = frozenset(
+    {
+        "fonts.googleapis.com",
+        "fonts.gstatic.com",
+        "ajax.googleapis.com",
+    }
+)
+
+
+def _is_benign_theme_cdn_url(url: str) -> bool:
+    from urllib.parse import urlparse
+
+    try:
+        host = (urlparse(str(url or "")).hostname or "").lower().rstrip(".")
+    except Exception:
+        return False
+    return host in _BENIGN_THEME_CDN_HOSTS
+
+
 def _write_egress_probe(
     artifact_dir: Path,
     all_egress: list[dict[str, str]],
@@ -203,12 +222,19 @@ def _write_egress_probe(
     finished_at: str,
     browser_isolated: bool,
 ) -> dict[str, Any]:
+    benign_font_requests = [
+        item for item in all_egress if isinstance(item, dict) and _is_benign_theme_cdn_url(str(item.get("url") or ""))
+    ]
+    blocked_attempts = [
+        item for item in all_egress if not (isinstance(item, dict) and _is_benign_theme_cdn_url(str(item.get("url") or "")))
+    ]
     egress_artifact = artifact_dir / "egress_probe.json"
     egress_artifact.write_text(
         json.dumps(
             {
                 "job": "egress_probe",
-                "blocked_attempts": all_egress,
+                "blocked_attempts": blocked_attempts,
+                "benign_font_requests": benign_font_requests,
                 "wordpress_block_external": True,
                 "browser_host_resolver_isolated": browser_isolated,
             },
@@ -217,14 +243,14 @@ def _write_egress_probe(
         ),
         encoding="utf-8",
     )
-    egress_ok = len(all_egress) == 0
+    egress_ok = len(blocked_attempts) == 0
     return {
         "job": "egress_probe",
         "status": "passed" if egress_ok else "failed",
         "summary": (
             "egress_probe passed: 0 non-loopback requests"
             if egress_ok
-            else f"egress_probe failed: {len(all_egress)} blocked external request(s)"
+            else f"egress_probe failed: {len(blocked_attempts)} blocked external request(s)"
         ),
         "command": "internal:loopback_egress_guard",
         "started_at": started_at,
@@ -301,6 +327,7 @@ def _classify_theme_render(
     synthetic_parent: bool = False,
 ) -> tuple[bool, str | None]:
     """Return ``(representative, reason)`` for a local sandbox theme render."""
+    has_500_or_fatal = False
     for rev in revisions.values():
         if not isinstance(rev, dict):
             continue
@@ -309,10 +336,13 @@ def _classify_theme_render(
                 continue
             if vp.get("theme_marker") == "azom-plugin-host" and slug != "azom-plugin-host":
                 return False, "sandbox_not_representative"
-    if synthetic_parent:
-        work_errors = "\n".join(str(line) for line in (php_errors.get("work") or []))
-        if "Call to undefined function" in work_errors:
-            return False, "sandbox_not_representative"
+            if int(vp.get("http_status") or 0) >= 500 or bool(vp.get("fatal_markers")):
+                has_500_or_fatal = True
+    work_errors = "\n".join(str(line) for line in (php_errors.get("work") or []))
+    base_errors = "\n".join(str(line) for line in (php_errors.get("base") or []))
+    combined_errors = f"{work_errors}\n{base_errors}"
+    if "Call to undefined function" in combined_errors and (synthetic_parent or has_500_or_fatal):
+        return False, "sandbox_not_representative"
     return True, None
 
 

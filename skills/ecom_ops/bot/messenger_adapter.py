@@ -178,6 +178,20 @@ def _extract_image_urls(msg: dict[str, Any]) -> tuple[str, ...]:
     return tuple(urls)
 
 
+def _event_mid(messaging: dict[str, Any], kind: str) -> str | None:
+    """Some postbacks lack a mid. Only deduplicate timestamped deliveries."""
+    event = messaging[kind]
+    mid = str(event.get("mid") or "").strip()
+    if mid:
+        return mid
+    timestamp = str(messaging.get("timestamp") or "").strip()
+    if not timestamp.isdecimal():
+        return None
+    identity = [messaging["sender"], messaging.get("recipient"), timestamp, kind, event]
+    encoded = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return "fallback:" + hashlib.sha256(encoded).hexdigest()
+
+
 def parse_webhook_payload(payload: dict[str, Any]) -> list[InboundEvent]:
     """Extract text, quick_reply, image attachment, and postback events."""
     events: list[InboundEvent] = []
@@ -190,6 +204,8 @@ def parse_webhook_payload(payload: dict[str, Any]) -> list[InboundEvent]:
             if not isinstance(messaging, dict):
                 continue
             sender = messaging.get("sender") or {}
+            if not isinstance(sender, dict):
+                continue
             peer = str(sender.get("id") or "").strip()
             if not peer:
                 continue
@@ -197,7 +213,7 @@ def parse_webhook_payload(payload: dict[str, Any]) -> list[InboundEvent]:
                 msg = messaging["message"]
                 if msg.get("is_echo"):
                     continue
-                mid = str(msg.get("mid") or "") or None
+                mid = _event_mid(messaging, "message")
                 qr = msg.get("quick_reply")
                 if isinstance(qr, dict) and qr.get("payload"):
                     qr_payload = str(qr["payload"])
@@ -233,7 +249,7 @@ def parse_webhook_payload(payload: dict[str, Any]) -> list[InboundEvent]:
                         InboundEvent(
                             peer_id=peer,
                             postback=pb_str,
-                            mid=str(pb.get("mid") or "") or None,
+                            mid=_event_mid(messaging, "postback"),
                             kind="callback",
                             payload=pb_str,
                         )
@@ -774,7 +790,7 @@ def send_messenger_message(
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
             raw = resp.read(_MAX_GRAPH_RESPONSE_BYTES).decode("utf-8", errors="replace")
-            return json.loads(raw) if raw else {"ok": True}
+            return json.loads(raw) if raw else {"ok": False, "error": "reply_unconfirmed"}
     except urllib.error.HTTPError as exc:
         return _graph_http_failure(exc, "send")
     except Exception as exc:
@@ -843,7 +859,7 @@ def send_messenger_image(
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
             raw = resp.read(_MAX_GRAPH_RESPONSE_BYTES).decode("utf-8", errors="replace")
-            return json.loads(raw) if raw else {"ok": True}
+            return json.loads(raw) if raw else {"ok": False, "error": "reply_unconfirmed"}
     except urllib.error.HTTPError as exc:
         return _graph_http_failure(exc, "image send")
     except Exception as exc:

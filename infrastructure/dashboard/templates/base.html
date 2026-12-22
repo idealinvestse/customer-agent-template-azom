@@ -143,6 +143,20 @@
             {{ icon('globe', 'sm') }}
             <span data-nav-label>Webbplatser</span>
           </a>
+          <a href="/ops/missions" class="az-nav-link {{ 'az-nav-link-active' if path.startswith('/ops/missions') else '' }}"{% if path.startswith('/ops/missions') %} aria-current="page"{% endif %}>
+            {{ icon('clipboard-list', 'sm') }}
+            <span data-nav-label>Uppdrag</span>
+          </a>
+          <a href="/ops/sessions" class="az-nav-link {{ 'az-nav-link-active' if path.startswith('/ops/sessions') else '' }}"{% if path.startswith('/ops/sessions') %} aria-current="page"{% endif %}>
+            {{ icon('message-square', 'sm') }}
+            <span data-nav-label>Agentsessioner</span>
+          </a>
+          {% if project_shortcut %}
+          <a href="{{ project_shortcut }}" class="az-nav-link" title="Förbered ett projektuppdrag med områden från den här vyn">
+            {{ icon('plus', 'sm') }}
+            <span data-nav-label>Nytt projektteam</span>
+          </a>
+          {% endif %}
           <a href="/shop-intel" class="az-nav-link {{ 'az-nav-link-active' if path.startswith('/shop-intel') else '' }}"{% if path.startswith('/shop-intel') %} aria-current="page"{% endif %}>
             {{ icon('store', 'sm') }}
             <span data-nav-label>Butiksanalys</span>

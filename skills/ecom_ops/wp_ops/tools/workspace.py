@@ -1596,6 +1596,7 @@ def handle_workspace_apply_changes(tools: Any, ctx: ToolContext, arguments: dict
             },
             "path_prefix": {"type": "string", "description": "Valfritt relativt sökvägsprefix för att begränsa filer."},
             "dry_run": {"type": "boolean", "description": "Om true simuleras ändringarna utan att skriva till arbetsytan."},
+            "include_parent": {"type": "boolean", "description": "Om true på ett barntema hämtas matchande föräldratemafiler in automatiskt och uppdateras i samma steg."},
         },
         "required": ["plan_id", "find", "replace"],
         "additionalProperties": False,
@@ -1622,6 +1623,9 @@ def handle_workspace_bulk_replace(tools: Any, ctx: ToolContext, arguments: dict[
     dry_run = arguments.get("dry_run", False)
     if type(dry_run) is not bool:
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+    include_parent = arguments.get("include_parent", False)
+    if type(include_parent) is not bool:
+        return ToolOutput(error_payload("InvalidToolArguments"), site_id)
     extensions = arguments.get("extensions")
     if "extensions" in arguments and (
         not isinstance(extensions, list)
@@ -1646,11 +1650,17 @@ def handle_workspace_bulk_replace(tools: Any, ctx: ToolContext, arguments: dict[
         extensions=extensions,
         path_prefix=path_prefix,
         dry_run=dry_run,
+        include_parent=include_parent,
     )
     out = tools._file_result(res, site_id)
-    if res.ok and isinstance(res.data, dict) and isinstance(res.data.get("files"), list):
+    if res.ok and isinstance(res.data, dict):
         data = dict(out.data)
-        data["files"] = res.data["files"]
+        if isinstance(res.data.get("files"), list):
+            data["files"] = res.data["files"]
+        if isinstance(res.data.get("copied_from_parent"), list):
+            data["copied_from_parent"] = res.data["copied_from_parent"]
+        if res.data.get("parent_slug"):
+            data["parent_slug"] = res.data["parent_slug"]
         return ToolOutput(data, site_id=out.site_id)
     return out
 
@@ -1770,9 +1780,15 @@ def handle_workspace_theme_json(tools: Any, ctx: ToolContext, arguments: dict[st
         "properties": {
             "site_id": {"type": "string", "description": "Registrerat sajt-ID (valfritt om sticky site_id finns)."},
             "plan_id": {"type": "string", "description": "Arbetsyte-ID på formatet 'wr-<12 hextecken>'."},
-            "path": {"type": "string", "description": "Relativ filsökväg i föräldratemat att kopiera till arbetsytan."},
+            "path": {"type": "string", "description": "Relativ filsökväg i föräldratemat att kopiera till arbetsytan (krävs om paths utelämnas)."},
+            "paths": {
+                "type": "array",
+                "items": {"type": "string"},
+                "maxItems": 30,
+                "description": "Valfri lista med upp till 30 relativa filsökvägar att kopiera från föräldratemat i ett anrop.",
+            },
         },
-        "required": ["plan_id", "path"],
+        "required": ["plan_id"],
         "additionalProperties": False,
     },
     outcome=status_outcome("arbetsyta"),
@@ -1790,17 +1806,37 @@ def handle_workspace_copy_from_parent(
     site_id = str(ctx.site_id)
     plan_id = str(arguments["plan_id"])
     rel_path = arguments.get("path")
-    if not isinstance(rel_path, str) or not rel_path or FILE_PATH_RE.fullmatch(rel_path) is None:
+    raw_paths = arguments.get("paths")
+    has_paths = raw_paths is not None
+    if has_paths:
+        if (
+            not isinstance(raw_paths, list)
+            or not raw_paths
+            or len(raw_paths) > 30
+            or any(not isinstance(p, str) or not p or FILE_PATH_RE.fullmatch(p) is None for p in raw_paths)
+        ):
+            return ToolOutput(error_payload("InvalidFileTarget"), site_id)
+    if rel_path is not None and (not isinstance(rel_path, str) or not rel_path or FILE_PATH_RE.fullmatch(rel_path) is None):
+        return ToolOutput(error_payload("InvalidFileTarget"), site_id)
+    if rel_path is None and not has_paths:
         return ToolOutput(error_payload("InvalidFileTarget"), site_id)
     parent = workspace_parent_slug(tools, site_id, plan_id, actor=ctx.actor)
-    res = ops.copy_from_parent(site_id, plan_id, rel_path, actor=ctx.actor, parent_slug=parent)
+    res = ops.copy_from_parent(
+        site_id,
+        plan_id,
+        str(rel_path or ""),
+        actor=ctx.actor,
+        parent_slug=parent,
+        paths=[str(p) for p in raw_paths] if has_paths else None,
+    )
     out = tools._file_result(res, site_id)
     if res.ok:
         data = dict(out.data)
         data["workspace_files"] = workspace_file_list(tools.service.data_dir, site_id, plan_id)
+        copied_list = data.get("copied_paths") or ([rel_path] if rel_path else [])
         data["hint"] = (
-            f"Filen '{rel_path}' finns nu i arbetsytans work/ "
-            "och är redo att patchas direkt med wp_workspace_patch_file (du behöver inte läsa om den om du redan har utdraget)."
+            f"{len(copied_list)} fil(er) finns nu i arbetsytans work/ "
+            "och är redo att patchas direkt med wp_workspace_patch_file / wp_workspace_apply_changes / wp_workspace_bulk_replace."
         )
         return ToolOutput(data, site_id=out.site_id)
     if out.data.get("error_class") == "FileMissing":
@@ -1808,8 +1844,9 @@ def handle_workspace_copy_from_parent(
         if parent:
             data["parent_theme_slug"] = parent
         data["recovery_tool"] = "wp_search_component"
+        missing_target = rel_path or (raw_paths[0] if raw_paths else "")
         data["hint"] = (
-            f"Filen '{rel_path}' hittades inte i föräldratemat"
+            f"Filen '{missing_target}' hittades inte i föräldratemat"
             + (f" '{parent}'" if parent else "")
             + ". Använd wp_search_component eller wp_list_component_tree på föräldratemat för att hitta rätt sökväg."
         )
@@ -2101,7 +2138,25 @@ def handle_workspace_static_checks(tools: Any, ctx: ToolContext, arguments: dict
         allowed_exts=CODE_INDEX_EXTENSIONS,
         site_obj=site_obj,
     )
-    report = run_static_checks(files_dict)
+    baseline_files: dict[str, str] = {}
+    try:
+        from ecom_ops.wp_ops.review.workspace_io import iter_files as _iter_ws_files
+        from ecom_ops.wp_ops.review.workspace_io import workspace_root as _ws_root
+
+        ws_root = _ws_root(tools.service.data_dir, site_id, plan_id)
+        for folder_name in ("base", "origin"):
+            folder = ws_root / folder_name
+            if folder.is_dir():
+                for rel_b, raw_b in _iter_ws_files(folder):
+                    if b"\x00" not in raw_b and len(raw_b) <= 65536:
+                        baseline_files[rel_b] = raw_b.decode("utf-8", errors="replace")
+    except Exception:
+        baseline_files = {}
+    report = run_static_checks(
+        files_dict,
+        baseline_files=baseline_files or None,
+        fail_on_medium=False,
+    )
     findings: list[dict[str, Any]] = []
     for item in report.get("findings") or []:
         if not isinstance(item, dict):

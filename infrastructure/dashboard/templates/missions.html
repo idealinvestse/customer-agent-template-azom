@@ -1,0 +1,116 @@
+{% extends "base.html" %}
+{% import "_ui.html" as ui %}
+{% import "_mission_ui.html" as m %}
+{% from "_icons.html" import icon %}
+{% block title %}Uppdrag · Azom{% endblock %}
+{% block page_subtitle %}Projekt och webbplatser{% endblock %}
+{% block content %}
+  {% call ui.page_header("Uppdrag", "Kör kontroller eller låt ett agentteam granska flera delar av verksamheten.") %}
+    <a class="az-btn-secondary az-btn-sm" href="{{ url_for('agent_sessions.index') }}">{{ icon('message-square') }} Agentsessioner</a>
+    {% if sites %}<a class="az-btn-secondary az-btn-sm" href="{{ url_for('wp_sites') }}">{{ icon('globe','sm') }} Webbplatser</a>{% endif %}
+  {% endcall %}
+  <div class="grid items-start gap-5 xl:grid-cols-2">
+    <section class="az-card" aria-labelledby="create-heading">
+      {% call ui.card_header("Nytt uppdrag", heading_id="create-heading") %}
+        {{ m.mode(mock) }}
+      {% endcall %}
+      <nav class="az-tabs mb-4" aria-label="Uppdragets omfattning">
+        {% for is_project, label in [(false, 'Webbplats'), (true, 'Projekt')] %}
+          <a class="az-tab{% if is_project == project %} az-tab-active{% endif %}"
+             href="{{ url_for('missions.index', project=1 if is_project else none, team=1 if team else none) }}"
+             {% if is_project == project %}aria-current="page"{% endif %}>{{ label }}</a>
+        {% endfor %}
+      </nav>
+      {% if project or sites %}
+      <form class="space-y-5" method="post" action="{{ url_for('missions.plan') }}" data-mission-form>
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+        {% if project %}
+          <input type="hidden" name="project" value="1">
+          <p class="text-sm text-mist-300">Välj områden från hela projektet.{% if sites %} Om du lägger till en webbplats kan du även välja butikskontroller.{% endif %}</p>
+        {% endif %}
+        {% if sites %}
+        <div>
+          <label class="az-label" for="mission-site">{{ 'Webbplats (valfri)' if project else 'Webbplats' }}</label>
+          <select class="az-select" id="mission-site" name="site_id"{% if project %} data-project-site{% else %} required{% endif %}>
+            <option value=""{% if not project %} disabled{% endif %}{% if not site %} selected{% endif %}>{{ 'Utan webbplats' if project else 'Välj webbplats' }}</option>
+            {% for key, label in sites.items() %}
+              <option value="{{ key }}"{% if site == key %} selected{% endif %}>{{ label }} · {{ key }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        {% endif %}
+        <fieldset>
+          <legend class="az-label">Arbetssätt</legend>
+          <div class="grid gap-2 sm:grid-cols-2">
+            {% for value, label, hint in [
+              ('0', 'Fasta kontroller', 'Kör alla valda kontroller utan modellanrop.'),
+              ('1', 'Agentteam', 'En planerare fördelar arbetet. Specialister samlar underlag för granskning.')
+            ] %}
+              <label class="flex cursor-pointer items-start gap-2.5 rounded-lg border border-ink-700 bg-ink-900/50 px-3 py-3 hover:border-steel-500 has-checked:border-steel-400 has-checked:bg-steel-500/10">
+                <input type="radio" class="mt-1 shrink-0 accent-steel-400" name="team" value="{{ value }}"
+                       {% if (value == '1') == team %} checked{% endif %}>
+                <span class="space-y-1">
+                  <span class="block text-sm font-semibold text-mist-100">{{ label }}</span>
+                  <span class="block text-xs text-mist-300">{{ hint }}</span>
+                </span>
+              </label>
+            {% endfor %}
+          </div>
+        </fieldset>
+        <div data-team-options class="space-y-3">
+          {{ m.goal_field('mission-goal', 'Teamets mål', goal, project=project) }}
+          {% if mock %}
+            {{ ui.info_callout("info", "Simulerat team", "Du får testa hur agenter delar upp och granskar arbetet. Inga modell- eller webbplatsanrop görs.") }}
+          {% else %}
+            <p class="az-muted">Teamet får använda kontroller inom urvalet och deras förkrav. Målet och underlaget kan skickas till de konfigurerade modellerna. Modellanrop kan medföra kostnader.</p>
+          {% endif %}
+          <label class="flex cursor-pointer items-start gap-2.5 text-sm text-mist-200">
+            <input type="checkbox" class="az-checkbox mt-1 shrink-0" name="auto" value="1"{% if auto %} checked{% endif %}>
+            <span>Låt planeraren välja fritt bland alla kontrollområden utifrån målet</span>
+          </label>
+        </div>
+        {{ m.choose(groups, selected_groups, site_groups, presets) }}
+        <p class="az-muted">Granska planen före start. Kontrollerna läser information. Ingen ändring eller leverans sker automatiskt.</p>
+        <button type="submit" class="az-btn-primary" data-busy-label="Förbereder…">Visa plan {{ icon('arrow-right', 'sm') }}</button>
+      </form>
+      {% else %}
+        {{ ui.info_callout("warn", "Ingen webbplats tillgänglig", "Välj Projekt för att arbeta utan webbplats.") }}
+      {% endif %}
+    </section>
+    <section class="az-card" aria-labelledby="recent-heading">
+      {% call ui.card_header("Mina senaste uppdrag", "Tider visas i UTC.", heading_id="recent-heading") %}
+        <a class="az-btn-ghost az-btn-sm" href="{{ url_for('missions.index', site=site, project=1 if project else none) }}">{{ icon('refresh', 'sm') }} Uppdatera</a>
+      {% endcall %}
+      {% if missions %}
+        <ol class="divide-y divide-ink-700/80">
+          {% for item in missions %}
+            <li>
+              <a class="group block space-y-1.5 rounded-lg py-3 hover:bg-ink-800/60" href="{{ url_for('missions.detail', mission_id=item.id) }}">
+                <span class="flex flex-wrap items-center justify-between gap-2">
+                  <span class="flex flex-wrap items-center gap-2 font-semibold group-hover:text-steel-200">
+                    {{ m.target(item) }} {{ m.mode(item.mode == 'mock') }}
+                    {% if item.team %}{{ ui.status_badge('info', 'Agentteam') }}{% endif %}
+                    {% if item.origin %}{{ ui.status_badge('neutral', 'Variant') }}{% endif %}
+                  </span>
+                  {{ m.state(item.status) }}
+                </span>
+                {% if item.team %}<span class="block break-words text-sm text-mist-100">{{ item.goal }}</span>{% endif %}
+                <span class="block text-sm text-mist-300">{{ item.summary }}</span>
+                <span class="flex flex-wrap items-center gap-x-3 text-xs text-mist-400">
+                  <time datetime="{{ item.updated_at }}">{{ item.updated_at|fmt_dt }}</time>
+                  <span class="font-mono">{{ item.id }}</span>
+                  <span class="ml-auto text-steel-300">{{ icon('arrow-right','sm') }}</span>
+                </span>
+              </a>
+            </li>
+          {% endfor %}
+        </ol>
+      {% else %}
+        {{ ui.empty_state("Inga uppdrag ännu", "När du startar en granskning kan du följa varje kontroll här.", icon_name="clipboard-list") }}
+      {% endif %}
+    </section>
+  </div>
+{% endblock %}
+{% block scripts %}
+  <script defer src="{{ url_for('static', filename='js/missions.js') }}"></script>
+{% endblock %}

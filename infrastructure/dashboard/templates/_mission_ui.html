@@ -1,0 +1,227 @@
+{% import "_ui.html" as ui %}
+
+{% macro state(status) %}
+  {% set names = {
+    'queued': 'I kö', 'running': 'Pågår', 'paused': 'Pausat', 'cancelled': 'Avbrutet',
+    'completed': 'Klart', 'partial': 'Delvis klart', 'failed': 'Misslyckades',
+    'pending': 'Väntar', 'blocked': 'Blockerat', 'succeeded': 'Genomfört'
+  } %}
+  {{ ui.status_badge('ok' if status == 'succeeded' else status, names.get(status, 'Okänt')) }}
+{% endmacro %}
+
+{% macro mode(mock) %}
+  {{ ui.status_badge('neutral' if mock else 'info', 'Testdata' if mock else 'Live') }}
+{% endmacro %}
+
+{% macro target(mission) -%}
+  {%- if mission.project -%}
+    Projekt{% if mission.site_id %} · {{ mission.site_id }}{% endif %}
+  {%- else -%}
+    {{ mission.site_id }}
+  {%- endif -%}
+{%- endmacro %}
+
+{% macro goal_field(id, label, value='', required=False, project=False, revision=False) %}
+  <div>
+    <label class="az-label" for="{{ id }}">{{ label }}</label>
+    <input type="text" class="az-input" name="goal" id="{{ id }}" value="{{ value }}"
+           minlength="3" maxlength="240" autocomplete="off" aria-describedby="{{ id }}-hint"
+           placeholder="{{ 'Förtydliga hur åtgärden ska följas upp' if revision else ('Prioritera risker inom support och drift' if project else 'Vilka risker finns inför en uppdatering?') }}"{% if required %} required{% endif %}>
+    <p class="az-muted mt-1 text-xs" id="{{ id }}-hint">3–240 tecken. Använd bara offentlig information. Utelämna kunduppgifter, hemligheter och länkar.</p>
+  </div>
+{% endmacro %}
+
+{% macro collaboration(stats) %}
+  <section class="az-card space-y-4" aria-labelledby="team-heading">
+    {{ ui.card_header('Modellsamarbete', heading_id='team-heading') }}
+    {% if stats.simulation %}
+      <p class="az-muted text-xs">Modellnamn och anrop är simulerade.</p>
+    {% elif stats.diverse %}
+      {{ ui.status_badge('info', 'Flera modeller medverkade') }}
+    {% endif %}
+    <div class="text-sm text-mist-300">
+      <div class="mb-1.5 flex flex-wrap items-baseline justify-between gap-2">
+        <label for="team-meter">{{ 'Simulerade anrop' if stats.simulation else 'Modellanrop' }}</label>
+        <span class="font-mono text-mist-100">{{ stats.calls }} av {{ stats.limit }}</span>
+      </div>
+      <progress class="az-progress" id="team-meter" value="{{ stats.calls }}" max="{{ stats.limit }}">{{ stats.calls }}/{{ stats.limit }}</progress>
+    </div>
+    <dl class="space-y-2 text-sm text-mist-300">
+      <div class="flex flex-wrap justify-between gap-2">
+        <dt>Omarbetningar</dt>
+        <dd class="font-mono text-mist-100">{{ stats.revisions }}</dd>
+      </div>
+      {% if stats.get('exchanges', 0) %}
+        <div class="flex flex-wrap justify-between gap-2">
+          <dt>Mottagna specialistsvar</dt>
+          <dd class="font-mono text-mist-100">{{ stats.exchanges }}</dd>
+        </div>
+      {% endif %}
+      {% if stats.corrections %}
+        <div class="flex flex-wrap justify-between gap-2">
+          <dt>Dina ändringsönskemål</dt>
+          <dd class="font-mono text-mist-100">{{ stats.corrections }}</dd>
+        </div>
+      {% endif %}
+      {% if stats.investigations %}
+        <div class="flex flex-wrap justify-between gap-2">
+          <dt>Kompletterande granskningar</dt>
+          <dd class="font-mono text-mist-100">{{ stats.investigations }}</dd>
+        </div>
+      {% endif %}
+      {% if stats.steers %}
+        <div class="flex flex-wrap justify-between gap-2">
+          <dt>Ändrade mål</dt>
+          <dd class="font-mono text-mist-100">{{ stats.steers }}</dd>
+        </div>
+      {% endif %}
+      <div class="flex flex-wrap justify-between gap-2">
+        <dt>Registrerad kostnad</dt>
+        <dd class="font-mono text-mist-100">{{ '%.4f' | format(stats.cost_usd) | replace('.', ',') }} USD</dd>
+      </div>
+      {% if stats.models %}
+        <div class="space-y-1.5 border-t border-ink-700 pt-3">
+          <dt>{{ 'Simulerade modeller' if stats.simulation else 'Använda modeller' }}</dt>
+          <dd>
+            <ul class="space-y-1">
+              {% for model in stats.models %}<li class="break-all font-mono text-xs text-mist-100">{{ model }}</li>{% endfor %}
+            </ul>
+          </dd>
+        </div>
+      {% endif %}
+    </dl>
+  </section>
+{% endmacro %}
+
+{% macro checkboxes(groups, selected) %}
+  <div class="grid gap-2 sm:grid-cols-2">
+    {% for key, label in groups.items() %}
+      <label class="flex cursor-pointer items-center gap-2.5 rounded-lg border border-ink-700 bg-ink-900/50 px-3 py-2.5 text-sm text-mist-200 hover:border-steel-500">
+        <input type="checkbox" class="az-checkbox" name="groups" value="{{ key }}"{% if key in selected %} checked{% endif %}>
+        {{ label }}
+      </label>
+    {% endfor %}
+  </div>
+{% endmacro %}
+
+{% macro choose(groups, selected=(), site_groups={}, presets={}) %}
+  <fieldset data-mission-areas>
+    <legend class="az-label">Kontrollområden</legend>
+    {% if site_groups or groups|length > 6 %}
+      <div data-area-controls hidden>
+        {% if presets %}
+          <div class="mb-2 flex flex-wrap items-center gap-2" role="group" aria-label="Snabbval">
+            <span class="az-muted text-xs">Snabbval</span>
+            {% for label, keys in presets.items() %}
+              <button type="button" class="az-pill" data-select-areas="{{ keys }}">{{ label }}</button>
+            {% endfor %}
+          </div>
+        {% endif %}
+        <div class="mb-2 flex flex-wrap items-center gap-2">
+          <button type="button" class="az-btn-secondary az-btn-sm" data-select-areas="all">Välj alla</button>
+          <button type="button" class="az-btn-ghost az-btn-sm" data-select-areas="none">Rensa urval</button>
+          <span data-area-count class="az-muted text-xs" role="status"></span>
+        </div>
+      </div>
+    {% endif %}
+    {{ checkboxes(groups, selected) }}
+    {% if site_groups %}
+      <fieldset class="mt-4" data-site-areas>
+        <legend class="az-label">Butikskontroller för vald webbplats</legend>
+        {{ checkboxes(site_groups, selected) }}
+      </fieldset>
+    {% endif %}
+  </fieldset>
+{% endmacro %}
+
+{% macro steps(tasks, preview=False) %}
+  {% set labels = {} %}
+  {% for task in tasks %}{% set _ = labels.update({task.id: task.label}) %}{% endfor %}
+  {% set levels = {'warning':'Varning', 'critical':'Kritiskt', 'unknown':'Saknar underlag', 'info':'Information', 'ok':'Utan anmärkning'} %}
+  {% set roles = {'coder':'Kodagent', 'planner':'Planerare', 'specialist':'Specialist', 'reviewer':'Granskare', 'synthesizer':'Sammanställare'} %}
+  {% set errors = {
+    'auth':'inloggning', 'config':'inställningar', 'rate_limit':'anropsgräns',
+    'unavailable':'otillgänglig tjänst', 'invalid_schema':'ogiltigt svar',
+    'model_not_distinct':'separat modell saknas', 'budget_exhausted':'budgeten är slut',
+    'timeout':'tidsgräns'
+  } %}
+  <ol class="divide-y divide-ink-700/80">
+    {% for task in tasks %}
+      {% set exchange = task.role == 'specialist' and task.respondent_id %}
+      <li class="flex scroll-mt-20 gap-3 py-4 first:pt-0 last:pb-0 target:bg-steel-500/10" id="step-{{ task.id }}">
+        <span class="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-ink-700 font-mono text-xs font-semibold text-mist-200" aria-hidden="true">{{ '%02d'|format(loop.index) }}</span>
+        <div class="min-w-0 flex-1 space-y-1">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="min-w-0 break-words font-semibold text-mist-100">{{ task.label }}</h3>
+            {% if not preview %}
+              {% if task.status == 'succeeded' and task.role not in roles %}
+                {{ ui.status_badge(task.level, levels.get(task.level, 'Genomfört'), show_icon=True) }}
+              {% else %}
+                {{ state(task.status) }}
+              {% endif %}
+            {% endif %}
+          </div>
+          {% if task.role in roles %}
+            <div class="flex flex-wrap items-center gap-2 text-xs">
+              {{ ui.status_badge('info', roles[task.role]) }}
+              {% if task.model %}<span class="break-all font-mono text-mist-200">{{ task.model }}</span>{% endif %}
+              {% if task.route %}<span class="break-all text-mist-400">via {{ task.route }}</span>{% endif %}
+            </div>
+            {% if exchange %}
+              <p class="break-words text-sm text-mist-300">
+                <a class="text-steel-300 underline underline-offset-2" href="#step-{{ task.parent_id }}">{{ labels.get(task.parent_id, 'Frågeställaren') }}</a>
+                frågade
+                <a class="text-steel-300 underline underline-offset-2" href="#step-{{ task.respondent_id }}">{{ labels.get(task.respondent_id, 'en annan specialist') }}</a>
+                {% if task.assigned %}om {{ labels.get(task.assigned[0], task.assigned[0]) }}{% endif %}
+              </p>
+            {% elif task.objective and task.objective != task.label %}
+              <p class="break-words text-sm text-mist-300">{{ task.objective }}</p>
+            {% endif %}
+            {% if task.failed_routes %}
+              <p class="break-words text-xs text-warn">
+                Misslyckade modellförsök · {% for code in task.failed_routes %}{{ errors.get(code, 'okänt fel') }}{% if not loop.last %}, {% endif %}{% endfor %}
+              </p>
+            {% endif %}
+          {% endif %}
+          {% if task.assigned and not exchange %}
+            <p class="break-words text-xs text-mist-300">Tilldelade kontroller ·
+              {% for ref in task.assigned %}{{ labels.get(ref, ref) }}{% if not loop.last %}, {% endif %}{% endfor %}
+            </p>
+          {% endif %}
+          {% if task.summary and not exchange %}<p class="break-words text-sm text-mist-200">{{ task.summary }}</p>{% endif %}
+          {% if task.evidence %}
+            <p class="break-words text-xs text-mist-300">
+              Underlag ·
+              {% for ref in task.evidence %}
+                {% if ref in labels %}<a class="text-steel-300 underline underline-offset-2" href="#step-{{ ref }}">{{ labels[ref] }}</a>{% else %}{{ ref }}{% endif %}{% if not loop.last %}, {% endif %}
+              {% endfor %}
+            </p>
+          {% endif %}
+          <p class="az-muted break-words text-xs">
+            {% set delegated = not exchange and task.parent_id in labels %}
+            {% set dependencies = [] if exchange else task.depends_on | reject('equalto', task.parent_id) | list %}
+            {% if delegated %}
+              Delegerat av <a class="text-steel-300 underline underline-offset-2" href="#step-{{ task.parent_id }}">{{ labels[task.parent_id] }}</a>
+            {% endif %}
+            {% if dependencies %}
+              {% if delegated %} · {% endif %}Kräver
+              {% for dep in dependencies %}<a class="text-steel-300 underline underline-offset-2" href="#step-{{ dep }}">{{ labels.get(dep, dep) }}</a>{% if not loop.last %}, {% endif %}{% endfor %}
+            {% elif exchange %}
+              {{ 'Svar mottaget' if task.status == 'succeeded' else 'Specialistfråga' }}
+            {% elif not delegated %}
+              {{ 'Eget uppdrag' if task.role in roles else 'Oberoende kontroll' }}
+            {% endif %}
+            {% if task.turns %} · {{ task.turns }} modellsteg{% endif %}
+            {% if task.calls %} · {{ task.calls }} anrop{% endif %}
+            {% if task.cost_usd %} · {{ '%.4f' | format(task.cost_usd) | replace('.', ',') }} USD{% endif %}
+            {% if task.attempts %} · Försök {{ task.attempts }}{% endif %}
+            {% if task.elapsed_ms %} · {{ task.elapsed_ms }} ms{% endif %}
+          </p>
+          {% if task.role not in roles or task.code %}
+            <p class="break-all font-mono text-xs text-mist-400">{% if task.role not in roles %}{{ task.tool }}{% endif %}{% if task.code and task.status == 'failed' %}{% if task.role not in roles %} · {% endif %}{{ task.code }}{% endif %}</p>
+          {% endif %}
+        </div>
+      </li>
+    {% endfor %}
+  </ol>
+{% endmacro %}

@@ -18,7 +18,7 @@ import pytest
 from ecom_ops.integrations.wp_browser_smoke import find_browser_binary, run_vertical_theme_render
 from ecom_ops.integrations.wp_local_runtime import runtime_dir_from_env
 from ecom_ops.integrations.wp_runtime_fetch import check_runtime
-from ecom_ops.wp_ops.review_checks import PROFILE, PROFILE_VERSION, requirements
+from ecom_ops.wp_ops.review_checks import PROFILE, PROFILE_VERSION, requirements, suite_status
 from ecom_ops.wp_ops.review_plan import ReviewPlans
 from ecom_ops.wp_ops.review_workspace import VerifiedTheme, workspace_root
 
@@ -185,14 +185,27 @@ def test_local_wordpress_vertical_theme_render_base_work_desktop_mobile(
     assert by_job["browser_smoke"]["status"] == "passed" and by_job["browser_smoke"]["executed"] is True
     assert by_job["egress_probe"]["status"] == "passed" and by_job["egress_probe"]["executed"] is True
     assert by_job["wpcs_php"]["status"] == "unavailable" and by_job["wpcs_php"]["executed"] is False
-    assert result["status"] == "checks_incomplete"
+    files = [
+        (p.relative_to(root / "work").as_posix(), p.read_text(encoding="utf-8"))
+        for p in sorted((root / "work").rglob("*"))
+        if p.is_file()
+    ]
+    expected_policy = requirements("theme", files, plan["risk"])
+    assert expected_policy["php_lint"] == "required"
+    assert expected_policy["wpcs_php"] == "optional"
+    assert result["status"] == "tests_passed"
+
+    # Check the gate against this same run's evidence. Missing required proof
+    # must block. An optional check that actually failed must also block.
+    no_lint = [row for row in result["checks"] if row["job"] != "php_lint"]
+    assert suite_status("theme", files, plan["risk"], no_lint) == "checks_incomplete"
+    failed_wpcs = [
+        dict(row, status="failed", executed=True, exit_code=1) if row["job"] == "wpcs_php" else row
+        for row in result["checks"]
+    ]
+    assert suite_status("theme", files, plan["risk"], failed_wpcs) == "tests_failed"
 
     binding = result["binding"]
-    expected_policy = requirements(
-        "theme",
-        [(p.relative_to(root / "work").as_posix(), p.read_text(encoding="utf-8")) for p in sorted((root / "work").rglob("*")) if p.is_file()],
-        plan["risk"],
-    )
     assert binding["site_id"] == "mock-staging"
     assert binding["plan_id"] == plan_id
     assert binding["base_sha256"] == plan["base_sha256"]

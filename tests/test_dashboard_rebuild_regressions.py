@@ -890,4 +890,25 @@ def test_seo_safe_service_call_does_not_swallow_access_denied(rebuild_env, monke
 def test_dashboard_route_count_preserved(rebuild_env):
     app = rebuild_env["app"]
     rules = [r for r in app.url_map.iter_rules() if r.endpoint != "static"]
-    assert len(rules) == 169
+    assert len(rules) == 183
+    assert {
+        (rule.rule, method)
+        for rule in rules
+        if rule.endpoint.startswith(("missions.", "agent_sessions."))
+        for method in rule.methods - {"HEAD", "OPTIONS"}
+    } == {
+        ("/ops/missions", "GET"),
+        ("/ops/missions/plan", "POST"),
+        ("/ops/missions/start", "POST"),
+        ("/ops/missions/<mission_id>", "GET"),
+        ("/ops/missions/<mission_id>/<action>", "POST"),
+        ("/ops/missions/<mission_id>/review/<int:version>", "GET"),
+        ("/ops/missions/<mission_id>/review/<int:version>/<action>", "POST"),
+        ("/ops/sessions", "GET"),
+        ("/ops/sessions/start", "POST"),
+        ("/ops/sessions/<session_id>", "GET"),
+        ("/ops/sessions/<session_id>/diff", "GET"),
+        ("/ops/sessions/<session_id>/files", "POST"),
+        ("/ops/sessions/images/<mission_id>/<slot>.png", "GET"),
+        ("/ops/sessions/<session_id>/<action>", "POST"),
+    }

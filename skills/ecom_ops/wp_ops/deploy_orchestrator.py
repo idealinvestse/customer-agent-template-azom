@@ -11,11 +11,13 @@ from __future__ import annotations
 import contextlib
 import inspect
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
 from ecom_ops.audit import log_action
 from ecom_ops.integrations.wp.bridge_client import (
+    BridgeError,
     WpBridgeClient,
     bridge_client_for_site,
     bridge_enabled,
@@ -89,7 +91,31 @@ def _apply_files_with_compat(
         kwargs["dry_run"] = dry_run
     if has_varkw or "canary_paths" in params:
         kwargs["canary_paths"] = list(canary_paths)
-    return client_obj.apply_files(**kwargs)
+    try:
+        return client_obj.apply_files(**kwargs)
+    except BridgeError as exc:
+        # /apply reports a failed canary over HTTP 500 even when the Bridge
+        # restored every file. Keep the deploy failed and record the reversion
+        # through the same ledger path as a structured failure response.
+        reply = exc.bridge_response
+        if (
+            dry_run
+            or exc.status != 500
+            or exc.error_code != "canary_probe_failed"
+            or not isinstance(reply, dict)
+            or reply.get("error_code") != "canary_probe_failed"
+            or reply.get("ok") is not False
+            or reply.get("auto_reverted") is not True
+            or reply.get("rollback_errors", []) != []
+        ):
+            raise
+        return {
+            "ok": False,
+            "error_code": "canary_probe_failed",
+            "http_status": exc.status,
+            "auto_reverted": True,
+            "error": "Hälsokontrollen misslyckades. Bridge återställde filerna automatiskt.",
+        }
 
 
 def _supports_apply_dry_run(client_obj: Any) -> bool:
@@ -349,19 +375,20 @@ class DeployOrchestrator:
                     partial_block = _promotion_partial_block(plan, plan_id=plan_id, site_id=site.id)
                     if partial_block is not None:
                         return partial_block
-                    work_dir = root / "work"
-                    if (work_dir / "page_draft.json").is_file() or (work_dir / "product_edits.json").is_file():
-                        return fail_result(
-                            "MultiArtifactPromotionRequired",
-                            (
-                                "Arbetsytan innehåller sidutkast eller produktändringar utöver kodfiler. "
-                                "Använd 4-stegs promovering (wp promote eller Dashboard 'Promovera till produktion')."
-                            ),
-                            executed=False,
-                            plan_id=plan_id,
-                            site_id=site.id,
-                        )
-                if site.environment == "production" and not is_mock_mode():
+                    if staging_first_required():
+                        work_dir = root / "work"
+                        if (work_dir / "page_draft.json").is_file() or (work_dir / "product_edits.json").is_file():
+                            return fail_result(
+                                "MultiArtifactPromotionRequired",
+                                (
+                                    "Arbetsytan innehåller sidutkast eller produktändringar utöver kodfiler. "
+                                    "Använd 4-stegs promovering (wp promote eller Dashboard 'Promovera till produktion')."
+                                ),
+                                executed=False,
+                                plan_id=plan_id,
+                                site_id=site.id,
+                            )
+                if site.environment == "production" and staging_first_required() and not is_mock_mode():
                     sd_row = plan.get("staging_deploy") if isinstance(plan.get("staging_deploy"), dict) else {}
                     _obs, obs_err = _load_staging_observation(
                         root,
@@ -378,16 +405,21 @@ class DeployOrchestrator:
                             site_id=site.id,
                             blocking_reasons=[obs_err],
                         )
-                with hold_workspace_verification_lock(self.data_dir, site_id, plan_id):
-                    acc_gate = _check_acceptance_gate(
-                        root,
-                        work_sha256,
-                        require_acceptance_criteria=require_acceptance_criteria,
-                        environment=site.environment,
-                        plan_row=plan,
-                    )
-                if acc_gate is not None:
-                    return acc_gate
+                if (
+                    staging_first_required()
+                    or require_acceptance_criteria is True
+                    or os.environ.get("AZOM_WP_REQUIRE_ACCEPTANCE", "").strip() == "1"
+                ):
+                    with hold_workspace_verification_lock(self.data_dir, site_id, plan_id):
+                        acc_gate = _check_acceptance_gate(
+                            root,
+                            work_sha256,
+                            require_acceptance_criteria=require_acceptance_criteria,
+                            environment=site.environment,
+                            plan_row=plan,
+                        )
+                    if acc_gate is not None:
+                        return acc_gate
                 if site.environment == "production":
                     global_comps = _resolve_plan_global_scope_components(
                         root,
@@ -623,7 +655,10 @@ class DeployOrchestrator:
                         else []
                     )
                     if isinstance(res, dict) and res.get("ok") is False:
-                        auto_rev = bool(res.get("auto_reverted"))
+                        auto_rev = (
+                            res.get("auto_reverted") is True
+                            and res.get("rollback_errors", []) == []
+                        )
                         self.ledger.mark_status(
                             site.id,
                             change_row["change_id"],
@@ -655,6 +690,9 @@ class DeployOrchestrator:
                             canary_paths=resolved_canary_paths,
                             canary_results=canary_results,
                             bridge_result=res,
+                            change_id=change_row["change_id"],
+                            expected_before_sha256=str(change_row.get("before_sha256") or ""),
+                            auto_reverted=auto_rev,
                         )
                     if health_check_fn is not None and not health_check_fn():
                         rb_entries = [
@@ -764,6 +802,9 @@ class DeployOrchestrator:
                     plan_id=plan_id,
                     site_id=site.id,
                     change_id=change_row["change_id"],
+                    expected_before_sha256=str(change_row.get("before_sha256") or ""),
+                    backup_change_id=high_risk_backup_id or str(change_row["change_id"]),
+                    auto_reverted=False,
                     transport="bridge",
                     executed=True,
                     live_calls=client_obj.is_live,
@@ -859,6 +900,7 @@ class DeployOrchestrator:
                     entry["op"] = "created"
             ledger_warning = False
             change_id_val = ""
+            before_sha_val = ""
             try:
                 sftp_category = (
                     str(category_override)
@@ -890,6 +932,7 @@ class DeployOrchestrator:
                     },
                 )
                 change_id_val = str(change_row["change_id"])
+                before_sha_val = str(change_row.get("before_sha256") or "")
             except Exception:
                 ledger_warning = True
             if update_plan_status:
@@ -920,6 +963,9 @@ class DeployOrchestrator:
                 plan_id=plan_id,
                 site_id=site.id,
                 change_id=change_id_val,
+                expected_before_sha256=before_sha_val,
+                backup_change_id=high_risk_backup_id or change_id_val,
+                auto_reverted=False,
                 transport="sftp_deploy",
                 executed=True,
                 live_calls=sftp_live,

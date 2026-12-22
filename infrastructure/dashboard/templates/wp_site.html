@@ -18,6 +18,7 @@
     badge_text=env_label,
     badge_tone='warn' if site.environment == 'production' else 'info'
   ) %}
+    <a class="az-btn-secondary az-btn-sm" href="{{ url_for('missions.index', site=site.id) }}">{{ icon('clipboard-list', 'sm') }} Nytt uppdrag</a>
     {% if can_run %}
     <form method="post" action="{{ url_for('wp_site_check', site_id=site.id) }}">
       <input type="hidden" name="_csrf" value="{{ csrf_token }}" />

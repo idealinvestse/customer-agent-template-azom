@@ -8,6 +8,7 @@ with ``status='draft'`` after PII and XSS checks.
 from __future__ import annotations
 
 import logging
+import os
 import re
 from typing import Any
 from urllib.parse import urlparse
@@ -377,15 +378,16 @@ def push_page_draft(
         except ReviewError as exc:
             return _err(exc.error_class, exc.error_class)
 
-        gate_block = _promotion_gate_block(
-            root, work_sha256, plan, str(site.environment or "staging")
-        )
-        if gate_block is not None:
-            return _err(
-                str(gate_block.get("error_class") or "AcceptanceCriteriaUnmet"),
-                str(gate_block.get("message") or "Acceptanskriterier är inte uppfyllda."),
-                blocking_reasons=list(gate_block.get("blocking_reasons") or ()),
+        if staging_first_required() or os.environ.get("AZOM_WP_REQUIRE_ACCEPTANCE", "").strip() == "1":
+            gate_block = _promotion_gate_block(
+                root, work_sha256, plan, str(site.environment or "staging")
             )
+            if gate_block is not None:
+                return _err(
+                    str(gate_block.get("error_class") or "AcceptanceCriteriaUnmet"),
+                    str(gate_block.get("message") or "Acceptanskriterier är inte uppfyllda."),
+                    blocking_reasons=list(gate_block.get("blocking_reasons") or ()),
+                )
 
         draft = _load_page_draft(root / "work")
         if draft is None:

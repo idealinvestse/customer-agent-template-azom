@@ -19,11 +19,14 @@ from ecom_ops.bot.dashboard_links import changes_url, review_plan_url
 from ecom_ops.bot.progress_events import ProgressCallback, ProgressEvent, emit_progress
 from ecom_ops.bot.recovery import FOOTER_UNKNOWN_CALLBACK, with_recovery
 from ecom_ops.bot.reply import (
+    ActionButton,
     ActionMarkup,
     BotReply,
     bot_reply,
     wp_criterion_reviews_actions,
+    wp_direct_deploy_actions,
     wp_partial_deploy_actions,
+    wp_post_deploy_rollback_actions,
     wp_post_deploy_verify_actions,
     wp_prod_promote_confirm_actions,
     wp_prod_promote_global_confirm_actions,
@@ -2408,6 +2411,259 @@ def _handle_wpreview_verify(
     )
 
 
+def _handle_wpreview_deploy_live(
+    handler: Any,
+    chat_id: str | int,
+    site_id: str,
+    plan_id: str,
+    *,
+    actor: str,
+    base_sha: str,
+    work_sha: str,
+    on_progress: ProgressCallback | None,
+) -> BotReply:
+    """Execute 1-click backup-protected deploy of ``wr-*`` and bind 1-click rollback."""
+    from ecom_ops.wp_ops.change_ledger import ChangeLedger
+    from ecom_ops.wp_ops.deploy_orchestrator import DeployOrchestrator
+    from ecom_ops.wp_ops.review.plans import ReviewPlans
+    from ecom_ops.wp_ops.review.store import _SANDBOX_ONLY_FILES, _diff_ops
+    from ecom_ops.wp_ops.review.workspace_io import workspace_root
+
+    plans = ReviewPlans()
+    plan_row = plans.get(plan_id, site_id=site_id)
+    if plan_row is None:
+        return BotReply(text=f"Deploy kördes inte (UnknownPlan). Granskningsplanen {plan_id} hittades inte.")
+    target_env = str(plan_row.get("environment") or "production").lower()
+    tracker = _ProgressTracker(
+        on_progress,
+        step_id=f"wpreview_deploy_live:{plan_id}",
+        tool="wpreview_deploy_live",
+        label="Deploy med backup",
+        detail=f"Sparar backup av befintlig kod och skickar {plan_id} till {site_id}",
+        legacy_start=f"Sparar backup och deployar {plan_id}...",
+    )
+    try:
+        root = workspace_root(plans.data_dir, site_id, plan_id)
+        code_ops = [
+            entry
+            for entry in _diff_ops(root)
+            if entry[1] not in _SANDBOX_ONLY_FILES
+            and entry[1] not in {"page_draft.json", "product_edits.json"}
+        ]
+        has_page_draft = (root / "work" / "page_draft.json").is_file()
+        if not code_ops and has_page_draft:
+            draft_res = plans.push_page_draft(
+                site_id,
+                plan_id,
+                actor=actor,
+                base_sha256=base_sha,
+                work_sha256=work_sha,
+            )
+            ddata = dict(draft_res or {})
+            if ddata.get("ok") is True and ddata.get("executed") is True:
+                tracker.complete("sidutkast publicerat som draft", "Deploy med backup: sidutkast sparat.")
+                if hasattr(handler, "_clear_review_tracking"):
+                    prev = (handler.store.get(chat_id) or {}) if getattr(handler, "store", None) else {}
+                    handler._clear_review_tracking(chat_id, dict(prev.get("session") or {}), plan_id)
+                page_url = str(ddata.get("link") or ddata.get("url") or "")
+                return bot_reply(
+                    f"✅ Sidutkast sparat på {site_id} ({plan_id})!\n"
+                    + (f"Länk: {page_url}" if page_url else ""),
+                    actions=wp_post_deploy_rollback_actions(
+                        plan_id,
+                        review_url=review_plan_url(site_id, plan_id),
+                    ),
+                )
+            err_cls = str(ddata.get("error_class") or "DeployFailed")
+            tracker.fail(f"misslyckades ({err_cls})", f"Deploy: {err_cls}.")
+            return BotReply(
+                text=f"Deploy kördes inte ({err_cls}). {redact_secret_text(str(ddata.get('message') or ''))}".strip()
+            )
+
+        orch = DeployOrchestrator(data_dir=plans.data_dir, registry_path=plans.registry_path)
+        res = orch.deploy_workspace(
+            site_id,
+            plan_id,
+            actor=actor,
+            base_sha256=base_sha,
+            work_sha256=work_sha,
+            confirm_global_scope=True,
+        )
+    except Exception:
+        tracker.fail("misslyckades", "Deploy med backup: misslyckades.")
+        raise
+
+    data = dict(getattr(res, "data", None) or {})
+    if res.ok and data.get("executed") is True:
+        change_id = str(data.get("change_id") or "").strip()
+        expected_before_sha = str(data.get("expected_before_sha256") or "").strip()
+        if change_id and not expected_before_sha:
+            try:
+                chg_row = ChangeLedger(data_dir=plans.data_dir).get_change(site_id, change_id)
+                if isinstance(chg_row, dict):
+                    expected_before_sha = str(chg_row.get("before_sha256") or "").strip()
+            except Exception:
+                expected_before_sha = ""
+
+        if hasattr(handler, "_clear_review_tracking"):
+            store = getattr(handler, "store", None)
+            prev = (store.get(chat_id) or {}) if store is not None else {}
+            handler._clear_review_tracking(chat_id, dict(prev.get("session") or {}), plan_id)
+        _clear_staging_review_hash(handler, chat_id, plan_id)
+
+        proposal_store = getattr(handler, "proposal_store", None)
+        if (
+            proposal_store is not None
+            and hasattr(proposal_store, "bind_callback_proposal")
+            and re.fullmatch(r"chg-[0-9a-f]{12}", change_id)
+            and expected_before_sha
+        ):
+            proposal_store.bind_callback_proposal(
+                chat_id,
+                f"wprollback:exec:{change_id}",
+                actor=str(actor),
+                target_id=change_id,
+                payload={
+                    "site_id": site_id,
+                    "plan_id": plan_id,
+                    "change_id": change_id,
+                    "expected_before_sha256": expected_before_sha,
+                    "actor": str(actor),
+                },
+                ttl_seconds=24 * 3600,
+            )
+
+        tracker.complete("deployad med backup", "Deploy med backup: klar.")
+        env_label = "staging" if target_env == "staging" else "prod"
+        lines = [f"✅ Live på {site_id} ({env_label}) för {plan_id}!"]
+        if change_id:
+            lines.append(f"💾 Backup sparad: {change_id}")
+        if data.get("high_risk_warning") and data.get("high_risk_backup_change_id"):
+            lines.append(f"⚠️ Extra förhandsbackup: {data['high_risk_backup_change_id']}")
+        lines.append("Något som inte stämmer? Klicka «Återställ backup» nedan för att rulla tillbaka direkt.")
+        chg_url = changes_url(site_id, change_id) if change_id else None
+        return bot_reply(
+            "\n".join(lines),
+            actions=wp_post_deploy_rollback_actions(
+                plan_id,
+                change_id=change_id,
+                review_url=review_plan_url(site_id, plan_id),
+                change_url=chg_url,
+            ),
+        )
+
+    error = str(data.get("error_class") or "OperationUnavailable")
+    tracker.fail(f"misslyckades ({error})", f"Deploy med backup: {error}.")
+    if data.get("auto_reverted") is True:
+        cid = str(data.get("change_id") or "")
+        return BotReply(
+            text=(
+                f"❌ Deploy till {site_id} ({plan_id}) avbröts eftersom canary-kontrollen upptäckte fel. "
+                f"Tidigare kod återställdes automatiskt från backup ({cid or 'snapshot'})."
+            )
+        )
+    detail = redact_secret_text(str(getattr(res, "message", "") or "").strip())
+    msg = f"Deploy till {site_id} kördes inte ({error}). Ingen ändring ligger live."
+    if detail and detail != error:
+        msg = f"{msg}\n{detail}"
+    return BotReply(text=msg)
+
+
+def handle_wprollback_callback(
+    handler: Any,
+    chat_id: str | int,
+    actor: str,
+    raw: str,
+    *,
+    on_progress: ProgressCallback | None = None,
+) -> BotReply:
+    """Execute Oscar-only 1-click Change Vault backup rollback (``wprollback:exec:chg-*``)."""
+    from ecom_ops.bot.callback_registry import parse_callback
+    from ecom_ops.wp_ops.service import WpOpsService
+
+    parsed = parse_callback(raw)
+    if parsed is None or parsed.spec.name != "wprollback_exec":
+        return BotReply(text=with_recovery("Okänd återställningsknapp.", footer=FOOTER_UNKNOWN_CALLBACK))
+    change_id = parsed.target_id
+    blocked = handler._mutations_blocked_reply()
+    if blocked:
+        return blocked
+    try:
+        actor_obj = resolve_actor(actor)
+        for perm_name in parsed.spec.required_permissions:
+            require_permission(actor_obj, getattr(Permission, perm_name))
+        actor = actor_obj.name
+    except Exception:
+        return BotReply(
+            text="Återställning av backup kräver Oscar (WP_OPS_RESTORE, WP_OPS_ADMIN och CODE_EDIT)."
+        )
+
+    proposal_store = getattr(handler, "proposal_store", None)
+    if proposal_store is None or not hasattr(proposal_store, "consume_callback_proposal"):
+        return BotReply(text=f"Återställning av {change_id} blockerad (MissingApprovalHash).")
+    status_p, bound_p = proposal_store.consume_callback_proposal(chat_id, raw, actor=actor)
+    if status_p != "ok" or not isinstance(bound_p, dict):
+        return BotReply(
+            text=(
+                f"Återställningsknappen för {change_id} är ogiltig, redan använd eller har gått ut ({status_p}). "
+                "Öppna Ändringsloggen i dashboarden för manuell återställning."
+            )
+        )
+    payload_p = dict(bound_p.get("payload") or {}) if isinstance(bound_p.get("payload"), dict) else dict(bound_p)
+    site_id = str(payload_p.get("site_id") or "").strip()
+    expected_before_sha = str(payload_p.get("expected_before_sha256") or "").strip()
+    if not site_id or not expected_before_sha:
+        return BotReply(text=f"Återställning av {change_id} blockerad (saknar sajt-ID eller backup-hash).")
+
+    tracker = _ProgressTracker(
+        on_progress,
+        step_id=f"wprollback:{change_id}",
+        tool="wprollback_exec",
+        label="Återställ backup",
+        detail=f"Återställer {change_id} på {site_id}",
+        legacy_start=f"Återställer backup {change_id}...",
+    )
+    try:
+        res = WpOpsService().execute_change_rollback(
+            site_id,
+            change_id,
+            actor=actor,
+            expected_before_sha256=expected_before_sha,
+            dry_run=False,
+            allow_drift_override=False,
+        )
+    except Exception:
+        tracker.fail("misslyckades", "Återställ backup: misslyckades.")
+        raise
+
+    data = dict(getattr(res, "data", None) or {})
+    chg_url = changes_url(site_id, change_id)
+    if res.ok and data.get("executed") is True:
+        tracker.complete("backup återställd", "Återställ backup: klar.")
+        return bot_reply(
+            f"⏪ Backup {change_id} återställd på {site_id}! Tidigare kod är tillbaka.",
+            actions=(
+                ActionMarkup(rows=[[ActionButton(label="Öppna ändring", url=chg_url)]])
+                if chg_url
+                else None
+            ),
+        )
+    err_cls = str(data.get("error_class") or "RollbackFailed")
+    tracker.fail(f"misslyckades ({err_cls})", f"Återställ backup: {err_cls}.")
+    detail = redact_secret_text(str(getattr(res, "message", "") or "").strip())
+    msg = f"Återställning av {change_id} kördes inte ({err_cls})."
+    if detail and detail != err_cls:
+        msg = f"{msg}\n{detail}"
+    return bot_reply(
+        msg,
+        actions=(
+            ActionMarkup(rows=[[ActionButton(label="Öppna i Dashboard", url=chg_url)]])
+            if chg_url
+            else None
+        ),
+    )
+
+
 def handle_wpreview_callback(
     handler: Any,
     chat_id: str | int,
@@ -2440,6 +2696,9 @@ def handle_wpreview_callback(
                 _cancel_sibling_staging_proposal(
                     handler, chat_id, f"{cb_prefix}{plan_id}", actor=actor
                 )
+            _cancel_sibling_staging_proposal(
+                handler, chat_id, f"wpreview:deploy_live:{plan_id}", actor=actor
+            )
             return BotReply(
                 text=f"Avbrutet ({plan_id}). Ingen ändring skrevs till staging eller produktion."
             )
@@ -2541,6 +2800,7 @@ def handle_wpreview_callback(
         )
 
     if action in {
+        "deploy_live",
         "stg_push",
         "stg_ok",
         "stg_ok_g",
@@ -2570,6 +2830,17 @@ def handle_wpreview_callback(
                 text=f"Åtgärden avbröts (MissingApprovalHash) för {plan_id}."
             )
         base_sha, work_sha = resolved
+        if action == "deploy_live":
+            return _handle_wpreview_deploy_live(
+                handler,
+                chat_id,
+                site_id,
+                plan_id,
+                actor=actor,
+                base_sha=base_sha,
+                work_sha=work_sha,
+                on_progress=on_progress,
+            )
         if action in {"crit_ok", "crit_no"}:
             crit_token = parsed.groups[1] if len(parsed.groups) >= 2 else ""
             return _handle_wpreview_criterion(
@@ -3003,12 +3274,57 @@ def handle_wp_plan_command(
     has_deployable = bool(changed_files or has_page_draft or has_product_edits)
     evidence_ok = plans._require_current_evidence(raw_plan) is None
 
-    # Paired production site or live staging target: NEVER render direct-to-prod wpreview:push_draft!
+    from ecom_ops.runtime_env import staging_first_required
+
     use_staging_mirror_push = bool(
-        (is_prod_site and paired_staging_id)
-        or (is_staging_site and site_id and not is_mock_mode())
+        staging_first_required()
+        and (
+            (is_prod_site and paired_staging_id)
+            or (is_staging_site and site_id and not is_mock_mode())
+        )
+    )
+    use_direct_backup_deploy = bool(
+        (not staging_first_required())
+        and (is_prod_site or (is_staging_site and site_id and not is_mock_mode()))
     )
     is_high_risk_plan = str(raw_plan.get("risk") or "").lower() == "high"
+    if use_direct_backup_deploy:
+        direct_ready = bool(
+            plan_status in {"tests_passed", "staged", "production_review"}
+            and has_deployable
+            and not raw_plan.get("superseded_by")
+            and evidence_ok
+        )
+        if can_stage and direct_ready:
+            prev = handler.store.get(chat_id) or {}
+            session = dict(prev.get("session") or {})
+            handler._pin_review_hashes(chat_id, session, actor=actor, plan=raw_plan)
+            handler._persist_review_hashes(chat_id, session)
+            bind_staging_callback_proposals(
+                handler,
+                chat_id,
+                plan=raw_plan,
+                actor=actor,
+                callbacks=(f"wpreview:deploy_live:{plan_id}",),
+                allow_human_reviewers=False,
+                ttl_seconds=_STAGING_PUSH_TTL_SECONDS,
+            )
+            lines.append("💾 Automatisk backup av nuvarande kod sparas innan utskick.")
+            if is_high_risk_plan:
+                lines.append(
+                    "⚠️ Varning (hög risk): en extra förhandsbackup sparas automatiskt i Ändringsloggen före utförande."
+                )
+            return bot_reply(
+                "\n".join(lines),
+                actions=wp_direct_deploy_actions(
+                    plan_id,
+                    target_env=plan_env,
+                    review_url=url,
+                ),
+            )
+        if direct_ready and not can_stage:
+            lines.append("Deploy kräver Oscar (WP_OPS_ADMIN + CODE_EDIT).")
+        return BotReply(text="\n".join(lines))
     if use_staging_mirror_push:
         staging_push_ready = bool(
             plan_status in {"tests_passed", "staged"}
@@ -3670,8 +3986,8 @@ def handle_wp_staging_command(
                 hint = format_provisioned_staging_alternatives_sv(alts)
                 if hint:
                     lines.append(hint)
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("provisioned staging hint skipped (%s)", type(exc).__name__)
         else:
             lines.append(f"Säkerhet: ej kontrollerad ({safety_err or 'Bridge ej tillgänglig'})")
 
@@ -4275,6 +4591,7 @@ __all__ = [
     "handle_wp_verify_command",
     "handle_wpfile_callback",
     "handle_wpreview_callback",
+    "handle_wprollback_callback",
     "paired_staging_site_id_for",
     "review_plan_ready",
     "staging_push_blocked_notice",

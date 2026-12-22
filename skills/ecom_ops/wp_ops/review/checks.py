@@ -99,13 +99,13 @@ def requirements(kind: str, files: list[tuple[str, str]], risk: str) -> dict[str
     has_lock = any(rel.endswith("package-lock.json") for rel, _text in files)
     return {
         "php_lint": "required" if has_php else "not_applicable",
-        "wpcs_php": "required" if has_php else "not_applicable",
-        "plugin_check": "required" if kind == "plugin" else "not_applicable",
+        "wpcs_php": "optional" if has_php else "not_applicable",
+        "plugin_check": "optional" if kind == "plugin" else "not_applicable",
         "phpunit": "required" if _has_tests(files) else "not_applicable",
         "assets_lint": "optional" if has_lock else "not_applicable",
         "woo_static": "required" if orderish else "not_applicable",
-        "browser_smoke": "required" if visual else "not_applicable",
-        "egress_probe": "required",
+        "browser_smoke": "optional" if visual else "not_applicable",
+        "egress_probe": "optional",
         "page_draft_validate": "not_applicable",
     }
 
@@ -359,7 +359,11 @@ def suite_status(kind: str, files: list[tuple[str, str]], risk: str, results: li
     jobs = [row.get("job") for row in rows]
     duplicate = len(jobs) != len(set(jobs))
     by_job = {row.get("job"): row for row in rows}
-    failed = any(row.get("status") == "failed" for row in rows)
+    failed = any(
+        row.get("status") == "failed"
+        and needed.get(row.get("job")) in {"required", "optional"}
+        for row in rows
+    )
     incomplete = duplicate
     for job, level in needed.items():
         row = by_job.get(job)

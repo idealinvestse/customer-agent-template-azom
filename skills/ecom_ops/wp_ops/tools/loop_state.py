@@ -6,7 +6,6 @@ import contextlib
 import json
 import logging
 import re
-import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -963,6 +962,21 @@ class LoopBudget:
             return self.dynamic.effective_max_recovery_retries
         return self.policy.max_recovery_retries
 
+    def remaining_call_seconds(self, name: str, wall_elapsed: float) -> float:
+        """Clamp dispatch to the turn deadline and absolute active-time limits."""
+        remaining = self.effective_max_wall_seconds - wall_elapsed
+        tool_limit = self.dynamic.hard_max_tool_seconds if self.dynamic else self.policy.hard_max_seconds
+        if tool_limit is None:
+            tool_limit = self.effective_max_seconds
+        remaining = min(remaining, tool_limit - self.tool_seconds)
+        if name in WEB_SEARCH_BUDGET_TOOLS or name in WEB_FETCH_BUDGET_TOOLS:
+            web_limit = self.dynamic.hard_max_web_seconds if self.dynamic else self.policy.hard_max_web_seconds
+            if web_limit is None:
+                web_limit = self.effective_max_web_seconds
+            if web_limit is not None:
+                remaining = min(remaining, web_limit - self.web_seconds)
+        return max(0.0, remaining)
+
     def accept_steers(self, steers: list[str]) -> list[str]:
         """Accept up to ``MAX_STEERS`` cumulative user steers in this turn."""
         if not steers or self.steer_count >= MAX_STEERS:
@@ -1197,7 +1211,6 @@ class FileLoopState:
     plan_work_shas: dict[str, str] = field(default_factory=dict)
     mission_verified_plans: set[str] = field(default_factory=set)
     active_planners: dict[str, Any] = field(default_factory=dict)
-    inflight_events: dict[tuple[Any, ...], threading.Event] = field(default_factory=dict)
     patched_plan_id: str | None = None
     preview_ran: bool = False
     checks_ran: bool = False
@@ -1211,6 +1224,12 @@ class FileLoopState:
     reconcile_error: str = ""
     ambiguous_write_targets: dict[str, set[str]] = field(default_factory=dict)
     verified_progress_bonus_used: int = 0
+
+    def cache_key(self, name: str, site: str | None, args: Mapping[str, Any]) -> tuple[Any, ...] | None:
+        return turn_cache_key(
+            name, site, args, plan_epochs=self.plan_epochs,
+            plan_contract_shas=self.plan_contract_shas, plan_work_shas=self.plan_work_shas,
+        )
 
     def get_cached(self, key: tuple[Any, ...] | None) -> ToolOutput | None:
         if key is None:

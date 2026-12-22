@@ -204,10 +204,27 @@ def test_checks_incomplete_on_host_unavailable_sets_retryable_false_and_memoizes
     )
     assert patched.ok is True
 
+    monkeypatch.setattr(
+        "ecom_ops.wp_ops.review.checks.run_php_lint",
+        lambda _f, _ad: {
+            "job": "php_lint",
+            "status": "unavailable",
+            "reason": "php_binary_unavailable",
+            "summary": "php unavailable",
+            "command": [],
+            "started_at": "2026-11-24T00:00:00+00:00",
+            "finished_at": "2026-11-24T00:00:01+00:00",
+            "exit_code": None,
+            "artifact_path": None,
+            "executed": False,
+            "simulated": False,
+        },
+    )
     first = plans.run_checks("mock-staging", plan_id, actor="oscar")
     assert first.ok is True
     assert first.data["status"] == "checks_incomplete"
     assert first.data["retryable"] is False
+    assert "php_lint" in first.data["unavailable_jobs"]
     assert "wpcs_php" in first.data["unavailable_jobs"]
     assert "isolated_phpcs_runtime_unavailable" in first.data["non_retryable_reasons"]
     assert first.data["cached"] is False

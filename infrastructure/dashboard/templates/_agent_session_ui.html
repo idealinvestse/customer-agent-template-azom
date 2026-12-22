@@ -1,0 +1,35 @@
+{% import "_ui.html" as ui %}
+{% import "_mission_ui.html" as m %}
+
+{% macro state(status) %}
+  {% if status == 'waiting' %}
+    {{ ui.status_badge('info', 'Väntar på undersessioner') }}
+  {% elif status == 'action_required' %}
+    {{ ui.status_badge('warn', 'Behöver din hjälp') }}
+  {% elif status == 'archived' %}
+    {{ ui.status_badge('neutral', 'Arkiverad') }}
+  {% elif status in ('preparing', 'removing') %}
+    {{ ui.status_badge('info', 'Förbereder arbetsyta' if status == 'preparing' else 'Tar bort arbetsyta') }}
+  {% else %}
+    {{ m.state(status) }}
+  {% endif %}
+{% endmacro %}
+
+{% macro budget(mock, limit, local=false) %}
+  <p class="az-muted text-xs">
+    {% if local %}
+      Riktiga modeller körs lokalt med testdata. Inga molnmodeller används.
+    {% elif mock %}
+      Besluten simuleras som standard. Inga externa modellanrop görs.
+    {% else %}
+      Mål och underlag kan delas med konfigurerade modeller. Varje nytt uppdrag kan kosta pengar.
+    {% endif %}
+    Högst {{ limit }} anrop per uppdrag.
+  </p>
+{% endmacro %}
+
+{% macro area_tags(keys, labels) %}
+  <span class="flex flex-wrap gap-1.5">
+    {% for key in keys %}{{ ui.status_badge('neutral', labels.get(key, key)) }}{% endfor %}
+  </span>
+{% endmacro %}

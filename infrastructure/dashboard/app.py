@@ -46,14 +46,16 @@ from core_routes import register_core_routes  # noqa: E402
 from google_oauth_routes import register_google_oauth_routes  # noqa: E402
 from health_routes import register_health_routes  # noqa: E402
 from marketing_routes import register_marketing_routes  # noqa: E402
+from mission_routes import register_mission_routes  # noqa: E402
 from oauth_routes import register_oauth_routes  # noqa: E402
 from oscar_routes import register_oscar_routes  # noqa: E402
 from research_routes import register_research_routes  # noqa: E402
 from seo_routes import register_seo_routes  # noqa: E402
+from session_routes import register_session_routes  # noqa: E402
 from settings_store import apply_env_overlays  # noqa: E402
 from shop_intel_routes import register_shop_intel_routes  # noqa: E402
 from support import _fmt_dt  # noqa: E402
-from webhooks import register_webhook_routes  # noqa: E402
+from webhooks import register_webhook_routes, resume_messenger_workers  # noqa: E402
 from wp_routes import register_wp_routes  # noqa: E402
 
 
@@ -275,6 +277,8 @@ def create_app() -> Flask:
     register_cases_routes(application)
     register_oscar_routes(application)
     register_marketing_routes(application)
+    register_mission_routes(application)
+    register_session_routes(application)
     register_wp_routes(application)
     register_oauth_routes(application)
     register_google_oauth_routes(application)
@@ -572,7 +576,16 @@ def main() -> None:
         app.run(host=host, port=port, debug=False)
         return
     _install_sigterm_handler()
-    serve(app, host=host, port=port, threads=threads, **_resolve_waitress_options())
+    from ecom_ops.bot.messenger_queue import shutdown_messenger_workers
+    from ecom_ops.orchestration.worker import shutdown_workers, start_workers
+
+    try:
+        start_workers()
+        resume_messenger_workers()
+        serve(app, host=host, port=port, threads=threads, **_resolve_waitress_options())
+    finally:
+        shutdown_workers()
+        shutdown_messenger_workers()
 
 
 if __name__ == "__main__":

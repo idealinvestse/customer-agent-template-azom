@@ -114,7 +114,7 @@ def test_wp_staging_status_dispatch_mock_paired_and_parity(
         assert res.data["parity"] is None
         assert res.data["pending_staging_review"] == []
         assert res.data["ready_for_promotion"] == []
-        assert res.data["gates"]["staging_first_required"] is True
+        assert res.data["gates"]["staging_first_required"] is False
         assert res.data["dashboard_path"] == "/wp/mock-shop"
         assert res.data["live_calls"] is False
 
@@ -368,6 +368,7 @@ def test_chat_wp_file_exposes_wp_staging_status_and_4_stage_guide(
     assert "wp_staging_status" in focused_guide
 
     monkeypatch.setenv("AZOM_NATIVE_TOOLS", "1")
+    monkeypatch.setenv("AZOM_WP_STAGING_FIRST_REQUIRED", "1")
     native_tools = resolve_native_tools(dummy_state, focus_capabilities=caps)
     assert native_tools is not None
     native_names = {str(t.get("name") or "") for t in native_tools}
@@ -398,14 +399,14 @@ def test_page_draft_and_product_edit_guidance_and_loop_nudge_unlock_staging(
     prompts_yaml = yaml.safe_load(
         (Path(__file__).resolve().parents[2] / "config" / "prompts.yaml").read_text(encoding="utf-8")
     )
-    assert prompts_yaml["chat"]["version"] == "1.10"
-    assert prompts_yaml["wp_coder"]["version"] == "1.9"
+    assert prompts_yaml["chat"]["version"] == "1.11"
+    assert prompts_yaml["wp_coder"]["version"] == "1.10"
     assert prompts_yaml["chat"] == _BUILTIN["chat"]
     assert prompts_yaml["wp_coder"] == _BUILTIN["wp_coder"]
     chat_sys, chat_ver = get_prompt("chat")
     coder_sys, coder_ver = get_prompt("wp_coder")
-    assert chat_ver == "1.10" and "wp_workspace_run_checks" in chat_sys
-    assert coder_ver == "1.9" and "wp_workspace_run_checks" in coder_sys
+    assert chat_ver == "1.11" and "wp_workspace_run_checks" in chat_sys
+    assert coder_ver == "1.10" and "wp_workspace_run_checks" in coder_sys
 
     # 2. Tool outputs for page_draft and product_edit mention wp_workspace_run_checks
     _svc, tools = _setup_tools(tmp_path, monkeypatch)

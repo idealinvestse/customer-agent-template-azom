@@ -8,7 +8,7 @@ import re
 from collections.abc import Callable
 from typing import Any
 
-from flask import Flask, Response, g, render_template, request
+from flask import Flask, Response, g, render_template, request, url_for
 
 from auth import _auth_required
 from support import _dashboard_context, _fmt_dt
@@ -644,11 +644,20 @@ def render_review(
     effective_err = error_class or str(outcome.get("error_class") or "")
     review_feedback = None
     if result_obj is not None:
+        fb_cid = str(outcome.get("change_id") or "").strip()
+        fb_change_url = ""
+        if fb_cid and fb_cid.startswith("chg-"):
+            try:
+                fb_change_url = url_for("wp_change_detail", site_id=site_id, change_id=fb_cid)
+            except Exception:
+                fb_change_url = f"/wp/{site_id}/changes/{fb_cid}"
         review_feedback = {
             "ok": bool(getattr(result_obj, "ok", False)),
             "action": action_name,
             "message": str(getattr(result_obj, "message", "") or ""),
             "error_class": effective_err,
+            "change_id": fb_cid,
+            "change_url": fb_change_url,
             "production_untouched": (
                 action_name
                 in {"production", "deploy_staging", "staging_approve", "staging_reject", "criterion_review", "verify_deploy"}
@@ -950,10 +959,12 @@ def register_review_routes(app: Flask) -> None:
             registry_path=ops.registry_path,
         )
 
+        from ecom_ops.runtime_env import staging_first_required
+
         confirm_global_scope = (
             (request.form.get("confirm_global_scope") or "").strip().lower()
             in {"1", "true", "yes", "on"}
-        )
+        ) or (not staging_first_required())
         deploy_kwargs: dict[str, Any] = {
             "actor": g.actor["name"],
             "base_sha256": base,

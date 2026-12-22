@@ -1,0 +1,248 @@
+{% import "_ui.html" as ui %}
+
+{% macro form(endpoint, files_url, ticket, csrf_token, mock, has_local_models=false, local=false, repositories=none, has_visual=false) %}
+<section class="az-card space-y-3" aria-labelledby="coding-heading">
+  {% call ui.card_header('Kodagent', 'Arbeta i den här sessionens Git-arbetsyta.', heading_id='coding-heading') %}
+    {{ ui.status_badge('info', 'Förhandsvisning som standard') }}
+  {% endcall %}
+  <form method="post" class="space-y-3" action="{{ endpoint }}">
+    <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+    <input type="hidden" name="ticket" value="{{ ticket }}">
+    <div>
+      <label for="code-goal" class="az-label">Vad ska agenten göra?</label>
+      <input class="az-input" type="text" name="goal" id="code-goal" minlength="3" maxlength="240" required placeholder="Anpassa sidan för mobil" autocomplete="off">
+      {% if local %}<p class="az-muted mt-1 text-xs">Lokala modeller får läsa valda textfiler. Använd bara testdata.</p>
+      {% elif mock %}<p class="az-muted mt-1 text-xs">Testläget simulerar modellens beslut som standard. Prova <b>Byt "Före" mot "Efter"</b> eller en mobilanpassning. Kontroller och filskrivningar är verkliga.</p>
+      {% else %}<p class="az-muted mt-1 text-xs">Modellroutern får läsa valda filer vid redigering. Utelämna hemligheter och kunduppgifter.</p>{% endif %}
+    </div>
+    {% if repositories %}
+      <div class="rounded-lg border border-ink-700 px-3 py-2 text-sm text-mist-300">
+        <p>Inled filnamn och sökvägar i kommandon med arkivets namn. Jobbet kontrollerar ändringarna tillsammans.</p>
+        <div class="mt-2 flex flex-wrap gap-2 font-mono">{% for alias in repositories %}<span>{{ alias }}/</span>{% endfor %}</div>
+      </div>
+    {% endif %}
+    <details class="az-disclosure" hidden data-code-files="{{ files_url }}">
+      <summary>Välj filer från Git</summary>
+      <input type="hidden" name="git_state" value="">
+      <p class="az-muted mt-2 text-xs">Sök bland spårade filer. Listan visar bara namn. Filernas innehåll kontrolleras när jobbet startar.</p>
+      <div class="mt-3 flex items-end gap-2">
+        <div class="min-w-0 flex-1">
+          <label for="code-filter" class="az-label">Del av sökväg</label>
+          <input type="search" class="az-input" id="code-filter" placeholder="src/" maxlength="160" autocomplete="off" spellcheck="false">
+        </div>
+        <button type="button" class="az-btn-secondary" data-search>Sök</button>
+      </div>
+      <p class="az-muted my-2 text-xs" role="status" data-file-status></p>
+      <ul class="max-h-72 space-y-2 overflow-auto" data-file-list></ul>
+      <button type="button" class="az-btn-secondary az-btn-sm mt-2" data-more hidden>Visa fler</button>
+    </details>
+    <div class="grid gap-3 sm:grid-cols-2">
+      {% for name,label,hint in [('write','Får ändras','src/app.py'), ('read','Bara läsning','tests/test_app.py')] %}
+        <div>
+          <label for="code-{{ name }}" class="az-label">{{ label }}</label>
+          <textarea class="az-input font-mono text-sm" name="{{ name }}" id="code-{{ name }}" rows="2" placeholder="{{ hint }}" maxlength="8000" spellcheck="false"></textarea>
+        </div>
+      {% endfor %}
+    </div>
+    <p class="az-muted text-xs">En relativ sökväg per rad. För enbart kontroll, välj läsfiler och lämna redigering och automatiskt filval tomma.</p>
+    <details class="az-disclosure">
+      <summary>Låt agenten välja filer i Git</summary>
+      <p class="az-muted mt-2 text-sm">Ange upp till tre mappar per fält, en per rad. Agenten får söka i spårade textfiler i dessa mappar och deras undermappar. Undvik hemligheter och kunduppgifter.</p>
+      <div class="grid gap-3 sm:grid-cols-2 mt-3">
+        {% for name,label,hint in [('edit_under','Får välja för redigering','src/cart'), ('read_under','Får välja för läsning','tests/cart')] %}
+          <div>
+            <label for="code-{{ name }}" class="az-label">{{ label }}</label>
+            <textarea class="az-input font-mono text-sm" name="{{ name }}" id="code-{{ name }}" rows="2" placeholder="{{ hint }}" maxlength="605" spellcheck="false"></textarea>
+          </div>
+        {% endfor %}
+      </div>
+      <p class="az-muted text-xs mt-2">Agenten får välja högst tolv extra filer bland 128 kandidater. Namngivna filer ovan ingår alltid med den behörighet du valt. Ange startsidan eller appfilen där. Med automatisk sparning får agenten även ändra de filer den väljer för redigering.</p>
+    </details>
+    <div>
+      <label for="code-commands" class="az-label">Obligatoriska kommandon</label>
+      <textarea class="az-input font-mono text-sm" id="code-commands" name="commands" rows="2" placeholder='["python","-m","py_compile","src/app.py"]' maxlength="19000" spellcheck="false"></textarea>
+      <p class="az-muted mt-1 text-xs">En JSON-lista per rad. Upp till fyra kontroller i en tillfällig kopia.</p>
+    </div>
+    <div>
+      <label class="az-label" for="code-page">Visuell kontroll i Chrome</label>
+      <input class="az-input font-mono text-sm" name="page" id="code-page" maxlength="240" placeholder="index.html" autocomplete="off">
+      <p class="az-muted mt-1 text-xs">Välj en HTML-fil från listorna ovan. Lägg också till lokala stilmallar och skript. Skärmbilder sparas med uppdraget.</p>
+    </div>
+    <details class="az-disclosure">
+      <summary>Dynamisk webbapp (Docker)</summary>
+      <label class="az-label mt-3" for="code-app">Webbapp i Docker</label>
+      <input class="az-input font-mono text-sm" name="app" id="code-app" maxlength="240" placeholder="src/app.py" autocomplete="off">
+      <p class="az-muted mt-1 text-xs">Välj en Python-fil för WSGI eller ASGI, eller en Node-fil för HTTP eller Fetch, från listorna ovan och skriv sidans väg, till exempel <code>/kassa</code>, i fältet för visuell kontroll. Appen körs i en tillfällig container utan portar eller nätverk och slängs efter kontrollen.</p>
+    </details>
+    <details class="az-disclosure">
+      <summary>Interaktioner och visuell jämförelse</summary>
+      <label class="az-label mt-3" for="code-change-limit">Högsta tillåtna bildändring i procent</label>
+      <input class="az-input" type="number" id="code-change-limit" name="max_change_percent" min="0" max="100" step="1" placeholder="Ingen gräns">
+      <p class="az-muted mt-1 text-xs">Vid redigering jämförs varje skärmbredd med utgångsläget. Välj 0 för att stoppa alla synliga ändringar över färgtoleransen.</p>
+      <label class="az-label mt-3" for="code-steps">Steg före skärmbilden</label>
+      <textarea class="az-input font-mono text-sm" id="code-steps" name="steps" rows="2" placeholder="click #meny&#10;visible #panel" maxlength="1626" spellcheck="false"></textarea>
+      <p class="az-muted mt-1 text-xs">Ett steg per rad, högst sex. Använd click, visible, hidden, fill, text, select, press, checked eller unchecked följt av ett element-id, en etikett eller en roll med ett exakt namn.</p>
+      <p class="az-muted mt-1 text-xs">Exempel utan id är <code>fill label="Antal varor" 3</code> och <code>press button="Boka" Enter</code>. Steget kräver en entydig träff.</p>
+      <p class="az-muted mt-1 text-xs">I en webbapp kan du även använda <code>follow #start /kassa</code> eller <code>submit #spara /klart</code>. Skriv <code>response POST /api/order</code> direkt efter ett klick eller ett tryck på Enter eller Space för att kräva ett lyckat API-svar. Nästa rad kan kontrollera ett värde med <code>json total 129</code>. Kontrollera appens sidväg med <code>location /klart</code>.</p>
+      <label class="flex items-start gap-2 text-sm mt-3"><input type="checkbox" name="record_steps" value="1">Spara en bildserie med startläget och varje utfört steg i båda skärmstorlekarna.</label>
+      <p class="az-muted text-xs">Använd enbart testdata. Bilderna lagras lokalt i högst sju dagar. Modellbedömning är avstängd som standard.</p>
+    </details>
+    {% if has_visual %}
+      <div>
+        <label class="az-label" for="code-visual-check">Fråga till bildmodellen <span class="font-normal text-mist-300">(valfritt)</span></label>
+        <input class="az-input" type="text" name="visual_check" id="code-visual-check" maxlength="240" autocomplete="off" placeholder="Är knappen Boka blå?" aria-describedby="visual-note">
+        <p id="visual-note" class="az-muted mt-1 text-xs">En fråga skickar slutbilden från varje godkänd webbläsarkontroll till en separat lokal bildmodell. Både dator- och mobilbilden måste få ett ja. Frågan gäller alla försök.{% if not local %} Välj även lokala modeller nedan.{% endif %}</p>
+      </div>
+    {% endif %}
+    {% if has_local_models and not local %}
+      <label class="flex items-start gap-2 text-sm"><input type="checkbox" name="local_models" value="1">Använd riktiga lokala modeller. Vid redigering får de läsa valda textfiler. Ingen molnmodell används.</label>
+    {% endif %}
+    <label class="flex items-start gap-2 text-sm"><input type="checkbox" name="team" value="1">Fördela redigeringen på ett kodteam. Upp till tre agenter kan arbeta parallellt. En annan modell måste godkänna resultatet efter kontrollerna.</label>
+    <div>
+      <label class="az-label" for="code-authors">Kodagenter i teamets första omgång</label>
+      <select id="code-authors" class="az-input" name="authors">
+        <option value="">Låt samordnaren välja</option>
+        {% for count in (1, 2, 3) %}<option value="{{ count }}">{{ count }} {{ 'agent' if count == 1 else 'agenter' }}</option>{% endfor %}
+      </select>
+      {% if not mock or has_local_models %}
+        <label class="mt-2 flex items-start gap-2 text-sm"><input type="checkbox" name="distinct_authors" value="1">Kräv olika modeller för varje kodagent i första omgången. Välj två eller tre agenter. En separat granskare behövs också.</label>
+      {% endif %}
+      <p class="az-muted mt-1 text-xs">Ett bestämt antal kräver kodteam och minst en redigerbar fil per agent.</p>
+    </div>
+    <p class="az-muted text-xs">Teamet delar på högst 24 anrop. Varje modell kan få läsa de valda textfilerna.</p>
+    <label class="flex items-start gap-2 text-sm"><input type="checkbox" name="allow_commands" value="1">Tillåt extra felsökning med agentens egna kommandon i en isolerad miljö.</label>
+    <label class="flex items-start gap-2 text-sm"><input type="checkbox" name="apply" value="1">Spara ändringar i arbetsytan när alla obligatoriska kontroller är godkända.</label>
+    <label class="flex items-start gap-2 text-sm"><input type="checkbox" name="checkpoint" value="1">Vid automatisk sparning, behåll underlaget lokalt i 30 minuter så att jag kan ångra ändringen före nästa uppdrag.</label>
+    <button class="az-btn-primary" type="submit" data-busy-label="Startar kodjobb">Starta kodjobb</button>
+  </form>
+</section>
+{% endmacro %}
+
+{% macro results(turn, mock) %}
+  {% set job = turn.coding %}
+  <div class="space-y-3 text-sm">
+    <div class="flex flex-wrap items-center gap-2">
+      {{ ui.status_badge('info', 'Ångrad' if job.reverted_at else 'Enbart kontroll' if job.mode=='verify' else ('Sparat i arbetsytan' if job.applied else ('Förhandsvisning' if job.mode=='preview' else 'Inte sparat'))) }}
+      {% if job.local_models and (job.mode!='verify' or job.visual_check) %}{{ ui.status_badge('info','Lokala modeller · testdata') }}
+      {% elif mock and job.mode!='verify' %}<span class="az-muted text-xs">Simulerad modell</span>{% endif %}
+    </div>
+    {% if job.revision %}<p class="az-muted text-xs">Rättning av {{ job.revision.path }} · rad {{ job.revision.line }}</p>{% endif %}
+    {% if turn.outcome %}<p>{{ turn.outcome }}</p>{% endif %}
+    {% if job.selection %}
+      <section class="rounded-lg border border-ink-700 px-3 py-2 space-y-1" aria-label="Agentens filval">
+        <strong>Agentens filval</strong>
+        <p class="az-muted text-xs">{{ job.selection.candidates }} kandidater · {{ job.selection.searches }} sökningar · {{ job.selection.skipped }} otillgängliga filer</p>
+        {% for names,label in [(job.selection.write,'Får ändras'), (job.selection.read,'Bara läsning')] %}
+          {% for name in names %}<p class="text-xs break-all">{{ label }} · <code>{{ name }}</code></p>{% endfor %}
+        {% endfor %}
+      </section>
+    {% endif %}
+    {% if job.team or job.selection or turn.agents|selectattr('actions','defined')|list %}
+      <section class="space-y-2" aria-label="Kodagenter">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <strong>{{ 'Kodteam' if job.team else 'Kodagent' }} · {{ turn.calls }} modellanrop</strong>
+          {% if job.distinct_authors %}<span class="az-muted text-xs">Separata modeller för kodagenterna</span>{% endif %}
+          {% if job.reviewed_sha256 %}
+            {{ ui.status_badge('ok', 'Simulerad granskning' if mock and not job.local_models else 'Granskad av ' ~ job.reviewer) }}
+          {% endif %}
+        </div>
+        {% set labels = {'succeeded':'Klar','failed':'Misslyckades','blocked':'Blockerad','running':'Pågår','pending':'Väntar','cancelled':'Avbruten'} %}
+        {% for agent in turn.agents %}
+          <div class="border-l-2 border-ink-700 pl-3">
+            <p><b>{{ agent.label }}</b> · {{ labels.get(agent.status, agent.status) }}{% if agent.model %} · {{ agent.model }}{% endif %}</p>
+            {% if agent.actions %}
+              {% set actions = {'search':'Sökning','read':'Läsning','run':'Kommando','edit':'Redigering','stop':'Stopp','unchanged':'Ingen ändring','select':'Filval','delegate':'Fördelning','revise':'Rättning begärd','accept':'Godkänd granskning'} %}
+              <ol class="flex flex-wrap gap-1 my-1 text-xs" aria-label="Utförda steg">{% for key in agent.actions %}
+                <li class="rounded bg-ink-800 px-2 py-1">{{ loop.index }}. {{ actions.get(key, 'Steg') }}</li>
+              {% endfor %}</ol>
+            {% endif %}
+            {% if agent.paths %}<p class="break-all font-mono text-xs">{{ agent.paths|join(', ') }}</p>{% endif %}
+            {% if agent.summary %}<p class="az-muted text-xs">{{ agent.summary }}</p>{% endif %}
+            {% if agent.failed_routes %}<p class="text-xs">Misslyckade modellförsök · {{ agent.failed_routes|join(', ') }}</p>{% endif %}
+          </div>
+        {% endfor %}
+      </section>
+    {% endif %}
+    {% for change in job.changed %}
+      <p class="break-all font-mono text-xs">{{ change.path }} · +{{ change.added }} −{{ change.removed }} rader</p>
+    {% endfor %}
+    {% if job.visual_check %}<p class="text-sm break-words"><span class="font-semibold">Bildfråga</span> · {{ job.visual_check }}</p>{% endif %}
+    {% for item in job.rounds %}
+      <div class="rounded-lg border border-ink-700 p-3 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <strong>{{ 'Utgångsläge' if not item.number else 'Försök ' ~ item.number }}</strong>
+          {{ ui.status_badge('ok' if item.ok else 'warn', 'Godkänt' if item.ok else 'Underkänt') }}
+        </div>
+        {% for command in item.commands %}
+          <p>Kontroll {{ loop.index }} · {{ command.engine }} · {{ 'exit ' ~ command.exit_code if command.exit_code is not none else command.code }}</p>
+        {% endfor %}
+        {% if item.browser and not item.views %}<p>Chrome · {{ item.browser }}</p>{% endif %}
+        {% for view in item.views %}
+          <figure class="space-y-2">
+            <figcaption class="text-xs text-mist-300">
+              {{ 'Mobil' if view.width == 390 else 'Dator' }} · {{ view.width }} × {{ view.height }}
+              {% if view.difference %} · {{ view.difference.percent }} % ändrade pixlar{% if not view.difference.within_limit %} · Över gränsen {{ job.max_change_percent }} %{% endif %}{% endif %}
+              {% if item.browser == 'baseline_missing' %} · Jämförelsebild saknas{% endif %}
+              {% if view.failed_step %} · Steg {{ view.failed_step }} misslyckades ({{ job.steps[view.failed_step-1] }}){% endif %}
+              {% if view.overflow %} · För brett innehåll{% endif %}
+              {% if view.blank %} · Tom sida{% endif %}
+              {% if view.broken_assets %} · Saknade resurser {{ view.broken_assets }}{% endif %}
+              {% if view.script_errors %} · Skriptfel {{ view.script_errors }}{% endif %}
+              {% if view.documents %} · Sidor {{ view.documents }} · Bekräftade API-svar {{ view.responses }}{% endif %}
+              {% if view.json_checks %} · Verifierade JSON-värden {{ view.json_checks }}{% endif %}
+              {% if view.locations %} · Bekräftade sidvägar {{ view.locations }}{% endif %}
+              {% if view.visual %}
+                <span class="block mt-1">Bildbedömning · {{ view.visual.model|default('Ej tillgänglig') }} · {{ {'yes':'Bekräftat', 'no':'Ej uppfyllt', 'uncertain':'Osäkert', 'error':'Fel'}.get(view.visual.answer, 'Okänt') }}</span>
+              {% elif job.visual_check %}
+                <span class="block mt-1">Ingen bildbedömning utförd</span>
+              {% endif %}
+              {% if view.app_errors %} · Appfel {{ view.app_errors }}{% endif %}
+              {% if view.blocked_requests %} · Blockerade anrop {{ view.blocked_requests }}{% endif %}
+            </figcaption>
+            {% if view.slot %}
+              {% set link = url_for('agent_sessions.image', mission_id=turn.mission_id, slot=view.slot) %}
+              <a href="{{ link }}" class="block" target="_blank" rel="noopener">
+              <img src="{{ link }}" width="{{ 144 if view.width == 390 else view.width }}" height="{{ 312 if view.width == 390 else view.height }}" loading="lazy" class="rounded-lg mx-auto max-w-full h-auto" alt="Öppna skärmbild av {{ job.page }} i {{ view.width }} pixlars bredd">
+              </a>
+            {% else %}
+              <span class="az-muted text-xs">Skärmbilden är inte längre tillgänglig.</span>
+            {% endif %}
+            {% if view.frames %}
+              <details class="az-disclosure" data-journey>
+                <summary>Visa bildserie · {{ view.frames|length }} bilder</summary>
+                <div class="space-y-2 mt-3">
+                  <label class="az-label" hidden data-step-control>
+                    Bläddra mellan stegen
+                    <input type="range" min="0" max="{{ view.frames|length - 1 }}" step="1" value="0" class="w-full" aria-label="Steg i bildserien">
+                  </label>
+                  <ol class="space-y-2" aria-live="polite">
+                    {% for frame in view.frames %}
+                      {% set image_url = url_for('agent_sessions.image', mission_id=turn.mission_id, slot=frame.slot) %}
+                      {% set caption = 'Startläge' if not frame.step else 'Steg ' ~ frame.step ~ ' · ' ~ job.steps[frame.step - 1] %}
+                      <li data-journey-frame>
+                        <p class="mb-2 break-words text-sm">{{ caption }}</p>
+                        <a class="block" href="{{ image_url }}" target="_blank" rel="noopener">
+                          <img loading="lazy" src="{{ image_url }}" alt="{{ caption }} vid {{ view.width }} pixlar" class="rounded-lg mx-auto max-w-full h-auto">
+                        </a>
+                      </li>
+                    {% endfor %}
+                  </ol>
+                </div>
+              </details>
+            {% endif %}
+            {% if view.overlay %}
+              {% set diff = url_for('agent_sessions.image', mission_id=turn.mission_id, slot=view.overlay) %}
+              <details class="az-disclosure">
+                <summary>Visa ändrade pixlar</summary>
+                <a class="block" href="{{ diff }}" target="_blank" rel="noopener">
+                  <img class="rounded-lg mx-auto max-w-full h-auto" loading="lazy" src="{{ diff }}" alt="Ändringar sedan utgångsläget markerade i rosa" width="{{ 144 if view.width == 390 else view.width }}">
+                </a>
+              </details>
+            {% endif %}
+          </figure>
+        {% endfor %}
+      </div>
+    {% endfor %}
+    {% if job.diagnostics %}<p>Extra felsökningskommandon · {{ job.diagnostics|length }}</p>{% endif %}
+  </div>
+{% endmacro %}

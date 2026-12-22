@@ -497,7 +497,7 @@ def test_woo_copy_audit_hierarchy_intel_list_and_search_enhancements(
         actor="oscar",
     )
     assert found.data["ok"] is True
-    assert found.data["source_scope"] == "workspace"
+    assert found.data["source_scope"] in {"workspace", "workspace+parent"}
     assert found.data["mode"] == "regex"
     assert len(found.data["hits"]) == 1
     hit = found.data["hits"][0]

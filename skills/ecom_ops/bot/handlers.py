@@ -96,6 +96,7 @@ from ecom_ops.bot.handlers_clarify_media import (  # noqa: F401
     _is_unrelated_lookup,
     _normalize_inbound_image_paths,
 )
+from ecom_ops.bot.mission_handlers import handle_mission_command
 from ecom_ops.bot.openclaw_commands import dispatch_openclaw_command  # noqa: F401
 from ecom_ops.bot.progress_events import (  # noqa: F401
     ProgressCallback,
@@ -128,6 +129,7 @@ from ecom_ops.bot.reply import (  # noqa: F401
     safe_workspace_attachments,
     telegram_markup_to_actions,
     triage_cases_actions,
+    wp_direct_deploy_actions,
     wp_staging_blocked_actions,
     yes_no_actions,
 )
@@ -500,6 +502,10 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
 
         # Invalidate any open quick-reply buttons on inbound free-text without touching state["flow"].
         self._cancel_active_quick_replies(chat_id)
+
+        mission = handle_mission_command(self, chat_id, raw, actor=actor, task_id=task_id)
+        if mission is not None:
+            return mission
 
         wp_command = self._wp_context_command(chat_id, raw, on_progress=on_progress)
         if wp_command is not None:
@@ -1155,10 +1161,79 @@ class BotHandler(CallbacksMixin, CasesMailMixin, ClarifyMediaMixin):
             paired_staging_id = (
                 paired_staging_site_id_for(site_id) if (is_prod_site and site_id) else ""
             )
-            use_staging_mirror_push = bool(
-                (is_prod_site and paired_staging_id)
-                or (is_staging_site and site_id and not is_mock_mode())
+            from ecom_ops.runtime_env import staging_first_required
+
+            plan_status_val = (
+                str(review_plan_row.get("status") or "").strip().lower()
+                if isinstance(review_plan_row, dict)
+                else ""
             )
+            use_staging_mirror_push = bool(
+                staging_first_required()
+                and (
+                    (is_prod_site and paired_staging_id)
+                    or (is_staging_site and site_id and not is_mock_mode())
+                )
+            )
+            use_direct_backup_deploy = bool(
+                (not staging_first_required())
+                and (is_prod_site or (is_staging_site and site_id and not is_mock_mode()))
+            )
+            if use_direct_backup_deploy:
+                plan_deployable = (
+                    isinstance(review_plan_row, dict)
+                    and (
+                        not plan_status_val
+                        or plan_status_val in {"tests_passed", "staged", "production_review"}
+                    )
+                    and not review_plan_row.get("superseded_by")
+                )
+                is_high_risk_plan = (
+                    isinstance(review_plan_row, dict)
+                    and str(review_plan_row.get("risk") or "").lower() == "high"
+                )
+                if can_push_draft and plan_deployable:
+                    bind_staging_callback_proposals(
+                        self,
+                        chat_id,
+                        plan=review_plan_row,
+                        actor=actor,
+                        callbacks=(f"wpreview:deploy_live:{review_plan_id}",),
+                        allow_human_reviewers=False,
+                    )
+                    push_text = (
+                        f"{text}\n\n"
+                        "💾 Automatisk backup av nuvarande kod sparas innan utskick."
+                    )
+                    if is_high_risk_plan:
+                        push_text += (
+                            "\n⚠️ Varning (hög risk): en extra förhandsbackup sparas automatiskt "
+                            "i Ändringsloggen innan ändringen skickas."
+                        )
+                    return _finish_reply(
+                        bot_reply(
+                            push_text,
+                            actions=wp_direct_deploy_actions(
+                                review_plan_id,
+                                target_env=plan_env,
+                                review_url=url,
+                            ),
+                            needs_typing=True,
+                            **attachment_kwargs,
+                        )
+                    )
+                final_text = text + (
+                    f"\n\nGranskning: {url}" if url and url not in text else ""
+                )
+                dash_actions = wp_staging_blocked_actions(url)
+                return _finish_reply(
+                    bot_reply(
+                        final_text,
+                        actions=dash_actions,
+                        needs_typing=True,
+                        **attachment_kwargs,
+                    )
+                )
             if use_staging_mirror_push:
                 plan_status_val = (
                     str(review_plan_row.get("status") or "").strip().lower()

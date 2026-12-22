@@ -70,14 +70,68 @@ AZOM_DASHBOARD_PUBLIC_URL=https://agent.azom.se
 - **Ingen** dashboard Basic Auth på webhooken.
 - Skydd: Meta verify-token (GET) + HMAC med `MESSENGER_APP_SECRET` (POST).
 - Prenumerera i Meta: `messages`, `messaging_postbacks`.
-- Dedup: atomisk per Messenger `mid` i SQLite (`AZOM_DATA_DIR/messenger_jobs.sqlite3`).
+- SQLite-kön i `AZOM_DATA_DIR/messenger_jobs.sqlite3` tar emot varje `mid` en gång. När `mid` saknas använder kön ett fingeravtryck av avsändare, mottagare, tidsstämpel, typ och innehåll. Utan både `mid` och tidsstämpel kan två identiska händelser vara olika knapptryck. Då förblir de separata och samma engångsgodkännande får fortfarande bara användas en gång.
 - Hållbara förslag & callbacks: `infrastructure/dashboard/webhooks.py` delar ut en SQLite-baserad `proposal_store` (`AZOM_DATA_DIR/messenger_proposals.sqlite3`) till `BotHandler` så att `clarify:*`, `qr:*`, `proposal:*`, `wpreview:*` samt äldre `order:set:*`, `cases:approve:*` och `product:desc:*` binds hållbart till `(actor, domain/market, target_id, expiry)` med engångskonsumtion.
 - Quick Replies & bilder (paritet med Telegram):
   - `actions_to_messenger_quick_replies()` skickar upp till **13** nativa Quick Reply-chips (`content_type: "text"`) automatiskt när `actions` innehåller `clarify:*`, kontextuella `qr:*`-snabbval (1–2 knappar, aldrig 3-knappsmallen, med eventuell `🔗 Öppna i Dashboard`-URL inkluderad som footer i meddelandetexten) eller fler än 3 val (så alla 4 `<clarify>`-val + `✍️ Skriv egen förklaring` + `✖️ Avbryt` ryms utan att klippas vid 3 knappar); `parse_webhook_payload()` tolkar `quick_reply.payload` som `kind="callback"`. Fritext fungerar alltid (`flow` låses inte för `qr:*`) och avbryter automatiskt öppna `qr-*`-förslag; `qr:*` undertrycks alltid när HITL-knappar finns och kan aldrig skicka kundmejl eller utföra mutationer.
   - Inkommande bildbilagor i webhooken extraheras till `image_urls` och hämtas med anti-SSRF-skyddade `download_messenger_image()` (endast HTTPS, blockerar privata/loopback/link-local IP-adresser, verifierar PNG/JPEG/WEBP magic bytes och sparar under `AZOM_DATA_DIR/messenger_inbox_media/<peer_id>/`).
   - Utgående arbetsyteskärmdumpar (upp till 4 allowlistade PNG-bilder via `safe_workspace_attachments()`, inklusive `compare-desktop.png`) laddas upp via Graph API multipart i `send_bot_reply()` med strikt respekt för `AZOM_USE_MOCK`, `MESSENGER_SEND_ENABLED` och `AZOM_NULL_SEND`.
-- Asynkron kö & UX: `POST /webhooks/messenger` lägger eventet i `MessengerJobQueue` (`WAL`, max 2 bakgrundsarbetare, återställer `running` → `pending` vid omstart) och svarar HTTP **200** direkt i drift. Bakgrundsarbetaren skickar `sender_action: typing_on` och delar svar vid ≤1950 tecken per meddelande (knappar/Quick Replies på sista chunken). (Under synkrona Flask-tester töms kön inline om inte `AZOM_MESSENGER_ASYNC_IN_TESTS=1` sätts.)
+- `POST /webhooks/messenger` sparar händelsen i `MessengerJobQueue` med SQLite WAL och svarar HTTP **200** direkt i drift. Två arbetare kan som standard hantera olika konversationer parallellt. Varje konversation behandlas i köordning. Arbetaren skickar `sender_action: typing_on` och delar svaret vid högst 1950 tecken per meddelande. Knappar och Quick Replies visas på sista delen. Synkrona Flask-tester tömmer kön direkt om inte `AZOM_MESSENGER_ASYNC_IN_TESTS=1` är satt.
 - `AZOM_TELEGRAM_MODEL_ROUTE` påverkar bara Telegram (valfri `AZOM_MESSENGER_MODEL_ROUTE` för Messenger).
+
+### Avbrutna jobb och kontroll efter fel
+
+När dashboarden startar i drift väcker den en befintlig kö om Messenger är konfigurerat, bakgrundsarbete är tillåtet och null-send är av. En giltig webhook som levereras igen kan också väcka kön utan att lägga till ett nytt jobb.
+
+Kön kontrollerar avsändarens behörighet före köläggning och sparar den tilldelade rollen. Arbetaren kontrollerar åtkomsten igen före körning och före svar. Om rollen ändras eller behörigheten dras in stoppas jobbet med `access_revoked`. Äldre, ännu oprövade jobb saknar sparad roll och kräver aktuell behörighet. Även färdiga researchrapporter kräver att mottagaren fortfarande har samma roll.
+
+Vid start och regelbundet under drift kontrollerar arbetarna avbrutna jobb. Ett lås per arbetarplats gäller även mellan processer på samma värd. Operativsystemet släpper låset om processen dör. Ett långsamt jobb behåller därmed sin plats. Vid uppgradering ska gamla dashboardprocesser stoppas innan den nya versionen öppnar kön.
+
+| Läge | Vad kön gör |
+|---|---|
+| Förberedelse (`claimed`) | Ett fel före anropet till botten tillåter högst två försök totalt. |
+| Bearbetning (`handling`) | Botten kan redan ha utfört en godkänd åtgärd. Avbrott ger `failed` och kräver kontroll. |
+| Svar (`replying`) | Samtliga delar måste bekräftas. Uteblivet eller delvis levererat svar ger `failed`. Botten kör inte om åtgärden. |
+| Simulering (`simulated`) | Ett mockjobb kan slutföras utan nätverk. Spärrad leverans i drift registreras som `reply_suppressed`. |
+| Uppgradering (`legacy_uncertain`) | Äldre jobb i `running` eller `pending` där ett försök redan gjorts saknar uppgift om möjliga sidoeffekter. Kön stoppar dem för kontroll. |
+
+Oscar ser antalet misslyckade jobb i `/ops/runtime`. **Avstämning** visar hur många av dem som kan ha hunnit utföra en åtgärd eller skicka ett svar. Även manuellt kontrollerade jobb ingår så länge felraden finns kvar. Kontrollera jobbnummer, fas och felkod i dashboardtjänstens logg. Vid osäkerhet ska du först kontrollera ärendets eller orderns faktiska status och vilka svar som nått fram. Ett misslyckat Messenger-svar kan höra till en redan genomförd åtgärd. Återställ aldrig jobbet manuellt till `pending`.
+
+För färdiga researchjobb delar direktaviseringen och den periodiska kontrollen samma leveranslås. Arbetaren läser om jobbet före utskick. Om en avbruten leverans står kvar i `sending` markeras den som `failed`. Ett nytt försök sker bara om Messenger uttryckligen avvisat alla delar på grund av anropsgränsen. Själva rapporten finns kvar i dashboarden.
+
+### Parallella butikskontroller i Messenger
+
+Skriv `/uppdrag plan mock-shop health security` i mockläge för att se en plan. Starta med `/uppdrag start mock-shop health security` eller skriv ”Granska butiken mock-shop parallellt” för alla områden. Svaret innehåller ett uppdrags-id (`mis-…`) och knapparna **Uppdatera status** och **Historik**. Uppdraget gör enbart läsningar. Du hämtar resultatet när du vill.
+
+Använd `/uppdrag list` för att hitta dina uppdrag i Messenger. Knappen **Uppdatera status** läser bara resultat för rätt PSID och roll. Kontrollerna behörighetsprövas även när de körs i bakgrunden. Utanför mockläge kräver start och styrning en konfigurerad `MESSENGER_PAGE_ACCESS_TOKEN`. Körning kräver även `AZOM_MISSIONS_LIVE_ENABLED=1` och `WP_OPS_READ`.
+
+Se [gemensamma kommandon för butikskontroller](TELEGRAM_OPENCLAW.md#parallella-butikskontroller) för historik, paus, utökning, nya försök och avbrott. Ett id från Telegram fungerar inte i Messenger även om du har samma roll.
+
+#### Projektteam i Messenger
+
+Skriv `/uppdrag områden` för att se vilka arbetsområden du har tillgång till. Prova `/uppdrag teamplan projekt Förbered kundservice inför kampanjen` och starta sedan med `/uppdrag team projekt Förbered kundservice inför kampanjen`. Du kan kombinera områden utan att välja en sajt. Underlag för en bestämd order måste verifieras i WooCommerce.
+
+Med `/uppdrag agenter <id>` ser du vilka specialister som frågar varandra om underlag. Läs det granskade förslaget med `/uppdrag förslag <id>`. Följ [stegen för projektteam](TELEGRAM_OPENCLAW.md#projektteam) för återkoppling till en specialist, versionshistorik och fristående varianter. Kommandona fungerar likadant i Messenger. Varje variant börjar med en egen anropsbudget. Förslagen ändrar inga kundärenden, kampanjer eller webbplatser.
+
+#### Agentsessioner i Messenger
+
+Starta med `/uppdrag session agent Granska kundservice` och fortsätt med `/uppdrag session fråga <ses-id> <revision> <mål>`. Direktsvar märks som ogranskade. För ett team med oberoende granskning använder du `/uppdrag session start <mål>`. Se [alla sessionskommandon](TELEGRAM_OPENCLAW.md#fristående-agentsessioner) för att frigöra en specialist, förgrena arbetet eller arkivera. Bara sessioner från den aktuella Messenger-chatten visas här. Varje ny tur kan använda upp till 24 modellanrop i skarp drift. I dashboarden kan du kommentera texten i ett granskat förslag och jämföra versioner.
+
+Starta med `/uppdrag session dialog <mål>` för att låta teamet ställa följdfrågor. Hämta frågans id och aktuell revision med `/uppdrag session visa <ses-id>`. Svara i samma chatt med `/uppdrag session svara <ses-id> <revision> <ask-id> <svar>`. Skriv 3–240 tecken på en rad utan kunduppgifter, länkar eller hemligheter. Ett svar gäller bara den frågan och ger inget godkännande.
+
+Med `/uppdrag session visa <ses-id>` ser du kopplade undersessioner i samma chatt. Använd `/uppdrag session hämta <ses-id> <revision> <referens> <mål>` för att ta med ett granskat förslag i en ny bedömning. Väljer du ett pågående uppdrag väntar huvudsessionen på det granskade förslaget. Teamet kontrollerar underlaget på nytt.
+
+Köa upp till fem följdfrågor med `/uppdrag session köa <ses-id> <revision> <mål>`. Du kan ändra, prioritera eller stryka en väntande fråga med dess `q-*`. Efter avbrott eller fel krävs en ny begäran för att fortsätta kön. Se [kökommandon och exempel](TELEGRAM_OPENCLAW.md#fristående-agentsessioner).
+
+#### Modellteam i Messenger
+
+Förhandsvisa tillåtna läsningar med `/uppdrag teamplan mock-shop Granska tillägg och säkerhet`. Starta med `/uppdrag team mock-shop Granska tillägg och säkerhet`. Beskriv ett offentligt mål på en rad med 3–240 tecken utan kunduppgifter, länkar eller hemligheter. I mockläge simuleras alla agenter lokalt. Vanliga fritextgranskningar använder fasta kontroller.
+
+Azom kontrollerar målet innan det läggs i Messengerkön. Vid avvisning sparar kön bara kommandot utan argument och du får hjälp att formulera ett nytt mål.
+
+Välj **Uppdatera status** för resultatet. Skriv `/uppdrag agenter <id>` för roller, delegering, underlag och misslyckade modellförsök. När statusen erbjuder `steer` kan du ändra målet med `/uppdrag steer <id> Prioritera risker inför uppdatering`. Läs [så arbetar modellteamet](TELEGRAM_OPENCLAW.md#modellteam-för-butikskontroller) för mer om granskning och omplanering.
+
+Utöver kanalens vanliga behörigheter och driftkrav kräver livekörning `AZOM_USE_MOCK=0` och `AZOM_MISSION_MODELS_ENABLED=1` i processmiljön. Modellanropen kan medföra kostnader. Teamet har enbart läsbehörighet.
 
 ### Verifiera lokalt / på host
 

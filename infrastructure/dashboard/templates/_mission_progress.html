@@ -1,0 +1,159 @@
+{% import "_ui.html" as ui %}
+{% import "_mission_ui.html" as m %}
+{% from "_icons.html" import icon %}
+{% set actions = mission.available_actions %}
+{% set active = mission.status in ('queued', 'running') or mission.tasks | selectattr('status','equalto','running') | list %}
+{% set finished = mission.tasks | rejectattr('status', 'in', ('pending','running','cancelled')) | list | length %}
+{% set total = mission.tasks|length %}
+{% set labels = {} %}
+{% for task in mission.tasks %}{% set _ = labels.update({task.id: task.label}) %}{% endfor %}
+{% set team = mission.get('team', False) %}
+{% set collab = mission.get('collaboration', {}) %}
+<div id="mission-progress" class="space-y-5"{% if active %} data-poll-url="{{ url_for('missions.detail', mission_id=mission.id, progress=1) }}"{% endif %}>
+  <section class="az-card space-y-4" aria-labelledby="outcome-heading">
+    {% if team %}
+      <div class="space-y-2 border-b border-ink-700 pb-4">
+        <div class="flex flex-wrap items-center gap-2">
+          {{ ui.status_badge('neutral' if collab.simulation else 'info', 'Kodjobb' if mission.coding else ('Simulerat agentteam' if collab.simulation else 'Agentteam')) }}
+          {% if collab.simulation %}<span class="text-xs text-mist-300">Inga externa modellanrop</span>{% endif %}
+        </div>
+        <p class="break-words font-display text-lg font-semibold text-mist-100">{{ mission.goal }}</p>
+        {% if mission.coding %}
+          <p class="az-muted text-xs">{{ mission.coding.rounds|length }} kontrollomgångar · {{ collab.calls }} modellanrop</p>
+          <a class="az-btn-secondary az-btn-sm" href="{{ url_for('agent_sessions.detail', session_id=mission.session_id) }}">Visa kontroller och ändringar i sessionen</a>
+        {% else %}
+          <p class="az-muted text-xs">Tillåtna kontroller · {{ mission.scope | map(attribute='label') | join(' · ') }}</p>
+        {% endif %}
+      </div>
+    {% endif %}
+    <div class="flex flex-wrap items-start justify-between gap-3">
+      <div class="min-w-0 space-y-2" role="status">
+        <div class="flex items-center gap-2.5">
+          <h2 class="font-display font-semibold" id="outcome-heading">Lägesbild</h2>
+          {{ m.state(mission.status) }}
+        </div>
+        <p>{{ mission.summary }}</p>
+      </div>
+      <div class="az-btn-group">
+        {% for action, label in [('pause','Pausa'),('resume','Återuppta'),('retry','Försök igen'),('cancel','Avbryt')] %}
+          {% if action in actions and (not team_disabled or action in ('cancel', 'pause')) %}
+          <form method="post" action="{{ url_for('missions.control', mission_id=mission.id, action=action) }}"
+                {% if action == 'cancel' %}data-confirm="Återstående kontroller stoppas. Ett avbrutet uppdrag kan inte återupptas." data-confirm-title="Avbryt uppdraget?" data-confirm-ok="Avbryt uppdrag" data-confirm-danger="1"{% endif %}>
+            <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+            <input type="hidden" name="request_key" value="{{ revision }}-{{ action }}">
+            <button type="submit" class="{{ 'az-btn-danger-outline' if action == 'cancel' else 'az-btn-secondary' }} az-btn-sm">{{ label }}</button>
+          </form>
+          {% endif %}
+        {% endfor %}
+      </div>
+    </div>
+    <div>
+      <div class="mb-1.5 flex flex-wrap items-center justify-between gap-1 text-xs text-mist-300">
+        <label for="mission-meter">{{ finished }} av {{ total }} {% if team and active %}planerade {% endif %}steg avslutade</label>
+        <span>Uppdaterat <time datetime="{{ mission.updated_at }}">{{ mission.updated_at|fmt_dt }} UTC</time></span>
+      </div>
+      <progress class="az-progress {{ 'az-progress-warn' if mission.status in ('partial','failed') else '' }}" id="mission-meter" value="{{ finished }}" max="{{ total }}">{{ finished }}/{{ total }}</progress>
+    </div>
+    {% if team_disabled and (active or mission.status == 'paused') %}
+      {{ ui.info_callout("warn", "Teamkörning är avstängd", "Kontakta Oscar om du vill fortsätta uppdraget.") }}
+    {% elif mission.status == 'queued' and worker_disabled %}
+      {{ ui.info_callout("warn", "Bakgrundskörning avstängd", "Uppdraget ligger i kö tills en arbetare tar över.") }}
+    {% else %}
+      {% if mission.next_step and mission.next_step != mission.advice %}
+        <p class="break-words text-sm text-mist-300"><strong class="mr-1 text-mist-100">Nästa steg</strong> {{ mission.next_step }}</p>
+      {% endif %}
+    {% endif %}
+  </section>
+  {% if mission.response %}
+    <section class="az-card space-y-3">
+      {{ ui.card_header("Agentens direktsvar", "Svaret har inte granskats oberoende.") }}
+      <p class="break-words text-mist-100">{{ mission.response }}</p>
+    </section>
+  {% endif %}
+  {% if team and (mission.analysis or mission.advice) %}
+    <section class="az-card space-y-4" aria-labelledby="analysis-heading">
+      {{ ui.card_header("Teamets bedömning", "Kontrollera underlaget innan du fattar beslut. Inga ändringar har gjorts.", heading_id="analysis-heading") }}
+      {% if mission.analysis %}<p class="whitespace-pre-line break-words text-mist-100">{{ mission.analysis }}</p>{% endif %}
+      {% if mission.advice %}{{ ui.info_callout("info", "Rekommendation", mission.advice) }}{% endif %}
+      {% if references %}
+        <div class="flex flex-wrap items-center gap-2 text-sm text-mist-300">
+          Underlag
+          {% for ref in references if ref in labels %}
+            <a class="az-btn-ghost az-btn-sm" href="#step-{{ ref }}">{{ labels[ref] }} {{ icon('arrow-right', 'xs') }}</a>
+          {% endfor %}
+        </div>
+      {% endif %}
+    </section>
+  {% endif %}
+  {% if mission.project %}
+    {% if mission.artifacts %}{% include "_mission_artifacts.html" %}{% endif %}
+    {% if workspaces %}
+      <nav class="az-card space-y-3" aria-label="Följ upp resultat">
+        <h2 class="font-display font-semibold">Följ upp i projektet</h2>
+        <div class="az-btn-group">
+          {% for label, href in workspaces %}
+            <a class="az-btn-secondary az-btn-sm" href="{{ href }}">{{ label }} {{ icon('arrow-right', 'xs') }}</a>
+          {% endfor %}
+        </div>
+      </nav>
+    {% endif %}
+  {% endif %}
+  <div class="grid items-start gap-5 lg:grid-cols-3">
+    <section class="az-card min-w-0 lg:col-span-2" aria-labelledby="task-heading">
+      {% if mission.coding %}
+        {{ ui.card_header("Kodjobb", "Varje redigeringsförsök måste klara de beställda kontrollerna.", heading_id="task-heading") }}
+      {% elif team %}
+        {{ ui.card_header("Arbetsfördelning", "Följ vem som delegerade varje steg och vilka resultat som låg till grund för bedömningen.", heading_id="task-heading") }}
+      {% else %}
+        {{ ui.card_header("Kontroller", heading_id="task-heading") }}
+      {% endif %}
+      {{ m.steps(mission.tasks) }}
+    </section>
+    <div class="min-w-0 space-y-5">
+      {% if team %}
+      {% if 'steer' in actions and not team_disabled %}
+        <details class="az-card">
+          <summary class="cursor-pointer text-sm font-semibold">Ändra teamets mål</summary>
+          <form method="post" class="mt-4 space-y-3" action="{{ url_for('missions.control', mission_id=mission.id, action='steer') }}">
+            <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+            <input type="hidden" name="request_key" value="{{ revision }}-steer">
+            <p class="text-sm text-mist-300">Teamet planerar om inom samma urval. Tidigare analys ersätts. Giltiga kontrollresultat, använda anrop och kostnader finns kvar.</p>
+            {{ m.goal_field('mission-steer', 'Nytt mål', mission.goal, required=True, project=mission.project) }}
+            <button type="submit" class="az-btn-primary az-btn-sm" data-busy-label="Planerar om…">Planera om</button>
+          </form>
+        </details>
+      {% endif %}
+      {{ m.collaboration(collab) }}
+      {% endif %}
+      {% if available and 'add' in actions %}
+      <details class="az-card">
+        <summary class="cursor-pointer text-sm font-semibold">Lägg till kontroller</summary>
+        <form method="post" class="mt-4 space-y-3" action="{{ url_for('missions.control', mission_id=mission.id, action='add') }}">
+          <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+          <input type="hidden" name="request_key" value="{{ revision }}-add">
+          <p class="az-muted">Tidigare resultat behålls.{% if mission.status == 'paused' %} Nya steg väntar tills du återupptar uppdraget.{% endif %}</p>
+          {{ m.choose(available) }}
+          <button type="submit" class="az-btn-secondary az-btn-sm">{{ icon('plus','sm') }} Lägg till</button>
+        </form>
+      </details>
+      {% endif %}
+      <section class="az-card" aria-labelledby="events-heading">
+        {{ ui.card_header("Händelser", "Senaste först · UTC", heading_id="events-heading") }}
+        <ol class="space-y-4 border-l border-ink-600">
+          {% for event in mission.events|reverse %}
+            <li class="relative pl-4">
+              <span class="absolute -left-1 top-1.5 h-2 w-2 rounded-full bg-steel-400" aria-hidden="true"></span>
+              <time class="text-xs tabular-nums text-mist-400" datetime="{{ event.at }}">{{ event.at[:19]|replace('T', ' ') }}</time>
+              {% if event.task_id in labels %}
+                <p><a class="text-sm text-steel-300 hover:underline" href="#step-{{ event.task_id }}">{{ labels[event.task_id] }}</a></p>
+              {% endif %}
+              <p class="break-words text-sm text-mist-200">{{ event.message }}</p>
+            </li>
+          {% else %}
+            <li class="az-muted pl-4">Inga händelser ännu.</li>
+          {% endfor %}
+        </ol>
+      </section>
+    </div>
+  </div>
+</div>

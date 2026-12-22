@@ -264,7 +264,7 @@ class XaiApiKeyRoute:
             content=content,
             provider=self.provider,
             route_id=self.route_id,
-            model=model,
+            model=data.get("model", "") if request.profile_guard is not None and not streaming else model,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             total_tokens=total_tokens,

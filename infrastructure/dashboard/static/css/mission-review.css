@@ -1,0 +1,40 @@
+.mr-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+}
+.mr-body, .mr-quote {
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.mr-body[data-field="title"] { font-weight: 600; }
+.mr-body mark {
+  color: inherit;
+  border-radius: .16rem;
+  text-decoration-thickness: .08em;
+}
+.mr-right mark {
+  background: #10513c;
+  text-decoration-line: underline;
+  text-underline-offset: .15em;
+}
+.mr-left mark {
+  background: #643445;
+  text-decoration-line: line-through;
+}
+.mr-quote {
+  padding-inline-start: .8rem;
+  border-inline-start: .17rem solid #80b0df;
+  color: #bfd2ea;
+  font-size: .9rem;
+}
+.mr-thread:target { outline: 1px solid #80b0df; }
+.mr-thread, .mr-body { scroll-margin-block: 6rem; }
+.mr-body::selection, .mr-body mark::selection {
+  background: #a7d6ff;
+  color: #092139;
+}
+@media (max-width: 48rem) {
+  .mr-pair { grid-template-columns: minmax(0, 1fr); }
+}

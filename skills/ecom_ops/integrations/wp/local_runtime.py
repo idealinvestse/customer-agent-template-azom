@@ -9,15 +9,15 @@ copies host secrets into the PHP child environment.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -229,8 +229,13 @@ def _render_wp_config(
     return rendered
 
 
-def _render_router(*, wp_core: Path, wp_content: Path, wp_config: Path) -> str:
+def _render_router(*, wp_core: Path, wp_content: Path, wp_config: Path, probe: str | None = None) -> str:
+    if probe is None:
+        probe = secrets.token_hex(16)
+    if not re.fullmatch(r"[a-f0-9]{32}", probe):
+        raise ReviewError("SandboxRuntimeUnavailable")
     replacements = {
+        "__AZOM_PROBE__": probe,
         "__WP_CORE__": _php_escape(str(wp_core.resolve()).replace("\\", "/")),
         "__WP_CONTENT__": _php_escape(str(wp_content.resolve()).replace("\\", "/")),
         "__WP_CONFIG__": _php_escape(str(wp_config.resolve()).replace("\\", "/")),
@@ -398,9 +403,10 @@ class LocalWordPressSandbox:
             ),
             encoding="utf-8",
         )
+        self._probe = secrets.token_hex(16)
         router = self.sandbox_dir / "router.php"
         router.write_text(
-            _render_router(wp_core=wp_core, wp_content=wp_content, wp_config=wp_config),
+            _render_router(wp_core=wp_core, wp_content=wp_content, wp_config=wp_config, probe=self._probe),
             encoding="utf-8",
         )
 
@@ -442,20 +448,22 @@ class LocalWordPressSandbox:
 
     def _wait_ready(self) -> None:
         deadline = time.monotonic() + self.startup_timeout_s
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        while time.monotonic() < deadline:
+        # Check the serving process alone. A full theme render can block PHP's
+        # single worker during cold start and queue several copies of that render.
+        while (remaining := deadline - time.monotonic()) > 0:
             if not self.is_alive():
                 raise ReviewError("SandboxRuntimeUnavailable")
+            connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=min(remaining, 2.0))
             try:
-                with opener.open(self.url, timeout=2.0) as resp:
-                    if resp.status >= 100:
-                        return
-            except urllib.error.HTTPError as exc:
-                # An HTTP 500 from a broken negative theme still proves PHP is up and serving.
-                if exc.code >= 100:
-                    return
-            except (urllib.error.URLError, OSError):
-                time.sleep(0.15)
+                connection.request("HEAD", "/__azom_server_ready")
+                with connection.getresponse() as response:
+                    if response.status != 204 or response.getheader("X-Azom-Ready") != self._probe:
+                        raise ReviewError("SandboxRuntimeUnavailable")
+                return
+            except (OSError, http.client.HTTPException):
+                time.sleep(min(0.15, max(0.0, deadline - time.monotonic())))
+            finally:
+                connection.close()
         raise ReviewError("SandboxRuntimeUnavailable")
 
     def record(self) -> dict[str, Any]:

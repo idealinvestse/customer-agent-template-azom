@@ -248,10 +248,10 @@ def test_workspace_recovery_hints_open_copy_read_patch_and_search(
     assert "plan_id" in bad_search.data["hint"]
     assert "kind" in bad_search.data["hint"]
 
-    # Workspace search with 0 hits points to parent theme
+    # Workspace-only search (include_parent=False) with 0 hits points to parent theme
     zero_hits = tools.execute(
         "wp_search_component",
-        {"site_id": "mock-staging", "plan_id": plan_id, "query": "Gamla gatan"},
+        {"site_id": "mock-staging", "plan_id": plan_id, "query": "Gamla gatan", "include_parent": False},
         actor="oscar",
     )
     assert zero_hits.data["ok"] is True

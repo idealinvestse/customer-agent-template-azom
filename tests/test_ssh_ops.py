@@ -67,6 +67,7 @@ def test_subprocess_ssh_runner_handles_missing_binary_oserror(monkeypatch, tmp_p
 
     key = tmp_path / "id_ed25519"
     key.write_text("dummy", encoding="utf-8")
+    key.chmod(0o600)  # Exercise the missing executable after validating key permissions.
     kh = tmp_path / "known_hosts"
     kh.write_text("example.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey\n", encoding="utf-8")
 

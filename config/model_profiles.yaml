@@ -355,7 +355,7 @@ profiles:
       max_total_input_chars: 28000
     fallback_policy:
       allow_fallback: true
-      on_schema_error: none
+      on_schema_error: escalate_next_slot
       on_rate_limit: immediate_failover
       on_all_failed: tool_data_fallback
     mounts:
@@ -477,7 +477,7 @@ profiles:
       max_total_input_chars: 64000
     fallback_policy:
       allow_fallback: true
-      on_schema_error: none
+      on_schema_error: escalate_next_slot
       on_rate_limit: immediate_failover
       on_all_failed: tool_data_fallback
     mounts:

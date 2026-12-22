@@ -14,6 +14,7 @@
   - [Tvåstegs dialogrouting (`dialog_state`) och `TaskScratchpad`](#tv%C3%A5stegs-dialogrouting-dialog_state-och-taskscratchpad)
   - [Live-status och strömmande svar (`LiveStatusBoard`)](#live-status-och-str%C3%B6mmande-svar)
   - [Bakgrundsjobb, parallella uppgifter och hybrid styrning](#bakgrundsjobb-parallella-uppgifter-och-hybrid-styrning)
+  - [Parallella butikskontroller](#parallella-butikskontroller)
 - [Environment & dashboard](#environment)
 - [Slash-katalog](#slash-katalog-openclaw-kompatibel--azom)
 - [Hybrid free-text & verktygsloopar (`DynamicLoopController`)](#hybrid-free-text)
@@ -112,7 +113,11 @@ Läsvarv för flera ordrar hämtar högst åtta kända ordernummer först och l�
 
 ### Bakgrundsjobb, parallella uppgifter och hybrid styrning
 
-Telegram tar emot uppdateringar oberoende av modell- och verktygsjobb. En SQLite-inbox sparar varje `update_id` innan poll-cursorn flyttas. Två arbetare kör som standard (`AZOM_TELEGRAM_WORKERS`, tillåtet 1–4); en databaslease hindrar en andra process från att poll:a samma bot. Varje jobb har ett eget `task_id` och upp till **3 läsuppgifter** (`read_turn`, `page_review`, läs-callbacks) kan köras parallellt i samma chatt, medan godkända skrivåtgärder (`kind='action'`) alltid serialiseras både per chatt och via SQLite-resurslås (`bot_resource_locks`).
+Telegram tar emot uppdateringar oberoende av modell- och verktygsjobb. En SQLite-inbox sparar varje `update_id` innan poll-cursorn flyttas. Två arbetare kör som standard (`AZOM_TELEGRAM_WORKERS`, tillåtet 1–4). Ett tidsbegränsat databaslås hindrar en andra process från att hämta uppdateringar för samma bot.
+
+- **Turordning.** Kön utgår från ankomsttiden och lägger till fem sekunder per aktivt jobb i samma chatt när den jämför väntande jobb. En ledig arbetare kan därmed ta en fråga från en annan chatt först. Finns bara en körbar uppgift startar den direkt.
+- **Parallellitet.** Högst tre jobb får vara aktiva per chatt. Bara ett jobb per `task_id` körs åt gången. Medan en lästur eller läsknapp håller chattens lås (`wp_chat`) stannar nya sådana jobb i kön. Arbetarna kan då ta uppgifter från andra chattar. Sidgranskning har en egen körväg. Godkända skrivåtgärder (`kind='action'`) körs en i taget per chatt och resurs (`bot_resource_locks`). Vid knapptryck bestämmer det valda förslaget vilken sajt som låses.
+- **Avbrott och omstart.** Varje körförsök får ett eget lås (`lease_owner`). Systemet förnyar jobbets och resursens lås tillsammans. Om jobbet tas över kan det gamla försöket inte starta en godkänd åtgärd, förbruka följdfrågor eller spara ett nytt slutsvar. När du avbryter ett läsjobb avbryts även väntande följdfrågor.
 
 - **Hybrid styrning vs ny parallell uppgift (`steer_router.py`):**
   1. `/task <text>` startar alltid en ny parallell uppgift.
@@ -130,6 +135,69 @@ Telegram tar emot uppdateringar oberoende av modell- och verktygsjobb. En SQLite
 - Slutliga svar och Telegram-meddelande-id sparas för leveransförsök med exponentiell backoff (`delivery_attempts`, `next_delivery_at`). Leverans är minst en gång; vid fel kan ett svar komma dubbelt.
 
 Inbox, jobb, leveransmetadata och Telegram-samtalshistorik ligger i `AZOM_DATA_DIR/telegram_jobs.sqlite3`. Vid första start migreras `telegram_state.json` en gång och den gamla filen lämnas kvar. Databasfilerna har begränsade filrättigheter; avslutade jobb behålls i sju dagar och olösta avstämningar tills de löses. Backup-jobbet tar en onlinekopia av jobbkön och utesluter Node/Python-bibliotek från tarballen. Messenger fortsätter använda sin befintliga synkrona lagring.
+
+### Parallella butikskontroller
+
+Använd `/uppdrag` eller `/mission` för en samlad läsgranskning. Uppdraget använder separata kontroller av samma butik. Kontroller med gemensamt underlag väntar på det första resultatet. Granskningen ändrar inget i WordPress och skickar inga kundmeddelanden.
+
+1. Kör `/uppdrag plan mock-shop health security` i en mockchatt (`AZOM_USE_MOCK=1`). Du ser vilka kontroller som ingår och vad de behöver. Planen startar inga kontroller.
+2. Skriv `/uppdrag start mock-shop health security`. Svaret visar körläge och ett id med prefixet `mis-`. Använd hela id:t i stället för `<id>` nedan. Utan angivna områden granskas alla sex. Även ”Granska butiken mock-shop parallellt” kan starta en granskning i en fri chatt.
+3. Välj **Uppdatera status** eller skriv `/uppdrag status <id>` för resultat, blockerade kontroller och nästa steg. **Historik** och `/uppdrag historik <id>` visar de tio senaste händelserna i UTC. `/uppdrag list` hittar uppdrag för din roll i den här chatten.
+4. Pausa nya kontroller med `/uppdrag pause <id>`. Pågående läsningar får slutföras. Utöka exempelvis med `/uppdrag add <id> plugins staging` och fortsätt med `/uppdrag resume <id>`. Genomförda kontroller behåller sina resultat.
+5. Vid luckor kan du använda `/uppdrag retry <id>` när alternativet visas. Varje kontroll har högst tre försök. Efter 30 minuter behövs ett nytt uppdrag för färskt underlag. `/uppdrag cancel <id>` avbryter återstående arbete och behåller färdiga resultat.
+
+Välj områden från `health` (drift), `security` (säkerhet), `plugins` (tillägg), `recovery` (säkerhetskopior), `staging` (testmiljö) och `store` (butiksanalys). Använd ett registrerat sajt-id från `/wp sites`. En genomförd kontroll kan visa varningar eller saknat underlag. Läs delresultaten före beslut.
+
+Telegram kopplar varje start- och styrkommando till det inkommande jobbets `task_id` så att återleverans efter omstart inte upprepar kommandot. Vid drift kräver körning `AZOM_MISSIONS_LIVE_ENABLED=1` och `WP_OPS_READ`. Vanliga `/cancel` gäller chattjobb. Använd `/uppdrag cancel <id>` för ett uppdrag i bakgrunden.
+
+#### Projektteam
+
+Skriv `/uppdrag områden` för att se vad din roll får läsa. Ett projektuppdrag kan kombinera exempelvis kundservice, orderärenden, marknadsföring och SEO. Du behöver ingen webbplats. Orderdelen visar väntande frågor om leveranser och beställningar. Kontrollera alltid en aktuell order i WooCommerce innan du svarar en kund.
+
+1. Förhandsvisa med `/uppdrag teamplan projekt Planera kundservice och kampanjuppföljning`. Välj `/uppdrag start projekt support orders marketing` om du bara vill läsa underlaget.
+2. Starta ett team med `/uppdrag team projekt Planera kundservice och kampanjuppföljning`. För ett bestämt urval kan du skriva `/uppdrag team projekt --site mock-shop --groups support,marketing,plugins Granska risker inför lansering`. Ange flaggorna i den ordningen före målet. Webbplatsen är valfri.
+3. Följ arbetet med `/uppdrag agenter <id>`. Hämta förslaget med `/uppdrag förslag <id>`. Varje del har ett eget förslag och ett sätt att kontrollera resultatet.
+4. Använd rätt specialist och version. Exempelvis kan `/uppdrag omarbeta <id> agent-1-1 1 Förtydliga vem som följer upp leveranser` öppna en del för ny granskning. Du hittar den äldre versionen med `/uppdrag förslag <id> 1`.
+5. För ett fristående alternativ använder du `/uppdrag variant <id> 2 Prioritera kundservice` när version 2 är aktuell. Varianten får ett nytt id, läser underlaget på nytt och får en egen budget på högst 24 anrop. I skarp drift kan det medföra en ny kostnad.
+
+Specialister kan fråga varandra om ett tilldelat område. Du ser vem som frågat vem och hur många svar som kommit in med `/uppdrag agenter <id>`. Varje svar räknas mot teamets gemensamma anropsbudget. I mockläge kan du prova `/uppdrag team projekt --groups support,marketing Planera kampanjstart. Fråga varandra om beroenden.`
+
+Skriv bara mål och återkoppling som får delas med modellteamet. I mockläge simuleras modellbesluten lokalt. Underlag som redan finns i datakatalogen kan vara historiskt och sakna uppgift om körläge. Aktuella varningar, luckor och godkännanden måste följas upp i respektive arbetsflöde. Under **Uppdrag → Projekt** i dashboarden ser du vilka förslag som har ändrats, tillkommit eller utgått. Du kan hämta varje version som JSON.
+
+#### Fristående agentsessioner
+
+Skriv `/uppdrag session` för hjälp och `/uppdrag session lista` för att se dina sessioner i chatten. Använd inga personuppgifter, hemligheter eller länkar i texten.
+
+1. Prova `/uppdrag session agent Granska kundservice`. En agent kan ge ett direktsvar med egna kontroller eller ta hjälp av teamet. Direktsvar är inte oberoende granskade. Välj `/uppdrag session start Planera kundservice och kampanjer` för teamgranskning från början.
+2. Öppna historiken med `/uppdrag session visa <ses-id>`. Använd den visade revisionen när du skriver `/uppdrag session fråga <ses-id> <revision> Följ upp föregående svar`. Varje meddelande startar en ny körning med upp till 24 modellanrop och kan kosta pengar i skarp drift.
+3. Med `/uppdrag session frigör <mis-id> <agent-id> <mål>` fortsätter en specialist med sitt tilldelade område i en ny session. `/uppdrag session variant <ses-id> <revision> <mål>` skapar ett separat alternativ. Det gamla uppdraget kan avslutas oberoende.
+4. Använd `/uppdrag session arkivera <ses-id> <revision>` eller `/uppdrag session öppna <ses-id> <revision>`. Arkiverad historik utan Git-arbetsyta sparas i sju dagar. För pågående arbete använder du uppdragets `mis-*` för att pausa, styra eller avbryta.
+
+Starta med `/uppdrag session dialog <mål>` om du vill att agenterna ska kunna be om förtydliganden. Läs frågorna med `/uppdrag session visa <ses-id>`. Svara med `/uppdrag session svara <ses-id> <revision> <ask-id> <svar>` i samma chatt. Skriv 3–240 tecken på en rad utan kunduppgifter, länkar eller hemligheter. Vid flera frågor behöver du läsa den nya revisionen efter varje svar. Övriga agenter arbetar vidare så länge de kan. Svaret ger inget godkännande.
+
+**Samla förslag.** I `/uppdrag session visa <ses-id>` ser du varianter och frigjorda agenter som hör till sessionen. Kopiera kommandot för ett färdigt, granskat förslag. Ange ett nytt mål med `/uppdrag session hämta <ses-id> <revision> <referens> <mål>`. Använd huvudsessionens id och revision samt den exakta referensen till förslaget. Teamet hämtar nytt underlag och gör en gemensam bedömning. Kommentarer och privata utkast stannar kvar i undersessionen. I kontrollpanelen kan du välja upp till fyra förslag samtidigt. Du kan också välja ett pågående uppdrag. Nästa tur startar när alla valda förslag är granskade. Om ett uppdrag ändras eller avbryts behöver du stryka frågan och välja på nytt.
+
+**Köa följdfrågor.** Under en vanlig pågående tur kan du lägga högst fem frågor i kö. Läs den senaste revisionen och frågans `q-*` med `/uppdrag session visa <ses-id>` efter varje ändring.
+
+- Lägg till med `/uppdrag session köa <ses-id> <revision> <mål>`.
+- Redigera med `/uppdrag session ändra <ses-id> <revision> <q-id> <mål>`.
+- Flytta frågan överst med `/uppdrag session först <ses-id> <revision> <q-id>` eller ta bort den med `/uppdrag session stryk <ses-id> <revision> <q-id>`.
+- Nästa fråga startar efter ett slutfört svar. Vid fel eller avbrott ligger kön kvar. Kontrollera orsaken och använd `/uppdrag session fortsätt <ses-id> <revision>` när alternativet visas.
+
+I dashboarden under **Agentsessioner** kan du öppna ett granskat förslag, markera en formulering, kommentera och jämföra versioner. Först när du skickar en vald kommentar till specialisten används den för omarbetning. Att lösa en kommentar ger inget godkännande. Oscar hanterar Git-arbetsytor i dashboarden eller via CLI.
+
+#### Modellteam för butikskontroller
+
+Välj `/uppdrag team` för att låta en planerare dela upp uppgiften mellan specialister. Skriv ett offentligt mål på en rad med 3–240 tecken. Utelämna kunduppgifter, länkar och hemligheter. Vanliga `/uppdrag start` och fritextgranskningar använder fasta kontroller.
+
+Azom kontrollerar målet innan Telegrams inkorg eller jobbkö sparar kommandot. Vid avvisning sparar kön bara kommandot utan argument så att du får hjälp att formulera ett nytt mål.
+
+1. Förhandsvisa tillåtna läsningar med `/uppdrag teamplan mock-shop Granska tillägg och säkerhet`. Inga agenter startar.
+2. Skriv `/uppdrag team mock-shop Granska tillägg och säkerhet` i mockchatten. Teamet simuleras lokalt utan externa modellanrop. Planeraren väljer kontroller, specialisterna hämtar underlag och kan dela ut deluppgifter. Granskaren kan begära en rättelse eller ge en ny specialist i uppdrag att följa upp ett fynd. Om granskaren avstyrker slutsatsen får du se invändningen och de enskilda kontrollerna.
+3. Välj **Uppdatera status** för slutsats, råd och kvarvarande utrymme för modellanrop. Med `/uppdrag agenter <id>` ser du vem som delegerade vad, modell, underlag och eventuella misslyckade modellförsök. Vid en ofullständig granskning behöver du kontrollera delresultaten.
+4. När statusen erbjuder `steer` kan du skriva `/uppdrag steer <id> Prioritera risker inför uppdatering`. Teamet planerar om inom samma ramar och återstående budget. Det kan återanvända tidigare kontroller och gör en ny analys. Ett pausat uppdrag väntar på `/uppdrag resume <id>`.
+
+För livekörning krävs dessutom `AZOM_USE_MOCK=0` och `AZOM_MISSION_MODELS_ENABLED=1` i processmiljön. [Modellroutern](MODEL_ROUTER.md#mission-teams) hanterar anropen som kan medföra kostnader. Granskaren behöver en annan modell än specialisterna. Om det saknas en sådan modell stannar uppdraget före sammanställningen. Teamet får bara läsa och lämna råd.
 
 ## Environment
 
@@ -169,6 +237,7 @@ Token byts under `/oscar/secrets`. Allowlist och actor map sätts i processmilj�
 |----------|-------------|
 | `/help` | Kort intro (även `/start`) |
 | `/commands` | Full katalog |
+| `/uppdrag` (alias `/mission`) | [Parallella butikskontroller](#parallella-butikskontroller) och [modellteam](#modellteam-för-butikskontroller) med plan, delresultat och styrning |
 | `/status` | Alla pågående bakgrundsjobb (`#id8`, senaste steg, kö), annars runtime-status |
 | `/jobs` | Köade och avstämningskrävande jobb i chatten |
 | `/steer [<id8>] <text>` | Styr ett pågående läsjobb vid nästa säkra kontrollpunkt |

@@ -42,6 +42,7 @@ Dashboard ──kö, marknad, webb, research, Oscar──► samma spärrar, ful
 | **WordPress-drift** | Sajtkarta med 1:1 staging-par (`azom-no ↔ azom-no-staging`), granskning, isolerad arbetsyta (`wr-*`), 4-stegs staging-first promotion (`Sandbox → Staging → Mänskligt godkännande → Produktion`) och Change Vault-återställning. | `AZOM_WP_STAGING_FIRST_REQUIRED=1` stoppar direktskrivning till produktion. Jonatan/Oscar godkänner staging; endast Oscar promoverar. Live `staging.azom.no` provisioneras av Oscar. |
 | **SEO Studio** | WordPress/WooCommerce SEO-granskningar (SE/NO/DK), 11 `wp_seo_*`-verktyg, batch-fixar med Change Vault-rollback (`seob-*`), GSC-läsning, nordisk parity och godkända länkpaket (`seol-*`). | Live-skrivningar kräver `AZOM_SEO_WRITE_ENABLED=1` + Oscars hash-pinade `WP_OPS_ADMIN`-godkännande. Länkpaket köper aldrig länkar externt. |
 | **Webshop Intelligence (`shop_intel`)** | Schemalagd och manuell zero-PII-inlärning över 7 butiksdomäner (`si-*`/`sid-*`/`sif-*`), säkerhetspoäng (0–100) och arkitekturdossiéer. | Strikt read-only och noll kund-PII. Live-insamling kräver `AZOM_SHOP_INTEL_LIVE_ENABLED=1` i processmiljön; schema ändras bara av Oscar. |
+| **Uppdrag, agentteam och agentsessioner** | Parallella läsgranskningar av butiken (`/uppdrag`), projektuppdrag över 15 områden, modellteam med oberoende granskare och pågående agentsessioner (`ses-*`). Oscar kan dessutom köra kodjobb i en isolerad Git-arbetsyta. | Bara läsning och förslag. Ett förslag godkänner aldrig utskick, publicering, kostnad, kodändring eller deploy. Skarp körning kräver `AZOM_MISSIONS_LIVE_ENABLED=1` i processmiljön, och modellteam även `AZOM_MISSION_MODELS_ENABLED=1`. |
 | **Modellrouter** | Ett anropssätt: ChatGPT-OAuth, valfri Grok Build, valfri xAI-nyckel, OpenRouter sist (9 profiler, 7 promptar). | En misslyckad route räknas som misslyckad. OpenRouter-taket är 100 USD. |
 | **Webbsök och research** | Sök och asynkron djupresearch mot publika källor, med källmärkning. | Av mot nätet tills Oscar slår på process-flaggorna. PII stoppas före anropet. Egen kostnadstak, skilt från OpenRouter. |
 | **SSH-hälsa** | Fast lista av läskommandon. | Av i drift tills pinnad värd, egen nyckel och ett icke-root-konto är satta. |
@@ -119,6 +120,8 @@ Basic Auth: `jonatan` / `DASHBOARD_PASSWORD` och `oscar` / `DASHBOARD_OSCAR_PASS
 | `/seo` | SEO Studio: granskningar, Change Vault-batchar, leverantörer, parity & digest |
 | `/shop-intel` | Webshop Intelligence: 7-domänsinlärning, säkerhetsläge, drift-diff & schema |
 | `/research` | Webbsök och asynkrona research-jobb (`res-*`) |
+| `/ops/missions` | Uppdrag: butiksgranskning, projektuppdrag, agentteam och granskning av förslag |
+| `/ops/sessions` | Agentsessioner: pågående samtal, följdfrågor, varianter och Oscars kodjobb |
 | `/wp` | Webbplatser, granskning, lokal staging, plugins & Change Vault |
 | `/settings` | Icke-hemlig konfiguration |
 | `/data/telemetry` · `/data/audit` | Förbrukning och spår |

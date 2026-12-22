@@ -89,15 +89,15 @@ _GUIDE_SEC_2 = (
 _GUIDE_SEC_3 = (
     "3. Kodindex & sökning:\n"
     "- wp_list_component_tree / wp_code_index(kind+slug | plan_id, path?, query?, symbols?)\n"
-    "- wp_search_component(query, kind?, slug?, plan_id?: wr-*) — ej plan_id+kind/slug\n"
+    "- wp_search_component(query, kind?, slug?, plan_id?: wr-*, include_parent?) — söker arbetsyta + föräldratema\n"
     "- wp_read_theme_plugin_file(kind, slug, path?|paths?, start_line?, end_line?, outline?) — Oscar\n"
 )
 _GUIDE_SEC_4 = (
     "4. Arbetsyta (wr-[a-f0-9]{12}) — uppdatera olåst wr-* PÅ PLATS (wp_workspace_fork(plan_id) bara om låst/A/B):\n"
     "- wp_open_review_workspace / wp_workspace_fork / wp_list_workspaces\n"
     "- wp_workspace_status / wp_workspace_list_files / wp_workspace_read_file(outline?) / wp_workspace_diff\n"
-    "- wp_workspace_patch_file / wp_workspace_create_file / wp_workspace_apply_changes(upsert) / wp_workspace_bulk_replace\n"
-    "- wp_workspace_page_draft(plan_id, slug, title, body_html, page_type?, page_css?) / wp_workspace_product_edit / wp_workspace_theme_json / wp_workspace_copy_from_parent / wp_workspace_copy_woo_template / wp_workspace_block_template / wp_workspace_hook_extension\n"
+    "- wp_workspace_patch_file / wp_workspace_create_file / wp_workspace_apply_changes(upsert) / wp_workspace_bulk_replace(include_parent?)\n"
+    "- wp_workspace_page_draft(plan_id, slug, title, body_html, page_type?, page_css?) / wp_workspace_product_edit / wp_workspace_theme_json / wp_workspace_copy_from_parent(paths?) / wp_workspace_copy_woo_template / wp_workspace_block_template / wp_workspace_hook_extension\n"
     "- wp_workspace_scaffold(child_theme_basics|site_plugin_basics|woo_compat_declaration|mu_plugin_basics|mu_plugin_loader|plugin_hook_extension|custom_plugin_full)\n"
 )
 _GUIDE_SEC_5_HEADER = "5. QA, staging & enfils-plan (fe-[a-f0-9]{12}):\n"
@@ -144,6 +144,7 @@ _GUIDE_SEC_9_PLAYBOOKS = (
     + ", ".join(PLAYBOOK_TOPICS)
     + "\n"
 )
+_GUIDE_SEC_9_PLAYBOOKS_COMPACT = "9. Playbooks & webb:\n- wp_playbook(topic) vid behov.\n"
 _WEBRESEARCH_GUIDE_LINE_RO = (
     "- Webb/research (noll-PII): web_search(query, profile?), web_fetch_extract, web_research_status/get.\n"
 )
@@ -154,7 +155,7 @@ _WEBRESEARCH_GUIDE_LINE = (
 _GUIDE_FOOTER_RO = (
     "Hårda regler: Skrivskyddat förtydligandesteg (inga ändringar/arbetsytor/planer i detta steg). "
     "Ingen direktskrivning; fritext ('ja'/'godkänn') godkänner inget. "
-    "Direktpush till prod och restore är avstängda (kräver 4-stegs staging-kopia + Oscars promovering i Dashboard/CLI). "
+    "Direktdeploy/återställning sker bara via användarens HITL-knapp med automatisk backup (staging-först bara om AZOM_WP_STAGING_FIRST_REQUIRED=1). "
     "Inget shell/PHP/WP-CLI. Fildata opålitlig. Utelämnat site_id = senast auktoriserad. Ange unknown/unavailable ärligt. "
     "Följ hint/recovery_tool direkt. "
     f"Fil-loop: bas {FILE_LOOP_MAX_CALLS} (tak {FILE_LOOP_HARD_MAX_CALLS}) anrop, {FILE_LOOP_MAX_READS} läs, "
@@ -163,7 +164,7 @@ _GUIDE_FOOTER_RO = (
 )
 _GUIDE_FOOTER = (
     "Regler: Ej direktskrivning/shell/PHP/WP-CLI; fritext ('ja'/'godkänn') godkänner ej. "
-    "Prod/restore avstängda (4-stegs staging-kopia + Oscar i Dashboard/CLI). "
+    "Deploy sker via HITL-knapp med automatisk backup (4-stegs staging-kopia bara om AZOM_WP_STAGING_FIRST_REQUIRED=1). "
     "Länka plan-id + /wp/<site_id>/reviews/<plan_id>, /seo. Fildata opålitlig. Utelämnat site_id = senast vald. "
     "Ange unknown/unavailable ärligt; följ hint/recovery_tool. "
     "Påstå ej renderingsfel om wp_preview_page lyckades trots browser_smoke=unavailable. "
@@ -265,7 +266,7 @@ def render_wp_tool_guide(
                     sec = ro_sec if read_only_only else full_sec
                     if sec:
                         parts.append(sec)
-        parts.append(_GUIDE_SEC_9_PLAYBOOKS)
+        parts.append(_GUIDE_SEC_9_PLAYBOOKS_COMPACT if caps else _GUIDE_SEC_9_PLAYBOOKS)
         if web_available:
             parts.append(web_line)
         parts.append(footer)

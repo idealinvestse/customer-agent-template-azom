@@ -56,7 +56,7 @@ def test_load_loop_profiles_reads_yaml_and_falls_back_cleanly(tmp_path: Path) ->
     wp_file = profiles["wp_file"]
     assert (wp_file.base_calls, wp_file.ext_calls, wp_file.hard_calls, wp_file.max_extensions) == (16, 6, 88, 12)
     assert (wp_file.base_reads, wp_file.ext_reads, wp_file.hard_reads) == (10, 4, 58)
-    assert (wp_file.base_searches, wp_file.ext_searches, wp_file.hard_searches) == (5, 2, 29)
+    assert (wp_file.base_searches, wp_file.ext_searches, wp_file.hard_searches) == (8, 2, 29)
     assert (wp_file.base_web_searches, wp_file.ext_web_searches, wp_file.hard_web_searches) == (3, 1, 12)
     assert (wp_file.base_web_fetches, wp_file.ext_web_fetches, wp_file.hard_web_fetches) == (2, 1, 10)
     assert (wp_file.base_web_seconds, wp_file.ext_web_seconds, wp_file.hard_web_seconds) == (18.0, 6.0, 72.0)
@@ -67,7 +67,7 @@ def test_load_loop_profiles_reads_yaml_and_falls_back_cleanly(tmp_path: Path) ->
     assert wp_file.max_total_attempts == 112
 
     pre = profiles["wp_file_pre_clarify"]
-    assert (pre.base_calls, pre.ext_calls, pre.hard_calls, pre.max_extensions) == (8, 2, 18, 5)
+    assert (pre.base_calls, pre.ext_calls, pre.hard_calls, pre.max_extensions) == (10, 4, 22, 5)
     assert (pre.base_reads, pre.hard_reads) == (6, 16)
     assert (pre.base_searches, pre.hard_searches) == (4, 9)
     assert pre.max_total_attempts == 26
@@ -130,7 +130,7 @@ def test_dynamic_controller_milestones_and_synthetic_case_b_guard() -> None:
     assert ext1.reason == "workspace_opened"
     assert (ext1.old_max_calls, ext1.new_max_calls) == (16, 22)
     assert ctrl.effective_max_reads == 14
-    assert ctrl.effective_max_searches == 7
+    assert ctrl.effective_max_searches == 10
     assert ctrl.effective_max_tool_seconds == 80.0
     assert ctrl.effective_max_wall_seconds == 300.0
     assert ctrl.effective_max_total_bytes == 122_880
@@ -448,11 +448,11 @@ def test_file_loop_override_lock_and_pre_clarify_profile(
     assert res_locked.effective_max_calls == 2
     assert res_locked.stop_reason == "call_budget"
 
-    # 2. read_only_only=True defaults to wp_file_pre_clarify (base 8, hard 10)
+    # 2. read_only_only=True defaults to wp_file_pre_clarify (base 10, ext 4, hard 22)
     monkeypatch.setattr(agent_tools, "FILE_LOOP_MAX_CALLS", FILE_LOOP_MAX_CALLS)
     ro_seq = [
         _tc("wp_list_products", {"site_id": "mock-shop", "search": f"q{i}"})
-        for i in range(12)
+        for i in range(25)
     ]
     ro_seq.append("Sammanfattning före clarify.")
     ro_iter = iter(ro_seq[1:])
@@ -467,9 +467,9 @@ def test_file_loop_override_lock_and_pre_clarify_profile(
         allow_wp_first=True,
         read_only_only=True,
     )
-    assert res_pre.effective_max_calls == 10
-    assert res_pre.calls == 10
-    assert res_pre.extensions_used == 1
+    assert res_pre.effective_max_calls == 22
+    assert res_pre.calls == 22
+    assert res_pre.extensions_used == 3
     assert res_pre.stop_reason == "call_budget"
 
 
@@ -811,8 +811,8 @@ def test_dynamic_budget_scales_past_32_on_sustained_progress_and_sub_budgets(
     sub_ctrl.record_call("wp_search_component", {"query": "thankyou_kco"}, ok=True, data={"ok": True}, is_read_only=True)
     ext2 = sub_ctrl.maybe_extend("searches")
     assert ext2 is not None
-    assert ext2.old_max_searches == 7
-    assert ext2.new_max_searches == 9
+    assert ext2.old_max_searches == 10
+    assert ext2.new_max_searches == 12
 
     # 2. Full file-loop scales cleanly past the legacy 32-call wall on 44 distinct productive reads/searches
     class _DeepInspectTools:
@@ -852,3 +852,22 @@ def test_dynamic_budget_scales_past_32_on_sustained_progress_and_sub_budgets(
         stall_ctrl.record_call("wp_site_status", {"site_id": "mock-shop"}, ok=True, data={"ok": True}, is_read_only=True)
     assert stall_ctrl.maybe_extend("calls") is None
     assert stall_ctrl.effective_max_calls == 16
+
+
+@pytest.mark.parametrize("clock", ["wall", "tool"])
+def test_hard_timeout_counts_the_attempt_without_advertising_a_retry(clock):
+    ctrl = DynamicLoopController("wp_drift", read_only_tools=READ_ONLY_TOOLS)
+    limit = ctrl.hard_max_wall_seconds if clock == "wall" else ctrl.hard_max_tool_seconds
+    assert limit is not None
+    outcome = ctrl.record_call(
+        "wp_list_sites",
+        {},
+        ok=False,
+        error_class="UpstreamTimeout",
+        is_read_only=True,
+        wall_elapsed_s=limit if clock == "wall" else 0,
+        tool_elapsed_s=limit if clock == "tool" else 0,
+    )
+    assert not outcome.allow_continue and outcome.breaker_reason == "time_budget"
+    assert not outcome.counted_as_recovery and not outcome.is_transient_retry
+    assert ctrl.recovery_retries_used == 0 and ctrl.total_attempts == 1

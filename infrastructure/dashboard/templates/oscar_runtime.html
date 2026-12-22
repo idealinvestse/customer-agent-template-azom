@@ -99,6 +99,8 @@
     'failed': 'Misslyckade',
     'cancelled': 'Avbrutna',
     'partial': 'Delvis',
+    'paused': 'Pausade',
+    'unavailable': 'Läsfel',
     'needs_reconciliation': 'Avstämning'
   } %}
   {% set breaker_labels = {'closed': 'Stängd', 'open': 'Öppen', 'half_open': 'Halvöppen'} %}
@@ -215,14 +217,15 @@
   <!-- 2. Jobbköer (full bredd så långa statusnycklar aldrig spiller över kortkanter) -->
   <section class="az-card-oscar space-y-4" data-runtime-card="queues">
     <div class="flex flex-wrap items-center justify-between gap-2">
-      <h2 class="font-display text-base font-semibold text-oscar-300">Jobbköer (Telegram, Messenger &amp; Research)</h2>
+      <h2 class="font-display text-base font-semibold text-oscar-300">Jobbköer (Telegram, Messenger, Research &amp; Uppdrag)</h2>
       {{ ui.status_badge('info', 'SQLite') }}
     </div>
-    <div class="grid gap-3 md:grid-cols-3">
+    <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
       {% for q_title, q_data, q_empty, q_attr in [
         ('Telegram', tg_queue, 'Inga jobb i Telegram-kön.', ''),
         ('Messenger', ms_queue, 'Inga jobb i Messenger-kön.', ''),
-        ('Research', res_queue, 'Inga research-jobb i kön.', 'research')
+        ('Research', res_queue, 'Inga research-jobb i kön.', 'research'),
+        ('Butiksuppdrag', queues.get('missions') or {}, 'Inga uppdrag i kön.', 'missions')
       ] %}
       <div class="az-inset space-y-2.5"{% if q_attr == 'research' %} data-research-queue="true"{% endif %}>
         <div class="flex items-center justify-between gap-2">
@@ -337,13 +340,14 @@
 
   <!-- 3c. WP-verktygsloop & Callback-dedup (24h) -->
   {% set tl = snapshot.get('tool_loop') or {} %}
+  {% set chat_reads = tl.get('chat_reads_24h') or {} %}
   {% set tl_reasons = tl.get('stop_reasons') or {} %}
   {% set tl_slowest = tl.get('slowest_tools') or [] %}
   <section class="az-card-oscar space-y-4" data-runtime-card="tool-loop">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="flex flex-wrap items-center gap-2">
         <h2 class="font-display text-base font-semibold text-oscar-300">WP-verktygsloop &amp; Callback-dedup (24h)</h2>
-        {% if (tl.get('breakers_24h') or 0) > 0 or (tl.get('timeouts_24h') or 0) > 0 %}
+        {% if (tl.get('breakers_24h') or 0) > 0 or (tl.get('timeouts_24h') or 0) > 0 or (chat_reads.get('read_timeouts') or 0) > 0 %}
           {{ ui.status_badge('warn', 'Timeouts/breakers registrerade') }}
         {% else %}
           {{ ui.status_badge('ok', 'Stabil drift') }}
@@ -382,6 +386,23 @@
         <dd class="mt-1 font-mono text-sm font-semibold text-mist-100 tabular-nums">{{ tl.get('callback_dedups_24h', 0) }}</dd>
       </div>
     </dl>
+
+    <div class="space-y-2" data-runtime-card="chat-reads">
+      <h3 class="text-sm font-semibold text-mist-100">Chattläsningar senaste dygnet</h3>
+      <dl class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
+        {% for key, label in [
+          ('parallel_batches', 'Parallella grupper'),
+          ('coalesced_reads', 'Sammanslagna dubbletter'),
+          ('read_timeouts', 'Överskridna tidsgränser'),
+          ('steer_replans', 'Omplaneringar efter följdfråga')
+        ] %}
+        <div class="az-inset">
+          <dt class="text-mist-400">{{ label }}</dt>
+          <dd class="mt-1 font-mono text-sm font-semibold text-mist-100 tabular-nums">{{ chat_reads.get(key, 0) }}</dd>
+        </div>
+        {% endfor %}
+      </dl>
+    </div>
 
     {% if tl_reasons %}
     <div class="flex flex-wrap items-center gap-2 text-xs">

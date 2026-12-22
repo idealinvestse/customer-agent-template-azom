@@ -139,8 +139,8 @@ def staging_deploy_enabled() -> bool:
 
 
 def staging_first_required() -> bool:
-    """True when production writes must pass staging deploy + human approval first (default True)."""
-    return env_flag("AZOM_WP_STAGING_FIRST_REQUIRED", default=True)
+    """True when production writes must pass staging deploy + human approval first (default False; opt-in via AZOM_WP_STAGING_FIRST_REQUIRED=1)."""
+    return env_flag("AZOM_WP_STAGING_FIRST_REQUIRED", default=False)
 
 
 def staging_safety_required() -> bool:

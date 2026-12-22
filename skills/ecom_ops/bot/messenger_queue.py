@@ -1,12 +1,13 @@
 """Durable SQLite job queue for Meta Messenger webhook turns.
 
 Prevents Meta webhook 20s timeouts on slow LLM/WP turns, keeps `mid`
-deduplication atomic across retries/restarts, and reconciles interrupted
-`running` jobs on startup.
+deduplication atomic across retries/restarts, and only replays interrupted
+jobs that have not yet reached the handler.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -14,31 +15,45 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from ecom_ops.bot import dashboard_links
+from ecom_ops.bot.actors import ChannelActorDenied, channel_peer_allowed, resolve_channel_actor
 from ecom_ops.bot.messenger_adapter import (
     InboundEvent,
     process_inbound,
     send_bot_reply,
     send_sender_action,
 )
+from ecom_ops.bot.mission_handlers import queue_safe_mission_text
 from ecom_ops.bot.progress_events import sanitize_status_fragment
 from ecom_ops.bot.reply import ActionButton, ActionMarkup, BotReply, with_dashboard_footer
 from ecom_ops.bot.store import ConversationStore
+from ecom_ops.model_router.store import file_lock
 from ecom_ops.research.config import is_mock_mode
 from ecom_ops.runtime_env import env_flag
 
 log = logging.getLogger(__name__)
 
 _MAX_ATTEMPTS = 2
+_RECOVERY_INTERVAL_S = 15.0
 _MESSENGER_24H_WINDOW_S = 24 * 3600
 _RESEARCH_TERMINAL_STATUSES = frozenset({"completed", "partial", "failed", "cancelled"})
 _WORKERS_LOCK = threading.Lock()
 _QUEUES: dict[str, MessengerJobQueue] = {}
+
+
+def _authorized_actor(peer_id: str) -> str | None:
+    """Resolve the current permission before storing, resuming or delivering a job."""
+    if not peer_id or not channel_peer_allowed("messenger", peer_id):
+        return None
+    try:
+        return resolve_channel_actor("messenger", peer_id) or None
+    except ChannelActorDenied:
+        return None
 
 
 def _parse_iso_timestamp(value: str | None) -> float | None:
@@ -244,9 +259,26 @@ def _update_messenger_session_research_ids(
 def _delivery_result_succeeded(item: Any) -> bool:
     if not isinstance(item, dict):
         return False
-    if item.get("ok") is True or item.get("dry_run") is True:
+    if item.get("dry_run") is True:
         return True
-    return bool(item.get("message_id")) and not item.get("error")
+    if item.get("ok") is False or item.get("error"):
+        return False
+    return item.get("ok") is True or bool(item.get("message_id"))
+
+
+def _reply_error(parts: list[dict[str, Any]], *, dry_run: bool) -> str:
+    """Return only stable, non-sensitive reasons. A partial reply is a failure."""
+    if not parts:
+        return "" if dry_run and is_mock_mode() else "reply_unconfirmed"
+    for part in parts:
+        if not _delivery_result_succeeded(part):
+            reason = part.get("error_class") if isinstance(part, dict) else None
+            if reason in ("auth", "config", "rate_limit", "unavailable"):
+                return f"reply_{reason}"
+            return "reply_unconfirmed"
+        if part.get("dry_run") and not is_mock_mode():
+            return "reply_suppressed"
+    return ""
 
 
 def deliver_messenger_research_completion(
@@ -267,7 +299,7 @@ def deliver_messenger_research_completion(
     status = str(getattr(job, "status", "") or "").lower()
     if status not in _RESEARCH_TERMINAL_STATUSES:
         return None
-    if str(getattr(job, "delivery_state", "pending") or "pending") != "pending":
+    if str(getattr(job, "delivery_state", "pending") or "pending") not in ("pending", "sending"):
         return None
 
     base = Path(data_dir) if data_dir is not None else Path(os.environ.get("AZOM_DATA_DIR", ".azom-data"))
@@ -283,43 +315,59 @@ def deliver_messenger_research_completion(
         )
         created_rstore = True
 
+    if rstore is None:
+        return None  # No durable owner to confirm or record this delivery.
+    # Callback and periodic sweep can observe the same pending result. Use a
+    # bounded set of locks and re-read under the lock before any outbound call.
+    stripe = hashlib.sha256(rid.encode()).hexdigest()[0]
+    lock_path = base / f"messenger-research-{stripe}.lock"
     try:
-        if not _within_messenger_24h_window(
-            peer_id,
-            data_dir=base,
-            job_created_at=getattr(job, "created_at", None),
-            now_ts=now_ts,
-        ):
-            if rstore is not None:
-                try:
-                    rstore.update_progress(rid, delivery_state="expired_window")
-                except Exception as exc:
-                    log.warning(
-                        "Failed marking Messenger research %s expired_window (%s)",
-                        rid,
-                        type(exc).__name__,
-                    )
-            return None
-
-        reply = build_messenger_research_completion_reply(job, data_dir=base, store=rstore)
-        tok = (
-            page_token
-            if page_token is not None
-            else ((os.environ.get("MESSENGER_PAGE_ACCESS_TOKEN") or "").strip() or None)
-        )
-        is_dry = dry_run if dry_run is not None else (not tok)
-        results = send_bot_reply(peer_id, reply, page_token=tok, dry_run=is_dry)
-        _update_messenger_session_research_ids(peer_id, rid, data_dir=base)
-        if rstore is not None and results and all(_delivery_result_succeeded(r) for r in results):
+        with ExitStack() as locks:
             try:
+                locks.enter_context(file_lock(lock_path, timeout=0, label="messenger-research"))
+            except TimeoutError:
+                return None  # The sweep will check the busy stripe again.
+            current = rstore.get_job(rid)
+            if not current or current.channel != "messenger" or current.peer_id != peer_id:
+                return None
+            if current.delivery_state == "sending":
+                # The previous worker disappeared before acknowledging its send.
+                rstore.update_progress(rid, delivery_state="failed")
+                return None
+            if current.delivery_state != "pending" or current.status not in _RESEARCH_TERMINAL_STATUSES:
+                return None
+            if _authorized_actor(peer_id) != current.actor:
+                rstore.update_progress(rid, delivery_state="failed")
+                return None
+            if not _within_messenger_24h_window(
+                peer_id, data_dir=base, job_created_at=current.created_at, now_ts=now_ts
+            ):
+                rstore.update_progress(rid, delivery_state="expired_window")
+                return None
+
+            reply = build_messenger_research_completion_reply(current, data_dir=base, store=rstore)
+            tok = page_token
+            if tok is None:
+                tok = (os.environ.get("MESSENGER_PAGE_ACCESS_TOKEN") or "").strip() or None
+            is_dry = dry_run if dry_run is not None else (not tok)
+            if not rstore.update_progress(rid, delivery_state="sending"):
+                return None
+            try:
+                results = send_bot_reply(peer_id, reply, page_token=tok, dry_run=is_dry)
+            except Exception:
+                rstore.update_progress(rid, delivery_state="failed")
+                raise
+            if results and not _reply_error(results, dry_run=is_dry):
                 rstore.update_progress(rid, delivery_state="delivered")
-            except Exception as exc:
-                log.warning(
-                    "Failed marking Messenger research %s delivered (%s)",
-                    rid,
-                    type(exc).__name__,
-                )
-        return results
+                _update_messenger_session_research_ids(peer_id, rid, data_dir=base)
+            elif results and all(
+                isinstance(r, dict) and r.get("error_class") == "rate_limit" and r.get("ok") is False
+                for r in results
+            ):
+                rstore.update_progress(rid, delivery_state="pending")
+            else:
+                rstore.update_progress(rid, delivery_state="failed")
+            return results
     finally:
         if created_rstore and rstore is not None and callable(getattr(rstore, "close", None)):
             try:
@@ -355,6 +403,7 @@ class MessengerJobQueue:
         self._worker_lock = threading.Lock()
         self._sweep_lock = threading.Lock()
         self._last_sweep_at: float = 0.0
+        self._last_reconcile_at: float = 0.0
         self._delivery_backoff: dict[str, tuple[int, float]] = {}
         self._threads: list[threading.Thread] = []
         self._handler_factory: Callable[[], Any] | None = None
@@ -382,16 +431,20 @@ class MessengerJobQueue:
     def _init_db(self) -> None:
         with self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS messenger_jobs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     mid TEXT UNIQUE,
                     peer_id TEXT NOT NULL,
+                    queued_actor TEXT,
                     text TEXT,
                     postback TEXT,
                     image_urls_json TEXT NOT NULL DEFAULT '[]',
                     status TEXT NOT NULL DEFAULT 'pending',
+                    phase TEXT NOT NULL DEFAULT 'queued',
+                    worker_slot INTEGER,
                     attempts INTEGER NOT NULL DEFAULT 0,
                     error TEXT NOT NULL DEFAULT '',
                     created_at REAL NOT NULL,
@@ -408,6 +461,24 @@ class MessengerJobQueue:
                 conn.execute(
                     "ALTER TABLE messenger_jobs ADD COLUMN image_urls_json TEXT NOT NULL DEFAULT '[]'"
                 )
+            if "queued_actor" not in cols:
+                conn.execute("ALTER TABLE messenger_jobs ADD COLUMN queued_actor TEXT")
+            if "phase" not in cols:
+                conn.execute(
+                    "ALTER TABLE messenger_jobs ADD COLUMN phase TEXT NOT NULL DEFAULT 'queued'"
+                )
+                # Legacy rows did not record whether an approval had already run.
+                now = time.time()
+                conn.execute(
+                    """
+                    UPDATE messenger_jobs SET status='failed', phase='legacy',
+                           error='legacy_uncertain', finished_at=?, updated_at=?
+                    WHERE status IN ('pending', 'running') AND attempts > 0
+                    """,
+                    (now, now),
+                )
+            if "worker_slot" not in cols:
+                conn.execute("ALTER TABLE messenger_jobs ADD COLUMN worker_slot INTEGER")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messenger_jobs_status ON messenger_jobs(status, id)"
             )
@@ -415,102 +486,137 @@ class MessengerJobQueue:
                 "CREATE INDEX IF NOT EXISTS idx_messenger_jobs_peer_status ON messenger_jobs(peer_id, status)"
             )
 
-    def reconcile_running(self) -> int:
-        """Reset interrupted ``running`` jobs back to ``pending`` after restart."""
-        now = time.time()
+    def _slot_path(self, job: dict[str, Any]) -> Path:
+        slot = int(job["worker_slot"] or 0)
+        return self.db_path.with_name(f"{self.db_path.name}.worker-{slot}.lock")
+
+    def reconcile_running(self, *, min_age_s: float = 0.0) -> int:
+        """Recover abandoned workers without taking over a slow, live turn.
+
+        The operating system releases the slot lock on process death. Never
+        hold a SQLite transaction while probing a lock or running the handler.
+        """
         with self._connect() as conn:
-            cur = conn.execute(
-                """
-                UPDATE messenger_jobs
-                SET status = 'pending', updated_at = ?
-                WHERE status = 'running'
-                """,
-                (now,),
-            )
-            return int(cur.rowcount or 0)
+            rows = conn.execute(
+                "SELECT id, phase, worker_slot, attempts FROM messenger_jobs "
+                "WHERE status='running' AND updated_at <= ?",
+                (time.time() - min_age_s,),
+            ).fetchall()
+        recovered = 0
+        for row in rows:
+            job = dict(row)
+            try:
+                with file_lock(self._slot_path(job), timeout=0, label="messenger"):
+                    safe = job["phase"] in ("queued", "claimed")
+                    error = "interrupted" if safe else "interrupted_uncertain"
+                    recovered += self._finish(job, error=error)
+            except TimeoutError:
+                continue  # Another worker owns this slot, even across dashboard processes.
+        return recovered
 
     def enqueue(self, event: InboundEvent) -> tuple[bool, int | None]:
-        """Insert a new job atomically. Returns ``(enqueued, job_id)`` (False if duplicate mid)."""
+        """Insert a new job atomically. Returns false for duplicates and unauthorized senders."""
+        actor = _authorized_actor(event.peer_id)
+        if actor is None:
+            return False, None
         now = time.time()
         mid = (event.mid or "").strip() or None
+        text = queue_safe_mission_text(event.text) if event.text else event.text
+        postback = queue_safe_mission_text(event.postback) if event.postback else event.postback
         urls = [str(u) for u in (getattr(event, "image_urls", ()) or ()) if u][:4]
         urls_json = json.dumps(urls, ensure_ascii=False)
         with self._connect() as conn:
-            try:
-                cur = conn.execute(
-                    """
-                    INSERT INTO messenger_jobs(mid, peer_id, text, postback, image_urls_json, status, attempts, error, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, 'pending', 0, '', ?, ?)
-                    """,
-                    (mid, event.peer_id, event.text, event.postback, urls_json, now, now),
-                )
-                return True, int(cur.lastrowid) if cur.lastrowid is not None else None
-            except sqlite3.IntegrityError:
+            cur = conn.execute(
+                """
+                INSERT INTO messenger_jobs(
+                    mid, peer_id, queued_actor, text, postback, image_urls_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(mid) DO NOTHING
+                """,
+                (mid, event.peer_id, actor, text, postback, urls_json, now, now),
+            )
+            if not cur.rowcount:
                 return False, None
+            return True, cur.lastrowid
 
     def _claim_next(self) -> dict[str, Any] | None:
-        now = time.time()
         with self._connect() as conn:
-            conn.isolation_level = None
             conn.execute("BEGIN IMMEDIATE")
-            try:
-                row = conn.execute(
-                    """
-                    SELECT m.id, m.mid, m.peer_id, m.text, m.postback, m.image_urls_json, m.attempts
-                    FROM messenger_jobs m
-                    WHERE m.status = 'pending'
-                      AND NOT EXISTS (
-                          SELECT 1
-                          FROM messenger_jobs r
-                          WHERE r.peer_id = m.peer_id
-                            AND r.status = 'running'
-                      )
-                    ORDER BY m.id ASC
-                    LIMIT 1
-                    """
-                ).fetchone()
-                if row is None:
-                    conn.execute("COMMIT")
-                    return None
-                conn.execute(
-                    """
-                    UPDATE messenger_jobs
-                    SET status = 'running', attempts = attempts + 1, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (now, row["id"]),
-                )
-                conn.execute("COMMIT")
-                return dict(row)
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-
-    def _mark_done(self, job_id: int) -> None:
-        now = time.time()
-        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT m.id, m.mid, m.peer_id, m.queued_actor, m.text, m.postback, m.image_urls_json, m.attempts
+                FROM messenger_jobs m
+                WHERE m.status = 'pending'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM messenger_jobs r
+                      WHERE r.peer_id = m.peer_id AND r.status = 'running'
+                  )
+                ORDER BY m.id ASC
+                LIMIT 1
+                """
+            ).fetchone()
+            if row is None:
+                return None
+            busy = {
+                r[0]
+                for r in conn.execute("SELECT worker_slot FROM messenger_jobs WHERE status='running'")
+            }
+            slot = next((i for i in range(self.max_workers) if i not in busy), None)
+            if slot is None:
+                return None
+            attempt = int(row["attempts"]) + 1
             conn.execute(
                 """
-                UPDATE messenger_jobs
-                SET status = 'done', error = '', updated_at = ?, finished_at = ?
-                WHERE id = ?
+                UPDATE messenger_jobs SET status='running', phase='claimed',
+                       worker_slot=?, attempts=?, updated_at=?
+                WHERE id=?
                 """,
-                (now, now, job_id),
+                (slot, attempt, time.time(), row["id"]),
             )
+            return dict(row, attempts=attempt, worker_slot=slot, phase="claimed")
 
-    def _mark_failed_or_retry(self, job_id: int, attempts_done: int, exc: BaseException) -> None:
-        now = time.time()
-        err = f"{type(exc).__name__}: {str(exc)[:180]}"
-        status = "pending" if attempts_done < _MAX_ATTEMPTS else "failed"
+    def _advance(self, job: dict[str, Any], phase: str) -> bool:
+        """Fence stale workers, including races between claim and taking the OS lock."""
+        if (job["phase"], phase) not in (("claimed", "handling"), ("handling", "replying")):
+            return False
         with self._connect() as conn:
-            conn.execute(
-                """
-                UPDATE messenger_jobs
-                SET status = ?, error = ?, updated_at = ?, finished_at = CASE WHEN ? = 'failed' THEN ? ELSE NULL END
-                WHERE id = ?
-                """,
-                (status, err, now, status, now, job_id),
+            changed = conn.execute(
+                "UPDATE messenger_jobs SET phase=?, updated_at=? "
+                "WHERE id=? AND status='running' AND attempts=? AND phase=?",
+                (phase, time.time(), job["id"], job["attempts"], job["phase"]),
+            ).rowcount
+        if changed:
+            job["phase"] = phase
+        return bool(changed)
+
+    def _finish(self, job: dict[str, Any], *, error: str = "", simulated: bool = False) -> bool:
+        """Once the handler starts, even a send failure must never replay it."""
+        status = "done"
+        phase = "simulated" if simulated else "delivered"
+        if error:
+            phase = job["phase"]
+            can_retry = (
+                phase in ("queued", "claimed")
+                and error != "access_revoked"
+                and job["attempts"] < _MAX_ATTEMPTS
             )
+            status = "pending" if can_retry else "failed"
+        now = time.time()
+        with self._connect() as conn:
+            changed = conn.execute(
+                """
+                UPDATE messenger_jobs SET status=?, phase=?, worker_slot=NULL,
+                       error=?, updated_at=?, finished_at=?
+                WHERE id=? AND status='running' AND attempts=? AND phase=?
+                """,
+                (
+                    status, phase, error, now, None if status == "pending" else now,
+                    job["id"], job["attempts"], job["phase"],
+                ),
+            ).rowcount
+        if changed and error:
+            log.warning("Messenger job %s %s (%s, %s)", job["id"], status, phase, error)
+        return bool(changed)
 
     def _execute_job(
         self,
@@ -520,30 +626,44 @@ class MessengerJobQueue:
         page_token: str | None,
         dry_run: bool,
     ) -> bool:
-        try:
-            raw_urls = json.loads(str(job.get("image_urls_json") or "[]"))
-            img_urls = tuple(str(u) for u in raw_urls if u) if isinstance(raw_urls, list) else ()
-        except Exception:
-            img_urls = ()
-        ev = InboundEvent(
-            peer_id=str(job["peer_id"]),
-            text=job.get("text"),
-            postback=job.get("postback"),
-            mid=job.get("mid"),
-            image_urls=img_urls,
-        )
-        attempts_done = int(job.get("attempts") or 0) + 1
-        try:
-            send_sender_action(ev.peer_id, "typing_on", page_token=page_token, dry_run=dry_run)
-            handler = handler_factory()
-            reply = process_inbound(ev, handler)
-            send_bot_reply(ev.peer_id, reply, dry_run=dry_run, page_token=page_token)
-            self._mark_done(int(job["id"]))
-            return True
-        except Exception as exc:
-            log.warning("Messenger job %s failed: %s", job.get("id"), type(exc).__name__)
-            self._mark_failed_or_retry(int(job["id"]), attempts_done, exc)
-            return False
+        with file_lock(self._slot_path(job), timeout=1.0, label="messenger"):
+            try:
+                actor = _authorized_actor(job["peer_id"])
+                # Older unattempted rows have no binding. Require current access
+                # even for them, and compare the actor again before delivery.
+                if actor is None or job.get("queued_actor") not in (None, actor):
+                    self._finish(job, error="access_revoked")
+                    return False
+                raw_urls = json.loads(str(job.get("image_urls_json") or "[]"))
+                ev = InboundEvent(
+                    peer_id=str(job["peer_id"]),
+                    text=job.get("text"),
+                    postback=job.get("postback"),
+                    mid=job.get("mid"),
+                    image_urls=tuple(str(u) for u in raw_urls if u),
+                )
+                handler = handler_factory()
+                if not self._advance(job, "handling"):
+                    return False
+                send_sender_action(ev.peer_id, "typing_on", page_token=page_token, dry_run=dry_run)
+                reply = process_inbound(ev, handler)
+                if _authorized_actor(ev.peer_id) != actor:
+                    self._finish(job, error="access_revoked")
+                    return False
+                if not self._advance(job, "replying"):
+                    return False
+                parts = send_bot_reply(ev.peer_id, reply, dry_run=dry_run, page_token=page_token)
+                error = _reply_error(parts, dry_run=dry_run)
+                simulated = dry_run or any(p.get("dry_run") for p in parts if isinstance(p, dict))
+            except Exception:
+                # The exception can contain customer data or a full provider response.
+                error = {
+                    "claimed": "prepare_failed",
+                    "handling": "handler_uncertain",
+                    "replying": "reply_uncertain",
+                }[job["phase"]]
+                simulated = False
+            return self._finish(job, error=error, simulated=simulated) and not error
 
     def drain_pending_sync(
         self,
@@ -599,7 +719,7 @@ class MessengerJobQueue:
                     rows = conn.execute(
                         f"SELECT * FROM research_jobs "
                         f"WHERE channel='messenger' AND peer_id != '' "
-                        f"AND status IN ({marks}) AND delivery_state='pending' "
+                        f"AND status IN ({marks}) AND delivery_state IN ('pending', 'sending') "
                         f"ORDER BY updated_at ASC LIMIT 20",
                         tuple(sorted(_RESEARCH_TERMINAL_STATUSES)),
                     ).fetchall()
@@ -613,7 +733,7 @@ class MessengerJobQueue:
                     if now < next_at:
                         continue
                     try:
-                        deliver_messenger_research_completion(
+                        result = deliver_messenger_research_completion(
                             job,
                             data_dir=base,
                             page_token=self._page_token,
@@ -626,6 +746,10 @@ class MessengerJobQueue:
                             rid,
                             type(exc).__name__,
                         )
+                        continue
+                    if result is None:
+                        # Contention and orphan reconciliation consume no delivery attempts.
+                        continue
                     refreshed = rstore.get_job(rid)
                     new_state = str(getattr(refreshed, "delivery_state", "pending") or "pending")
                     if new_state != "pending":
@@ -673,6 +797,7 @@ class MessengerJobQueue:
         dry_run: bool = False,
     ) -> None:
         with self._worker_lock:
+            self._stop.clear()
             self._handler_factory = handler_factory
             self._page_token = page_token
             self._dry_run = dry_run
@@ -680,6 +805,7 @@ class MessengerJobQueue:
             self._threads = alive
             if len(self._threads) == 0:
                 self.reconcile_running()
+                self._last_reconcile_at = time.monotonic()
             while len(self._threads) < self.max_workers:
                 t = threading.Thread(target=self._worker_loop, daemon=True)
                 t.start()
@@ -698,22 +824,30 @@ class MessengerJobQueue:
 
     def _worker_loop(self) -> None:
         while not self._stop.is_set():
-            self._maybe_sweep_research_deliveries()
-            job = self._claim_next()
-            if job is None:
-                self._wakeup.wait(timeout=1.0)
-                self._wakeup.clear()
-                continue
-            factory = self._handler_factory
-            if factory is None:
-                break
-            self._execute_job(
-                job,
-                handler_factory=factory,
-                page_token=self._page_token,
-                dry_run=self._dry_run,
-            )
-            self._wakeup.set()
+            try:
+                now = time.monotonic()
+                if now - self._last_reconcile_at >= _RECOVERY_INTERVAL_S:
+                    self._last_reconcile_at = now
+                    self.reconcile_running(min_age_s=_RECOVERY_INTERVAL_S)
+                self._maybe_sweep_research_deliveries()
+                factory = self._handler_factory
+                if factory is None or self._stop.is_set():
+                    break
+                job = self._claim_next()
+                if job is not None:
+                    self._execute_job(
+                        job,
+                        handler_factory=factory,
+                        page_token=self._page_token,
+                        dry_run=self._dry_run,
+                    )
+                    self._wakeup.set()
+                    continue
+            except Exception as exc:
+                # Recover the interrupted row via its durable phase on a later pass.
+                log.warning("Messenger worker interrupted (%s)", type(exc).__name__)
+            self._wakeup.wait(timeout=1.0)
+            self._wakeup.clear()
 
     def stats(self) -> dict[str, int]:
         with self._connect() as conn:
@@ -725,13 +859,14 @@ class MessengerJobQueue:
             out[str(row["status"])] = int(row["n"])
         return out
 
-    def stop(self) -> None:
+    def stop(self, timeout: float = 2.0) -> None:
+        deadline = time.monotonic() + max(timeout, 0.0)
         self._stop.set()
         self._wakeup.set()
         with self._worker_lock:
             for t in self._threads:
-                t.join(timeout=2.0)
-            self._threads.clear()
+                t.join(timeout=max(0.0, deadline - time.monotonic()))
+            self._threads = [t for t in self._threads if t.is_alive()]
 
 
 def get_messenger_queue(data_dir: Path | str | None = None) -> MessengerJobQueue:
@@ -743,3 +878,12 @@ def get_messenger_queue(data_dir: Path | str | None = None) -> MessengerJobQueue
             q = MessengerJobQueue(base / "messenger_jobs.sqlite3")
             _QUEUES[key] = q
         return q
+
+
+def shutdown_messenger_workers() -> None:
+    """Stop taking work and release per-directory queues during process teardown."""
+    with _WORKERS_LOCK:
+        queues = list(_QUEUES.values())
+        _QUEUES.clear()
+    for queue in queues:
+        queue.stop()

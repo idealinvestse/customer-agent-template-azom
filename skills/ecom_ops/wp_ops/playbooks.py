@@ -223,9 +223,8 @@ PLAYBOOKS: dict[str, dict[str, Any]] = {
             "granska den samlade diffen i wr-*-arbetsytan."
         ),
         "steps": [
-            "Kartlägg symboler, hooks och träffar med wp_code_index och wp_search_component (stöd för regex och plan_id).",
-            "Öppna en wr-*-arbetsyta och kör wp_workspace_bulk_replace med dry_run=True först för att verifiera exakt träfflista.",
-            "Applicera med wp_workspace_bulk_replace(dry_run=False) eller atomiskt via wp_workspace_apply_changes.",
+            "Sök träffar med wp_search_component (include_parent=True på barnteman).",
+            "Öppna en wr-*-arbetsyta och kör wp_workspace_bulk_replace(include_parent=True) för att hämta och uppdatera alla matchande mallar i ett steg (dry_run=True är valfritt).",
             "Inspektera resultatet med wp_workspace_diff och verifiera med wp_workspace_static_checks samt wp_workspace_run_checks.",
         ],
         "tools": [
@@ -239,7 +238,6 @@ PLAYBOOKS: dict[str, dict[str, Any]] = {
             "wp_workspace_run_checks",
         ],
         "anti_patterns": [
-            "Kör aldrig wp_workspace_bulk_replace med dry_run=False utan en föregående dry_run=True-granskning.",
             "Gör inte blinda globala ersättningar över vendor, node_modules eller orelaterade moduler.",
         ],
     },

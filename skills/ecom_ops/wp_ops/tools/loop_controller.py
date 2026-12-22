@@ -11,6 +11,7 @@ from ecom_ops.agent_loop_controller import (
     CallDecision,
     DynamicLoopController,
     LoopAdvice,
+    verification_failed,
 )
 from ecom_ops.wp_ops.tools.types import REVIEW_PLAN_RE
 
@@ -26,6 +27,7 @@ class WpLoopController:
     replans: int = 0
     draft_plan: str | None = None
     draft_site: str | None = None
+    draft_work_sha: str | None = None
     preview_verified: bool = False
     attempted_mutations: set[tuple[str, str | None, str]] = field(default_factory=set)
     dynamic: DynamicLoopController | None = None
@@ -155,10 +157,15 @@ class WpLoopController:
         if tool == "wp_workspace_page_draft" and isinstance(data.get("page_draft"), dict):
             self.draft_plan = plan
             self.draft_site = site
+            self.draft_work_sha = data.get("work_sha256")
             self.preview_verified = False
         elif tool == "wp_preview_page" and plan == self.draft_plan and site == self.draft_site:
-            self.preview_verified = self.preview_verified or (
-                data.get("preview_kind") == "standalone_page" and has_render
+            work_sha = data.get("work_sha256")
+            self.preview_verified = (
+                data.get("preview_kind") == "standalone_page"
+                and has_render
+                and not verification_failed(tool, data)
+                and not (self.draft_work_sha and work_sha and work_sha != self.draft_work_sha)
             )
 
     @property

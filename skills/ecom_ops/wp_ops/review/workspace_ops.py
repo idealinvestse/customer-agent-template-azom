@@ -551,13 +551,14 @@ def bulk_replace_work(
     extensions: list[str] | None = None,
     path_prefix: str | None = None,
     dry_run: bool = False,
+    extra_preview_files: dict[str, bytes] | None = None,
 ) -> dict[str, Any]:
     """Literal or regex find-and-replace across ``work/`` files with atomic apply."""
     work = _work_dir(ws_root)
     _base_dir(ws_root)
     if mode not in {"literal", "regex"}:
         raise ReviewError("InvalidToolArguments")
-    if not isinstance(find, str) or not find or len(find) > 200:
+    if not isinstance(find, str) or not find or len(find) > 500:
         raise ReviewError("InvalidSearch")
     if not isinstance(replace, str) or "\x00" in replace:
         raise ReviewError("NotText")
@@ -582,6 +583,12 @@ def bulk_replace_work(
         clean_prefix = "/".join(_validate_rel_dir(path_prefix))
 
     work_files = dict(iter_files(work))
+    preview_parent_paths: set[str] = set()
+    if dry_run and extra_preview_files:
+        for p_rel, p_bytes in extra_preview_files.items():
+            if p_rel not in work_files:
+                work_files[p_rel] = p_bytes
+                preview_parent_paths.add(p_rel)
     matched_changes: list[dict[str, Any]] = []
     file_stats: list[dict[str, Any]] = []
     diff_chunks: list[str] = []
@@ -620,14 +627,15 @@ def bulk_replace_work(
         before_sha = hashlib.sha256(raw_bytes).hexdigest()
         after_sha = hashlib.sha256(encoded).hexdigest()
         total_matches += count
-        file_stats.append(
-            {
-                "path": rel,
-                "matches": count,
-                "before_sha256": before_sha,
-                "after_sha256": after_sha,
-            }
-        )
+        file_entry: dict[str, Any] = {
+            "path": rel,
+            "matches": count,
+            "before_sha256": before_sha,
+            "after_sha256": after_sha,
+        }
+        if rel in preview_parent_paths:
+            file_entry["source"] = "parent_theme"
+        file_stats.append(file_entry)
         matched_changes.append(
             {
                 "op": "edit",

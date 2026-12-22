@@ -12,7 +12,8 @@ import threading
 import time
 import urllib.error
 import uuid
-from contextlib import ExitStack, nullcontext
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,7 @@ from ecom_ops.bot.handlers import BotHandler
 from ecom_ops.bot.job_store import (
     JOB_LEASE_SECONDS,
     MAX_STEERS_PER_JOB,
+    JobLeaseLost,
     TelegramJobStore,
     count_research_steers,
     research_jobs_summary_for_peer,
@@ -604,6 +606,7 @@ class _LiveTelegramTurn:
         *,
         job_store: TelegramJobStore | None = None,
         job_id: str | None = None,
+        lease: str | None = None,
         status_message_id: int | None = None,
         answer_message_ids: list[int] | None = None,
         task_id: str | None = None,
@@ -617,6 +620,7 @@ class _LiveTelegramTurn:
         self.chat_id = chat_id
         self.job_store = job_store
         self.job_id = job_id
+        self.lease = lease
         self.task_id = task_id
         self.kind = kind or "read_turn"
         self.title = title
@@ -669,14 +673,31 @@ class _LiveTelegramTurn:
         return value if isinstance(value, int) else None
 
     def _safe_api(self, method: str, **params: object) -> dict:
-        try:
-            result = call_telegram_api(
+        check_lease = not self.finished and bool(self.lease and self.job_store and self.job_id)
+
+        def _send_if_current() -> dict:
+            if check_lease:
+                if not self.job_store.owns_lease(self.job_id, self.lease):
+                    return {}
+            return call_telegram_api(
                 _api,
                 self.token,
                 method,
                 _http_timeout=10,
                 **params,
             )
+
+        def _retry() -> dict:
+            try:
+                time.sleep(0.5)
+                retried = _send_if_current()
+                return retried if isinstance(retried, dict) and retried.get("ok") else {}
+            except Exception as exc:
+                _record_poller_error("telegram_live_turn", exc, label=f"safe_api:{method}:retry")
+                return {}
+
+        try:
+            result = _send_if_current()
         except TelegramApiError as exc:
             if exc.status_code == 429 and exc.retry_after:
                 self.rate_limiter.record_retry_after(self.chat_id, exc.retry_after)
@@ -685,43 +706,11 @@ class _LiveTelegramTurn:
             ):
                 return {"ok": False, "missing_message": True}
             if method in _IDEMPOTENT_TELEGRAM_METHODS and exc.status_code in {500, 502, 503, 504}:
-                try:
-                    time.sleep(0.5)
-                    retry_result = call_telegram_api(
-                        _api,
-                        self.token,
-                        method,
-                        _http_timeout=10,
-                        **params,
-                    )
-                    if isinstance(retry_result, dict) and retry_result.get("ok"):
-                        return retry_result
-                    return {}
-                except Exception as retry_exc:
-                    _record_poller_error(
-                        "telegram_live_turn", retry_exc, label=f"safe_api:{method}:retry"
-                    )
-                    return {}
+                return _retry()
             return {}
         except Exception as exc:
             if method in _IDEMPOTENT_TELEGRAM_METHODS and isinstance(exc, (TimeoutError, OSError)):
-                try:
-                    time.sleep(0.5)
-                    retry_result = call_telegram_api(
-                        _api,
-                        self.token,
-                        method,
-                        _http_timeout=10,
-                        **params,
-                    )
-                    if isinstance(retry_result, dict) and retry_result.get("ok"):
-                        return retry_result
-                    return {}
-                except Exception as retry_exc:
-                    _record_poller_error(
-                        "telegram_live_turn", retry_exc, label=f"safe_api:{method}:retry"
-                    )
-                    return {}
+                return _retry()
             _record_poller_error("telegram_live_turn", exc, label=f"safe_api:{method}")
             return {}
 
@@ -760,6 +749,7 @@ class _LiveTelegramTurn:
                     self.job_id,
                     status_message_id=self.status_message_id,
                     answer_message_ids=self.answer_message_ids,
+                    lease=None if self.finished else self.lease,
                 )
             except Exception as exc:
                 log.debug("save_message_ids skipped for %s (%s)", self.job_id, type(exc).__name__)
@@ -905,7 +895,7 @@ class _LiveTelegramTurn:
         self._last_recorded_phase = summary
         self._last_event_at = now
         try:
-            self.job_store.add_event(self.job_id, "progress", summary)
+            self.job_store.add_event(self.job_id, "progress", summary, lease=self.lease)
         except Exception as exc:
             log.debug("add_event skipped for %s (%s)", self.job_id, type(exc).__name__)
 
@@ -1197,6 +1187,12 @@ class _LiveTelegramTurn:
                     )
             return synced
 
+    def abandon(self) -> None:
+        """Stop a superseded turn without touching the new worker's messages."""
+        with self.lock:
+            self.finished = True
+            self._cancel_timers_locked()
+
     def fail(self, *, error_class: str | None = None) -> None:
         with self.lock:
             if self.finished:
@@ -1225,10 +1221,15 @@ def _action_lock_key(job: dict, handler: BotHandler) -> str:
         if data.startswith("proposal:yes:") and getattr(handler, "proposal_store", None) is not None:
             pid = data.split(":", 2)[-1]
             pstore = handler.proposal_store
-            prop = pstore.get_proposal(pid) if hasattr(pstore, "get_proposal") else None
+            prop = (
+                _call_supported(pstore.get_proposal, pid, chat_id=job.get("chat_id"))
+                if hasattr(pstore, "get_proposal")
+                else None
+            )
             if isinstance(prop, dict):
-                if not pending:
-                    pending = prop.get("payload") or {}
+                # Another task may have changed the chat's current pending action.
+                # The clicked proposal determines which resource we serialize.
+                pending = prop.get("payload") or {}
                 prop_site = str(prop.get("site_id") or "")
         if pending.get("kind") in {
             "product_desc",
@@ -1253,23 +1254,33 @@ def _action_lock(key: str) -> threading.Lock:
         return _ACTION_LOCKS.setdefault(key, threading.Lock())
 
 
-def _invoke_resource_lock_fn(fn: Any, lock_key: str, job_id: str) -> Any:
+@contextmanager
+def _serialized_resource(
+    store: TelegramJobStore, key: str, job_id: str, lease: str
+) -> Iterator[bool]:
+    """Wait cooperatively. Only the handler's checkpoints can consume a steer."""
+    local = _action_lock(key)
+    while not local.acquire(timeout=0.25):
+        if store.cancel_requested(job_id, lease=lease):
+            raise ChatCancelled()
     try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return fn(lock_key, job_id)
-    positional = [
-        p
-        for p in sig.parameters.values()
-        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    ]
-    if len(positional) >= 2:
-        return fn(lock_key, job_id)
-    if "job_id" in sig.parameters:
-        return fn(lock_key, job_id=job_id)
-    if "owner" in sig.parameters:
-        return fn(lock_key, owner=job_id)
-    return fn(lock_key)
+        deadline = time.monotonic() + 30.0
+        while not store.acquire_resource_lock(key, job_id=job_id, lease=lease):
+            if store.cancel_requested(job_id, lease=lease):
+                raise ChatCancelled()
+            if time.monotonic() >= deadline:
+                yield False
+                return
+            time.sleep(0.1)
+        try:
+            yield True
+        finally:
+            try:
+                store.release_resource_lock(key, job_id=job_id, lease=lease)
+            except Exception as exc:
+                log.warning("release_resource_lock failed (%s)", type(exc).__name__)
+    finally:
+        local.release()
 
 
 def _result_for_reply(reply: BotReply) -> dict:
@@ -1503,6 +1514,10 @@ def _process_job(
     stopped: threading.Event | None = None,
 ) -> None:
     job_id = str(job["job_id"])
+    lease = job["lease_owner"]
+    if not lease or not store.owns_lease(job_id, lease):
+        store.abandon_attempt(job_id, lease)
+        return
     chat_id = job["chat_id"]
     payload = job.get("payload") or {}
     job_image_paths = [
@@ -1515,6 +1530,7 @@ def _process_job(
         token,
         chat_id,
         job_store=store,
+        lease=lease,
         job_id=job_id,
         status_message_id=job.get("status_message_id"),
         task_id=job.get("task_id"),
@@ -1537,11 +1553,12 @@ def _process_job(
         live.on_progress(item)
 
     def checkpoint() -> list[str]:
-        steers, cancelled = store.consume_steers(job_id)
+        steers, cancelled = store.consume_steers(job_id, lease=lease)
         if cancelled:
             raise ChatCancelled()
         return steers
 
+    action_started = False
     finish_ok = True
     finish_cancelled = False
     finish_error_class: str | None = None
@@ -1549,86 +1566,60 @@ def _process_job(
     try:
         try:
             try:
-                _api(token, "sendChatAction", _http_timeout=4, chat_id=chat_id, action="typing")
+                if store.owns_lease(job_id, lease):
+                    _api(token, "sendChatAction", _http_timeout=4, chat_id=chat_id, action="typing")
             except Exception:
                 pass
             progress("Arbetet körs i bakgrunden.")
-            action_started = False
             if job.get("kind") == "action":
-                # Respect cancellation while the action is queued or waiting for
-                # its serialization lock; after this checkpoint it is too late.
-                checkpoint()
                 lock_key = _action_lock_key(job, handler)
-                acquire_lock = getattr(store, "acquire_resource_lock", None)
-                release_lock = getattr(store, "release_resource_lock", None)
-                with _action_lock(lock_key):
-                    checkpoint()
-                    db_lock_acquired = False
-                    if callable(acquire_lock):
-                        deadline = time.monotonic() + 30.0
-                        while not db_lock_acquired:
-                            checkpoint()
-                            db_lock_acquired = bool(
-                                _invoke_resource_lock_fn(acquire_lock, lock_key, job_id)
+                with _serialized_resource(store, lock_key, job_id, lease) as acquired:
+                    if not acquired:
+                        reply = BotReply(
+                            text=(
+                                "En annan godkänd åtgärd på samma resurs pågår redan. "
+                                "Försök igen om en stund."
                             )
-                            if db_lock_acquired or time.monotonic() >= deadline:
-                                break
-                            time.sleep(0.1)
-                    try:
-                        if callable(acquire_lock) and not db_lock_acquired:
-                            reply = BotReply(
-                                text=(
-                                    "En annan godkänd åtgärd på samma resurs pågår redan. "
-                                    "Försök igen om en stund."
-                                )
-                            )
+                        )
+                    else:
+                        progress("Kontrollerar åtgärd, behörighet och aktuell bekräftelse.")
+                        preflight_failure = _preflight_action_job(
+                            handler, job, store=store
+                        )
+                        if preflight_failure:
+                            reply = BotReply(text=preflight_failure)
                         else:
-                            progress("Kontrollerar åtgärd, behörighet och aktuell bekräftelse.")
-                            preflight_failure = _preflight_action_job(
-                                handler, job, store=store
-                            )
-                            if preflight_failure:
-                                reply = BotReply(text=preflight_failure)
+                            if not store.mark_side_effect_started(
+                                job_id, lease=lease, resource_key=lock_key
+                            ):
+                                raise ChatCancelled()
+                            action_started = True
+                            progress("Godkänd åtgärd körs.")
+                            if payload.get("type") == "callback":
+                                reply = as_reply(
+                                    _call_supported(
+                                        handler.handle_callback,
+                                        chat_id,
+                                        str(payload.get("data") or ""),
+                                        on_progress=progress,
+                                        task_id=job.get("task_id"),
+                                    )
+                                )
                             else:
-                                if not store.mark_side_effect_started(job_id):
-                                    raise ChatCancelled()
-                                action_started = True
-                                progress("Godkänd åtgärd körs.")
-                                if payload.get("type") == "callback":
-                                    reply = as_reply(
-                                        _call_supported(
-                                            handler.handle_callback,
-                                            chat_id,
-                                            str(payload.get("data") or ""),
-                                            on_progress=progress,
-                                            task_id=job.get("task_id"),
-                                        )
+                                reply = as_reply(
+                                    _call_supported(
+                                        handler.handle,
+                                        chat_id,
+                                        str(payload.get("text") or ""),
+                                        on_progress=progress,
+                                        on_stream_clear=live.on_stream_clear,
+                                        on_phase_change=live.on_phase_change,
+                                        task_id=job.get("task_id"),
+                                        image_paths=job_image_paths or None,
+                                        quoted_reply_text=(
+                                            str(payload.get("reply_to_text") or "").strip() or None
+                                        ),
                                     )
-                                else:
-                                    reply = as_reply(
-                                        _call_supported(
-                                            handler.handle,
-                                            chat_id,
-                                            str(payload.get("text") or ""),
-                                            on_progress=progress,
-                                            on_stream_clear=live.on_stream_clear,
-                                            on_phase_change=live.on_phase_change,
-                                            task_id=job.get("task_id"),
-                                            image_paths=job_image_paths or None,
-                                            quoted_reply_text=(
-                                                str(payload.get("reply_to_text") or "").strip() or None
-                                            ),
-                                        )
-                                    )
-                    finally:
-                        if db_lock_acquired and callable(release_lock):
-                            try:
-                                _invoke_resource_lock_fn(release_lock, lock_key, job_id)
-                            except Exception as exc:
-                                log.warning(
-                                    "release_resource_lock failed for %s (%s)",
-                                    lock_key,
-                                    type(exc).__name__,
                                 )
             elif job.get("kind") == "page_review":
                 from ecom_ops.bot.page_review_job import run_page_review_job
@@ -1642,81 +1633,60 @@ def _process_job(
                     )
                 )
             else:
-                chat_lock_key = f"wp_chat:{chat_id}"
-                acquire_lock = getattr(store, "acquire_resource_lock", None)
-                release_lock = getattr(store, "release_resource_lock", None)
-                with _action_lock(chat_lock_key):
-                    checkpoint()
-                    chat_db_lock_acquired = False
-                    if callable(acquire_lock):
-                        chat_deadline = time.monotonic() + 30.0
-                        while not chat_db_lock_acquired:
-                            checkpoint()
-                            chat_db_lock_acquired = bool(
-                                _invoke_resource_lock_fn(acquire_lock, chat_lock_key, job_id)
+                from ecom_ops.read_scheduler import guard_reads
+
+                def check_read_owner() -> None:
+                    if store.cancel_requested(job_id, lease=lease):
+                        raise ChatCancelled()
+
+                with (
+                    _serialized_resource(store, f"wp_chat:{chat_id}", job_id, lease) as acquired,
+                    guard_reads(check_read_owner),
+                ):
+                    if not acquired:
+                        reply = BotReply(
+                            text=(
+                                "En annan körning i samma chatt pågår redan. "
+                                "Försök igen om en stund."
                             )
-                            if chat_db_lock_acquired or time.monotonic() >= chat_deadline:
-                                break
-                            time.sleep(0.05)
-                    try:
-                        if callable(acquire_lock) and not chat_db_lock_acquired:
-                            reply = BotReply(
-                                text=(
-                                    "En annan körning i samma chatt pågår redan. "
-                                    "Försök igen om en stund."
-                                )
+                        )
+                    elif payload.get("type") == "callback":
+                        reply = as_reply(
+                            _call_supported(
+                                handler.handle_callback,
+                                chat_id,
+                                str(payload.get("data") or ""),
+                                on_progress=progress,
+                                on_text_delta=live.on_text_delta,
+                                on_text_reset=live.on_text_reset,
+                                on_stream_clear=live.on_stream_clear,
+                                on_phase_change=live.on_phase_change,
+                                on_checkpoint=checkpoint,
+                                task_id=job.get("task_id"),
                             )
-                        elif payload.get("type") == "callback":
-                            reply = as_reply(
-                                _call_supported(
-                                    handler.handle_callback,
-                                    chat_id,
-                                    str(payload.get("data") or ""),
-                                    on_progress=progress,
-                                    on_text_delta=live.on_text_delta,
-                                    on_text_reset=live.on_text_reset,
-                                    on_stream_clear=live.on_stream_clear,
-                                    on_phase_change=live.on_phase_change,
-                                    on_checkpoint=checkpoint,
-                                    task_id=job.get("task_id"),
-                                )
+                        )
+                    else:
+                        reply = as_reply(
+                            _call_supported(
+                                handler.handle,
+                                chat_id,
+                                str(payload.get("text") or ""),
+                                on_progress=progress,
+                                on_text_delta=live.on_text_delta,
+                                on_text_reset=live.on_text_reset,
+                                on_stream_clear=live.on_stream_clear,
+                                on_phase_change=live.on_phase_change,
+                                on_checkpoint=checkpoint,
+                                task_id=job.get("task_id"),
+                                image_paths=job_image_paths or None,
+                                quoted_reply_text=(
+                                    str(payload.get("reply_to_text") or "").strip() or None
+                                ),
                             )
-                        else:
-                            reply = as_reply(
-                                _call_supported(
-                                    handler.handle,
-                                    chat_id,
-                                    str(payload.get("text") or ""),
-                                    on_progress=progress,
-                                    on_text_delta=live.on_text_delta,
-                                    on_text_reset=live.on_text_reset,
-                                    on_stream_clear=live.on_stream_clear,
-                                    on_phase_change=live.on_phase_change,
-                                    on_checkpoint=checkpoint,
-                                    task_id=job.get("task_id"),
-                                    image_paths=job_image_paths or None,
-                                    quoted_reply_text=(
-                                        str(payload.get("reply_to_text") or "").strip() or None
-                                    ),
-                                )
-                            )
-                    finally:
-                        if chat_db_lock_acquired and callable(release_lock):
-                            try:
-                                _invoke_resource_lock_fn(release_lock, chat_lock_key, job_id)
-                            except Exception as exc:
-                                log.warning(
-                                    "release_resource_lock failed for %s (%s)",
-                                    chat_lock_key,
-                                    type(exc).__name__,
-                                )
-            cancelled = store.cancel_requested(job_id)
-            if cancelled:
-                reply = BotReply(text="Arbetet avbröts vid en säker kontrollpunkt.")
-                state = "cancelled"
-                finish_ok = False
-                finish_cancelled = True
-            elif job.get("kind") == "action" and reply.text.strip().lower().startswith("misslyckades"):
+                        )
+            if store.cancel_requested(job_id, lease=lease):
+                raise ChatCancelled()
+            if job.get("kind") == "action" and reply.text.strip().lower().startswith("misslyckades"):
                 state = "needs_reconciliation"
                 finish_ok = False
             else:
@@ -1735,24 +1705,32 @@ def _process_job(
                 state=state,
                 failure_class=(finish_error_class or degraded_tag or None),
                 initial_delivery_delay_seconds=15.0,
+                lease=lease,
             )
+        except JobLeaseLost:
+            raise
         except ChatCancelled:
-            reply = BotReply(text="Arbetet avbröts vid en säker kontrollpunkt.")
+            reply = BotReply(
+                text="Åtgärden kan ha startat. Oscar behöver kontrollera utfallet."
+                if action_started
+                else "Arbetet avbröts vid en säker kontrollpunkt."
+            )
             if not delivery_claimed:
                 delivery_claimed = _try_claim_delivery(job_id)
             _call_supported(
                 store.complete_job,
                 job_id,
                 _result_for_reply(reply),
-                state="cancelled",
+                state="needs_reconciliation" if action_started else "cancelled",
                 initial_delivery_delay_seconds=15.0,
+                lease=lease,
             )
             finish_ok = False
-            finish_cancelled = True
+            finish_cancelled = not action_started
         except Exception as exc:
             # Keep provider response bodies, arguments, and credentials out of logs.
             print(f"Telegram job {job_id[:8]} failed ({type(exc).__name__})", file=sys.stderr)
-            uncertain = job.get("kind") == "action" and locals().get("action_started", False)
+            uncertain = action_started
             reply = BotReply(
                 text=(
                     "Ett godkänt jobb stoppades efter att åtgärden kan ha startat. "
@@ -1773,6 +1751,7 @@ def _process_job(
                 state="needs_reconciliation" if uncertain else "failed",
                 failure_class=finish_error_class,
                 initial_delivery_delay_seconds=15.0,
+                lease=lease,
             )
         try:
             if delivery_claimed:
@@ -1798,9 +1777,13 @@ def _process_job(
         except Exception:
             # Result and Telegram message ids remain in SQLite for outbox retry.
             print(f"Telegram job {job_id[:8]} delivery deferred", file=sys.stderr)
+    except JobLeaseLost:
+        return
     finally:
+        live.abandon()
         with _ACTIVE_LIVE_BOARDS_LOCK:
-            _ACTIVE_LIVE_BOARDS.pop(job_id, None)
+            if _ACTIVE_LIVE_BOARDS.get(job_id) is live.board:
+                _ACTIVE_LIVE_BOARDS.pop(job_id, None)
         if delivery_claimed:
             _release_delivery(job_id)
 
@@ -1822,7 +1805,13 @@ def _worker(token: str, handler: BotHandler, store: TelegramJobStore, stopped: t
                 if job is None:
                     store.wait_for_work(timeout=2.0, stop_event=stopped)
                     continue
-                _process_job(token, handler, store, job, stopped=stopped)
+                try:
+                    _process_job(token, handler, store, job, stopped=stopped)
+                except Exception:
+                    # Setup or persistence failed outside normal result handling.
+                    # Expire only this claim so recovery can reconcile any action.
+                    store.abandon_attempt(job["job_id"], job["lease_owner"])
+                    raise
             except Exception as exc:
                 print(f"Telegram worker loop error ({type(exc).__name__})", file=sys.stderr)
                 _record_poller_error("telegram_worker", exc, label="worker_loop")
@@ -2950,6 +2939,9 @@ def main() -> int:
         daemon=True,
     )
     heartbeat.start()
+    from ecom_ops.orchestration.worker import shutdown_workers, start_workers
+
+    start_workers(store.path.parent)
     research_pool: Any = None
     try:
         from ecom_ops.research.worker import ensure_research_worker_started
@@ -2966,6 +2958,7 @@ def main() -> int:
         shutdown_requested.set()
         stopped.set()
         store.notify_work()
+        shutdown_workers()
 
     signal.signal(signal.SIGTERM, request_shutdown)
     signal.signal(signal.SIGINT, request_shutdown)

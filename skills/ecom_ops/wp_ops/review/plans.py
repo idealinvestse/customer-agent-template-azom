@@ -20,7 +20,18 @@ from ecom_ops import clock as wall_clock
 from ecom_ops.audit import log_action
 from ecom_ops.rbac import AccessDenied, Permission, require_permission, resolve_actor
 from ecom_ops.wp_ops.config import data_dir_path
-from ecom_ops.wp_ops.file_paths import PathRejected, TransportError, resolve_file
+from ecom_ops.wp_ops.file_paths import (
+    ALLOWED_EXTENSIONS,
+    MAX_FILE_BYTES,
+    SEGMENT_RE,
+    SKIP_DIRS,
+    PathRejected,
+    TransportError,
+    resolve_dir,
+    resolve_file,
+    sensitive_relative,
+)
+from ecom_ops.wp_ops.file_transport import transport_list_entries, transport_open_batch
 from ecom_ops.wp_ops.models import Site, WpOpsResult
 from ecom_ops.wp_ops.pii import (
     _DK_CPR_RE,
@@ -800,16 +811,191 @@ class ReviewPlans:
             mutate=_do,
         )
 
+    def _read_parent_file_bytes(
+        self,
+        site: Site,
+        parent_slug: str,
+        relative: str,
+        *,
+        transport: Any | None = None,
+    ) -> tuple[bytes | None, str | None]:
+        """Read one file from ``parent_slug`` via SFTP/local transport or Bridge fallback."""
+        tr = transport if transport is not None else self._transport(site)
+        try:
+            abs_path = resolve_file(site.files_root, "theme", parent_slug, relative)
+            return tr.read_bytes(abs_path), None  # type: ignore[attr-defined]
+        except PathRejected:
+            return None, "PathRejected"
+        except TransportError as exc:
+            err_cls = exc.error_class
+            try:
+                from ecom_ops.integrations.wp.bridge_client import (
+                    BridgeError,
+                    bridge_client_for_site,
+                )
+
+                bc = bridge_client_for_site(site)
+                if bc is not None and bc.is_live:
+                    snap = bc.get_snapshot(kind="theme_file", slug=parent_slug, path=relative)
+                    if isinstance(snap, dict):
+                        snap_obj = snap.get("snapshot") if isinstance(snap.get("snapshot"), dict) else snap
+                        if not snap_obj.get("exists", True):
+                            return None, "FileMissing"
+                        raw_b64 = str(snap_obj.get("content") or "")
+                        return (base64.b64decode(raw_b64, validate=False) if raw_b64 else b""), None
+            except (BridgeError, OSError, ValueError, TypeError):
+                pass
+            return None, err_cls
+
+    def _find_parent_theme_files_for_replace(
+        self,
+        site: Site,
+        parent_slug: str,
+        find: str,
+        *,
+        mode: str,
+        extensions: list[str] | None,
+        path_prefix: str | None,
+        existing_work_paths: set[str],
+        max_files: int = 30,
+    ) -> tuple[dict[str, bytes], str | None]:
+        """Find parent theme files matching ``find`` for bulk replace."""
+        import re as _re
+
+        from ecom_ops.wp_ops.search import (
+            SEARCH_BYTES,
+            SEARCH_FILES,
+            _normalize_extensions,
+            validate_safe_regex,
+        )
+
+        compiled: _re.Pattern[str] | None = None
+        if mode == "regex":
+            validate_safe_regex(find)
+            compiled = _re.compile(find)
+        allowed_exts = _normalize_extensions(extensions, allowed=ALLOWED_EXTENSIONS)
+        clean_prefix = "/".join(
+            p for p in str(path_prefix or "").strip().replace("\\", "/").split("/") if p
+        )
+        matched_bytes: dict[str, bytes] = {}
+        transport = self._transport(site)
+        transport_failed = False
+
+        try:
+            root_dir = resolve_dir(site.files_root, "theme", parent_slug, clean_prefix)
+            stack: list[tuple[str, str]] = [(clean_prefix, root_dir)]
+            scanned_files = 0
+            scanned_bytes = 0
+            with transport_open_batch(transport):
+                while stack and scanned_files < SEARCH_FILES and scanned_bytes < SEARCH_BYTES and len(matched_bytes) < max_files:
+                    prefix, cur_dir = stack.pop(0)
+                    try:
+                        entries = transport_list_entries(transport, cur_dir)
+                    except (PathRejected, TransportError):
+                        if prefix == clean_prefix and not matched_bytes and scanned_files == 0:
+                            transport_failed = True
+                            break
+                        entries = []
+                    for name, is_dir in entries:
+                        if sensitive_relative(name) or name.lower() in SKIP_DIRS or not SEGMENT_RE.fullmatch(name):
+                            continue
+                        rel = f"{prefix}/{name}" if prefix else name
+                        if is_dir:
+                            try:
+                                stack.append((rel, resolve_dir(site.files_root, "theme", parent_slug, rel)))
+                            except PathRejected:
+                                continue
+                            continue
+                        if rel in existing_work_paths:
+                            continue
+                        suffix = Path(name).suffix.lower()
+                        if suffix not in allowed_exts:
+                            continue
+                        if scanned_files >= SEARCH_FILES or scanned_bytes >= SEARCH_BYTES:
+                            break
+                        try:
+                            abs_path = resolve_file(site.files_root, "theme", parent_slug, rel)
+                            raw = transport.read_bytes(abs_path)  # type: ignore[attr-defined]
+                        except (PathRejected, TransportError):
+                            continue
+                        if len(raw) > MAX_FILE_BYTES or b"\x00" in raw:
+                            continue
+                        try:
+                            txt = raw.decode("utf-8")
+                        except UnicodeDecodeError:
+                            continue
+                        scanned_files += 1
+                        scanned_bytes += len(raw)
+                        hit = (compiled.search(txt) is not None) if compiled is not None else (find in txt)
+                        if hit:
+                            matched_bytes[rel] = raw
+                            if len(matched_bytes) >= max_files:
+                                break
+        except (PathRejected, TransportError):
+            transport_failed = True
+
+        if transport_failed or (not matched_bytes):
+            try:
+                from ecom_ops.integrations.wp.bridge_client import (
+                    BridgeError,
+                    bridge_client_for_site,
+                )
+
+                bc = bridge_client_for_site(site)
+                if bc is not None and bc.is_live:
+                    res = bc.files_search(
+                        kind="theme",
+                        slug=parent_slug,
+                        query=find,
+                        mode=mode,
+                        max_matches=max_files * 2,
+                        context_lines=0,
+                    )
+                    search_obj = dict((res or {}).get("search") or res or {})
+                    seen_paths: list[str] = []
+                    for m in search_obj.get("matches") or []:
+                        if not isinstance(m, dict):
+                            continue
+                        p = str(m.get("path") or "").strip("/")
+                        if not p or p in existing_work_paths or p in seen_paths:
+                            continue
+                        if clean_prefix and p != clean_prefix and not p.startswith(clean_prefix + "/"):
+                            continue
+                        if allowed_exts is not None and Path(p).suffix.lower() not in allowed_exts:
+                            continue
+                        seen_paths.append(p)
+                    for p in seen_paths[:max_files]:
+                        snap = bc.get_snapshot(kind="theme_file", slug=parent_slug, path=p)
+                        snap_obj = (snap or {}).get("snapshot") if isinstance((snap or {}).get("snapshot"), dict) else (snap or {})
+                        if not snap_obj.get("exists", True):
+                            continue
+                        raw_b64 = str(snap_obj.get("content") or "")
+                        raw = base64.b64decode(raw_b64, validate=False) if raw_b64 else b""
+                        if len(raw) > MAX_FILE_BYTES or b"\x00" in raw:
+                            continue
+                        try:
+                            txt = raw.decode("utf-8")
+                        except UnicodeDecodeError:
+                            continue
+                        hit = (compiled.search(txt) is not None) if compiled is not None else (find in txt)
+                        if hit:
+                            matched_bytes[p] = raw
+            except (BridgeError, OSError, ValueError, TypeError) as exc:
+                if transport_failed:
+                    return matched_bytes, type(exc).__name__
+        return matched_bytes, None
+
     def copy_from_parent(
         self,
         site_id: str,
         plan_id: str,
-        relative: str,
+        relative: str = "",
         *,
         actor: str,
         parent_slug: str | None = None,
+        paths: list[str] | None = None,
     ) -> WpOpsResult:
-        """Copy one text file read-only from a parent theme into the child workspace."""
+        """Copy one or more text files read-only from a parent theme into the child workspace."""
 
         def _do(plan: dict[str, Any], root: Path):
             if plan.get("kind") != "theme":
@@ -820,34 +1006,88 @@ class ReviewPlans:
             site, missing = self._site(site_id)
             if missing is not None or site is None:
                 return None, (missing if missing is not None else _fail("UnknownSite", "Okänd webbplats."))
-            try:
-                abs_path = resolve_file(site.files_root, "theme", resolved_parent, relative)
-                raw_bytes = self._transport(site).read_bytes(abs_path)  # type: ignore[attr-defined]
-            except PathRejected:
-                return None, _fail("PathRejected", "Sökvägen avvisades.")
-            except TransportError as exc:
-                return None, _fail(exc.error_class, exc.error_class)
-            if len(raw_bytes) > 65536:
-                return None, _fail("FileTooLarge", "Filen är för stor.")
-            if b"\x00" in raw_bytes:
-                return None, _fail("NotText", "Filen är inte giltig UTF-8-text.")
-            try:
-                text = raw_bytes.decode("utf-8")
-            except UnicodeDecodeError:
-                return None, _fail("NotText", "Filen är inte giltig UTF-8-text.")
-            write_tree(root / "origin", [(relative, text.encode("utf-8"))])
-            meta = create_work_file(root, relative, text)
+
+            targets: list[str] = []
+            if isinstance(relative, str) and relative.strip():
+                targets.append(relative.strip())
+            if paths:
+                for p in paths:
+                    sp = str(p or "").strip()
+                    if sp and sp not in targets:
+                        targets.append(sp)
+            if not targets:
+                return None, _fail("InvalidToolArguments", "Ange path eller paths.")
+            is_batch = paths is not None
+            targets = targets[:30]
+
+            copied_metas: list[dict[str, Any]] = []
+            skipped_existing: list[str] = []
+            errors: list[dict[str, str]] = []
+            transport = self._transport(site)
+            with transport_open_batch(transport):
+                for rel_item in targets:
+                    if is_batch and (root / "work" / rel_item).is_file():
+                        skipped_existing.append(rel_item)
+                        continue
+                    raw_bytes, err_cls = self._read_parent_file_bytes(
+                        site,
+                        resolved_parent,
+                        rel_item,
+                        transport=transport,
+                    )
+                    if raw_bytes is None:
+                        if not is_batch:
+                            msg = "Sökvägen avvisades." if err_cls == "PathRejected" else str(err_cls or "FileMissing")
+                            return None, _fail(str(err_cls or "FileMissing"), msg)
+                        errors.append({"path": rel_item, "error_class": str(err_cls or "FileMissing")})
+                        continue
+                    if len(raw_bytes) > 65536:
+                        if not is_batch:
+                            return None, _fail("FileTooLarge", "Filen är för stor.")
+                        errors.append({"path": rel_item, "error_class": "FileTooLarge"})
+                        continue
+                    if b"\x00" in raw_bytes:
+                        if not is_batch:
+                            return None, _fail("NotText", "Filen är inte giltig UTF-8-text.")
+                        errors.append({"path": rel_item, "error_class": "NotText"})
+                        continue
+                    try:
+                        text = raw_bytes.decode("utf-8")
+                    except UnicodeDecodeError:
+                        if not is_batch:
+                            return None, _fail("NotText", "Filen är inte giltig UTF-8-text.")
+                        errors.append({"path": rel_item, "error_class": "NotText"})
+                        continue
+                    write_tree(root / "origin", [(rel_item, text.encode("utf-8"))])
+                    meta = create_work_file(root, rel_item, text)
+                    copied_metas.append(meta)
+
+            if is_batch and not copied_metas and not skipped_existing and errors:
+                first_err = errors[0]["error_class"]
+                return None, _fail(first_err, first_err, errors=errors)
+
+            copied_paths = [m["path"] for m in copied_metas]
+            public_payload: dict[str, Any] = {
+                "parent_slug": resolved_parent,
+                "copied_paths": copied_paths,
+                "skipped_existing": skipped_existing,
+                "count": len(copied_paths),
+            }
+            if copied_metas:
+                public_payload["path"] = copied_metas[0]["path"]
+                public_payload["after_sha256"] = copied_metas[0]["after_sha256"]
+            elif skipped_existing:
+                public_payload["path"] = skipped_existing[0]
+            if errors:
+                public_payload["errors"] = errors
             return {
                 "audit": {
                     "parent_slug": resolved_parent,
-                    "path": meta["path"],
-                    "bytes": meta["byte_length"],
+                    "path": copied_paths[0] if copied_paths else "",
+                    "copied_paths": copied_paths,
+                    "bytes": sum(int(m["byte_length"]) for m in copied_metas),
                 },
-                "public": {
-                    "parent_slug": resolved_parent,
-                    "path": meta["path"],
-                    "after_sha256": meta["after_sha256"],
-                },
+                "public": public_payload,
             }, None
 
         return self._mutate_workspace(
@@ -855,7 +1095,7 @@ class ReviewPlans:
             plan_id,
             actor=actor,
             action="wp_review_copy_parent",
-            message="Fil kopierad från föräldratemat.",
+            message="Fil(er) kopierade från föräldratemat.",
             mutate=_do,
             extra_perms=(Permission.WP_OPS_ADMIN,),
         )
@@ -906,10 +1146,42 @@ class ReviewPlans:
         extensions: list[str] | None = None,
         path_prefix: str | None = None,
         dry_run: bool = False,
+        include_parent: bool = False,
     ) -> WpOpsResult:
-        """Preview or apply literal/regex search-and-replace across ``work/`` files."""
+        """Preview or apply literal/regex search-and-replace across ``work/`` (and optionally parent theme) files."""
 
-        def _do(_plan: dict[str, Any], root: Path):
+        def _do(plan: dict[str, Any], root: Path):
+            copied_from_parent: list[str] = []
+            extra_preview: dict[str, bytes] | None = None
+            parent_slug: str | None = None
+            if include_parent and plan.get("kind") == "theme":
+                parent_slug = _resolve_parent_theme(root, str(plan.get("slug") or ""), None)
+                if parent_slug:
+                    site, missing = self._site(site_id)
+                    if missing is not None or site is None:
+                        return None, (missing if missing is not None else _fail("UnknownSite", "Okänd webbplats."))
+                    existing_work = {rel for rel, _raw in iter_files(root / "work")}
+                    try:
+                        matched_parent, _err = self._find_parent_theme_files_for_replace(
+                            site,
+                            parent_slug,
+                            find,
+                            mode=mode,
+                            extensions=extensions,
+                            path_prefix=path_prefix,
+                            existing_work_paths=existing_work,
+                        )
+                    except ValueError as exc:
+                        return None, _fail("InvalidSearch", str(exc))
+                    if matched_parent:
+                        if dry_run:
+                            extra_preview = matched_parent
+                        else:
+                            for rel_p, raw_p in sorted(matched_parent.items()):
+                                txt_p = raw_p.decode("utf-8")
+                                write_tree(root / "origin", [(rel_p, raw_p)])
+                                create_work_file(root, rel_p, txt_p)
+                                copied_from_parent.append(rel_p)
             res = bulk_replace_work(
                 root,
                 find,
@@ -918,11 +1190,17 @@ class ReviewPlans:
                 extensions=extensions,
                 path_prefix=path_prefix,
                 dry_run=dry_run,
+                extra_preview_files=extra_preview,
             )
+            if include_parent and parent_slug:
+                res["parent_slug"] = parent_slug
+            if copied_from_parent:
+                res["copied_from_parent"] = copied_from_parent
             return {
                 "audit": {
                     "files_changed": res["files_changed"],
                     "total_matches": res["total_matches"],
+                    "copied_from_parent": copied_from_parent,
                 },
                 "public": res,
             }, None

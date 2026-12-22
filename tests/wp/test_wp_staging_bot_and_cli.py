@@ -47,12 +47,12 @@ def _setup_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         "AZOM_WP_DEPLOY_KILL",
         "AZOM_WP_LIVE_DEPLOY_ENABLED",
         "AZOM_WP_STAGING_DEPLOY_ENABLED",
-        "AZOM_WP_STAGING_FIRST_REQUIRED",
         "AZOM_WP_STAGING_SAFETY_REQUIRED",
         "AZOM_WP_ALLOW_PROD_PAGE_PUBLISH",
         "AZOM_WP_BRIDGE_ENABLED",
     ):
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("AZOM_WP_STAGING_FIRST_REQUIRED", "1")
     clear_rbac_cache()
 
 

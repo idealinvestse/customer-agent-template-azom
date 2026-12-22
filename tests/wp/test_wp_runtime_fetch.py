@@ -452,3 +452,41 @@ def test_explicit_manifest_lookup_returns_php_only_when_verified(
     stored["php_version"] = "8.3.0"
     (tmp_path / "runtime.json").write_text(json.dumps(stored), encoding="utf-8")
     assert resolve_php_from_manifest(tmp_path, system="Windows", machine="AMD64", probe=_probe) is None
+
+
+@pytest.mark.parametrize("machine", ["AMD64", "x86"])
+def test_removed_pinned_release_uses_official_archive_only_once(tmp_path: Path, machine: str):
+    origin = rf.PHP_WINDOWS[machine]["url"]
+    archive = origin.replace("/releases/", "/releases/archives/")
+    calls = []
+
+    def opener(url: str):
+        result = io.BytesIO(b"archive")
+        result.status = 404 if url == origin else 200
+        calls.append((url, result))
+        return result
+
+    dest = tmp_path / "php.zip"
+    download(origin, dest, opener=opener)
+    assert [url for url, _ in calls] == [origin, archive]
+    assert all(stream.closed for _, stream in calls)
+    assert dest.read_bytes() == b"archive"
+
+    for url, status, expected in (
+        (origin, 404, [origin, archive]),
+        (origin, 500, [origin]),
+        (rf.WORDPRESS_URL, 404, [rf.WORDPRESS_URL]),
+        (origin + "?other", 404, [origin + "?other"]),
+    ):
+        attempted = []
+
+        def error(target, status=status, attempted=attempted):
+            attempted.append(target)
+            response = io.BytesIO()
+            response.status = status
+            return response
+
+        with pytest.raises(RuntimeFetchError, match="download_failed"):
+            download(url, tmp_path / "missing", opener=error)
+        assert attempted == expected
+        assert not (tmp_path / "missing").exists()

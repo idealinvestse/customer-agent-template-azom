@@ -1,4 +1,10 @@
 <?php
+if ( ( $_SERVER['REQUEST_METHOD'] ?? '' ) === 'HEAD' && ( $_SERVER['REQUEST_URI'] ?? '' ) === '/__azom_server_ready' ) {
+    header( 'X-Azom-Ready: __AZOM_PROBE__' );
+    http_response_code( 204 );
+    exit;
+}
+
 $azom_wp_core    = '__WP_CORE__';
 $azom_wp_content = '__WP_CONTENT__';
 $azom_wp_config  = '__WP_CONFIG__';

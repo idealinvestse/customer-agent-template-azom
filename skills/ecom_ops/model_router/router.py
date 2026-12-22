@@ -16,6 +16,7 @@ from ecom_ops.model_router import circuit_breaker
 from ecom_ops.model_router.base import (
     ModelRequest,
     ModelResult,
+    ProfileGuard,
     RouteCapabilities,
     request_has_images,
 )
@@ -570,6 +571,10 @@ class ModelRouter:
         model_pin: str | None = None,
         batch_mode: bool = False,
         validator: Callable[[str], Any] | None = None,
+        guard: ProfileGuard | None = None,
+        local_pool: str | None = None,
+        agent_role: str | None = None,
+        local_image: bytes | None = None,
     ) -> ModelResult:
         """Execute a request using a named ModelProfile with capability filtering,
         cross-process circuit breaker, and honest telemetry."""
@@ -577,6 +582,17 @@ class ModelRouter:
         profile = get_profile(profile_id)
         if profile.untrusted_data_isolation or getattr(request, "untrusted_data_isolation", False):
             request = enforce_untrusted_data_isolation(request)
+        if local_image is not None and (not local_pool or agent_role != "visual"):
+            raise ModelConfigError("A local screenshot requires a local visual route")
+        if local_pool is not None:
+            # Operator-selected local inference never resolves cloud mounts or
+            # falls back to another kind of transport, even on configuration errors.
+            from . import local_inference
+
+            return local_inference.complete(
+                request, role=agent_role, expected_pool=local_pool, guard=guard, validator=validator,
+                image=local_image,
+            )
         slots, allow_fallback = resolve_mounts_for_execution(
             profile,
             route_order_list=self.ordered_route_ids(),
@@ -587,12 +603,13 @@ class ModelRouter:
             raise ModelConfigError(f"No mounts configured for profile {profile_id}")
 
         phase_deadline = time.monotonic() + float(profile.timeouts.phase_budget_s)
+        if guard is not None:
+            phase_deadline = min(phase_deadline, guard.deadline)
         errors: list[str] = []
         primary_route = ""
         primary_error_class = ""
         primary_error_code = ""
         attempts = 0
-        schema_escalated = False
         skipped_transient: list[tuple[int, MountSlot, Any, str]] = []
 
         def _build_slot_request(slot: MountSlot, route: Any) -> tuple[ModelRequest, str]:
@@ -638,7 +655,7 @@ class ModelRouter:
             return slot_req, chosen_model
 
         def _try_slot(slot: MountSlot, route: Any, *, idx: int) -> ModelResult | None:
-            nonlocal primary_route, primary_error_class, primary_error_code, attempts, schema_escalated
+            nonlocal primary_route, primary_error_class, primary_error_code, attempts
             norm_rid = slot.route_id
             slot_req, chosen_model = _build_slot_request(slot, route)
             auth_epoch = self._auth_epoch(norm_rid, route)
@@ -658,10 +675,32 @@ class ModelRouter:
             started = time.monotonic()
             ttft_holder: dict[str, int | None] = {"ttft_ms": None}
             wrapped = self._wrap_ttft(slot_req, started, ttft_holder)
+            if guard is not None:
+                # Reservation/cancellation errors are terminal, never route failures.
+                guard.before_call()
+                remaining = phase_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ModelUnavailableError("Profile deadline reached", code="hard_timeout")
+                wrapped = replace(
+                    wrapped,
+                    timeout=min(wrapped.timeout, remaining),
+                    hard_timeout=min(wrapped.hard_timeout or remaining, remaining),
+                    profile_guard=guard,
+                )
             attempts += 1
             try:
                 raw_res = route.complete(wrapped, telemetry=tel)
+                if guard is not None:
+                    guard.check_response(chosen_model, raw_res)
+                    # The served ID matched. Never persist provider-supplied aliases.
+                    raw_res = replace(raw_res, model=chosen_model)
             except (ModelRateLimitError, ModelAuthError, ModelConfigError, ModelUnavailableError) as exc:
+                if guard is not None:
+                    guard.on_failure(exc)
+                    # Some providers return arbitrary error codes. Keep only the
+                    # codes needed by the breaker, never provider text.
+                    if exc.code not in {"unknown_model", "budget_exhausted", "http_400", "hard_timeout"}:
+                        exc.code = ""
                 elapsed = int((time.monotonic() - started) * 1000)
                 if not primary_error_class:
                     primary_error_class = type(exc).__name__
@@ -713,7 +752,8 @@ class ModelRouter:
             if validator is not None:
                 valid = False
                 try:
-                    valid = bool(validator(raw_res.content))
+                    if guard is None or not raw_res.tool_calls:
+                        valid = bool(validator(raw_res.content))
                 except ModelSchemaError:
                     valid = False
                 if not valid:
@@ -721,6 +761,8 @@ class ModelRouter:
                         primary_error_class = "ModelSchemaError"
                         primary_error_code = "invalid_schema"
                     schema_exc = ModelSchemaError("Structured output validation failed", code="invalid_schema")
+                    if guard is not None:
+                        guard.on_failure(schema_exc)
                     self._record_error(
                         tel,
                         slot_req,
@@ -736,12 +778,10 @@ class ModelRouter:
                     errors.append(f"{norm_rid}/{slot.slot_id}: ModelSchemaError")
                     if (
                         allow_fallback
-                        and not schema_escalated
                         and profile.fallback_policy.on_schema_error == "escalate_next_slot"
                         and idx + 1 < len(slots)
                         and (phase_deadline - time.monotonic()) > 8.0
                     ):
-                        schema_escalated = True
                         self._reset_partial_stream(request)
                         return None
                     raise schema_exc
@@ -778,7 +818,7 @@ class ModelRouter:
 
         needs_vision = request_has_images(request.messages)
         for idx, slot in enumerate(slots):
-            if idx > 0 and (phase_deadline - time.monotonic()) < 5.0:
+            if idx > 0 and (guard is None or attempts) and (phase_deadline - time.monotonic()) < 5.0:
                 errors.append("phase_budget_exhausted")
                 break
             try:
@@ -799,14 +839,26 @@ class ModelRouter:
                 continue
 
             slot_model = slot.model_id if slot.model_id != "inherit_env" else self._default_model_for(route)
+            if guard is not None:
+                if not guard.allows_model(slot_model):
+                    continue
+                # Resolve before acquiring a circuit-breaker probe. A competing
+                # author on the same job may already own this model.
+                if guard.claim_model is not None and not guard.claim_model(slot_model):
+                    continue
+                # Resolve inherit_env exactly once, including across runtime reloads.
+                slot = replace(slot, model_id=slot_model)
             auth_epoch = self._auth_epoch(slot.route_id, route)
             allowed, br_state, rem_s = circuit_breaker.allow_attempt(
                 slot.route_id,
                 slot_model,
                 auth_epoch=auth_epoch,
-                bypass=(not allow_fallback),
+                bypass=(not allow_fallback and guard is None),
             )
             if not allowed:
+                if guard is not None and attempts == 0:
+                    error_type = ModelAuthError if br_state == "open_auth" else ModelUnavailableError
+                    guard.on_failure(error_type("Circuit open"))
                 if not primary_route:
                     primary_route = slot.route_id
                 if not primary_error_class:
@@ -845,7 +897,7 @@ class ModelRouter:
                 return res
 
         # All-open safety valve: if all configured routes were transiently open and none ran, allow 1 probe.
-        if attempts == 0 and skipped_transient and allow_fallback:
+        if guard is None and attempts == 0 and skipped_transient and allow_fallback:
             orig_idx, slot, route, _ = skipped_transient[0]
             res = _try_slot(slot, route, idx=orig_idx)
             if res is not None:

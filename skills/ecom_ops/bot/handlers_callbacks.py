@@ -60,7 +60,11 @@ from ecom_ops.bot.site_content import (
     execute_site_update,
 )
 from ecom_ops.bot.telegram_oauth import handle_oauth_callback_query
-from ecom_ops.bot.wp_handlers import handle_wpfile_callback, handle_wpreview_callback
+from ecom_ops.bot.wp_handlers import (
+    handle_wpfile_callback,
+    handle_wpreview_callback,
+    handle_wprollback_callback,
+)
 from ecom_ops.bot.wp_session import drop_review_hash as _drop_review_hash
 from ecom_ops.bot.wp_session import with_review_hashes as _with_review_hashes
 from ecom_ops.rbac import AccessDenied, Actor, Permission, require_permission, resolve_actor
@@ -625,7 +629,7 @@ class CallbacksMixin:
             return
         session = dict(prev.get("session") or {})
         parts = low_raw.split(":")
-        if parts[0] in {"wpreview", "wpfile", "proposal", "cases", "order", "product"} and len(parts) >= 2:
+        if parts[0] in {"wpreview", "wprollback", "wpfile", "proposal", "cases", "order", "product"} and len(parts) >= 2:
             action_name = f"{parts[0]}:{parts[1]}"
         else:
             action_name = low_raw[:48]
@@ -1011,6 +1015,10 @@ class CallbacksMixin:
             return self._handle_wpreview_callback(
                 chat_id, actor, raw, on_progress=on_progress
             )
+        if raw.startswith("wprollback:exec:"):
+            return self._handle_wprollback_callback(
+                chat_id, actor, raw, on_progress=on_progress
+            )
         if raw == "action:yes":
             blocked = self._mutations_blocked_reply()
             if blocked:
@@ -1041,6 +1049,15 @@ class CallbacksMixin:
             oauth_reply = oauth_cb(chat_id, raw, channel=self.channel)
             if oauth_reply is not None:
                 return oauth_reply
+        if raw.startswith("mission:"):
+            from ecom_ops.bot.callback_registry import parse_callback
+            from ecom_ops.bot.mission_handlers import handle_mission_command
+
+            parsed = parse_callback(raw)
+            if parsed and parsed.spec.name == "mission_callback":
+                return handle_mission_command(
+                    self, chat_id, f"/uppdrag {parsed.action} {parsed.target_id}", actor=actor
+                )
         if raw.startswith("research:"):
             return self._handle_research_callback(
                 chat_id, actor, raw, on_progress=on_progress
@@ -1772,6 +1789,18 @@ class CallbacksMixin:
             _ORIG_HANDLE_WPREVIEW_CALLBACK,
         )
         return wpreview_cb(
+            self, chat_id, actor, raw, on_progress=on_progress
+        )
+
+    def _handle_wprollback_callback(
+        self,
+        chat_id: str | int,
+        actor: str,
+        raw: str,
+        *,
+        on_progress: ProgressCallback | None = None,
+    ) -> BotReply:
+        return handle_wprollback_callback(
             self, chat_id, actor, raw, on_progress=on_progress
         )
 

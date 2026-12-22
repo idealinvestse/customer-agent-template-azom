@@ -45,6 +45,8 @@ The pre-implementation audit uncovered and fixed the following live-production i
 - **`ChangeRollbackService`:** Acquires per-site hold locks, rejects duplicate rollbacks (`AlreadyRolledBack`) and non-rollbackable `page_draft` entries, detects live drift in both mock and live modes, supports empty strings / `>8 KiB` pages / explicit `manage_stock=False`, honors market `domain` on entity rollbacks, checks SFTP overlay/key availability before preferring `SshDeployTransport` over `azom-ops-bridge`, and records linked rollback rows.
 - **`AZOM_WP_DEPLOY_KILL` & Dashboard UI (`/wp/<site_id>/changes`, `<change_id>`):** Kill switch blocks `bridge_cache_flush`, `bridge_maintenance`, `DeployOrchestrator`, `SshDeployTransport`, and live `ChangeRollbackService`. Read access for `WP_OPS_READ` (Jonatan + Oscar); verify, cache flush, maintenance, `deploy-live`, and `rollback` controls restricted to Oscar under CSRF and strict CSP. Duplicate `/push-draft` returns `DraftAlreadyPushed`.
 
+For workspace file deployments, a failed post-write canary still fails the deployment. When the Bridge returns HTTP 500 with `canary_probe_failed`, `ok: false`, `auto_reverted: true` and no rollback errors, the ledger records `rolled_back` and returns the change ID. A partial or unconfirmed rollback remains a failure. Verify the served storefront and compare file hashes before repeating a write.
+
 ## 4. Process-Env Fail-Closed Gates
 
 All live capabilities default to **OFF** and are listed in `PROTECTED_OVERLAY_KEYS` (`skills/ecom_ops/runtime_env.py`) so web/dashboard settings cannot enable them at runtime:

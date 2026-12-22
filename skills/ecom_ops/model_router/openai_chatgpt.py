@@ -1015,6 +1015,7 @@ class OpenAIChatGPTOAuthRoute:
         on_first_delta=None,
         hard_deadline: float | None = None,
         tool_calls_out: list[dict[str, Any]] | None = None,
+        served_model_out: list[str] | None = None,
     ) -> tuple[str, dict[str, Any]]:
         parts: list[str] = []
         done_text = ""
@@ -1074,6 +1075,10 @@ class OpenAIChatGPTOAuthRoute:
                 if not isinstance(event, dict):
                     continue
                 event_type = event.get("type")
+                if served_model_out is not None and event_type in ("response.created", "response.completed"):
+                    info = event.get("response")
+                    if isinstance(info, dict) and "model" in info:
+                        served_model_out.append(info["model"])
                 if event_type == "response.output_text.delta":
                     delta = event.get("delta")
                     if isinstance(delta, str):
@@ -1235,8 +1240,21 @@ class OpenAIChatGPTOAuthRoute:
             if request.hard_timeout and request.hard_timeout > 0
             else None
         )
+
+        def _post(*, replay: bool = False) -> requests.Response:
+            timeout = request.timeout
+            if request.profile_guard is not None:
+                if replay:
+                    request.profile_guard.before_call()
+                deadline = request.profile_guard.deadline
+                remaining = min(deadline, hard_deadline or deadline) - time.monotonic()
+                if remaining <= 0:
+                    raise ModelUnavailableError("ChatGPT request deadline reached", code="hard_timeout")
+                timeout = min(timeout, remaining)
+            return self._post_responses(access_token, payload, timeout)
+
         access_token, rejected_generation = self._ensure_access_token_with_generation()
-        response = self._post_responses(access_token, payload, request.timeout)
+        response = _post()
         try:
             if response.status_code == 401:
                 response.close()
@@ -1246,7 +1264,7 @@ class OpenAIChatGPTOAuthRoute:
                 )
                 refreshed = self._refresh_session(rejected_generation=rejected_generation)
                 access_token = refreshed.access_token
-                response = self._post_responses(access_token, payload, request.timeout)
+                response = _post(replay=True)
                 if response.status_code == 401:
                     response.close()
                     raise ModelAuthError("ChatGPT Responses rejected the refreshed token")
@@ -1273,7 +1291,7 @@ class OpenAIChatGPTOAuthRoute:
                     break
                 response.close()
                 payload = {k: v for k, v in payload.items() if k not in drop_keys}
-                response = self._post_responses(access_token, payload, request.timeout)
+                response = _post(replay=True)
             if response.status_code == 429:
                 err_code, _ = _extract_response_error_meta(response)
                 retry_raw = getattr(response, "headers", {}).get("Retry-After") if getattr(response, "headers", None) else None
@@ -1318,12 +1336,14 @@ class OpenAIChatGPTOAuthRoute:
             else None
         )
         tool_calls: list[dict[str, Any]] = []
+        served: list[str] = [model] if request.profile_guard is None else [""]
         content, usage = self._read_sse(
             response,
             request.on_text_delta,
             on_first_delta=on_first_delta,
             hard_deadline=hard_deadline,
             tool_calls_out=tool_calls,
+            served_model_out=served if request.profile_guard is not None else None,
         )
         if not content and not tool_calls:
             raise ModelUnavailableError("ChatGPT Responses returned no content")
@@ -1354,7 +1374,7 @@ class OpenAIChatGPTOAuthRoute:
             content=content,
             provider=self.provider,
             route_id=self.route_id,
-            model=model,
+            model=served[-1],
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             total_tokens=total_tokens,

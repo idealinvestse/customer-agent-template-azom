@@ -978,6 +978,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Runtime housekeeping (GC) and health status",
     )
     ops_sub = p_ops.add_subparsers(dest="ops_command", required=True)
+    from ecom_ops.orchestration.cli import register as register_missions
+
+    register_missions(ops_sub.add_parser("missions", help="Plan and follow parallel store reviews"))
     p_ops_gc = ops_sub.add_parser(
         "gc",
         help="Clean expired WP workspaces, old inbox media, expired proposals, and rotate logs",
@@ -2694,6 +2697,10 @@ def _run_cli_command(
 
     if args.command == "ops":
         cmd = args.ops_command
+        if cmd == "missions":
+            from ecom_ops.orchestration.cli import run as run_mission
+
+            return _print(run_mission(args))
         if cmd == "status":
             from ecom_ops.runtime_health import (
                 collect_runtime_snapshot,

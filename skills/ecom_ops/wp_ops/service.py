@@ -448,6 +448,7 @@ class WpOpsService:
         extensions: list[str] | None = None,
         path_prefix: str | None = None,
         dry_run: bool = False,
+        include_parent: bool = False,
     ) -> WpOpsResult:
         return self._review_plans().workspace_bulk_replace(
             site_id,
@@ -459,6 +460,7 @@ class WpOpsService:
             extensions=extensions,
             path_prefix=path_prefix,
             dry_run=dry_run,
+            include_parent=include_parent,
         )
 
     def workspace_scaffold(

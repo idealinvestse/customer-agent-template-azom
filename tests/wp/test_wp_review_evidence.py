@@ -81,12 +81,12 @@ def test_suite_rejects_non_passes_duplicates_and_forged_applicability():
     timed[0] = _passed("php_lint", status="timeout", exit_code=124)
     assert suite_status("theme", files, "low", timed) == "checks_incomplete"
     cancelled = _theme_rows()
-    cancelled[3] = _passed("egress_probe", status="cancelled", executed=False, exit_code=None)
+    cancelled[0] = _passed("php_lint", status="cancelled", executed=False, exit_code=None)
     assert suite_status("theme", files, "low", cancelled) == "checks_incomplete"
     simulated = _theme_rows()
-    simulated[1]["simulated"] = True
+    simulated[0]["simulated"] = True
     assert suite_status("theme", files, "low", simulated) == "checks_incomplete"
-    missing = [row for row in _theme_rows() if row["job"] != "browser_smoke"]
+    missing = [row for row in _theme_rows() if row["job"] != "php_lint"]
     assert suite_status("theme", files, "low", missing) == "checks_incomplete"
     duplicate = _theme_rows() + [_passed("php_lint")]
     assert suite_status("theme", files, "low", duplicate) == "checks_incomplete"

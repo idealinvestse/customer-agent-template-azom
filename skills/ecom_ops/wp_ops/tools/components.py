@@ -262,7 +262,7 @@ def _bridge_component_search(
         slug=slug,
         query=query,
         mode=mode,
-        max_matches=50,
+        max_matches=60,
         context_lines=context_lines,
         actor=actor,
     )
@@ -892,7 +892,7 @@ def build_file_outline(
                 "description": "Valfri lista med upp till 4 relativa filsökvägar att läsa i ett anrop (delar byte-taket).",
             },
             "offset": {"type": "integer", "minimum": 0, "maximum": 65536, "description": "Byte-offset för sidbläddring (ej tillsammans med start_line/end_line)."},
-            "limit": {"type": "integer", "minimum": 1, "maximum": FILE_READ_MAX, "description": "Max antal byte att läsa (1–20480, standard 8192)."},
+            "limit": {"type": "integer", "minimum": 1, "maximum": FILE_READ_MAX, "description": f"Max antal byte att läsa (1–{FILE_READ_MAX}, standard {FILE_READ_DEFAULT})."},
             "start_line": {"type": "integer", "minimum": 1, "maximum": 50000, "description": "1-baserat startradnummer (1–50000)."},
             "end_line": {"type": "integer", "minimum": 1, "maximum": 50000, "description": "1-baserat slutradnummer (>= start_line, max 50000)."},
             "outline": {"type": "boolean", "description": "Om true returneras radnumrerad symbol-/selektoröversikt i stället för hel fil."},
@@ -1042,7 +1042,7 @@ def handle_read_theme_plugin_file(
             }
         if start_line is not None or end_line is not None:
             s_line = start_line if start_line is not None else 1
-            e_line = end_line if end_line is not None else min(total_lines, s_line + 119)
+            e_line = end_line if end_line is not None else min(total_lines, s_line + 199)
             out_lines: list[str] = []
             used_bytes = 0
             actual_end = total_lines if s_line > total_lines else s_line - 1
@@ -1105,7 +1105,8 @@ def handle_read_theme_plugin_file(
             if p not in target_paths:
                 target_paths.append(p)
         target_paths = target_paths[:4]
-        remaining_bytes = max(512, limit)
+        explicit_limit = "limit" in arguments
+        remaining_bytes = max(512, limit if explicit_limit else max(limit, FILE_READ_MAX))
         file_entries: list[dict[str, Any]] = []
         combined_chunks: list[str] = []
         any_truncated = False
@@ -1115,7 +1116,10 @@ def handle_read_theme_plugin_file(
         last_failure: dict[str, Any] | None = None
         for idx, rel_target in enumerate(target_paths):
             slots_left = max(1, len(target_paths) - idx)
-            per_cap = max(256, remaining_bytes // slots_left)
+            if explicit_limit:
+                per_cap = max(256, remaining_bytes // slots_left)
+            else:
+                per_cap = max(min(FILE_READ_DEFAULT, 8192), remaining_bytes // slots_left)
             read_res = _read_one_raw(rel_target)
             if not read_res.ok:
                 fail_dict = safe_failure(read_res)
@@ -1732,8 +1736,9 @@ def handle_list_component_tree(tools: Any, ctx: ToolContext, arguments: dict[str
             "kind": {"type": "string", "description": "Komponenttyp ('theme', 'plugin' eller 'mu_plugin'); kombineras ej med plan_id."},
             "slug": {"type": "string", "description": "Komponentens slug; krävs med kind när plan_id utelämnas."},
             "path": {"type": "string", "description": "Valfri relativ underkatalog/filprefix att begränsa sökningen till."},
-            "plan_id": {"type": "string", "description": "Arbetsyte-ID ('wr-<12 hextecken>') för sökning i arbetsytans work/."},
-            "query": {"type": "string", "description": "Söksträng eller regex-mönster (2–80 tecken)."},
+            "plan_id": {"type": "string", "description": "Arbetsyte-ID ('wr-<12 hextecken>') för sökning i arbetsytans work/ (och automatiskt även föräldratemat om include_parent=true)."},
+            "include_parent": {"type": "boolean", "description": "Om true söks även föräldratemat automatiskt när plan_id anges på ett barntema (standard true)."},
+            "query": {"type": "string", "description": "Söksträng eller regex-mönster (2–200 tecken)."},
             "mode": {"type": "string", "enum": ["literal", "regex"], "description": "Sökläge: 'literal' (standard) eller 'regex'."},
             "context_lines": {"type": "integer", "minimum": 0, "maximum": 3, "description": "Antal kontextrader före/efter träff (0–3, standard 0)."},
             "extensions": {"type": "array", "items": {"type": "string"}, "maxItems": 6, "description": "Valfri lista med filändelser att filtrera på (max 6)."},
@@ -1774,6 +1779,9 @@ def handle_search_component(tools: Any, ctx: ToolContext, arguments: dict[str, A
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
     context_lines = arguments.get("context_lines", 0)
     if type(context_lines) is not int or context_lines < 0 or context_lines > 3:
+        return ToolOutput(error_payload("InvalidToolArguments"), site_id)
+    include_parent = arguments.get("include_parent", True)
+    if type(include_parent) is not bool:
         return ToolOutput(error_payload("InvalidToolArguments"), site_id)
 
     plan_id = arguments.get("plan_id")
@@ -1822,16 +1830,20 @@ def handle_search_component(tools: Any, ctx: ToolContext, arguments: dict[str, A
                 case_insensitive=case_insensitive,
                 extensions=extensions,
                 path_prefix=relative or None,
-                max_matches=20,
+                max_matches=60,
                 extra_secrets=extra_secrets,
             )
         except ValueError:
             err = error_payload("InvalidSearch")
             err["hint"] = (
-                "Ogiltig sökning: query måste vara 2–80 tecken (och giltig regex vid mode='regex'). "
+                "Ogiltig sökning: query måste vara 2–200 tecken (och giltig regex vid mode='regex'). "
                 "För att söka i ett installerat tema/föräldratema: utelämna plan_id och ange kind='theme' + slug."
             )
             return ToolOutput(err, site_id)
+        hits_list = list(found.get("hits") or [])
+        for h in hits_list:
+            if isinstance(h, dict):
+                h.setdefault("source", "workspace")
         payload: dict[str, Any] = {
             "ok": True,
             "status": "searched",
@@ -1839,20 +1851,83 @@ def handle_search_component(tools: Any, ctx: ToolContext, arguments: dict[str, A
             "plan_id": str(plan_id),
             "source_scope": "workspace",
             **found,
+            "hits": hits_list,
             "ssh": False,
             "live_calls": False,
         }
-        if not found.get("hits"):
-            plan_row = ops.get(str(plan_id), site_id=site_id)
-            if isinstance(plan_row, dict) and plan_row.get("kind") == "theme":
-                parent_slug = tools._workspace_parent_slug(site_id, str(plan_id), actor=ctx.actor)
-                if parent_slug:
-                    payload["parent_theme_slug"] = parent_slug
+        plan_row = ops.get(str(plan_id), site_id=site_id)
+        parent_slug = (
+            tools._workspace_parent_slug(site_id, str(plan_id), actor=ctx.actor)
+            if isinstance(plan_row, dict) and plan_row.get("kind") == "theme"
+            else None
+        )
+        if parent_slug:
+            payload["parent_theme_slug"] = parent_slug
+            payload["parent_slug"] = parent_slug
+        if include_parent and parent_slug and len(hits_list) < 60:
+            p_res = tools.service.search_component(
+                site_id,
+                "theme",
+                parent_slug,
+                relative,
+                query,
+                actor=ctx.actor,
+                extensions=extensions,
+                case_insensitive=case_insensitive,
+                mode=mode,
+                context_lines=context_lines,
+            )
+            if _should_bridge_fallback(p_res):
+                p_bridged = _bridge_component_search(
+                    tools,
+                    site_id,
+                    "theme",
+                    parent_slug,
+                    relative,
+                    query,
+                    mode=mode,
+                    context_lines=context_lines,
+                    actor=ctx.actor,
+                )
+                if p_bridged is not None:
+                    p_res = p_bridged
+            if getattr(p_res, "ok", False) and isinstance(getattr(p_res, "data", None), dict):
+                pdata = p_res.data
+                overridden_paths = {k.strip("/") for k in files_dict}
+                parent_hits: list[dict[str, Any]] = []
+                for ph in pdata.get("hits") or []:
+                    if not isinstance(ph, dict):
+                        continue
+                    p_path = str(ph.get("path") or "").strip("/")
+                    if p_path in overridden_paths:
+                        continue
+                    if len(hits_list) + len(parent_hits) >= 60:
+                        payload["truncated"] = True
+                        break
+                    item = dict(ph)
+                    item["source"] = "parent_theme"
+                    item["parent_slug"] = parent_slug
+                    parent_hits.append(item)
+                hits_list.extend(parent_hits)
+                payload["hits"] = hits_list
+                payload["source_scope"] = "workspace+parent"
+                payload["parent_matched_files"] = sorted(
+                    {str(h.get("path") or "") for h in parent_hits if h.get("path")}
+                )
+                payload["ssh"] = bool(pdata.get("ssh"))
+                payload["live_calls"] = bool(pdata.get("live_calls"))
+                payload["truncated"] = bool(payload.get("truncated") or pdata.get("truncated"))
+                if parent_hits:
                     payload["hint"] = (
-                        "Inga träffar i arbetsytans work/. Om mallfilen ligger i föräldratemat, "
-                        f"sök i föräldratemat med wp_search_component(site_id='{site_id}', kind='theme', "
-                        f"slug='{parent_slug}', query=...) utan plan_id."
+                        f"Träffar i föräldratemat '{parent_slug}' kan ändras direkt i ett steg med "
+                        f"wp_workspace_bulk_replace(plan_id='{plan_id}', find=..., replace=..., include_parent=True) "
+                        "eller kopieras in i grupp med wp_workspace_copy_from_parent(plan_id=..., paths=[...])."
                     )
+        if not payload["hits"] and parent_slug and "hint" not in payload:
+            payload["hint"] = (
+                "Inga träffar i arbetsytans work/ eller föräldratemat. "
+                f"Prova bredare sökord i wp_search_component(site_id='{site_id}', kind='theme', slug='{parent_slug}', query=...)."
+            )
         return ToolOutput(payload, site_id=site_id)
 
     if kind is None and slug is None:
@@ -1926,7 +2001,7 @@ def handle_search_component(tools: Any, ctx: ToolContext, arguments: dict[str, A
     if not found_res.ok and out.data.get("error_class") == "InvalidSearch":
         data = dict(out.data)
         data["hint"] = (
-            "Ogiltig sökning: query måste vara 2–80 tecken (och giltig regex vid mode='regex'). "
+            "Ogiltig sökning: query måste vara 2–200 tecken (och giltig regex vid mode='regex'). "
             "Kombinera inte plan_id med kind/slug."
         )
         return ToolOutput(data, site_id=out.site_id)

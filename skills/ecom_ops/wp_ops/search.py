@@ -25,9 +25,10 @@ from ecom_ops.wp_ops.models import Site, WpOpsResult
 
 MAX_CSS_SEARCH_BYTES = 512 * 1024
 CSS_SEARCH_RESULT_BYTES = 8192
-SEARCH_FILES = 80
-SEARCH_BYTES = 512 * 1024
-SEARCH_HITS = 20
+SEARCH_FILES = 200
+SEARCH_BYTES = 2 * 1024 * 1024
+SEARCH_HITS = 60
+SEARCH_MAX_QUERY_LEN = 200
 SEARCH_MODES = frozenset({"literal", "regex"})
 
 _QUANT_BRACE_RE = re.compile(r"\{(\d+)(?:,(\d*))?\}")
@@ -200,8 +201,8 @@ def _compile_search_matcher(
 ) -> re.Pattern[str] | None:
     if mode not in SEARCH_MODES:
         raise ValueError("Invalid search mode.")
-    if not isinstance(query, str) or len(query) < 2 or len(query) > 80:
-        raise ValueError("Search text must be 2 to 80 characters.")
+    if not isinstance(query, str) or len(query) < 2 or len(query) > SEARCH_MAX_QUERY_LEN:
+        raise ValueError(f"Search text must be 2 to {SEARCH_MAX_QUERY_LEN} characters.")
     if mode == "literal":
         return None
     validate_safe_regex(query)
@@ -236,6 +237,32 @@ def _normalize_extensions(
     return frozenset(normalized)
 
 
+def _excerpt_around_match(
+    line: str,
+    match_start: int,
+    match_end: int,
+    *,
+    max_len: int = 240,
+) -> str:
+    """Return a bounded excerpt centered around the matched span (safe for minified HTML lines)."""
+    stripped = line.strip()
+    if len(stripped) <= max_len:
+        return stripped
+    leading_ws = len(line) - len(line.lstrip())
+    rel_start = max(0, match_start - leading_ws)
+    rel_end = max(rel_start, match_end - leading_ws)
+    win_start = max(0, rel_start - 80)
+    win_end = min(len(stripped), max(rel_end + 160, win_start + max_len))
+    if win_end - win_start > max_len:
+        win_end = win_start + max_len
+    snippet = stripped[win_start:win_end]
+    if win_start > 0:
+        snippet = "..." + snippet
+    if win_end < len(stripped):
+        snippet = snippet + "..."
+    return snippet
+
+
 def _match_text_lines(
     rel: str,
     scrubbed_body: str,
@@ -253,20 +280,24 @@ def _match_text_lines(
     out: list[dict[str, Any]] = []
     for idx, line in enumerate(lines):
         if compiled is not None:
-            matched = compiled.search(line) is not None
+            m = compiled.search(line)
+            if m is None:
+                continue
+            m_start, m_end = m.start(), m.end()
         else:
             haystack = line.lower() if case_insensitive else line
-            matched = needle in haystack
-        if not matched:
-            continue
-        excerpt = line.strip()[:120]
+            pos = haystack.find(needle)
+            if pos < 0:
+                continue
+            m_start, m_end = pos, pos + len(needle)
+        excerpt = _excerpt_around_match(line, m_start, m_end, max_len=240)
         hit: dict[str, Any] = {"path": rel, "line": idx + 1, "excerpt": excerpt}
         if context_lines > 0:
             hit["before"] = [
-                lines[j].strip()[:120] for j in range(max(0, idx - context_lines), idx)
+                lines[j].strip()[:200] for j in range(max(0, idx - context_lines), idx)
             ]
             hit["after"] = [
-                lines[j].strip()[:120]
+                lines[j].strip()[:200]
                 for j in range(idx + 1, min(len(lines), idx + 1 + context_lines))
             ]
         out.append(hit)
@@ -434,8 +465,10 @@ class ComponentSearcher:
         if type(case_insensitive) is not bool:
             return None, editor.fail_result("InvalidToolArguments", "Invalid case_insensitive flag.")
         text = str(query or "")
-        if len(text) < 2 or len(text) > 80:
-            return None, editor.fail_result("InvalidSearch", "Search text must be 2 to 80 characters.")
+        if len(text) < 2 or len(text) > SEARCH_MAX_QUERY_LEN:
+            return None, editor.fail_result(
+                "InvalidSearch", f"Search text must be 2 to {SEARCH_MAX_QUERY_LEN} characters."
+            )
         try:
             compiled = _compile_search_matcher(text, mode=mode, case_insensitive=case_insensitive)
         except ValueError as exc:

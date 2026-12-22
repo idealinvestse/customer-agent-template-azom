@@ -167,6 +167,11 @@ def download(url: str, dest: Path, *, opener=None, max_bytes: int = MAX_ARCHIVE_
         try:
             status = _status(response)
             headers = getattr(response, "headers", {}) or {}
+            # Released Windows builds move to the official archive. Only the
+            # original pinned URL may take this path. The digest stays fixed.
+            if _hop == 0 and status == 404 and current in {pin["url"] for pin in PHP_WINDOWS.values()}:
+                current = current.replace("/releases/", "/releases/archives/", 1)
+                continue
             if status in _REDIRECTS:
                 location = headers.get("Location") or headers.get("location")
                 if not location:
@@ -352,7 +357,7 @@ def _open_pinned(url: str):
     try:
         return opener.open(request, timeout=120)
     except urllib.error.HTTPError as exc:
-        if exc.code in _REDIRECTS:
+        if exc.code in _REDIRECTS or exc.code == 404:
             return exc
         raise RuntimeFetchError("download_failed") from None
     except urllib.error.URLError:

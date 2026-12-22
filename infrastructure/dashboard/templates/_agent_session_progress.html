@@ -1,0 +1,373 @@
+{% import "_ui.html" as ui %}
+{% import "_mission_ui.html" as m %}
+{% import "_agent_session_ui.html" as s %}
+{% import "_coding.html" as coder %}
+{% from "_icons.html" import icon %}
+{% set active_states = ('queued', 'running', 'paused', 'preparing', 'removing', 'waiting') %}
+{% set active = thread.status in active_states or thread.children|default([])|selectattr('status','in',active_states)|list %}
+{% set space = thread.workspace %}
+{% set mock = thread.mode == 'mock' and not thread.local_models %}
+{% set origin = thread.origin %}
+{% set latest = thread.turns|last %}
+{% macro endpoint(action) -%}{{ url_for('agent_sessions.control', session_id=thread.id, action=action) }}{%- endmacro %}
+
+{% macro entry(turn, number) %}
+  <div class="space-y-3">
+    <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-mist-300">
+      <span>Uppdrag {{ number }} · <time datetime="{{ turn.created_at }}">{{ turn.created_at|fmt_dt }} UTC</time></span>
+      {{ m.state(turn.status) }}
+    </div>
+    <div class="rounded-lg border border-ink-700 bg-ink-900/50 px-3 py-3">
+      <p class="mb-1 text-xs text-mist-400">Du</p>
+      <p class="break-words font-semibold text-mist-100">{{ turn.goal }}</p>
+    </div>
+    {% for item in turn.questions|default([]) %}
+      <div class="space-y-2 rounded-lg border border-ink-700 px-3 py-3" data-clarification>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="text-xs text-steel-300">{{ item.label }}</span>
+          {% if item.open %}{{ ui.status_badge('warn', 'Väntar på ditt svar') }}{% endif %}
+        </div>
+        <p class="font-semibold break-words" id="question-{{ item.id }}">{{ item.question }}</p>
+        {% if item.answer %}
+          <p class="text-sm break-words"><span class="az-muted">Du</span> · {{ item.answer }}</p>
+        {% elif item.open and item.id in question_tickets and enabled %}
+          <form method="post" class="space-y-2" action="{{ endpoint('answer') }}" data-agent-answer>
+            <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+            <input type="hidden" name="ticket" value="{{ question_tickets[item.id] }}">
+            <input type="hidden" name="question_id" value="{{ item.id }}">
+            {% if item.choices %}
+              <div class="flex flex-wrap gap-2" aria-label="Svarsförslag">
+                {% for choice in item.choices %}
+                  <button type="button" class="az-btn-secondary az-btn-sm" data-fill-answer hidden>{{ choice }}</button>
+                {% endfor %}
+                <noscript>{{ item.choices|join(' · ') }}</noscript>
+              </div>
+            {% endif %}
+            <label class="sr-only" for="answer-{{ item.id }}">Ditt svar</label>
+            <input class="az-input" type="text" name="text" id="answer-{{ item.id }}" minlength="3" maxlength="240" required autocomplete="off" placeholder="Skriv ditt svar" aria-describedby="question-{{ item.id }} hint-{{ item.id }}">
+            <p class="az-muted text-xs" id="hint-{{ item.id }}">Utelämna kunduppgifter och hemligheter. Svaret förtydligar uppdraget och ger inga nya behörigheter.</p>
+            <button type="submit" class="az-btn-primary az-btn-sm">Skicka svar till agenten</button>
+          </form>
+        {% elif not item.open %}
+          <p class="az-muted text-xs">Frågan är stängd.</p>
+        {% endif %}
+      </div>
+    {% endfor %}
+    {% if turn.handoffs %}
+      <div class="space-y-1 text-xs text-mist-300">
+        <p>Förslag som ingår i denna granskning</p>
+        {% for source in turn.handoffs %}
+          <a class="block text-steel-300 underline" href="{{ url_for('missions.review_artifact', mission_id=source.mission_id, version=source.version) }}">{{ source.id }} · version {{ source.version }}</a>
+        {% endfor %}
+      </div>
+    {% endif %}
+    {% if turn.coding %}
+      {{ coder.results(turn, mock) }}
+    {% elif turn.response %}
+      <div class="space-y-2 break-words text-sm">
+        {{ ui.status_badge('warn', 'Direktsvar · inte oberoende granskat') }}
+        {% if mock %}<p class="az-muted text-xs">Simulerat svar</p>{% endif %}
+        <p class="whitespace-pre-line text-mist-100">{{ turn.response }}</p>
+      </div>
+    {% elif turn.analysis or turn.advice %}
+      <div class="space-y-2 break-words text-sm">
+        <p class="text-xs text-steel-300">{{ 'Simulerat agentteam' if mock else 'Agentteam' }}</p>
+        {% if turn.analysis %}<p class="whitespace-pre-line text-mist-100">{{ turn.analysis }}</p>{% endif %}
+        {% if turn.advice %}<p class="text-mist-200"><strong>Rekommendation</strong> · {{ turn.advice }}</p>{% endif %}
+      </div>
+    {% elif turn.status in ('partial', 'failed', 'cancelled') %}
+      <p class="az-muted">Inget granskat svar finns för det här uppdraget. Läs delresultaten i uppdraget.</p>
+    {% endif %}
+    {% if turn.mission_id %}
+      <a class="az-btn-secondary az-btn-sm" href="{{ url_for('missions.detail', mission_id=turn.mission_id) }}">
+        {{ icon('clipboard-list') }}
+        {% if turn.coding and turn.status in ('queued', 'running') %}Följ eller avbryt
+        {% elif turn.status in ('queued', 'running') %}Följ, pausa eller avbryt
+        {% elif turn.status == 'paused' and 'answer' in thread.available_actions %}Visa uppdrag eller avbryt
+        {% elif turn.status == 'paused' %}Återuppta eller avbryt
+        {% elif turn.status == 'completed' %}Visa arbetets steg
+        {% else %}Öppna uppdraget{% endif %}
+        {{ icon('arrow-right') }}
+      </a>
+      {% if turn.artifact_version and not turn.response %}
+        <a class="az-btn-secondary az-btn-sm" href="{{ url_for('missions.review_artifact', mission_id=turn.mission_id, version=turn.artifact_version) }}">
+          {{ icon('message-square') }} Öppna granskat förslag · version {{ turn.artifact_version }}
+        </a>
+      {% endif %}
+    {% endif %}
+  </div>
+{% endmacro %}
+
+<div id="mission-progress" class="grid items-start gap-5 xl:grid-cols-2"{% if active %} data-poll-url="{{ url_for('agent_sessions.detail', session_id=thread.id, progress=1) }}"{% endif %}>
+  <div class="min-w-0 space-y-5">
+    <section class="az-card space-y-4" aria-labelledby="thread-heading">
+      {% call ui.card_header('Dialog', 'Tider visas i UTC.', heading_id='thread-heading') %}
+        {{ s.state(thread.status) }}
+      {% endcall %}
+      {% if latest %}
+        {% if thread.turns|length > 1 %}
+          <details class="az-disclosure">
+            <summary>Tidigare uppdrag ({{ thread.turns|length - 1 }})</summary>
+            <ol class="divide-y divide-ink-700/80">
+              {% for turn in thread.turns[:-1] %}
+                <li class="py-3">{{ entry(turn, loop.index) }}</li>
+              {% endfor %}
+            </ol>
+          </details>
+        {% endif %}
+        {{ entry(latest, thread.turns|length) }}
+        {% if 'undo_code' in thread.available_actions and not space.error %}
+          <a class="az-btn-secondary" href="{{ url_for('agent_sessions.diff', session_id=thread.id, saved=1) }}">Granska och ångra kodändring</a>
+          <p class="az-muted text-xs">Återställningspunkten gäller i 30 minuter eller tills nästa tur startar.</p>
+        {% endif %}
+        {% if 'apply_code' in thread.available_actions and not space.error %}
+          <a class="az-btn-primary" href="{{ url_for('agent_sessions.diff', session_id=thread.id) }}">Granska kodändring</a>
+          <p class="az-muted text-xs">Kan sparas i 30 minuter eller tills nästa tur startar.</p>
+        {% endif %}
+      {% else %}
+        <p class="break-words text-sm text-mist-100">{{ thread.title }}</p>
+      {% endif %}
+      {% if not enabled and not thread.archived %}
+        {{ ui.info_callout('warn', 'Modellteam är avstängda', 'Kontakta Oscar om du vill fortsätta arbetet.') }}
+      {% elif worker_disabled and thread.status in ('queued', 'waiting') %}
+        {{ ui.info_callout('warn', 'Bakgrundskörning avstängd', 'Uppdraget ligger i kö tills en arbetare tar över.') }}
+      {% endif %}
+      {% if thread.pending %}
+        <section class="space-y-3 border-t border-ink-700 pt-4" aria-labelledby="queued-heading">
+          {% if thread.awaiting %}
+            <h3 id="queued-heading" class="font-semibold">Gemensam granskning</h3>
+            {% if thread.awaiting.state == 'waiting' %}
+              <p class="az-muted text-sm">Väntar på {{ thread.awaiting.mission_ids|length }} av {{ thread.awaiting.total }} förslag. Nästa tur startar automatiskt när alla har granskats. Ta bort frågan om du vill avbryta väntan.</p>
+            {% elif thread.awaiting.state == 'blocked' %}
+              <p class="text-sm text-amber-300">Ett valt uppdrag har ändrats eller saknar ett granskat förslag. Ta bort frågan och välj på nytt.</p>
+            {% endif %}
+          {% else %}
+            <h3 id="queued-heading" class="font-semibold">Följdfrågor i kö · {{ thread.pending|length }} av 5</h3>
+          {% endif %}
+          {% if 'resume_queue' in tickets %}
+            <p class="az-muted text-sm">Kön har stannat. Kontrollera föregående uppdrag och välj om nästa fråga ska starta.</p>
+            {% if enabled %}
+              <form method="post" action="{{ endpoint('resume_queue') }}">
+                <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+                <input type="hidden" name="ticket" value="{{ tickets.resume_queue }}">
+                <button class="az-btn-secondary az-btn-sm" type="submit">Starta nästa fråga</button>
+              </form>
+            {% endif %}
+          {% endif %}
+          <ol class="space-y-3">
+            {% for item in thread.pending %}
+              <li class="rounded-lg border border-ink-700 p-3 space-y-2">
+                <p class="break-words text-sm">{{ loop.index }}. {{ item.goal }}</p>
+                <div class="flex flex-wrap gap-2">
+                  {% for action, label in [('prioritize', 'Flytta först'), ('unqueue', 'Ta bort')] %}
+                    {% if action in tickets and (action == 'unqueue' or (enabled and item != thread.pending[0])) %}
+                      <form method="post" action="{{ endpoint(action) }}">
+                        <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+                        <input type="hidden" name="ticket" value="{{ tickets[action] }}">
+                        <input type="hidden" name="message_id" value="{{ item.id }}">
+                        <button class="az-btn-secondary az-btn-sm" type="submit">{{ label }}</button>
+                      </form>
+                    {% endif %}
+                  {% endfor %}
+                </div>
+                {% if 'edit_queue' in tickets and enabled %}
+                  <details class="az-disclosure">
+                    <summary>Ändra fråga</summary>
+                    <form method="post" class="space-y-2 mt-3" action="{{ endpoint('edit_queue') }}">
+                      <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+                      <input type="hidden" name="ticket" value="{{ tickets.edit_queue }}">
+                      <input type="hidden" name="message_id" value="{{ item.id }}">
+                      <label class="az-label" for="edit-{{ item.id }}">Nytt mål</label>
+                      <input class="az-input" type="text" name="goal" id="edit-{{ item.id }}" minlength="3" maxlength="240" required value="{{ item.goal }}" autocomplete="off">
+                      <button class="az-btn-secondary az-btn-sm" type="submit">Uppdatera kön</button>
+                    </form>
+                  </details>
+                {% endif %}
+              </li>
+            {% endfor %}
+          </ol>
+        </section>
+      {% endif %}
+      {% if 'queue' in tickets and enabled %}
+        <form class="space-y-3 border-t border-ink-700 pt-4" method="post" action="{{ endpoint('queue') }}" data-follow-up>
+          <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+          <input type="hidden" name="ticket" value="{{ tickets.queue }}">
+          {{ m.goal_field('queue-goal', 'Nästa fråga', required=true, project=true) }}
+          <p class="az-muted text-xs">Agenten startar frågorna i turordning efter avslutade uppdrag. Fel och avbrott stoppar kön.</p>
+          {{ s.budget(mock, call_limit, thread.local_models) }}
+          <button type="submit" class="az-btn-primary" data-busy-label="Lägger i kö">Lägg i kö</button>
+        </form>
+      {% endif %}
+      {% if thread.children %}
+        <section class="space-y-3 border-t border-ink-700 pt-4" aria-labelledby="children-heading">
+          <h3 id="children-heading" class="font-semibold">Undersessioner · {{ thread.children|length }}</h3>
+          {% if 'send' in tickets and enabled %}
+            <output class="float-right ml-2 text-xs font-medium text-steel-300" data-collect-count aria-live="polite"></output>
+            <p class="az-muted text-xs">Välj upp till fyra förslag. Om du väljer ett pågående uppdrag väntar teamet tills alla förslag är klara. Då startar en ny granskning med färska uppgifter. Privata utkast stannar i respektive session.</p>
+          {% endif %}
+          {% for child in thread.children %}
+            <div class="space-y-2 rounded-lg border border-ink-700 px-3 py-3">
+              <div class="flex flex-wrap justify-between gap-2">
+                <a class="break-words font-semibold text-steel-300 underline" href="{{ url_for('agent_sessions.detail', session_id=child.id) }}">{{ child.title }}</a>
+                {{ m.state(child.status) }}
+              </div>
+              <p class="font-mono text-xs text-mist-300">{{ child.id }} · r{{ child.revision }}</p>
+              {% if child.reference %}
+                <a class="block break-words text-sm text-steel-300 underline" href="{{ url_for('missions.review_artifact', mission_id=child.mission_id, version=child.version) }}">{{ child.titles|join(' · ') }}</a>
+                {% if 'send' in tickets and enabled %}
+                  <label class="flex cursor-pointer items-start gap-2 text-sm">
+                    <input type="checkbox" class="az-checkbox mt-1 shrink-0" name="collect" value="{{ child.reference }}" form="agent-send">
+                    Ta med version {{ child.version }} från {{ child.id }}
+                  </label>
+                {% endif %}
+              {% elif child.wait_reference and 'send' in tickets and enabled and thread.status == 'completed' and not thread.turns[-1].coding %}
+                <label class="flex cursor-pointer items-start gap-2 text-sm">
+                  <input type="checkbox" class="az-checkbox mt-1 shrink-0" name="collect" value="{{ child.wait_reference }}" form="agent-send" data-await-review>
+                  Invänta granskat förslag från {{ child.id }}
+                </label>
+              {% endif %}
+            </div>
+          {% endfor %}
+        </section>
+      {% endif %}
+      {% if 'send' in tickets and enabled %}
+        <form id="agent-send" class="space-y-3 border-t border-ink-700 pt-4" method="post" action="{{ endpoint('send') }}" data-follow-up>
+          <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+          <input type="hidden" name="ticket" value="{{ tickets.send }}">
+          {{ m.goal_field('follow-up', 'Fortsätt dialogen', required=true, project=true) }}
+          {{ s.budget(mock, call_limit, thread.local_models) }}
+          <button type="submit" class="az-btn-primary" data-busy-label="Startar uppdrag">{{ icon('send') }} <span data-agent-submit>{{ 'Skicka till agenten' if thread.solo else 'Skicka till teamet' }}</span></button>
+        </form>
+      {% endif %}
+    </section>
+    {% if 'fork' in tickets and enabled %}
+      <details class="az-disclosure">
+        <summary>Starta en separat förgrening</summary>
+        <form class="mt-3 space-y-3" method="post" action="{{ endpoint('fork') }}">
+          <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+          <input type="hidden" name="ticket" value="{{ tickets.fork }}">
+          <p class="az-muted">En ny session får samma arbetsområden och en egen historik.{% if space %} En separat Git-arbetsyta skapas från utgångsversionen även i testläge. Senare ändringar följer inte med.{% endif %}</p>
+          {{ m.goal_field('fork-goal', 'Mål för den nya sessionen', required=true, project=true) }}
+          {{ s.budget(mock, call_limit, thread.local_models) }}
+          <button type="submit" class="az-btn-secondary" data-busy-label="Startar förgrening">{{ icon('plus') }} Skapa förgrening</button>
+        </form>
+      </details>
+    {% endif %}
+  </div>
+  <div class="min-w-0 space-y-5">
+    {% if 'code' in tickets and enabled and not space.error %}
+      {{ coder.form(endpoint('code'), endpoint('files'), tickets.code, csrf_token, mock, has_local_models, thread.local_models, space.repositories, has_visual) }}
+    {% endif %}
+    <section class="az-card space-y-3" aria-labelledby="context-heading">
+      {{ ui.card_header('Om sessionen', heading_id='context-heading') }}
+      {% if thread.solo %}
+        {{ ui.status_badge('info', 'Fristående agent') }}
+        <p class="az-muted">Agenten kan svara direkt eller be teamet granska uppdraget. Bara teamets granskade förslag kan öppnas för kommentarer. Det här arbetssättet följer med till förgreningar.</p>
+      {% endif %}
+      {% if latest %}<p class="break-words text-sm font-semibold text-mist-100">{{ thread.title }}</p>{% endif %}
+      {% if origin and origin.session_id %}
+        <p class="az-muted">Förgrening av <a class="text-steel-300 underline underline-offset-2" href="{{ url_for('agent_sessions.detail', session_id=origin.session_id) }}">{{ origin.session_id }}</a></p>
+      {% elif origin and origin.mission_id %}
+        <p class="az-muted">Från <a class="text-steel-300 underline underline-offset-2" href="{{ url_for('missions.detail', mission_id=origin.mission_id) }}#step-{{ origin.agent_id }}">{{ origin.agent_id }} i {{ origin.mission_id }}</a></p>
+      {% endif %}
+      {% if thread.site_id %}<p class="az-muted">Webbplats · {{ thread.site_id }}</p>{% endif %}
+      <p class="az-muted text-xs">Tillåtna arbetsområden</p>
+      {{ s.area_tags(thread.groups, area_labels) }}
+      {% if 'archive' in tickets %}
+        <form class="border-t border-ink-700 pt-3" method="post" action="{{ endpoint('archive') }}">
+          <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+          <input type="hidden" name="ticket" value="{{ tickets.archive }}">
+          <p class="az-muted mb-2">Historiken{% if space %} och arbetsytan{% endif %} finns kvar efter arkivering.</p>
+          <button class="az-btn-secondary az-btn-sm" type="submit">Arkivera session</button>
+        </form>
+      {% elif 'reopen' in tickets %}
+        <form method="post" action="{{ endpoint('reopen') }}">
+          <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+          <input type="hidden" name="ticket" value="{{ tickets.reopen }}">
+          <button class="az-btn-secondary az-btn-sm" type="submit">Öppna sessionen igen</button>
+        </form>
+      {% endif %}
+    </section>
+    {% if space or thread.workspace_closed or 'recover' in tickets %}
+      <section class="az-card space-y-4" aria-labelledby="git-heading">
+        {{ ui.card_header('Git-arbetsyta', heading_id='git-heading') }}
+        {% if thread.workspace_closed %}
+          <p class="az-muted">Arbetsytan är borttagen. Du kan läsa historiken i den arkiverade sessionen.</p>
+        {% elif space %}
+          <dl class="space-y-2 text-sm text-mist-300">
+            <div><dt>Gren</dt><dd class="break-all font-mono text-mist-100">{{ space.branch }}</dd></div>
+            <div><dt>Katalog under AZOM_DATA_DIR</dt><dd class="break-all font-mono text-mist-100">agent-workspaces/{{ thread.id }}</dd></div>
+            <div><dt>Utgångsversion</dt><dd class="break-all font-mono text-xs">{{ space.commit }}</dd></div>
+            {% if space.head %}<div><dt>Aktuell version</dt><dd class="break-all font-mono text-xs">{{ space.head }}</dd></div>{% endif %}
+          </dl>
+          {% if space.repositories %}
+            <h3 class="az-label">Arkiv i sessionen</h3>
+            <p class="az-muted text-xs">Ange arkivets namn först i varje sökväg för kodjobb. Grundkontrollerna av kodbas och tester läser Azom.</p>
+            <ul class="space-y-2">
+              {% for alias, repo in space.repositories.items() %}
+                <li class="rounded-lg border border-ink-700 p-3 text-xs">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <strong class="font-mono">{{ alias }}/</strong>
+                    {% if repo.changed is defined %}<span>{{ repo.changed }} ändrade filer</span>{% endif %}
+                  </div>
+                  <p class="az-muted mt-2 break-all font-mono">{{ repo.commit[:12] }}{% if repo.head and repo.head != repo.commit %} → {{ repo.head[:12] }}{% endif %}</p>
+                  {% if alias != 'azom' %}<p class="mt-1 break-all font-mono">agent-repositories/{{ alias }}/agent-workspaces/{{ thread.id }}</p>{% endif %}
+                </li>
+              {% endfor %}
+            </ul>
+          {% endif %}
+          {% if space.error %}
+            {{ ui.info_callout('warn', 'Arbetsytan kunde inte verifieras', 'Kontrollera Git-status lokalt innan du fortsätter.') }}
+          {% elif space.dirty or (space.head and space.head != space.commit) %}
+            {{ ui.info_callout('warn', 'Lokala ändringar', 'Kontrollera filer och lokala incheckningar innan du tar bort arbetsytan.') }}
+          {% elif space.head %}
+            {{ ui.status_badge('ok', 'Inga lokala ändringar') }}
+          {% endif %}
+          {% if space.changed is defined %}
+            <p class="az-muted">Ändrade filer · {{ space.changed }}</p>
+            {% if space.dirty %}
+              <dl class="grid gap-2 text-sm text-mist-300 sm:grid-cols-2">
+                {% for key, label in [('staged', 'I Git-index'), ('unstaged', 'Utanför Git-index'), ('untracked', 'Ospårade'), ('ignored', 'Ignorerade')] %}
+                  {% if key in space %}<div class="flex justify-between gap-2"><dt>{{ label }}</dt><dd class="font-mono">{{ space[key] }}</dd></div>{% endif %}
+                {% endfor %}
+              </dl>
+            {% endif %}
+          {% endif %}
+        {% endif %}
+        {% if 'export' in tickets and latest and latest.artifact_version and space.head and not space.error %}
+          <form method="post" class="space-y-2 border-t border-ink-700 pt-3" action="{{ endpoint('export') }}">
+            <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+            <input type="hidden" name="ticket" value="{{ tickets.export }}">
+            <input type="hidden" name="version" value="{{ latest.artifact_version }}">
+            <p class="az-muted">Skapar en ny JSON-fil med förslaget och dess underlag. Filen måste tas om hand innan arbetsytan kan tas bort.</p>
+            <button type="submit" class="az-btn-secondary az-btn-sm">Spara förslag {{ latest.artifact_version }} i arbetsytan</button>
+          </form>
+        {% endif %}
+        {% if 'recover' in tickets %}
+          <form method="post" action="{{ endpoint('recover') }}">
+            <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+            <input type="hidden" name="ticket" value="{{ tickets.recover }}">
+            <p class="az-muted mb-2">Ett tidigare arbete med arbetsytan avbröts. Kontrollera läget och slutför åtgärden.</p>
+            <button type="submit" class="az-btn-secondary az-btn-sm">Återuppta åtgärden</button>
+          </form>
+        {% endif %}
+        {% if 'remove_workspace' in tickets and space and not space.error and not space.dirty and (thread.status == 'preparing' or space.head == space.commit) %}
+          <details class="az-disclosure">
+            <summary>Ta bort arbetsytan</summary>
+            <form class="mt-3 space-y-3" method="post" action="{{ endpoint('remove_workspace') }}">
+              <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+              <input type="hidden" name="ticket" value="{{ tickets.remove_workspace }}">
+              <label class="flex cursor-pointer items-start gap-2.5 text-sm text-mist-200">
+                <input type="checkbox" class="az-checkbox mt-1 shrink-0" name="confirm_drop" value="1" required>
+                Jag vill ta bort Git-arbetsytan. Sessionen förblir arkiverad och kan bara läsas.
+              </label>
+              <button type="submit" class="az-btn-danger-outline az-btn-sm">Ta bort Git-arbetsytan</button>
+            </form>
+          </details>
+        {% elif space and not thread.archived and not thread.workspace_closed and thread.status != 'preparing' %}
+          <p class="az-muted text-xs">Arkivera sessionen innan du tar bort arbetsytan. Git kontrollerar att inga ändringar kan gå förlorade.</p>
+        {% endif %}
+      </section>
+    {% endif %}
+  </div>
+</div>

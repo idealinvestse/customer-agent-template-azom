@@ -3,7 +3,8 @@
 This is a fallback, not a prerequisite for OAuth routes. Dollar cost is an
 estimate. The route telemetry event stores that estimate in meta and leaves
 ``cost_usd`` at 0 so callers can record the same estimate once against the
-OpenRouter cap.
+OpenRouter cap. Guarded decisions charge here, before validation and release
+of the reservation, because rejected responses also consume the budget.
 """
 
 from __future__ import annotations
@@ -150,6 +151,9 @@ class OpenRouterRoute:
         if not api_key:
             raise ModelConfigError("OPENROUTER_API_KEY is not configured")
         cap = openrouter_cap_usd()
+        guarded = request.profile_guard is not None
+        if guarded:
+            cap = min(cap, 100.0)
         if cap <= 0 or not tel.within_budget(cap):
             raise ModelConfigError("OpenRouter budget cap reached", code="budget_exhausted")
 
@@ -321,7 +325,7 @@ class OpenRouterRoute:
                 raise ModelUnavailableError("OpenRouter response was not JSON") from exc
             finally:
                 response.close()
-            if not content and not tool_calls:
+            if not content and not tool_calls and not guarded:
                 raise ModelUnavailableError("OpenRouter returned no content")
             if not content and tool_calls:
                 content = format_tool_calls_xml(tool_calls)
@@ -337,7 +341,7 @@ class OpenRouterRoute:
                 site=request.site,
                 units=total_tokens,
                 unit_type="tokens",
-                cost_usd=0.0,
+                cost_usd=cost if guarded else 0.0,
                 case_id=request.case_id,
                 actor=request.actor,
                 meta={
@@ -356,7 +360,7 @@ class OpenRouterRoute:
                 content=content,
                 provider=self.provider,
                 route_id=self.route_id,
-                model=model,
+                model=data.get("model", "") if guarded and not streaming else model,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
                 total_tokens=total_tokens,

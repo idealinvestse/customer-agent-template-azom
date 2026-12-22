@@ -11,7 +11,7 @@ profiles:
     base_reads: 10
     ext_reads: 4
     hard_reads: 58
-    base_searches: 5
+    base_searches: 8
     ext_searches: 2
     hard_searches: 29
     base_web_searches: 3
@@ -42,9 +42,9 @@ profiles:
     non_recoverable_repeat_threshold: 2
 
   wp_file_pre_clarify:
-    base_calls: 8
-    ext_calls: 2
-    hard_calls: 18
+    base_calls: 10
+    ext_calls: 4
+    hard_calls: 22
     max_extensions: 5
     base_reads: 6
     ext_reads: 2

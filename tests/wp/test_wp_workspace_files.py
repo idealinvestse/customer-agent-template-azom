@@ -386,6 +386,7 @@ def test_workspace_copy_from_parent_oscar_succeeds_and_jonatan_denied(tmp_path, 
 
 
 def test_workspace_status_and_run_checks_honest_without_leaking_source(tmp_path, monkeypatch):
+    monkeypatch.setattr("ecom_ops.integrations.wp_review_process.resolve_php_binary", lambda **_: None)
     service = _service(tmp_path, monkeypatch)
     tools = _tools(service)
 
@@ -428,5 +429,5 @@ def test_workspace_status_and_run_checks_honest_without_leaking_source(tmp_path,
     assert checked.data["review_path"] == f"/wp/mock-staging/reviews/{plan_id}"
     assert checked.data["executed"] is False
     assert checked.data["live_calls"] is False
-    assert any(row["status"] == "unavailable" for row in checked.data["checks"])
+    assert any(row["job"] == "php_lint" and row["status"] == "unavailable" for row in checked.data["checks"])
     assert SOURCE_SECRET not in json.dumps(checked.data)

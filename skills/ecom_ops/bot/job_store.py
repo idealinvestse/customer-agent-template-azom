@@ -34,6 +34,7 @@ from ecom_ops.bot.callback_registry import (
 from ecom_ops.bot.callback_registry import (
     requires_approval_snapshot as _cb_requires_approval_snapshot,
 )
+from ecom_ops.bot.mission_handlers import queue_safe_mission_text
 from ecom_ops.bot.progress_events import sanitize_status_fragment
 from ecom_ops.bot.steer_router import decide_message_routing
 from ecom_ops.bot.telegram_oauth import is_ephemeral_oauth_message
@@ -44,6 +45,8 @@ log = logging.getLogger(__name__)
 MAX_STEERS_PER_JOB = 3
 MAX_QUEUED_PER_CHAT = 12
 MAX_CONCURRENT_TASKS_PER_CHAT = 3
+# Give idle chats a head start, but never let newer work starve a busy chat.
+BUSY_CHAT_PENALTY_SECONDS = 5
 MAX_REPLY_TO_TEXT_CHARS = 400
 JOB_LEASE_SECONDS = 120
 JOB_RETENTION_SECONDS = 7 * 24 * 60 * 60
@@ -257,6 +260,10 @@ def count_research_steers(data_dir: Path | str | None, research_id: str) -> int:
             conn.close()
     except sqlite3.Error:
         return 0
+
+
+class JobLeaseLost(RuntimeError):
+    """The worker no longer owns this execution attempt."""
 
 
 class TelegramJobStore:
@@ -625,6 +632,7 @@ class TelegramJobStore:
             return None
         if is_ephemeral_oauth_message(raw):
             return None
+        raw = queue_safe_mission_text(raw, telegram=True)
         cleaned = _REPLY_TO_CONTROL_BLOCK_RE.sub("", raw)
         cleaned = _REPLY_TO_CONTROL_TAG_RE.sub("", cleaned)
         cleaned = _REPLY_TO_AUTH_SECRET_RE.sub(r"\1 [REDACTED]", cleaned)
@@ -655,7 +663,7 @@ class TelegramJobStore:
             chat = message.get("chat") or {}
             chat_id = chat.get("id")
             callback_id = callback.get("id")
-            data = str(callback.get("data") or "")[:256]
+            data = queue_safe_mission_text(str(callback.get("data") or ""), telegram=True)[:256]
             if chat_id is None or not callback_id:
                 return {"update_id": update_id, "kind": "ignored"}
             return {
@@ -682,13 +690,12 @@ class TelegramJobStore:
         )
         if chat_id is None:
             return {"update_id": update_id, "kind": "ignored"}
-        if isinstance(text, str):
-            effective_text = text[:8000]
-        elif norm_images:
+        if not isinstance(text, str):
+            if not norm_images:
+                return {"update_id": update_id, "kind": "ignored"}
             caption = message.get("caption")
-            effective_text = caption[:8000] if isinstance(caption, str) else ""
-        else:
-            return {"update_id": update_id, "kind": "ignored"}
+            text = caption if isinstance(caption, str) else ""
+        effective_text = queue_safe_mission_text(text, telegram=True)[:8000]
         reply_to = message.get("reply_to_message")
         reply_to_id = reply_to.get("message_id") if isinstance(reply_to, dict) else None
         reply_to_text = TelegramJobStore._extract_reply_to_text(reply_to)
@@ -1455,9 +1462,13 @@ class TelegramJobStore:
             (job_id, event_type[:40], " ".join(summary.split())[:180], _now()),
         )
 
-    def add_event(self, job_id: str, event_type: str, summary: str) -> None:
+    def add_event(
+        self, job_id: str, event_type: str, summary: str, *, lease: str | None = None
+    ) -> None:
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if lease is not None and not self._running_job(conn, job_id, lease):
+                return
             self._event(conn, job_id, event_type, summary)
             conn.commit()
 
@@ -1492,8 +1503,41 @@ class TelegramJobStore:
                 ).fetchone()
         return self._job(row)
 
+    def _running_job(
+        self, conn: sqlite3.Connection, job_id: str, lease: str | None
+    ) -> sqlite3.Row | None:
+        """Check inside the same transaction as the write, including after lock waits.
+
+        Workers pin the exact claim. Store-level callers without a claim can inspect
+        their own jobs and record facts about them until recovery takes ownership.
+        """
+        row = conn.execute(
+            "SELECT conversation_id,chat_id,task_id,source_update_id,kind,cancel_requested,"
+            "side_effect_started,lease_owner,lease_until FROM bot_jobs "
+            "WHERE job_id=? AND state='running' AND lease_owner GLOB ?",
+            (job_id, f"{self.owner}:*"),
+        ).fetchone()
+        if lease is not None and (
+            not row or row["lease_owner"] != lease or (row["lease_until"] or 0) <= _now()
+        ):
+            return None
+        return row
+
+    def _read_running_job(self, job_id: str, lease: str | None) -> sqlite3.Row | None:
+        # A failed read-only open is neither loss of ownership nor a cancellation.
+        try:
+            with self._ro_connection() as conn:
+                if conn is not None:
+                    return self._running_job(conn, job_id, lease)
+        except sqlite3.Error:
+            pass
+        with self._connection() as conn:
+            return self._running_job(conn, job_id, lease)
+
+    def owns_lease(self, job_id: str, lease: str) -> bool:
+        return self._read_running_job(job_id, lease) is not None
+
     def claim_next(self, *, lease_seconds: int = JOB_LEASE_SECONDS) -> dict[str, Any] | None:
-        now = _now()
         with self._work_cond:
             epoch_before = self._work_epoch
         has_queued = self._read_only_query(
@@ -1504,10 +1548,17 @@ class TelegramJobStore:
             return None
         with self._connection() as conn:
             self._begin(conn)
+            # Sequence is local to a conversation. Schedule by global arrival time
+            # with a bounded delay per occupied slot, then break ties in FIFO order.
             row = conn.execute(
-                "SELECT q.* FROM bot_jobs q WHERE q.state='queued' "
-                "AND (SELECT COUNT(*) FROM bot_jobs r "
-                "     WHERE r.conversation_id=q.conversation_id AND r.state='running') < ? "
+                "WITH active AS (SELECT conversation_id,COUNT(*) AS slots FROM bot_jobs "
+                "WHERE state='running' GROUP BY conversation_id) "
+                "SELECT q.job_id FROM bot_jobs q LEFT JOIN active a USING(conversation_id) "
+                "WHERE q.state='queued' AND COALESCE(a.slots,0) < ? "
+                "AND (q.kind IN ('action','page_review') OR NOT EXISTS ("
+                "    SELECT 1 FROM bot_resource_locks l "
+                "    WHERE l.resource_key='wp_chat:' || q.chat_id AND l.expires_at>?"
+                ")) "
                 "AND NOT EXISTS ("
                 "    SELECT 1 FROM bot_jobs r "
                 "    WHERE r.conversation_id=q.conversation_id AND r.state='running' "
@@ -1524,17 +1575,21 @@ class TelegramJobStore:
                 "        AND r.state='needs_reconciliation'"
                 "    )"
                 ")) "
-                "ORDER BY q.sequence,q.created_at LIMIT 1",
-                (MAX_CONCURRENT_TASKS_PER_CHAT,),
+                "ORDER BY q.created_at + ? * COALESCE(a.slots,0),q.rowid LIMIT 1",
+                (MAX_CONCURRENT_TASKS_PER_CHAT, _now(), BUSY_CHAT_PENALTY_SECONDS),
             ).fetchone()
             if row is None:
                 conn.commit()
                 self._thread_local.last_empty_epoch = epoch_before
                 return None
+            # Distinct claims prevent a delayed worker from committing over a
+            # recovered job even when both attempts belong to the same process.
+            lease = f"{self.owner}:{uuid.uuid4().hex}"
+            now = _now()
             changed = conn.execute(
                 "UPDATE bot_jobs SET state='running',lease_owner=?,lease_until=?,"
                 "started_at=COALESCE(started_at,?),updated_at=? WHERE job_id=? AND state='queued'",
-                (self.owner, now + lease_seconds, now, now, row["job_id"]),
+                (lease, now + lease_seconds, now, now, row["job_id"]),
             ).rowcount
             if changed != 1:
                 conn.rollback()
@@ -1549,13 +1604,22 @@ class TelegramJobStore:
         return self._job(claimed)
 
     def renew_leases(self, *, lease_seconds: int = JOB_LEASE_SECONDS) -> None:
-        now = _now()
         with self._connection() as conn:
+            self._begin(conn)
+            now = _now()
             conn.execute(
                 "UPDATE bot_jobs SET lease_until=?,updated_at=? WHERE state='running' "
-                "AND lease_owner=?",
-                (now + lease_seconds, now, self.owner),
+                "AND lease_owner GLOB ? AND lease_until>?",
+                (now + lease_seconds, now, f"{self.owner}:*", now),
             )
+            conn.execute(
+                "UPDATE bot_resource_locks SET expires_at=? WHERE expires_at>? "
+                "AND owner GLOB ? AND EXISTS (SELECT 1 FROM bot_jobs j "
+                "WHERE j.job_id=bot_resource_locks.job_id AND j.state='running' "
+                "AND j.lease_owner=bot_resource_locks.owner AND j.lease_until>?)",
+                (now + lease_seconds, now, f"{self.owner}:*", now),
+            )
+            conn.commit()
 
     def _recover_jobs(
         self,
@@ -1595,6 +1659,7 @@ class TelegramJobStore:
                     f"updated_at=? WHERE job_id=?{update_guard_sql}",
                     (state, now, row["job_id"]),
                 )
+                conn.execute("DELETE FROM bot_resource_locks WHERE job_id=?", (row["job_id"],))
                 if state == "queued":
                     conn.execute(
                         "UPDATE bot_job_steers SET consumed_at=NULL WHERE job_id=?",
@@ -1608,7 +1673,7 @@ class TelegramJobStore:
 
     def recover_after_restart(self) -> dict[str, int]:
         return self._recover_jobs(
-            where_sql="state='running' AND (lease_until IS NULL OR lease_until<?)",
+            where_sql="state='running' AND (lease_until IS NULL OR lease_until<=?)",
             event_type="recovered",
             queued_msg="Jobbet återupptas efter omstart",
             recon_msg="Åtgärden behöver stämmas av efter omstart",
@@ -1617,12 +1682,21 @@ class TelegramJobStore:
     def recover_expired_jobs(self) -> dict[str, int]:
         """Recover jobs whose worker lease expired without an orderly restart."""
         return self._recover_jobs(
-            where_sql="state='running' AND lease_until<?",
+            where_sql="state='running' AND (lease_until IS NULL OR lease_until<=?)",
             update_guard_sql=" AND state='running'",
             event_type="lease_recovered",
             queued_msg="Jobbet köas om efter att arbetslåset löpte ut",
             recon_msg="Åtgärden behöver stämmas av efter att arbetslåset löpte ut",
         )
+
+    def abandon_attempt(self, job_id: str, lease: str) -> None:
+        """Stop heartbeating work that escaped its worker without a stored result."""
+        with self._connection() as conn:
+            conn.execute(
+                "UPDATE bot_jobs SET lease_until=0 WHERE job_id=? AND state='running' "
+                "AND lease_owner=? AND lease_owner GLOB ?",
+                (job_id, lease, f"{self.owner}:*"),
+            )
 
     def active_job(self, chat_id: str | int) -> dict[str, Any] | None:
         with self._connection() as conn:
@@ -1729,6 +1803,7 @@ class TelegramJobStore:
                 f"Manuellt avstämt av {actor}: {outcome}",
             )
             conn.commit()
+        self.notify_work()
         return "resolved"
 
     def list_jobs(self, chat_id: str | int, *, limit: int = 8) -> list[dict[str, Any]]:
@@ -1767,18 +1842,14 @@ class TelegramJobStore:
             ).fetchall()
         return [dict(row) for row in reversed(rows)]
 
-    def consume_steers(self, job_id: str) -> tuple[list[str], bool]:
+    def consume_steers(
+        self, job_id: str, *, lease: str | None = None
+    ) -> tuple[list[str], bool]:
         now = _now()
         with self._connection() as conn:
             self._begin(conn)
-            job = conn.execute(
-                "SELECT cancel_requested,state FROM bot_jobs WHERE job_id=?",
-                (job_id,),
-            ).fetchone()
-            if not job or job["state"] != "running":
-                conn.commit()
-                return [], True
-            if job["cancel_requested"]:
+            job = self._running_job(conn, job_id, lease)
+            if not job or job["cancel_requested"]:
                 conn.commit()
                 return [], True
             used = conn.execute(
@@ -1804,13 +1875,9 @@ class TelegramJobStore:
             conn.commit()
         return [str(row["text"]) for row in rows], False
 
-    def cancel_requested(self, job_id: str) -> bool:
-        with self._connection() as conn:
-            row = conn.execute(
-                "SELECT state,cancel_requested FROM bot_jobs WHERE job_id=?",
-                (job_id,),
-            ).fetchone()
-        return row is None or row["state"] != "running" or bool(row["cancel_requested"])
+    def cancel_requested(self, job_id: str, *, lease: str | None = None) -> bool:
+        row = self._read_running_job(job_id, lease)
+        return row is None or bool(row["cancel_requested"])
 
     def request_cancel(
         self, chat_id: str | int, job_id: str | None = None
@@ -1884,15 +1951,21 @@ class TelegramJobStore:
             conn.commit()
             return "requested"
 
-    def mark_side_effect_started(self, job_id: str) -> bool:
-        now = _now()
+    def mark_side_effect_started(
+        self, job_id: str, *, lease: str | None = None, resource_key: str | None = None
+    ) -> bool:
         with self._connection() as conn:
             self._begin(conn)
-            row = conn.execute(
-                "SELECT state,cancel_requested FROM bot_jobs WHERE job_id=?",
-                (job_id,),
-            ).fetchone()
-            if not row or row["state"] != "running" or row["cancel_requested"]:
+            row = self._running_job(conn, job_id, lease)
+            if not row or row["cancel_requested"] or row["side_effect_started"]:
+                conn.commit()
+                return False
+            now = _now()
+            if resource_key is not None and not conn.execute(
+                "SELECT 1 FROM bot_resource_locks WHERE resource_key=? AND job_id=? "
+                "AND owner=? AND expires_at>?",
+                (resource_key, job_id, row["lease_owner"], now),
+            ).fetchone():
                 conn.commit()
                 return False
             changed = conn.execute(
@@ -1913,8 +1986,12 @@ class TelegramJobStore:
         *,
         status_message_id: int | None = None,
         answer_message_ids: list[int] | None = None,
+        lease: str | None = None,
     ) -> None:
         with self._connection() as conn:
+            self._begin(conn)
+            if lease is not None and not self._running_job(conn, job_id, lease):
+                return
             if status_message_id is not None:
                 conn.execute(
                     "UPDATE bot_jobs SET status_message_id=?,updated_at=? WHERE job_id=?",
@@ -1925,6 +2002,7 @@ class TelegramJobStore:
                     "UPDATE bot_jobs SET answer_message_ids_json=?,updated_at=? WHERE job_id=?",
                     (_json(answer_message_ids[:10]), _now(), job_id),
                 )
+            conn.commit()
 
     def complete_job(
         self,
@@ -1934,6 +2012,7 @@ class TelegramJobStore:
         state: str = "completed",
         failure_class: str | None = None,
         initial_delivery_delay_seconds: float = 0.0,
+        lease: str | None = None,
     ) -> list[dict[str, Any]]:
         now = _now()
         next_delivery_at = (
@@ -1943,12 +2022,11 @@ class TelegramJobStore:
         )
         with self._connection() as conn:
             self._begin(conn)
-            row = conn.execute(
-                "SELECT conversation_id,chat_id,task_id,source_update_id,kind FROM bot_jobs "
-                "WHERE job_id=? AND state='running'",
-                (job_id,),
-            ).fetchone()
+            row = self._running_job(conn, job_id, lease)
             if not row:
+                if lease is not None:
+                    # The worker must not attempt delivery of this stale answer.
+                    raise JobLeaseLost()
                 conn.commit()
                 return []
             parent_task_id = row["task_id"] or job_id
@@ -1976,7 +2054,7 @@ class TelegramJobStore:
                 "WHERE job_id=? AND consumed_at IS NULL ORDER BY steer_id",
                 (job_id,),
             ).fetchall()
-            if row["kind"] == "page_review":
+            if row["kind"] == "page_review" or state == "cancelled":
                 for steer in leftover:
                     conn.execute(
                         "UPDATE bot_job_steers SET consumed_at=? WHERE steer_id=?",
@@ -1986,7 +2064,9 @@ class TelegramJobStore:
                         conn,
                         job_id,
                         "steer_held",
-                        "Följdfrågan stannar i sidgranskningen",
+                        "Följdfrågan avbröts med jobbet"
+                        if state == "cancelled"
+                        else "Följdfrågan stannar i sidgranskningen",
                     )
                 leftover = []
             queued: list[dict[str, Any]] = []
@@ -2448,10 +2528,18 @@ class TelegramJobStore:
         *,
         job_id: str,
         ttl_seconds: int = JOB_LEASE_SECONDS,
+        lease: str | None = None,
     ) -> bool:
-        now = _now()
         with self._connection() as conn:
             self._begin(conn)
+            job = self._running_job(conn, job_id, lease)
+            if not job or job["cancel_requested"]:
+                return False
+            owner = job["lease_owner"]
+            now = _now()
+            expires_at = min(now + ttl_seconds, job["lease_until"] or 0)
+            if expires_at <= now:
+                return False
             conn.execute(
                 "DELETE FROM bot_resource_locks "
                 "WHERE expires_at<=? "
@@ -2463,10 +2551,10 @@ class TelegramJobStore:
                 (resource_key,),
             ).fetchone()
             if existing is not None:
-                if existing["job_id"] == job_id and existing["owner"] == self.owner:
+                if existing["job_id"] == job_id and existing["owner"] == owner:
                     conn.execute(
                         "UPDATE bot_resource_locks SET expires_at=? WHERE resource_key=?",
-                        (now + ttl_seconds, resource_key),
+                        (expires_at, resource_key),
                     )
                     conn.commit()
                     return True
@@ -2475,27 +2563,24 @@ class TelegramJobStore:
             conn.execute(
                 "INSERT INTO bot_resource_locks(resource_key,job_id,owner,expires_at) "
                 "VALUES(?,?,?,?)",
-                (resource_key, job_id, self.owner, now + ttl_seconds),
+                (resource_key, job_id, owner, expires_at),
             )
             conn.commit()
         return True
 
     def release_resource_lock(
-        self, resource_key: str, *, job_id: str | None = None
+        self, resource_key: str, *, job_id: str | None = None, lease: str | None = None
     ) -> bool:
         with self._connection() as conn:
             self._begin(conn)
-            if job_id is None:
-                changed = conn.execute(
-                    "DELETE FROM bot_resource_locks WHERE resource_key=?",
-                    (resource_key,),
-                ).rowcount
-            else:
-                changed = conn.execute(
-                    "DELETE FROM bot_resource_locks WHERE resource_key=? AND job_id=?",
-                    (resource_key, job_id),
-                ).rowcount
+            changed = conn.execute(
+                "DELETE FROM bot_resource_locks WHERE resource_key=? "
+                "AND owner GLOB ? AND (? IS NULL OR owner=?) AND (? IS NULL OR job_id=?)",
+                (resource_key, f"{self.owner}:*", lease, lease, job_id, job_id),
+            ).rowcount
             conn.commit()
+        if changed and resource_key.startswith("wp_chat:"):
+            self.notify_work()
         return changed > 0
 
     def mark_delivered(self, job_id: str) -> None:

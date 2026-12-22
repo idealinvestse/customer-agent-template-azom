@@ -266,3 +266,33 @@ def test_headless_browser_session_isolates_linux_home_xdg_and_flags(
     assert "--remote-debugging-address=127.0.0.1" in cmd
     assert "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1" in cmd
     assert captured["start_new_session"] is True
+
+
+@pytest.mark.parametrize(
+    ("status", "correct"),
+    [(204, True), (204, False), (200, True), (302, True), (500, False)],
+)
+def test_startup_checks_only_the_expected_loopback_router(monkeypatch, tmp_path, status, correct):
+    from unittest.mock import MagicMock
+
+    from ecom_ops.integrations.wp import local_runtime
+
+    sandbox = LocalWordPressSandbox(
+        plan_id="wr-0123456789ab", sandbox_dir=tmp_path / "sb", theme_slug="azom-test", theme_dir=tmp_path
+    )
+    sandbox.port = 18400
+    sandbox._probe = "a" * 32
+    monkeypatch.setattr(sandbox, "is_alive", lambda: True)
+    connection = MagicMock()
+    monkeypatch.setattr(local_runtime.http.client, "HTTPConnection", connection)
+    response = connection.return_value.getresponse.return_value.__enter__.return_value
+    response.status = status
+    response.getheader.return_value = sandbox._probe if correct else "wrong"
+    if status == 204 and correct:
+        sandbox._wait_ready()
+    else:
+        with pytest.raises(ReviewError):
+            sandbox._wait_ready()
+    connection.assert_called_once_with("127.0.0.1", sandbox.port, timeout=2.0)
+    connection.return_value.request.assert_called_once_with("HEAD", "/__azom_server_ready")
+    connection.return_value.close.assert_called_once()

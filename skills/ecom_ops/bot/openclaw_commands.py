@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ecom_ops import __version__
+from ecom_ops.bot.mission_handlers import MISSION_HELP
 from ecom_ops.bot.recovery import (
     FOOTER_CASE_NOT_FOUND,
     approve_fail_reply,
@@ -139,7 +140,7 @@ def cmd_help(ctx: CommandContext) -> str:
         "/status · /whoami · /new · /reset · /stop\n"
         "Telegram har också /jobs, /cancel [job-id] och Oscars /reconcile.\n"
         "/tools · /tasks · /usage · /model · /context\n"
-        "/order · /cases · /wp · /seo · /shop-intel · /search · /research · /oauth · /ops · /health · /brief · /marketing · /commands"
+        "/order · /cases · /wp · /seo · /shop-intel · /uppdrag · /search · /research · /oauth · /ops · /health · /brief · /marketing · /commands"
     )
 
 
@@ -344,6 +345,10 @@ def cmd_tools(ctx: CommandContext) -> str:
         ),
     ]
     slash_tools = [
+        (
+            "/uppdrag plan|start|list|status|historik|add|pause|resume|cancel|retry",
+            "Samordna projekt och butikskontroller. Se /uppdrag områden och /uppdrag team projekt",
+        ),
         (
             "/wp sites | use <site-id> | plugins | mu-plugins | plans | plan <id> | changes | rollback <id> | bridge | clear",
             "Välj sajt, hantera plugins/MU-plugins, granskningsplaner (wr-*), Change Vault & bridge",
@@ -1187,6 +1192,13 @@ COMMANDS: list[CommandSpec] = [
         cmd_seo,
     ),
     CommandSpec(
+        "uppdrag",
+        "Parallella butikskontroller",
+        lambda ctx: MISSION_HELP,
+        aliases=("mission",),
+        permission=Permission.WP_OPS_READ,
+    ),
+    CommandSpec(
         "shop-intel",
         "Webshop Intelligence & säkerhetsdrift",
         cmd_shop_intel,
@@ -1239,6 +1251,7 @@ TELEGRAM_MENU_COMMANDS: list[dict[str, str]] = [
         "skill",
         "wp",
         "seo",
+        "uppdrag",
         "search",
         "research",
         "oauth",

@@ -1,0 +1,92 @@
+{% extends "base.html" %}
+{% import "_ui.html" as ui %}
+{% import "_mission_ui.html" as m %}
+{% from "_icons.html" import icon %}
+{% block title %}Granska planen · {{ m.target(preview) }} · Azom{% endblock %}
+{% block page_subtitle %}Uppdrag{% endblock %}
+{% block content %}
+  {{ ui.breadcrumb([{'label':'Uppdrag','href':url_for('missions.index', project=1 if preview.project else none)}, {'label':'Granska planen'}]) }}
+  {{ ui.page_header("Granska planen", "Inga kontroller har startat än.") }}
+  <div class="grid items-start gap-5 lg:grid-cols-3">
+    <section class="az-card space-y-4 lg:order-last">
+      <div class="flex flex-wrap items-center gap-2">
+        <h2 class="font-display font-semibold">{% if preview.project and preview.site_id %}Projekt · {% endif %}{{ site_label }}</h2>
+        {{ m.mode(mock) }}
+      </div>
+      {% if preview.site_id %}<p class="font-mono text-sm text-mist-400">{{ preview.site_id }}</p>{% endif %}
+      {% if preview.project %}
+        <p class="text-sm text-mist-300">Projektkontrollerna använder sparade uppgifter. Saknat underlag redovisas per område. Inga ändringar görs.</p>
+      {% endif %}
+      {% set count = preview.scope|length if preview.team else preview.tasks|length %}
+      <p class="text-sm text-mist-200">{{ preview.groups|length }} {{ 'område' if preview.groups|length == 1 else 'områden' }} · {{ count }} {% if preview.team %}{{ 'tillåten kontroll' if count == 1 else 'tillåtna kontroller' }}{% else %}{{ 'kontroll' if count == 1 else 'kontroller' }}{% endif %}</p>
+      <ul class="space-y-1 text-sm text-mist-300">
+        {% for group in preview.groups %}
+          <li class="flex items-center gap-2">{{ icon('check', 'sm') }} {{ groups[group] }}</li>
+        {% endfor %}
+      </ul>
+      {% if preview.team %}
+        <p class="text-sm text-mist-300">Högst {{ call_limit }} {{ 'simulerade ' if mock else '' }}modellanrop för hela uppdraget, inklusive omplanering.</p>
+      {% endif %}
+      {% if preview.team and not can_start %}
+        {{ ui.info_callout("warn", "Teamkörning är avstängd", "Du kan granska planen. Kontakta Oscar för att aktivera teamkörning.") }}
+      {% elif not can_start %}
+        {{ ui.info_callout("warn", "Start i drift är avstängd", "Du kan granska planen. Kontakta Oscar för att aktivera körning.") }}
+      {% elif preview.team and mock %}
+        {{ ui.info_callout("info", "Simulerat team", "Agenterna simuleras lokalt. Inga externa anrop görs.") }}
+      {% elif preview.team %}
+        <p class="az-muted">Målet och sammanfattningar från valda områden kan skickas till de konfigurerade modellerna. Modellanrop kan medföra kostnader.</p>
+      {% elif mock %}
+        <p class="az-muted">Kontrollerna körs i testläge utan externa anrop.</p>
+      {% elif preview.site_id %}
+        <p class="az-muted">Kontrollerna kan läsa från den valda webbplatsen. De ändrar inget.</p>
+      {% endif %}
+      <div class="az-btn-group">
+        {% if can_start %}
+          <form method="post" action="{{ url_for('missions.start') }}">
+            <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+            <input type="hidden" name="selection" value="{{ selection }}">
+            <button type="submit" class="az-btn-primary" data-busy-label="Startar…">{{ 'Starta agentteam' if preview.team else 'Starta uppdrag' }}</button>
+          </form>
+        {% endif %}
+        <form method="post" action="{{ url_for('missions.plan') }}">
+          <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+          <input type="hidden" name="selection" value="{{ selection }}">
+          <button type="submit" class="az-btn-ghost">Ändra urval</button>
+        </form>
+      </div>
+    </section>
+    <section class="az-card lg:col-span-2" aria-labelledby="steps-heading">
+      {% if preview.team %}
+        {% call ui.card_header("Teamets mål", heading_id="steps-heading") %}
+          {{ ui.status_badge('info', 'Agentteam') }}
+        {% endcall %}
+        <p class="break-words text-lg font-semibold text-mist-100">{{ preview.goal }}</p>
+        <ol class="my-5 grid gap-3 text-sm text-mist-300 sm:grid-cols-3">
+          {% for label, detail in [
+            ('Planera', 'Planeraren delar upp målet i deluppgifter.'),
+            ('Undersöka', 'Specialisterna väljer kontroller inom urvalet.'),
+            ('Granska', 'En annan modell kan begära kompletteringar innan teamet sammanställer resultatet.')
+          ] %}
+            <li class="az-inset space-y-1">
+              <span class="font-mono text-xs text-steel-300">0{{ loop.index }}</span>
+              <strong class="block text-mist-100">{{ label }}</strong>
+              <p>{{ detail }}</p>
+            </li>
+          {% endfor %}
+        </ol>
+        {% if preview.project %}
+          <p class="az-muted mb-4">Efter granskningen får du ett förslag och en metod för att följa upp varje del. Du kan be en specialist om en ny version så länge det finns anrop kvar.</p>
+        {% endif %}
+        {% if preview.required %}
+          {{ ui.card_header("Valda kontroller", "Teamet ska täcka hela urvalet, inklusive förkrav. Det får bara läsa information.") }}
+        {% else %}
+          {{ ui.card_header("Tillåtna kontroller", "Planeraren väljer vilka kontroller som behövs för att besvara frågan. Teamet får bara läsa information.") }}
+        {% endif %}
+        {{ m.steps(preview.scope, preview=True) }}
+      {% else %}
+        {{ ui.card_header("Körordning", "Oberoende kontroller kan köras samtidigt. Övriga startar när deras förkrav är uppfyllda.", heading_id="steps-heading") }}
+        {{ m.steps(preview.tasks, preview=True) }}
+      {% endif %}
+    </section>
+  </div>
+{% endblock %}

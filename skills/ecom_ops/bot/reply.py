@@ -444,6 +444,55 @@ def wp_partial_deploy_actions(
     return ActionMarkup(rows=rows)
 
 
+def wp_direct_deploy_actions(
+    plan_id: str,
+    *,
+    target_env: str = "production",
+    review_url: str | None = None,
+) -> ActionMarkup:
+    """Build 1-click backup-protected deploy buttons (<=3 btns, <=20 chars)."""
+    from ecom_ops.bot.callback_registry import build_callback
+
+    pid = _validate_wp_plan_id(plan_id)
+    deploy_label = "Skicka till staging" if str(target_env or "").lower() == "staging" else "Skicka till prod"
+    rows: list[list[ActionButton]] = [
+        [
+            ActionButton(label=deploy_label, payload=build_callback("wpreview_deploy_live", pid)),
+            ActionButton(label="Avbryt", payload=build_callback("wpreview_no", pid)),
+        ]
+    ]
+    if review_url:
+        rows.append([ActionButton(label="Öppna granskning", url=review_url)])
+    return ActionMarkup(rows=rows)
+
+
+def wp_post_deploy_rollback_actions(
+    plan_id: str,
+    *,
+    change_id: str = "",
+    review_url: str | None = None,
+    change_url: str | None = None,
+) -> ActionMarkup | None:
+    """Build 1-click rollback button + optional Change Vault / Review URL buttons."""
+    from ecom_ops.bot.callback_registry import build_callback
+
+    del plan_id
+    rows: list[list[ActionButton]] = []
+    cid = str(change_id or "").strip().lower()
+    row1: list[ActionButton] = []
+    if re.fullmatch(r"chg-[0-9a-f]{12}", cid):
+        row1.append(ActionButton(label="Återställ backup", payload=build_callback("wprollback_exec", cid)))
+    if change_url:
+        row1.append(ActionButton(label="Öppna ändring", url=change_url))
+    elif review_url:
+        row1.append(ActionButton(label="Öppna granskning", url=review_url))
+    if row1:
+        rows.append(row1)
+    if change_url and review_url and len(row1) < 2:
+        rows.append([ActionButton(label="Öppna granskning", url=review_url)])
+    return ActionMarkup(rows=rows) if rows else None
+
+
 def wp_push_draft_actions(plan_id: str) -> ActionMarkup:
     """Build HITL button pair for pushing a verified page draft to WP status=draft."""
     from ecom_ops.bot.callback_registry import build_callback

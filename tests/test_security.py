@@ -120,3 +120,14 @@ def test_security_validators_reject_non_str_and_drive_relative_paths():
             fn(bad)
     assert is_ssh_allowlisted(None) is False  # type: ignore[arg-type]
     assert is_critical_ssh_command(None) is True  # type: ignore[arg-type]
+
+
+def test_drive_relative_input_is_rejected_with_an_active_workspace(tmp_path, monkeypatch):
+    monkeypatch.setenv("AZOM_WORKSPACE", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    for name in ("C:inside.txt", "z:other.txt", "D:"):
+        with pytest.raises(SecurityError):
+            assert_no_path_traversal(name)
+    assert assert_no_path_traversal("src/app.py") == "src/app.py"
+    local = str(tmp_path / "inside.txt")
+    assert assert_no_path_traversal(local) == local

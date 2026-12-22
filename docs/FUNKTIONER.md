@@ -23,7 +23,7 @@
 | **SEO Studio** | Verktygslåda och dashboard (`/seo`) för teknisk SEO, SE/NO/DK-paritet, GSC-läsning, batch-fixar och nordiska white-hat-länkpaket (`seol-*`). |
 | **Webshop Intelligence (`shop_intel`)** | Automatisk, PII-fri inlärning av butikens 7 domäner, säkerhetspoäng och avvikelsekontroll (`/shop-intel`). |
 | **Deep Research** | Asynkrona webbsökningsjobb (`res-*`) bakom PII-brandvägg (`OutboundQueryFirewall`) med eget tak på 25 USD. |
-| **`PROTECTED_OVERLAY_KEYS`** | **41** skyddade env-nycklar som aldrig kan skrivas över från dashboardens inställningsfiler. |
+| **`PROTECTED_OVERLAY_KEYS`** | **46** skyddade env-nycklar som aldrig kan skrivas över från dashboardens inställningsfiler. |
 
 ---
 
@@ -99,7 +99,7 @@ Djupet: [`MAIL_PROVIDERS.md`](MAIL_PROVIDERS.md) · Gmail: [`V2_OAUTH_GMAIL.md`]
 
 ---
 
-## Dashboard (166 routes utan Node i drift)
+## Dashboard (184 routes utan Node i drift)
 
 Dashboarden är systemets fulla kontrollpanel. Gränssnittet byggs vid byggtid med Tailwind CSS v4, `@alpinejs/csp` och lokalt hostade typsnitt (`Sora`, `Source Sans 3`, `JetBrains Mono`) — ingen Node-process eller externa CDN-skript används i drift, och strikt Content-Security-Policy tillåter bara samma origin.
 
@@ -113,6 +113,8 @@ Dashboarden är systemets fulla kontrollpanel. Gränssnittet byggs vid byggtid m
 | Köra SEO-audits, paritet, batchar och länkpaket | `/seo`, `/seo/digest`, `/seo/parity`, `/seo/vendors` |
 | Utforska butikskunskap och säkerhetsdrift | `/shop-intel` |
 | Köra webbsök och asynkron Deep Research | `/research` |
+| Planera och följa uppdrag, agentteam och förslag | `/ops/missions` |
+| Föra pågående agentsamtal och (Oscar) köra kodjobb | `/ops/sessions` |
 | Se webbplatser, 4-stegs staging-kö, plugins & Change Vault | `/wp`, `/wp/<site_id>` |
 | Ändra icke-hemlig konfiguration | `/settings` |
 | Se förbrukning, audit-logg och eskaleringar | `/data/telemetry`, `/data/audit`, `/data/escalations` |
@@ -234,6 +236,22 @@ Djupet: [`WEB_SEARCH_RESEARCH.md`](WEB_SEARCH_RESEARCH.md).
 
 ---
 
+## Uppdrag, agentteam och agentsessioner (`orchestration`)
+
+Samma kö (`missions.sqlite3`) bär fyra arbetssätt. Du når dem i chatten med `/uppdrag`, i CLI med `ops missions` och i dashboarden under `/ops/missions` och `/ops/sessions`.
+
+- **Butiksgranskning:** Välj bland sex grupper: Driftstatus, Säkerhet, Tillägg, Säkerhetskopior, Testmiljö och Butiksanalys. Kontrollerna är fasta läsningar som körs parallellt och sparas var för sig. Inga modeller används och det kostar ingen modellbudget. Du kan pausa, fortsätta, utöka, försöka igen och avbryta.
+- **Agentteam:** Ge ett kort mål utan kunduppgifter. En modell planerar, upp till fyra specialister samlar underlag, en oberoende granskare med en annan modell godkänner eller begär rättning, och en sista modell skriver ett svar som hänvisar till kontrollerna. Ett uppdrag får högst 24 modellanrop. Vid oenighet får du inget samlat svar, men de enskilda kontrollerna finns kvar.
+- **Projektuppdrag:** Med `--project` arbetar teamet över 15 områden, från kundservice och order till marknadsföring, SEO, drift och kod, även utan WordPress-sajt. Du ser bara de områden din roll har rätt till. Resultatet är ett versionerat förslag med åtgärd och acceptanskriterium som du kan kommentera, skicka tillbaka för rättning eller förgrena till en variant.
+- **Agentsessioner (`ses-*`):** Ett pågående samtal med en agent eller ett team. Du kan köa upp till fem följdfrågor, skapa varianter, frigöra en specialist till en egen session och låta agenten ställa frågor till dig (`dialog` i chatten, `--interactive` i CLI). Varje ny tur läser underlaget på nytt.
+- **Kodjobb (bara Oscar):** I en isolerad Git-arbetsyta kan en kodagent föreslå en ändring i utvalda filer. Obligatoriska kontroller körs i en avskild sandlåda, en annan modell kan granska, och du får en förhandsvisning i 30 minuter innan något sparas. Det finns ingen värdterminal, merge, push eller deploy.
+
+**Spärrar:** Allt här är läsning och förslag. Ett uppdrag, ett granskat förslag, ett svar på en agentfråga eller en köad fråga godkänner aldrig utskick, publicering, kostnad, kodändring eller deploy. Mockläget simulerar modellbesluten offline. Skarp körning kräver `AZOM_USE_MOCK=0` och processvariabeln `AZOM_MISSIONS_LIVE_ENABLED=1`. Modellteam kräver även `AZOM_MISSION_MODELS_ENABLED=1`, och arbetsytor och kodjobb kräver `AZOM_AGENT_WORKTREES_ENABLED=1` respektive `AZOM_AGENT_CODING_ENABLED=1`. Flaggorna kan inte sättas från dashboarden.
+
+Djupet: [`SYSTEM_OVERVIEW.md`](SYSTEM_OVERVIEW.md#parallel-store-reviews), [`CLI_REFERENCE.md`](CLI_REFERENCE.md#ops-missions), [`TELEGRAM_OPENCLAW.md`](TELEGRAM_OPENCLAW.md) och [`MESSENGER_OPENCLAW.md`](MESSENGER_OPENCLAW.md).
+
+---
+
 ## Modeller och driftshälsa (`ModelRouter`, `ops_gc`, `runtime_health`)
 
 All LLM-genererad text går genom `ecom_ops.llm` och `ModelRouter` i denna ordning:
@@ -287,6 +305,7 @@ Installation på Ubuntu 26.x / 24.04 LTS: [`AUTO_INSTALL.md`](AUTO_INSTALL.md) o
 - **FU9 auto-send i poll:** Inte inkopplat; `auto_send_enabled: false` + `AZOM_AUTO_SEND_KILL`. Fritexten ”godkänn” i chatten skickar aldrig kundmejl.
 - **NO/DK-brevlådor:** Ligger `enabled: false` i `config/mailboxes.yaml` tills Oscar ger uppgifter och skriftligt ja.
 - **Live `staging.azom.no`-provisionering:** Staging-pipelinen, `azom-ops-bridge` v2.2.0, `azom-staging-guard` och `bin/wp-staging-sync.sh` är klara i repot, men live-host, isolerade `*_AZOM_NO_STAGING`-hemligheter, `--execute`-synk och `.env`-flaggor är en öppen Oscar-grind ([`runbooks/wp-ops-staging-mirror.md`](runbooks/wp-ops-staging-mirror.md)).
+- **Skarpa uppdrag, agentteam och kodjobb:** Koden finns i repot och är provkörd lokalt, men processflaggorna (`AZOM_MISSIONS_LIVE_ENABLED`, `AZOM_MISSION_MODELS_ENABLED`, `AZOM_AGENT_WORKTREES_ENABLED`, `AZOM_AGENT_CODING_ENABLED`) sätts bara av Oscar. Lokala körningar är inte soak-bevis.
 - **Ads-mutate, Measurement Protocol & Merchant-skriv:** Avstängt och vägrat.
 - **Direkt produktionsdeploy utan staging & full DB-restore:** Blockeras fail-closed (`AZOM_WP_STAGING_FIRST_REQUIRED=1`, `RestoreNotInMvp`).
 - **Övrigt utanför scope:** Hanterad WP-hosting, autonom uppdatering utan policy/godkännande, malware-städning, multi-tenant SaaS, FAQ/KB, IMAP IDLE, Outlooks webbläsar-OAuth och app-ägd direkt xAI-OAuth.

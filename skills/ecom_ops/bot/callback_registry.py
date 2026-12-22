@@ -180,6 +180,38 @@ CALLBACK_SPECS: tuple[CallbackSpec, ...] = (
         action_label="Skicka WP-utkast",
     ),
     CallbackSpec(
+        name="wpreview_deploy_live",
+        pattern=_ci(r"^wpreview:deploy_live:(wr-[a-f0-9]{12})$"),
+        operation_type="mutation",
+        queue_kind="action",
+        mutating=True,
+        requires_approval_snapshot=True,
+        required_permissions=("WP_OPS_ADMIN", "CODE_EDIT"),
+        lock_scope="site_plan",
+        restart_policy="reconcile_if_started",
+        idempotent=False,
+        single_use=True,
+        action_key="deploy_live",
+        payload_prefix="wpreview:deploy_live:",
+        action_label="Deploya med backup",
+    ),
+    CallbackSpec(
+        name="wprollback_exec",
+        pattern=_ci(r"^wprollback:exec:(chg-[a-f0-9]{12})$"),
+        operation_type="mutation",
+        queue_kind="action",
+        mutating=True,
+        requires_approval_snapshot=True,
+        required_permissions=("WP_OPS_RESTORE", "WP_OPS_ADMIN", "CODE_EDIT"),
+        lock_scope="site_plan",
+        restart_policy="reconcile_if_started",
+        idempotent=False,
+        single_use=True,
+        action_key="rollback_exec",
+        payload_prefix="wprollback:exec:",
+        action_label="Återställ backup",
+    ),
+    CallbackSpec(
         name="wpreview_stg_push",
         pattern=_ci(r"^wpreview:stg_push:(wr-[a-f0-9]{12})$"),
         operation_type="mutation",
@@ -434,6 +466,22 @@ CALLBACK_SPECS: tuple[CallbackSpec, ...] = (
         action_key="list",
         payload_prefix="cases:list",
         action_label="Lista ärenden",
+    ),
+    CallbackSpec(
+        name="mission_callback",
+        pattern=_ci(r"^mission:(status|history):(mis-[a-f0-9]{12})$"),
+        operation_type="read",
+        queue_kind="callback",
+        mutating=False,
+        requires_approval_snapshot=False,
+        # Domain permissions and channel ownership are rechecked by MissionService.
+        required_permissions=("READ",),
+        lock_scope="none",
+        restart_policy="requeue",
+        idempotent=True,
+        action_key="mission",
+        payload_prefix="mission:",
+        action_label="Visa uppdrag",
     ),
     CallbackSpec(
         name="research_callback",
@@ -693,7 +741,7 @@ def parse_callback(data: str) -> ParsedCallback | None:
     spec, m = matched
     groups = tuple((g or "") for g in m.groups())
     target_id = ""
-    if spec.name == "research_callback" and len(groups) >= 2:
+    if spec.name in {"research_callback", "mission_callback"} and len(groups) >= 2:
         action = groups[0].lower()
         target_id = groups[1].lower()
     else:
@@ -756,6 +804,8 @@ def format_wp_callback_title(data: str) -> str | None:
         return None
     if parsed.spec.name == "wpfile_stage" and parsed.target_id:
         return f"Filändring {parsed.target_id}"
+    if parsed.spec.name == "wprollback_exec" and parsed.target_id:
+        return f"Återställning {parsed.target_id}"
     if parsed.spec.name.startswith("wpreview_") and parsed.target_id:
         plan_id = parsed.target_id
         labels = {

@@ -61,7 +61,6 @@ def _setup_mock_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         "AZOM_WP_DEPLOY_KILL",
         "AZOM_WP_LIVE_DEPLOY_ENABLED",
         "AZOM_WP_STAGING_DEPLOY_ENABLED",
-        "AZOM_WP_STAGING_FIRST_REQUIRED",
         "AZOM_WP_STAGING_SAFETY_REQUIRED",
         "AZOM_WP_ALLOW_PROD_PAGE_PUBLISH",
         "AZOM_WP_BRIDGE_ENABLED",
@@ -73,6 +72,7 @@ def _setup_mock_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         "WOO_SECRET_AZOM_NO_STAGING",
     ):
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("AZOM_WP_STAGING_FIRST_REQUIRED", "1")
     clear_rbac_cache()
 
 
@@ -340,6 +340,7 @@ def test_registry_pairing_validation_rejects_invalid_links(tmp_path: Path) -> No
 
 def test_protected_staging_env_gates_and_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _setup_mock_env(tmp_path, monkeypatch)
+    monkeypatch.delenv("AZOM_WP_STAGING_FIRST_REQUIRED", raising=False)
     for key in (
         "AZOM_WP_STAGING_DEPLOY_ENABLED",
         "AZOM_WP_STAGING_FIRST_REQUIRED",
@@ -349,11 +350,12 @@ def test_protected_staging_env_gates_and_defaults(tmp_path: Path, monkeypatch: p
         assert key in PROTECTED_OVERLAY_KEYS
 
     assert staging_deploy_enabled() is False
-    assert staging_first_required() is True
+    assert staging_first_required() is False
     assert staging_safety_required() is True
     assert allow_prod_page_publish() is False
 
-    # Overlay file MUST NOT override protected staging posture keys
+    # Even when explicitly opted in via process env, overlay file MUST NOT downgrade/override protected staging keys
+    monkeypatch.setenv("AZOM_WP_STAGING_FIRST_REQUIRED", "1")
     (tmp_path / "runtime.env").write_text(
         "AZOM_WP_STAGING_DEPLOY_ENABLED=1\n"
         "AZOM_WP_STAGING_FIRST_REQUIRED=0\n"

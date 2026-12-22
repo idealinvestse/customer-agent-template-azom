@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ntpath
 import os
 import re
 import unicodedata
@@ -352,8 +353,15 @@ def assert_no_path_traversal(path: str) -> str:
         raise SecurityError(f"Path traversal blocked: {path!r}")
     if path.startswith("~"):
         raise SecurityError(f"Absolute path not allowed: {path!r}")
-    if os.path.isabs(path) or os.path.splitdrive(path)[0]:
-        # Absolute / drive-qualified paths allowed only if under controlled workspace via env
+    # A name validated on Linux may be consumed on Windows later. In
+    # particular, "C:foo" is relative to that drive's working directory.
+    drive, tail = ntpath.splitdrive(path)
+    if (drive and (os.name != "nt" or not tail.startswith(("/", "\\")))) or (
+        os.name != "nt" and path.startswith("\\")
+    ):
+        raise SecurityError(f"Drive-qualified path not allowed: {path!r}")
+    if os.path.isabs(path) or drive:
+        # Absolute paths allowed only under a controlled workspace.
         workspace = os.environ.get("AZOM_WORKSPACE", "")
         if workspace:
             real_ws = os.path.realpath(workspace)
