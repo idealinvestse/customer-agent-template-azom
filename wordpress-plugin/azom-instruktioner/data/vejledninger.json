@@ -1,0 +1,978 @@
+{
+  "manuals": {
+    "standard-2": [
+      "Standard 2.0",
+      "Svensk · 7 sider",
+      "https://drive.google.com/file/d/1SDgE-gfzIdTLb4OzVk0CD1H1A0VPKDN-/view?usp=sharing",
+      "Bluetooth, Car Link, menuer og stik"
+    ],
+    "plus": [
+      "PLUS",
+      "Engelsk · 8 sider",
+      "https://drive.google.com/file/d/1WsxjZ4-TQN_CNouK-zIvvJZDM_SmAekQ/view?usp=sharing",
+      "CAN-bus, lyd, kamera og 360°"
+    ],
+    "xbo": [
+      "XBO til autocamper",
+      "Svensk · 28 sider",
+      "https://drive.google.com/drive/folders/1ljSSml0djC_qa6SWxpG-cnWBHn0Scxms?usp=sharing",
+      "ISO-kabler, ramme, clips og udstyr"
+    ],
+    "standard": [
+      "Standard, ældre udgave",
+      "Engelsk · 7 sider",
+      "https://drive.google.com/file/d/1XfkovOZ7QttD4MFcl93uZTzMhvQX7-kE/view?usp=sharing",
+      "Ældre menuer og andre stikplaceringer"
+    ]
+  },
+  "pictures": {
+    "rca": "RCA-kabel med ti mærker. Nr. 3 er VIDEO OUT, nr. 4 er VIDEO IN på dette kabel.",
+    "can-guide": "CAN-boks på ledningsnettet og hvidt 8-polet stik på radioen. Nederst vises Change model.",
+    "rat-guide": "Uden CAN-boks. Fra Keys til SteeringWheel keys learn og Start learn.",
+    "back": "Eksempel på en brun ledning med mærket BACK ved radioen.",
+    "iso": "Lad det sorte mellemstik ved den røde pil være adskilt på dette kabelsæt.",
+    "wifi": "Gul kameratilslutning med to tynde blå antenner i samme stik.",
+    "factory": "Protocol settings og Protocol Parameter settings i den samme menu.",
+    "can-fiat": "Car Settings og CarType Setting på en Fiat-variant med seks nuller.",
+    "can-type": "Car Infotainment, About Device og tandhjulet til CAN Type.",
+    "can-simple": "Eksempel fra en Ducato. Valg af CAN-boks, bilmærke, variant og årgang.",
+    "can-xinpu": "Network CAN Set med XinPu, Fiat og en liste over protokoller.",
+    "can-box": "De to stik mellem CAN-boksen, kabelsættet og afspilleren.",
+    "can-juns": "JUNS-menu med SimpleSoft og Fiat. Profilen afhænger af sættet.",
+    "can-peugeot": "Peugeot i Network CAN Set. Flere modeller deler en protokol.",
+    "rca-wifi": "To kabelsæt. Det separate kamerastik til højre har også antenner.",
+    "kamera-kabel": "Kablet kamera med gul videoforbindelse og separat BACK-signal.",
+    "kamera-traadloes": "Trådløst sæt med sender ved kameraet og modtager ved radioen.",
+    "kamera-split": "Et opdelt kamerabillede med gentagelser bag hjælpelinjerne.",
+    "can-vw": "Raise og Volkswagen i CAN Set. Tjek den præcise platform.",
+    "vw-iso": "Tre stiktyper til VW, Škoda og SEAT. Sammenlign lås og indsatser.",
+    "frontkamera": "USB-kamera, FileManager, uCarDvr.apk og HD DVR på det viste sæt.",
+    "kamera-oem": "RGB-adapter med mærker for originalkamera, video, stel, strøm og baksignal.",
+    "rds": "FM med hjerte til favorit og gemte stationer i listen til højre.",
+    "iso-bro": "En anden type mellemstik. De to ender er adskilt til højre.",
+    "xbo-tre": "To mørke ISO-stik og et lyst stik til ratbetjening i en autocamper.",
+    "xbo-to": "Power Cable-1 med to ISO-stik til sættet på billedet.",
+    "xbo-rat": "KEY1, KEY2 og stel i det viste ratstik. Kun til identifikation.",
+    "xbo-stor": "Ét stort originalstik på en anden Ducato-variant.",
+    "xbo-can": "Power Cable-3 til det store stik og en separat CAN-boks.",
+    "xbo-skruer": "Clips og medfølgende skruer på en XBO-ramme.",
+    "xbo-ramme": "De to forskellige par clips til en XBO-ramme.",
+    "xbo-par1": "Første par clips i den viste radioåbning.",
+    "xbo-par2": "Andet par clips med en anden låseprofil.",
+    "mic-switch": "Factory med Back MIC switch og Back MIC slået til på XBO."
+  },
+  "resources": {
+    "billeder": [
+      "Alle installationsbilleder fra AZOM",
+      "https://drive.google.com/drive/folders/19XVEYkwUJSfO0Us_FX1Vu3UCXS9pplZZ?usp=share_link"
+    ],
+    "iso": [
+      "Se AZOMs foto af mellemstikket",
+      "https://drive.google.com/file/d/1TeoQO6nzNbZzQ5kS6sMKH9Y7tiI8ZsNT/view?usp=sharing"
+    ],
+    "xbo": [
+      "XBO-manual og originalfiler",
+      "https://drive.google.com/drive/folders/1ljSSml0djC_qa6SWxpG-cnWBHn0Scxms?usp=sharing"
+    ],
+    "curved": [
+      "Ducato, Jumper og Boxer · afmontering fra 01.00",
+      "https://www.youtube.com/watch?v=6wbG3tp2HKM"
+    ],
+    "rattast": [
+      "Kalibrering og ratknapper · fra 00.12",
+      "https://drive.google.com/drive/folders/1Y2Y7I1jP6QAa3PGkWZpCS6za_MhGWKwN?usp=sharing"
+    ],
+    "mercedes": [
+      "Mercedes-Benz i Network CAN Set · fra 00.21",
+      "https://drive.google.com/file/d/1hgtAgZGDN17Q6dMzeMLYVrY7NW8uxPk3/view"
+    ],
+    "trig": [
+      "Kamera med CAN-boks · fra 01.00",
+      "https://www.youtube.com/watch?v=9B9iTwgoMis"
+    ],
+    "analog": [
+      "Separat BACK-signal · fra 00.12",
+      "https://www.youtube.com/watch?v=kS_dt6_1oxM"
+    ],
+    "oem": [
+      "AZOMs billeder af RGB-adapteren",
+      "https://drive.google.com/drive/folders/1oNdyueRT5Z82-DIkOqJrcKoiCCOyjKU3?usp=sharing"
+    ],
+    "split": [
+      "Vælg videoformat · fra 00.30",
+      "https://drive.google.com/file/d/1ZHnx1s-TDEAJ632AIaVWX2muAWijf1RG/view?usp=sharing"
+    ],
+    "hdfilm": [
+      "Alternativ menu til HD-kamera · 13 sek.",
+      "https://drive.google.com/file/d/1C5-mWeP1Uc_Te8AkOPUxWOPX7cF4Y7Kc/view?usp=sharing"
+    ],
+    "front": [
+      "Installationsbillede til USB-frontkamera",
+      "https://drive.google.com/drive/folders/1wuQeEdeLoodeR-wABWPmytiOeUs3cqMV?usp=sharing"
+    ],
+    "dab-app": [
+      "Hent DAB-Z i Google Play",
+      "https://play.google.com/store/apps/details?id=com.zoulou.dab&hl=da"
+    ],
+    "dab-guide": [
+      "AZOM Sverige · DAB+ og rudeantenne",
+      "https://azom.se/pages/instruktioner-nedladdningar#first-a-tag"
+    ],
+    "rds": [
+      "Se RDS-menuen og gem en station",
+      "https://drive.google.com/drive/folders/1J3AnXR64IgKBO1PuH7sGJ75U4W0SHM-o?usp=sharing"
+    ],
+    "mikrofon": [
+      "AZOM · Back MIC og Microphone selection",
+      "https://drive.google.com/drive/folders/1ia0PyCnlQq92-hA0Yo4ze1W22ZDHSQjw?usp=sharing"
+    ],
+    "mic-place": [
+      "Eksempel på placering ved spejlet · fra 00.14",
+      "https://www.youtube.com/watch?v=wtAIJb4p__g"
+    ],
+    "mic-gain": [
+      "Mic gain og ekko · fra 01.07",
+      "https://youtu.be/rev9H1c9Aro?t=37"
+    ],
+    "mic-volume": [
+      "En anden lydmenu · fra 02.10",
+      "https://www.youtube.com/watch?v=Cn50Zpl8bAs"
+    ],
+    "mic-cases": [
+      "Flere eksempler på mikrofonmenuer på YouTube",
+      "https://www.youtube.com/results?search_query=low+microphone+android+player"
+    ],
+    "low": [
+      "Eksempel på spring i lydstyrken",
+      "https://www.youtube.com/watch?v=iJvJYHfhOU0"
+    ],
+    "igo": [
+      "AZOM · iGO Europa 2024/25 og vejledning",
+      "https://drive.google.com/drive/folders/1GiJErlhzd4jadLBmYrR67kVXM9xd6Z7e?usp=sharing"
+    ],
+    "maps": [
+      "Sådan henter du offlinekort i Google Maps",
+      "https://support.google.com/maps/answer/6291838?hl=da&co=GENIE.Platform%3DAndroid"
+    ],
+    "sygic": [
+      "Sygic Truck & Caravan · enhedskrav",
+      "https://help.sygic.com/hc/en-us/articles/37794337441938-Compatibility-and-requirements-in-Sygic-Truck-Caravan-Navigation"
+    ],
+    "sygic-link": [
+      "Sygic på bilens skærm · licens og tilslutning",
+      "https://help.sygic.com/hc/en-us/articles/38176591980434-Android-Auto-Apple-CarPlay-in-Sygic-Truck-Caravan-Navigation"
+    ],
+    "torque": [
+      "Torque Lite i Google Play",
+      "https://play.google.com/store/apps/details?id=org.prowl.torquefree"
+    ],
+    "tpms": [
+      "AZOM · TPMS-filer til forskellige sæt",
+      "https://drive.google.com/drive/folders/1je9Ws9jlLn-G62XkhLQl96nKi_3b3PoM?usp=sharing"
+    ],
+    "tpms-pdf": [
+      "TPMS-manual på engelsk · 11 sider",
+      "https://drive.google.com/file/d/1PCtheAyQAjk_E39SMsuTwCw8RFWUeJ0I/view?usp=sharing"
+    ],
+    "apps": [
+      "Google · hent apps sikkert",
+      "https://support.google.com/android/answer/9457058?hl=da"
+    ],
+    "ur": [
+      "Eksempler på tidsindstillinger på YouTube",
+      "https://www.youtube.com/results?search_query=clock+time+android+player"
+    ],
+    "reset": [
+      "Fabriksnulstilling · menuen fra 00.03",
+      "https://drive.google.com/file/d/1KqmFPs_6mOOELW8c9cN6H1JESzpqKwFX/view?usp=drive_link"
+    ],
+    "se": [
+      "Instruktioner og downloads hos AZOM Sverige",
+      "https://azom.se/pages/instruktioner-nedladdningar"
+    ],
+    "apple": [
+      "Apple · tilslut CarPlay",
+      "https://support.apple.com/da-dk/108415"
+    ],
+    "android": [
+      "Google · tilslut Android Auto",
+      "https://support.google.com/androidauto/answer/6348029?hl=da"
+    ],
+    "gps": [
+      "Placering af GPS-antenne · 5 min. på engelsk",
+      "https://www.youtube.com/watch?v=ZyVjG2l3tvk"
+    ],
+    "az-mic": [
+      "AZOM Danmark · tjek stik og kabelkrav til mikrofonen",
+      "https://azom.dk/produkt/bluetooth-headset-med-mikrofon/"
+    ]
+  },
+  "groups": {
+    "kabler": {
+      "title": "Stik og CAN-bus",
+      "icon": "plug",
+      "entries": {
+        "iso": {
+          "title": "Hvilket kabelsæt skal jeg bruge?",
+          "terms": "iso quadlock stik VW skoda seat montering plug play ledningsnet 2din adapterkabel",
+          "intro": "Start med bilens stik og det kabelsæt, der fulgte med din radio. Et matchende Plug & Play-sæt kan samles uden at klippe i bilens ledninger.",
+          "steps": [
+            "Tag et foto af bilens stik og mærkaten på den gamle radio, før du skiller noget ad. Kontrollér bilens vejledning om tænding, strøm og eventuel radiokode.",
+            "To aflange stik i hver sin blok er ofte ISO. Ét stort stik med låsebøjle kan være Quadlock. På billedet fra VW, Škoda og SEAT ses også en tredje variant, som kræver et særligt kabel.",
+            "Sammenlign stikform, styretapper, låse og mærkning med sættets diagram. Før de matchende kabler ind på radioens bagside og forbind hovedkablet med bilens stik efter vejledningen. Låsen skal lukke uden kraft.",
+            "Tjek ekstraudstyr, før du monterer rammen. Original forstærker, kamera, ratknapper, klima eller fiber kan kræve en særlig adapter. Få valget bekræftet, hvis der er et ekstra stik."
+          ],
+          "photos": [
+            "vw-iso",
+            "xbo-to",
+            "xbo-stor"
+          ],
+          "links": [
+            "billeder"
+          ],
+          "warning": "Passer stikket kun med kraft, eller kræver arbejdet ændringer i ledningsnettet, så stop og få en montør til at kontrollere sættet.",
+          "see": [
+            "batteri",
+            "can",
+            "xbo"
+          ]
+        },
+        "batteri": {
+          "title": "Radioen bliver ved med at være tændt",
+          "terms": "batteri aflades strøm tænding iso acc b+ battery død bil slukker ikke bro lus",
+          "intro": "Nogle kabelsæt har en lille bro mellem to ledninger. Er den samlet på det forkerte sæt, kan radioen blive ved med at bruge strøm, når bilen er låst.",
+          "steps": [
+            "Se efter mellemstikket ved pilen på det første foto eller de to adskilte ender til højre på det andet. På netop disse sæt skal de viste ender være adskilt og isoleret som leveret.",
+            "B+ er fast forsyning. ACC er tændingssignalet, som også kan komme fra CAN-boksen. En sort skærm beviser ikke, at radioen er gået i hvile.",
+            "Test bilens normale slukning med nøglen fjernet, dørene lukket og bilen låst. Vent den tid, der står i bilens vejledning. Kontrollér bagefter, at stationer og tid er bevaret.",
+            "Bliver radioen ved med at spille eller starte af sig selv, så stop brugen. Send et foto af mellemstik, kabelmærkat og CAN-boks til AZOM. Få hvilestrømmen målt på et værksted."
+          ],
+          "photos": [
+            "iso",
+            "iso-bro"
+          ],
+          "links": [
+            "iso"
+          ],
+          "warning": "Afmontér ingen tilfældige stik. Byt aldrig om på rød og gul ledning efter farve. Få hjælp, hvis ledningerne allerede er forbundet, eller billedet ikke passer.",
+          "see": [
+            "iso",
+            "can"
+          ]
+        },
+        "can": {
+          "title": "Tilslut CAN-boksen og vælg bil",
+          "terms": "canbus can bus can box 8 pin hvid rat klima protocol settings change model car settings",
+          "intro": "Har dit sæt en CAN-boks? Den oversætter fx signaler til tænding, ratknapper og klima. Uden boks skal du kun følge vejledningen til dit eget interface.",
+          "steps": [
+            "Læs navnet på den lille boks, og tag et billede af etiketten. Kontrollér både forbindelsen til ISO-kabelsættet og det lille hvide seriestik bag på radioen. Det viste sæt har otte poler.",
+            "Når alt er samlet sikkert, skal du forbinde radioen til internet via Wi-Fi eller mobilens hotspot. Tag et foto af den nuværende indstilling, så du kan gå tilbage.",
+            "Åbn Settings → Factory Settings → din models PIN → Protocol Settings. Andre menuer hedder System → Factory settings → Change model eller Factory → Car Model → CAN Box type.",
+            "Vælg først producenten på din CAN-boks. Vælg derefter bilmærke, model, årgang og den variant, der svarer til din bil. Gem med Confirm eller Save, hvis menuen beder om det. Lad en eventuel genstart blive færdig.",
+            "Kontrollér ratknapper, klima, parkeringslyde, tænding og slukning, mens bilen holder stille. Hvis noget forsvinder, skal du gå tilbage til den dokumenterede indstilling og kontakte AZOM."
+          ],
+          "photos": [
+            "can-box",
+            "can-guide",
+            "factory"
+          ],
+          "links": [
+            "billeder"
+          ],
+          "warning": "En forkert protokol kan påvirke bilens funktioner. Vælg aldrig en næsten tilsvarende bil, og start ikke en firmwareopdatering for at afprøve et valg.",
+          "see": [
+            "can-bil",
+            "pin",
+            "rat"
+          ]
+        },
+        "can-bil": {
+          "title": "Genkend CAN-menuen i din bil",
+          "terms": "ducato peugeot boxer citroen jumper mercedes benz volkswagen VW skoda seat canbus raise simple soft xinpu juns car type",
+          "intro": "Se efter samme menunavn og boks som på din radio. Billederne viser eksempler fra forskellige sæt. To ens biler kan have forskellige bokse.",
+          "steps": [
+            "Fiat Ducato og XBO har flere menuer. I den første går du via Car Settings → Factory → CarType Setting. Den anden bruger Settings → Car Infotainment → About Device → tandhjul → CAN Type.",
+            "I den blå menu kan valget hedde Factory → Car model. Simple, SimpleSoft, Raise og XinPu er eksempler på bokse. Navne som Viaggio, 14 Fiat og FIAT_XP02 på billederne er ikke standardvalg for alle Ducato.",
+            "Peugeot og Citroën kan have grupper af modeller under Network CAN Set. Kontrollér også chassiset, årgangen og boksens mærke med AZOM, før du bekræfter et gruppenavn.",
+            "På VW, Škoda og SEAT kan du se Raise → Volkswagen → PQ Dasauto All. Tjek platformen og boksen. I Mercedes-filmen vises en anden boks, Benz og en liste over årgange. Sammenlign med din egen etiket."
+          ],
+          "photos": [
+            "can-fiat",
+            "can-type",
+            "can-simple",
+            "can-xinpu",
+            "can-juns",
+            "can-peugeot",
+            "can-vw"
+          ],
+          "links": [
+            "mercedes"
+          ],
+          "warning": "Står der Disconnected eller Protocol connectionless, så tjek begge stik til boksen, før du ændrer indstillinger.",
+          "see": [
+            "can",
+            "xbo",
+            "pin"
+          ]
+        },
+        "rat": {
+          "title": "Lær radioen ratknapperne",
+          "terms": "ratbetjening ratstyring swc key1 key2 steering wheel keys learn keystudy analog knapper",
+          "intro": "Med CAN-boks skal du starte med den korrekte bilprofil. Manuel indlæring er til sæt, der understøtter analoge ratknapper.",
+          "steps": [
+            "Få kontrolleret forbindelserne KEY1, eventuel KEY2 og stel til ratinterface efter diagrammet. På XBO-eksemplet ses stel i midten af det viste stik. Placeringen varierer.",
+            "Åbn SWC, KeyStudy eller Steering Wheel. Alternativt åbner du Settings → Keys → SteeringWheel keys learn. I filmen vælges Car Settings → General → SWC Type → Learning Type.",
+            "Vælg Start learn eller Enter SWC setting interface. Slip alle knapper, før du godkender en kalibrering. Vælg fx Volume + på skærmen, og tryk på den tilsvarende knap på rattet i cirka et sekund.",
+            "Gentag én knap ad gangen. Beder din menu om den omvendte rækkefølge, trykker du først på rattet og vælger så funktionen på skærmen. Gem, hvis du bliver bedt om det, og test ved lav lydstyrke."
+          ],
+          "photos": [
+            "rat-guide",
+            "xbo-rat"
+          ],
+          "links": [
+            "rattast"
+          ],
+          "warning": "Åbn aldrig rattet eller airbagstikkene. Hvis radioen ikke reagerer på et tryk, skal du få interfacet kontrolleret.",
+          "see": [
+            "can",
+            "xbo"
+          ]
+        },
+        "wifi": {
+          "title": "Wi-Fi, Bluetooth, GPS og 4G-antenner",
+          "terms": "wifi wi fi antenne bluetooth hotspot gps 4g sim internet blå antenner dårligt signal netværk",
+          "intro": "Svagt signal kan skyldes et kabel, som ligner rent kameratilbehør. På nogle radioer sidder de to blå antenner på samme stik som det gule videokabel.",
+          "steps": [
+            "Find den rigtige kontakt på diagrammet. På det viste sæt skal det lille antennekabel være monteret, selv hvis du ikke bruger bakkameraet. Det gule RCA-stik kan i så fald være ledigt.",
+            "Hold de to tynde blå antenner adskilt og helst opad bag radioen. De frie ender er antenner. De skal hverken afisoleres eller tilsluttes strøm.",
+            "GPS, FM og 4G har hver sin antenne. Brug portenes mærkning. Placér GPS med frit signal under en ikke-metallisk flade. Ved 4G skal både modem, SIM-kort og et aktivt dataabonnement understøttes af modellen.",
+            "Slå internetdeling til på mobilen, åbn WLAN eller Wi-Fi på radioen, vælg dit netværk, og forbind. Prøv en webside og et opkald med bilen parkeret, før du lukker instrumentbordet."
+          ],
+          "photos": [
+            "wifi",
+            "rca-wifi"
+          ],
+          "links": [
+            "gps"
+          ],
+          "warning": "Før ingen kabler i vejen for airbags, pedaler, ratstamme eller bevægelige dele.",
+          "see": [
+            "mobil",
+            "navigation",
+            "ur"
+          ]
+        }
+      }
+    },
+    "kameraer": {
+      "title": "Kameraer",
+      "icon": "screen",
+      "entries": {
+        "bakkamera": {
+          "title": "Tilslut et bakkamera med kabel",
+          "terms": "kamera back camera gul rca video in video out bakgear reverse detect line trigger brun rosa pink 12v",
+          "intro": "Find de tre funktioner i diagrammet, før du forbinder noget. Kameraet skal have strøm, radioen skal modtage billedet, og bilen skal fortælle radioen, hvornår den er i bakgear.",
+          "steps": [
+            "Video. Følg det gule RCA-kabel fra kameraets videoudgang til radioens dokumenterede bakkameraindgang. Se efter CAMERA IN, CAM-IN, REAR CAM eller det separate, gule kamerastik på dit diagram.",
+            "På det viste kabel med ti mærker er nr. 3 VIDEO OUT og nr. 4 VIDEO IN. I andre sæt er nr. 4 en udgang. Brug kun VIDEO IN eller CVBS IN, hvis det specifikke diagram angiver den som bakkameraindgang.",
+            "Baksignal. Se efter BACK eller REVERSE. Ledningen kan være brun eller rosa. I nogle sæt føres et separat signal fra Reverse Detect Line til denne indgang. En CAN-boks kan allerede levere det via hovedstikket.",
+            "Strøm. Få spænding, sikring og stel bekræftet for dit kamera. Et kabel mærket “12V+ and Reverse Detect Line” kan have en anden funktion i et andet sæt. Strøm til kamera og signal til radio skal kontrolleres hver for sig.",
+            "Prøv med bilen sikret mod at rulle, et frit område bag bilen og foden på bremsen. Skærmen skal skifte til et stabilt billede og gå tilbage, når du går ud af bakgear. Indstil aldrig kameraet under kørsel."
+          ],
+          "photos": [
+            "kamera-kabel",
+            "back",
+            "rca",
+            "rca-wifi"
+          ],
+          "links": [
+            "trig",
+            "analog"
+          ],
+          "warning": "VIDEO OUT på radioen er en udgang. Forbind aldrig BACK til en vilkårlig 12 V-ledning, AMP, AUTO ANT, PARK eller BRAKE. Mangler en løs BACK-ledning, skal CAN-løsningen kontrolleres først.",
+          "see": [
+            "traadloest",
+            "signal",
+            "originalkamera"
+          ]
+        },
+        "traadloest": {
+          "title": "Trådløst kamera og modtager",
+          "terms": "trådløs wifi kamera sender modtager rød blå lampe lys autocamper husbil back reverse",
+          "intro": "Sættet har to dele. Senderen sidder bagtil ved kameraet, og modtageren sidder fortil ved radioen. Begge kræver korrekt strømforsyning, selv om billedet sendes trådløst.",
+          "steps": [
+            "Bagtil føres kameraets video til senderen. Foran føres modtagerens gule billedstik til radioens kameraindgang. Se retningen på billedet, før du fastgør noget.",
+            "Få kontrolleret forsyning og stel i begge ender. På visse 12 V-sæt bruges et signal fra baklyset. Få en fagperson til at kontrollere bilens diagram og eventuelt behov for et interface.",
+            "På det viste AZOM-sæt lyser senderen bagtil blåt og modtageren foran rødt, når de er aktive. Hvis kun den ene lyser, skal du begynde i den anden ende. Lysene bekræfter ikke, at videosignalet når frem.",
+            "På en autocamper kan radioen stadig mangle baksignalet foran. En montør kan slå Reverse, R eller Backup op i bilens diagram ved elcentral, styreboks eller gearvælger. Spørg AZOM om et egnet 10 eller 20 m kabel, hvis et kablet signal er nødvendigt."
+          ],
+          "photos": [
+            "kamera-traadloes",
+            "back"
+          ],
+          "links": [
+            "analog"
+          ],
+          "warning": "Brug aldrig et gearsignal eller en sikringsplads som strømudtag på forsøgsbasis. Kontrollér altid selv området bag bilen.",
+          "see": [
+            "bakkamera",
+            "signal"
+          ]
+        },
+        "signal": {
+          "title": "Sort, grynet eller opdelt kamerabillede",
+          "terms": "no signal sort sløret grå striber delt 6 7 skærme bakgear ahd cvbs tvi 25 30 ntsc pal reverse video resolution setting",
+          "intro": "Læg mærke til, om skærmen overhovedet skifter. Det afgør, om du først skal tjekke bilens baksignal eller kameraets video.",
+          "steps": [
+            "Intet skift til kamera. Få BACK/REVERSE, CAN-boks og protokol kontrolleret. Skifter skærmen med hjælpelinjer, men viser “No signal”, skal du først tjekke kameraets forsyning, indgang og eventuelle adapter.",
+            "Ved grå, grynet eller gentaget visning i seks eller syv små felter skal du finde signalformatet på kameraets mærkat. Tag et foto af den nuværende indstilling.",
+            "Gå til Car Settings → Factory Settings → din models PIN → Protocol Parameter Setting → Reversing Settings → Reverse Video Resolution Setting. På visse modeller ligger valget direkte under Protocol Parameter Setting.",
+            "Andre versioner har Factory → HD reversing video format. Nogle viser menuen ved et tryk eller et langt tryk med flere fingre på kamerabilledet. Brug kun denne mulighed, når bilen er sikret og står helt stille.",
+            "Match CVBS med det angivne NTSC/PAL-format eller vælg den dokumenterede kombination af AHD eller TVI og 25 eller 30 billeder pr. sekund. Ændr én indstilling, kontrollér billedet, og gendan udgangspunktet ved tvivl."
+          ],
+          "photos": [
+            "kamera-split",
+            "factory"
+          ],
+          "links": [
+            "split",
+            "hdfilm"
+          ],
+          "warning": "Et spejlvendt billede, forkerte hjælpelinjer eller sort skærm kan give et forkert indtryk af afstanden. Brug først kameraet, når visningen er kontrolleret.",
+          "see": [
+            "bakkamera",
+            "pin"
+          ]
+        },
+        "originalkamera": {
+          "title": "Behold bilens originale bakkamera",
+          "terms": "originalt OEM RGB CVBS AV konverter converter adapter vw skoda seat",
+          "intro": "Et fabriksmonteret kamera kan bruge en anden spænding og en anden type video end et løst kamera. Et stik, der passer, er ikke nok til at bekræfte kompatibiliteten.",
+          "steps": [
+            "Fotografér originalstikket, modelmærkaten og radioens kamerakabel. Kontrollér, om bilen bruger RGB, CVBS eller en anden løsning, og få adapterens varenummer bekræftet.",
+            "På den viste RGB-konverter passer det store OEM RGB-stik til bilens kamerasystem. Adapterens gule RCA fører det omformede billede til radioens dokumenterede bakkameraindgang.",
+            "De øvrige mærker er stel, forsyning til adapteren og baksignal. På dette eksempel er de sort, gul og rød. Lad montøren kontrollere signaltype og forsyning efter adapterens eget diagram.",
+            "Kontrollér både kamera, automatisk skift og eventuelle parkeringssensorer, før du sætter rammen på."
+          ],
+          "photos": [
+            "kamera-oem"
+          ],
+          "links": [
+            "oem"
+          ],
+          "warning": "Brug billedet til at genkende adapteren. Ældre noter om VIDEO OUT og direkte 12 V kan ikke overføres til andre sæt. Send aldrig 12 V direkte til et ukendt originalkamera.",
+          "see": [
+            "signal",
+            "can"
+          ]
+        },
+        "frontkamera": {
+          "title": "Montér USB-frontkamera og HD DVR",
+          "terms": "front kamera dashcam dvr optager usb ucardvr apk filemanager hd dvr",
+          "intro": "Denne fremgangsmåde gælder for det viste USB-kamera. Et analogt kamera med videostik kræver en anden løsning.",
+          "steps": [
+            "Find en placering med frit udsyn for kameraet, som ikke skygger for føreren eller bilens sensorer. Kontrollér kabelføringen, før du klæber kameraet fast.",
+            "Tilslut kameraet til en USB-dataport på radioen. Se efter en eksisterende app som HD DVR. Hvis der følger software med kameraet, åbner du FileManager og vælger den tilsluttede USB-enhed.",
+            "På det viste sæt hedder filen uCarDvr.apk. Bekræft først fil og model hos AZOM. Åbn kun den godkendte fil, følg skærmen, og vælg Open, når HD DVR vises.",
+            "Kontrollér billedvinkel, dato og lagerkort. Lav en kort optagelse med bilen parkeret, og afspil den igen. Tjek, at kameraet slukker som planlagt."
+          ],
+          "photos": [
+            "frontkamera"
+          ],
+          "links": [
+            "front",
+            "apps"
+          ],
+          "warning": "Afbryd, hvis Android advarer mod filen. Installer ikke en app fra et andet kamerasæt, og behold enhedens sikkerhedsbeskyttelse.",
+          "see": [
+            "wifi",
+            "ur"
+          ]
+        },
+        "kamera-360": {
+          "title": "Fire kameraer og 360°-visning",
+          "terms": "360 view kamera plus surround bird view inner 360",
+          "intro": "Funktionen kræver indbygget understøttelse, den rigtige kameraboks og et matchende sæt med fire kameraer.",
+          "steps": [
+            "Kontrollér ordren og hardwareversionen. På den viste PLUS-model har 360°-sættet sin egen indgang, adskilt fra et enkelt bakkamera.",
+            "Når sættet er installeret og bekræftet, viser PLUS-manualens PDF-side 7 menuen Factory → Switch Backup Camera → Inner 360. Vælg den kun på en enhed med det nødvendige 360°-modul.",
+            "Lad en montør placere og kalibrere alle fire kameraer. Kontrollér samlingerne mellem de fire billeder og et kendt referencepunkt omkring bilen."
+          ],
+          "photos": [],
+          "links": [],
+          "warning": "Et menupunkt kan ikke tilføje et manglende kameramodul. Brug aldrig 360°-stikket som universel 12 V-tilslutning.",
+          "see": [
+            "bakkamera",
+            "pin"
+          ]
+        }
+      }
+    },
+    "lyd": {
+      "title": "Radio og lyd",
+      "icon": "audio",
+      "entries": {
+        "dab": {
+          "title": "DAB+ fra antenne til første station",
+          "terms": "dab dab+ dab z dab-z usb dabz rudeantenne modtager radio kanalsøgning",
+          "intro": "Du skal bruge både en kompatibel USB-modtager og en DAB-antenne. En app alene kan ikke modtage digital radio.",
+          "steps": [
+            "Læg delene frem, og forbind antennen med DAB-modtageren. Sæt modtageren i en af radioens USB-dataporte. På sæt med to ens dataporte kan du prøve den anden, hvis modtageren ikke findes.",
+            "Hold antennen op på indersiden af forruden i passagersiden. Vælg et rent, tørt felt uden varmetråde eller metalbelægning. På filmantennen i AZOMs svenske guide er målene cirka 15 cm fra toppen og 7 cm fra siden. Brug målene til dit eget sæt.",
+            "På den viste filmantenne sættes den vandrette del på først og den lodrette bagefter. Glat bobler ud. Fjern beskyttelsesfolien i rækkefølge uden at røre kontaktfladerne. Ret forstærkeren ind efter trekanterne.",
+            "Hvis sættet har jordflig, skal den monteres efter antennens anvisning. På eksemplet skal lakken bevares. Få hjælp, hvis beklædningen ved en airbag skal af.",
+            "Forbind radioen til Wi-Fi, fx via mobilen. Brug sættets egen DAB-app eller hent DAB-Z fra Google Play, hvis modtageren understøttes. Giv adgang til den kendte USB-modtager, og start en fuld kanalsøgning udendørs.",
+            "Ingen stationer? Se først, om appen finder modtageren. Kontrollér derefter antenneforbindelsen og søg igen et andet sted. DAB-Z understøtter ikke USB-modtagere af typen SDR. Udvikleren stoppede videreudviklingen i 2025."
+          ],
+          "photos": [],
+          "links": [
+            "dab-app",
+            "dab-guide"
+          ],
+          "warning": "Lad altid gardinairbaggen og dens udfoldningsområde være helt fri. Vent med at lime antennen fast, til du har kontrolleret placering og kabelføring.",
+          "see": [
+            "wifi",
+            "fm"
+          ]
+        },
+        "fm": {
+          "title": "FM, AM, RDS og gemte stationer",
+          "terms": "radio statisk støj rds af ta fm am loc dx kanaler favoritter fakra stationer",
+          "intro": "FM bruger bilens radioantenne. DAB+ bruger normalt sin egen modtager. Start med at afklare, hvilken kilde der driller.",
+          "steps": [
+            "Tjek FM-stik, Fakra-adapter og eventuel strømforsyning til bilens antenneforstærker. Vælg radio og FM. Behold den rigtige europæiske region i Danmark.",
+            "Brug LOC til kraftige lokale signaler eller DX til også at finde svagere stationer. Søg efter stationer. Hold et stationsfelt nede eller vælg hjertet for at gemme, alt efter radioappen.",
+            "Ved manglende stationsnavne skal du først tjekke, om stationen sender RDS. På den viste XBO-menu åbnes Car Settings → Factory Setting → Radio Setting. Vælg Rds switch og Save. Koden i dette eksempel er 16176699.",
+            "Lad radioen genstarte, hvis den beder om det. Gem en station, og kontrollér, at den vises med navn i listen. AF kan skifte til en anden frekvens for samme station, mens TA bruges til trafikmeldinger."
+          ],
+          "photos": [
+            "rds"
+          ],
+          "links": [
+            "rds"
+          ],
+          "warning": "I filmen ændres regionen også til USA. Spring den ændring over i Danmark. Factory Setting og Factory Reset er to forskellige valg.",
+          "see": [
+            "pin",
+            "batteri"
+          ]
+        },
+        "mikrofon": {
+          "title": "Vælg ekstern mikrofon til opkald",
+          "terms": "mic switch back mic håndfri handsfree bluetooth samtale front rear mic mikrofon ekstern sony ecm lv1 mic port",
+          "intro": "Hører modparten mere vejstøj end stemme? Start med placering og valg af mikrofon. Den indbyggede mikrofon sidder ofte længere væk fra føreren.",
+          "steps": [
+            "Placér mikrofonen tættere på føreren, fx ved spejlet, væk fra blæsere og uden at blokere udsynet. Sørg for fri passage for airbags. Fastgør først permanent efter et testopkald.",
+            "Find MIC eller MIC IN. På nogle sæt sidder den sorte mikrofonindgang på det store RCA-kabel, på andre direkte på kabinettet. PLUS-manualens PDF-side 8 viser en separat port R. Nogle sæt kræver et Premium DSP-kabel.",
+            "Har menuen Back MIC switch? Åbn Settings → Factory → 3368 på den viste variant. Find MIC switch eller Back MIC switch. Ved tilsluttet ekstern mikrofon vælges Back MIC → ON.",
+            "Har menuen Microphone selection? På den viste TS1-variant er stien Settings → Factory → 123456 → Microphone selection → Rear. Front vælger den indbyggede mikrofon. Brug kun koden, der hører til din variant.",
+            "Ring op med bilen parkeret. Prøv først med blæseren slukket, derefter med den tændt. Hvis der ingen lyd er, skal du gå tilbage til den forrige mikrofon og kontrollere stikket."
+          ],
+          "photos": [
+            "mic-switch",
+            "rca"
+          ],
+          "links": [
+            "mikrofon",
+            "mic-place",
+            "az-mic"
+          ],
+          "warning": "Sony ECM-LV1 er et eksempel på en ekstern mikrofon. Den kræver et passende 3,5 mm stereostik og strøm fra mikrofonindgangen. Få stiktype og strøm bekræftet først.",
+          "see": [
+            "mic-niveau",
+            "mobil"
+          ]
+        },
+        "mic-niveau": {
+          "title": "Lav stemme, sus eller ekko i opkald",
+          "terms": "lav mikrofon mic gain sip max 255 audio modesetting lyd level støj ekko lavt lydniveau",
+          "intro": "Ændr kun én ting ad gangen. Får du mere sus eller ekko, skal du kunne fortryde ændringen.",
+          "steps": [
+            "Kontrollér først, at den rigtige mikrofon er aktiv. Tag et foto af alle eksisterende værdier. Se efter mikrofonforstærkning i Bluetooth-indstillingerne.",
+            "På én version findes Car Settings → System Settings → Factory Settings → Customized Setting → Mic gain. Hæv værdien ét lille trin, gem og gentag det samme opkald. Bevar ekkoindstillingerne, hvis problemet kun er lav lyd.",
+            "Andre versioner viser Audio_ModeSetting. Vælg Type → Mic, hvis listen står på SIP. Hvert Level kan have sin egen værdi. Notér niveau og værdi, før du bruger Set. Menupunktet Max findes kun på visse versioner.",
+            "Stop, når stemmen er tydelig uden forvrængning. Hvis problemet fortsætter, så send et billede af menuen og oplys, om du bruger den interne eller den eksterne mikrofon."
+          ],
+          "photos": [],
+          "links": [
+            "mic-gain",
+            "mic-volume",
+            "mic-cases"
+          ],
+          "warning": "255 er øverste værdi på en af de viste skalaer. Den er ikke en anbefaling til alle niveauer. Undgå ukendte teknikapps og ændringer af andre lydkanaler.",
+          "see": [
+            "mikrofon",
+            "lyd"
+          ]
+        },
+        "lyd": {
+          "title": "Lav lyd, lydspring og DSP",
+          "terms": "volumen lav lyd lydstyrke dsp dts forstærker bose jbl equalizer subwoofer bas højttalere balance fader mtk amp",
+          "intro": "Sammenlign FM, musik fra telefonen og et opkald. Hvis kun én kilde er svag, starter du med den kildes lydstyrke.",
+          "steps": [
+            "Start lavt. Kontrollér Mute og telefonens medielyd. Ved en skærm, der beholder originalradioen, skal den oprindelige lydkilde ofte stå på AUX. Følg bilens egen løsning.",
+            "Åbn Sound, Equalizer eller DSP. Notér de gamle værdier. Sæt balance og fader i midten, og vælg en neutral lydprofil. Kontrollér en højttaler ad gangen ved lav lydstyrke.",
+            "Vælg lytteposition. På den engelske Standard ses 32 EQ-bånd, på PLUS ses 36 samt DTS. Justér forsigtigt og sammenlign med Standard i equalizeren. Lad delefiltre, kanalantal og forstærkeropsætning stå, hvis højttalernes data er ukendte.",
+            "Springer lydstyrken pludseligt omkring trin 18–20? Filmen viser en midlertidig ændring på en bestemt MTK-enhed. Notér de to trin, lydkilden og om fejlen vender tilbage efter en almindelig genstart.",
+            "Mangler der fortsat lyd, fx fra en original BOSE- eller JBL-forstærker, skal du få adapter, optisk forbindelse og aktivering kontrolleret. På bagsidetegningen med optiske stik gælder de kun M700S og M800S."
+          ],
+          "photos": [
+            "rca"
+          ],
+          "links": [
+            "low"
+          ],
+          "warning": "Brug ikke en tilfældig teknikapp til at skrue alle niveauer op. Sæt lydstyrken ned inden skift mellem kilder og stop ved forvrængning.",
+          "see": [
+            "mic-niveau",
+            "rca"
+          ]
+        },
+        "rca": {
+          "title": "Læs mærkerne på RCA-kablet",
+          "terms": "rca aux r in l in line out sub woofer amp cont audio out video udgang cvbs key1 key2",
+          "intro": "Brug navnene på dit kabel. Numrene nedenfor gælder kun for billedet med ti mærker.",
+          "steps": [
+            "1 er MIC. 2 er CVBS-IN-1 til et videosignal. 3 er VIDEO OUT, der sender et billede videre til en kompatibel skærm. 4 er VIDEO IN på denne variant. Bakkameraet kan have en helt separat indgang.",
+            "5 er SUB WOOFER til en passende subwooferforstærker. 6 er AMP CONT, et styresignal til en forstærker. Det kan ikke bruges til at forsyne et kamera.",
+            "7 og 8 er AUX R IN og AUX L IN til lyd ind fra en anden enhed. 9 og 10 er AUDIO OUT R og AUDIO OUT L til en ekstern lydindgang. R er højre og L er venstre.",
+            "På det andet billede følger antenner til Wi-Fi og Bluetooth med det separate kamerakabel. Tjek denne forbindelse, hvis rækkevidden er kort. Videoudgang og eventuel HDMI afhænger af modellen."
+          ],
+          "photos": [
+            "rca",
+            "rca-wifi"
+          ],
+          "links": [],
+          "warning": "På XBO-manualens side 13 kaldes nr. 4 VIDEO OUT. Sammenlign derfor hele kabelsættet. Brug kun en bekræftet kameraindgang til bakkameraet.",
+          "see": [
+            "bakkamera",
+            "mikrofon",
+            "wifi"
+          ]
+        }
+      }
+    },
+    "apps": {
+      "title": "Telefon, GPS og apps",
+      "icon": "phone",
+      "entries": {
+        "mobil": {
+          "title": "Par telefonen og vælg CarPlay eller Android Auto",
+          "terms": "zlink zlink5 tlink5 t-link carlink 2.0 car link easyconnection androidauto apple car play iphone bluetooth bt musik telefonbog kontakter usb hotspot",
+          "intro": "Se efter Car Link, Car Link 2.0, ZLINK eller Tlink5 i radioens appliste. Tjek på din ordre, om telefonfunktionen er inkluderet, trådløs eller kræver en separat adapter.",
+          "steps": [
+            "Parkér bilen og lås telefonen op. Skal radioen først aktiveres eller hente en app, kan du dele mobilens internet via et Wi-Fi-hotspot. Almindelig trådløs CarPlay eller Android Auto kræver ikke i sig selv internetdeling.",
+            "Åbn Bluetooth, BT eller Qualcomm BT på radioen. Vælg radioens navn på mobilen. Sammenlign og godkend den viste kode. I Standard-manualen bruges 0000, hvis enheden beder om en fast kode.",
+            "Giv adgang til kontakter, hvis du vil se telefonbogen og opkaldslisten. Vælg BT Music til musik over Bluetooth. Hvis telefonbogen er tom, skal du kontrollere tilladelsen på telefonen og synkronisere igen.",
+            "iPhone. Aktivér Siri, Bluetooth og Wi-Fi. Åbn Car Link eller den tilsvarende app på radioen, og godkend CarPlay. Vælg bilen under Indstillinger → Generelt → CarPlay. Brug stemmeknappen på rattet, hvis den understøttes.",
+            "Android. Standard- og PLUS-eksemplerne bruger et USB-datakabel til Car Link. Godkend beskederne på mobilen. Til en trådløs version skal Bluetooth, Wi-Fi og placering være slået til. Par via Bluetooth, og følg skærmen.",
+            "Oplader telefonen kun? Prøv den mærkede dataport med et kort, kendt datakabel. Frakobl andre telefoner, og slå internetdeling fra, hvis den optager Wi-Fi-forbindelsen. Genstart begge enheder, og prøv igen."
+          ],
+          "photos": [],
+          "links": [
+            "apple",
+            "android"
+          ],
+          "warning": "",
+          "see": [
+            "wifi",
+            "mikrofon"
+          ]
+        },
+        "navigation": {
+          "title": "Vælg GPS-app og hent kort til turen",
+          "terms": "gps navigation sygic google maps navitel yandex navi offline autocamper caravan truck wifi",
+          "intro": "Vælg app efter køretøj og telefon. En GPS-position og internetadgang er to forskellige ting. Et hentet kort kan bruges uden mobildata, når appen understøtter det.",
+          "steps": [
+            "Tjek GPS-antennen udendørs. Åbn den valgte app, giv den nødvendig adgang til placering og vent på den første position. Kontrollér, at startpunktet er rigtigt.",
+            "Vælg den installerede navigationsapp under Navigation eller Navi app i radioens indstillinger, hvis menuen findes. Manualerne nævner bl.a. iGO, Navitel, Yandex og Google Maps. Dækning og licens varierer.",
+            "Google Maps. Forbind til Wi-Fi, tryk på profilbilledet, vælg Offlinekort → Vælg dit eget kort, og hent hele ruten. Opdatér før afrejse. Aktuel trafik og alternative ruter kan kræve internet.",
+            "Autocamper. På en kompatibel telefon kan Sygic Truck & Caravan bruge højde, længde, bredde og vægt fra din køretøjsprofil. Kontrollér profilen efter ændringer, og følg altid lokal skiltning.",
+            "Brug Android Auto eller CarPlay, hvis radioen og Sygic-licensen understøtter det. Sygic understøtter ikke Truck & Caravan installeret direkte på en Android-bilradio. Se aktuel pris og funktioner i appen."
+          ],
+          "photos": [],
+          "links": [
+            "maps",
+            "sygic",
+            "sygic-link"
+          ],
+          "warning": "",
+          "see": [
+            "igo",
+            "wifi",
+            "mobil"
+          ]
+        },
+        "igo": {
+          "title": "Opdatér iGO-kort via USB",
+          "terms": "igo gps europa 2024 2025 map content maps here kort opdater kortfiler",
+          "intro": "Brug kun kort, der matcher din iGO-version og din licens. Mappen er mærket Europa 2024/25. Kontrollér år og udgave på selve filerne, da nogle er ældre.",
+          "steps": [
+            "Åbn iGO på radioen, og notér version og eksisterende kort under Om eller Kort. Kontrollér lagerpladsen. Luk appen, og tag en sikkerhedskopi af den eksisterende kortmappe.",
+            "Åbn AZOMs mappe på computeren. Vælg map, find det ønskede land, og hent alle tilhørende filer til samme kortudgave. Pak en eventuel ZIP-fil ud, før du kopierer filerne til et USB-medie.",
+            "Sæt mediet i radioens dataport. Åbn FileManager, vælg USB, og find den eksisterende iGO-mappe i intern lagring. Kopiér landets kortfiler til iGO → Content → MAP. Bevar de eksisterende mappenavne.",
+            "Mapper som building, poi og phoneme bruges til andre data. Bland dem ikke med kortfilerne. Udskift ikke licensfiler. Hvis stien mangler eller er skrivebeskyttet, skal du stoppe og spørge AZOM.",
+            "Genstart iGO. Kontrollér kortversionen og prøv en rute i det nye område. Hvis landet mangler, skal du kontrollere filerne og licensen og eventuelt gendanne sikkerhedskopien."
+          ],
+          "photos": [],
+          "links": [
+            "igo"
+          ],
+          "warning": "",
+          "see": [
+            "navigation"
+          ]
+        },
+        "obd": {
+          "title": "Forbind en OBD2-adapter med Torque",
+          "terms": "obd obd2 obdii obd ii torque lite elm327 bluetooth pin 1234 diagnose",
+          "intro": "Brug en kompatibel Bluetooth-adapter og en app, der understøtter bilen. Sørg for, at adapteren ikke er i vejen for pedaler eller fører.",
+          "steps": [
+            "Find bilens diagnosestik i instruktionsbogen. Tilslut adapteren efter dens vejledning, og sæt tændingen i den foreskrevne position med bilen parkeret.",
+            "Åbn radioens Bluetooth-app → Indstillinger → Password eller PIN. Hvis adapterens egen kode er 1234, skal radioens OBD-indstilling også være 1234. Andre adaptere kan have en anden kode.",
+            "Søg efter adapterens navn, og godkend parringen. Åbn Torque Lite fra Google Play. Vælg Bluetooth som forbindelsestype, og vælg din adapter i appens indstillinger.",
+            "Kontrollér både forbindelse til adapteren og forbindelse til bilens styreenhed. Hvis den første virker, men den næste fejler, skal du kontrollere tænding og bilens kompatibilitet."
+          ],
+          "photos": [],
+          "links": [
+            "torque"
+          ],
+          "warning": "Brug aflæsning til fejlsøgning. Slet ikke fejlkoder eller advarsler for at få en lampe til at gå ud. Følg anvisningen om at tage adapteren ud efter brug.",
+          "see": [
+            "mobil"
+          ]
+        },
+        "tpms": {
+          "title": "Tilslut dæktryksmåler og fire sensorer",
+          "terms": "tpms dæktryk hjul sensor t602 u06 apk usb app pressure tyre luft",
+          "intro": "Find modelnummeret på USB-modtageren, før du vælger app. AZOMs mappe har flere APK-filer. Navnet USB_TPMS i manualen er ikke nok til at vælge mellem dem.",
+          "steps": [
+            "Kontrollér sættets indhold. Det viste sæt har en USB-modtager og fire interne eller eksterne sensorer. Lad et dækværksted montere interne sensorer og afbalancere hjulene.",
+            "Få den præcise fil til modtageren bekræftet. Hvis sættet kræver en APK-fil, skal du hente netop den fil på en computer og overføre den til et USB-medie. Åbn FileManager på radioen, vælg USB, og åbn filen. Afbryd ved en sikkerhedsadvarsel.",
+            "Tilslut modtageren til en USB-port. Godkend kun det kendte tilbehør. Den viste manual anbefaler mindst 60 cm til udstyr, der kan forstyrre modtageren. Fastgør den, så den ikke kan rasle eller komme i klemme.",
+            "Match markeringerne til hvert hjul, fx venstre forhjul. Sensorerne i dette sæt er normalt parret på forhånd. Ved udskiftning vælges det rigtige hjul i appens indlæring, ét ad gangen. Følg sættets tidsfrist og fremgangsmåde.",
+            "Kontrollér de fire værdier med en egnet trykmåler og bilens mærkat for kolde dæk. Vælg korrekte enheder og alarmgrænser. Ved eksterne sensorer skal ventilerne også kontrolleres for utæthed."
+          ],
+          "photos": [],
+          "links": [
+            "tpms-pdf",
+            "tpms",
+            "apps"
+          ],
+          "warning": "Brug bilens foreskrevne dæktryk. Standardtal i en app passer ikke nødvendigvis til din bil. Stop sikkert ved en alarm, og kontrollér dækket.",
+          "see": [
+            "wifi"
+          ]
+        }
+      }
+    },
+    "system": {
+      "title": "Skærm og system",
+      "icon": "settings",
+      "entries": {
+        "pin": {
+          "title": "Find koden til den rigtige menu",
+          "terms": "pinkode pinkoder pin koder kode factory settings 3368 8888 0000 00000 000000 7890 1314 5678 1234 1617 16176699 123456 888888 developer options udviklerindstillinger password",
+          "intro": "Der er forskellige koder til fabriksmenuen, Bluetooth og udviklerindstillinger. Begynd med radioens model, softwareversion og navnet øverst i menuen.",
+          "steps": [
+            "Tag et foto af Settings → About device eller System info og af selve kodefeltet. Skjul serienummer, kontonavn og andre personlige oplysninger. Brug kun den kode, der er oplyst til din egen enhed og funktion.",
+            "Standard 2.0 viser 3368 til Home Launcher Selection og 8888 til visse bilindstillinger. PLUS viser 3368 til Factory → Car Model. XBO-eksemplet med Back MIC bruger 3368. TS1-eksemplet med valg af mikrofon bruger 123456.",
+            "I de viste CAN-menuer findes bl.a. 8888 og 000000. AZOMs øvrige varianter nævner 0000, 00000, 7890, 1314, 5678, 1234 og 1617. I XBO-filmen om RDS bruges 16176699. Fire, fem og seks nuller er forskellige koder.",
+            "Developer options er en separat menu. AZOM beskriver varianter med 000000, 888888 eller 7890. Enkelte enheder beder i stedet om det aktuelle klokkeslæt på radioens skærm, mens Wi-Fi er tilsluttet.",
+            "Bluetooth og OBD2 følger tilbehørets egen kode. Hvis koden ikke passer, skal du stoppe og sende AZOM et foto af menuen sammen med modelbetegnelsen."
+          ],
+          "photos": [
+            "factory"
+          ],
+          "links": [
+            "billeder"
+          ],
+          "warning": "Koderne er eksempler på menuer, du skal genkende. Prøv dem ikke én efter én. Du behøver normalt ingen udviklerindstillinger for at montere en radio.",
+          "see": [
+            "can",
+            "fm",
+            "mikrofon"
+          ]
+        },
+        "ur": {
+          "title": "Ret klokkeslæt, tidszone og sprog",
+          "terms": "klokke ur tid time dato sommertid københavn cet cest central europæisk sprog dansk language input",
+          "intro": "Hvis tiden er præcis én time forkert, er tidszonen ofte et bedre sted at begynde end selve klokkeslættet.",
+          "steps": [
+            "Tilslut radioen til Wi-Fi, fx via telefonens hotspot. Åbn Settings → System → Date & time eller Tid og dato. Slå automatisk dato og tid til, hvis det er muligt.",
+            "Vælg København eller Europe/Copenhagen for dansk tid med automatisk skift mellem sommer- og vintertid. Hvis menuen bruger områdenavne, vælg centraleuropæisk tid.",
+            "Kontrollér både dato og klokkeslæt efter en genstart. Mister radioen samtidig stationer, skal strømstyring og hukommelse kontrolleres.",
+            "Sprog findes typisk under Settings → User → Language and Input → Languages. Tilføj Dansk, hvis det findes, og træk det øverst. Nogle bilmenuer kan fortsat være på engelsk."
+          ],
+          "photos": [],
+          "links": [
+            "ur"
+          ],
+          "warning": "",
+          "see": [
+            "wifi",
+            "batteri"
+          ]
+        },
+        "tema": {
+          "title": "Genveje, temaer, RGB og delt skærm",
+          "terms": "themes launcher ikoner baggrund layout home launcher selection lantern settings lys tapet split screen multi window rgb",
+          "intro": "Begynd på startskærmen. Menuer, temaer og knaplys varierer med radio og software.",
+          "steps": [
+            "Fjern eventuel transportfolie. Tryk én gang for at åbne en app. Hold et ikon nede i cirka to sekunder for at flytte eller erstatte genvejen. Hold et tomt felt nede for at vælge baggrund.",
+            "Se efter appen Themes. På enkelte versioner vælges startskærm under Factory → Home Launcher Selection. Tag først et foto af den nuværende visning. Antallet af temaer afhænger af radioen.",
+            "Knaplys kan hedde Generelt → Belysning eller General → Lantern settings. Vælg farve, hvis funktionen findes. PLUS-manualen angiver, at PRO PLUS er undtaget fra RGB.",
+            "Åbn appoversigten, vælg delt skærm ved den første app, og vælg derefter en anden kompatibel app. På Standard 2.0 afsluttes visningen ved at trække skillelinjen helt til højre."
+          ],
+          "photos": [],
+          "links": [],
+          "warning": "Er det kun kamerabilledet, som er delt i flere ens felter, skal du i stedet kontrollere videoformatet.",
+          "see": [
+            "signal",
+            "pin"
+          ]
+        },
+        "medier": {
+          "title": "Afspil musik og video fra USB eller SD",
+          "terms": "fil afspilning video musik sd kort usb flash bluetooth bt music media hdmi",
+          "intro": "Afprøv ét medie og én lydkilde ad gangen. Adgang til SD-kort, videoudgang og HDMI afhænger af modellen.",
+          "steps": [
+            "Brug et USB-medie eller SD-kort med en fil, du ved radioen understøtter. Tilslut det til en passende dataport eller kortlæser. Åbn Music eller Video, og vælg det rigtige drev og den rigtige mappe.",
+            "Brug afspil, pause, næste nummer og mappelisten til at teste lyden. Hvis drevet er synligt, men listen er tom, skal du kontrollere filformatet og prøve en enkelt fil fra en anden mappe.",
+            "Til trådløs musik vælger du BT Music efter parring og starter afspilning på telefonen. Kontrollér både medielyd på telefonen og lydniveau på radioen.",
+            "Brug kun en dokumenteret videoudgang til en ekstra skærm. Stop afspilningen før du fjerner mediet."
+          ],
+          "photos": [],
+          "links": [],
+          "warning": "Se kun video med bilen parkeret og parkeringsbremsen aktiveret. Bevar spærringen for video under kørsel.",
+          "see": [
+            "mobil",
+            "rca"
+          ]
+        },
+        "koeling": {
+          "title": "Opstart, touchskærm og køling",
+          "terms": "blæser fan settings always run amp varme køling display touch reset rst knapper sikring power",
+          "intro": "Giv radioen tid til den første opstart. I kulde kan skærmen reagere langsommere. Kontrollér, at ventilationsåbningerne bagtil er fri.",
+          "steps": [
+            "Kontrollér først tændingen. Er skærmen fortsat helt sort, skal en montør kontrollere hovedstik, stel og sikring. Brug kun den foreskrevne sikringsværdi. De 15 A i én manual er et eksempel.",
+            "Frontknapperne kan bruges til tænd/sluk, hjem, tilbage og lydstyrke. Brug en finger på skærmen. Ved rengøring bruges en blød klud og et egnet middel på kluden.",
+            "PLUS. Hvor menuen findes, viser manualen Settings → General → Fan settings → Always run for konstant køling under drift.",
+            "Standard 2.0. PDF-side 4 viser Enhed → Lyd → AMP på den viste model. Brug kun det valg, hvis din manual bekræfter funktionen. AMP kan have en anden betydning på andre radioer."
+          ],
+          "photos": [],
+          "links": [
+            "se"
+          ],
+          "warning": "Ved usædvanlig varme, lugt, røg eller gentagne sikringsfejl skal du slukke og stoppe brugen. Lad et værksted undersøge installationen.",
+          "see": [
+            "batteri",
+            "nulstil"
+          ]
+        },
+        "nulstil": {
+          "title": "Genstart eller nulstil radioen",
+          "terms": "factory reset fabriksindstillinger reset options erase all data slet data reset car genstart",
+          "intro": "Prøv først en almindelig genstart efter radioens vejledning. En fabriksnulstilling sletter indhold og kan kræve ny opsætning af bilfunktionerne.",
+          "steps": [
+            "Notér fejlen og hvad der udløser den. Kontakt AZOM, før du nulstiller. Kontrollér, at du har adgang til konti, licenser og godkendte installationsfiler igen bagefter.",
+            "Gem dine egne filer. Fotografér CAN-profil, kameraformat, lyd, ratknapper og mikrofonvalg. Sørg for stabil strøm under hele processen.",
+            "Kun ved aftalt nulstilling. I den viste video åbnes CarSetting → Android Settings → Go to Settings → System → Reset options → Erase all data (factory reset).",
+            "RESET CAR fører videre til den sidste bekræftelse, ERASE EVERYTHING. Gå tilbage, hvis du vil bevare data. Hvis du har bekræftet sletningen, må strømmen ikke afbrydes under nulstillingen.",
+            "Når opstarten er færdig, skal du gendanne de bekræftede indstillinger og afprøve lyd, kamera, ratknapper, klima og slukning med bilen parkeret."
+          ],
+          "photos": [],
+          "links": [
+            "reset"
+          ],
+          "warning": "Factory Settings åbner en indstillingsmenu. Factory Reset sletter data. Brug aldrig nulstilling til at fjerne en fejl i bilens sikkerhedssystemer.",
+          "see": [
+            "pin",
+            "can",
+            "signal"
+          ]
+        }
+      }
+    },
+    "autocamper": {
+      "title": "XBO og autocamper",
+      "icon": "car",
+      "entries": {
+        "xbo": {
+          "title": "XBO med to, tre eller ét stort stik",
+          "terms": "xbo plus autocamper husbil fiat ducato citroen jumper peugeot boxer autohus power cable 1 3 hvid stik",
+          "intro": "Find bilens originale radiostik. XBO-manualens PDF-side 1–5 viser tre muligheder. Brug stikform og mærkning, da farverne kan variere.",
+          "steps": [
+            "To separate ISO-stik. Sammenlign med Power Cable-1. I det viste sæt passer de to stik i hovedkablets to blokke. Følg låsetapperne, og kontrollér, at ingen ben er bøjet.",
+            "Tre separate stik. De to mørke stik på billedet passer til samme kabel som ovenfor. Det lyse stik er til bilens ratbetjening i denne variant. Få KEY1, KEY2 og stel identificeret efter diagrammet, inden knapperne indlæres.",
+            "Ét stort multistik. Sammenlign med Power Cable-3. På den viste variant sidder den sorte CAN-boks på ledningsnettet, og den lille hvide forbindelse går til radioens bagside. Vælg derefter bilens korrekte CAN-profil.",
+            "Find bagsiden, der ligner din radio, i stikguiden eller på XBO-manualens PDF-side 6–9. Kontrollér kamera, antenner og eventuel mikrofon før montering af rammen."
+          ],
+          "photos": [
+            "xbo-tre",
+            "xbo-to",
+            "xbo-stor",
+            "xbo-can"
+          ],
+          "links": [
+            "xbo"
+          ],
+          "warning": "Følg anvisningen for bilens chassis og fabriksradio. Bodelens strøm kan være separat. Få forsyningen bekræftet, især ved ekstra batteri eller 24 V-anlæg.",
+          "see": [
+            "xbo-ramme",
+            "can-bil",
+            "rat"
+          ]
+        },
+        "xbo-ramme": {
+          "title": "Ramme og clips på Fiat Ducato",
+          "terms": "clips klips ramme montering skruer demontering curved fiat ducato citroen relay jumper peugeot boxer camper xbo 8mm",
+          "intro": "På mange XBO-sæt er Ducato-rammen monteret på forhånd. Sammenlign chassis og låsepunkter, før du vælger clips.",
+          "steps": [
+            "Kontrollér bilens afmonteringsvejledning. I filmen om Ducato, Relay og Boxer ses U-formede radionøgler omkring 01.00, originale stik og ramme omkring 02.40 og adaptere fra 04.20. Den viste bil er højrestyret.",
+            "Læg begge par clips ved siden af rammen. Match kun det ene par med indgrebet i bilens åbning. Sammenlign med billederne af par 1 og par 2 på XBO-manualens PDF-side 10–11.",
+            "Brug de medfølgende skruer til den korrekte ramme. Fotoet viser 8 mm længde og 3 mm bredde. Brug ikke længere skruer. I filmen vises radioens bagside fra ca. 10.00 og rammen fra 11.30.",
+            "Placér ledningerne fri af clips, varme og blæser. Kontrollér funktionerne med enheden forsvarligt understøttet. I filmen ses tilslutning fra ca. 13.50, skærmen på plads fra 16.30 og opstart fra 17.20.",
+            "Når alt virker, skal rammen gå på plads uden hårdt pres. Kontrollér hele kanten, at skærmen sidder fast, og at originale betjeningselementer kan bruges frit."
+          ],
+          "photos": [
+            "xbo-ramme",
+            "xbo-skruer",
+            "xbo-par1",
+            "xbo-par2"
+          ],
+          "links": [
+            "curved",
+            "xbo"
+          ],
+          "warning": "Filmen er et eksempel til sammenligning, også ved en buet Curved-skærm. Den bekræfter ikke, at rammen passer til din årgang.",
+          "see": [
+            "xbo",
+            "can-bil"
+          ]
+        },
+        "xbo-tur": {
+          "title": "Før første tur med autocamperen",
+          "terms": "autocamper camper test boligbatteri bodel bakkamera sygic caravan navigation xbo batteri",
+          "intro": "Lav en samlet prøve, mens autocamperen holder stille. Test både bilens funktioner og det ekstra udstyr i bodelen.",
+          "steps": [
+            "Start radioen, og prøv FM, DAB+, et håndfrit opkald og navigation. Kontrollér, at alle højttalere spiller. Ved manglende stationsnavne kan du kontrollere RDS.",
+            "Tjek om kameraet skifter korrekt til og fra bakgear. Ved trådløst sæt kontrolleres begge enheders statuslys og signalet ved radioen foran. Kontrollér billedretningen med et kendt, stillestående objekt.",
+            "Indtast køretøjets faktiske mål og vægt i en kompatibel autocamper-app. Hent kort til turen over Wi-Fi på forhånd, og kontrollér en rute uden dataforbindelse.",
+            "Sluk, lås bilen, og afvent bilens normale hviletid. Tjek, at udstyret ikke forbliver aktivt ved en fejl. Start igen, og kontrollér ur og gemte indstillinger."
+          ],
+          "photos": [],
+          "links": [
+            "xbo"
+          ],
+          "warning": "",
+          "see": [
+            "traadloest",
+            "navigation",
+            "batteri"
+          ]
+        }
+      }
+    }
+  }
+}

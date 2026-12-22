@@ -1,0 +1,109 @@
+.wrap.azl {
+    --ink: #1d2735;
+    --detail: #48566a;
+    --border: #d7dfe6;
+    --accent: #346d23;
+    --focus: #1959ae;
+    --gap: clamp(16px,2vw,26px);
+    max-width: 1230px;
+    margin: 22px 24px 44px 4px;
+    color: var(--ink);
+    font-size: 14px;
+    line-height: 1.55;
+}
+.azl *, .azl *::before, .azl *::after {box-sizing:border-box}
+.azl [hidden] {display:none!important}
+.azl :is(a,button,summary,input,select):focus-visible {outline:3px solid var(--focus);outline-offset:3px;box-shadow:none}
+.azl :is(h1,h2,h3,p,ul,li) {margin:0;padding:0;line-height:1.55}
+.azl :is(h1,h2,h3) {font-weight:650;letter-spacing:-.02em;color:inherit}
+.azl :is(h1,h2,h3,p,label,li,div) {overflow-wrap:anywhere}
+.azl h1 {font-size:clamp(25px,2vw + 7px,34px);line-height:1.22}
+.azl h2 {font-size:20px;line-height:1.35}
+.azl h3 {font-size:16px;margin-top:22px}
+.azl p {font-size:14px;color:var(--detail);margin-top:7px;max-width:72ch}
+.azl a {color:#185a81;text-decoration:underline;text-underline-offset:3px}
+.azl a:hover {color:#093d60}
+.azl .azl-note {font-size:13px;margin-top:14px}
+.azl .azl-top {display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:16px;padding:clamp(21px,3vw,34px);background:#212c3c;color:#fff;border-radius:14px 14px 0 0}
+.azl .azl-top p {color:#d8e0ec;margin-top:9px}
+.azl-kicker {display:flex;align-items:center;gap:9px;color:#c5e1a3;font-size:12px;letter-spacing:.13em;text-transform:uppercase;font-weight:650;margin-bottom:8px}
+.azl-flag {width:23px;height:16px;border-radius:2px;background:linear-gradient(90deg,transparent 7px,#fff 7px 10px,transparent 10px),linear-gradient(transparent 6.5px,#fff 6.5px 9.5px,transparent 9.5px),#c82742;flex:none}
+.azl .azl-nav {display:flex;align-items:center;flex-wrap:wrap;padding:6px clamp(15px,2vw,30px);gap:0 clamp(14px,2vw,28px);background:#fff;margin-bottom:var(--gap);border:1px solid var(--border);border-radius:0 0 14px 14px}
+.azl-nav a {display:inline-flex;align-items:center;min-height:40px;color:var(--ink);text-decoration:none;font-weight:600}
+.azl-nav a:hover {text-decoration:underline}
+#azl-dirty {margin-left:auto;color:#824705;font-weight:600;font-size:13px}
+.azl-layout {display:grid;grid-template-columns:minmax(0,1.8fr) minmax(308px,1fr);align-items:start;gap:var(--gap)}
+.azl :is(form,aside,fieldset,.azl-field) {min-width:0;margin:0;padding:0}
+.azl :is(section,[id]) {scroll-margin-top:90px}
+.azl .azl-panel {min-width:0;padding:clamp(19px,2.1vw,30px);border:1px solid var(--border);border-radius:13px;background:#fff;box-shadow:0 2px 6px #262f3e04;margin-bottom:var(--gap)}
+.azl-heading {display:flex;align-items:center;justify-content:space-between;gap:6px 12px;flex-wrap:wrap}
+.azl-badge {border-radius:30px;font-size:12px;padding:3px 10px;display:inline-flex;align-items:center;font-weight:600}
+.azl-badge.ok {background:#e8f4e3;color:#29551e}
+.azl-badge.review {background:#fff1d2;color:#78440c}
+.azl-badge.paused {background:#e7edf5;color:#354b68}
+.azl .azl-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-top:18px}
+.azl-wide {grid-column:1/-1}
+.azl-field label,.azl legend {display:block;margin-bottom:6px;font-weight:600;font-size:14px}
+.azl-field label span {font-weight:400;font-size:12px;color:#5a6775;margin-left:4px}
+.azl-field :is(input,select) {font-family:inherit;font-size:15px;line-height:1.4;margin:0;width:100%;max-width:none;min-height:43px;padding:8px 11px;border:1px solid #8896a6;box-shadow:none;border-radius:6px;background-color:white;color:var(--ink)}
+.azl-field select {padding-right:30px;text-overflow:ellipsis}
+.azl input:is([type=checkbox],[type=radio]) {flex:none;margin:3px 0 0}
+.azl .azl-actions {display:flex;gap:12px 18px;align-items:center;flex-wrap:wrap;margin-top:21px}
+.azl :is(.azl-primary,.azl-outline,.azl-link) {display:inline-flex;align-items:center;justify-content:center;gap:8px;cursor:pointer;min-height:43px;padding:8px 16px;border-radius:7px;border:1px solid transparent;line-height:1.4;text-decoration:none;font-family:inherit;font-size:14px;font-weight:600}
+.azl .azl-outline {background:white;color:#233848;border-color:#94a4b2}
+.azl .azl-outline:hover {background:#edf3f7;border-color:#66788c}
+.azl-top .azl-outline {background:transparent;color:#fff;border-color:#98a7bc}
+.azl-top .azl-outline:hover {background:#31415a;color:#fff}
+.azl .azl-top .azl-outline:focus-visible {outline-color:white}
+.azl .azl-primary {background:var(--accent);color:white}
+.azl .azl-primary:hover {background:#27531a}
+.azl .azl-primary:disabled {background:#e1e6e9;color:#526172;cursor:not-allowed}
+.azl .azl-link {background:none;padding:7px 1px;color:#903332;text-decoration:underline;text-underline-offset:4px}
+.azl-current,.azl-card {border-radius:9px;padding:16px 18px;margin:17px 0;background:#f3f6f9}
+.azl-current span,.azl-error {display:block;margin-top:5px}
+.azl-warning {color:#884907}
+.azl .azl-choice {display:flex;align-items:flex-start;gap:11px;padding:9px 0;cursor:pointer}
+.azl .azl-choice:has(:disabled) {color:#637386;cursor:default}
+.azl .azl-pdf {margin-top:15px;padding-top:14px;border-top:1px solid var(--border)}
+.azl .azl-pdf p {margin:0 0 0 27px;font-size:13px}
+.azl #azl-impact {margin:13px 0;font-weight:600;color:var(--ink)}
+.azl .azl-card {border-left:4px solid #71a243;margin-bottom:12px;padding:16px 18px}
+.azl-card strong {display:block;font-size:16px;margin-bottom:8px}
+#azl-lines {white-space:pre-line}
+#azl-mail {color:#295c21}
+.azl summary {cursor:pointer;font-weight:600;padding:7px 0}
+.azl #azl-checks ul {margin-top:16px}
+.azl #azl-checks li {padding:16px 0;border-top:1px solid var(--border);list-style:none}
+.azl #azl-checks h3 {margin-top:0;font-size:15px}
+.azl #azl-checks li:last-child {padding-bottom:0}
+.azl #azl-checks li p {font-size:13px;margin:6px 0}
+.azl #azl-checks li a {font-size:13px;font-weight:500;display:inline-flex;align-items:center;min-height:26px}
+#azl-shortcuts h2 {margin-bottom:10px}
+#azl-shortcuts a {display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 0;border-bottom:1px solid var(--border);text-decoration:none}
+#azl-shortcuts a:hover {text-decoration:underline}
+#azl-shortcuts a:last-child {border-bottom:0;padding-bottom:0}
+.azl .azl-banner {border-left:4px solid var(--accent);padding:14px 18px;margin:0 0 var(--gap);background:#fff}
+.azl .azl-bad {border-color:#b32d2e}
+.azl .azl-bad ul {margin-top:5px}
+.azl .azl-error,.azl .azl-bad {color:#902621}
+.azl [aria-invalid=true] {border-color:#b32d2e}
+@media (max-width:1080px) {
+    .azl-layout {grid-template-columns:minmax(0,1fr)}
+    .wrap.azl {margin-right:16px}
+    .azl #azl-checks li a {min-height:37px}
+}
+@media (max-width:782px) {
+    .wrap.azl {margin:12px 10px 24px 0}
+    .azl .azl-choice {padding:12px 0}
+    .azl input:is([type=checkbox],[type=radio]) {margin-top:0}
+    .azl .azl-pdf p {margin-left:36px}
+    .azl .azl-field :is(input,select) {font-size:16px;min-height:46px}
+    .azl :is(.azl-primary,.azl-outline) {min-height:45px}
+}
+@media (max-width:590px) {
+    .azl .azl-grid {grid-template-columns:minmax(0,1fr)}
+    .azl .azl-actions>* {width:100%}
+    .azl .azl-nav {font-size:13px;gap:0 14px}
+    #azl-dirty {margin:4px 0 6px;width:100%}
+    .azl .azl-panel {padding:18px 16px}
+}

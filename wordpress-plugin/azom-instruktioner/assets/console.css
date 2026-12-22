@@ -1,0 +1,279 @@
+/* Scoped to the guide dashboard. No remote fonts, frameworks, or shared admin overrides. */
+#azig-console {
+    --ink:#192733; --muted:#516170; --line:#dce3e8; --leaf:#296032; --mint:#e8f5e6;
+    --paper:#fff; --dark:#1e2c39; --gap:20px;
+    max-width:1420px; margin:22px 24px 36px 2px; color:var(--ink);
+    font:14px/1.53 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;
+    -webkit-font-smoothing:antialiased;
+}
+#azig-console *,#azig-console *::after,#azig-console *::before { box-sizing:border-box }
+#azig-console [hidden] { display:none !important }
+#azig-console :is(a,button,input,textarea,select,summary):focus-visible {
+    outline:3px solid #166dba; outline-offset:3px; box-shadow:none
+}
+#azig-console :is(h1,h2,h3,h4,p,ol,dl,dd) { margin:0; color:inherit; line-height:1.55; padding:0 }
+#azig-console :is(h1,h2,h3,h4) { font-weight:650; letter-spacing:-.025em; line-height:1.28; overflow-wrap:anywhere }
+#azig-console h1 { font-size:29px; display:block }
+#azig-console h2 { font-size:21px }
+#azig-console h3 { font-size:17px }
+#azig-console h4 { font-size:15px }
+#azig-console p { color:var(--muted); font-size:14px; margin:6px 0 14px; overflow-wrap:anywhere }
+#azig-console p:last-child { margin-bottom:0 }
+#azig-console :is(strong,b) { font-weight:625 }
+#azig-console a { color:#1e5c72; text-decoration:none }
+#azig-console a:hover { color:#154952; text-decoration:underline; text-underline-offset:3px }
+#azig-console small { display:block; font-size:12.5px; line-height:1.5; color:var(--muted); font-weight:400; margin-top:3px }
+#azig-console svg { flex:none; vertical-align:middle }
+#azig-console button { font:inherit; cursor:pointer }
+#azig-console .azic-btn {
+    display:inline-flex; align-items:center; justify-content:center; gap:7px; color:var(--ink);
+    background:white; border:1px solid #cbd6db; border-radius:8px; padding:9px 13px;
+    font-weight:600; font-size:13px; line-height:1.35; min-height:38px; text-decoration:none; text-align:center;
+}
+#azig-console .azic-btn:hover { background:#f0f5f7; border-color:#92a7b2; text-decoration:none; color:var(--ink) }
+#azig-console .azic-primary { background:var(--dark); border-color:var(--dark); color:white; padding-inline:17px }
+#azig-console .azic-primary:hover { background:#31475a; color:white; border-color:#31475a }
+#azig-console .azic-copy { min-width:38px; padding-inline:9px }
+#azig-console .azic-danger { color:#9b2428; border-color:#edb3b0 }
+#azig-console .azic-danger:hover { color:#8c2121; background:#fff3f2 }
+#azig-console button:disabled { opacity:.62; cursor:default }
+#azig-console .azic-header,#azig-console .azic-actions,#azig-console .azic-head,#azig-console .azic-tabs,
+#azig-console .azic-linkrow,#azig-console .azic-save,#azig-console .azic-pair,#azig-console .azic-footer,
+#azig-console .azic-action,#azig-console .azic-check,#azig-console .azic-switch,#azig-console .azic-topic-top,
+#azig-console .azic-tags,#azig-console .azic-pages,#azig-console .azic-filters,#azig-console .azic-confirm {
+    display:flex; align-items:center; gap:12px; min-width:0;
+}
+#azig-console .azic-tags,#azig-console .azic-actions,#azig-console .azic-confirm { flex-wrap:wrap; gap:7px }
+#azig-console .azic-header { gap:14px; margin-bottom:18px }
+#azig-console .azic-name>span { font-size:11px; font-weight:650; letter-spacing:.08em; color:#465765; text-transform:uppercase }
+#azig-console .azic-name b { color:#77905d; padding-inline:5px }
+#azig-console .azic-brand { display:grid; place-items:center; width:51px; height:51px; flex:none; border-radius:14px; background:var(--dark); color:#b5ed70 }
+#azig-console .azic-header>.azic-actions { margin-left:auto }
+#azig-console .azic-header .azic-chip::before { content:""; width:7px; height:7px; border-radius:50%; background:currentColor }
+#azig-console .azic-tabs { gap:4px; flex-wrap:wrap; border-bottom:1px solid #ced8de; margin-bottom:22px }
+#azig-console .azic-tabs a { text-decoration:none; color:#4b5c6e; display:flex; align-items:center; gap:7px; padding:11px 13px; border-bottom:3px solid transparent; font-size:14px; font-weight:550; margin-bottom:-1px }
+#azig-console .azic-tabs a:hover { background:#e6ebef; color:var(--ink) }
+#azig-console .azic-tabs a[aria-current] { border-color:#4c872b; font-weight:650; color:#254a24 }
+#azig-console .azic-tabs .dashicons { font-size:17px; width:17px; height:17px }
+#azig-console .azic-head { justify-content:space-between; margin-bottom:18px; flex-wrap:wrap }
+#azig-console .azic-head p { margin:4px 0 0 }
+#azig-console .azic-card {
+    display:block; min-width:0; border:1px solid var(--line); background:var(--paper); border-radius:14px;
+    padding:23px; margin-bottom:var(--gap); box-shadow:0 2px 3px #16283a04; scroll-margin-top:70px;
+}
+#azig-console .azic-card .azic-head h2 { font-size:18px }
+#azig-console .azic-split,#azig-console .azic-columns,#azig-console .azic-kpis { display:grid; gap:var(--gap); align-items:start; grid-template-columns:minmax(0,1.42fr) minmax(0,1fr) }
+#azig-console .azic-columns { grid-template-columns:repeat(2,minmax(0,1fr)); gap:0 var(--gap) }
+#azig-console :is(.azic-split,.azic-columns,.azic-kpis)>* { min-width:0 }
+#azig-console :is(.azic-split,.azic-columns,.azic-kpis)>.azic-card { align-self:stretch }
+#azig-console .azic-kpis { grid-template-columns:repeat(4,minmax(0,1fr)) }
+#azig-console .azic-kpi { color:var(--ink); padding:19px 20px; font-size:13.5px; font-weight:560 }
+#azig-console a.azic-kpi:hover { border-color:#9cabb4; box-shadow:0 5px 16px #1634480d; text-decoration:none }
+#azig-console .azic-kpi strong { display:block; font-size:31px; letter-spacing:-.045em; line-height:1.18; margin:9px 0 4px; font-weight:670; font-variant-numeric:tabular-nums }
+#azig-console .azic-box { display:inline-grid; place-items:center; width:40px; height:40px; border-radius:11px; flex:none; background:#eff3f5 }
+#azig-console .azic-kpi .azic-box { float:right; margin:0 0 6px 6px }
+#azig-console .azic-green,#azig-console .azic-ok { color:#245d27; background:var(--mint) }
+#azig-console .azic-violet { color:#5f43af; background:#f1edfc }
+#azig-console .azic-blue,#azig-console .azic-info { color:#1c5586; background:#e8f3fc }
+#azig-console .azic-amber,#azig-console .azic-inspect { color:#7f4706; background:#fff2d6 }
+#azig-console .azic-neutral,#azig-console .azic-unknown { color:#445562; background:#edf1f4 }
+#azig-console .azic-error { color:#9d2a2a; background:#ffedeb }
+#azig-console .azic-chip { display:inline-flex; align-items:center; padding:4px 9px; gap:7px; font-size:12px; line-height:1.4; font-weight:600; border-radius:8px; width:fit-content }
+#azig-console .azic-notice { margin:16px 0; padding:13px 15px; color:#205428; background:#e8f8e6; border:1px solid #a6d3a6; border-radius:9px; line-height:1.6 }
+#azig-console .azic-warning { color:#693907; background:#fff6e3; border-color:#ebd6ae }
+#azig-console .azic-command {
+    background:linear-gradient(100deg,#1d2937 8%,#263d42 100%); color:white; position:relative; padding:24px 28px;
+    display:grid; grid-template-columns:1fr minmax(250px,46%); align-items:center; gap:28px; border:none;
+}
+#azig-console .azic-command h2 { color:white }
+#azig-console .azic-command p { color:#d5e0e5; margin:6px 0 0 }
+#azig-console .azic-lookup { position:relative }
+#azig-console .azic-lookup label,#azig-console .azic-find { display:flex; align-items:center; gap:10px; padding:0 13px; min-height:46px; color:#46576c; background:white; border-radius:9px }
+#azig-console .azic-lookup label:focus-within,#azig-console .azic-find:focus-within { outline:3px solid #6fae47; outline-offset:2px }
+#azig-console .azic-lookup input,#azig-console .azic-find input { flex:1; min-width:0; width:100%; padding:0; border:none; outline:none; box-shadow:none; background:none; color:var(--ink); margin:0; font-size:14px }
+#azig-console input::placeholder { color:#5c6d7f; opacity:1 }
+#azig-console kbd { font-size:12px; padding:4px 8px; background:#f4f6f7; border:1px solid var(--line); border-radius:5px }
+#azic-results { position:absolute; top:calc(100% + 10px); width:100%; background:white; color:#1b2c38; border-radius:12px; border:1px solid #cdd8dd; padding:7px; box-shadow:0 14px 36px #14243422; z-index:20; max-height:min(398px,55vh); overflow:auto }
+#azic-results [role=option] { cursor:pointer; padding:11px; border-radius:8px; overflow-wrap:anywhere }
+#azic-results [aria-selected=true],#azic-results [role=option]:hover { background:#edf6e9 }
+#azig-console .azic-linkrow,#azig-console .azic-action,#azig-console .azic-pair,#azig-console .azic-check { justify-content:space-between; gap:13px; padding:12px 0; border-bottom:1px solid #e8edf0 }
+#azig-console :is(.azic-linkrow,.azic-action,.azic-pair,.azic-check):last-child { border-bottom:0; padding-bottom:1px }
+#azig-console .azic-linkrow>a { font-weight:550; overflow-wrap:anywhere }
+#azig-console .azic-linkrow svg { margin-left:6px }
+#azig-console .azic-copy svg { margin:0 }
+#azig-console a.azic-action,#azig-console a.azic-check { color:var(--ink); text-decoration:none }
+#azig-console .azic-action .dashicons { color:#61758a; flex:none }
+#azig-console .azic-action>span:nth-child(2),#azig-console .azic-check>span:nth-child(2) { flex:1; overflow-wrap:anywhere }
+#azig-console .azic-action:hover strong,#azig-console .azic-check:hover strong { text-decoration:underline; text-underline-offset:3px }
+#azig-console .azic-empty { padding:28px 20px; min-height:210px; text-align:center; display:flex; align-items:center; justify-content:center; flex-direction:column; background:#f6f8fa; border-radius:12px }
+#azig-console .azic-empty strong { margin-top:12px; font-size:16px }
+#azig-console .azic-empty p { max-width:420px; margin:7px auto 16px }
+#azig-console .azic-form { display:grid; gap:17px }
+#azig-console .azic-field { display:flex; flex-direction:column; gap:6px; min-width:0 }
+#azig-console .azic-field>label,#azig-console .azic-field>span { font-weight:600 }
+#azig-console .azic-field :is(input,textarea,select),#azig-console .azic-confirm input[type=text],#azig-console select {
+    border:1px solid #b7c5cf; border-radius:8px; background-color:white; color:var(--ink);
+    box-shadow:none; width:100%; min-height:42px; margin:0; max-width:100%; padding:9px 12px; font-size:14px; line-height:1.55;
+}
+#azig-console select,#azig-console .azic-field select { padding-right:34px; text-overflow:ellipsis }
+#azig-console select { width:auto }
+#azig-console .azic-field textarea { resize:vertical; line-height:1.65 }
+#azig-console .azic-field small { margin:0 }
+#azig-console .azic-switch { cursor:pointer; padding:16px 0; justify-content:space-between; border-bottom:1px solid var(--line) }
+#azig-console .azic-switch input {
+    appearance:none; -webkit-appearance:none; position:relative; margin:0; width:42px; height:24px;
+    flex-shrink:0; border:none; background:#697e8b; box-shadow:none; border-radius:24px;
+}
+#azig-console .azic-switch input::before { content:""; display:block; float:none; position:absolute; width:18px; height:18px; margin:0; top:3px; left:3px; background:white; border-radius:100% }
+#azig-console .azic-switch input:checked { background:#377334 }
+#azig-console .azic-switch input:checked::before { left:21px }
+#azig-console .azic-switch+.azic-field,#azig-console .azic-retention { display:flex; margin-top:17px }
+#azig-console .azic-retention { align-items:flex-start; line-height:1.5; gap:6px }
+#azig-console :is(.azic-retention,.azic-confirm) input[type=checkbox] { margin:3px 4px 0 0; flex-shrink:0 }
+#azig-console .azic-hero {
+    padding:25px 20px; margin-top:16px; border-radius:10px; color:white; background:#132132;
+    background-image:linear-gradient(100deg,#101d2aff 0%,#101d2aed 35%,#101d2a70),url("bilradio.webp");
+    background-size:cover; background-position:center; overflow-wrap:anywhere;
+}
+#azig-console .azic-hero small { color:#b9ee79; font-size:11px; font-weight:700; letter-spacing:.12em; text-transform:uppercase }
+#azig-console .azic-hero strong { display:block; color:white; margin:12px 0 6px; font-size:23px; text-transform:uppercase; line-height:1.25; letter-spacing:-.02em }
+#azig-console .azic-hero p { color:white; font-size:13px }
+#azig-console .azic-hero>div { background:white; padding:11px 12px; display:flex; align-items:center; justify-content:space-between; border-radius:7px; color:#4d6270; font-size:13px; gap:10px }
+#azig-console .azic-save { position:sticky; bottom:10px; z-index:5; justify-content:space-between; border-radius:12px; padding:14px 20px; box-shadow:0 6px 26px #14243418; border:1px solid #c9d6db; background:white; margin-bottom:var(--gap) }
+#azig-console .azic-save span { color:var(--muted); font-size:13px }
+#azig-console .azic-filters { flex-wrap:wrap; margin-bottom:18px; gap:12px }
+#azig-console .azic-filters .azic-find { flex:1; min-width:200px; min-height:42px; border:1px solid #b7c5cf }
+#azig-console .azic-found { color:var(--muted); font-size:13px }
+#azig-console .azic-table { max-width:100%; overflow-x:auto }
+#azig-console table { border-collapse:collapse; width:100%; font-size:13.5px; text-align:left }
+#azig-console table :is(th,td) { padding:14px 12px; border-bottom:1px solid #e6ecf0; line-height:1.45; overflow-wrap:anywhere }
+#azig-console table th { font-size:12px; font-weight:650; color:#465765; background:#f3f6f8 }
+#azig-console .azic-list table td:first-child { width:35% }
+#azig-console .azic-list table td:last-child { width:155px }
+#azig-console table .azic-title { font-weight:620; font-size:14px }
+#azig-console table tr:hover td { background:#f9fbfc }
+#azig-console .azic-pages { justify-content:center; padding-top:18px; gap:20px }
+#azig-console .azic-list-empty { text-align:center; padding:30px }
+#azig-console .azic-clear { background:none; border:none; text-decoration:underline; color:#245d27 }
+#azig-console .azic-topic-list { display:grid; gap:14px; grid-template-columns:repeat(3,minmax(0,1fr)) }
+#azig-console .azic-topic-list article { display:flex; flex-direction:column; border-radius:12px; padding:18px; border:1px solid var(--line) }
+#azig-console .azic-topic-top { align-items:flex-start }
+#azig-console .azic-topic-top img { padding:3px; border:1px solid var(--line); border-radius:8px; object-fit:contain; flex:none }
+#azig-console .azic-topic-top .azic-box { width:58px; height:58px }
+#azig-console .azic-topic-top small { margin:0 0 4px }
+#azig-console .azic-topic-top h3 { font-size:15px; font-weight:620; line-height:1.45; letter-spacing:0 }
+#azig-console .azic-topic-top h3 a { color:var(--ink) }
+#azig-console .azic-topic-list article>p { font-size:13px; margin:13px 0 }
+#azig-console .azic-topic-list .azic-actions { margin-top:auto; padding-top:17px }
+#azig-console .azic-gallery { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:9px; margin:14px 0 }
+#azig-console .azic-gallery img { border:1px solid var(--line); border-radius:8px; width:100%; height:86px; object-fit:contain }
+#azig-console .azic-expand { margin:18px 0 0; padding:15px 0 0; border-top:1px solid var(--line) }
+#azig-console .azic-expand:first-child { margin-top:0; padding-top:0; border:0 }
+#azig-console summary { cursor:pointer; font-weight:600; color:#255168; line-height:1.55 }
+#azig-console details[open] summary { margin-bottom:15px }
+#azig-console ol { padding-left:22px; margin-bottom:18px }
+#azig-console li { margin-bottom:12px }
+#azig-console .azic-history { display:grid; gap:4px; padding:17px 0; border-bottom:1px solid var(--line) }
+#azig-console .azic-history .azic-expand { padding:0; border:0; margin-top:6px }
+#azig-console .azic-history dt { font-weight:600 }
+#azig-console .azic-history dd { margin:0 0 14px; font-size:13px; overflow-wrap:anywhere }
+#azig-console .azic-confirm { margin-top:16px; gap:14px }
+#azig-console .azic-confirm input[type=text] { margin-top:5px }
+#azig-console .azic-check .azic-chip { min-width:105px; justify-content:center }
+#azig-console .azic-card h3+.azic-tags { margin-top:16px }
+#azig-console .azic-card .azic-tags+p { margin:13px 0 }
+#azig-console .azic-card .azic-linkrow+.azic-actions,#azig-console .azic-linkrow+.azic-btn { margin-top:15px }
+#azig-console .azic-card+section.azic-card { margin-top:0 }
+#azig-console>.azic-btn+.azic-head { margin:20px 0 }
+#azig-console .azic-chart label { display:flex; flex-wrap:wrap; gap:10px; align-items:center }
+#azig-console .azic-chart select { padding-top:6px; padding-bottom:6px; min-height:36px }
+#azig-console .azic-plot strong { font-size:27px; display:inline-block; margin-right:12px }
+#azig-console .azic-plot small { display:inline-block }
+#azig-console .azic-bars { display:flex; align-items:flex-end; background:repeating-linear-gradient(0deg,#e7eef1 0 1px,transparent 1px 25%); height:158px; border-bottom:1px solid #cbd9df; gap:clamp(1px,.18vw,4px); margin-top:12px }
+#azig-console .azic-bars span { flex:1; height:100%; display:flex; align-items:flex-end }
+#azig-console .azic-bars i { width:100%; background:#4a854e; border-radius:3px 3px 0 0 }
+#azig-console .azic-bars span:hover i { background:#193d32 }
+#azig-console .azic-chart-axis { display:flex; justify-content:space-between; font-size:12px; margin-top:8px; color:var(--muted) }
+#azig-console .azic-chart .azic-table { max-height:330px }
+#azig-console .azic-chart .azic-table table { min-width:590px }
+#azig-console .azic-chart table :is(th,td) { padding:8px 7px; font-size:12px }
+#azig-console .azic-chart .azic-table th:first-child { min-width:92px }
+#azig-console .azic-footer { justify-content:space-between; border-top:1px solid var(--line); font-size:12.5px; padding:17px 0; color:var(--muted); flex-wrap:wrap }
+#azig-console .azic-toast:not(:empty) { position:fixed; bottom:22px; right:22px; background:#19303b; color:white; padding:14px 20px; border-radius:9px; z-index:10001; max-width:min(390px,85vw); box-shadow:0 8px 28px #14243426 }
+#azig-console dialog { width:min(660px,94vw); max-width:94vw; max-height:86vh; border:none; border-radius:16px; box-shadow:0 20px 64px #16283a36; padding:0; color:var(--ink); overflow:auto }
+#azig-console dialog::backdrop { background:#10212fb3 }
+#azig-console dialog header { position:sticky; top:0; padding:15px 22px; display:flex; gap:12px; align-items:center; justify-content:space-between; background:#f1f5f7; font-weight:600 }
+#azig-console dialog>div { padding:23px; overflow-wrap:anywhere }
+#azig-console dialog h3 { font-size:21px }
+#azig-console dialog [data-tip]:not(:empty) { padding:14px; border-radius:8px; background:var(--mint); color:#245d27 }
+@media(max-width:1250px) {
+    #azig-console { --gap:15px; margin-right:18px }
+    #azig-console .azic-tabs a { padding-inline:9px; font-size:13px }
+    #azig-console .azic-card { padding:18px }
+    #azig-console .azic-topic-list { grid-template-columns:repeat(2,minmax(0,1fr)) }
+}
+@media(max-width:1100px) {
+    #azig-console .azic-tabs .dashicons { display:none }
+    #azig-console .azic-kpis { grid-template-columns:repeat(2,minmax(0,1fr)); gap:0 var(--gap) }
+    #azig-console .azic-split { grid-template-columns:1fr; gap:0 }
+    #azig-console .azic-command { grid-template-columns:1fr 1fr; gap:15px }
+}
+@media(max-width:782px) {
+    #azig-console { margin:16px 10px 24px 0; --gap:14px }
+    #azig-console .azic-header { gap:10px; flex-wrap:wrap }
+    #azig-console h1 { font-size:24px }
+    #azig-console .azic-brand { width:44px; height:44px }
+    #azig-console .azic-command,#azig-console .azic-topic-list,#azig-console .azic-columns { grid-template-columns:minmax(0,1fr) }
+    #azig-console .azic-tabs { display:grid; grid-template-columns:repeat(4,1fr); gap:5px; border:0 }
+    #azig-console .azic-tabs a { padding:10px 3px; justify-content:center; border-radius:7px; border:1px solid #d1dce1; background:#fff; margin:0; font-size:13px }
+    #azig-console .azic-tabs a[aria-current] { border-color:#376524; color:white; background:#305a2d }
+    #azig-console .azic-list .azic-table { overflow:visible }
+    #azig-console .azic-list :is(table,tbody) { display:block }
+    #azig-console .azic-list thead { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%) }
+    #azig-console .azic-list table tr { display:grid; grid-template-columns:minmax(0,1fr); gap:5px; border-top:1px solid var(--line); padding:15px 0 }
+    #azig-console .azic-list table tr td { padding:0; border:none; display:block; width:auto }
+    #azig-console .azic-list table tr td:is(:first-child,:last-child) { width:auto }
+    #azig-console .azic-list tr td:last-child { padding-top:7px }
+    #azig-console .azic-filters { flex-wrap:wrap }
+    #azig-console .azic-filters :is(.azic-find,select) { width:100%; min-width:0; flex:auto }
+    #azig-console .azic-field :is(input,textarea,select),#azig-console .azic-lookup input,#azig-console .azic-find input { font-size:16px }
+    #azig-console .azic-btn { min-height:43px; padding-inline:12px }
+    #azig-console .azic-save { flex-wrap:wrap; bottom:4px; padding:12px }
+    #azig-console .azic-save span { display:none }
+    #azig-console .azic-history input[type=checkbox],#azig-console .azic-retention input { min-width:20px }
+    #azig-console .azic-check { align-items:flex-start }
+    #azig-console .azic-check .azic-chip { min-width:0; font-size:11px }
+    #azig-console .azic-check svg { display:none }
+    #azig-console :is(.azic-switch,.azic-field,.azic-check) { scroll-margin-top:70px }
+    #azig-console .azic-switch input { min-width:42px }
+}
+@media(max-width:560px) {
+    #azig-console .azic-header>.azic-actions { margin-left:0 }
+    #azig-console .azic-header .azic-chip { margin-left:auto }
+    #azig-console .azic-card { padding:16px }
+    #azig-console .azic-kpis { gap:0 10px }
+    #azig-console .azic-kpi { padding:13px; font-size:13px }
+    #azig-console .azic-kpi .azic-box { display:none }
+    #azig-console .azic-kpi strong { font-size:27px }
+    #azig-console .azic-kpi small { font-size:12px }
+    #azig-console .azic-tabs a { font-size:12px }
+    #azig-console .azic-pages { gap:9px }
+    #azig-console .azic-pages button { padding:8px }
+    #azig-console kbd { display:none }
+    #azig-console .azic-lookup input::placeholder { font-size:13px }
+    #azig-console #azic-feedback table :is(th,td) { padding:10px 4px; font-size:12px }
+    #azig-console #azic-feedback table th:first-child { width:40% }
+}
+@media(max-width:388px) {
+    #azig-console .azic-tabs { grid-template-columns:repeat(3,minmax(0,1fr)) }
+    #azig-console .azic-check { flex-direction:column; gap:5px }
+    #azig-console .azic-card { padding:13px }
+    #azig-console .azic-topic-list article { padding:13px }
+    #azig-console .azic-pages { flex-wrap:wrap }
+    #azig-console .azic-kpi strong { font-size:23px }
+}
+@media(forced-colors:active) {
+    #azig-console .azic-switch input { appearance:auto }
+    #azig-console .azic-switch input::before { display:none }
+    #azig-console .azic-bars i { background:CanvasText }
+}

@@ -1,0 +1,177 @@
+.azp .azp-title .azp-sub { display: block; font-family: Poppins, sans-serif; text-transform: none; letter-spacing: normal }
+.azp .azdk-product-intro { padding: 18px 22px; background: #f3f6f7; border-left: 3px solid #78a946; margin: 0 0 24px; color: #233242; font: 400 15px/1.76 Poppins,sans-serif }
+.azp .azdk-product-intro p { margin: 0 0 8px; color: inherit; max-width: 82ch; font: inherit }
+.azp .azdk-product-intro a { font-size: 14px; color: #376d20; font-weight: 600 }
+.category-hero .archive-title-1.azdk-archive-title { font-size: clamp(24px, 3.2vw, 46px); line-height: 1.18; overflow-wrap: anywhere; text-wrap: balance }
+.category-hero .azdk-archive-title span { white-space: nowrap; font-size: .73em }
+.category-hero .azdk-archive-intro a { color: inherit; text-decoration: underline; text-underline-offset: .17em; font-weight: 600 }
+.azdk-tip { background: white; padding: 26px 0 54px; text-align: left; font: 400 15px/1.76 Poppins,sans-serif; color: #243040 }
+.azdk-tip > div { background: #f3f6f7; padding: 30px 36px; border-left: 4px solid #78a946; width: min(1180px, calc(100% - 60px)); margin-inline: auto }
+.azdk-tip h2 { font: 600 23px/1.4 Oswald,sans-serif; color: #1c2633; margin: 0 0 12px }
+.azdk-tip p { font: inherit; color: inherit; margin: 0 0 10px; max-width: 89ch }
+.azdk-delivery { padding-top: 186px }
+.azdk-delivery > div { max-width: 860px }
+.azdk-delivery h1 { font: 600 clamp(28px, 4vw, 40px)/1.2 Oswald,sans-serif; margin: 0 0 18px; color: #1c2633; overflow-wrap: anywhere }
+.azdk-delivery h2 { margin-top: 26px }
+.azdk-delivery a, .azdk-tip a { color: #376d20; font-weight: 600; text-decoration: underline; text-underline-offset: .17em }
+.azdk-about .intro_header_about {
+    height: auto; margin: 0 auto; padding: 192px 0 55px; background-size: cover;
+    background-color: #1c2736; box-shadow: inset 0 0 0 1200px rgb(22 32 47 / 58%);
+}
+.azdk-about .intro_header_about .intro-content { margin: 0 auto; width: min(94%, 960px) }
+.azdk-about .intro_header_about .intro-text { margin: 0 auto; width: 100% }
+.azdk-about h1.heading-jumbo-2 { color: white; margin: 0 0 12px; font-size: clamp(30px, 4vw, 48px); line-height: 1.2; text-wrap: balance }
+.azdk-about .intro_header_about .below-title-paragraph { color: white; opacity: 1; text-wrap: balance }
+.azdk-about :is(.c08_paragraph_01,.c07_paragraph,.c07_title,.c07_h4_under) { color: #43516b; opacity: 1 }
+.azdk-about :is(.c01,.con-01) { background-color: #1c2736; background-size: cover; box-shadow: inset 0 0 0 1200px rgb(22 32 47 / 52%) }
+.azdk-about :is(.c01_paragraph,.c01_paragraph_02,.con01_para_2,.con_para_1) { color: white; opacity: 1; text-wrap: pretty; overflow-wrap: anywhere }
+.azdk-about .c08_title_01 { color: #486c2b }
+.azdk-about .c08_container01:not(:has(.c08_lottie_wrap :is(svg,canvas))) .c08_lottie_wrap { display: none }
+.azdk-about .c08_container01:not(:has(.c08_lottie_wrap :is(svg,canvas))) .c08_text02 { width: 100%; max-width: 720px; margin: 0 auto; padding: 0 }
+.azdk-about .c08_text02 .c08_paragraph_01 { margin-inline: 0; max-width: 720px }
+.azdk-about :is(.c07_paragraph,.c01_block_2) a { color: inherit; text-decoration: underline; text-underline-offset: .17em }
+.azdk-about .c07_h4_under { margin-top: 10px }
+.azdk-about :is(.c08_text02,.c07_block,.c07_column,.c07_paragraph,.con-01_block,.con01_block-2,.c01_block,.c01_block_2) { opacity: 1 !important }
+#azc-form-heading, #azc-faq-heading { scroll-margin-block-start: 160px }
+.azdk-pages { display: grid; width: 100%; gap: 8px; padding: 22px 10px 0; justify-items: center; color: #43516b; font: 500 13px/1.5 Poppins, sans-serif }
+.azdk-pages > div { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 5px }
+.azdk-pages :is(a,[aria-current]) {
+    display: grid; width: 40px; height: 40px; place-content: center; border-radius: 6px; border: 1px solid #c4ccd5;
+    background: white; color: #213040; text-decoration: none; font-size: 15px; font-variant-numeric: tabular-nums;
+}
+.azdk-pages [aria-current] { color: white; background: #273448; border-color: #273448 }
+.azdk-pages a:is(:hover,:focus-visible) { background: #ecf5e6; border-color: #457a25; color: #305b1b }
+.azdk-pages a:focus-visible { outline: 2px solid #457a25; outline-offset: 1px }
+@media (max-width: 480px) { .azdk-pages > div { max-width: 240px } }
+
+@media (max-width: 680px) {
+    .azdk-tip > div { width: calc(100% - 36px); padding: 22px }
+    .category-hero .azdk-archive-title { max-width: 100% }
+    .azp .azdk-product-intro { font-size: 14px; padding: 14px 16px }
+}
+/* The Udesly export positions the menu over the hero. Let long headings flow on narrow screens. */
+.main .category-hero:has(.azdk-archive-title) {
+    background-color: #202c3b; height: auto; min-height: 270px; margin-top: 0;
+    padding: 182px 0 42px; position: relative; isolation: isolate;
+}
+.main .category-hero:has(.azdk-archive-title)::before {
+    content: ""; position: absolute; inset: 0; z-index: -1;
+    background: linear-gradient(110deg,rgba(16,26,40,.74),rgba(17,26,40,.6));
+}
+.main .category-hero:has(.azdk-archive-title) .archive-top-wrapper-1 { margin-block: 0 }
+.main .category-hero .azdk-archive-intro { max-width: 810px; color: white; opacity: 1; text-wrap: pretty; line-height: 1.65 }
+.main .category-hero .azdk-archive-title { color: white }
+#personoplysninger, details.azdk-terms#leveringsvilkaar { scroll-margin-block-start: 155px }
+body.home .main .header_1_container-copy { background-color: #1c2736; background-size: cover; background-repeat: no-repeat; background-position: center bottom }
+@media (max-width: 480px) {
+    .main .terms-container.w-container { width: 100%; max-width: 100%; min-width: 0; overflow-wrap: anywhere }
+    .main .terms-container :is(.faq01_container,.faq01_click_wrap,.faq01_block,.faq01-comment) { min-width: 0; max-width: 100% }
+}
+@media (max-width: 991px) {
+    .azdk-delivery { padding-top: 154px }
+    .azdk-about .intro_header_about { padding: 166px 0 38px }
+    .azdk-about .c08_01 { margin-top: 22px }
+    .main .category-hero:has(.azdk-archive-title) { padding: 158px 0 34px }
+    footer.f01 .trustbadge_logos .cl02_logo_wrap {
+        display: grid; width: 100%; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 12px 8px; grid-template-rows: auto;
+    }
+    footer.f01 .trustbadge_logos :is(.cl02_logo,.cl02_container) { min-width: 0; max-width: 100% }
+    footer.f01 .trustbadge_logos .cl02_logo { width: auto; height: auto; padding: 6px }
+    footer.f01 .trustbadge_logos .cl02_logo_img { width: 96px; max-width: 100%; height: auto; max-height: 78px; object-fit: contain }
+}
+
+.azdk-featured-card { align-self: stretch }
+.nav02_search [aria-controls="azdk-site-search"]:focus-visible,
+.azdk-terms summary:focus-visible, .azdk-service:focus-visible, .azdk-find a:focus-visible,
+.azdk-find button:focus-visible { outline: 3px solid #78ab4f; outline-offset: 3px }
+.features_azom_1_card_title .azdk-service { color: inherit; text-decoration: underline; text-underline-offset: .15em }
+.azdk-signin {
+    color: #233242; font: 600 26px/1.2 Oswald,sans-serif; text-align: center;
+    margin: 18px 0 0; text-transform: uppercase;
+}
+.sign-in-hero .sign-in-main-wrapper {
+    height: auto; min-height: calc(100svh - 100px); padding: 82px 0 50px;
+}
+.sign-in-hero :is(.sign-in-left-wrapper,.sign-in-left-wrapper-2) { height: auto; min-width: 0 }
+.sign-in-hero :is(.reset-password-form-container,.lost-password,.signin-form-block-2,.password-head-text-wrapper) {
+    width: 100%; max-width: 100%; min-width: 0; height: auto;
+}
+.sign-in-hero :is(.text-field-5,.text-field-6,.button-azom,.azdk-captcha input) {
+    width: 100%; max-width: 100%; min-width: 0; font-size: 16px;
+}
+.sign-in-hero input.button-azom[type="submit"] {
+    padding: 12px; min-height: 46px; color: #fff; background: #477a2c; letter-spacing: 1.2px;
+    font: 600 14px/1.45 Poppins,sans-serif; white-space: normal;
+}
+.sign-in-hero input.button-azom[type="submit"]:hover { background-color: #376820 }
+.sign-in-hero input:focus-visible { outline: 3px solid #32681e; outline-offset: 2px }
+.sign-in-hero .azdk-captcha {
+    width: 100%; display: grid; grid-template-columns: 100px minmax(0,1fr);
+    gap: 8px 16px; margin: 8px 0 20px; align-items: center;
+}
+.sign-in-hero .azdk-captcha label {
+    grid-column: 1 / -1; margin: 0; color: #263745; text-align: left; font: 500 15px/1.5 Poppins,sans-serif;
+}
+.sign-in-hero .azdk-captcha input { padding: 8px 12px; min-height: 46px; border: 1px solid #abb5bd; border-radius: 4px }
+.sign-in-hero .lost-password .login-head { margin: 0; overflow-wrap: anywhere }
+.sign-in-hero .password-reset-paragraph { color: #374557; line-height: 1.5 }
+.sign-in-hero .lost-password .separator-2 { margin: 24px 0 8px }
+.sign-in-hero .lost-password .password-head-text-wrapper { padding-top: 16px }
+.sign-in-hero .lost-password .signin-form-block-2 { margin: 16px 0 0 }
+.sign-in-hero .signin-form-block { margin-top: 22px }
+.sign-in-hero :is(.forgot-password-link,.create-an-account-link) { color: #356423 }
+.sign-in-hero .signin-form-wrapper { min-width: 0 }
+.azdk-find {
+    background: #1c2736; color: #fff; padding: 192px 20px 34px;
+    text-align: center; font: 400 15px/1.6 Poppins,sans-serif;
+}
+.azdk-find > div { max-width: 860px; margin-inline: auto }
+.azdk-find h1 {
+    color: #fff; font: 500 clamp(26px,3vw,40px)/1.24 Oswald,sans-serif;
+    overflow-wrap: anywhere; text-transform: none; margin: 0 auto 20px; letter-spacing: normal;
+}
+.azdk-find h1 span { color: #b7e98c }
+.azdk-find form { display: flex; margin: 0 auto 14px; max-width: 590px; gap: 8px; align-items: stretch }
+.azdk-find input {
+    flex: 1; background: #fff; border: 1px solid #dae1e6; border-radius: 5px;
+    color: #233242; font: 400 16px/1.45 Poppins,sans-serif; padding: 10px 15px; min-width: 0; min-height: 47px;
+}
+.azdk-find input:focus { outline: 3px solid #98d363; outline-offset: 1px }
+.azdk-find button {
+    background: #467a2b; color: #fff; padding: 0 28px; min-height: 47px; font: 600 15px/1.2 Poppins,sans-serif;
+    border-radius: 5px; border: 1px solid #85b860; cursor: pointer;
+}
+.azdk-find button:hover { background: #386422 }
+.azdk-find p { font: inherit; margin: 0; color: #e2e8ef }
+.azdk-find-links { display: flex; flex-wrap: wrap; gap: 6px 24px; align-items: center; justify-content: center; margin-top: 10px }
+.azdk-find-links a { color: #b7e98c; font-weight: 500; font-size: 14px; text-decoration: underline; text-underline-offset: .2em; padding-block: 4px }
+.azdk-find-links a:hover { color: #fff }
+body.search .azdk-pages { padding: 16px 10px 32px }
+body.search .azdk-pages + .w-pagination-wrapper { margin-block: 0 20px; padding-top: 0 }
+.azdk-terms { color: #233242; border-bottom: 1px solid #e1e6ea; width: 100%; min-width: 0 }
+.azdk-terms:last-child { border-bottom: 0 }
+.azdk-terms summary {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 18px; padding: 22px 24px; cursor: pointer; list-style: none;
+}
+.azdk-terms summary::-webkit-details-marker { display: none }
+.azdk-terms summary .faq01_h6 { margin: 0; padding: 0; width: auto; overflow-wrap: anywhere }
+.azdk-terms summary::after { content: ''; width: 16px; height: 16px; flex: none; background: linear-gradient(#486c2b,#486c2b) center/100% 2px no-repeat, linear-gradient(#486c2b,#486c2b) center/2px 100% no-repeat }
+.azdk-terms[open] summary::after { background-size: 100% 2px,0 0 }
+.azdk-terms summary:hover .faq01_h6 { color: #376d20 }
+.azdk-answer { padding: 0 24px 24px; overflow-wrap: anywhere }
+.azdk-answer :is(.faq01_paragraph,.faq01_paragraph-2) { margin: 0; padding: 0; color: #354765; font: 400 15px/1.8 Poppins,sans-serif }
+.azdk-answer a { color: #376d20; text-decoration: underline; margin-inline-start: .4em }
+@media (max-width: 991px) {
+    .azdk-find { padding: 155px 16px 24px }
+    .azdk-terms summary { padding: 18px 16px }
+    .azdk-answer { padding: 0 16px 18px }
+}
+@media (max-width: 540px) {
+    .azdk-find { text-align: left; font-size: 14px }
+    .azdk-find h1 { margin-bottom: 15px }
+    .azdk-find input { padding-inline: 10px; width: 100% }
+    .azdk-find button { padding-inline: 16px }
+    .azdk-find-links { gap: 0 16px; justify-content: start; margin-top: 5px }
+    .azdk-find-links a { padding-block: 6px }
+}

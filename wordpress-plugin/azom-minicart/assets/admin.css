@@ -1,0 +1,48 @@
+#azmc-admin{max-width:1160px;--edge:#dce1e8;--ink:#202a39;color:var(--ink)}
+#azmc-admin [hidden]{display:none!important}
+#azmc-admin .mc-layout{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(330px,1fr);align-items:start;gap:22px;margin-top:22px}
+#azmc-admin .mc-layout section{margin-bottom:18px;border:1px solid var(--edge);background:white;padding:22px;border-radius:12px;box-shadow:0 2px 6px #1e2b4005}
+#azmc-admin h2{margin:0 0 16px;font-size:17px}
+#azmc-admin p{color:#536075;line-height:1.55;margin-bottom:0}
+#azmc-admin .mc-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 16px}
+#azmc-admin .mc-check{display:flex;align-items:flex-start;gap:10px;padding:8px 0;line-height:1.5}
+#azmc-admin .mc-check input{flex-shrink:0;margin:2px 0 0}
+#azmc-admin .mc-field{display:flex;flex-direction:column;gap:7px;margin:15px 0 2px;font-weight:600}
+#azmc-admin .mc-field input,#azmc-admin .mc-field select{width:100%;margin:0;max-width:none;min-height:38px;border:1px solid #9faab8;background-color:#fff;border-radius:6px;color:var(--ink);font-weight:400}
+#azmc-admin details+details,#azmc-admin p+details{border-top:1px solid var(--edge);margin-top:16px;padding-top:16px}
+#azmc-admin summary{cursor:pointer;font-size:14px;font-weight:600}
+#azmc-admin aside{position:sticky;top:48px}
+#azmc-admin aside section{max-height:calc(100vh - 110px);overflow:auto}
+#azmc-admin .mc-bar{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:10px}
+#azmc-admin .mc-bar h2{margin:0}
+#azmc-state{font-size:12px;font-weight:600;color:#345a1f;background:#e4f2dc;border-radius:18px;padding:3px 10px}
+#azmc-state.mc-off{color:#7a4715;background:#fff2dc}
+#azmc-lang{color:#536075}
+#azmc-admin .mc-demo{padding:18px;background:#f3f5f8;border:1px solid var(--edge);border-radius:8px;overflow-wrap:anywhere;--pad:14px}
+#azmc-admin .mc-compact{--pad:8px}
+#azmc-admin .mc-title,#azmc-admin .mc-product,#azmc-admin .mc-total{display:flex;align-items:center;gap:8px}
+#azmc-admin .mc-title strong,#azmc-admin .mc-product>div,#azmc-admin .mc-total span{flex:1}
+#azmc-admin .mc-title{font-size:15px}
+#azmc-admin .mc-title>span:last-child{font-size:22px}
+#azmc-admin .mc-product{background:white;border-radius:6px;padding:var(--pad);margin:var(--pad) 0}
+#azmc-admin .mc-product .dashicons{background:#edf1f7;padding:8px;border-radius:6px;color:#526076}
+#azmc-admin .mc-total{border-top:1px solid var(--edge);margin:9px 0 4px;padding-top:var(--pad);font-size:16px;font-weight:600}
+#azmc-admin [data-choice=tax],#azmc-admin [data-label=note]{font-size:12px;color:#536075}
+#azmc-admin [data-choice=shipping]{margin-top:9px}
+#azmc-admin [data-label=more],#azmc-admin [data-label=view]{text-align:center;text-decoration:underline;padding:4px}
+#azmc-admin .mc-cta{margin:var(--pad) 0 8px;padding:12px;text-align:center;border-radius:6px;background:var(--action);color:var(--on-action);font-weight:600}
+#azmc-admin [data-empty]{display:grid;text-align:center;justify-items:center;padding:35px 0}
+#azmc-admin [data-empty] .dashicons{width:auto;height:auto;font-size:44px;margin:15px;color:#487925}
+#azmc-admin aside .button{margin-top:16px;width:100%}
+#azmc-admin #azmc-unsaved{font-weight:600;color:#864912;text-align:center}
+#azmc-admin #azmc-unsaved:empty{display:none}
+@media(max-width:1000px){
+  #azmc-admin .mc-layout{grid-template-columns:minmax(0,1fr)}
+  #azmc-admin aside{position:static}
+  #azmc-admin aside section{max-height:none}
+}
+@media(max-width:560px){
+  #azmc-admin .mc-pair{grid-template-columns:1fr}
+  #azmc-admin .mc-layout section{padding:16px}
+  #azmc-admin .mc-demo{padding:12px}
+}

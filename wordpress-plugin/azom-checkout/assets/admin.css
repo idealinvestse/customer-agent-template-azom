@@ -1,0 +1,158 @@
+#azck-admin{--border:#d8e0e8;--night:#203650;max-width:1270px;color:#1f2938;line-height:1.55}
+#azck-admin [hidden]{display:none!important}
+#azck-admin form{--ck-top:32px;--ck-start:calc(var(--ck-top) + var(--ck-toolbar,70px) + 16px)}
+#azck-admin *,#azck-admin *::before,#azck-admin *::after{box-sizing:border-box}
+#azck-admin p{color:#495b71;font-size:13px;margin:9px 0 0;line-height:1.6}
+#azck-admin h1{font-size:26px;font-weight:650;color:#1f2938}
+#azck-admin h2{color:#1f2938;font-size:17px;font-weight:650;margin:0 0 14px;line-height:1.35}
+#azck-admin h3{margin:21px 0 5px}
+#azck-admin a:not(.button){color:#195888;text-underline-offset:3px}
+#azck-admin .ck-bar,#azck-admin .ck-buttons,#azck-admin nav,#azck-admin .ck-row,#azck-admin .ck-provider{display:flex;align-items:center;gap:10px}
+#azck-admin .ck-bar{position:sticky;z-index:10;top:32px;scroll-margin-top:38px;justify-content:space-between;margin:20px 0 18px;gap:9px;padding:10px;background:white;border-radius:12px;border:1px solid var(--border);box-shadow:0 5px 16px #2330420a;flex-wrap:wrap}
+#azck-admin nav{gap:4px;flex-wrap:wrap}
+#azck-admin nav a{padding:9px 11px;font-size:13px;font-weight:600;text-decoration:none;border-radius:7px;color:#344b63}
+#azck-admin nav a:hover{background:#edf4fa}
+#azck-admin nav a[aria-current]:not(.button){background:#e8f4dc;color:#31561b}
+#azck-admin #ck-jump,#azck-admin #ck-preview-jump{display:none}
+#azck-admin .ck-buttons{margin-left:auto;justify-content:end;flex-wrap:wrap;gap:7px}
+#azck-admin #ck-state-save{color:#31561b;font-weight:600}
+#azck-admin #ck-state-save:empty{display:none}
+#azck-admin #ck-save-error{flex-basis:100%;margin:0}
+#azck-admin #ck-dirty,#azck-admin .ck-link{color:#195888;text-decoration:underline;text-underline-offset:3px;cursor:pointer;background:none;font:inherit;border:0;text-align:left;padding:3px 0}
+#azck-admin #ck-dirty{color:#814000;font-weight:600}
+#azck-admin nav a.ck-changed{box-shadow:inset 0 -3px #be751c}
+#azck-admin .ck-ready .ck-bottom-save{display:none}
+#azck-admin .button{display:inline-flex;align-items:center;justify-content:center;min-height:35px;padding:6px 12px;border:1px solid #90a7bf;border-radius:7px;background:white;color:#1f456c;text-decoration:none;line-height:1.35;font-size:13px;cursor:pointer;text-align:center;white-space:normal}
+#azck-admin .button:hover{background:#eef4f9}
+#azck-admin .button-primary{background:var(--night);color:white;border-color:var(--night);font-weight:600;min-height:38px;padding-inline:16px}
+#azck-admin .button-primary:hover{background:#14273d}
+#azck-admin .button:disabled{background:#e8edf2!important;color:#4c6074!important;border-color:#dbe3eb!important;cursor:default!important;text-shadow:none!important}
+#azck-admin .ck-grid{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(355px,1fr);align-items:start;gap:21px}
+#azck-admin .ck-grid>*,#azck-admin .ck-pair>*{min-width:0}
+#azck-admin .ck-panel,#azck-admin form :is(input,select,textarea,button,aside,a,summary){scroll-margin-block:var(--ck-start) 65px}
+#azck-admin .ck-card{background:white;border:1px solid var(--border);border-radius:13px;box-shadow:0 4px 12px #20365005;padding:22px;margin-bottom:16px;overflow-wrap:anywhere}
+#azck-admin .ck-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 18px}
+#azck-admin .ck-wide{grid-column:1/-1}
+#azck-admin .ck-toggle{display:flex;gap:10px;align-items:flex-start;margin:14px 0}
+#azck-admin .ck-toggle input{flex-shrink:0;margin:3px 0 0}
+#azck-admin .ck-field{display:flex;gap:6px;flex-direction:column;margin:12px 0 6px;font-weight:600}
+#azck-admin .ck-field :is(input,select,textarea),#azck-admin #ck-jump{padding:7px 10px;width:100%;margin:0;min-height:40px;border-radius:7px;font:inherit;font-weight:400;border:1px solid #98a9ba;color:#1f2938;background-color:#fff;max-width:100%}
+#azck-admin .ck-field select,#azck-admin #ck-jump{padding-right:26px}
+#azck-admin .ck-field input[type=color]{padding:4px;cursor:pointer}
+#azck-admin :is(input,textarea)::placeholder{color:#5d7084;opacity:1}
+#azck-admin :is(button,input,select,textarea,a,summary):focus-visible{outline:2px solid #357011;outline-offset:3px}
+#azck-admin .ck-field textarea{resize:vertical;line-height:1.55}
+#azck-admin .ck-copy .ck-row,#azck-admin #ck-filter-tools{flex-wrap:wrap;gap:4px 12px}
+#azck-admin .ck-copy .ck-row{min-height:26px}
+#azck-admin .ck-copy .ck-link{font-weight:400;font-size:12px}
+#azck-admin .ck-copy :is(textarea,input):not(:placeholder-shown){background-color:#f6faf1;border-color:#709355}
+#azck-admin #ck-hits{margin:0}
+#azck-admin .ck-row,#azck-admin .ck-provider{justify-content:space-between}
+#azck-admin .ck-provider{margin:16px 0 0;border:1px solid #e0e6eb;padding:15px;background:#f8fafc;border-radius:10px;flex-wrap:wrap}
+#azck-admin .ck-provider p{margin:3px 0 0}
+#azck-admin .ck-status h2,#azck-admin dialog h2{margin:0}
+#azck-admin .ck-status .ck-row{flex-wrap:wrap}
+#azck-admin .ck-status summary{color:#31561b;cursor:pointer;font-weight:600;padding:11px 0}
+#azck-admin .ck-status details{margin-top:10px;border-block:1px solid #e2e8ef}
+#azck-admin .ck-checks{list-style:none;padding:0;margin:12px 0 0}
+#azck-admin .ck-checks li{display:grid;grid-template-columns:20px minmax(0,1fr);align-items:start;gap:10px;padding:10px 0;margin:0}
+#azck-admin .ck-checks li+li{border-top:1px solid #edf1f4}
+#azck-admin .ck-checks p{margin:2px 0 0}
+#azck-admin .ck-checks .dashicons{color:#975707}
+#azck-admin details .ck-checks .dashicons{color:#416525}
+#azck-admin details .ck-checks{margin:0 0 5px}
+#azck-admin .ck-checks .screen-reader-text{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+#azck-admin .ck-checks a{font-weight:600}
+#azck-admin .ck-tag{font-size:12px;line-height:1.4;font-weight:600;color:#31561b;background:#e8f4dc;display:inline-block;width:fit-content;padding:5px 10px;border-radius:20px}
+#azck-admin .ck-tag.ck-attention{color:#77430b;background:#fff0d5}
+#azck-admin .ck-list{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px 12px;margin:19px 0}
+#azck-admin .ck-list dd{margin:0;text-align:right;font-weight:600}
+#azck-admin .ck-steps{padding:0 0 0 19px;margin:0}
+#azck-admin .ck-steps li{padding-left:6px;margin-bottom:13px}
+#azck-admin [data-palette]{margin-top:12px}
+#azck-admin .ck-warn{background:#fff1e0;color:#782b12;padding:10px;border-radius:6px}
+#azck-admin aside{position:sticky;top:var(--ck-start)}
+#azck-admin aside .ck-card{max-height:calc(100vh - var(--ck-start) - 80px);overflow:auto;margin:0}
+#azck-admin aside h2{margin:0}
+#azck-admin #ck-narrow{margin:12px 0 0}
+#azck-admin #ck-demo.ck-mobile{max-width:315px;margin-inline:auto}
+#azck-admin #ck-demo{background:#f2f5f8;border:1px solid var(--border);margin-top:18px;border-radius:12px;overflow:hidden;font-size:12px;--pad:15px}
+#azck-admin #ck-demo[data-space=compact]{--pad:9px}
+#azck-admin .ck-head{padding:13px var(--pad);background:#202531;color:white;display:flex;align-items:center;justify-content:space-between;gap:9px}
+#azck-admin [data-header=light] .ck-head{background:white;color:var(--night)}
+#azck-admin .ck-head strong{font-weight:900;color:#b1dc59;letter-spacing:1px;font-style:italic;font-size:16px}
+#azck-admin [data-header=light] .ck-head strong{color:#416525}
+#azck-admin .ck-body{padding:var(--pad)}
+#azck-admin .ck-body [data-text=checkout]{background:var(--accent);color:var(--ink);border-radius:5px;padding:2px 4px;box-decoration-break:clone}
+#azck-admin .ck-body [data-show=links]{display:flex;flex-wrap:wrap;gap:4px 12px;text-decoration:underline}
+#azck-admin .ck-body [data-show=links]:has(span){margin-top:12px;padding-top:10px;border-top:1px solid var(--border)}
+#azck-admin [data-text=heading]{display:block;font-size:19px;margin:8px 0 4px;letter-spacing:-.03em}
+#azck-admin .ck-example{display:grid;gap:10px;margin:14px 0;grid-template-columns:minmax(0,1fr)}
+#azck-admin .ck-box,#azck-admin .ck-order{border:1px solid var(--border);border-radius:var(--rad);background:white;min-width:0;padding:var(--pad)}
+#azck-admin .ck-order .ck-row{margin-top:8px;font-size:12px;gap:6px}
+#azck-admin .ck-order .dashicons{width:34px;height:34px;display:grid;place-items:center;background:#edf2f6;border-radius:7px;color:#455975}
+#azck-admin .ck-body [data-text=edit],#azck-admin .ck-body [data-text=ask]{display:block;margin-top:8px;color:#346220;text-decoration:underline}
+#azck-admin .ck-choice,#azck-admin .ck-line{padding:9px;margin:6px 0 13px;border:1px solid #b6c4cf;min-height:32px;border-radius:6px}
+#azck-admin .ck-choice i{padding:1px 4px;background:#416525;color:white;font-style:normal;border-radius:3px}
+#azck-admin .ck-pay{text-align:center;background:var(--accent);color:var(--ink);font-weight:700;padding:10px;border-radius:min(8px,var(--rad))}
+#azck-admin [data-mode=kco] .ck-box{background:var(--kco-background);color:var(--kco-header);border-radius:var(--kco-radius)}
+#azck-admin [data-mode=kco] .ck-choice i{background:var(--kco-checkbox);color:var(--kco-checkbox_checkmark)}
+#azck-admin .ck-terms{display:none}
+#azck-admin [data-mode=kco] .ck-terms{display:block;color:var(--kco-link);text-decoration:underline;margin-bottom:8px}
+#azck-admin [data-mode=kco] .ck-pay{background:var(--kco-button);color:var(--kco-button_text);border-radius:var(--kco-radius)}
+#azck-admin [data-mode=kp] .ck-choice{color:var(--kp-text);border-color:var(--kp-border_selected);box-shadow:inset 0 0 0 1px var(--kp-border)}
+#azck-admin [data-mode=kp] .ck-choice i{background:var(--kp-details)}
+#azck-admin [data-mode=none] :is(.ck-pay,.ck-choice),#azck-admin #ck-demo:not([data-mode=none]) [data-text=unavailable],#azck-admin [data-mode=kco] [data-text=edit]{display:none}
+#azck-admin [data-text=unavailable]{padding:10px;border-radius:7px;background:#fff0d5;color:#69440d;margin-top:10px}
+#azck-admin #ck-demo{container-type:inline-size}
+#azck-admin dialog{box-sizing:border-box;max-width:min(580px,94vw);width:100%;max-height:85vh;color:#203650;border:none;border-radius:14px;padding:22px;box-shadow:0 16px 52px #0f172a2e}
+#azck-admin dialog::backdrop{background:#10233a70}
+#azck-admin dialog[open]{display:flex;flex-direction:column}
+#azck-admin dialog ul{list-style:none;padding:0;margin:16px 0 0;min-height:0;overflow-y:auto;overscroll-behavior:contain}
+#azck-admin dialog li :is(button:focus-visible,button:focus){outline-offset:-2px}
+#azck-admin dialog li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;align-items:center;border-top:1px solid #e2e8ef;padding:12px 0;margin:0;overflow-wrap:anywhere}
+#azck-admin dialog .ck-link{font-weight:600;overflow-wrap:anywhere;max-width:100%}
+#azck-admin dialog li span{color:#58697a}
+@container (min-width:365px){
+ #azck-admin :is([data-layout=columns],[data-layout=right],[data-layout=left]) .ck-example{grid-template-columns:repeat(2,minmax(0,1fr))}
+ #azck-admin :is([data-layout=columns],[data-layout=left]) .ck-box{grid-column:1;grid-row:1}
+ #azck-admin .ck-order .ck-row{flex-wrap:wrap}
+}
+@media(max-width:1310px){
+ #azck-admin .ck-ready nav{display:none}
+ #azck-admin .ck-ready #ck-jump{display:block;width:auto;min-width:0;flex:1 1 155px}
+}
+@media(max-width:1030px){
+ #azck-admin .ck-grid{grid-template-columns:minmax(0,1fr)}
+ #azck-admin #ck-preview-jump{display:inline-flex;font-size:12px;min-height:40px;padding-inline:8px}
+ #azck-admin .ck-ready #ck-jump{flex-basis:110px}
+ #azck-admin aside{position:static}
+ #azck-admin aside .ck-card{max-height:none}
+}
+@media(max-width:782px){
+ #azck-admin form{--ck-top:46px}
+ #azck-admin .ck-bar{top:46px}
+ #azck-admin .ck-field :is(input,select,textarea),#azck-admin #ck-jump{min-height:44px;font-size:16px}
+ #azck-admin .button,#azck-admin #ck-dirty,#azck-admin #ck-preview-jump,#azck-admin .ck-link{min-height:44px}
+ #azck-admin .ck-buttons{gap:5px}
+}
+@media(max-width:600px){
+ #azck-admin form{--ck-top:0px}
+ #azck-admin .ck-card{padding:16px}
+ #azck-admin .ck-bar{top:0;padding:8px}
+ #azck-admin .ck-pair{grid-template-columns:minmax(0,1fr)}
+ #azck-admin .ck-buttons .button{font-size:12px;padding:6px 9px}
+ #azck-admin #ck-dirty{font-size:12px}
+ #azck-admin .ck-copy .ck-link{margin-block:-7px}
+ #azck-admin dialog{padding:16px}
+ #azck-admin #ck-narrow{display:none}
+ #azck-admin .ck-buttons button.button{padding-inline:7px}
+ #azck-admin .ck-buttons button.button-primary{margin-left:auto}
+ #azck-admin .ck-buttons{justify-content:space-between;width:100%}
+ #azck-admin .ck-provider .button{width:100%}
+}
+@media(max-height:500px){
+ #azck-admin .ck-bar,#azck-admin aside{position:static}
+ #azck-admin .ck-ready .ck-bottom-save{display:inline-flex}
+ #azck-admin aside .ck-card{max-height:none}
+}

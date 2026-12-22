@@ -1,0 +1,72 @@
+#azc-admin{--ac-line:#dbe0e6;max-width:1180px;color:#1f2938}
+#azc-admin [hidden]{display:none!important}
+#azc-admin .ac-toolbar{position:sticky;top:32px;z-index:5;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;margin:18px 0 0;padding:10px 12px;border:1px solid var(--ac-line);border-radius:11px;background:white;box-shadow:0 4px 14px #1926370b}
+#azc-admin .ac-toolbar nav,#azc-admin .ac-actions{display:flex;align-items:center;gap:6px;max-width:100%}
+#azc-admin .ac-toolbar nav{overflow-x:auto;white-space:nowrap;padding:3px}
+#azc-admin #ac-jump{display:none}
+@media(max-width:850px){
+  #azc-admin .ac-toolbar nav:has(+ #ac-jump){display:none}
+  #azc-admin #ac-jump{display:block;flex:1 1 165px;min-width:0;max-width:100%;margin:0;min-height:36px;border-radius:6px}
+}
+#azc-admin .ac-toolbar a{padding:7px 9px;border-radius:6px;color:#234369;text-decoration:none;font-weight:600}
+#azc-admin .ac-toolbar a:hover,#azc-admin .ac-toolbar a:focus-visible{background:#e8f1fa;text-decoration:underline}
+#azc-admin .ac-toolbar a[aria-current]{background:#e7f2db;color:#345a1f}
+#azc-admin .ac-toolbar .button{border-radius:6px;min-height:34px;padding:3px 12px;cursor:pointer}
+#azc-admin .ac-toolbar .button-primary{background:#224568;border:1px solid #224568;color:white;font-weight:600}
+#azc-admin .ac-toolbar .button-primary:hover{background:#142d46}
+#azc-admin .ac-actions{flex-wrap:wrap;margin-left:auto}
+#azc-admin .ac-toolbar #ac-dirty{margin:0 6px;font-size:12px}
+#azc-admin :is(section,aside,input,select){scroll-margin-block:174px 60px}
+#azc-admin #ac-preview{top:162px}
+#azc-admin #ac-preview section{max-height:calc(100vh - 190px)}
+#azc-admin #ac-pair-error{padding:10px;border-left:3px solid #b32d2e;color:#822020;background:#fff2ef}
+#azc-admin #ac-demo [data-show=help]{margin-top:12px}
+#azc-admin #ac-demo [data-text=hint]{margin:5px 0;color:#42546c}
+#azc-admin #ac-demo-code{background:#f4f6fa;padding:7px;border-radius:5px}
+#azc-admin #ac-search{margin-bottom:14px}
+#azc-admin #ac-hits{color:#42546c}
+@media(max-width:1050px){#azc-admin #ac-preview section{max-height:none}}
+@media(max-width:782px){#azc-admin .ac-toolbar{top:46px}#azc-admin .ac-toolbar #ac-dirty{display:none}}
+@media(max-width:600px){#azc-admin .ac-toolbar{top:0;padding:6px}#azc-admin .ac-actions .button{font-size:12px;padding:0 7px}}
+@media(max-height:520px){#azc-admin .ac-toolbar,#azc-admin #ac-preview{position:static}#azc-admin #ac-preview section{max-height:none}}
+#azc-admin *,#azc-admin *::before,#azc-admin *::after{box-sizing:border-box}
+#azc-admin .ac-grid>*,#azc-admin .ac-row>*{min-width:0}
+#azc-admin p{color:#536174;line-height:1.55;margin-bottom:0}
+#azc-admin .ac-grid{margin-top:22px;display:grid;grid-template-columns:minmax(0,1.8fr) minmax(330px,1fr);align-items:start;gap:22px}
+#azc-admin section{margin-bottom:18px;background:white;border-radius:13px;border:1px solid var(--ac-line);padding:22px;box-shadow:0 2px 6px #1e2b4005}
+#azc-admin h2{margin:0 0 15px;font-size:17px}
+#azc-admin .ac-pair,#azc-admin .ac-row{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 16px}
+#azc-admin .ac-field{display:flex;flex-direction:column;gap:6px;margin:12px 0 5px;font-weight:600;min-width:0}
+#azc-admin .ac-field :is(input,select){width:100%;margin:0;max-width:none;min-height:38px;border-radius:6px;border:1px solid #9faab8;background-color:#fff;color:#202a39;font-weight:400}
+#azc-admin input::placeholder{color:#697789}
+#azc-admin .ac-check{display:flex;align-items:flex-start;gap:10px;padding:8px 0;line-height:1.5}
+#azc-admin .ac-check input{flex-shrink:0;margin:2px 0 0}
+#azc-admin .ac-info{padding:10px 12px;color:#604210;background:#fff8e6;border-radius:7px}
+#azc-admin .ac-row{grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;align-items:end;border-top:1px solid var(--ac-line);margin:14px 0}
+#azc-admin .ac-row .ac-check{margin-bottom:6px}
+#azc-admin .ac-row:has(:checked) .ac-field{text-decoration:line-through;color:#9e342b}
+#azc-admin .ac-wide{grid-column:1/-1}
+#azc-admin summary{cursor:pointer;font-size:14px;font-weight:600}
+#azc-admin .ac-words{border-top:1px solid var(--ac-line);margin-top:16px;padding-top:16px}
+#azc-admin aside{position:sticky;top:48px}
+#azc-admin aside section{max-height:calc(100vh - 112px);overflow:auto}
+#azc-admin aside .button{width:100%;margin-top:16px}
+#azc-admin aside a{margin-top:14px;display:block;text-align:center}
+#azc-admin .ac-line{display:flex;align-items:center;justify-content:space-between;gap:10px}
+#azc-admin .ac-line h2{margin:0}
+#azc-admin #ac-state{padding:4px 10px;background:#e4f2dc;color:#345a1f;border-radius:17px;font-size:12px;font-weight:600}
+#azc-admin #ac-state.ac-off{background:#fff2dc;color:#7a4715}
+#azc-admin aside .ac-check{margin-block:9px}
+#azc-admin #ac-demo{padding:16px;background:#f3f5f8;border:1px solid var(--ac-line);border-radius:10px;overflow-wrap:anywhere;--pad:14px}
+#azc-admin #ac-demo.ac-compact{--pad:9px}
+#azc-admin #ac-demo>strong{font-size:17px}
+#azc-admin .ac-card{padding:var(--pad);background:white;border:1px solid var(--ac-line);border-radius:var(--ac-radius);margin:var(--pad) 0}
+#azc-admin .ac-card>div{margin-top:8px}
+#azc-admin .ac-steps{font-size:12px;color:#536174;margin-top:8px}
+#azc-admin .ac-button{background:var(--ac-color);color:var(--ac-ink);padding:12px;border-radius:min(8px,var(--ac-radius));font-weight:600;text-align:center}
+#azc-admin .ac-card .dashicons{width:40px;height:40px;padding:10px;background:#edf1f7;color:#526076;border-radius:8px}
+#azc-admin .ac-card [data-text=terms],#azc-admin [data-text=contact]{font-size:12px;color:#416f25}
+#azc-admin [data-empty]{text-align:center;padding:35px 14px}
+#azc-admin #ac-dirty:not(:empty){text-align:center;margin-top:10px;color:#8a4913;font-weight:600}
+@media(max-width:1050px){#azc-admin .ac-grid{grid-template-columns:minmax(0,1fr)}#azc-admin aside{position:static}#azc-admin aside section{max-height:none}}
+@media(max-width:610px){#azc-admin .ac-pair,#azc-admin .ac-row{grid-template-columns:1fr}#azc-admin section{padding:16px}#azc-admin #ac-demo{padding:12px}}

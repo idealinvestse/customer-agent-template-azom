@@ -1,0 +1,134 @@
+/* Only loaded on Settings > Bilder och rörelse. */
+#azdk-panel {
+    --ink:#172e35; --accent:#086350; --soft:#e6f4ee;
+    --line:#d8e0df; --muted:#52666c;
+    max-width:1250px; color:var(--ink); font-size:14px; padding-bottom:25px;
+    container-type:inline-size;
+}
+#azdk-panel * { box-sizing:border-box }
+#azdk-panel [hidden], #azdk-panel:not(.ready) .interactive { display:none !important }
+#azdk-panel h1 { font-weight:600; font-size:26px; letter-spacing:-.6px; color:var(--ink); padding-top:18px }
+#azdk-panel :is(h2,p) { margin:0; color:inherit }
+#azdk-panel h2 { font-size:17px; line-height:1.35; letter-spacing:-.25px }
+#azdk-panel :is(.intro,.az-hint,.az-caption,.az-row small) { color:var(--muted); line-height:1.5 }
+#azdk-panel .az-row small { font-size:12px; grid-column:1/-1; margin-left:46px; margin-top:-3px }
+#azdk-panel .az-hint { margin:6px 0 15px }
+#azdk-panel .az-caption { margin:8px 0 0 }
+#azdk-panel .az-toolbar, #azdk-panel footer, #azdk-panel .az-heading, #azdk-panel .az-heading>div,
+#azdk-panel nav, #azdk-panel .az-choices { display:flex; align-items:center; gap:12px; flex-wrap:wrap }
+#azdk-panel .az-toolbar { margin:20px 0 14px }
+#azdk-panel .az-toolbar label { font-size:13px }
+#azdk-panel .az-search { position:relative; flex:1 1 270px }
+#azdk-panel .az-search span { position:absolute; top:9px; left:10px; color:var(--muted) }
+#azdk-panel input[type=search] { margin:0; padding:4px 10px 4px 37px; width:100%; min-height:38px; font-size:14px }
+#azdk-panel :is(select,input:not([type=checkbox],[type=range]),.button) { border-radius:6px; border-color:#aabbb8; color:var(--ink); background-color:white }
+#azdk-panel :is(.button,select) { margin:0; min-height:35px; font-size:13px; line-height:1.45 }
+#azdk-panel .button { padding:7px 12px }
+#azdk-panel .button:hover { background-color:var(--soft); border-color:var(--accent) }
+#azdk-panel footer .button.button-primary { background:var(--accent); color:white; border-color:var(--accent); font-weight:600; padding:10px 16px }
+#azdk-panel footer .button.button-primary:hover { background:#084939; color:white }
+#azdk-panel :is(.button-link,nav a) { color:var(--accent); font-size:13px; text-decoration:none }
+#azdk-panel .button-link:hover { text-decoration:underline; text-underline-offset:3px }
+#azdk-panel :is(a,input,button,select):focus-visible { outline:2px solid #1669ac; outline-offset:3px; box-shadow:none }
+#azdk-panel .az-layout { display:grid; grid-template-columns:minmax(0,1fr) 316px; gap:18px; align-items:start }
+#azdk-panel:not(.ready) .az-layout { display:block }
+#azdk-panel :is(.az-controls,.az-box,footer) { background:white; border:1px solid var(--line); border-radius:12px }
+#azdk-panel .az-controls { min-width:0 }
+#azdk-panel nav { gap:3px; padding:12px 14px; border-bottom:1px solid var(--line) }
+#azdk-panel nav a { display:block; font-weight:500; color:#40595d; padding:7px 10px; border-radius:6px }
+#azdk-panel nav a:hover { background:#f3f6f5 }
+#azdk-panel nav a[aria-current] { color:#045a44; background:var(--soft); font-weight:650 }
+#azdk-panel section { padding:20px 22px 6px; scroll-margin-top:54px }
+#azdk-panel .az-heading { justify-content:space-between; gap:8px }
+#azdk-panel .az-row { display:grid; grid-template-columns:minmax(0,1fr) minmax(210px,43%) 30px; gap:10px 14px; align-items:center; padding:16px 0; border-top:1px solid #e8edeb }
+#azdk-panel .az-row.dirty { background:linear-gradient(to right,#ddf3e8,transparent 65%) no-repeat; box-shadow:-8px 0 #ddf3e8 }
+#azdk-panel .az-switch { display:flex; gap:11px; align-items:center; font-weight:500; line-height:1.45; color:var(--ink) }
+#azdk-panel .az-switch input[type=checkbox] {
+    appearance:none; flex:none; margin:0; position:relative; width:35px; height:21px;
+    border-radius:20px; border:0; box-shadow:none; background:#76878c;
+}
+#azdk-panel .az-switch input[type=checkbox]::before {
+    content:""; position:absolute; top:3px; left:3px; background:white;
+    margin:0; display:block; width:15px; height:15px; border-radius:50%;
+}
+#azdk-panel .az-switch input:checked { background:var(--accent) }
+#azdk-panel .az-switch input:checked::before { left:17px }
+#azdk-panel .az-row .az-status { color:var(--muted); text-align:right; font-size:13px }
+#azdk-panel .az-amount { display:flex; gap:12px; align-items:center }
+#azdk-panel .az-amount input[type=range] { width:100%; min-width:0; margin:0; height:26px; accent-color:var(--accent); cursor:pointer }
+#azdk-panel .az-precise { display:flex; align-items:center; gap:5px; width:99px; flex:none; font-size:12px; color:var(--muted) }
+#azdk-panel input[type=number] { width:73px; padding:3px 4px; font-variant-numeric:tabular-nums; text-align:center; margin:0; font-size:14px; min-height:34px }
+#azdk-panel .az-row select { width:100% }
+#azdk-panel .az-row.off .az-label { color:var(--muted) }
+#azdk-panel .az-row.off input[type=range] { accent-color:#778989 }
+#azdk-panel .az-row .az-dependency { color:#865207 }
+#azdk-panel .az-reset { color:var(--muted); background:transparent; border:0; display:grid; place-items:center; width:32px; height:32px; border-radius:6px; cursor:pointer }
+#azdk-panel .az-reset:hover { background:var(--soft); color:var(--accent) }
+#azdk-panel aside { position:sticky; top:46px; min-width:0 }
+#azdk-panel .az-box { padding:17px; margin-bottom:12px }
+#azdk-panel .az-presets { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:12px }
+#azdk-panel .az-presets button { appearance:none; background:white; border:1px solid var(--line); font:inherit; font-weight:500; padding:9px; color:var(--ink); cursor:pointer; border-radius:7px }
+#azdk-panel .az-presets button:is(:hover,[aria-pressed=true]) { border-color:var(--accent); background:var(--soft); color:var(--accent) }
+#azdk-panel .az-choices { margin:14px 0 10px; gap:6px; flex-wrap:nowrap }
+#azdk-panel .az-choices select { min-width:0; flex:1 1 auto }
+#azdk-panel #az-device { max-width:92px }
+#azdk-panel #az-timing { font-variant-numeric:tabular-nums; font-weight:600; margin-top:12px; color:var(--accent) }
+#azdk-panel #az-replay { display:flex; align-items:center; gap:1px; min-height:27px }
+#azdk-panel .az-scene {
+    position:relative; display:grid; place-items:center; height:184px; overflow:hidden; isolation:isolate;
+    background:radial-gradient(ellipse at 68% 32%,#eff7ef,transparent 69%),#dceae6; border-radius:8px;
+}
+#azdk-panel .az-tile { position:relative; background:white; width:174px; padding:8px; border-radius:10px; box-shadow:0 6px 15px #14372d1a }
+#azdk-panel .az-screen { background:#f2f5f4; display:grid; place-items:center; position:relative; height:93px; border-radius:6px; overflow:hidden }
+#azdk-panel .az-screen svg { width:94%; display:block }
+#azdk-panel .az-detail { padding:9px 3px 2px; display:flex; align-items:center; gap:9px; font-size:12px }
+#azdk-panel .az-detail i { background:#155c48; line-height:21px; width:21px; color:white; font-size:18px; text-align:center; font-style:normal; border-radius:50%; margin-left:auto }
+#azdk-panel .az-detail span { background:#9ac8b9; width:32px; height:3px; border-radius:5px; transform-origin:left }
+#azdk-panel .az-progress { background:var(--accent); position:absolute; left:10%; top:13px; width:80%; height:3px; transform-origin:left }
+#azdk-panel .az-pin { background:#f8cc4e; position:absolute; left:46%; top:45%; border:3px solid white; box-shadow:0 0 0 2px #12645c; width:15px; height:15px; border-radius:50% }
+#azdk-panel .az-scrim { position:absolute; inset:0; background:#070b12 }
+#azdk-panel .az-flyout { position:absolute; inset:0 0 0 auto; width:57%; padding:20px 14px; background:white; box-shadow:0 2px 6px #15232412 }
+#azdk-panel .az-flyout i { display:block; height:8px; width:85%; background:#d2e3dc; margin-top:18px; border-radius:4px }
+#azdk-panel .az-flyout i:last-child { width:62% }
+#azdk-panel footer { position:sticky; bottom:7px; padding:12px 16px; margin-top:15px; box-shadow:0 5px 25px #142b3717; z-index:5 }
+#azdk-panel #az-status { margin-right:auto; font-size:13px; color:var(--muted) }
+#azdk-panel #az-empty { padding:28px }
+#azdk-panel #az-error { border-left:4px solid #b73123; background:white; padding:14px; margin:10px 0 }
+#azdk-panel .az-compact { display:none }
+#azdk-panel .az-compact button[aria-expanded=true] { color:var(--accent); background:var(--soft); border-color:var(--accent) }
+@container (max-width:1010px) {
+    #azdk-panel .az-layout { grid-template-columns:minmax(0,1fr) 270px; gap:12px }
+    #azdk-panel .az-row { grid-template-columns:1fr 34px; gap:8px }
+    #azdk-panel .az-row :is(.az-amount,select) { grid-row:2; grid-column:1/-1 }
+    #azdk-panel .az-row .az-reset { grid-row:1; grid-column:2 }
+    #azdk-panel .az-row .az-status { display:none }
+    #azdk-panel .az-row small { margin-left:0 }
+    #azdk-panel .az-box, #azdk-panel section { padding:13px }
+}
+@container (max-width:735px) {
+    #azdk-panel .az-layout { display:flex; flex-direction:column; align-items:stretch }
+    #azdk-panel aside { position:static; order:-1; display:grid; grid-template-columns:1fr 1fr; gap:12px }
+    #azdk-panel .az-box { margin:0; min-width:0 }
+    #azdk-panel .az-scene { height:145px }
+    #azdk-panel .az-tile { scale:.84 }
+    #azdk-panel footer { padding:9px; gap:9px; bottom:0 }
+    #azdk-panel :is(.button,select) { font-size:13px; min-height:36px }
+    #azdk-panel input[type=number] { font-size:16px; min-height:36px }
+    #azdk-panel .az-toolbar { gap:8px }
+    #azdk-panel .az-search { flex-basis:100% }
+    #azdk-panel nav { padding:9px }
+    #azdk-panel nav a { padding:6px 7px }
+}
+@container (max-width:520px) {
+    #azdk-panel .az-compact { display:flex; gap:8px; margin-bottom:12px }
+    #azdk-panel .az-compact button { flex:1 }
+    #azdk-panel .az-box:not(.expanded), #azdk-panel aside:not(:has(.expanded)) { display:none }
+    #azdk-panel .az-toolbar label:not(.az-search) { flex-basis:100% }
+    #azdk-panel .az-toolbar button { flex:1; white-space:nowrap; padding-inline:4px }
+    #azdk-panel aside { grid-template-columns:1fr }
+    #azdk-panel .az-presets { grid-template-columns:repeat(2,minmax(0,1fr)) }
+    #azdk-panel .az-presets button { padding:7px }
+    #azdk-panel footer .button { font-size:12px; padding:6px 9px }
+}
+@media (max-height:740px) { #azdk-panel aside { position:static } }
+@media (forced-colors:active) { #azdk-panel .az-switch input[type=checkbox] { appearance:auto } #azdk-panel .az-switch input::before { display:none !important } }

@@ -1,0 +1,30 @@
+.azdk-admin { max-width: 1280px; color: #202b39 }
+.azdk-admin > p { max-width: 105ch; font-size: 14px; line-height: 1.6 }
+.azdk-admin a:focus-visible { outline: 2px solid #2271b1; outline-offset: 3px }
+.azdk-admin .azdk-metrics { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 12px; margin-block: 22px }
+.azdk-admin .azdk-metrics a { display: block; padding: 18px; border: 1px solid #d5dce0; border-radius: 6px; background: #fff; font-size: 14px; text-decoration: none; line-height: 1.45; color: #21435d }
+.azdk-admin .azdk-metrics a:hover { border-color: #42774b }
+.azdk-admin .azdk-metrics a[aria-current] { background: #1c2938; color: #fff; border-color: #1c2938 }
+.azdk-admin .azdk-metrics b { display: block; font-size: 26px; font-weight: 600; margin-bottom: 4px }
+.azdk-admin .azdk-metrics a[aria-current] b { color: #bcdf81 }
+.azdk-admin .azdk-help { background: white; padding: 14px 18px; border: 1px solid #d5dce0; border-radius: 5px }
+.azdk-admin summary { font-size: 14px; font-weight: 600; cursor: pointer }
+.azdk-admin .azdk-help li { font-size: 14px; max-width: 92ch }
+.azdk-admin .azdk-list { overflow-x: auto }
+.azdk-admin .widefat { min-width: 680px }
+.azdk-admin .widefat td, .azdk-admin .widefat th { font-size: 14px; padding: 14px; vertical-align: middle; overflow-wrap: anywhere }
+.azdk-admin .widefat th { font-weight: 600 }
+.azdk-admin .widefat td:first-child { width: 52% }
+.azdk-admin .widefat td div { margin-top: 5px; max-width: 70ch; line-height: 1.5 }
+.azdk-admin .widefat td:nth-child(3) { min-width: 144px }
+.azdk-admin .azdk-flag { display: inline-block; font-size: 13px; background: #fff0cc; color: #744814; padding: 4px 8px; border-radius: 3px; margin: 3px 1px }
+.azdk-admin .azdk-search { margin-block: 14px }
+.azdk-admin .azdk-search label { display: block; font-weight: 600; margin-bottom: 5px }
+.azdk-admin .azdk-search input { margin-right: 10px; max-width: 100% }
+.azdk-admin .azdk-tools a { display: inline-block; padding-block: 5px }
+.azdk-admin [hidden] { display: none !important }
+@media (max-width: 840px) {
+    .azdk-admin .azdk-metrics { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px }
+    .azdk-admin .azdk-metrics a { padding: 12px }
+    .azdk-admin .azdk-metrics b { font-size: 21px }
+}

@@ -1,0 +1,301 @@
+/* The browser owns navigation, history, scroll restoration and cancellation.
+   Both documents must opt in. Keep the fixed navigation crisp between pages. */
+@media (prefers-reduced-motion: no-preference) {
+    @view-transition { navigation: auto }
+    .nav02.w-nav { view-transition-name: azdk-navigation }
+    ::view-transition { pointer-events: none }
+    ::view-transition-group(root),
+    ::view-transition-old(root),
+    ::view-transition-new(root) {
+        animation-duration: var(--azdk-page,150ms);
+        animation-timing-function: var(--azdk-ease,ease-out);
+    }
+    ::view-transition-group(azdk-navigation),
+    ::view-transition-new(azdk-navigation) { animation: none }
+    ::view-transition-old(azdk-navigation) { display: none }
+}
+
+/* Match this export's fixed header on first paint. The guide and product
+   ResizeObservers still set their own inline measurements when ready. */
+html { --azp-nav: 141px }
+html #azig { --navedge: 141px }
+@media (max-width: 991px) {
+    html { --azp-nav: 127px }
+    html #azig { --navedge: 127px }
+    /* The exported links were 100% wide plus margins, outside the menu. */
+    .nav02 .nav02_link:is(.spillere,.tilbehor) {
+        width: calc(100% - 40px);
+        margin-inline: 20px;
+    }
+}
+@media (max-width: 479px) {
+    /* The intrinsic 60px SVG occupied the label on narrow screens. Keep
+       the normal and hover images aligned inside the 40px text inset. */
+    .nav02 .dropdown_toggle.bilmerke,
+    .nav02 .dropdown_toggle.bilmerke:hover {
+        background-position: 10px 50%;
+        background-size: 24px 24px;
+    }
+}
+/* Reserve the actual search controls, including wrapped quick links, without
+   exposing inactive buttons. A blocked guide script keeps its static fallback. */
+html.azdk-starting #azig:not(.ag-ready) .ag-hero .ag-interactive:not([hidden]) {
+    visibility: hidden;
+}
+html.azdk-starting #azig:not(.ag-ready) .ag-hero .ag-finder.ag-interactive:not([hidden]) {
+    display: block !important;
+}
+html.azdk-starting #azig:not(.ag-ready) .ag-hero .ag-quick.ag-interactive:not([hidden]) {
+    display: flex !important;
+}
+@media screen and (max-width: 900px) {
+    /* The mobile grid puts the device picker above the instructions. */
+    html.azdk-starting #azig:not(.ag-ready) .ag-columns .ag-aside.ag-interactive:not([hidden]) {
+        display: block !important;
+        visibility: hidden;
+    }
+}
+.list-menu-item_image:not([src]):not([srcset]) { visibility: hidden }
+
+/* Keep the original mobile wash over the local landscape. */
+@media (max-width: 479px) {
+    .home .h01.header_1_container-copy {
+        --azdk-tint: linear-gradient(rgba(10,43,60,.2),rgba(130,139,156,0));
+    }
+}
+
+/* Preserve the theme's full background stack when it approaches the viewport.
+   No observer, blocked script, print and keyboard navigation all keep the art. */
+@media screen {
+    html.azdk-defer .c11:not(.azdk-near):not(:focus-within),
+    html.azdk-defer .bottom_newsletter_signup:not(.azdk-near):not(:focus-within) {
+        background-image: none;
+        background-color: #222b38;
+    }
+    html.azdk-defer .t06_slider:not(.azdk-near):not(:focus-within)
+        :is(.t06_avatar,.t06_avatar_02,.t06_avatar_03,.t06_avatar_04) {
+        background-image: none;
+    }
+}
+
+/* Webflow also targets these by class. Its 100px entrance must never make
+   visible cards, payment marks or keyboard targets transparent during a scroll. */
+body :is(.collection-item__card-product,.payment_option_image,.f01_link,.cl02_logo,
+         .footer_contact_wrap,.f01_social_wrap_contact,.t06_title,.t06_h3,
+         .t06_slider .w-slider-arrow-right,.t06_slider .w-slider-nav) {
+    opacity: 1 !important;
+    transform: none !important;
+    will-change: auto !important;
+}
+
+/* Animating the width of every sibling in the header used to reflow the menu. */
+@media (min-width: 992px) {
+    .nav02 .logo-link {
+        position: relative;
+        width: 132px;
+        height: 48px;
+        align-items: center;
+        flex: none;
+    }
+    .nav02 .logo-link .logo_image_2 {
+        position: absolute;
+        left: 0;
+        width: 48px;
+        height: 48px;
+        margin: 0;
+        opacity: 0;
+        transform: scale(.45);
+        transform-origin: left center;
+    }
+    .nav02 .logo-link .logo-image {
+        width: 120px;
+        height: auto;
+        margin-left: 12px;
+        transform-origin: left center;
+    }
+}
+@supports (animation-timeline: scroll()) {
+    @media (min-width: 992px) and (prefers-reduced-motion: no-preference) {
+        .nav02 .logo-link .logo_image_2, .nav02 .logo-link .logo-image {
+            animation: azdk-brand linear both;
+            animation-duration: auto;
+            animation-timeline: scroll(root block);
+            animation-range: 0% var(--azdk-brand,3%);
+        }
+        .nav02 .logo-link .logo_image_2 { animation-name: azdk-mark }
+        @keyframes azdk-mark { to { opacity: 1; transform: scale(1) } }
+        @keyframes azdk-brand { to { transform: translateX(48px) scale(.53333) } }
+    }
+}
+
+/* Prevent the theme's catch-all transitions from interpolating layout or shadows. */
+.nav02 :is(.logo-link,.nav02_logo,.nav02_link,.nav02_search,.nav02_email,.nav02_account_toggle,
+           .nav02_lang_toggle,.nav05_social_link,.dropdown_toggle,.dropdown-link,.search-wrapper),
+body :is(.f01_link,.footer_contact,.f01_social_circle,.social-link-footer,.submit-azom-button-main,
+         .features_azom_card_1,.features_azom_card_2,.features_azom_card_3,.button-azom.ghost,
+         .faq01_block,.collection-item__card-product,.collection-item__card-blog) {
+    transition: none;
+}
+.collection-item__card-product .wrapper-image__img,
+.c11 .c11_image_01, .c11 .c11_image_shadow,
+.f01 .bottom_logo_signup, body :is(.image-tem,.image-team-second,.image-team-third,.c07_image,.image-58) {
+    height: auto;
+}
+.cl02_logo .cl02_logo_img, .payment_option_image { object-fit: contain }
+.collection-item__card-product .card-product_wrapper-image {
+    display: block;
+    height: auto;
+    overflow: hidden;
+    background: white;
+}
+.collection-item__card-product .wrapper-image__img {
+    width: 100%;
+    transform: none;
+    transform-origin: center;
+}
+.card-product_wrapper-image .azdk-card { display: block }
+.collection-item__card-product .wrapper-text__line { transform-origin: left center }
+.collection-item__card-product a:focus-visible, .nav02 a:focus-visible, .f01 a:focus-visible {
+    outline: 3px solid #538d29;
+    outline-offset: 3px;
+}
+@media (prefers-reduced-motion: no-preference) {
+    .azdk-arrive { animation: azdk-arrival var(--azdk-entry,190ms) var(--azdk-ease,cubic-bezier(.2,.7,.25,1)) }
+    @keyframes azdk-arrival { from { opacity: var(--azdk-fade,.84); transform: translateY(var(--azdk-rise,6px)) } }
+    .nav02 :is(.nav02_logo,.logo-link,.nav02_email,.nav05_social_link),
+    .f01 :is(.footer_contact,.f01_social_circle,.social-link-footer) {
+        transition: transform var(--azdk-links,170ms) var(--azdk-ease,cubic-bezier(.2,.7,.25,1)), opacity var(--azdk-link-opacity,150ms) var(--azdk-ease,ease-out);
+    }
+    body :is(.features_azom_card_1,.features_azom_card_2,.features_azom_card_3) {
+        transition: transform var(--azdk-lift_time,170ms) var(--azdk-ease,cubic-bezier(.2,.7,.25,1)), opacity var(--azdk-link-opacity,150ms) var(--azdk-ease,ease-out);
+    }
+    .collection-item__card-product :is(.wrapper-image__img,.wrapper-text__line) {
+        transition: transform var(--azdk-hover,220ms) var(--azdk-ease,cubic-bezier(.2,.7,.25,1));
+    }
+    @media (hover: hover) and (pointer: fine) {
+        .collection-item__card-product:hover .wrapper-image__img { transform: scale(var(--azdk-zoom,1.025)) !important }
+        .collection-item__card-product:hover .wrapper-text__line { transform: scaleX(var(--azdk-line,1.45)) }
+        body :is(.features_azom_card_1,.features_azom_card_2,.features_azom_card_3):hover {
+            transform: translateY(var(--azdk-lift,-2px));
+        }
+    }
+}
+@media (prefers-reduced-motion: reduce) {
+    .nav02, .nav02 :is(.navigation-dropdown,.navigation-dropdown-new,.search-anomation-div),
+    body :is(.wrapper-image__img,.features_azom_card_1,.features_azom_card_2,.features_azom_card_3,
+             .f01_social_circle,.footer_contact,.main-button,.button-azom) {
+        animation: none !important;
+        transition: none !important;
+    }
+    /* Webflow prepends this cached value to later transitions. "none, transform …"
+       is invalid when the visitor turns reduced motion back off. */
+    .nav02 .w-nav-menu, body :is(.t06_slider,.slider-2) .w-slide {
+        animation: none !important;
+        transition: all 0s !important;
+    }
+    .nav02, .nav02 :is(.navigation-dropdown,.navigation-dropdown-new,.search-anomation-div),
+    body :is(.wrapper-image__img,.features_azom_card_1,.features_azom_card_2,.features_azom_card_3,
+             .f01_social_circle,.footer_contact,.main-button) {
+        transform: none !important;
+    }
+}
+
+/* Preserve the selected picture's space on slow and failed requests. */
+.collection-item__card-product .wrapper-image__img[hidden] { display: none }
+.azdk-photo-error:empty { display: none }
+.azdk-photo-error {
+    position: absolute;
+    inset: 45% 12% auto;
+    color: #693328;
+    text-align: center;
+    pointer-events: none;
+    font: 500 14px/1.45 Poppins, sans-serif;
+}
+img[data-azdk-failed],
+#azig img:is([data-azdk-failed],[data-azdk-pending]) + .ag-marker { visibility: hidden }
+#azp-product .azp-photo:has(.azp-main-img[data-azdk-failed]) { grid-template-columns: minmax(0, 1fr) }
+#azp-product .azp-main-img[data-azdk-failed] { height: var(--azdk-error-height, 100%) }
+:is(.azp-photo,.azp-dialog,.ag-diagram-sheet):has(img[data-azdk-pending])::after {
+    content: "";
+    position: absolute;
+    inset: 0 25% auto;
+    height: 3px;
+    background: #76a645;
+    pointer-events: none;
+}
+
+#azmc::backdrop { background-color: rgba(7,11,18,var(--azdk-dark,.66)) }
+
+/* Leave the plugins' open/close semantics, focus management and transforms intact. */
+@media (pointer: fine) {
+    /* Waiting for the footer's mini-cart would shift the page after first paint. */
+    html { scrollbar-gutter: stable }
+}
+@media (prefers-reduced-motion: no-preference) {
+    .azp-thumbs { scroll-behavior: var(--azdk-thumbs,smooth) }
+    :is(.azp-photo,.azp-dialog,.ag-diagram-sheet):has(img[data-azdk-pending])::after {
+        transform-origin: left center;
+        animation: azdk-wait var(--azdk-wait,1.2s) var(--azdk-ease,ease-out) var(--azdk-delay,160ms) backwards;
+    }
+    @keyframes azdk-wait { from { opacity: 0; transform: scaleX(.1) } }
+    #azp-product :is(.azp-sticky:not([hidden]),.azp-sheet[open],.azp-dialog[open]),
+    #azig :is(.ag-popup:not([hidden]),#azig-picture[open]), #azc .azc-mobile:not([hidden]) {
+        animation: azdk-open var(--azdk-open,165ms) var(--azdk-ease,cubic-bezier(.18,.72,.24,1));
+    }
+    @keyframes azdk-open { from { opacity: var(--azdk-openfade,.7); translate: 0 var(--azdk-offset,6px) } }
+    #azp-product .azp-icon, #azp-product .azp-toggle-extra svg, #azmc-open svg,
+    #azc .azc-coupon summary svg:last-child, #azp-product details > summary svg:last-child,
+    #azig details > summary > svg:last-child, #azig #azig-expand svg {
+        transition: transform var(--azdk-icons,165ms) var(--azdk-ease,cubic-bezier(.2,.7,.25,1));
+        transform-origin: center;
+    }
+    #azp-product .azp-icon:active, #azmc-open:active svg { transform: scale(var(--azdk-press,.95)) }
+    #azmc #azmc-body, #azmc #azmc-foot { transition: opacity var(--azdk-busy,130ms) var(--azdk-ease,ease-out) }
+    #azmc[aria-busy=true] :is(#azmc-body,#azmc-foot) { transition-delay: var(--azdk-busy,130ms) }
+    #azc .azc-primary { transition: transform var(--azdk-button,155ms) var(--azdk-ease,ease-out) }
+    #azc .azc-updated { animation: azdk-confirm var(--azdk-confirm,220ms) var(--azdk-ease,ease-out) }
+    @keyframes azdk-confirm { from { opacity: .72 } }
+
+    #azc .azc-primary:hover:not(:active) { transform: translateY(var(--azdk-buttonrise,-1px)) }
+    /* Browsers without discrete dialog transitions use the original opening animation. */
+    #azmc[open] { animation-duration: var(--azdk-drawer,185ms); animation-timing-function: var(--azdk-ease,ease-out) }
+
+    /* Modern dialogs can finish a short exit after close(), without delaying
+       Escape or focus restoration in JavaScript. Older engines keep native close. */
+    @supports (transition-behavior: allow-discrete) and (overlay: auto) {
+        #azmc, #azmc[open] {
+            animation: none;
+            transition: transform var(--azdk-drawer,185ms) var(--azdk-ease,cubic-bezier(.2,.75,.25,1)),
+                        display var(--azdk-drawer,185ms) allow-discrete, overlay var(--azdk-drawer,185ms) allow-discrete;
+        }
+        #azmc:not([open]) { transform: translateX(var(--mc-start,100%)); pointer-events: none }
+        #azmc[open] { transform: translateX(0) }
+        #azmc::backdrop {
+            transition: opacity var(--azdk-shade,170ms) var(--azdk-ease,ease-out), display var(--azdk-shade,170ms) allow-discrete, overlay var(--azdk-shade,170ms) allow-discrete;
+        }
+        #azmc:not([open])::backdrop { opacity: 0; pointer-events: none }
+        @starting-style {
+            #azmc[open] { transform: translateX(var(--mc-start,100%)) }
+            #azmc[open]::backdrop { opacity: 0 }
+        }
+    }
+}
+@media (prefers-reduced-motion: reduce) {
+    #azp-product .azp-thumbs, #azmc-body, #azig .ag-preview { scroll-behavior: auto }
+    #azmc[open], #azmc::backdrop, #azc :is(a,button,summary) {
+        animation: none !important;
+        transition: none !important;
+    }
+}
+
+/* Preserve selected, pressed and focus styles in the car finder and contact form. */
+.azf-wrap button:is(.azf-reset-btn,.azf-brand-pill,.azf-chip),
+.azc-page button:is(.azc-topic-btn,.azc-copy-btn) {
+    transition: background-color var(--azdk-color,140ms) var(--azdk-ease,ease-out), border-color var(--azdk-color,140ms) var(--azdk-ease,ease-out), color var(--azdk-color,140ms) var(--azdk-ease,ease-out);
+}
+@media (prefers-reduced-motion: reduce) {
+    .azf-wrap :is(button,input,select), .azc-page :is(a,button,input,textarea,.azc-faq-plus) {
+        transition: none !important;
+    }
+    .azc-page a.azc-shortcut-card:hover { transform: none }
+}

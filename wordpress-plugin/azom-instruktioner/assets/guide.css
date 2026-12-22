@@ -1,0 +1,528 @@
+/* The fixed header still has the cart. Keep the duplicate off the step controls. */
+body:has(#azig) #fkcart-floating-toggler { display: none !important }
+#azig {
+    --ink: #1c2633;
+    --sub: #516071;
+    --green: #396e1f;
+    --accent: #a7d853;
+    --wash: #f0f7e9;
+    --stroke: #dce2e7;
+    --radius: 13px;
+    --navedge: 142px;
+    --inset: var(--navedge);
+    background: #f5f7f9;
+    color: var(--ink);
+    padding-top: var(--inset);
+    font: 400 15px/1.65 Poppins, "Segoe UI", sans-serif;
+    isolation: isolate;
+    text-align: left;
+    text-transform: none;
+    overflow-wrap: anywhere;
+    -webkit-text-size-adjust: 100%;
+}
+#azig, #azig *, #azig *::after, #azig *::before { box-sizing: border-box }
+#azig [hidden], #azig:not(.ag-ready) .ag-interactive, #azig.ag-ready .ag-fallback,
+#azig.ag-direct:not(.ag-ready) .ag-columns,
+#azig:is(.ag-wait,.ag-locked:not(.ag-ready)) :is(.ag-nav, #stik, #opsaetning, .ag-lower, #downloads) { display:none !important }
+#azig .ag-direct-text :is(p,ol,h2) { margin-block: 14px }
+#azig :where(h1,h2,h3,p,ul,ol,summary,button,input,textarea,img,progress) { margin: 0 }
+#azig :is(h1,h2,h3) { color: inherit; text-align: left; text-wrap: balance; font-weight: 600 }
+#azig :is(h1,h2) { font-family: Oswald, "Arial Narrow", Impact, sans-serif; line-height: 1.16; text-transform: uppercase; letter-spacing: -.015em }
+#azig h2 { font-size: clamp(26px, 2.4vw, 34px) }
+#azig h3 { font: 600 17px/1.45 Poppins, "Segoe UI", sans-serif }
+#azig :is(p,ol,ul,li,small) { font: inherit; color: inherit; text-align:left; opacity:1 }
+#azig strong { font-weight: 600 }
+#azig :is(ul,ol) { padding: 0 0 0 1.28em }
+#azig li + li { margin-top: 9px }
+#azig li::marker { color: #598c34; font-weight: 600 }
+#azig svg { display: inline-block; vertical-align: middle; flex-shrink: 0 }
+#azig button, #azig input, #azig textarea { padding: 0; border: 0; box-shadow: none; background: none; font: inherit; text-transform: none; color: inherit; letter-spacing: inherit; border-radius: 0 }
+#azig button { cursor: pointer; min-width: 0; width: auto; height: auto; white-space: normal }
+#azig a { color: var(--green); font-weight: 600; text-decoration: underline; text-underline-offset: .21em; text-decoration-thickness: 1px }
+#azig a:hover { color: #244b11; text-decoration-thickness: 2px }
+#azig :is(button,input,summary,a,textarea) { touch-action: manipulation }
+#azig :focus-visible { outline: 3px solid #3777c8; outline-offset: 4px }
+#azig .ag-hero :focus-visible, #azig .ag-support :focus-visible { outline-color: #cbf398 }
+#azig :is([id],summary,button,a,input,details) { scroll-margin-block: calc(var(--navedge) + 22px) 25px }
+#azig summary { display: flex; align-items: center; gap: 14px; cursor: pointer; list-style: none; line-height: 1.48; font-weight: 600 }
+#azig summary::-webkit-details-marker { display:none }
+#azig summary > svg:last-child { margin-left: auto; color: var(--sub) }
+#azig details[open] > summary > svg:last-child { transform: rotate(180deg); color: var(--green) }
+#azig .ag-inner { width: min(1190px, 90%); margin-inline: auto }
+#azig .ag-sr, #azig .ag-skip:not(:focus) { position: absolute; clip-path: inset(50%); height: 1px; width: 1px; overflow: hidden; white-space: nowrap }
+#azig .ag-skip:focus { display: block; padding: 12px; background: white }
+#azig .ag-text { color: var(--green); display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding-block: 9px; min-height: 44px; font-size: 14px; font-weight: 600; text-decoration: none }
+#azig .ag-text:hover { text-decoration: underline; text-underline-offset: 4px }
+
+/* Finder */
+#azig .ag-hero { position: relative; z-index: 3; color: white; background: #101721 }
+#azig .ag-hero-photo, #azig .ag-hero::after { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none }
+#azig .ag-hero-photo { object-fit: cover; object-position: 70% 53% }
+#azig .ag-hero::after { content: ""; background: linear-gradient(90deg,rgba(13,21,31,.91),rgba(14,22,32,.81) 31%,rgba(13,21,31,.28) 59%,rgba(13,21,31,.05) 88%) }
+#azig .ag-hero-copy { position: relative; z-index: 1; width: min(55%, 600px); padding: clamp(52px,4.2vw,80px) 0 }
+#azig .ag-eyebrow { display: flex; gap: 11px; align-items: center; font-size: 12px; font-weight: 600; letter-spacing: .16em; text-transform: uppercase; color: var(--green) }
+#azig .ag-eyebrow::before { content: ""; width: 27px; height: 2px; background: currentColor }
+#azig .ag-hero .ag-eyebrow { color: #b6e475 }
+#azig h1 { font-size: clamp(44px, 4.65vw, 67px); margin: 11px 0 12px; color: white }
+#azig .ag-hero-copy > p { font-size: clamp(15px,1.18vw,17px); max-width: 50ch; line-height: 1.55; color: #e0e6ea }
+#azig .ag-finder { position: relative; margin-top: 27px }
+#azig .ag-searchbox { color: #5b6878; background: #fff; padding: 6px 6px 6px 18px; border-radius: 10px; display: flex; align-items: center; gap: 9px; box-shadow: 0 7px 25px #0002 }
+#azig .ag-searchbox:focus-within { outline: 3px solid var(--accent); outline-offset: 3px }
+#azig .ag-searchbox input { flex: 1 1 0; min-width: 0; width: 100%; height: 45px; font-size: 16px; color: var(--ink); border: 0; appearance: none; background: transparent }
+#azig .ag-searchbox input:focus-visible { outline: 0 }
+#azig .ag-searchbox input::placeholder { font-size: 14px; color: #657181; opacity: 1 }
+#azig .ag-searchbox input::-webkit-search-cancel-button { display: none }
+#azig .ag-clear { display: grid; place-items: center; width: 38px; min-height: 44px; flex-shrink: 0 }
+#azig :is(.ag-go,.ag-cta) { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; gap: 11px; padding: 12px 19px; min-height: 48px; color: #17290f; background: var(--accent); border: 0; border-radius: 7px; font-size: 14px; font-weight: 600; text-decoration: none }
+#azig :is(.ag-go,.ag-cta):hover { background: #bae875; color: #17290f }
+#azig .ag-searchbox button:focus-visible { outline: 3px solid #305eac; outline-offset: 1px }
+#azig .ag-quick { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin-top: 15px; font-size: 12px; color: #dde4ee }
+#azig .ag-quick span { margin-right: 4px }
+#azig .ag-quick button { font: inherit; color: #fff; border: 1px solid #ffffff50; border-radius: 99px; padding: 5px 12px; background: #ffffff0f; min-height: 33px }
+#azig .ag-quick button:hover { color: #d1ff99; border-color: #b6e475 }
+#azig .ag-popup { position: absolute; width: 100%; z-index: 2; top: calc(100% + 10px); max-height: min(390px,47vh); overflow-y: auto; overscroll-behavior: contain; background: #fff; color: var(--ink); border: 1px solid var(--stroke); border-radius: 11px; box-shadow: 0 14px 35px #0e162840; padding: 6px }
+#azig .ag-popup [role=option] { cursor: pointer; padding: 11px 14px; border-radius: 7px; font-size: 14px }
+#azig .ag-popup [aria-selected=true], #azig .ag-popup [role=option]:hover { background: var(--wash) }
+#azig .ag-popup [aria-selected=true] { box-shadow: inset 3px 0 #518c27 }
+#azig small { display: block; color: var(--sub); font-size: 12px; line-height: 1.45; margin-top: 3px }
+#azig .ag-empty { padding: 15px; font-size: 14px }
+#azig .ag-empty a { display: inline-block; padding: 12px 16px 5px 0 }
+#azig .ag-nav { color: var(--ink); background: white; border-bottom: 1px solid var(--stroke); box-shadow: 0 3px 7px #202e3d04 }
+#azig .ag-nav .ag-inner { display: flex; justify-content: space-between; align-items: stretch }
+#azig .ag-nav a { padding-block: 21px; display: flex; gap: 10px; align-items: center; justify-content: center; color: #364353; font-size: 14px; text-decoration: none; font-weight: 500; line-height: 1.45 }
+#azig .ag-nav a svg { color: #4a812b }
+#azig .ag-nav a:hover, #azig .ag-nav a[aria-current] { color: var(--green); box-shadow: inset 0 -3px #79ad3d }
+
+/* Installation and model-specific checks */
+#azig .ag-body { padding-block: 43px 30px }
+#azig .ag-columns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(310px, 33%); gap: clamp(24px, 3.2vw, 55px); align-items: start }
+#azig .ag-heading { margin-bottom: 22px; display: flex; align-items: center; justify-content: space-between; gap: 12px }
+#azig .ag-progress { display: flex; align-items: center; gap: 11px; flex-shrink: 0; font-size: 13px; font-weight: 500; color: var(--sub); font-variant-numeric: tabular-nums }
+#azig progress { display: block; border: none; width: 99px; height: 7px; background-color: #dbe1e6; border-radius: 9px; overflow: hidden; accent-color: #60952e }
+#azig progress::-webkit-progress-bar { background-color: #dbe1e6 }
+#azig progress::-webkit-progress-value { background: #60952e; border-radius: 9px }
+#azig progress::-moz-progress-bar { background: #60952e; border-radius: 9px }
+#azig :is(.ag-step,.ag-device,.ag-row,.ag-file), #azig .ag-parts details, #azig #azig-model { background: #fff; border: 1px solid var(--stroke); border-radius: var(--radius); box-shadow: 0 2px 5px #1c263305 }
+#azig .ag-step + .ag-step { margin-top: 11px }
+#azig .ag-step summary { padding: 17px 22px; font-size: 17px; gap: 16px }
+#azig summary:hover { color: var(--green) }
+#azig .ag-step[open] { box-shadow: 0 5px 18px #1c263308; border-color: #cdd8c8 }
+#azig .ag-step[open] > summary { padding-top: 21px; padding-bottom: 11px }
+#azig .ag-num { width: 36px; height: 36px; flex: 0 0 36px; display: grid; place-items: center; background: #eff2f5; color: #495565; font-size: 16px; border-radius: 50%; font-variant-numeric: tabular-nums }
+#azig .ag-num svg, #azig .ag-complete .ag-num span { display: none }
+#azig .ag-step[open] .ag-num { background: var(--accent); color:#17290f }
+#azig .ag-complete .ag-num svg { display: block }
+#azig .ag-step.ag-complete .ag-num { background: #447922; color: white }
+#azig .ag-step-content { padding: 0 24px 12px 74px; color: #39495b; font-size: 14px; line-height: 1.75 }
+#azig .ag-step-content ul { padding-left: 1.15em }
+#azig .ag-caution { display: flex; align-items: flex-start; gap: 11px; margin: 17px 0; padding: 13px 15px; background: #fff8e9; color: #634418; border-radius: 8px; line-height: 1.6; font-size: 13px }
+#azig .ag-caution svg { color: #9c610e; margin-top: 1px }
+#azig .ag-step-controls, #azig .ag-progress-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 15px }
+#azig .ag-step-controls { border-top: 1px solid #e6ebee; padding-top: 6px }
+#azig .ag-progress-foot { font-size: 13px; color: var(--sub); margin-top: 6px }
+#azig .ag-progress-foot .ag-text { font-size: inherit }
+#azig .ag-step-controls label { display: inline-flex; gap: 9px; align-items: center; cursor: pointer; color: var(--ink); font-size: 14px; font-weight: 500; min-height: 44px; margin: 0 }
+#azig .ag-step-controls input { height: 20px; width: 20px; cursor: pointer; accent-color: var(--green); appearance: auto }
+#azig .ag-device { padding: 23px }
+#azig .ag-device h2 { font-size: 23px; margin-bottom: 19px }
+#azig .ag-accessory-side p { color:var(--sub); font-size:14px; margin-bottom:12px }
+#azig #azig-manual { margin: 8px 0; gap: 7px; min-height:44px }
+#azig .ag-catalog { margin-top:30px }
+#azig .ag-catalog-head { display:flex; flex-wrap:wrap; gap:4px 16px; align-items:center; justify-content:space-between; margin-bottom:12px }
+#azig #azig-expand[aria-expanded=true] svg { transform:rotate(180deg) }
+#azig #azig-filter { display:flex; flex-wrap:wrap; align-items:center; gap:10px 18px; margin-bottom:18px; font-size:14px }
+#azig #azig-filter label { font-weight:500; margin:0 }
+#azig #azig-filter-field { border:1px solid #758391; padding:10px 15px; border-radius:8px; background:white; font-size:16px; width:min(100%,400px); min-height:46px }
+#azig #azig-items { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px }
+#azig #azig-items a { position:relative; border:1px solid var(--stroke); border-radius:10px; padding:16px 38px 16px 18px; background:white; color:var(--ink); font-size:14px; text-decoration:none }
+#azig #azig-items a::after { position:absolute; right:14px; top:calc(50% - 15px); content:"→"; color:var(--green); font-size:19px }
+#azig #azig-items a:hover { border-color:#74a43f; text-decoration:underline }
+#azig #azig-items small { font-weight:400 }
+#azig #azig-filter:not([hidden]) + #azig-items { max-height:min(65vh,560px); overflow:auto; padding:8px; scroll-padding:12px }
+@media (max-width: 900px) {
+    #azig #azig-items { grid-template-columns:repeat(2,minmax(0,1fr)) }
+}
+@media (max-width: 660px) {
+    #azig #azig-items { grid-template-columns:1fr; gap:8px }
+    #azig .ag-catalog-head { margin-bottom:5px }
+    #azig #azig-items a { padding-block:12px }
+}
+#azig .ag-types { display: grid; gap: 10px }
+#azig .ag-types button { display: grid; grid-template-columns: 24% minmax(0,1fr) 21px; gap: 13px; align-items: center; text-align: left; background: white; border: 1px solid var(--stroke); border-radius: 9px; padding: 12px 13px; min-height: 78px; color: var(--ink); line-height: 1.4; font-size: 14px }
+#azig .ag-types img { width: 100%; height: 50px; object-fit: contain; mix-blend-mode: multiply }
+#azig .ag-choice { display: grid; place-items: center; border: 1.5px solid #758391; width: 20px; height: 20px; border-radius: 50%; color: #fff }
+#azig .ag-choice svg { display: none; stroke-width: 2.8 }
+#azig .ag-types button:hover { border-color: #699747 }
+#azig .ag-types [aria-pressed=true] { background: #f5faef; border-color: #6b9d44; box-shadow: inset 0 0 0 1px #6b9d44 }
+#azig [aria-pressed=true] .ag-choice { background: #507f2d; border-color: #507f2d }
+#azig [aria-pressed=true] .ag-choice svg { display: block }
+#azig .ag-actions { margin-top: 14px; display: grid; grid-template-columns: repeat(2,1fr); gap: 10px }
+#azig .ag-actions button { padding: 10px 6px; min-height: 46px; font-size: 13px; line-height: 1.45; display:flex; align-items:center; justify-content:center; gap:8px; font-weight: 500; background: #fff; border: 1px solid var(--stroke); border-radius: 8px }
+#azig .ag-actions button:hover { border-color: #6b9d44; color: var(--green) }
+#azig #azig-feedback { text-align:center; font-size:13px; color:var(--green); margin-top: 6px }
+#azig #azig-feedback input { width:100%; padding: 8px; background:white }
+#azig #azig-model { padding: 26px 30px 19px; margin-bottom: 32px; border-left: 4px solid #81b347 }
+#azig #azig-model.ag-hold { background: #fffbf1; border-color: #d8ae68 }
+#azig .ag-model-head { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px }
+#azig #azig-model h2 { font-size: 29px; margin: 5px 0 }
+#azig #azig-model h3 { margin: 18px 0 8px }
+#azig #azig-model ul { max-width: 92ch }
+#azig #azig-choices button { border-radius: 8px; border:1px solid #b0c898; min-height:44px; font-weight: 500; font-size:14px; text-align:left; background: var(--wash); padding:10px 14px; margin:10px 10px 0 0 }
+#azig #azig-choices button:hover { border-color: var(--green) }
+#azig #azig-product { font-size: 14px; color: var(--sub) }
+#azig .ag-muted { font-size: 13px; color: var(--sub); margin-top:14px }
+#azig #azig-stop { margin: 15px 20px 10px 0 }
+#azig .ag-reset { margin-top: 5px; font-size: 13px }
+#azig .ag-links, #azig #azig-references { display:grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,255px),1fr)); gap: 12px; margin-top: 18px }
+#azig :is(.ag-links,#azig-references) a { padding: 12px 16px; font-size: 14px; border-radius: 9px; text-decoration: none; background: #f2f6f0; line-height: 1.55 }
+#azig :is(.ag-links,#azig-references) a:hover strong { text-decoration: underline }
+#azig :is(.ag-links,#azig-references) a small { font-weight: 400 }
+#azig #azig-references a img { float: left; width: min(33%, 100px); height: 66px; object-fit: contain; background: #fff; margin-right: 14px; border-radius: 6px }
+#azig #azig-picture { background:#fff; color:var(--ink); width:min(92vw, 820px); max-width:none; padding: 12px 20px; margin:auto; overflow:auto; overscroll-behavior:contain; border:0; border-radius:var(--radius) }
+#azig #azig-picture:not([open]) { display:none }
+#azig #azig-picture::backdrop { background:rgba(13,21,31,.82) }
+#azig .ag-photo-head { display:flex; gap:15px; align-items:center; justify-content:space-between; margin-bottom:8px }
+#azig .ag-photo-head button { display:grid; place-items:center; width:44px; height:44px; flex:none; border-radius:50%; background:var(--wash); color:var(--green) }
+#azig .ag-preview img { width:100%; height:auto; max-height:66vh; object-fit:contain; display:block }
+#azig #azig-picture a { display:inline-flex; align-items:center; gap:8px; min-height:44px; margin-top:5px; font-size:14px }
+
+/* Reference information */
+#azig .ag-section { border-top: 1px solid #d5dce2; padding-top: 33px; margin-top: 36px }
+#azig .ag-section > p { color: var(--sub); margin: 10px 0 22px; font-size: 14px }
+#azig .ag-parts { display: grid; gap: 17px; grid-template-columns: repeat(4, minmax(0,1fr)); align-items: start }
+#azig .ag-parts summary { display: grid; align-items: center; grid-template-columns: minmax(0,1fr) 18px; padding: 19px; gap: 15px 6px; font-size:16px }
+#azig .ag-parts small { font-weight: 400 }
+#azig .ag-parts img { grid-column:1/-1; width:100%; object-fit:contain; height:120px; border-radius:7px }
+#azig .ag-copy { padding: 0 20px 20px; color: #3d4c5d; font-size:14px; line-height:1.75 }
+#azig .ag-copy p + p, #azig .ag-copy :is(p,ol) + a { margin-top:13px }
+#azig .ag-copy a { display: inline-block; font-size: 13px }
+#azig .ag-lower,#azig .ag-downloads { display:grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: clamp(18px,3vw,46px) }
+#azig .ag-row { border-radius: 10px }
+#azig .ag-row summary { font-size: 15px; padding: 17px 20px }
+#azig .ag-row + .ag-row { margin-top: 9px }
+#azig #fejlfinding details[open] > summary > svg { transform: rotate(45deg) }
+#azig .ag-downloads { gap: 15px; margin: 20px 0 14px }
+#azig .ag-file { display: flex; gap: 16px; align-items: center; padding: 20px; font-size: 15px; font-weight: 400; line-height: 1.5; text-align: left; text-decoration: none; color:var(--ink) }
+#azig .ag-file svg { color:var(--green) }
+#azig .ag-file svg:last-child { margin-left:auto }
+#azig .ag-file:hover { border-color: #659943 }
+#azig .ag-support { display: flex; align-items: center; justify-content: space-between; gap: 35px; border-radius: var(--radius); background: #202a38; padding: clamp(23px,3vw,42px); margin-top: 38px; color:white }
+#azig .ag-support h2 { font-size: 28px; display:flex; gap:12px; align-items:center }
+#azig .ag-support h2 svg { color: var(--accent) }
+#azig .ag-support p { max-width: 78ch; color:#e4ebf3; font-size:14px; margin-top: 12px }
+#azig .ag-copy-help { font-size: 13px; line-height: 1.6; color: #c1e98f; text-align:left; font-weight:500; min-height:44px; padding-top: 5px }
+#azig .ag-copy-help:hover { text-decoration:underline }
+#azig #azig-copy-status { font-size:13px }
+#azig #azig-note { display:block; width:100%; margin-top:10px; padding:12px; background:white; color:var(--ink); font:inherit; min-height:190px }
+#azig .ag-top { width: fit-content; margin:17px auto 0; padding:12px; display:flex; gap:7px; align-items:center; font-size:13px; text-decoration:none }
+
+@media (max-width: 1080px) {
+    #azig .ag-inner { width:92% }
+    #azig .ag-hero-copy { width:59% }
+    #azig .ag-types button { gap:9px; padding: 10px }
+    #azig .ag-device { padding:18px }
+    #azig .ag-parts summary { padding: 16px; font-size: 15px }
+    #azig .ag-step-content { padding-left: 32px }
+}
+@media (max-width: 900px) {
+    #azig { --navedge: 116px }
+    #azig .ag-hero-photo { object-position: 64% center }
+    #azig .ag-hero-copy { width: 65%; padding-block: 42px }
+    #azig h1 { font-size: clamp(35px, 5.3vw, 46px) }
+    #azig .ag-go { padding-inline: 14px }
+    #azig .ag-go span { display:none }
+    #azig .ag-quick span { display:none }
+    #azig .ag-quick button { font-size: 11px; padding: 7px 10px }
+    #azig .ag-nav a { font-size: 12px; flex-direction:column; padding:14px 0; gap:5px }
+    #azig .ag-body { padding-top: 28px }
+    #azig .ag-columns { grid-template-columns: minmax(0,1fr); gap: 25px }
+    #azig .ag-aside { grid-row:1 }
+    #azig .ag-device { background:none; padding:0; border:0; box-shadow:none }
+    #azig .ag-device h2 { font-size:22px; margin-bottom:14px }
+    #azig .ag-types { grid-template-columns: repeat(4, minmax(0,1fr)); gap: 10px }
+    #azig .ag-types button { position: relative; display:flex; flex-direction:column; padding:14px 6px 12px; font-size: 13px; text-align:center; gap:6px }
+    #azig .ag-types img { max-width:80px; height: 48px }
+    #azig .ag-choice { position:absolute; right:6px; top:6px; width:17px; height:17px; background:white }
+    #azig .ag-types small { text-align:center }
+    #azig .ag-actions { margin-top: 9px }
+    #azig .ag-actions button { background:none; border-color:transparent; min-height:44px; padding: 4px }
+    #azig .ag-actions button:hover { border-color:var(--stroke) }
+    #azig .ag-heading { margin-bottom:16px }
+    #azig .ag-parts { grid-template-columns:repeat(2,minmax(0,1fr)) }
+    #azig .ag-lower { display:block }
+    #azig .ag-support { align-items:flex-start; flex-direction:column; gap:14px }
+}
+@media (max-width: 660px) {
+    #azig { --navedge: 110px; font-size:14px }
+    #azig .ag-inner { width: calc(100% - 36px) }
+    #azig .ag-hero-photo { height: 70%; object-position: 80% 47% }
+    #azig .ag-hero::after { background: linear-gradient(0deg,#101721 35%,rgba(16,23,33,.73) 60%,transparent 100%),linear-gradient(90deg,rgba(16,23,33,.7),rgba(16,23,33,.06)) }
+    #azig .ag-hero-copy { padding: 105px 0 24px; width:100% }
+    #azig .ag-hero .ag-eyebrow { font-size:10px; gap:8px; text-shadow:0 1px 3px #000 }
+    #azig h1 { font-size:clamp(31px,8.9vw,44px); margin:7px 0 9px }
+    #azig .ag-hero-copy > p { font-size:14px; max-width:38ch; line-height:1.55 }
+    #azig .ag-finder { margin-top:19px }
+    #azig .ag-searchbox { padding: 5px 5px 5px 13px; gap:7px }
+    #azig .ag-searchbox input::placeholder { font-size:13px }
+    #azig .ag-searchbox > svg { width:19px }
+    #azig .ag-go { min-height:44px; width:44px; padding:0 }
+    #azig .ag-clear { width:30px }
+    #azig .ag-quick { margin-top:12px; gap:6px }
+    #azig .ag-quick button { min-height:36px; padding: 6px 10px; font-size:11.5px }
+    #azig .ag-quick button:nth-of-type(n+4) { display:none }
+    #azig .ag-nav .ag-inner { width: 100%; padding-inline: 7px }
+    #azig .ag-nav a { min-height:69px; padding:10px 4px; font-size:11px; text-align:center; gap:6px; flex:1 1 0 }
+    #azig .ag-nav a:last-child { flex-grow:1.16 }
+    #azig .ag-nav a svg { width:19px; height:19px }
+    #azig .ag-wide-label { display:none }
+    #azig .ag-short-label { display:inline }
+    #azig .ag-types { grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px }
+    #azig .ag-types button { flex-direction:row; min-height:69px; gap:9px; font-size:12px; text-align:left; padding:9px 15px 9px 10px }
+    #azig .ag-types img { width:34%; max-width:58px; height:42px }
+    #azig .ag-types small, #azig .ag-types [aria-pressed=false] .ag-choice { display:none }
+    #azig .ag-types .ag-choice { width:16px; height:16px; top:4px; right:4px }
+    #azig .ag-device h2 { font-size:21px }
+    #azig .ag-body { padding-block:24px 12px }
+    #azig .ag-columns { gap: 15px }
+    #azig .ag-heading { margin-bottom:14px }
+    #azig h2, #azig #azig-model h2 { font-size:24px }
+    #azig .ag-progress { flex-direction:column; align-items:flex-end; gap:4px; font-size:12px }
+    #azig progress { width:74px; height:5px }
+    #azig .ag-step summary, #azig .ag-step[open] > summary { font-size:15px; padding:16px 14px; gap:11px }
+    #azig .ag-num { width:29px; height:29px; flex:0 0 29px; font-size:14px }
+    #azig .ag-step-content { padding: 0 16px 9px; line-height:1.65 }
+    #azig .ag-caution { padding:12px }
+    #azig .ag-step-controls label, #azig .ag-text { font-size:13px }
+    #azig #azig-model { padding:19px 16px 13px; margin-bottom:23px }
+    #azig #azig-model h3 { margin-top:11px }
+    #azig .ag-model-head { gap:0 }
+    #azig .ag-section { margin-top:25px; padding-top:24px }
+    #azig .ag-section > p { margin: 8px 0 15px }
+    #azig .ag-parts { gap:9px; grid-template-columns:minmax(0,1fr) }
+    #azig .ag-parts summary { grid-template-columns: 19% minmax(0,1fr) 18px; gap:12px; padding:13px; font-size:14px }
+    #azig .ag-parts img { grid-column:auto; height:47px }
+    #azig .ag-row summary { font-size:14px; padding:15px 16px }
+    #azig .ag-copy { padding: 0 16px 17px }
+    #azig .ag-downloads { grid-template-columns:minmax(0,1fr); margin: 15px 0 10px; gap:10px }
+    #azig .ag-file { font-size:14px; padding:15px }
+    #azig .ag-support { margin-top:25px; gap:17px }
+    #azig .ag-support h2 { font-size:24px }
+    #azig .ag-support .ag-cta { width:100% }
+}
+@media (min-width: 661px) {
+    #azig .ag-short-label { display:none }
+}
+@media (max-width: 370px) {
+    #azig .ag-inner { width:calc(100% - 26px) }
+    #azig .ag-searchbox { padding-left:11px }
+    #azig .ag-searchbox > svg { display:none }
+    #azig .ag-quick button { padding:6px 8px }
+    #azig .ag-nav a { font-size:10.5px; padding-inline:2px }
+    #azig .ag-types button { flex-direction:column; gap:4px; padding:8px; text-align:center }
+    #azig .ag-types img { width:58px; height:36px }
+}
+#azig .ag-editor-note { background:#edf6e6; border-left:4px solid #507f2d; border-radius:5px; padding:14px 18px; margin:14px 0; color:#213520; overflow-wrap:anywhere }
+#azig .ag-hero h1,#azig .ag-hero-copy p,#azig .ag-topic summary span,#azig .ag-topic-text { overflow-wrap:anywhere }
+#azig .ag-vote { display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:14px 0 0; margin-top:17px; border-top:1px solid var(--stroke); font-size:14px; font-weight:500 }
+#azig .ag-vote span { margin-right:auto }
+#azig .ag-vote button { padding:8px 18px; min-height:42px; border-radius:8px; background:white; color:#28541b; border:1px solid #83a876 }
+#azig .ag-vote button:hover { background:#eef7e7 }
+#azig .ag-vote button:disabled { opacity:.65; cursor:progress }
+@media (prefers-reduced-motion: reduce) {
+    #azig *, #azig *::before, #azig *::after { transition:none; animation:none; scroll-behavior:auto }
+}
+/* Illustrated rear panels. The ring is positioned in the original image, not its frame. */
+#azig .ag-board { background:#fff; border:1px solid var(--stroke); border-radius:var(--radius); padding:clamp(14px,2.4vw,27px) }
+#azig .ag-layouts { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:10px }
+#azig :is(.ag-layouts,.ag-ports,.ag-groups) button { display:flex; text-align:left; align-items:center; gap:9px; font-size:13px; font-weight:500; line-height:1.4; color:var(--ink); background:white; border:1px solid var(--stroke); border-radius:9px; padding:11px 12px; min-height:46px; transition:none }
+#azig .ag-layouts button { padding:9px; font-size:12px; min-height:70px }
+#azig .ag-layouts img { display:block; object-fit:contain; height:50px; width:clamp(45px,5vw,65px); flex:none; border-radius:4px; background:white }
+#azig :is(.ag-layouts,.ag-ports,.ag-groups) button:hover { border-color:#81a96a }
+#azig :is(.ag-layouts,.ag-ports,.ag-groups) button[aria-pressed=true] { border-color:#5b8a35; color:#2d5a19; background:var(--wash); box-shadow:inset 0 0 0 .5px #5b8a35 }
+#azig .ag-board-main { display:grid; grid-template-columns:minmax(0,1.08fr) minmax(0,1fr); align-items:center; gap:clamp(22px,3vw,44px); margin-top:23px }
+#azig .ag-diagram { position:relative; border:1px solid #e6eaed; border-radius:10px; background:#fff; overflow:hidden }
+#azig .ag-enlarge { display:grid; gap:6px; justify-items:center; width:100%; align-content:center; min-height:490px; padding:12px; text-decoration:none }
+#azig .ag-diagram-sheet { display:block; position:relative; width:100% }
+#azig .ag-diagram-sheet img { width:100%; height:auto; display:block; margin:0 }
+#azig .ag-marker { position:absolute; width:29px; height:29px; transform:translate(-50%,-50%); border:3px solid #b9f45d; border-radius:50%; box-shadow:0 0 0 2px #1c3629,0 0 0 6px #ffffffbe,0 0 0 9px #96e44a66; background:#b9f45d33; pointer-events:none }
+#azig .ag-zoom-label { display:inline-flex; gap:7px; align-items:center; font-size:13px; min-height:35px }
+#azig .ag-port-picker > h3 { font-size:clamp(16px,1.6vw,21px); margin:0 0 18px }
+#azig .ag-ports { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px }
+#azig .ag-ports button { justify-content:space-between; gap:4px }
+#azig .ag-ports small { font-size:11.5px; font-weight:500; text-align:right; color:var(--sub) }
+#azig .ag-port-info { background:#f3f6f8; padding:18px 20px; margin-block:15px 11px; border-radius:10px; min-height:170px }
+#azig .ag-port-info p { margin:6px 0; font-size:14px; color:#364353 }
+#azig .ag-port-info a { display:inline-flex; gap:6px; align-items:center; min-height:36px; font-size:13px }
+#azig .ag-port-picker .ag-muted { font-size:12px; color:var(--sub) }
+#azig .ag-parts-title { margin:28px 0 13px }
+#azig #azig-related { background:white; border:1px solid var(--stroke); padding:18px 20px 10px; margin-top:12px; border-radius:var(--radius) }
+#azig #azig-related h3 { display:flex; align-items:center; gap:9px; font-size:15px }
+#azig #azig-related h3 svg { color:var(--green) }
+#azig .ag-guide-links { display:grid; margin:8px 0 0; gap:0 }
+#azig .ag-guide-links:empty { display:none }
+#azig .ag-guide-links a, #azig .ag-resources a { display:flex; text-align:left; align-items:center; gap:9px; font-size:13px; min-height:37px; padding:5px 0; line-height:1.5; text-underline-offset:3px }
+#azig #azig-related a { min-height:42px; border-top:1px solid #e8ecf1; font-weight:500; text-decoration:none; justify-content:space-between }
+#azig #azig-related a::after { content:"→"; font-size:17px }
+#azig #azig-related a:hover { text-decoration:underline }
+#azig .ag-photo-foot { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap }
+#azig .ag-preview { max-height:63vh; overflow:auto; overscroll-behavior:contain; border-radius:6px }
+#azig .ag-preview img { cursor:zoom-in; max-height:62vh }
+#azig .ag-preview.ag-magnified img { width:185%; min-width:820px; max-width:none; height:auto; max-height:none; cursor:zoom-out }
+#azig .ag-photo-head h3 { font-size:15px; padding:2px 0 }
+#azig .ag-support p a { color:#dcf4b4 }
+
+/* Searchable handbook */
+#azig .ag-book-head { display:flex; justify-content:space-between; align-items:center; gap:16px; margin:0 0 23px }
+#azig .ag-book-head p { color:var(--sub); margin-top:8px; font-size:14px }
+#azig .ag-topic-finder { display:flex; align-items:center; gap:12px; background:white; color:var(--sub); border:1px solid #758391; border-radius:10px; padding:0 14px; width:min(390px,44%); margin:0; cursor:text }
+#azig .ag-topic-finder:focus-within { outline:3px solid #3777c8; outline-offset:3px }
+#azig .ag-topic-finder input { min-width:0; width:100%; outline:none; padding:0; height:51px; font:400 14px/1.5 Poppins,"Segoe UI",sans-serif; color:var(--ink) }
+#azig .ag-topic-finder input::placeholder { color:#566576; opacity:1 }
+#azig .ag-book-grid { display:grid; grid-template-columns:minmax(248px,28%) minmax(0,1fr); gap:clamp(20px,3vw,42px); align-items:start }
+#azig:not(.ag-ready) .ag-book-grid { display:block }
+#azig .ag-groups { display:grid; gap:7px }
+#azig .ag-groups button { width:100%; padding:16px 17px; font-size:14px; gap:12px }
+#azig .ag-groups small { margin-left:auto; font-size:12px; font-weight:500 }
+#azig .ag-groups button svg { color:var(--green) }
+#azig .ag-groups button[aria-pressed=true] { color:white; background:#212e3c; border-color:#212e3c; box-shadow:none }
+#azig .ag-groups button[aria-pressed=true] :is(svg,small) { color:#b6e870 }
+#azig .ag-topic-group { display:grid; gap:9px; margin:0 0 9px }
+#azig .ag-topic-group h3 { margin:14px 0 5px }
+#azig .ag-topic, #azig .ag-no-topic { background:white; border:1px solid var(--stroke); border-radius:var(--radius); min-width:0 }
+#azig .ag-topic[open] { border-color:#a1bb90; box-shadow:0 6px 22px #17263407 }
+#azig .ag-topic summary { font-size:15px; padding:17px 20px; min-height:62px }
+#azig .ag-topic summary > span { flex:1 }
+#azig .ag-topic summary > small { display:flex; align-items:center; gap:5px; color:var(--sub); font-size:12px; font-weight:500 }
+#azig .ag-topic[open] summary { color:#315d1c; border-bottom:1px solid #e1eadc; background:#f6faf3; border-radius:12px 12px 0 0 }
+#azig .ag-topic summary:hover { color:var(--green) }
+#azig .ag-topic-text, #azig .ag-no-topic { padding:20px 24px; font-size:14px; line-height:1.75; color:#344151 }
+#azig .ag-topic-text > p { color:var(--ink); font-size:15px; margin-bottom:15px }
+#azig .ag-topic-text .ag-more { color:var(--sub); font:600 13px/1.5 Poppins,"Segoe UI",sans-serif; margin:16px 0 0; text-align:left; letter-spacing:0; text-transform:none }
+#azig .ag-topic-text ol { padding:0 0 0 22px }
+#azig .ag-topic-text li { padding-left:5px; margin:0 0 13px }
+#azig .ag-pictures { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(175px,100%),1fr)); gap:12px; margin-bottom:20px }
+#azig .ag-pictures a { font-size:12px; line-height:1.6; color:#364353; text-decoration:none; font-weight:500 }
+#azig .ag-pictures a:hover { color:var(--green); text-decoration:underline }
+#azig .ag-pictures a > span { display:block; background:white; position:relative; border:1px solid var(--stroke); border-radius:8px; margin-bottom:7px; overflow:hidden }
+#azig .ag-pictures a:hover span { border-color:#719f4d }
+#azig .ag-pictures img { width:100%; height:139px; object-fit:contain; display:block }
+#azig .ag-pictures a:only-child img { height:195px }
+#azig .ag-pictures svg { box-sizing:content-box; position:absolute; bottom:5px; right:5px; border-radius:6px; background:#172639e6; padding:6px; color:white }
+#azig .ag-resources { padding:8px 15px; background:#f4f7fa; border-radius:9px; margin-top:13px }
+#azig .ag-topic-actions { border-top:1px solid var(--stroke); display:flex; gap:6px 18px; align-items:center; flex-wrap:wrap; margin-top:14px; padding-top:9px }
+#azig .ag-topic-actions button { font-size:13px }
+#azig .ag-topic-actions [role=status] { font-size:12px; flex:1 1 155px; min-width:0 }
+#azig .ag-topic-actions [role=status]:empty { display:none }
+#azig .ag-topic-actions input { max-width:100%; width:100%; background:#eef4f7; border-radius:5px; padding:5px }
+#azig .ag-manuals { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:13px; margin:15px 0 }
+#azig .ag-manuals article { margin:0; padding:16px 17px 10px; display:flex; flex-direction:column; background:white; border:1px solid var(--stroke); border-radius:var(--radius); min-width:0; scroll-margin-top:calc(var(--navedge) + 24px) }
+#azig .ag-manuals article:target { outline:2px solid #527f30 }
+#azig .ag-manuals h3 { font-size:16px; margin:13px 0 6px }
+#azig .ag-manuals p { color:var(--sub); font-size:13px; margin:0 0 15px }
+#azig .ag-doc-title, #azig .ag-manual-actions { display:flex; align-items:center; gap:8px; font-size:12px; color:var(--sub) }
+#azig .ag-doc-title svg { color:var(--green) }
+#azig .ag-manual-actions { border-top:1px solid var(--stroke); padding-top:6px; margin-top:auto; justify-content:space-between; flex-wrap:wrap; gap:3px }
+#azig .ag-manual-actions a { display:inline-flex; align-items:center; gap:5px; min-height:40px; font-size:12px }
+#azig .ag-manual-actions a[download] { width:36px; justify-content:center }
+#azig .ag-manual-actions a:last-child { color:var(--sub); font-weight:500 }
+
+@media (max-width:1080px) {
+    #azig .ag-layouts button { flex-direction:column; justify-content:center; text-align:center; font-size:12px; padding:8px 5px }
+    #azig .ag-manuals { grid-template-columns:repeat(2,minmax(0,1fr)) }
+    #azig .ag-ports button { padding:9px; font-size:12px }
+    #azig .ag-groups button { padding:15px 11px }
+    #azig .ag-nav .ag-inner { column-gap:12px }
+}
+@media (max-width:900px) {
+    #azig .ag-board-main { grid-template-columns:minmax(0,1fr); margin-top:12px; gap:17px }
+    #azig .ag-enlarge { min-height:0; padding:8px; gap:4px }
+    #azig .ag-diagram-sheet { width:min(100%,calc(332px * var(--ag-ratio,1))) }
+    #azig .ag-port-info { min-height:0; padding:14px 15px }
+    #azig .ag-port-picker > h3 { margin-bottom:11px }
+    #azig .ag-port-picker .ag-muted { margin:0 }
+    #azig .ag-book-grid { grid-template-columns:minmax(0,1fr); gap:16px }
+    #azig .ag-groups { grid-template-columns:repeat(3,minmax(0,1fr)) }
+    #azig .ag-groups button { font-size:13px; padding:12px 10px; gap:8px }
+    #azig .ag-book-head { flex-wrap:wrap; margin-bottom:16px }
+    #azig .ag-topic-finder { width:100% }
+    #azig .ag-topic-finder input { font-size:16px }
+    #azig .ag-topic-finder input::placeholder { font-size:14px }
+    #azig .ag-nav .ag-inner { column-gap:2px }
+    #azig .ag-pictures { grid-template-columns:repeat(2,minmax(0,1fr)) }
+    #azig .ag-pictures a:only-child { grid-column:1/-1 }
+}
+@media (max-width:640px) {
+    #azig .ag-groups { grid-template-columns:repeat(2,minmax(0,1fr)); gap:7px }
+    #azig .ag-groups button { font-size:12px; padding:10px 8px; gap:7px }
+    #azig .ag-groups small { display:none }
+    #azig .ag-groups button svg { width:17px; height:17px }
+    #azig .ag-topic summary { font-size:14px; padding:14px 12px; min-height:57px; gap:9px }
+    #azig .ag-topic-text, #azig .ag-no-topic { padding:15px 13px }
+    #azig .ag-topic-text > p { font-size:14px }
+    #azig .ag-board { padding:11px }
+    #azig .ag-layouts { grid-template-columns:repeat(5,minmax(0,1fr)); gap:5px }
+    #azig .ag-layouts button { gap:3px; padding:4px 1px; min-height:66px; font-size:11px }
+    #azig .ag-layouts button span { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%) }
+    #azig .ag-layouts button { counter-increment:ag-picture }
+    #azig .ag-layouts button::after { content:counter(ag-picture) }
+    #azig .ag-layouts img { width:100%; height:43px; object-fit:cover; object-position:50% 24% }
+    #azig .ag-ports { gap:6px }
+    #azig .ag-ports button { font-size:12px; min-height:45px; flex-wrap:wrap; gap:3px; padding:7px 8px }
+    #azig .ag-port-info h3 { font-size:15px }
+    #azig .ag-marker { width:19px; height:19px; border-width:2px; box-shadow:0 0 0 1.5px #1c3629,0 0 0 4px #ffffffbe,0 0 0 7px #96e44a66 }
+    #azig .ag-pictures { gap:9px }
+    #azig .ag-pictures img { height:110px }
+    #azig .ag-zoom-label { font-size:12px }
+    #azig .ag-enlarge { padding:5px; gap:0 }
+    #azig .ag-manuals { grid-template-columns:minmax(0,1fr); gap:10px }
+    #azig .ag-manuals article { padding:15px 16px 7px }
+    #azig .ag-manuals h3 { margin:8px 0 3px }
+    #azig .ag-manuals p { margin-bottom:10px }
+    #azig .ag-manual-actions { padding-top:2px }
+    #azig .ag-manual-actions a { min-height:44px; font-size:13px }
+    #azig .ag-photo-head h3 { font-size:13px }
+    #azig #azig-picture { padding:9px 11px; max-height:93dvh }
+    #azig #azig-picture :is(a,.ag-text) { font-size:12px }
+    #azig .ag-preview { max-height:59dvh }
+    #azig .ag-topic-actions { gap:6px 12px }
+    #azig .ag-topic-actions button { font-size:12px }
+    #azig #azig-related { padding:13px 15px 7px }
+    #azig .ag-guide-links a, #azig .ag-resources a { min-height:43px }
+}
+@media print {
+    @page { margin: 13mm 15mm }
+    html, body, body .main { height:auto; overflow:visible; padding:0; background:#fff }
+    body *:not(:has(#azig),#azig,#azig *) { display:none !important }
+    #azig { font:10pt/1.45 Arial,sans-serif; padding:0; background:#fff; color:#111 }
+    #azig :is(.ag-skip,.ag-hero,.ag-nav,.ag-interactive,.ag-aside,.ag-top,.ag-section,.ag-support,.ag-text,.ag-step-controls,button,summary > svg,#azig-choices,.ag-progress-foot) { display:none }
+    #azig::before { content:"AZOM  /  Instruktioner"; font-weight:bold; font-size:14pt }
+    #azig .ag-inner { width:100%; padding:0 }
+    #azig #azig-picture { display:none }
+    #azig .ag-columns { display:block }
+    #azig .ag-columns[hidden] { display:none }
+    #azig #azig-model { padding:8pt; margin:9pt 0; break-inside:avoid }
+    #azig :is(h2,h3,#azig-model h2) { font-family:Arial,sans-serif; font-size:13pt }
+    #azig .ag-heading { margin:10pt 0 }
+    #azig .ag-step, #azig .ag-step[open] { break-inside:avoid; box-shadow:none; border:0; margin:0 0 8pt; padding:0 }
+    #azig .ag-step[open] > summary, #azig .ag-step > summary { padding:2pt 0; gap:4pt; font-size:11pt }
+    #azig .ag-step[open] .ag-num { font-size:11pt; height:auto; width:auto; flex-basis:auto; background:none; color:black; display:block; white-space:nowrap }
+    #azig .ag-complete .ag-num span { display:inline }
+    #azig .ag-complete .ag-num svg { display:none }
+    #azig .ag-num::after { content:"." }
+    #azig .ag-step-content, #azig .ag-caution { display:block; font-size:10pt; padding:3pt; margin:0; line-height:1.45; color:black }
+    #azig .ag-caution > svg { display:none }
+    #azig li + li { margin-top:3pt }
+    #azig::after { content:"Brug for hjælp?   azom.dk/contact/"; display:block; font-weight:bold; margin-top:10pt }
+    #azig.ag-printing #montering, #azig.ag-printing :is(.ag-book-head,.ag-resources,.ag-guide-links,.ag-topic:not(.ag-print-this),.ag-topic-text .ag-more) { display:none !important }
+    #azig.ag-printing #opsaetning, #azig.ag-printing .ag-book-grid { display:block; padding:0; margin:4pt 0; border:none }
+    #azig .ag-print-this, #azig .ag-print-this[open] > summary, #azig .ag-print-this .ag-topic-text { padding:0; color:#111; background:white; border:0; box-shadow:none; font:10pt/1.5 Arial,sans-serif }
+    #azig .ag-print-this[open] > summary { font-weight:bold; font-size:13pt; margin:6pt 0 }
+    #azig .ag-print-this summary small, #azig .ag-pictures svg { display:none }
+    #azig .ag-print-this .ag-topic-text > p { font-size:10pt; margin:3pt 0 }
+    #azig .ag-print-this .ag-pictures { display:grid; grid-template-columns:repeat(3,1fr); gap:7pt; margin:5pt 0 8pt }
+    #azig .ag-print-this .ag-pictures a { font:8pt/1.3 Arial,sans-serif; break-inside:avoid }
+    #azig .ag-print-this .ag-pictures a:only-child { grid-column:1/3 }
+    #azig .ag-print-this .ag-pictures a img { height:85pt }
+    #azig .ag-print-this .ag-topic-text li { break-inside:avoid; margin-bottom:5pt }
+    #azig.ag-wait #azig-choices:not([hidden]) { display:block }
+}

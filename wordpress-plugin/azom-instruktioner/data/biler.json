@@ -1,0 +1,977 @@
+{
+  "golf-5-6": {
+    "title": "Volkswagen Golf 5 og 6",
+    "terms": "VW Golf V VI Golf5 Golf6 Golf Plus MK5 MK6 1K GTI Variant 2003–2012",
+    "type": "radio",
+    "products": [
+      3449,
+      3391,
+      3394,
+      3395,
+      9464,
+      6132,
+      6168,
+      7259
+    ],
+    "checks": [
+      "På den viste Golf 5 sidder to skjulte T20-skruer under den øverste ventilationsenhed. Sammenlign med tegningen, før du løfter rammen. Golf 6 har en anden front.",
+      "Når rammen på billedet er fri, holder fire skruer radioen. Støt den, mens du frigør låsen på det store stik. Kontrollér også antennestik og eventuelt originalt bakkamera."
+    ],
+    "refs": [
+      "golf"
+    ]
+  },
+  "golf-7": {
+    "title": "Volkswagen Golf 7",
+    "terms": "VW Golf VII Golf7 MK7 MQB 2012–2020",
+    "type": "radio",
+    "products": [
+      4629
+    ],
+    "checks": [
+      "Se efter en separat originalenhed med kortlæser i handskerummet. Tag et foto af den og af skærmen. Tjek også, om bilens kamera og lydsystem kræver en adapter.",
+      "Alpines billeder gælder kun den viste Golf VII før facelift. De gælder ikke e-Golf, GTE, Sportsvan eller biler med Active Info Display. Brug AZOM-billedet til at sammenligne rammens mål."
+    ],
+    "refs": [
+      "g7panel",
+      "g7kit",
+      "golf7"
+    ]
+  },
+  "e-golf": {
+    "title": "Volkswagen e-Golf",
+    "terms": "VW egolf e golf elbil el golf 7 VII 2014–2020",
+    "type": "hold",
+    "products": [
+      4629
+    ],
+    "checks": [
+      "Tag et foto af e-Manager med afgangstider, opladning og klimastyring. Spørg AZOM, hvordan du stadig kan ændre disse indstillinger efter skiftet.",
+      "Vent med at afmontere radioen, til din løsning er bekræftet. Brug aldrig en afmonteringsvejledning til en almindelig Golf 7. Lad et kvalificeret værksted håndtere arbejde nær højspænding."
+    ],
+    "refs": [
+      "egolf"
+    ]
+  },
+  "golf-4": {
+    "title": "Volkswagen Golf 4",
+    "terms": "VW Golf IV Golf4 MK4 Bora Jetta Chico Citi 1997–2003",
+    "type": "radio",
+    "products": [
+      3393,
+      9280
+    ],
+    "checks": [
+      "Se på den originale front. På den viste variant har 1-DIN med opbevaringsrum to åbninger til radionøgler, mens 2-DIN har fire.",
+      "Find nøgler, der passer til hullerne. Hvis fronten er anderledes, så få modellen bekræftet, inden du forsøger at trække den ud."
+    ],
+    "refs": [
+      "b5"
+    ]
+  },
+  "passat-b5": {
+    "title": "Volkswagen Passat B5",
+    "terms": "VW Passat 3B 3BG 2000–2005",
+    "type": "radio",
+    "products": [
+      6529,
+      3393,
+      9280
+    ],
+    "checks": [
+      "Sammenlign fronten med AZOMs før- og efterbillede. Tæl åbningerne til radionøgler. På den viste originalradio har 1-DIN med rum to, og 2-DIN har fire.",
+      "Brug de korrekte udtræksnøgler. Sidder der skruer i stedet for åbninger, skal du finde vejledningen til din front."
+    ],
+    "refs": [
+      "b5panel",
+      "b5"
+    ]
+  },
+  "passat-b6": {
+    "title": "Volkswagen Passat B6 og B7",
+    "terms": "VW Passat CC 3C 3AA Magotan 2005–2015",
+    "type": "radio",
+    "products": [
+      6516,
+      3449,
+      3391,
+      3394,
+      3395,
+      9464,
+      6132,
+      6168,
+      7259
+    ],
+    "checks": [
+      "Kontrollér, hvilken ramme der omslutter radioen, og om der sidder et stik til et kontrollampepanel i den. Støt rammen, så ledningerne ikke belastes.",
+      "På den viste front er radioen skruet fast bag rammen. Fotografér antennestikkene, og afklar adapteren til et eventuelt originalt bakkamera."
+    ],
+    "refs": [
+      "golf"
+    ]
+  },
+  "passat-b8": {
+    "title": "Volkswagen Passat B8",
+    "terms": "VW Passat Magotan 3G 2015–2021",
+    "type": "radio",
+    "products": [
+      6516
+    ],
+    "checks": [
+      "Sammenlign rammen med fronten på din MX4. B8 kan kræve en ekstra ramme. Før du skiller noget ad, skal du få bekræftet både stiktypen og placeringen af bilens originale radioenhed.",
+      "Kontrollér efter monteringen, at bilens indstillinger, parkeringssensorer og eventuelle kameravisning stadig kan åbnes."
+    ],
+    "refs": []
+  },
+  "transporter-t6": {
+    "title": "Volkswagen Transporter T6",
+    "terms": "VW Caravelle Multivan California T6 7H 2015–2020",
+    "type": "radio",
+    "products": [
+      6951,
+      3449,
+      3391,
+      3394,
+      3395,
+      9464,
+      6132,
+      6168,
+      7259
+    ],
+    "checks": [
+      "Se efter runde eller kantede hjørner på originalradioen. Tag et foto af hele fronten. En T6 kan have et stort 52-polet stik, som kræver et kabelsæt til netop den variant.",
+      "Tjek også, om originalradioen styrer parkeringsvisning eller kamera. Sammenlign kun stikformen med eksemplet."
+    ],
+    "refs": [
+      "t6"
+    ]
+  },
+  "transporter-t5": {
+    "title": "Volkswagen Transporter T4 og T5",
+    "terms": "VW Caravelle Multivan California T4 T5 1998–2015",
+    "type": "radio",
+    "products": [
+      3397,
+      3393,
+      9280,
+      3449,
+      3391,
+      3394,
+      3395,
+      9464,
+      6132,
+      6168,
+      7259
+    ],
+    "checks": [
+      "Mål originalradioens front på det bredeste og det smalleste sted. Tjek hjørnernes form. En MX5 til VW er forskellig fra en MX5 til BMW.",
+      "Brug kun T5-billedet ved samme facelift-konsol. Kontrollér antenne og interface til ratknapper, før du lukker instrumentbordet."
+    ],
+    "refs": [
+      "golf"
+    ]
+  },
+  "caddy": {
+    "title": "Volkswagen Caddy",
+    "terms": "VW Caddy 2K 2003–2020",
+    "type": "radio",
+    "products": [
+      3449,
+      3391,
+      3394,
+      3395,
+      9464,
+      6132,
+      6168,
+      7259
+    ],
+    "checks": [
+      "Har du en Caddy fra 2017 eller senere med MX4, skal du afklare det 52-polede adapterkabel. Sammenlign stikket på bilen med kabelsættet, før du tilslutter noget.",
+      "På den viste Caddy 2K sidder radioens fire skruer bag rammen. Find clipsene på billedet, og stop, hvis fronten ikke ligner din."
+    ],
+    "refs": [
+      "caddy"
+    ]
+  },
+  "tiguan": {
+    "title": "Volkswagen Tiguan og Touran",
+    "terms": "VW 5N 1T 2003–2016",
+    "type": "radio",
+    "products": [
+      3449,
+      3391,
+      3394,
+      3395,
+      9464,
+      6132,
+      6168,
+      7259
+    ],
+    "checks": [
+      "Sammenlign panelet omkring radioen med den relevante tegning. På den viste konsol sidder der fire skruer bag rammen.",
+      "Kontrollér, om bilen bruger et dobbelt antennestik eller en særlig kameraadapter. Lad en montør undersøge det, hvis et stik ikke matcher."
+    ],
+    "refs": [
+      "caddy"
+    ]
+  },
+  "sharan": {
+    "title": "Volkswagen Sharan og SEAT Alhambra",
+    "terms": "VW Sharan II 7N Seat Alhambra",
+    "type": "radio",
+    "products": [
+      6962,
+      3393,
+      9280,
+      3449,
+      3391,
+      3394,
+      3395,
+      9464,
+      6132,
+      6168,
+      7259
+    ],
+    "checks": [
+      "På den viste 7N-konsol er der også skruer under indsatsen i det øverste opbevaringsrum. Træk ikke i rammen, før du har fundet alle fastgørelser i bilens vejledning.",
+      "Har din bil en ældre front, skal du sammenligne højde, hjørner og stik med radioen i dit sæt først."
+    ],
+    "refs": [
+      "sharan"
+    ]
+  },
+  "vw": {
+    "title": "Volkswagen – øvrige modeller",
+    "terms": "VW Amarok Beetle Jetta Bora Eos Magotan Polo Scirocco Lupo Touareg Crafter",
+    "type": "radio",
+    "products": [
+      6973,
+      3397,
+      4941,
+      3393,
+      9280,
+      3449,
+      3391,
+      3394,
+      3395,
+      9464,
+      6132,
+      6168,
+      7259
+    ],
+    "checks": [
+      "Kontrollér radioens ydre mål, hjørner og bilens originalstik. Ved Touareg skal du måle selve fronten. Ved Crafter skal du også kontrollere generationen.",
+      "Få 52-polet stik, fabriksforstærker og originalt bakkamera afklaret hver for sig, hvis de findes i din bil."
+    ],
+    "refs": []
+  },
+  "octavia": {
+    "title": "Škoda Octavia",
+    "terms": "Skoda Octavia 1Z II III A5 2004–2019",
+    "type": "radio",
+    "products": [
+      3392,
+      5624,
+      3449,
+      3391,
+      3394,
+      3395,
+      9464,
+      6132,
+      6168,
+      7259,
+      3393,
+      9280
+    ],
+    "checks": [
+      "På en Octavia med MX2 fra modelår 2014–19 skal du have afklaret den ekstra ramme, før du begynder. Har du en MX4, skal AZOM bekræfte kombinationen først.",
+      "Billedet viser Octavia II facelift (1Z). Hvis din konsol er anderledes, skal du have vejledningen til netop din generation."
+    ],
+    "refs": [
+      "caddy"
+    ]
+  },
+  "skoda": {
+    "title": "Škoda Fabia, Yeti og Superb",
+    "terms": "Skoda Rapid Roomster Fabia Yeti Superb",
+    "type": "radio",
+    "products": [
+      3392,
+      5624,
+      6835,
+      3449,
+      3391,
+      3394,
+      3395,
+      9464,
+      6132,
+      6168,
+      7259,
+      3393,
+      9280
+    ],
+    "checks": [
+      "Yeti 2016–19 med MX2 kan kræve en ekstra ramme. Sammenlign også rammens form på Superb. Kontrollér radioens stik, især ved et nyere 52-polet stik.",
+      "Brug kun Alpines billeder ved den viste Fabia II eller Roomster. Ved andre fronter skal du følge bilens egen anvisning."
+    ],
+    "refs": [
+      "caddy"
+    ]
+  },
+  "seat": {
+    "title": "SEAT Leon, Ibiza og Toledo",
+    "terms": "Seat Altea XL Cordoba 1P 1M 6L",
+    "type": "radio",
+    "products": [
+      3393,
+      9280,
+      3449,
+      3391,
+      3394,
+      3395,
+      9464,
+      6132,
+      6168,
+      7259
+    ],
+    "checks": [
+      "Notér generationen og sammenlign frontens bredde, hjørner og placeringen af knapperne. Samme modelnavn kan dække flere rammer.",
+      "Få bekræftet, om dit originale bakkamera kræver konvertering fra RGB til et analogt videosignal."
+    ],
+    "refs": []
+  },
+  "volvo-tidlig": {
+    "title": "Volvo V70, S60 og XC70 · til 2004",
+    "terms": "Volvo V70 S60 XC70 1998–2004 P2 VLX 7",
+    "type": "radio",
+    "products": [
+      3435
+    ],
+    "checks": [
+      "På den viste S60/V70 fra 2001–04 sidder klimabetjeningen foran radioens nederste skruer. Støt panelet, og lad stikkene sidde. Brug kun tegningen til samme konsol.",
+      "Ved årgang 2004 skal du sammenligne fronten med den senere udgave. Tjek, at du har den rigtige adapter til bilens ratknapper."
+    ],
+    "refs": [
+      "v70a"
+    ]
+  },
+  "volvo-v70": {
+    "title": "Volvo V70, S60 og XC70 · fra 2004",
+    "terms": "Volvo V70 S60 XC70 2004–2009 P2 VLX 9,5",
+    "type": "radio",
+    "products": [
+      6334
+    ],
+    "checks": [
+      "VLX 9,5″ har forskelligt årsspænd for S60 (2004–09) og V70/XC70 (2004–07). Ved skiftet i 2004 skal du sammenligne fronten med begge varianter.",
+      "På den viste 2005-konsol sidder klima og radio i samme ramme med to T25-skruer nederst. Støt begge dele. Tænd ikke bilen med klimastik eller airbagindikator frakoblet."
+    ],
+    "refs": [
+      "vlxdash",
+      "v70b"
+    ]
+  },
+  "volvo-s60": {
+    "title": "Volvo S60 og V60 · 2011–20",
+    "terms": "Volvo S60 V60 2011–2020",
+    "type": "skaerm",
+    "products": [
+      4876
+    ],
+    "checks": [
+      "Fotografér skærmen og betjeningspanelet hver for sig. For modelår 2014–20 beder AZOM dig om at få varianten bekræftet først.",
+      "Kontrollér, om de originale bilmenuer og klimavisningen fortsat kan bruges. Få hjælp ved fabriksforstærker eller fiber."
+    ],
+    "refs": []
+  },
+  "volvo-xc90": {
+    "title": "Volvo XC90 · første generation",
+    "terms": "Volvo XC90 2002–2014 MOST VLX plus",
+    "type": "radio",
+    "products": [
+      3498
+    ],
+    "checks": [
+      "Har du en XC90 fra 2002–05, skal du få sættet bekræftet af AZOM før montering. Få også afklaret MOST-fiber, forstærker og bilens advarselslyde.",
+      "Det viste interface gælder 2004–14 med originale parkeringssensorer bagpå. Få en montør til at kontrollere signalvejen. Undlad selv at ændre fiberforbindelser."
+    ],
+    "refs": [
+      "xc90"
+    ]
+  },
+  "volvo-xc60": {
+    "title": "Volvo XC60 · VLX 9″ 2008–17",
+    "terms": "Volvo XC60 2008–2017 VLX 9 fiber 102017-1-1",
+    "type": "hold",
+    "products": [
+      6717
+    ],
+    "checks": [
+      "AZOM har stoppet salget af denne VLX 9″ på grund af lydproblemer med bilens fiberoptiske anlæg. Lad originalradioen sidde.",
+      "Oplys årgang og varenummer 102017-1-1. Send et foto af originalradioen og oplys, om bilen har fiberoptisk lyd. Vent på AZOMs svar."
+    ],
+    "refs": []
+  },
+  "volvo-s80": {
+    "title": "Volvo S80",
+    "terms": "Volvo S80 1998–2006",
+    "type": "radio",
+    "products": [
+      3442
+    ],
+    "checks": [
+      "Sammenlign fronten med dit VLX-sæt. Kontrollér, om bilen har en original forstærker, og om der kræves adapter til ratbetjening.",
+      "Få stik og forstærker identificeret ved tvivl. Test højttalerne foran og bagved hver for sig."
+    ],
+    "refs": []
+  },
+  "ducato": {
+    "title": "Fiat Ducato, Citroën Jumper og Peugeot Boxer",
+    "terms": "Fiat Ducato Citroen Jumper Peugeot Boxer autocamper X250 X290 camper Hymer Kabe Dethleffs Adria Sunlight Carthago Chausson Pilote Burstner 2006–2026",
+    "type": "radio",
+    "products": [
+      5005,
+      6746,
+      6920,
+      9427
+    ],
+    "checks": [
+      "Brug årgangen på basiskøretøjet. Sammenlign radio og ventilationsdyser med AZOMs A/B-billeder til XBO. Ligner din konsol række B, skal du afklare den dybere ramme.",
+      "Fra 2021 skal rammen tjekkes særskilt. Efter 2021 kan ISO-kabel og CAN-boks også variere. Kontrollér, hvor bakkameraet viser billedet, og om strømmen kommer fra bil eller bodel.",
+      "På den viste Ducato sidder fire skruer bag opbevaringsrummet. Den viste 2-DIN-radio løsnes med radionøgler. Sammenlign din front med det rigtige billede, før du vælger værktøj."
+    ],
+    "refs": [
+      "camper",
+      "ref-duc",
+      "ref-ducoem"
+    ]
+  },
+  "ford-transit": {
+    "title": "Ford Transit og Transit Connect",
+    "terms": "Ford Transit Connect autocamper radio 6000cd",
+    "type": "radio",
+    "products": [
+      9427,
+      3398
+    ],
+    "checks": [
+      "Har du en XBO Plus 10,88″ med fysiske knapper, skal du få det rigtige ISO-stik til Transit bekræftet. Du kan ikke bruge Ducato-billedet til at vælge ramme.",
+      "Har du REX, skal du sammenligne form og frontmål med den originale Ford-radio. Tjek ratknapper og tændingsstyring med den valgte adapter."
+    ],
+    "refs": []
+  },
+  "ford": {
+    "title": "Ford Focus, Mondeo og C-Max",
+    "terms": "Ford Focus Mondeo C-Max S-Max Fiesta Galaxy Fusion Kuga 6000CD 2003–2015",
+    "type": "radio",
+    "products": [
+      3264,
+      3398,
+      3401
+    ],
+    "checks": [
+      "Er originalradioen oval eller firkantet? Den viste firkantede radio har fire åbninger til radionøgler. Brug ikke disse nøgler på en anden front.",
+      "Tjek bredden på Galaxy og Kuga. Ved Mondeo, Galaxy, S-Max og C-Max skal du få bekræftet ramme og CAN-boks til netop din REX. Billederne gælder kun de viste originale radioer."
+    ],
+    "refs": [
+      "ford"
+    ]
+  },
+  "bmw-e": {
+    "title": "BMW 3-, 5- og 6-serie · E60/E90",
+    "terms": "BMW 3 serie 5 serie 6 serie E60 E61 E63 E64 E90 E91 E92 E93 M3 320d 2003–2013 iDrive",
+    "type": "skaerm",
+    "products": [
+      3396,
+      5917,
+      6582
+    ],
+    "checks": [
+      "Har bilen iDrive? Sammenlign hovedmenuen med CCC og CIC i billedguiden. Fotografér menuen og drejeknappen. Har du en MX5, der erstatter selve radioen, skal du vælge typen Indbygget bilradio.",
+      "Kontrollér, om lyden skal gå gennem original AUX. Har bilen Harman Kardon eller fiber, skal AZOM bekræfte dit interface inden montering.",
+      "Metra viser en 3-serie uden fabriksnavigation med to skruer bag klimapanelet. Har bilen iDrive, så brug i stedet billederne til at identificere systemet."
+    ],
+    "refs": [
+      "bmw",
+      "ref-bmw2"
+    ]
+  },
+  "bmw-f": {
+    "title": "BMW 1- til 4-serie · F20/F30",
+    "terms": "BMW 1 serie 2 serie 3 serie 4 serie F20 F21 F22 F23 F30 F31 F32 F33 F34 F35 F36 F80 F82 M3 M4 320d iDrive 2011–2020",
+    "type": "skaerm",
+    "products": [
+      5885
+    ],
+    "checks": [
+      "Undersøg, om din originale iDrive er NBT eller NBT Evo. Åbn navigationens versionsoplysninger, og sammenlign menu og drejeknap med billederne.",
+      "Fotografér skærmens originale videostik, hvis det allerede er synligt. Få kabelsættet bekræftet, før du flytter stik."
+    ],
+    "refs": [
+      "bmwnbt",
+      "bmw"
+    ]
+  },
+  "bmw-f10": {
+    "title": "BMW 5/6-serie og X5 · F07/F10/F11/F12/F15",
+    "terms": "BMW 5 serie F07 F10 F11 F12 F15 F18 520d 530d M5 iDrive 2009–2022",
+    "type": "skaerm",
+    "products": [
+      5905,
+      11069
+    ],
+    "checks": [
+      "Sammenlign iDrive-menuen med billedguiden. Aflæs systemversionen. En stor skærm kan have samme udvendige mål som en anden med et andet stik.",
+      "Kontrollér, om din MX5 har indbygget CAN-interface. Tilslut ikke en ekstra boks, medmindre det står i vejledningen til din udgave."
+    ],
+    "refs": [
+      "bmwdash",
+      "bmw"
+    ]
+  },
+  "bmw-x": {
+    "title": "BMW X5 og X6 · E70/E71",
+    "terms": "BMW X5 E70 X6 E71 2007–2014 CCC CIC iDrive",
+    "type": "skaerm",
+    "products": [
+      5896
+    ],
+    "checks": [
+      "Sammenlign CCC og CIC på billederne. Årgangen alene er usikker, især hvis bilen har fået ny skærm før.",
+      "Har bilen optisk fiber eller opgraderet lyd, skal du få lydvejen bekræftet før montering. Afprøv også det originale bakkamera og drejeknappen."
+    ],
+    "refs": [
+      "bmw"
+    ]
+  },
+  "bmw-1": {
+    "title": "BMW 1-serie · E81–E88",
+    "terms": "BMW 1 serie E81 E82 E87 E88 2004–2012 iDrive",
+    "type": "radio",
+    "products": [
+      6416,
+      5927
+    ],
+    "checks": [
+      "Kontrollér, om bilen har iDrive. Ved MX5 10,25″ skal du afklare, at bilens originale AUX-indgang kan føre lyd, før du går videre.",
+      "Sammenlign panelet med din specifikke 9″ eller 10,25″ udgave. Vælg Ny skærm, hvis originalradioen bliver siddende."
+    ],
+    "refs": [
+      "bmw"
+    ]
+  },
+  "bmw-eldre": {
+    "title": "BMW E38, E39 og X5 E53",
+    "terms": "BMW 5 serie 7 serie E38 E39 E53 X5 M5 1994–2006 DSP",
+    "type": "radio",
+    "products": [
+      5875
+    ],
+    "checks": [
+      "Find ud af, om radiostikket sidder bag fronten eller i bagagerummet. Kontrollér, om det er et 17- eller 40-polet stik, før du vælger ledningsnet.",
+      "Har bilen original navigation eller DSP-forstærker, skal AZOM afklare eventuel forlænger og adapter først."
+    ],
+    "refs": []
+  },
+  "bmw-e46": {
+    "title": "BMW 3-serie E46 og X3 E83",
+    "terms": "BMW 3 serie E46 E83 X3 M3 316 318 320 323 325 330",
+    "type": "radio",
+    "products": [
+      3474,
+      5936
+    ],
+    "checks": [
+      "Fotografér klima og originalradio i ét billede. Sammenlign placeringen af klimabetjeningen med den nye ramme, før du løsner noget.",
+      "Ved original navigation, ekstern forstærker eller særlige stik skal du afklare placeringen af radioenheden og det nødvendige kabelsæt.",
+      "På den viste E46 sidder to skruer skjult bag pyntelisten over radioen. Kontrollér de fem separate åbninger i knappanelet. Billedet gælder ikke X3."
+    ],
+    "refs": [
+      "ref-bmw"
+    ]
+  },
+  "audi-a3": {
+    "title": "Audi A3 og S3 · 8P",
+    "terms": "Audi A3 S3 RS3 8P 2002–2012",
+    "type": "radio",
+    "products": [
+      3416,
+      5813
+    ],
+    "checks": [
+      "Aflæs navnet på originalradioen. Sammenlign højden på rammen med RFX-sættet. Connects2 viser udvalgte Concert-, Chorus- og Symphony-varianter til A3 8P fra 2005.",
+      "Se efter BOSE. Får du kun lyd foran, skal du få adapteren til fabriksforstærkeren kontrolleret."
+    ],
+    "refs": [
+      "audi"
+    ]
+  },
+  "audi-a4": {
+    "title": "Audi A4 B6/B7 og SEAT Exeo",
+    "terms": "Audi A4 S4 RS4 8E 8H B6 B7 2000–2008 Seat Exeo 2008–2012",
+    "type": "radio",
+    "products": [
+      3423,
+      5795
+    ],
+    "checks": [
+      "Notér, om bilen har Concert, Chorus eller Symphony, og om der står BOSE på højttalergitrene. Identificér først, om der er en original forstærker.",
+      "Illustrationen gælder den viste Audi-front. Ved Exeo skal du bruge bilens egen anvisning til afmonteringen."
+    ],
+    "refs": [
+      "audi"
+    ]
+  },
+  "audi-b8": {
+    "title": "Audi A4/A5 B8 og Q5",
+    "terms": "Audi A4 S4 A5 S5 Q5 8R B8 MMI 2008–2016",
+    "type": "skaerm",
+    "products": [
+      3334,
+      5037
+    ],
+    "checks": [
+      "Har bilen MMI? RFX 8,8″ med varenummer 103017 er ikke kompatibel med MMI. Lad i så fald originalen sidde, og kontakt AZOM. Ved 10,33″ skal versionen bekræftes.",
+      "Tag et foto af knapperne ved gearvælgeren og af skærmens hovedmenu. Få også afklaret, om lyden føres gennem original AUX."
+    ],
+    "refs": []
+  },
+  "audi-tt": {
+    "title": "Audi TT og A6/S6",
+    "terms": "Audi A6 S6 TT 8J C5 4B MK2",
+    "type": "radio",
+    "products": [
+      5831,
+      3481
+    ],
+    "checks": [
+      "Kontrollér, om bilens originale anlæg har BOSE eller en separat forstærker, og få adapteren til baghøjttalerne bekræftet ved tvivl.",
+      "Sammenlign frontens hjørner, radioens højde og antennestikkene med din RFX."
+    ],
+    "refs": []
+  },
+  "toyota-auris": {
+    "title": "Toyota Auris · E15",
+    "terms": "Toyota Auris E150 E15 2007–2011",
+    "type": "radio",
+    "products": [
+      3379,
+      5846
+    ],
+    "checks": [
+      "Sammenlign den venstrestyrede midterkonsol med billedet. Se efter de to sidelister og panelet med luftdyser over radioen. Kontrollér, hvor clipsene sidder, før du løfter.",
+      "Gem bilens originale beslag og skruer hver for sig. Brug kun videoen til at identificere panelerne på den viste Auris."
+    ],
+    "refs": [
+      "dnxdash",
+      "auris"
+    ]
+  },
+  "toyota-corolla": {
+    "title": "Toyota Corolla",
+    "terms": "Toyota Corolla E120 E130 E140 E150 2000–2011",
+    "type": "radio",
+    "products": [
+      3379,
+      5846,
+      3382
+    ],
+    "checks": [
+      "Kontrollér generationen på bilen. DNX2 til E120/E130 har en anden front end DNX til Corolla/Auris. Sammenlign både knapper og luftdyser.",
+      "På den viste 2009-konsol skal sidelisterne være fri, før ventilationspanelet kan løsnes. Gem de originale beslag og clips."
+    ],
+    "refs": [
+      "dnxdash",
+      "corolla"
+    ]
+  },
+  "toyota-rav4": {
+    "title": "Toyota RAV4",
+    "terms": "Toyota Rav 4 JBL 2001–2015",
+    "type": "radio",
+    "products": [
+      3381,
+      4815
+    ],
+    "checks": [
+      "Sammenlign fronten og den originale radio. Årgangene omkring 2005–06 overlapper i kataloget. Se efter JBL på højttalere eller originalradio.",
+      "Har bilen JBL, så afklar ISO-adapter til fabriksforstærkeren, før du monterer. Tjek, om originalt kamera skal have separat interface.",
+      "På den viste RAV4 fra 2006–12 skjuler listerne på hver side af radioen fire skruer med 10 mm hoved. Tjek begge sider, før du løsner radioen."
+    ],
+    "refs": [
+      "ref-rav"
+    ]
+  },
+  "prado": {
+    "title": "Toyota Land Cruiser Prado",
+    "terms": "Toyota Land Cruiser Prado J120 J150 LX470 JBL Pioneer 2003–2017",
+    "type": "radio",
+    "products": [
+      3380,
+      4913,
+      4919
+    ],
+    "checks": [
+      "Find ud af, om du har J120 eller J150. På J120 med MAP/Voice Navi kan der være brug for en anden ramme.",
+      "Prado 120 med JBL eller Pioneer kan kræve en ekstra CAN/ISO-adapter. Tag et billede af originalradioen og få sættet bekræftet."
+    ],
+    "refs": []
+  },
+  "hilux": {
+    "title": "Toyota Hilux og Fortuner",
+    "terms": "Toyota Hilux Revo Vigo Fortuner 2005–2015",
+    "type": "radio",
+    "products": [
+      11022
+    ],
+    "checks": [
+      "Sammenlign hele fronten med rammen til din DNX. Oplys AZOM om rammetype og bilens årgang før montering.",
+      "Tjek om bilen har original JBL-forstærker, og få den rigtige adapter bekræftet, før du tager radioen ud."
+    ],
+    "refs": []
+  },
+  "avensis": {
+    "title": "Toyota Avensis",
+    "terms": "Toyota Avensis T25 T27 2002–2015",
+    "type": "radio",
+    "products": [
+      7718,
+      3369
+    ],
+    "checks": [
+      "Kontrollér, om du har T25 eller den senere konsol. Sammenlign hjørner og knapper nøje på biler fra 2008.",
+      "Tjek beslag og eventuelle stik til original forstærker og ratknapper. Flyt kun beslag, når det fremgår af sættets anvisning."
+    ],
+    "refs": []
+  },
+  "mercedes": {
+    "title": "Mercedes-Benz · personbil",
+    "terms": "Mercedes Benz MB A B C CLK CLS E G GL ML R SLK klasse W169 W203 W204 S204 W209 W210 W211 S211 W245 W251 W164 W168 W170 W208 C208 X164 W463 Harman Kardon Bose Command Comand",
+    "type": "radio",
+    "products": [
+      4930,
+      4954,
+      6247,
+      6432,
+      6463,
+      7554,
+      7882
+    ],
+    "checks": [
+      "Notér bilens typekode og navnet på den originale enhed. Tag et foto, hvor både skærm, knapper og opbevaringsrum kan ses.",
+      "Har bilen Harman Kardon, BOSE eller optisk fiber, så få afklaret, hvordan originalforstærkeren skal bruges. Forbind ikke fiberstik på egen hånd.",
+      "På de viste A- og B-klasser sidder havariblinket i ventilationspanelet. Vis montøren et billede af panelet, så betjening og stik kan afklares først."
+    ],
+    "refs": [
+      "ref-mbab"
+    ]
+  },
+  "vito": {
+    "title": "Mercedes-Benz Vito, Viano og Sprinter",
+    "terms": "Mercedes Benz Vito Viano Vaneo Sprinter B200 V klasse W447 W639 W906 transporter autocamper",
+    "type": "radio",
+    "products": [
+      6479,
+      4941,
+      4954,
+      6463
+    ],
+    "checks": [
+      "Tjek typekoden, f.eks. W639, W447 eller W906, samt formen på den originale radio. I en autocamper skal du bruge basiskøretøjets data.",
+      "Ved W447 med Harman Kardon, BOSE eller fiber skal en fagperson bekræfte interface til lyden. Tag også stilling til, hvor originalkameraets billede skal vises.",
+      "På W639 viser billedet fire radiofæster bag rammen. På Sprinter W906 er knaprækken forbundet med et stik. Lad en montør håndtere det. Begge fronter adskiller sig fra W447."
+    ],
+    "refs": [
+      "ref-mb",
+      "ref-vito"
+    ]
+  },
+  "nissan": {
+    "title": "Nissan Qashqai II og X-Trail III",
+    "terms": "Nissan Qashqai 2 J11 Xtrail X-Trail 3 T32 2013–2022",
+    "type": "radio",
+    "products": [
+      7520
+    ],
+    "checks": [
+      "AZOM skal vide, hvilken originalradio du har, for at finde den rigtige ramme og det rigtige ISO-kabel. Tag et billede af fronten med tændt skærm, mens bilen holder parkeret.",
+      "Har bilen flere kameraer, så få afklaret hvilke visninger der kan bevares. Kontrollér hver visning, inden du sætter rammen på.",
+      "På den viste Qashqai J11 sidder klimapanelet under radioen og to smalle paneler langs siderne. Billedet er til identifikation. Lad en kvalificeret montør stå for adskillelsen."
+    ],
+    "refs": [
+      "ref-qash"
+    ]
+  },
+  "honda": {
+    "title": "Honda Civic og CR-V",
+    "terms": "Honda Civic 8 CRV CR-V 2001–2012",
+    "type": "radio",
+    "products": [
+      4981,
+      4980,
+      7057
+    ],
+    "checks": [
+      "Kontrollér, om CR-V har original navigation. NAVI-udgaven kan kræve en anden ISO-adapter. Ved årgang 2006 skal du sammenligne begge fronter.",
+      "På Civic skal du kontrollere generation og indfatning omkring klimabetjeningen. Sørg for, at alle knapper har fri bevægelse.",
+      "På den viste CR-V fra 2007 ses et panel over ventilationsdyserne og fire skruer ved radioen. Sammenlign også placeringen af havariblinket. Billedet gælder ikke Civic."
+    ],
+    "refs": [
+      "ref-crv"
+    ]
+  },
+  "opel": {
+    "title": "Opel Astra, Zafira og Corsa",
+    "terms": "Opel Astra Antara Vectra Corsa Zafira Meriva Vivaro Tigra 2003–2011",
+    "type": "radio",
+    "products": [
+      3372
+    ],
+    "checks": [
+      "Tjek rammens farve, hjørnerne og placeringen af bilens display. Notér, hvordan du ændrer ur og bilindstillinger, før du fjerner originalradioen.",
+      "Få ratbetjening og bilmenuer afklaret, hvis de betjenes via den gamle radio."
+    ],
+    "refs": []
+  },
+  "renault": {
+    "title": "Renault, Dacia og Lada",
+    "terms": "Renault Dacia Lada XRAY2 Dokker Duster Kaptur Captur Symbol",
+    "type": "radio",
+    "products": [
+      3370
+    ],
+    "checks": [
+      "KLG findes til flere forskellige fronter. Send AZOM et foto af bilens radio og ventilationsdyser sammen med model og årgang, før du begynder.",
+      "Sammenlign beslag, betjeningsknapper og stik med sættet. Vent med at løsne fronten, til din løsning er bekræftet."
+    ],
+    "refs": []
+  },
+  "dodge": {
+    "title": "Dodge, Jeep og Chrysler",
+    "terms": "Jeep Grand Cherokee Commander Compass Liberty Patriot Wrangler Dodge Ram 1500 2500 3500 Grand Caravan Journey Dakota Challenger Durango Nitro Avenger Caliber Chrysler 300C Aspen Cirrus Sebring Grand Voyager Fiat Freemont",
+    "type": "radio",
+    "products": [
+      5964,
+      11282,
+      5980,
+      5988,
+      6018,
+      6029,
+      6037
+    ],
+    "checks": [
+      "Tjek model, årgang og frontens form. På Journey og Freemont skal du især kontrollere, om klimabetjening og bilmenuer er indbygget i skærmen.",
+      "Få varianten af CAN-boks og eventuel original forstærker bekræftet. Test klima, knapper og alle højttalere, mens bilen holder parkeret."
+    ],
+    "refs": []
+  },
+  "citroen": {
+    "title": "Citroën Berlingo, Peugeot 308 og Partner",
+    "terms": "Citroen Peugeot 308 Berlingo Partner 2008–2019",
+    "type": "radio",
+    "products": [
+      6005
+    ],
+    "checks": [
+      "Kontrollér, hvordan bilens ur, parkeringslyde og indstillinger betjenes med originalradioen. Tag et foto af knapperne rundt om den.",
+      "Brug rammen til den viste personbil. XBO til autocamper har en anden front. Kontrollér funktionerne igen, før du klikker panelerne fast."
+    ],
+    "refs": []
+  },
+  "alfa": {
+    "title": "Alfa Romeo 159, Brera og Spider",
+    "terms": "Alfa Romeo 159 Sportwagon Brera Spider",
+    "type": "radio",
+    "products": [
+      9552
+    ],
+    "checks": [
+      "Sammenlign instrumentbordets åbning med RXA-rammens mål. Notér om bilen har original navigation eller en separat forstærker.",
+      "Kontrollér fastgørelser og stik mod det medfølgende sæt. Test ratknapper og lyd i begge sider før den endelige montering."
+    ],
+    "refs": []
+  },
+  "hyundai": {
+    "title": "Hyundai Creta og ix25",
+    "terms": "Hyundai Creta IX25 2014–2017",
+    "type": "radio",
+    "products": [
+      3384
+    ],
+    "checks": [
+      "Sammenlign rammen omkring radioen og placeringen af knapperne med DXL-sættet. Kontrollér om der er originalt kamera eller stik til ratbetjening.",
+      "Få adapterne bekræftet, hvis originalkameraet skal bevares. Kontrollér billedet med bilen sikret mod at rulle."
+    ],
+    "refs": []
+  },
+  "mazda": {
+    "title": "Mazda 3 og Axela",
+    "terms": "Mazda 3 Mazda3 Axela 2014",
+    "type": "radio",
+    "products": [
+      3371
+    ],
+    "checks": [
+      "Kontrollér placeringen af skærm, originale knapper og eventuel drejeknap på midterkonsollen. Sammenlign rammens farve og form med DNT.",
+      "Brug kun det medfølgende interface til den bekræftede variant. Prøv den oprindelige bilmenu og lydkilderne før du samler konsollen."
+    ],
+    "refs": []
+  },
+  "porsche": {
+    "title": "Porsche Cayenne",
+    "terms": "Porsche Cayenne 2002–2010 ZX1",
+    "type": "radio",
+    "products": [
+      4777
+    ],
+    "checks": [
+      "Få AZOM til at bekræfte lydsystem og eventuelt originalt bakkamera før montering. En separat forstærker eller fiber kan kræve en særlig adapter.",
+      "Fotografér de originale menuer. Tjek alle højttalere, bilens beskeder og kamerabilledet efter tilslutning."
+    ],
+    "refs": []
+  },
+  "universal": {
+    "title": "AZOM DNA · Universal",
+    "terms": "Universal 1DIN 2DIN DIN DNA standard dobbelt DIN",
+    "type": "radio",
+    "products": [
+      3374,
+      3375,
+      3376,
+      3430,
+      6610,
+      9378
+    ],
+    "checks": [
+      "Mål bredde, højde og dybde på radioåbningen. En stor skærm kan have et mindre kabinet. Sammenlign også pladsen til stik og kabler bag enheden.",
+      "Prøveplacér fronten uden at låse den fast. Den må ikke blokere havariblink, luftdyser, udsyn eller gearvælger. Kontrollér bilens ramme og adapter separat."
+    ],
+    "refs": []
+  },
+  "dax3": {
+    "title": "AZOM DAX3 · fritstående skærm",
+    "terms": "DAX3 DAX 3 skærm på fod dashcam forrude bærbar 11 universal",
+    "type": "dax3",
+    "products": [
+      7206
+    ],
+    "checks": [
+      "Behold bilens originale radio. Brug det medfølgende stativ og den medfølgende strømforsyning. Vælg et sted med frit udsyn.",
+      "Vælg først, hvordan lyden skal ind i bilens radio. Ved AUX skal du have en ledig AUX-indgang, og ved FM skal du finde en ledig frekvens."
+    ],
+    "refs": []
+  },
+  "xp90": {
+    "title": "AZOM XP90 · bakspejl",
+    "terms": "XP90 XP 90 spejl bakspejl dashcam DVR universal",
+    "type": "xp90",
+    "products": [
+      3469
+    ],
+    "checks": [
+      "Kontrollér, at beslaget passer til netop din bil. Se efter kamera, regnsensor og andre sensorer ved det originale spejl.",
+      "Lad et værksted håndtere spejlfod, ledninger i loftet og fast tilslutning, hvis bilens sikkerhedsudstyr kan blive påvirket."
+    ],
+    "refs": []
+  }
+}
